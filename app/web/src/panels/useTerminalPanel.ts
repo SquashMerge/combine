@@ -86,10 +86,12 @@ export function useTerminalPanel({
   }, [controller, look]);
 
   // A request ends with the panel: one that is unmounted, or no longer handed it, never takes it.
+  // A request that already took the focus here completed, and the App stops handing it on for
+  // that: its choice may still take input (#311). An unmount stops the controller, which ends that.
   useEffect(() => {
     if (focusRequest === null) return;
     controller.requestFocus(focusRequest);
-    return () => controller.dropFocusRequest(focusRequest);
+    return () => controller.releaseFocusRequest(focusRequest);
   }, [controller, focusRequest]);
 
   const view = useSyncExternalStore(

@@ -22,6 +22,11 @@
   opacity: 0.4;
 }
 
+/* A held instance (#311) paints and can take the focus, unseen, until it is at its final size. */
+.terminal-view[data-held="true"] .terminal-view__viewport {
+  opacity: 0;
+}
+
 .terminal-view__overlay {
   position: absolute;
   top: 50%;

@@ -11,9 +11,11 @@ import {
   attachedEvent,
   closedEvent,
   cursor,
+  dataEvent,
   gapEvent,
   lostEvent,
   ownershipEvent,
+  resizedEvent,
   startedEvent,
   type MemoryTerminalStream,
 } from '../support/memoryTerminalPort';
@@ -268,6 +270,30 @@ describe('TerminalPanel', () => {
     expect(t.stream().commands('requestOwnership')).toEqual([
       { op: 'requestOwnership', attachment: '7', ifVacant: '1' },
     ]);
+  });
+
+  it('holds a shown instance it will own until the resized to its fit size and the redraw are written (#311)', async () => {
+    const t = await mount(true, { focused: true });
+    await goLive(t, null);
+    const view = document.querySelector('.terminal-view');
+    // Shown at 80x24 while the tile fits 100x20: held, over the plain background, not letterboxed.
+    expect(view?.getAttribute('data-held')).toBe('true');
+    expect(view?.getAttribute('data-letterboxed')).toBe('false');
+    await t.emit(ownershipEvent(7, 2, 7), resizedEvent(cursor(7, 1, 1), 100, 20), dataEvent(cursor(7, 1, 2), 'redraw'));
+    expect(view?.getAttribute('data-held')).toBe('true');
+    act(() => {
+      t.fake.instances[0]?.completeAll();
+    });
+    expect(view?.getAttribute('data-held')).toBe('false');
+    expect(view?.querySelector('.terminal-view__viewport')?.getAttribute('data-cols')).toBe('100');
+  });
+
+  it('shows a letterboxed non-owner at once (#311)', async () => {
+    const t = await mount(true, { focused: true });
+    await goLive(t, 8);
+    const view = document.querySelector('.terminal-view');
+    expect(view?.getAttribute('data-held')).toBe('false');
+    expect(view?.getAttribute('data-letterboxed')).toBe('true');
   });
 
   it('close shows only when exited', async () => {

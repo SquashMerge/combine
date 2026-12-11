@@ -4,6 +4,7 @@ import {
   claimViewEvent, dispatchViewEvent, listenToViewEvents, plainViewKey,
   registerViewLink, viewKeyTabIndex, viewPointerTrigger, ViewInteractionContext,
 } from './viewEvents';
+import { refreshViewTooltip, registerViewTooltip } from './tooltip';
 import type { ViewEvent } from './viewEvents';
 import type { ViewGesture, ViewInteraction } from './viewInteraction';
 
@@ -38,7 +39,7 @@ export function pieceText(piece: PieceNode): string {
   }
 }
 
-/** Only what affects drawing, not URLs or action arguments. */
+/** Only what affects drawing, not URLs, action arguments or tooltips, which update in place. */
 export function pieceKey(piece: PieceNode): string {
   switch (piece.node) {
     case 'text':
@@ -95,8 +96,39 @@ export function syncPieceInteraction(element: HTMLElement, current: ReturnType<P
   }
 }
 
-export function drawPiece(owner: Document, piece: PieceNode, adapter?: PieceInteraction): HTMLElement {
+export interface PieceTooltip {
+  /** The latest piece shown at this element: a tooltip-only change keeps the element. */
+  latest(): PieceNode | undefined;
+  /** A table cell's piece: the cell's box is its site, with its full text when clipped. */
+  cell?: boolean;
+}
+
+export interface DrawnPiece {
+  element: HTMLElement;
+  /** Call when the element is replaced or removed: its tooltip site goes, and a shown tooltip with it. */
+  retire(): void;
+}
+
+function clippedCellText(element: HTMLElement, piece: PieceNode): string {
+  const box = element.parentElement;
+  return box !== null && box.scrollWidth > box.clientWidth ? pieceText(piece) : '';
+}
+
+export function drawPiece(
+  owner: Document, piece: PieceNode, adapter?: PieceInteraction, tooltip?: PieceTooltip,
+): DrawnPiece {
   const element = drawVisualPiece(owner, piece);
+  const latest = () => tooltip?.latest() ?? piece;
+  const retire = tooltip?.cell === true
+    ? registerViewTooltip(element, () => {
+      const shown = latest();
+      return shown.tooltip ?? clippedCellText(element, shown);
+    }, {
+      cell: true,
+      // The default belongs to the whole cell; an authored tooltip to its piece.
+      node: () => latest().tooltip === undefined ? element.parentElement ?? element : element,
+    })
+    : registerViewTooltip(element, () => latest().tooltip ?? '');
   if (adapter !== undefined) {
     syncPieceInteraction(element, adapter.current());
     listenToViewEvents(element, (event) => {
@@ -121,7 +153,7 @@ export function drawPiece(owner: Document, piece: PieceNode, adapter?: PieceInte
       interaction.send({ kind: 'actions', trigger, actions: [{ type: 'open_url', url: piece.url }] });
     });
   }
-  return element;
+  return { element, retire };
 }
 
 export function Piece({ piece }: { piece: PieceNode }) {
@@ -129,19 +161,30 @@ export function Piece({ piece }: { piece: PieceNode }) {
   const interaction = useContext(ViewInteractionContext);
   const current = interaction === undefined ? undefined : { piece, interaction };
   const latest = useRef(current);
-  const element = useRef<{ key: string; node: HTMLElement } | null>(null);
+  const latestPiece = useRef(piece);
+  const element = useRef<{ key: string; node: HTMLElement; retire(): void } | null>(null);
   const key = pieceKey(piece);
   useLayoutEffect(() => {
     const host = ref.current;
     if (host === null) return;
     latest.current = current;
-    if (element.current?.key !== key || element.current.node.parentNode !== host) {
-      const node = drawPiece(host.ownerDocument, piece, { current: () => latest.current });
+    latestPiece.current = piece;
+    const drawn = element.current;
+    if (drawn?.key !== key || drawn.node.parentNode !== host) {
+      drawn?.retire();
+      const { element: node, retire } = drawPiece(
+        host.ownerDocument, piece, { current: () => latest.current }, { latest: () => latestPiece.current },
+      );
       host.replaceChildren(node);
-      element.current = { key, node };
+      element.current = { key, node, retire };
     } else {
-      syncPieceInteraction(element.current.node, current);
+      syncPieceInteraction(drawn.node, current);
+      refreshViewTooltip(drawn.node);
     }
   }, [current, key, piece]);
+  useLayoutEffect(() => () => {
+    element.current?.retire();
+    element.current = null;
+  }, []);
   return <span ref={ref} />;
 }

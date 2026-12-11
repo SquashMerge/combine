@@ -160,6 +160,7 @@ export function TerminalPanel({
           cell={view.cell}
           letterboxed={view.letterboxed}
           dimmed={view.stale}
+          held={view.held}
           overlay={overlayText(view)}
           hostRef={hostRef}
           onContainerSize={onContainerSize}

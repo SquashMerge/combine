@@ -402,3 +402,89 @@ fn a_foreground_folder_is_located_again_only_when_it_changes() {
     spaces.apply_list(&list);
     assert!(calls.load(Ordering::SeqCst) > first);
 }
+
+fn spawn_group(spaces: &Spaces, space: &str) -> Option<String> {
+    spaces
+        .spawn_group(&SpaceId(space.to_string()))
+        .map(str::to_string)
+}
+
+/// A terminal started in a herdr-managed space joins that herdr space: the space's spawn group
+/// is the key its terminals are grouped by. A space no group manages has none.
+#[test]
+fn a_grouped_space_spawns_into_its_group_and_a_folder_space_into_none() {
+    let mut spaces = spaces(
+        FakeGitProbe::default()
+            .with_repository("/work/combine")
+            .with_repository("/work/trellis"),
+    );
+    spaces.apply_list(&[
+        tab(
+            "hc:t1",
+            "/work/combine",
+            "/work/combine",
+            "sp1",
+            "combine / claude",
+        ),
+        info("hc:t2", "/work/trellis"),
+    ]);
+    assert_eq!(
+        spawn_group(&spaces, "/work/combine").as_deref(),
+        Some("sp1")
+    );
+    assert_eq!(spawn_group(&spaces, "/work/trellis"), None);
+    assert_eq!(spawn_group(&spaces, "/work/unlisted"), None);
+
+    // A space whose last grouped terminal leaves its group spawns into none again.
+    spaces.apply_list(&[info("hc:t2", "/work/trellis")]);
+    assert_eq!(spawn_group(&spaces, "/work/combine"), None);
+}
+
+/// Several herdr spaces in one folder: the new terminal joins the group of the terminal that
+/// names the space (the first in list order whose group names one), else the first terminal in
+/// a group, in list order.
+#[test]
+fn a_space_of_several_groups_spawns_into_the_one_that_names_it() {
+    let mut spaces = spaces(FakeGitProbe::default().with_repository("/work/repo"));
+    // The first grouped terminal names no space; the next one does, so its group wins.
+    spaces.apply_list(&[
+        info("hc:t1", "/work/repo"),
+        tab("hc:t2", "/tmp", "/work/repo", "sp2", "no separator"),
+        tab("hc:t3", "/tmp", "/work/repo/src", "sp1", "build / shell"),
+        tab("hc:t4", "/tmp", "/work/repo", "sp3", "review / diff"),
+    ]);
+    assert_eq!(spaces.spaces()[0].name, "build");
+    assert_eq!(spawn_group(&spaces, "/work/repo").as_deref(), Some("sp1"));
+
+    // With no group naming the space, the first grouped terminal in list order wins.
+    spaces.apply_list(&[
+        info("hc:t1", "/work/repo"),
+        tab("hc:t2", "/tmp", "/work/repo", "sp2", "no separator"),
+        tab("hc:t3", "/tmp", "/work/repo/src", "sp1", "nor here"),
+    ]);
+    assert_eq!(spaces.spaces()[0].name, "repo");
+    assert_eq!(spawn_group(&spaces, "/work/repo").as_deref(), Some("sp2"));
+}
+
+/// Group keys are untrusted: a blank or over-long key is never a spawn group, even when the
+/// terminal that carries it names the space.
+#[test]
+fn an_unusable_group_key_is_never_a_spawn_group() {
+    let over = "s".repeat(combined::model::GROUP_KEY_MAX_BYTES + 1);
+    let at_bound = "s".repeat(combined::model::GROUP_KEY_MAX_BYTES);
+    for bad in [over.as_str(), " \t\u{7}", ""] {
+        let mut spaces = spaces(FakeGitProbe::default());
+        spaces.apply_list(&[tab("hc:t1", "/a", "/a", bad, "app / one")]);
+        assert_eq!(spawn_group(&spaces, "/a"), None, "key {bad:?}");
+
+        // A usable key later in the list is used instead.
+        spaces.apply_list(&[
+            tab("hc:t1", "/a", "/a", bad, "app / one"),
+            tab("hc:t2", "/a", "/a", "sp9", "app / two"),
+        ]);
+        assert_eq!(spawn_group(&spaces, "/a").as_deref(), Some("sp9"));
+    }
+    let mut spaces = spaces(FakeGitProbe::default());
+    spaces.apply_list(&[tab("hc:t1", "/a", "/a", &at_bound, "app / one")]);
+    assert_eq!(spawn_group(&spaces, "/a"), Some(at_bound));
+}

@@ -137,6 +137,35 @@ describe('attachmentMachine claim', () => {
     expect(claimOps(t.ownership(4, null))).toEqual([]);
   });
 
+  it('claims at the first ownership, before started, once the attachment is named (#311)', () => {
+    const machine = new AttachmentMachine(TERM);
+    machine.handle({ kind: 'focused', focused: true });
+    machine.handle({ kind: 'containerSize', width: 800, height: 340 });
+    machine.handle({ kind: 'show' });
+    machine.handle({ kind: 'event', event: connectionEvent(true) });
+    expect(claimOps(machine.handle({ kind: 'event', event: ownershipEvent(7, 4, null) }))).toEqual([]);
+    machine.handle({ kind: 'event', event: attachedEvent(1, 7) });
+    expect(machine.view()).toMatchObject({ phase: 'attaching', hasInstance: false });
+    expect(claimOps(machine.handle({ kind: 'event', event: ownershipEvent(7, 4, null) }))).toEqual([
+      { kind: 'resize', attachment: '7', size: FIT, ownershipGeneration: '4' },
+      { kind: 'requestOwnership', attachment: '7', ifVacant: '4' },
+    ]);
+  });
+
+  it("a user's choice takes input before started from another viewer, once (#311)", () => {
+    const machine = new AttachmentMachine(TERM);
+    machine.handle({ kind: 'containerSize', width: 800, height: 340 });
+    machine.handle({ kind: 'show' });
+    machine.handle({ kind: 'selectInput' });
+    machine.handle({ kind: 'event', event: connectionEvent(true) });
+    machine.handle({ kind: 'event', event: attachedEvent(1, 7) });
+    expect(claimOps(machine.handle({ kind: 'event', event: ownershipEvent(7, 4, 8) }))).toEqual([
+      { kind: 'resize', attachment: '7', size: FIT, ownershipGeneration: '4' },
+      { kind: 'requestOwnership', attachment: '7', ifVacant: null },
+    ]);
+    expect(claimOps(machine.handle({ kind: 'event', event: ownershipEvent(7, 5, 9) }))).toEqual([]);
+  });
+
   it('take input stores the fit first', () => {
     const t = liveMachine();
     t.ownership(4, 8);

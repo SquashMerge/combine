@@ -90,6 +90,7 @@ impl PanelDaemon {
             labels: Default::default(),
             cols: 80,
             rows: 24,
+            group: None,
         };
         let term = futures::executor::block_on(TerminalBackend::spawn(&*backend, spec))
             .expect("seed a terminal");
@@ -127,6 +128,7 @@ impl PanelDaemon {
             labels: Default::default(),
             cols: 80,
             rows: 24,
+            group: None,
         };
         futures::executor::block_on(TerminalBackend::spawn(&*self.backend, spec))
             .expect("seed another terminal")
@@ -286,6 +288,7 @@ impl PluginDaemon {
             labels: Default::default(),
             cols: 80,
             rows: 24,
+            group: None,
         };
         futures::executor::block_on(TerminalBackend::spawn(&*backend, spec))
             .expect("seed a terminal");

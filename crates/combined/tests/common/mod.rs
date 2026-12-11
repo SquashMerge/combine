@@ -35,6 +35,7 @@ pub fn spawn_spec(cwd: &str, cols: u16, rows: u16) -> SpawnSpec {
         labels: BTreeMap::new(),
         cols,
         rows,
+        group: None,
     }
 }
 

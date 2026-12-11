@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use combine_protocol::TermId;
 
 use super::names::{folder_name, group_space_name};
-use crate::model::{RootKind, Space, SpaceId, TermInfo};
+use crate::model::{RootKind, Space, SpaceId, TermGroup, TermInfo};
 use crate::ports::{GitEntry, GitProbe};
 
 /// A root a terminal locates to: the space ID and what kind of folder it is.
@@ -45,6 +45,8 @@ pub struct Spaces {
     /// Each entry's space, in entry order.
     placed: Vec<SpaceId>,
     spaces: Vec<Space>,
+    /// Each grouped space's spawn group: the group a terminal started in the space joins.
+    groups: BTreeMap<SpaceId, String>,
 }
 
 impl Spaces {
@@ -54,6 +56,7 @@ impl Spaces {
             entries: Vec::new(),
             placed: Vec::new(),
             spaces: Vec::new(),
+            groups: BTreeMap::new(),
         }
     }
 
@@ -92,6 +95,15 @@ impl Spaces {
     /// Whether any terminal is placed in `space`.
     pub fn contains(&self, space: &SpaceId) -> bool {
         self.placed.contains(space)
+    }
+
+    /// The group a terminal started in `space` joins, so its terminal manager shows it with the
+    /// space's others; `None` for a space none of whose terminals is in a group with a usable
+    /// key. In a space holding several groups, it is the group of the terminal that names the
+    /// space (the first, in list order, whose group names a space), else the first terminal in
+    /// a group, in list order.
+    pub fn spawn_group(&self, space: &SpaceId) -> Option<&str> {
+        self.groups.get(space).map(String::as_str)
     }
 
     /// The spaces that hold terminals, sorted by ID. Each space's terminals keep list order.
@@ -144,36 +156,51 @@ impl Spaces {
             .collect();
 
         let mut placed = Vec::with_capacity(self.entries.len());
-        let mut grouped: BTreeMap<&SpaceId, (Space, Option<&str>)> = BTreeMap::new();
+        // Each space, the name its first naming terminal gives it, and its spawn group.
+        let mut grouped: BTreeMap<&SpaceId, (Space, Option<&str>, Option<&str>)> = BTreeMap::new();
         for entry in &self.entries {
             let (id, kind) = match entry.group.as_deref() {
                 Some(group) => folders[group],
                 None => &entry.first,
             };
             placed.push(id.clone());
-            let (space, name) = grouped.entry(id).or_insert_with(|| {
+            let (space, name, group) = grouped.entry(id).or_insert_with(|| {
                 let space = Space {
                     id: id.clone(),
                     kind: *kind,
                     terminals: Vec::new(),
                     name: String::new(),
                 };
-                (space, None)
+                (space, None, None)
             });
             space.terminals.push(entry.terminal.clone());
-            if name.is_none() {
+            let usable = entry
+                .group
+                .as_deref()
+                .filter(|key| TermGroup::usable_key(key));
+            if name.is_none() && entry.space_name.is_some() {
                 *name = entry.space_name.as_deref();
+                if usable.is_some() {
+                    *group = usable;
+                }
+            } else if group.is_none() {
+                *group = usable;
             }
         }
+        let groups = grouped
+            .values()
+            .filter_map(|(space, _, group)| group.map(|key| (space.id.clone(), key.to_string())))
+            .collect();
         let spaces = grouped
             .into_values()
-            .map(|(mut space, name)| {
+            .map(|(mut space, name, _)| {
                 space.name = name.map_or_else(|| folder_name(&space.id.0), str::to_string);
                 space
             })
             .collect();
         self.spaces = spaces;
         self.placed = placed;
+        self.groups = groups;
     }
 
     /// Walks the directory's lexical ancestors, nearest first, for a `.git` entry.

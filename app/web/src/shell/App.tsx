@@ -439,10 +439,23 @@ export function App({
     };
   }, []);
 
+  /** Selections made so far: a choice that may take input is only the latest one's (#311). */
+  const selectionCount = useRef(0);
+  /** A space or terminal chosen another way (the palette, a notice, a rail terminal row, the start-up restore) ends every earlier choice. */
+  const endChoices = useCallback(() => {
+    selectionCount.current += 1;
+  }, []);
+
   // Only a user action asks for the focus, in its own handler, and a newer request replaces the
   // older one. The intent goes when its request ends: taken, lapsed or cancelled.
+  // Each request is also a choice that may take input once it has completed (#311). The selection
+  // count fences it: any later selection, a newer request in any tile or a space or terminal chosen
+  // another way (`endChoices`), ends every earlier choice.
   const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null, awaitingRepin = false) => {
     focusIntentRef.current?.request.cancel();
+    selectionCount.current += 1;
+    const made = selectionCount.current;
+    const latest = (): boolean => selectionCount.current === made;
     // As a panel claims it, the intent must still stand by the newest accepted events, rendered or not.
     const stands = (): boolean => {
       const intent = focusIntentRef.current;
@@ -452,7 +465,7 @@ export function App({
     const request: FocusRequest = new FocusRequest(() => {
       if (focusIntentRef.current?.request === request) focusIntentRef.current = null;
       setFocusIntent((current) => (current?.request === request ? null : current));
-    }, stands);
+    }, stands, latest);
     const intent: FocusIntent = {
       space: spaceKeyId(space),
       target,
@@ -688,8 +701,9 @@ export function App({
     const newest = newestLastSpace(candidates);
     if (newest === null) return;
     restored.current = true;
+    endChoices();
     chooseSpace(newest.key);
-  }, [snapshot, states, chooseSpace]);
+  }, [snapshot, states, chooseSpace, endChoices]);
 
   const activeTerminals = useMemo<ActiveTerminals>(() => {
     const active = new Map<string, TermId>();
@@ -1331,12 +1345,22 @@ export function App({
   );
 
   const { viewed } = agent;
+  // The rail's terminal rows, the notices and the palette: a selection that takes no input and
+  // ends any earlier choice that might (#311).
   const openAndView = useCallback(
     (space: SpaceKey, id: TermId) => {
+      endChoices();
       viewed(terminalKey(space.hostId, id));
       openTerminal(space, id);
     },
-    [openTerminal, viewed],
+    [endChoices, openTerminal, viewed],
+  );
+  const selectSpaceFromPalette = useCallback(
+    (space: SpaceKey) => {
+      endChoices();
+      selectSpace(space);
+    },
+    [endChoices, selectSpace],
   );
 
   // Remembers the agent a tile shows, as that tile gains the focus by a gesture. It reads the layout of
@@ -1820,7 +1844,7 @@ export function App({
       )}
       <CommandPalette
         snapshot={snapshot}
-        onSelectSpace={selectSpace}
+        onSelectSpace={selectSpaceFromPalette}
         onSelectTerminal={openAndView}
         onRetryHost={retry}
         panels={palettePanels}

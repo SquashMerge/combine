@@ -6,7 +6,8 @@ import { resolvePointer } from './binder';
 import type { BoundNode, BoundOn } from './binder';
 import { createTypeAhead, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { drawPiece, isPiece, pieceKey, pieceText, syncPieceInteraction } from './pieces';
-import type { PieceNode } from './pieces';
+import type { PieceInteraction, PieceNode } from './pieces';
+import { refreshViewTooltip, useViewTooltipOn } from './tooltip';
 import { dispatchViewEvent, viewElementIsLive, ViewInteractionContext } from './viewEvents';
 
 type TableNode = Extract<BoundNode, { node: 'table' }>;
@@ -145,6 +146,7 @@ export function ViewTable({ node, records, factory }: {
   const interaction = useContext(ViewInteractionContext);
   const hooked = interaction !== undefined;
   const hostRef = useRef<HTMLDivElement>(null);
+  useViewTooltipOn(hostRef, () => node.tooltip ?? '');
   const projection = useMemo(() => project(node, records), [node, records]);
   const snapshot = useMemo(() => ({ projection, records, interaction }), [projection, records, interaction]);
   const pending = useRef(snapshot);
@@ -171,20 +173,58 @@ export function ViewTable({ node, records, factory }: {
     const hasGeometry = () => disclosures.every((details) => details.open)
       && host.clientWidth > 0 && host.clientHeight > 0;
     const typeAhead = createTypeAhead();
+    // Each drawn cell piece until the table drops its row: then its tooltip site retires. A native
+    // scroll repaints the window without an update, so every draw queues a sweep that runs once the
+    // paint is done, and so does every scroll inside the table, for a paint that only removes rows.
+    // That keeps this to the cells in the window.
+    const drawn = new Map<HTMLElement, () => void>();
+    let sweeping = false;
+    const retireDropped = (all: boolean) => {
+      for (const [element, retire] of drawn) {
+        if (!all && element.isConnected) continue;
+        drawn.delete(element);
+        retire();
+      }
+    };
+    const sweep = () => {
+      if (sweeping) return;
+      sweeping = true;
+      queueMicrotask(() => {
+        sweeping = false;
+        retireDropped(false);
+      });
+    };
+    // Capture runs before the scroller's own listener paints, so sweep after this event's dispatch.
+    let afterScroll: ReturnType<typeof setTimeout> | undefined;
+    const onScroll = () => {
+      afterScroll ??= setTimeout(() => {
+        afterScroll = undefined;
+        sweep();
+      }, 0);
+    };
+    host.addEventListener('scroll', onScroll, { capture: true, passive: true });
     const presentation: Presentation = {
       cell: ({ rowId, columnIndex }) => {
         const cell = displayed?.rows.get(rowId)?.pieces[columnIndex];
         if (cell === undefined) return undefined;
         const { key, piece } = cell;
-        if (!hooked) return { key, draw: (owner) => drawPiece(owner, piece) };
+        // The key leaves tooltips out, so a tooltip-only change keeps the row and reads the latest here.
+        const latest = () => committed?.projection.rows.get(rowId)?.pieces[columnIndex]?.piece;
+        const draw = (owner: Document, adapter?: PieceInteraction) => {
+          const { element, retire } = drawPiece(owner, piece, adapter, { latest, cell: true });
+          drawn.set(element, retire);
+          sweep();
+          return element;
+        };
+        if (!hooked) return { key, draw: (owner) => draw(owner) };
         const current = () => {
           const interaction = committed?.interaction;
-          const piece = committed?.projection.rows.get(rowId)?.pieces[columnIndex]?.piece;
+          const piece = latest();
           return interaction !== undefined && piece !== undefined ? { piece, interaction } : undefined;
         };
         return {
           key,
-          draw: (owner, defer) => drawPiece(owner, piece, { current, defer }),
+          draw: (owner, defer) => draw(owner, { current, defer }),
           sync: (element) => syncPieceInteraction(element, current()),
         };
       },
@@ -256,6 +296,8 @@ export function ViewTable({ node, records, factory }: {
         if (repaint) table.live.setView();
         if (hooked && (reveal || (!repaint && snapshot !== previous))) table.live.syncSelection(reveal);
       }
+      retireDropped(false);
+      refreshViewTooltip(host);
     };
 
     const onSizeOrToggle = () => update(true);
@@ -269,12 +311,15 @@ export function ViewTable({ node, records, factory }: {
       observer.disconnect();
       visibilityObserver?.disconnect();
       disclosures.forEach((details) => details.removeEventListener('toggle', onSizeOrToggle));
+      host.removeEventListener('scroll', onScroll, { capture: true });
+      if (afterScroll !== undefined) clearTimeout(afterScroll);
       sync.current = null;
       displayed = null;
       committed = null;
       table?.live.dispose();
       table?.root.remove();
       table = null;
+      retireDropped(true);
     };
   }, [factory, hooked]);
 

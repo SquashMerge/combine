@@ -1734,12 +1734,14 @@ impl Server {
                     ClientMessage::SpawnTerminal(spawn) => {
                         let space = SpaceId(spawn.space);
                         let listed = self.terminals.space_listed(&space);
+                        let group = self.terminals.space_group(&space);
                         self.spawns.spawn_terminal(
                             conn,
                             spawn.request,
                             space,
                             spawn.source,
                             listed,
+                            group,
                         );
                     }
                     ClientMessage::GetPanel(get) => self.get_panel(conn, get),

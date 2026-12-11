@@ -26,28 +26,40 @@ Combine is one desktop window over the herdr-core agent terminals on each of you
 
 ## Shared heavy-run lock
 
-This machine runs several projects' builds and test suites. Heavy work is serialized through one shared lease with two slots, used by Trellis, mimir, Combine and other projects. The protocol is in `trellis-evidence/heavy-lock/README-v2.md`. There are two wrappers:
+This machine runs several projects' builds and test suites. Heavy work is serialized through one shared lease with two slots, used by Trellis, mimir, Combine and other projects, and short jobs have a separate small lane. The protocol is in `trellis-evidence/heavy-lock/README-v2.md`. There are three wrappers:
 
-    /Users/jcarreira/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh <command> [args...]
-    /Users/jcarreira/projects/squashmerge/trellis-evidence/heavy-lock/heavy.sh <command> [args...]
+    $HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-small.sh <command> [args...]
+    $HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh <command> [args...]
+    $HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy.sh <command> [args...]
 
-- **Medium (`heavy-medium.sh`)** takes one slot, so two medium jobs can run at once. Use it for builds and checks:
+Pick by how long the job can take: light work runs directly, a short check on an already-built target dir goes small, anything cold, long or workspace-wide goes medium, and measurements go large.
+
+- **Light work runs directly:** `cargo check` and `cargo fmt`, including `cargo fmt --all --check`. Don't queue it as medium, where it waits behind whole builds.
+- **Small (`heavy-small.sh`)** has its own queue and slot (one by default, `MIMIR_HEAVY_SMALL_SLOTS`), apart from the two main slots, so it never waits behind a medium or large job. Use it for short, bounded checks on a target dir that's already built:
+  - one test binary or a few targeted tests: `cargo test -p combined --test ports -- --test-threads=4`;
+  - `cargo clippy` or a build of one crate.
+
+  Its limits:
+  - It adds 10 to the command's niceness and sets `CARGO_BUILD_JOBS=4` and `NEXTEST_TEST_THREADS=4`. Those bound cargo's build jobs and nextest, not the test threads of a plain `cargo test`, so pass `-- --test-threads=4` yourself.
+  - It stops the command 15 minutes after the command starts; time in the queue doesn't count (`MIMIR_HEAVY_SMALL_MAX_S`, default 900). The command gets SIGTERM, then after a grace period (`MIMIR_HEAVY_SMALL_GRACE_S`, default 20 seconds) its process group is killed and the wrapper exits 125. Rerun such a job as medium. A stopped cargo run can leave the target dir inconsistent, so run `cargo clean -p <pkg>` if linking then fails.
+- **Medium (`heavy-medium.sh`)** takes one main slot, so two medium jobs can run at once. Use it for builds and checks:
   - `./tools/verify` (it takes the medium tier itself);
   - the full test suite (`cargo test --workspace`, `cargo nextest run`);
   - whole-workspace `cargo clippy --all-targets`;
   - release builds, including Tauri app bundles;
-  - anything else that saturates the CPU for more than a minute or two.
+  - a cold build, or the first build in a new `CARGO_TARGET_DIR`;
+  - a slice's `test_plan` command (see "Factory runs");
+  - anything else that saturates the CPU for more than a few minutes, or could run past the small lane's cap.
 
   Example: `heavy-medium.sh cargo nextest run --workspace`.
-- **Large (`heavy.sh`)** takes both slots and runs alone. Use it for benchmarks and any timing or memory measurement, so another job's load doesn't skew your numbers. M0's keystroke-latency and output-burst measurements and M1's latency test count. A job that names no tier counts as large.
-- **Light work runs directly:** `cargo check`, `cargo fmt`, single targeted tests (`cargo test some_test`) and quick builds of one crate.
-- **It queues.** The wrapper waits for a slot, then runs the command. A waiting large job stops new medium jobs from starting, so measurements aren't starved. The 4-hour timeout covers waiting and running together. Start long runs in the background and wait for them to finish. Don't poll in a tight loop.
-- **Never touch the lease directories** under `~/.mimir-heavy-locks/` (`heavy.lock.lease`, `heavy.lock.lease2`, `heavy.lock.intent`): don't delete, rename or "break" them. A stale lease (a holder that died) is broken automatically after 10 minutes without a heartbeat.
-- **No nesting.** Wrap the outermost command only. Inside a wrapped run `MIMIR_HEAVY_LOCK_HELD` is set, and nested calls run directly, so `./tools/verify` or `sh tools/verify-herdr-core` inside a lease doesn't queue again. Nested wrappers don't upgrade the tier: a `heavy.sh` call inside a medium lease still holds one slot. If any step measures timing or memory, wrap the outermost command in `heavy.sh`, or run the measurement separately after the medium lease is released. Never unset `MIMIR_HEAVY_LOCK_HELD` to force an upgrade.
+- **Large (`heavy.sh`)** takes both main slots, so no other medium or large job runs beside it. Use it for benchmarks and any timing or memory measurement, so another job's load doesn't skew your numbers. M0's keystroke-latency and output-burst measurements and M1's latency test count. A job that names no tier counts as large. The small lane is separate and can run a job during a large one, so a measurement isn't isolated from it: check whether the small lane was busy during the measurement (a `heavy.lock.small.lease*` directory in `~/.mimir-heavy-locks/`; look, don't touch), and rerun a measurement it overlapped.
+- **It queues.** The wrapper waits for a slot, then runs the command. A waiting large job stops new medium jobs from starting, so measurements aren't starved. The small lane has its own queue and waits on neither. The 4-hour timeout covers waiting and running together, in every lane. Start long runs in the background and wait for them to finish. Don't poll in a tight loop.
+- **Never touch the lease directories** under `~/.mimir-heavy-locks/` (`heavy.lock.lease`, `heavy.lock.lease2`, `heavy.lock.intent`, the small lane's `heavy.lock.small.lease*`, and both queues): don't delete, rename or "break" them. A stale lease (a holder that died) is broken automatically after 10 minutes without a heartbeat.
+- **No nesting.** Wrap the outermost command only. Inside a wrapped run `MIMIR_HEAVY_LOCK_HELD` is set, and nested calls run directly, so `./tools/verify` or `sh tools/verify-herdr-core` inside a lease doesn't queue again. Nested wrappers don't upgrade the tier: a `heavy.sh` call inside a medium lease still holds one slot. If any step measures timing or memory, wrap the outermost command in `heavy.sh`, or run the measurement separately after the medium lease is released. Never unset `MIMIR_HEAVY_LOCK_HELD` to force an upgrade. A small lease sets it too, and its nested calls keep the small lane's environment and cap, so run a script that calls `heavy-medium.sh` as medium.
 - **Interrupting:** Ctrl-C or SIGTERM on the wrapper kills the command's process group and releases the lease. Never SIGKILL the wrapper: the child keeps running unlocked.
 - Hold the lease for one command at a time. Don't wrap an interactive shell or a long idle wait.
 - **Scripts:** run a test or check script whole through the wrapper. Don't wrap only some of the steps inside it.
-- **Build directories:** give each checkout or worktree its own `CARGO_TARGET_DIR` under `/Users/jcarreira/projects/squashmerge/combine-targets/<checkout-name>`, as Trellis does with `trellis-targets/`. Never share one between checkouts. The lock limits CPU use, not disk, so watch free space too.
+- **Build directories:** give each checkout or worktree its own `CARGO_TARGET_DIR` under `$HOME/projects/squashmerge/combine-targets/<checkout-name>`, as Trellis does with `trellis-targets/`. Never share one between checkouts. The lock limits CPU use, not disk, so watch free space too.
 - **Agents in a container or VM** can only take part if they see the same `~/.mimir-heavy-locks` directory through a bind mount. The protocol allows this, but it needs mounting and setting up.
 
 ## Factory runs
@@ -55,7 +67,7 @@ This machine runs several projects' builds and test suites. Heavy work is serial
 feature-factory runs need feature-factory 0.14.3 or later: older releases refuse this `.factory.json`, which sets `verify_unavailable_exit` and `verify_scope`.
 
 - **Verify runs on CI.** The repository verify is `sh tools/ci_verify.sh`, and with `verify_scope: "integration"` it runs once, after every slice is merged, on the integrated top. It pushes that commit to `qualify/factory-<sha>`, waits on the `verify` check GitHub Actions runs for a push of that exact sha (a pull request's run tested a merge commit, so it never counts), and deletes the branch. It exits 0 on a pass, 1 on a failure, and 75 (`verify_unavailable_exit`) when it got no answer: GitHub unreachable, no gh auth, a failed push, nothing started, a run the platform kept stopping, or its 80-minute budget, cleanup included (`verify_timeout_ms` is 90 minutes). On 75 the run pauses; resume it once GitHub answers. There is no local fallback. The driver exports `GH_TOKEN` for gh, and origin's push URL must reach GitHub. Waiting on CI takes no heavy-run lease, so don't wrap `factory observe` or `factory merge` in `heavy-medium.sh` for it: that would hold a slot for the whole wait.
-- **Slice test plans are targeted.** A slice's `test_plan` names the commands that prove that slice, such as `cargo test -p combined --test <name>`, `npm --prefix app/web run test -- <file>`, or `sh tools/verify-herdr-core` when the slice changes the herdr-core adapter, its contract or the server loop. Never `./tools/verify`: the full suite runs on CI.
+- **Slice test plans are targeted.** A slice's `test_plan` names the commands that prove that slice, such as `cargo test -p combined --test <name>`, `npm --prefix app/web run test -- <file>`, or `sh tools/verify-herdr-core` when the slice changes the herdr-core adapter, its contract or the server loop. Never `./tools/verify`: the full suite runs on CI. A `test_plan` command stays on `heavy-medium.sh`, because its first build in the slice's new `CARGO_TARGET_DIR` can take longer than the small lane's cap. Builders run `cargo fmt --all --check` directly, and rerun one test binary through `heavy-small.sh` (with `-- --test-threads=4`) once the slice's target dir is built. The wrapper goes on the slice command, never on the factory process that waits for CI.
 - **The test-verifier runs only the targeted acceptance tests.** It leaves the full suite to the repository verify and to the pull request's own CI.
 - **Gate 3 approves on the CI verify's evidence.** Don't run `./tools/verify` locally to approve it.
 - **The herdr-core run stays local.** CI has no `hc` or real core, so `sh tools/verify-herdr-core` runs in the slice that needs it, against its own isolated core (see "Your installed Combine uses the default herdr-core; tests never do").

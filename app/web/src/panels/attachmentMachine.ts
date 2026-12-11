@@ -19,9 +19,14 @@ import { TERMINAL_HISTORY_LINES } from '../renderers/terminal/settings';
 export const ACK_INTERVAL_MS = 16;
 export const RESIZE_DEBOUNCE_MS = 100;
 export const DISPLAY_DEBOUNCE_MS = 250;
+/**
+ * The longest a shown panel that will own its terminal keeps a new instance hidden while it waits
+ * for the PTY to take the tile's fit size (#311), so a slow or refused claim never leaves it blank.
+ */
+export const REVEAL_CAP_MS = 300;
 
 export type Phase = 'hidden' | 'waiting' | 'attaching' | 'resuming' | 'live' | 'detaching' | 'ended';
-export type TimerName = 'ack' | 'resize' | 'display';
+export type TimerName = 'ack' | 'resize' | 'display' | 'reveal';
 export type PanelStatus =
   /** A pinned panel's terminal belongs to a backend instance the host no longer serves. */
   | { kind: 'gone'; why: 'other-instance' }
@@ -46,6 +51,12 @@ export type MachineInput =
   | { kind: 'cellSize'; cell: CellSize }
   | { kind: 'displayColours'; colours: DisplayColours }
   | { kind: 'takeInput' }
+  /**
+   * The user chose this terminal (#311): take input at the first `ownership` of the attach in
+   * flight, or else of the next one, if another viewer has it. `dropSelectInput` withdraws it.
+   */
+  | { kind: 'selectInput' }
+  | { kind: 'dropSelectInput' }
   | { kind: 'focused'; focused: boolean }
   | { kind: 'streamFailed'; message: string }
   | { kind: 'retryStream' }
@@ -112,6 +123,11 @@ export interface PanelView {
   letterboxed: boolean;
   stale: boolean;
   hasInstance: boolean;
+  /**
+   * The instance exists but isn't revealed yet: the first instance of a show this panel will own
+   * waits for the PTY to take the tile's fit size and for the output after it (#311).
+   */
+  held: boolean;
   status: PanelStatus | null;
   fidelity: Fidelity | null;
   outputSkipped: boolean;
@@ -201,6 +217,19 @@ export class AttachmentMachine {
   private sentDisplay: Display | null = null;
   private sentResize: SentResize | null = null;
   private claimedGeneration: DecimalU64 | null = null;
+  /** The generation under which this attachment last asked for input, conditionally or not. */
+  private askedGeneration: DecimalU64 | null = null;
+  /** A user's choice that takes input (#311): for the attach in flight, or for the next one. */
+  private selection: 'current' | 'next' | null = null;
+  /**
+   * The reveal hold of a show (#311), for that show's own attach only: `show` until the show
+   * attaches, `attach` while that attach waits for its `started`, whose instance is then held. A
+   * later attach (after a `gap`, a disconnect or an error) or a reconnect is never held.
+   */
+  private holdFor: 'show' | 'attach' | null = null;
+  private held = false;
+  /** Output has been written to the instance since it last took a size. */
+  private paintedAtSize = false;
   private effects: MachineEffect[] = [];
 
   /**
@@ -222,6 +251,8 @@ export class AttachmentMachine {
     this.advance();
     this.maybeResume();
     this.maybeClaim();
+    this.maybeTakeSelected();
+    this.checkReveal();
     return this.effects;
   }
 
@@ -249,6 +280,7 @@ export class AttachmentMachine {
       letterboxed: ownership !== 'self',
       stale: this.stale,
       hasInstance: this.instance !== null,
+      held: this.held,
       status: this.status,
       fidelity: this.fidelity,
       outputSkipped: this.outputSkipped,
@@ -398,6 +430,9 @@ export class AttachmentMachine {
             return this.onResizeTimer();
           case 'display':
             return this.onDisplayTimer();
+          case 'reveal':
+            this.held = false;
+            return;
         }
         return;
       case 'reattach':
@@ -412,6 +447,11 @@ export class AttachmentMachine {
         return this.onDomFocus();
       case 'takeInput':
         return this.onTakeInput();
+      case 'selectInput':
+        return this.onSelectInput();
+      case 'dropSelectInput':
+        this.selection = null;
+        return;
       case 'focused':
         this.focused = input.focused;
         return;
@@ -489,6 +529,7 @@ export class AttachmentMachine {
    * the grant, then asks for input. `ifVacant` makes the request conditional (see the effect).
    */
   private requestInput(attachment: DecimalU64, ifVacant: DecimalU64 | null): void {
+    this.askedGeneration = this.ownership?.generation ?? null;
     if (this.ownership !== null && this.container !== null) {
       const fit = fitGrid(this.container, this.cell);
       if (fit !== null) {
@@ -506,18 +547,17 @@ export class AttachmentMachine {
   }
 
   /**
-   * A focused live panel claims a terminal that has no owner, once per ownership generation. The
+   * A focused panel claims a terminal that has no owner, once per ownership generation, as soon
+   * as its attachment is named and has had an `ownership`, even before its `started` (#311). The
    * claim names that generation, so it can't take ownership from a viewer that acquired it since.
    */
   private maybeClaim(): void {
     if (
       !this.visible ||
       !this.focused ||
-      this.phase !== 'live' ||
+      (this.phase !== 'live' && this.phase !== 'attaching') ||
       !this.connected ||
       this.attachment === null ||
-      this.instance === null ||
-      this.stale ||
       this.ownership === null ||
       this.ownership.owner !== null ||
       this.claimedGeneration === this.ownership.generation
@@ -526,6 +566,82 @@ export class AttachmentMachine {
     }
     this.claimedGeneration = this.ownership.generation;
     this.requestInput(this.attachment, this.ownership.generation);
+  }
+
+  /**
+   * The user's choice (#311) is for the attach in flight, or else for the next one the panel
+   * sends; a panel that is neither attaching nor waiting to attach takes none.
+   */
+  private onSelectInput(): void {
+    switch (this.phase) {
+      case 'attaching':
+      case 'live':
+      case 'resuming':
+        this.selection = 'current';
+        return;
+      case 'waiting':
+        this.selection = 'next';
+        return;
+      case 'hidden':
+      case 'detaching':
+      case 'ended':
+        this.selection = null;
+        return;
+    }
+  }
+
+  /**
+   * At the first `ownership` of the attach it is for, the user's choice takes input when another
+   * viewer has it: the fit as `resize`, then an unconditional `request_ownership`, as "Take input"
+   * does. It sends nothing when this attachment already owns the terminal, and leaves a terminal
+   * with no owner to the conditional claim. Either way it is used up.
+   */
+  private maybeTakeSelected(): void {
+    if (this.selection !== 'current') return;
+    if (this.phase === 'ended' || this.phase === 'hidden' || this.phase === 'detaching') {
+      this.selection = null;
+      return;
+    }
+    if (
+      (this.phase !== 'attaching' && this.phase !== 'live') ||
+      !this.connected ||
+      this.attachment === null ||
+      this.ownership === null
+    ) {
+      return;
+    }
+    this.selection = null;
+    const owner = this.ownership.owner;
+    if (owner === null || owner === this.attachment) return;
+    this.requestInput(this.attachment, null);
+  }
+
+  /**
+   * A held instance is revealed once this panel won't own the terminal (it letterboxes at the
+   * owner's size, which is already right); once it owns it, the instance is at the fit size and
+   * output has been written since; or once it is gone, stale or ended. It stays held until the
+   * first `ownership`, and while a user's choice waits for it. The cap timer reveals it in any case.
+   */
+  private checkReveal(): void {
+    if (!this.held) return;
+    if (this.instance === null || !this.visible || this.stale || this.phase === 'ended') {
+      this.reveal();
+      return;
+    }
+    if (this.ownership === null || this.selection === 'current') return;
+    const willOwn = this.isOwner() || this.askedGeneration === this.ownership.generation;
+    if (!willOwn) {
+      this.reveal();
+      return;
+    }
+    if (!this.isOwner()) return;
+    const fit = this.container === null ? null : fitGrid(this.container, this.cell);
+    if (fit === null || (sameSize(fit, this.instance.size) && this.paintedAtSize)) this.reveal();
+  }
+
+  private reveal(): void {
+    this.held = false;
+    this.cancelTimer('reveal');
   }
 
   private onResizeTimer(): void {
@@ -564,6 +680,7 @@ export class AttachmentMachine {
   private show(): void {
     if (this.visible) return;
     this.visible = true;
+    this.holdFor = 'show';
     // A stream failure stays until Retry, and a session of another backend instance until one
     // of the pinned instance connects.
     const kept = this.status?.kind === 'streamFailed' || (this.status?.kind === 'gone' && !this.connected);
@@ -578,6 +695,8 @@ export class AttachmentMachine {
     if (!this.visible) return;
     this.visible = false;
     this.ownership = null;
+    this.selection = null;
+    this.holdFor = null;
     this.cancelTimer('resize');
     this.cancelTimer('display');
     switch (this.phase) {
@@ -668,6 +787,10 @@ export class AttachmentMachine {
     // A claim in flight may have been lost with the connection. The resumed attachment reports
     // its ownership again, and a vacant one is claimed again under that generation.
     this.claimedGeneration = null;
+    // A reconnect never takes input, and its attach is never held. A show still waiting for its
+    // first connection hasn't attached, so it keeps its hold.
+    this.selection = null;
+    if (this.holdFor === 'attach') this.holdFor = null;
     this.cancelTimer('ack');
     this.cancelTimer('resize');
     this.cancelTimer('display');
@@ -711,7 +834,10 @@ export class AttachmentMachine {
   ): void {
     if (attachment !== this.attachment) return;
     if (this.phase !== 'attaching' && this.phase !== 'live') return;
+    const wasOwner = this.isOwner();
     this.ownership = { generation, owner };
+    // A held instance counts only output written once this panel owns the terminal (#311).
+    if (!wasOwner && this.isOwner()) this.paintedAtSize = false;
     if (this.status?.kind === 'error') this.status = null;
     this.startResizeTimer();
   }
@@ -804,11 +930,13 @@ export class AttachmentMachine {
 
   private markApplied(cursor: Cursor): void {
     const wasStarted = this.applying?.type === 'started';
+    const wasData = this.applying?.type === 'data';
     this.applying = null;
     this.applied = cursor;
     if (this.replayThrough !== null && !cursorAfter(this.replayThrough, cursor)) {
       this.replayThrough = null;
     }
+    if (wasData) this.paintedAtSize = true;
     if (this.connected && this.phase === 'live' && !this.ackScheduled) {
       this.effects.push({ kind: 'startTimer', timer: 'ack', ms: ACK_INTERVAL_MS });
       this.ackScheduled = true;
@@ -854,6 +982,12 @@ export class AttachmentMachine {
           this.status = null;
           this.applying = event;
           this.effects.push({ kind: 'createInstance', size, cursor: event.cursor });
+          // Only the first instance of a show's own attach is held; a rebuilt one never is.
+          this.held = this.holdFor === 'attach';
+          this.holdFor = null;
+          this.paintedAtSize = false;
+          if (this.held) this.effects.push({ kind: 'startTimer', timer: 'reveal', ms: REVEAL_CAP_MS });
+          else this.cancelTimer('reveal');
           break;
         }
         case 'data':
@@ -863,6 +997,7 @@ export class AttachmentMachine {
         case 'resized': {
           const size = { cols: event.cols, rows: event.rows };
           if (this.instance !== null) this.instance.size = size;
+          this.paintedAtSize = false;
           this.applying = event;
           this.effects.push({ kind: 'resizeInstance', cursor: event.cursor, size });
           break;
@@ -919,6 +1054,10 @@ export class AttachmentMachine {
   }
 
   private attach(): void {
+    // A user's choice is for one attach: the one in flight, or else the next one.
+    this.selection = this.selection === 'next' ? 'current' : null;
+    // The reveal hold is for the show's own attach; any later attach retires it.
+    this.holdFor = this.holdFor === 'show' ? 'attach' : null;
     const display = this.display();
     const fit = this.container === null ? null : fitGrid(this.container, this.cell);
     this.effects.push({
@@ -969,6 +1108,7 @@ export class AttachmentMachine {
   private dropInstance(): void {
     if (this.instance !== null) this.effects.push({ kind: 'disposeInstance' });
     this.instance = null;
+    if (this.held) this.reveal();
     this.stale = false;
     this.resetStream();
     this.applied = null;
@@ -985,6 +1125,7 @@ export class AttachmentMachine {
     this.ownership = null;
     this.sentResize = null;
     this.claimedGeneration = null;
+    this.askedGeneration = null;
     this.queue.clear();
     this.applying = null;
   }

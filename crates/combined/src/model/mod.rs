@@ -63,6 +63,7 @@ pub use space_files::{
 pub use strict_json::{parse_strict, StrictJsonError, StrictValue, STRICT_DEPTH_MAX};
 pub use terminal::{
     SpawnSpec, TermEvent, TermGroup, TermInfo, TermState, FOREGROUND_CWD_MAX_BYTES,
+    GROUP_KEY_MAX_BYTES,
 };
 pub use time::Millis;
 pub use trust_file::{

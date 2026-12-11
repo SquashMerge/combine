@@ -9,6 +9,11 @@ export interface TerminalViewProps {
   cell: CellSize;
   letterboxed: boolean;
   dimmed: boolean;
+  /**
+   * The instance isn't revealed yet (#311): the viewport stays in place, painting and able to take
+   * the focus, but transparent, over the plain terminal background.
+   */
+  held?: boolean;
   overlay: string | null;
   /** Where the controller mounts instances. */
   hostRef: (element: HTMLDivElement | null) => void;
@@ -21,6 +26,7 @@ export function TerminalView({
   cell,
   letterboxed,
   dimmed,
+  held = false,
   overlay,
   hostRef,
   onContainerSize,
@@ -32,6 +38,10 @@ export function TerminalView({
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
+    // Measure once now, so the panel knows its fit size before it attaches (#311): this effect
+    // runs before the panel's own, which show it, and a ResizeObserver reports only later.
+    const { width, height } = container.getBoundingClientRect();
+    if (width > 0 && height > 0) onSizeRef.current({ width, height });
     const observer = new ResizeObserver((entries) => {
       const entry = entries[entries.length - 1];
       if (!entry) return;
@@ -47,7 +57,8 @@ export function TerminalView({
     <div
       ref={containerRef}
       className="terminal-view"
-      data-letterboxed={letterboxed ? 'true' : 'false'}
+      data-letterboxed={letterboxed && !held ? 'true' : 'false'}
+      data-held={held ? 'true' : 'false'}
     >
       <div
         ref={hostRef}

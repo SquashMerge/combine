@@ -133,19 +133,46 @@ describe('App agent status', () => {
     expect(noticeTitles()).toEqual([]);
   });
 
-  it('the first snapshot of a new connection raises no notice, even when the drop was never rendered', async () => {
+  it('an agent already blocked when the app starts shows a notice; clicking it opens the terminal', async () => {
+    await mountApp(hostsOf({ agents: { t3: agent('blocked', { kind: 'question' }), t2: agent('error'), t1: agent('working') } }));
+    expect(noticeTitles()).toEqual(['Blocked: docs', 'Error: deploy']);
+    expect(spaceButton('alpha').getAttribute('aria-current')).toBe('true');
+    fireEvent.click(screen.getByText('Blocked: docs'));
+    await act(async () => {});
+    expect(spaceButton('beta').getAttribute('aria-current')).toBe('true');
+    expect(termItem('t3')?.getAttribute('aria-current')).toBe('true');
+  });
+
+  it('an agent already blocked at start in the focused tile of a focused window shows no notice', async () => {
+    await mountApp(hostsOf({ agents: { t1: agent('blocked') } }), followActive(), 't1');
+    expect(noticeTitles()).toEqual([]);
+  });
+
+  it('a reconnect announces an agent that turned blocked while away, even when the drop was never rendered', async () => {
     const { hostsPort } = await mountApp(hostsOf({ agents: { t1: agent('working') } }));
     act(() => {
       hostsPort.push(hostsOf({ agents: { t1: agent('working') }, number: '1', revision: 2 }));
       hostsPort.push(hostsOf({ agents: { t1: agent('blocked') }, number: '2', revision: 3 }));
     });
     await act(async () => {});
-    expect(noticeTitles()).toEqual([]);
+    expect(noticeTitles()).toEqual(['Blocked: build']);
     await push(hostsPort, hostsOf({ agents: { t1: agent('error') }, number: '2', revision: 4 }));
     expect(noticeTitles()).toEqual(['Error: build']);
   });
 
-  it('a notice already showing goes when a new connection arrives, even when the drop was never rendered', async () => {
+  it('a reconnect to the same core does not announce an agent that stayed blocked again', async () => {
+    const { hostsPort } = await mountApp(hostsOf({ agents: { t1: agent('working') } }));
+    await push(hostsPort, hostsOf({ agents: { t1: agent('blocked') }, revision: 2 }));
+    expect(noticeTitles()).toEqual(['Blocked: build']);
+    act(() => {
+      hostsPort.push(hostsOf({ agents: { t1: agent('blocked') }, number: '1', revision: 3 }));
+      hostsPort.push(hostsOf({ agents: { t1: agent('blocked') }, number: '2', revision: 4 }));
+    });
+    await act(async () => {});
+    expect(noticeTitles()).toEqual([]);
+  });
+
+  it("a notice goes when a new connection arrives, and a replacement core's blocked agent gets its own", async () => {
     const { hostsPort } = await mountApp(hostsOf({ agents: { t1: agent('working') } }));
     await push(hostsPort, hostsOf({ agents: { t1: agent('blocked') }, revision: 2 }));
     expect(noticeTitles()).toEqual(['Blocked: build']);
@@ -162,7 +189,8 @@ describe('App agent status', () => {
       hostsPort.push(snapshot([{ ...reused, connectionNumber: '2' as DecimalU64 }], '4'));
     });
     await act(async () => {});
-    expect(noticeTitles()).toEqual([]);
+    // The old core's notice is gone; the new core's t1 is another terminal, already blocked.
+    expect(noticeTitles()).toEqual(['Blocked: other']);
   });
 
   it('clicking a notice selects the space and makes the terminal active', async () => {

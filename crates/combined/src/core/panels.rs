@@ -258,7 +258,8 @@ pub fn parse_terminal_panel(panel: &str, bytes: &[u8]) -> Result<TerminalTemplat
         ),
     };
 
-    if root.contains_key("renderer") {
+    // A view panel has `renderer`, a plugin panel `plugin`: neither is a terminal panel.
+    if root.contains_key("renderer") || root.contains_key("plugin") {
         return Err(PanelSkip::NotTerminal);
     }
 
@@ -266,7 +267,13 @@ pub fn parse_terminal_panel(panel: &str, bytes: &[u8]) -> Result<TerminalTemplat
         .get("content")
         .and_then(Value::as_object)
         .ok_or_else(|| field("content", "must be an object"))?;
-    if content.get("type").and_then(Value::as_str) != Some("terminal") {
+    // A `content.type` naming another kind is another panel kind; a missing or non-string one
+    // is a broken panel, reported like any other field.
+    let kind = content
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| field("content.type", "must be a string"))?;
+    if kind != "terminal" {
         return Err(PanelSkip::NotTerminal);
     }
     let slot = content
@@ -355,6 +362,7 @@ pub fn template_spec(root: &SpaceId, template: &TerminalTemplate) -> SpawnSpec {
         labels: template.labels.clone(),
         cols: template.cols,
         rows: template.rows,
+        group: None,
     }
 }
 
@@ -367,6 +375,7 @@ pub fn shell_spec(root: &SpaceId) -> SpawnSpec {
         labels: BTreeMap::new(),
         cols: DEFAULT_COLS,
         rows: DEFAULT_ROWS,
+        group: None,
     }
 }
 

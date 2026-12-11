@@ -140,6 +140,8 @@ struct Pending {
     conn: ConnectionId,
     request: RequestId,
     space: SpaceId,
+    /// For a spawn, the group the new terminal joins (`SpawnSpec::group`).
+    group: Option<String>,
     step: Step,
 }
 
@@ -194,13 +196,17 @@ impl Spawns {
                 conn,
                 request,
                 space: space.clone(),
+                group: None,
                 step: Step::Listing,
             },
         );
         self.effects.push(SpawnEffect::ListPanels { ticket, space });
     }
 
-    /// `listed` is whether the host lists `space`.
+    /// `listed` is whether the host lists `space`, and `group` the group a terminal started in
+    /// it joins (`TerminalList::space_group`): the new terminal's spec carries it when the
+    /// terminal starts at the space root, as the shell and a template with no `cwd` do. A
+    /// template whose `cwd` names a subfolder starts in no group.
     pub fn spawn_terminal(
         &mut self,
         conn: ConnectionId,
@@ -208,6 +214,7 @@ impl Spawns {
         space: SpaceId,
         source: SpawnSource,
         listed: bool,
+        group: Option<String>,
     ) {
         let panel = match &source {
             SpawnSource::Shell => None,
@@ -224,6 +231,7 @@ impl Spawns {
             conn,
             request,
             space: space.clone(),
+            group,
             step,
         };
         let effect = match &pending.step {
@@ -235,7 +243,10 @@ impl Spawns {
             _ => match self.dirs.check_dir(&space, "") {
                 Ok(()) => Some(SpawnEffect::Spawn {
                     ticket,
-                    spec: shell_spec(&space),
+                    spec: SpawnSpec {
+                        group: pending.group.clone(),
+                        ..shell_spec(&space)
+                    },
                 }),
                 Err(refusal) => {
                     self.tickets.insert(ticket, pending);
@@ -340,6 +351,7 @@ impl Spawns {
         };
         let step = std::mem::replace(&mut pending.step, Step::Spawning);
         let (request, space) = (pending.request, pending.space.clone());
+        let group = pending.group.clone();
         match step {
             Step::ReadingList {
                 panels,
@@ -354,6 +366,9 @@ impl Spawns {
                         .unwrap_or_else(|| PanelRead::Failed("not read".to_owned()));
                     match self.template_of(&space, &panel, read) {
                         Ok((template, hash)) => templates.push(template_info(&template, &hash)),
+                        // A panel of another kind (view, plugin) never was a template: it isn't
+                        // listed as skipped, which is for templates that failed.
+                        Err(PanelSkip::NotTerminal) => {}
                         Err(skip) => {
                             skipped.insert(panel, clip_reason(&skip));
                         }
@@ -386,7 +401,15 @@ impl Spawns {
                 // The bytes have the hash the client was shown: the spec comes from them alone.
                 match self.template_of(&space, &panel, read) {
                     Ok((template, _)) => {
-                        let spec = template_spec(&space, &template);
+                        // Only a template that starts at the space root joins the space's group.
+                        // A subfolder may be another repository, so another space: one more
+                        // grouped terminal voting for it could move the whole group there. The
+                        // `cwd` is normalised, so the root is `""`.
+                        let group = group.filter(|_| template.cwd.is_empty());
+                        let spec = SpawnSpec {
+                            group,
+                            ..template_spec(&space, &template)
+                        };
                         self.effects.push(SpawnEffect::Spawn { ticket, spec });
                     }
                     Err(PanelSkip::Cwd { cwd, refusal }) => {
