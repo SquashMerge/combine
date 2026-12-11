@@ -242,10 +242,21 @@ describe('dataView', () => {
       announce: { ...cached.announce, mark: 'failed' },
     })).state).toBe('last-run-failed');
 
-    const interval = pluginEntry('5');
-    const current = drawn(['5']);
     const finished = NOW - 5_000;
-    expect(view(current, interval, finished + 89_999).state).toBe('current');
+    const current = drawn(['5', {
+      announce: { targetGeneration: '1' as DecimalU64, freshPublication: true },
+    }]);
+    // Both announcements retain the original draw under a newer target generation.
+    const refreshing = {
+      announce: { targetGeneration: '2' as DecimalU64, freshPublication: false },
+    };
+    const interval = pluginEntry('5', refreshing);
+    const withinGrace = view(current, interval, finished + 89_999);
+    expect([withinGrace.state, withinGrace.word]).toEqual(['current', 'Current']);
+    const changed = view(current, pluginEntry('5', {
+      announce: { ...refreshing.announce, mark: 'stale' },
+    }), finished + 60_000);
+    expect([changed.state, changed.word]).toEqual(['stale', 'Stale']);
     expect(view(current, interval, finished + 90_000).state).toBe('stale');
   });
 

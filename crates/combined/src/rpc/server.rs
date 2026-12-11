@@ -4884,7 +4884,7 @@ mod tests {
                 trust.install(Scope::Host, &[
                     ("plugin.json", r#"{"version":1,"name":"focus","release":"1.0.0","kinds":["issue","wrong","detail"],"panels":{
                         "issues":{"title":"Issues","kind":"focus@1/issue","loader":"l.js"},
-                        "detail":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/issue"],"loader":"l.js"},
+                        "detail":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/issue"],"loader":"l.js","refresh":{"interval_secs":60}},
                         "wrong":{"title":"Wrong","kind":"focus@1/wrong","loader":"l.js"},
                         "log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#),
                     ("l.js", "export default function load() { return []; }"),
@@ -5524,6 +5524,87 @@ mod tests {
                 );
                 rig.drain_panels().await;
             }
+        }
+
+        #[tokio::test]
+        async fn panels_mark_a_selection_change_stale_but_leave_interval_aging_to_the_app() {
+            use combine_protocol::{ResultMark, SelectionReason};
+
+            let mut rig = Rig::new().await;
+            rig.ready();
+            let conn = rig.connect();
+            rig.watch(conn, 1);
+            rig.approve();
+            rig.orders();
+            rig.select(conn, "7", SelectionReason::Gesture);
+            rig.server.release_selection_changes();
+            let first = rig.orders().pop().unwrap();
+            assert_eq!(first.panel, "detail");
+            rig.complete(&first);
+
+            let announcement = |rig: &Rig, now| {
+                let (panels, loading) = panels_body(
+                    &rig.server.panels,
+                    &rig.server.scheduler,
+                    &rig.space,
+                    conn,
+                    now,
+                );
+                assert!(!loading && panels.error.is_none());
+                panels
+                    .panels
+                    .into_iter()
+                    .find(|panel| panel.id == "detail")
+                    .unwrap()
+                    .plugin
+                    .unwrap()
+                    .announcement
+                    .unwrap()
+            };
+            let published = announcement(&rig, rig.server.clock.now());
+            assert_eq!(published.mark, ResultMark::Current);
+            assert!(published.fresh_publication);
+
+            let due = rig.server.scheduler.next_deadline().unwrap();
+            rig.server.scheduler.tick(due);
+            let interval_run = rig.orders().pop().unwrap();
+            assert_eq!(interval_run.panel, "detail");
+            assert_eq!(interval_run.s2.selection, first.s2.selection);
+            let interval = announcement(&rig, due);
+            assert_eq!(interval.result_id, published.result_id);
+            assert_eq!(interval.target_generation, Some(interval_run.generation));
+            assert_ne!(interval.target_generation, Some(interval.generation));
+            assert!(!interval.fresh_publication);
+            assert_eq!(interval.mark, ResultMark::Current);
+            let status = rig
+                .server
+                .scheduler
+                .client_view(&rig.space, "detail", conn, due);
+            assert_eq!(
+                status.status().unwrap().last_good.as_ref().unwrap().mark,
+                crate::core::LastGoodMark::Stale,
+                "MCP still reports the in-progress refresh as stale"
+            );
+
+            rig.select(conn, "8", SelectionReason::Gesture);
+            rig.server.release_selection_changes();
+            let selected = announcement(&rig, due);
+            assert_eq!(selected.result_id, published.result_id);
+            assert_ne!(selected.target_generation, interval.target_generation);
+            assert_eq!(selected.mark, ResultMark::Stale);
+
+            // Keep a permit available for the newly selected run, then publish it.
+            rig.complete(&interval_run);
+            let changed = rig.orders().pop().unwrap();
+            assert_eq!(
+                changed.s2.selection.as_ref().unwrap().state["selected_issue"]["id"],
+                "8"
+            );
+            rig.complete(&changed);
+            let refreshed = announcement(&rig, due);
+            assert_ne!(refreshed.result_id, published.result_id);
+            assert_eq!(refreshed.mark, ResultMark::Current);
+            assert!(refreshed.fresh_publication);
         }
 
         #[tokio::test]

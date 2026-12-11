@@ -978,6 +978,8 @@ struct TargetState {
     fallback: bool,
     /// A live view holds an ID, not a second owner of the retained text.
     drawn: Option<u64>,
+    /// The draw predates a selection change or was attached from the cache.
+    drawn_selection_stale: bool,
     fresh_result: Option<u64>,
 }
 
@@ -1913,6 +1915,7 @@ impl Scheduler {
         {
             if let Some(target) = self.target_mut(key) {
                 target.drawn = Some(id);
+                target.drawn_selection_stale = true;
                 target.fresh_result = None;
             }
         }
@@ -2332,6 +2335,9 @@ impl Scheduler {
             .selection
             .as_ref()
             .is_some_and(|previous| !previous.state.is_empty());
+        if target.drawn.is_some() && target.selection.as_ref() != Some(context) {
+            target.drawn_selection_stale = true;
+        }
         target.selection = Some(context.clone());
         if input.is_none() {
             let clear = !emptied && context.state.is_empty() && had_values;
@@ -3402,14 +3408,23 @@ impl Scheduler {
                             None => PanelState::Validating,
                         };
                     }
-                    if let Some((good, mark)) = result_id
+                    if let Some((good, last_good)) = result_id
                         .and_then(|result| self.selection.cache.get_by_id(space, id, result))
                         .zip(status.last_good.as_ref())
                     {
                         let target = panel.clients.get(&connection);
+                        // MCP reports that a run is due or in progress. The wire leaves aging
+                        // to the app and only marks selection changes and cache reuse stale.
+                        let mark = if last_good.mark == LastGoodMark::Failed {
+                            LastGoodMark::Failed
+                        } else if target.is_some_and(|target| target.drawn_selection_stale) {
+                            LastGoodMark::Stale
+                        } else {
+                            LastGoodMark::Current
+                        };
                         announced.result = Some(announced_good(
                             &good.value,
-                            mark.mark,
+                            mark,
                             Some(status.generation),
                             target.is_some_and(|target| {
                                 !target.fallback
@@ -4494,6 +4509,7 @@ impl Scheduler {
             if matches!(slot.key.audience, Audience::Client(_)) {
                 if let Some(target) = self.target_mut(&slot.key) {
                     target.drawn = Some(id);
+                    target.drawn_selection_stale = false;
                 }
             }
             prepared
