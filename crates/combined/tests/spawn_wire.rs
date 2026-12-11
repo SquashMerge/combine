@@ -15,11 +15,13 @@ use std::time::Duration;
 use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorCode, ListTemplates, RequestId, SpawnSource, WatchTerminals,
 };
+use combine_protocol::{Spawned, TermId};
 use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{PANELS_DIR, PANEL_MAX_BYTES};
-use combined::model::SpawnSpec;
+use combined::model::{SpawnSpec, TermGroup, GROUP_KEY_MAX_BYTES};
+use combined::ports::TerminalBackend;
 use combined::testing::{FakeCall, FakeControl};
-use daemon_support::{make_fifo, release_fifo, work_dir};
+use daemon_support::{make_fifo, release_fifo, work_dir, WireClient};
 use serde_json::json;
 use spawn_support::*;
 
@@ -97,6 +99,7 @@ fn spawn_shell_starts_in_project_root() {
             labels: BTreeMap::new(),
             cols: 80,
             rows: 24,
+            group: None,
         }
     );
 }
@@ -153,6 +156,7 @@ fn spawn_template_runs_file_argv_env_labels_and_size() {
             labels: map(&[("role", "agent")]),
             cols: 100,
             rows: 30,
+            group: None,
         }
     );
     assert!(!spawned.terminal.0.is_empty());
@@ -552,4 +556,172 @@ fn fifo_panel_file_is_skipped_without_blocking_the_daemon() {
         error.message
     );
     assert_eq!(spawn_attempts(&rig.control), before);
+}
+
+/// A terminal manager's group, as the herdr-core adapter reads `herdr.space` and `where`.
+fn herdr_group(key: &str, space: &str, tab: &str) -> TermGroup {
+    TermGroup {
+        key: key.to_string(),
+        space_name: Some(space.to_string()),
+        tab_name: Some(tab.to_string()),
+    }
+}
+
+/// Waits for a `terminals` push in which the rig's space is called `name` and holds `count`
+/// terminals, and returns them.
+fn await_space(client: &mut WireClient, rig: &Rig, name: &str, count: usize) -> Vec<TermId> {
+    let mut last = watch_terminals(client, 99);
+    loop {
+        if let Some(space) = last.spaces.iter().find(|space| space.id == rig.name()) {
+            if space.name == name && space.terminals.len() == count {
+                return space.terminals.clone();
+            }
+        }
+        last = loop {
+            match client.recv() {
+                DaemonMessage::Terminals(push) => break push,
+                DaemonMessage::Panels(_) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+    }
+}
+
+/// The ID of the terminal the rig seeded in the project.
+fn seeded(rig: &Rig) -> TermId {
+    let mut client = rig.client();
+    watch_terminals(&mut client, 1).terminals[0].id.clone()
+}
+
+/// Waits for the `spawned` answer to `request` and for a `terminals` push that lists the new
+/// terminal in the rig's space, in either order, and returns the answer.
+fn spawned_and_listed(client: &WireClient, rig: &Rig, request: u64) -> Spawned {
+    let mut spawned: Option<Spawned> = None;
+    let mut listed: Vec<TermId> = Vec::new();
+    loop {
+        if let Some(reply) = &spawned {
+            if listed.contains(&reply.terminal) {
+                return spawned.unwrap();
+            }
+        }
+        match client.recv() {
+            DaemonMessage::Spawned(reply) => {
+                assert_eq!(reply.request, RequestId(request));
+                spawned = Some(reply);
+            }
+            DaemonMessage::Terminals(push) => {
+                let space = push.spaces.iter().find(|space| space.id == rig.name());
+                listed = space
+                    .map(|space| space.terminals.clone())
+                    .unwrap_or_default();
+            }
+            DaemonMessage::Panels(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+/// Add terminal in a space herdr manages starts the terminal in that herdr space, with the
+/// shell and with a template alike, and it is listed in the same Combine space at once.
+#[test]
+fn spawn_into_a_herdr_space_joins_its_group() {
+    let (rig, store) = Rig::in_memory();
+    let first = seeded(&rig);
+    rig.control
+        .set_group(&first, Some(herdr_group("sp1", "app", "main")));
+    let mut client = rig.client();
+    await_space(&mut client, &rig, "app", 1);
+
+    rig.spawn(&mut client, 2, SpawnSource::Shell);
+    let spawned = spawned_and_listed(&client, &rig, 2);
+    assert_eq!(spawned.space, rig.name());
+    let specs = rig.control.spawn_specs();
+    assert_eq!(
+        specs[1],
+        SpawnSpec {
+            argv: Vec::new(),
+            cwd: rig.name(),
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            group: Some("sp1".to_string()),
+        }
+    );
+
+    let bytes = panel_json_of(json!({
+        "version": 1,
+        "content": {
+            "type": "terminal",
+            "slot": "main",
+            "template": { "argv": ["claude"], "labels": { "name": "Agent" } }
+        }
+    }));
+    write_panel_memory(&store, &rig.space, "agent", &bytes);
+    rig.spawn_template(&mut client, 3, "agent", &hash_hex(&bytes));
+    let spawned = spawned_and_listed(&client, &rig, 3);
+    assert_eq!(spawned.space, rig.name());
+    let spec = rig.control.spawn_specs().pop().unwrap();
+    assert_eq!(spec.group.as_deref(), Some("sp1"));
+    assert_eq!(spec.labels, map(&[("name", "Agent")]));
+}
+
+/// A Combine space of several herdr spaces spawns into the one that names it, not merely the
+/// first in list order.
+#[test]
+fn spawn_into_a_space_of_several_groups_joins_the_naming_one() {
+    let (rig, _store) = Rig::in_memory();
+    let first = seeded(&rig);
+    // The first terminal's group names no space; the second's does.
+    rig.control.set_group(
+        &first,
+        Some(TermGroup {
+            key: "sp2".to_string(),
+            space_name: None,
+            tab_name: None,
+        }),
+    );
+    let second = futures::executor::block_on(TerminalBackend::spawn(
+        &*rig.backend,
+        SpawnSpec {
+            argv: vec!["sh".to_string()],
+            cwd: rig.name(),
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            group: None,
+        },
+    ))
+    .unwrap();
+    rig.control
+        .set_group(&second, Some(herdr_group("sp1", "app", "two")));
+    let mut client = rig.client();
+    assert_eq!(await_space(&mut client, &rig, "app", 2), [first, second]);
+
+    rig.spawn(&mut client, 2, SpawnSource::Shell);
+    expect_spawned(&client, 2);
+    let spec = rig.control.spawn_specs().pop().unwrap();
+    assert_eq!(spec.group.as_deref(), Some("sp1"));
+}
+
+/// Group keys are untrusted: a blank or over-long one never reaches a new terminal, which
+/// starts in no group, as in a folder space.
+#[test]
+fn an_unusable_group_key_is_never_copied_onto_a_new_terminal() {
+    let over = "s".repeat(GROUP_KEY_MAX_BYTES + 1);
+    for bad in [over.as_str(), " \t\u{7}"] {
+        let (rig, _store) = Rig::in_memory();
+        let first = seeded(&rig);
+        rig.control
+            .set_group(&first, Some(herdr_group(bad, "app", "main")));
+        let mut client = rig.client();
+        await_space(&mut client, &rig, "app", 1);
+
+        rig.spawn(&mut client, 2, SpawnSource::Shell);
+        expect_spawned(&client, 2);
+        let spec = rig.control.spawn_specs().pop().unwrap();
+        assert_eq!(spec.group, None, "key {bad:?}");
+        assert!(spec.labels.is_empty());
+    }
 }

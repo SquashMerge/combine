@@ -145,7 +145,7 @@ fn templates_of(message: DaemonMessage) -> combine_protocol::Templates {
 fn unknown_space_refused() {
     let (mut spawns, _) = setup();
     spawns.list_templates(CONN, req(1), space(), false);
-    spawns.spawn_terminal(CONN, req(2), space(), SpawnSource::Shell, false);
+    spawns.spawn_terminal(CONN, req(2), space(), SpawnSource::Shell, false, None);
     assert!(spawns.take_effects().is_empty());
     let replies = spawns.take_replies();
     assert_eq!(replies.len(), 2);
@@ -161,7 +161,7 @@ fn unknown_space_refused() {
 fn invalid_panel_id_refused() {
     let (mut spawns, _) = setup();
     for (n, id) in ["", "a/b", "..", ".x", "a\u{7}b"].into_iter().enumerate() {
-        spawns.spawn_terminal(CONN, req(n as u64), space(), template(id), true);
+        spawns.spawn_terminal(CONN, req(n as u64), space(), template(id), true, None);
         assert!(spawns.take_effects().is_empty(), "{id:?}");
         let (code, message, request) = error_of(&only_reply(&mut spawns));
         assert_eq!(code, ErrorCode::InvalidRequest, "{id:?}");
@@ -181,7 +181,7 @@ fn fifth_in_flight_refused() {
     }
     assert_eq!(spawns.take_effects().len(), MAX_SPAWN_IN_FLIGHT);
     spawns.list_templates(CONN, req(9), space(), true);
-    spawns.spawn_terminal(CONN, req(10), space(), SpawnSource::Shell, true);
+    spawns.spawn_terminal(CONN, req(10), space(), SpawnSource::Shell, true, None);
     assert!(spawns.take_effects().is_empty());
     let replies = spawns.take_replies();
     assert_eq!(replies.len(), 2);
@@ -205,7 +205,7 @@ fn fifth_in_flight_refused() {
 fn shell_with_missing_root_is_cwd_refused() {
     let (mut spawns, dirs) = setup();
     dirs.refuse("", DirRefusal::Missing);
-    spawns.spawn_terminal(CONN, req(1), space(), SpawnSource::Shell, true);
+    spawns.spawn_terminal(CONN, req(1), space(), SpawnSource::Shell, true, None);
     assert!(spawns.take_effects().is_empty());
     let (code, message, request) = error_of(&only_reply(&mut spawns));
     assert_eq!(code, ErrorCode::CwdRefused);
@@ -228,7 +228,7 @@ fn template_cwd_refused_by_dirs_emits_no_spawn() {
         let (mut spawns, dirs) = setup();
         dirs.refuse("sub", refusal);
         let source = template_for("dev", &panel_json("sub"));
-        spawns.spawn_terminal(CONN, req(1), space(), source, true);
+        spawns.spawn_terminal(CONN, req(1), space(), source, true, None);
         let ticket = ticket_of(&spawns.take_effects());
         spawns.apply_panels(ticket, vec![("dev".to_owned(), found(panel_json("sub")))]);
         assert!(spawns.take_effects().is_empty());
@@ -238,7 +238,7 @@ fn template_cwd_refused_by_dirs_emits_no_spawn() {
     }
     let (mut spawns, _) = setup();
     let source = template_for("dev", &panel_json("../x"));
-    spawns.spawn_terminal(CONN, req(1), space(), source, true);
+    spawns.spawn_terminal(CONN, req(1), space(), source, true, None);
     let ticket = ticket_of(&spawns.take_effects());
     spawns.apply_panels(ticket, vec![("dev".to_owned(), found(panel_json("../x")))]);
     assert!(spawns.take_effects().is_empty());
@@ -268,7 +268,7 @@ fn template_file_now_invalid_is_unknown_template() {
             PanelRead::Found { bytes, .. } => template_for("dev", bytes),
             _ => template("dev"),
         };
-        spawns.spawn_terminal(CONN, req(1), space(), source, true);
+        spawns.spawn_terminal(CONN, req(1), space(), source, true, None);
         let ticket = ticket_of(&spawns.take_effects());
         spawns.apply_panels(ticket, vec![("dev".to_owned(), read.clone())]);
         assert!(spawns.take_effects().is_empty(), "{read:?}");
@@ -284,7 +284,7 @@ fn template_file_now_invalid_is_unknown_template() {
 #[test]
 fn spawned_and_spawn_failed_replies() {
     let (mut spawns, _) = setup();
-    spawns.spawn_terminal(CONN, req(1), space(), SpawnSource::Shell, true);
+    spawns.spawn_terminal(CONN, req(1), space(), SpawnSource::Shell, true, None);
     let (ticket, spec) = spawn_effect(spawns.take_effects());
     assert!(spec.argv.is_empty());
     assert_eq!(spec.cwd, "/p");
@@ -309,7 +309,7 @@ fn spawned_and_spawn_failed_replies() {
     }
 
     let source = template_for("dev", &panel_json("sub"));
-    spawns.spawn_terminal(CONN, req(2), space(), source, true);
+    spawns.spawn_terminal(CONN, req(2), space(), source, true, None);
     let ticket = ticket_of(&spawns.take_effects());
     spawns.apply_panels(ticket, vec![("dev".to_owned(), found(panel_json("sub")))]);
     let (ticket, spec) = spawn_effect(spawns.take_effects());
@@ -328,9 +328,9 @@ fn spawned_and_spawn_failed_replies() {
 #[test]
 fn disconnect_orphans_ticket_and_never_spawns() {
     let (mut spawns, _) = setup();
-    spawns.spawn_terminal(CONN, req(1), space(), template("dev"), true);
+    spawns.spawn_terminal(CONN, req(1), space(), template("dev"), true, None);
     let read = ticket_of(&spawns.take_effects());
-    spawns.spawn_terminal(CONN, req(2), space(), SpawnSource::Shell, true);
+    spawns.spawn_terminal(CONN, req(2), space(), SpawnSource::Shell, true, None);
     let (running, _) = spawn_effect(spawns.take_effects());
     spawns.list_templates(CONN, req(3), space(), true);
     let listing = ticket_of(&spawns.take_effects());
@@ -349,7 +349,7 @@ fn disconnect_orphans_ticket_and_never_spawns() {
     assert!(spawns.take_replies().is_empty());
 
     // A queued effect of an orphaned ticket is dropped too.
-    spawns.spawn_terminal(CONN, req(4), space(), SpawnSource::Shell, true);
+    spawns.spawn_terminal(CONN, req(4), space(), SpawnSource::Shell, true, None);
     spawns.disconnect(CONN);
     assert!(spawns.take_effects().is_empty());
 
@@ -485,8 +485,8 @@ fn only_spawn_requests_emit_spawn_effects() {
     let (mut spawns, _) = setup();
     spawns.list_templates(CONN, req(1), space(), true);
     spawns.list_templates(CONN, req(2), space(), false);
-    spawns.spawn_terminal(CONN, req(3), space(), template(""), true);
-    spawns.spawn_terminal(CONN, req(4), space(), template("dev"), false);
+    spawns.spawn_terminal(CONN, req(3), space(), template(""), true, None);
+    spawns.spawn_terminal(CONN, req(4), space(), template("dev"), false, None);
     let effects = spawns.take_effects();
     assert!(effects
         .iter()
@@ -494,7 +494,7 @@ fn only_spawn_requests_emit_spawn_effects() {
     assert_eq!(effects.len(), 1);
     assert!(spawns.take_effects().is_empty());
 
-    spawns.spawn_terminal(CONN, req(5), space(), SpawnSource::Shell, true);
+    spawns.spawn_terminal(CONN, req(5), space(), SpawnSource::Shell, true, None);
     assert!(matches!(
         spawns.take_effects().as_slice(),
         [SpawnEffect::Spawn { .. }]
@@ -538,7 +538,14 @@ fn changed_template_is_refused_and_never_spawned() {
     .to_string()
     .into_bytes();
     let (mut spawns, _) = setup();
-    spawns.spawn_terminal(CONN, req(1), space(), template_for("dev", &shown), true);
+    spawns.spawn_terminal(
+        CONN,
+        req(1),
+        space(),
+        template_for("dev", &shown),
+        true,
+        None,
+    );
     let ticket = ticket_of(&spawns.take_effects());
     spawns.apply_panels(ticket, vec![("dev".to_owned(), found(now.clone()))]);
     assert!(spawns.take_effects().is_empty());
@@ -552,7 +559,14 @@ fn changed_template_is_refused_and_never_spawned() {
 
     // The store's hash is what counts: bytes that match the request under a different
     // reported hash are refused too.
-    spawns.spawn_terminal(CONN, req(2), space(), template_for("dev", &shown), true);
+    spawns.spawn_terminal(
+        CONN,
+        req(2),
+        space(),
+        template_for("dev", &shown),
+        true,
+        None,
+    );
     let ticket = ticket_of(&spawns.take_effects());
     let read = PanelRead::Found {
         bytes: shown.clone(),
@@ -566,7 +580,7 @@ fn changed_template_is_refused_and_never_spawned() {
     );
 
     // Choosing again with the new listing's hash runs the new definition.
-    spawns.spawn_terminal(CONN, req(3), space(), template_for("dev", &now), true);
+    spawns.spawn_terminal(CONN, req(3), space(), template_for("dev", &now), true, None);
     let ticket = ticket_of(&spawns.take_effects());
     spawns.apply_panels(ticket, vec![("dev".to_owned(), found(now))]);
     let (_, spec) = spawn_effect(spawns.take_effects());
@@ -609,7 +623,14 @@ fn a_fallback_template_is_still_a_template() {
     assert_eq!(templates.skipped.len(), 1);
     assert_eq!(templates.skipped[0].panel, "big");
 
-    spawns.spawn_terminal(CONN, req(2), space(), template_for("dev", &shown), true);
+    spawns.spawn_terminal(
+        CONN,
+        req(2),
+        space(),
+        template_for("dev", &shown),
+        true,
+        None,
+    );
     let ticket = ticket_of(&spawns.take_effects());
     spawns.apply_panels(ticket, vec![("dev".to_owned(), fallback_found(shown))]);
     let (_, spec) = spawn_effect(spawns.take_effects());
@@ -647,7 +668,14 @@ fn a_fallback_template_that_changed_after_listing_is_refused_and_never_spawned()
     assert_eq!(templates.templates.len(), 1);
     assert_eq!(templates.templates[0].hash, hash_of(&shown).to_hex());
 
-    spawns.spawn_terminal(CONN, req(2), space(), template_for("dev", &shown), true);
+    spawns.spawn_terminal(
+        CONN,
+        req(2),
+        space(),
+        template_for("dev", &shown),
+        true,
+        None,
+    );
     let ticket = ticket_of(&spawns.take_effects());
     spawns.apply_panels(
         ticket,
@@ -663,7 +691,14 @@ fn a_fallback_template_that_changed_after_listing_is_refused_and_never_spawned()
     assert_eq!(request, Some(req(2)));
 
     // The store's hash is what counts.
-    spawns.spawn_terminal(CONN, req(3), space(), template_for("dev", &shown), true);
+    spawns.spawn_terminal(
+        CONN,
+        req(3),
+        space(),
+        template_for("dev", &shown),
+        true,
+        None,
+    );
     let ticket = ticket_of(&spawns.take_effects());
     let read = PanelRead::FallbackFound {
         bytes: shown.clone(),
@@ -677,7 +712,7 @@ fn a_fallback_template_that_changed_after_listing_is_refused_and_never_spawned()
     );
 
     // Choosing again with the new hash runs the new definition.
-    spawns.spawn_terminal(CONN, req(4), space(), template_for("dev", &now), true);
+    spawns.spawn_terminal(CONN, req(4), space(), template_for("dev", &now), true, None);
     let ticket = ticket_of(&spawns.take_effects());
     spawns.apply_panels(ticket, vec![("dev".to_owned(), fallback_found(now))]);
     let (_, spec) = spawn_effect(spawns.take_effects());
@@ -695,6 +730,7 @@ fn a_ticket_is_live_until_it_is_answered_or_its_connection_goes() {
         space(),
         template_for("dev", &panel_json("")),
         true,
+        None,
     );
     let read = ticket_of(&spawns.take_effects());
     assert!(spawns.is_live(read));
@@ -710,4 +746,59 @@ fn a_ticket_is_live_until_it_is_answered_or_its_connection_goes() {
     assert!(spawns.is_live(listing));
     spawns.disconnect(CONN);
     assert!(!spawns.is_live(listing));
+}
+
+/// The group the caller names goes onto the spec, for the shell and for a template alike, and
+/// the spec is otherwise what it was: the shell's and the template's own labels are kept. With
+/// no group the spec names none.
+#[test]
+fn a_spawn_carries_the_space_group_whatever_its_source() {
+    let (mut spawns, _) = setup();
+    let group = Some("sp1".to_owned());
+
+    spawns.spawn_terminal(
+        CONN,
+        req(1),
+        space(),
+        SpawnSource::Shell,
+        true,
+        group.clone(),
+    );
+    let (_, spec) = spawn_effect(spawns.take_effects());
+    assert_eq!(spec.group, group);
+    assert!(spec.argv.is_empty());
+    assert_eq!(spec.cwd, "/p");
+    assert!(spec.labels.is_empty());
+
+    let bytes = json!({
+        "version": 1,
+        "content": {
+            "type": "terminal",
+            "slot": "main",
+            "template": { "argv": ["claude"], "labels": { "name": "Dev" } }
+        }
+    })
+    .to_string()
+    .into_bytes();
+    let source = template_for("dev", &bytes);
+    spawns.spawn_terminal(CONN, req(2), space(), source, true, group.clone());
+    let ticket = ticket_of(&spawns.take_effects());
+    spawns.apply_panels(ticket, vec![("dev".to_owned(), found(bytes.clone()))]);
+    let (_, spec) = spawn_effect(spawns.take_effects());
+    assert_eq!(spec.group, group);
+    assert_eq!(spec.argv, ["claude"]);
+    assert_eq!(
+        spec.labels,
+        BTreeMap::from([("name".to_owned(), "Dev".to_owned())])
+    );
+
+    spawns.spawn_terminal(CONN, req(3), space(), SpawnSource::Shell, true, None);
+    let (_, spec) = spawn_effect(spawns.take_effects());
+    assert_eq!(spec.group, None);
+    let source = template_for("dev", &bytes);
+    spawns.spawn_terminal(CONN, req(4), space(), source, true, None);
+    let ticket = ticket_of(&spawns.take_effects());
+    spawns.apply_panels(ticket, vec![("dev".to_owned(), found(bytes.clone()))]);
+    let (_, spec) = spawn_effect(spawns.take_effects());
+    assert_eq!(spec.group, None);
 }

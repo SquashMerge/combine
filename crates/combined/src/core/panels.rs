@@ -355,6 +355,7 @@ pub fn template_spec(root: &SpaceId, template: &TerminalTemplate) -> SpawnSpec {
         labels: template.labels.clone(),
         cols: template.cols,
         rows: template.rows,
+        group: None,
     }
 }
 
@@ -367,6 +368,7 @@ pub fn shell_spec(root: &SpaceId) -> SpawnSpec {
         labels: BTreeMap::new(),
         cols: DEFAULT_COLS,
         rows: DEFAULT_ROWS,
+        group: None,
     }
 }
 

@@ -40,6 +40,7 @@ fn spawn_in(backend: &Arc<FakeBackend>, cwd: &str) -> TermId {
         labels: BTreeMap::new(),
         cols: 80,
         rows: 24,
+        group: None,
     };
     futures::executor::block_on(TerminalBackend::spawn(&**backend, spec)).unwrap()
 }

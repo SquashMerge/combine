@@ -79,6 +79,7 @@ impl Daemon {
             labels: Default::default(),
             cols: 80,
             rows: 24,
+            group: None,
         };
         let term = futures::executor::block_on(TerminalBackend::spawn(&*backend, spec))
             .expect("seed a terminal");

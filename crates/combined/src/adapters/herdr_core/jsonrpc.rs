@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::PREFIX;
-use crate::model::{SpawnSpec, TermGroup, TermInfo, TermState};
+use crate::model::{SpawnSpec, TermGroup, TermInfo, TermState, GROUP_KEY_MAX_BYTES};
 use crate::ports::{AttachEvent, BackendError};
 
 /// The protocol generation this client speaks.
@@ -230,7 +230,7 @@ pub(super) const WHERE_LABEL: &str = "where";
 /// What splits `where`'s space part from its tab part: its first occurrence only.
 const WHERE_SEPARATOR: &str = " / ";
 /// The longest `herdr.space` or `where` label read; a longer one counts as absent.
-pub(super) const GROUP_LABEL_MAX_BYTES: usize = 1024;
+pub(super) const GROUP_LABEL_MAX_BYTES: usize = GROUP_KEY_MAX_BYTES;
 
 /// The herdr space a terminal is in, from the herdr app's labels: its `herdr.space` key and
 /// `where`'s space and tab parts, as written. `None` without a `herdr.space` that is at most
@@ -242,8 +242,7 @@ pub(super) fn group_of(labels: &BTreeMap<String, String>) -> Option<TermGroup> {
             .get(key)
             .filter(|value| value.len() <= GROUP_LABEL_MAX_BYTES)
     };
-    let key = label(HERDR_SPACE_LABEL)
-        .filter(|key| key.chars().any(|c| !c.is_whitespace() && !c.is_control()))?;
+    let key = label(HERDR_SPACE_LABEL).filter(|key| TermGroup::usable_key(key))?;
     let (space_name, tab_name) =
         match label(WHERE_LABEL).and_then(|w| w.split_once(WHERE_SEPARATOR)) {
             Some((space, tab)) => (Some(space.to_string()), Some(tab.to_string())),
@@ -357,10 +356,29 @@ pub(super) fn run_params(spec: &SpawnSpec) -> Value {
         "argv": spec.argv,
         "cwd": spec.cwd,
         "env": spec.env,
-        "labels": spec.labels,
+        "labels": run_labels(spec),
         "size": {"cols": spec.cols, "rows": spec.rows},
         "no_parent": true,
     })
+}
+
+/// The labels a new terminal starts with: the spec's own, and for a spec with a usable group,
+/// `herdr.space` set to its key. The herdr app shows a terminal carrying `herdr.space` as a
+/// new tab of that herdr space, and the label makes it the group's again when it's listed. A
+/// `herdr.space` the spec already has (from a template's own `labels`) is kept as written, and
+/// no `herdr.tab` is written: herdr picks the tab.
+fn run_labels(spec: &SpawnSpec) -> BTreeMap<String, String> {
+    let mut labels = spec.labels.clone();
+    if let Some(key) = spec
+        .group
+        .as_deref()
+        .filter(|key| TermGroup::usable_key(key))
+    {
+        labels
+            .entry(HERDR_SPACE_LABEL.to_string())
+            .or_insert_with(|| key.to_string());
+    }
+    labels
 }
 
 /// The address `terminal.run` started.
@@ -684,6 +702,7 @@ mod tests {
             labels: BTreeMap::new(),
             cols: 100,
             rows: 30,
+            group: None,
         };
         let params = run_params(&spec);
         assert!(params.get("on").is_none());
@@ -691,6 +710,58 @@ mod tests {
         assert_eq!(params["size"], json!({"cols": 100, "rows": 30}));
         assert!(run_result(&json!({"address": "work/t1"})).is_err());
         assert_eq!(run_result(&json!({"address": "t1"})), Ok("t1".to_string()));
+    }
+
+    /// A spec's group goes to `terminal.run` as `herdr.space`, beside the spec's own labels, so
+    /// the herdr app shows the new terminal as a tab of that space; no `herdr.tab` is written,
+    /// and the spec's `keep` stays herdr-core's default. A `herdr.space` the spec already
+    /// carries is kept as written. A key that isn't usable, and no group, write no label. The
+    /// label reads back as the same group.
+    #[test]
+    fn run_params_write_the_group_as_herdr_space() {
+        let spec = |labels: &[(&str, &str)], group: Option<String>| SpawnSpec {
+            argv: vec!["claude".to_string()],
+            cwd: "/work/app".to_string(),
+            env: BTreeMap::new(),
+            labels: labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            cols: 80,
+            rows: 24,
+            group,
+        };
+
+        let params = run_params(&spec(&[("name", "Dev")], Some("sp1".to_string())));
+        assert_eq!(
+            params["labels"],
+            json!({"name": "Dev", "herdr.space": "sp1"})
+        );
+        assert!(params.get("keep").is_none());
+        let written: BTreeMap<String, String> =
+            serde_json::from_value(params["labels"].clone()).unwrap();
+        assert_eq!(group_of(&written).map(|g| g.key), Some("sp1".to_string()));
+
+        let params = run_params(&spec(&[("herdr.space", "own")], Some("sp1".to_string())));
+        assert_eq!(params["labels"], json!({"herdr.space": "own"}));
+
+        assert_eq!(
+            run_params(&spec(&[("name", "Dev")], None))["labels"],
+            json!({"name": "Dev"})
+        );
+        let over = "s".repeat(GROUP_LABEL_MAX_BYTES + 1);
+        for bad in [over, " \t\u{7}".to_string(), String::new()] {
+            assert_eq!(
+                run_params(&spec(&[], Some(bad.clone())))["labels"],
+                json!({}),
+                "key {bad:?}"
+            );
+        }
+        let at_bound = "s".repeat(GROUP_LABEL_MAX_BYTES);
+        assert_eq!(
+            run_params(&spec(&[], Some(at_bound.clone())))["labels"],
+            json!({"herdr.space": at_bound})
+        );
     }
 
     #[test]

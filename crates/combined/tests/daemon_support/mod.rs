@@ -400,6 +400,7 @@ pub fn seed_project_terminal(backend: &Arc<FakeBackend>, scratch: &ShortTempDir)
         labels: BTreeMap::new(),
         cols: 80,
         rows: 24,
+        group: None,
     };
     futures::executor::block_on(TerminalBackend::spawn(&**backend, spec)).unwrap();
 }
