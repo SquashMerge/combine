@@ -204,8 +204,9 @@ impl Spawns {
     }
 
     /// `listed` is whether the host lists `space`, and `group` the group a terminal started in
-    /// it joins (`TerminalList::space_group`): the new terminal's spec carries it, whatever the
-    /// source.
+    /// it joins (`TerminalList::space_group`): the new terminal's spec carries it when the
+    /// terminal starts at the space root, as the shell and a template with no `cwd` do. A
+    /// template whose `cwd` names a subfolder starts in no group.
     pub fn spawn_terminal(
         &mut self,
         conn: ConnectionId,
@@ -397,6 +398,11 @@ impl Spawns {
                 // The bytes have the hash the client was shown: the spec comes from them alone.
                 match self.template_of(&space, &panel, read) {
                     Ok((template, _)) => {
+                        // Only a template that starts at the space root joins the space's group.
+                        // A subfolder may be another repository, so another space: one more
+                        // grouped terminal voting for it could move the whole group there. The
+                        // `cwd` is normalised, so the root is `""`.
+                        let group = group.filter(|_| template.cwd.is_empty());
                         let spec = SpawnSpec {
                             group,
                             ..template_spec(&space, &template)

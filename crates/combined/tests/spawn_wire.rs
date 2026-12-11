@@ -725,3 +725,144 @@ fn an_unusable_group_key_is_never_copied_onto_a_new_terminal() {
         assert!(spec.labels.is_empty());
     }
 }
+
+/// The `terminals` push's spaces as `(id, terminals)`, sorted by ID.
+fn spaces_of(push: &combine_protocol::Terminals) -> Vec<(String, Vec<TermId>)> {
+    let mut spaces: Vec<(String, Vec<TermId>)> = push
+        .spaces
+        .iter()
+        .map(|space| (space.id.clone(), space.terminals.clone()))
+        .collect();
+    spaces.sort_by(|a, b| a.0.cmp(&b.0));
+    spaces
+}
+
+/// Waits until a `terminals` push lists exactly `want` (sorted by space ID), skipping other
+/// pushes and `panels` frames.
+fn await_spaces(client: &WireClient, want: &[(String, Vec<TermId>)]) {
+    loop {
+        match client.recv() {
+            DaemonMessage::Terminals(push) if spaces_of(&push) == want => return,
+            DaemonMessage::Terminals(_) | DaemonMessage::Panels(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+/// Waits for the `spawned` answer to `request` and for a `terminals` push that lists exactly
+/// `want(new terminal)`, in either order, and returns the answer.
+fn spawned_and_spaces(
+    client: &WireClient,
+    request: u64,
+    want: impl Fn(&TermId) -> Vec<(String, Vec<TermId>)>,
+) -> Spawned {
+    let mut spawned: Option<Spawned> = None;
+    let mut last: Vec<(String, Vec<TermId>)> = Vec::new();
+    loop {
+        if let Some(reply) = &spawned {
+            if last == want(&reply.terminal) {
+                return spawned.unwrap();
+            }
+        }
+        match client.recv() {
+            DaemonMessage::Spawned(reply) => {
+                assert_eq!(reply.request, RequestId(request));
+                spawned = Some(reply);
+            }
+            DaemonMessage::Terminals(push) => last = spaces_of(&push),
+            DaemonMessage::Panels(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+/// A template whose `cwd` names a subfolder starts in no group, so it never votes for where the
+/// space's group lives. Here the group has one tab at the root and one in a nested repository,
+/// and the root wins the tie; a new grouped terminal in the nested repository would win it there
+/// and move every tab of the group out of the space. The new terminal is in its own folder space,
+/// with only its template's labels, and the existing tabs stay where they were.
+#[test]
+fn a_subfolder_template_starts_in_no_group_and_moves_no_tabs() {
+    let (rig, store) = Rig::in_memory();
+    let nested = format!("{}/nested", rig.name());
+    fs::create_dir_all(work_dir(&rig.scratch).join("nested/.git")).unwrap();
+    let first = seeded(&rig);
+    rig.control
+        .set_group(&first, Some(herdr_group("sp1", "app", "main")));
+    let second = futures::executor::block_on(TerminalBackend::spawn(
+        &*rig.backend,
+        SpawnSpec {
+            argv: vec!["sh".to_string()],
+            cwd: nested.clone(),
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            group: None,
+        },
+    ))
+    .unwrap();
+    rig.control
+        .set_group(&second, Some(herdr_group("sp1", "app", "nested")));
+    let mut client = rig.client();
+    assert_eq!(
+        await_space(&mut client, &rig, "app", 2),
+        [first.clone(), second.clone()]
+    );
+
+    let bytes = panel_json_of(json!({
+        "version": 1,
+        "content": {
+            "type": "terminal",
+            "slot": "main",
+            "template": { "argv": ["claude"], "cwd": "nested", "labels": { "name": "Agent" } }
+        }
+    }));
+    write_panel_memory(&store, &rig.space, "agent", &bytes);
+    rig.spawn_template(&mut client, 3, "agent", &hash_hex(&bytes));
+    let spawned = spawned_and_spaces(&client, 3, |new| {
+        vec![
+            (rig.name(), vec![first.clone(), second.clone()]),
+            (nested.clone(), vec![new.clone()]),
+        ]
+    });
+    let spec = rig.control.spawn_specs().pop().unwrap();
+    assert_eq!(spec.cwd, nested);
+    assert_eq!(spec.group, None);
+    assert_eq!(spec.labels, map(&[("name", "Agent")]));
+
+    // What the group would have done: with the new terminal in it, the nested repository wins
+    // the vote and takes every tab of the group.
+    rig.control
+        .set_group(&spawned.terminal, Some(herdr_group("sp1", "app", "agent")));
+    await_spaces(&client, &[(nested, vec![first, second, spawned.terminal])]);
+}
+
+/// A template whose `cwd` is the space root (`"."` here) joins the space's group, as the shell
+/// does.
+#[test]
+fn a_template_at_the_space_root_joins_the_space_group() {
+    let (rig, store) = Rig::in_memory();
+    let first = seeded(&rig);
+    rig.control
+        .set_group(&first, Some(herdr_group("sp1", "app", "main")));
+    let mut client = rig.client();
+    await_space(&mut client, &rig, "app", 1);
+
+    let bytes = panel_json_of(json!({
+        "version": 1,
+        "content": {
+            "type": "terminal",
+            "slot": "main",
+            "template": { "argv": ["claude"], "cwd": ".", "labels": { "name": "Agent" } }
+        }
+    }));
+    write_panel_memory(&store, &rig.space, "agent", &bytes);
+    rig.spawn_template(&mut client, 2, "agent", &hash_hex(&bytes));
+    let spawned = spawned_and_listed(&client, &rig, 2);
+    assert_eq!(spawned.space, rig.name());
+    let spec = rig.control.spawn_specs().pop().unwrap();
+    assert_eq!(spec.cwd, rig.name());
+    assert_eq!(spec.group.as_deref(), Some("sp1"));
+    assert_eq!(spec.labels, map(&[("name", "Agent")]));
+}

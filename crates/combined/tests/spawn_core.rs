@@ -748,9 +748,9 @@ fn a_ticket_is_live_until_it_is_answered_or_its_connection_goes() {
     assert!(!spawns.is_live(listing));
 }
 
-/// The group the caller names goes onto the spec, for the shell and for a template alike, and
-/// the spec is otherwise what it was: the shell's and the template's own labels are kept. With
-/// no group the spec names none.
+/// The group the caller names goes onto the spec, for the shell and for a template at the space
+/// root alike, and the spec is otherwise what it was: the shell's and the template's own labels
+/// are kept. With no group the spec names none.
 #[test]
 fn a_spawn_carries_the_space_group_whatever_its_source() {
     let (mut spawns, _) = setup();
@@ -801,4 +801,63 @@ fn a_spawn_carries_the_space_group_whatever_its_source() {
     spawns.apply_panels(ticket, vec![("dev".to_owned(), found(bytes.clone()))]);
     let (_, spec) = spawn_effect(spawns.take_effects());
     assert_eq!(spec.group, None);
+}
+
+/// Only a template that starts at the space root joins the space's group: no `cwd`, or one that
+/// normalises to the root. A subfolder may be another repository, so another space, and one more
+/// grouped terminal there could move the group's terminals to it; such a template starts in no
+/// group, and its own labels are still passed on.
+#[test]
+fn only_a_template_at_the_space_root_joins_the_space_group() {
+    let group = Some("sp1".to_owned());
+    let bytes_for = |cwd: Option<&str>| {
+        let mut template = json!({ "argv": ["claude"], "labels": { "name": "Dev" } });
+        if let Some(cwd) = cwd {
+            template["cwd"] = json!(cwd);
+        }
+        json!({
+            "version": 1,
+            "content": { "type": "terminal", "slot": "main", "template": template }
+        })
+        .to_string()
+        .into_bytes()
+    };
+    let cases = [
+        (None, "/p", true),
+        (Some(""), "/p", true),
+        (Some("."), "/p", true),
+        (Some("./"), "/p", true),
+        (Some("nested"), "/p/nested", false),
+        (Some("./nested/"), "/p/nested", false),
+        (Some("a/b"), "/p/a/b", false),
+    ];
+    for (n, (cwd, at, joins)) in cases.into_iter().enumerate() {
+        let (mut spawns, _) = setup();
+        let bytes = bytes_for(cwd);
+        let source = template_for("dev", &bytes);
+        spawns.spawn_terminal(CONN, req(n as u64), space(), source, true, group.clone());
+        let ticket = ticket_of(&spawns.take_effects());
+        spawns.apply_panels(ticket, vec![("dev".to_owned(), found(bytes))]);
+        let (_, spec) = spawn_effect(spawns.take_effects());
+        assert_eq!(spec.cwd, at, "{cwd:?}");
+        assert_eq!(spec.group, group.clone().filter(|_| joins), "{cwd:?}");
+        assert_eq!(
+            spec.labels,
+            BTreeMap::from([("name".to_owned(), "Dev".to_owned())]),
+            "{cwd:?}"
+        );
+    }
+
+    // The shell always starts at the root, so it joins the group.
+    let (mut spawns, _) = setup();
+    spawns.spawn_terminal(
+        CONN,
+        req(9),
+        space(),
+        SpawnSource::Shell,
+        true,
+        group.clone(),
+    );
+    let (_, spec) = spawn_effect(spawns.take_effects());
+    assert_eq!(spec.group, group);
 }
