@@ -4857,6 +4857,7 @@ mod tests {
                         cwd: space.0.clone(),
                         env: BTreeMap::new(),
                         labels: BTreeMap::new(),
+                        group: None,
                         cols: 80,
                         rows: 24,
                     })
