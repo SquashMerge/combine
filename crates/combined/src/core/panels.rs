@@ -267,7 +267,13 @@ pub fn parse_terminal_panel(panel: &str, bytes: &[u8]) -> Result<TerminalTemplat
         .get("content")
         .and_then(Value::as_object)
         .ok_or_else(|| field("content", "must be an object"))?;
-    if content.get("type").and_then(Value::as_str) != Some("terminal") {
+    // A `content.type` naming another kind is another panel kind; a missing or non-string one
+    // is a broken panel, reported like any other field.
+    let kind = content
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| field("content.type", "must be a string"))?;
+    if kind != "terminal" {
         return Err(PanelSkip::NotTerminal);
     }
     let slot = content

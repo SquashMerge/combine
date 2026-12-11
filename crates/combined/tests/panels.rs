@@ -85,7 +85,13 @@ fn bad_json_and_non_object_skipped() {
 fn view_panel_is_not_a_terminal_panel() {
     let view = panel(json!({ "type": "view", "url": "x" }));
     assert_eq!(parse(&view), Err(PanelSkip::NotTerminal));
-    assert_eq!(parse(&panel(json!({}))), Err(PanelSkip::NotTerminal));
+    // No string `content.type` is a broken panel, not another kind.
+    assert!(field("content.type")(
+        &parse(&panel(json!({}))).unwrap_err()
+    ));
+    assert!(field("content.type")(
+        &parse(&panel(json!({ "type": 3, "slot": "a" }))).unwrap_err()
+    ));
     assert!(field("content")(&parse(&panel(json!("x"))).unwrap_err()));
     assert!(field("content")(
         &parse(&json!({ "version": 1 })).unwrap_err()
