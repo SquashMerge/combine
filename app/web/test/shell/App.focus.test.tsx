@@ -869,6 +869,29 @@ describe('App selection takes input (#311)', () => {
     expect(claims(oldStream)).toEqual([]);
   });
 
+  it('an ownership delivered after the instance took the focus and the App let the request go still takes input, once', async () => {
+    const { terminalPort, fake } = await mountApp();
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    sizeTerminalViews();
+    act(() => stream.emit(attachedEvent(1, 8)));
+    await act(async () => {});
+    act(() => stream.emit(startedEvent(cursor(8, 1, 0))));
+    await act(async () => {});
+    // The instance took the focus, the request ended, and the App rendered without it.
+    expect(fake.instances.at(-1)?.focused).toBe(true);
+    await act(async () => {});
+    expect(claims(stream)).toEqual([]);
+    act(() => stream.emit(ownershipEvent(8, 4, OTHER)));
+    await act(async () => {});
+    expect(claims(stream)).toEqual(takesInput(8));
+    act(() => stream.emit(ownershipEvent(8, 5, OTHER + 1)));
+    await act(async () => {});
+    expect(claims(stream)).toEqual(takesInput(8));
+  });
+
   it("picking a terminal from a pinned tab's dropdown takes input for it once the re-pin is shown", async () => {
     const { layoutPort, terminalPort, fake } = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);

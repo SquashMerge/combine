@@ -46,6 +46,14 @@ export class FocusRequest {
     return this.live ? this.stands() : this.taken;
   }
 
+  /**
+   * It ended because a panel claimed it and took the focus: it completed, it wasn't withdrawn. Its
+   * choice may still take input at its attach's first `ownership` (#311).
+   */
+  get tookFocus(): boolean {
+    return this.taken;
+  }
+
   /** Ends it without taking the focus. Later calls do nothing. */
   cancel(): void {
     if (!this.live) return;

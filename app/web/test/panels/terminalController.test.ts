@@ -933,7 +933,36 @@ describe('terminalController selection takes input and shows the final size (#31
     expect(t.controller.getView()).toMatchObject({ held: false, letterboxed: true });
   });
 
-  it('a PTY already at the fit size is revealed once its first paint is written', async () => {
+  it('a PTY already at the fit size is revealed once output after the grant is written', async () => {
+    const t = rig();
+    await attaching(t, { focused: true });
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 1, null));
+    await started(t, FIT);
+    t.stream().emit(ownershipEvent(7, 2, 7));
+    expect(t.controller.getView().held).toBe(true);
+    t.stream().emit(dataEvent(cursor(7, 1, 1), 'first paint'));
+    t.fake.instances[0]!.completeAll();
+    expect(t.controller.getView().held).toBe(false);
+  });
+
+  it('a PTY already at the fit size does not count a paint written before the grant', async () => {
+    const t = rig();
+    await attaching(t, { focused: true });
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 1, null));
+    await started(t, FIT);
+    const instance = t.fake.instances[0]!;
+    t.stream().emit(dataEvent(cursor(7, 1, 1), 'first paint'));
+    instance.completeAll();
+    t.stream().emit(ownershipEvent(7, 2, 7));
+    expect(t.controller.getView().held).toBe(true);
+    t.stream().emit(dataEvent(cursor(7, 1, 2), 'after the grant'));
+    instance.completeAll();
+    expect(t.controller.getView().held).toBe(false);
+  });
+
+  it('with no output after the grant, a PTY already at the fit size is revealed at the cap', async () => {
     const t = rig();
     await attaching(t, { focused: true });
     t.stream().emit(attachedEvent(1, 7));
@@ -941,9 +970,103 @@ describe('terminalController selection takes input and shows the final size (#31
     await started(t, FIT);
     t.stream().emit(dataEvent(cursor(7, 1, 1), 'first paint'));
     t.fake.instances[0]!.completeAll();
-    expect(t.controller.getView().held).toBe(true);
     t.stream().emit(ownershipEvent(7, 2, 7));
+    vi.advanceTimersByTime(REVEAL_CAP_MS - 1);
+    expect(t.controller.getView().held).toBe(true);
+    vi.advanceTimersByTime(1);
     expect(t.controller.getView().held).toBe(false);
+  });
+
+  it("a gap before the show's first started: the replacement attach's instance is never held", async () => {
+    const t = rig();
+    await attaching(t, { focused: true });
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(gapEvent(7, null));
+    expect(t.stream().commands('attach')).toHaveLength(2);
+    t.stream().emit(attachedEvent(2, 8));
+    t.stream().emit(ownershipEvent(8, 1, null));
+    expect(t.stream().commands('requestOwnership')).toEqual([
+      { op: 'requestOwnership', attachment: '8', ifVacant: '1' },
+    ]);
+    t.stream().emit(startedEvent(cursor(8, 1, 0), PTY));
+    await Promise.resolve();
+    expect(t.fake.instances).toHaveLength(1);
+    expect(t.controller.getView().held).toBe(false);
+  });
+
+  it("a drop and reconnect before the show's first started: the reconnect's instance is never held", async () => {
+    const t = rig();
+    await attaching(t, { focused: true });
+    t.stream().emit(attachedEvent(1, 7));
+    t.port.setConnected(HOST_ID, false);
+    t.port.setConnected(HOST_ID, true);
+    expect(t.stream().commands('attach')).toHaveLength(2);
+    t.stream().emit(attachedEvent(2, 8));
+    t.stream().emit(ownershipEvent(8, 1, null));
+    expect(t.stream().commands('requestOwnership')).toEqual([
+      { op: 'requestOwnership', attachment: '8', ifVacant: '1' },
+    ]);
+    t.stream().emit(startedEvent(cursor(8, 1, 0), PTY));
+    await Promise.resolve();
+    expect(t.fake.instances).toHaveLength(1);
+    expect(t.controller.getView().held).toBe(false);
+  });
+
+  it('a show whose stream connects only later still holds its own first instance', async () => {
+    const t = rig();
+    t.port.setConnected(HOST_ID, false);
+    await attaching(t, { focused: true });
+    expect(t.stream().commands('attach')).toHaveLength(0);
+    t.port.setConnected(HOST_ID, true);
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 1, null));
+    await started(t);
+    expect(t.controller.getView().held).toBe(true);
+  });
+
+  it('a request that took the focus keeps its choice when the panel is no longer handed it', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.stream().emit(attachedEvent(1, 7));
+    await started(t);
+    expect(request.tookFocus).toBe(true);
+    t.controller.releaseFocusRequest(request);
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    expect(t.stream().commands('requestOwnership')).toEqual([
+      { op: 'requestOwnership', attachment: '7', ifVacant: null },
+    ]);
+  });
+
+  it('a request released before it took the focus is withdrawn: no input', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.stream().emit(attachedEvent(1, 7));
+    t.controller.releaseFocusRequest(request);
+    expect(request.pending).toBe(false);
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    await started(t);
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    expect(claims(t)).toEqual([]);
+  });
+
+  it('a request that took the focus still ends with a hide', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.stream().emit(attachedEvent(1, 7));
+    await started(t);
+    t.controller.releaseFocusRequest(request);
+    t.controller.setVisible(false);
+    t.controller.setVisible(true);
+    t.stream().emit(gapEvent(7, null));
+    t.stream().emit(attachedEvent(2, 8));
+    t.stream().emit(ownershipEvent(8, 4, 9));
+    expect(claims(t)).toEqual([]);
   });
 
   it('a rebuilt instance is never held', async () => {

@@ -237,11 +237,28 @@ export class TerminalController {
     this.selectInput(request);
   }
 
-  /** Cancels a request this panel holds or held: its panel no longer shows the terminal it was for. */
+  /**
+   * Withdraws a request this panel holds or held: its panel no longer shows the terminal it was
+   * for. Its choice takes no input.
+   */
   dropFocusRequest(request: FocusRequest): void {
     if (this.focusRequest === request) this.focusRequest = null;
     if (this.selectRequest === request) this.dropSelection();
     request.cancel();
+  }
+
+  /**
+   * The panel is no longer handed `request`. One that took the focus here completed, and the App
+   * stops handing it on for that reason alone, so its choice still takes input at its attach's
+   * first `ownership` (#311); that choice still ends with the attach, a hide, a stop or a newer
+   * request. Any other request is withdrawn (`dropFocusRequest`).
+   */
+  releaseFocusRequest(request: FocusRequest): void {
+    if (request.tookFocus) {
+      if (this.focusRequest === request) this.focusRequest = null;
+      return;
+    }
+    this.dropFocusRequest(request);
   }
 
   reattach(): void {
