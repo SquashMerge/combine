@@ -19,7 +19,8 @@ use super::trust::ManifestRead;
 use crate::model::{EventSource, PluginPanelFile, Provenance, SpaceId};
 use crate::ports::TrustState;
 
-const VALUE_MAX_BYTES: usize = 4_096;
+/// The inclusive byte limit on one selection value's canonical JSON.
+pub const SELECTION_VALUE_MAX_BYTES: usize = 4_096;
 
 /// A parsed non-null value, compared by its canonical JSON rather than by `Value` equality.
 #[derive(Debug, Clone)]
@@ -312,10 +313,10 @@ impl KeyFacts<'_> {
 }
 
 fn check_value(schema: &Schema, value: &Value, bytes: usize) -> Result<(), SelectionRefusal> {
-    if bytes > VALUE_MAX_BYTES {
+    if bytes > SELECTION_VALUE_MAX_BYTES {
         return Err(SelectionRefusal::TooLarge {
             bytes,
-            limit: VALUE_MAX_BYTES,
+            limit: SELECTION_VALUE_MAX_BYTES,
         });
     }
     schema

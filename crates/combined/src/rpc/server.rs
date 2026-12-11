@@ -194,6 +194,8 @@ struct ConnState {
     watch_unanswered: Option<RequestId>,
     /// Changes only when the active watch changes space or ends.
     watch_generation: u64,
+    /// Selected result offers are retired even by a same-space replacement watch.
+    selected_watch_generation: u64,
     /// Replies to `mcp_open` and `mcp`, in the order they arose.
     mcp_out: VecDeque<DaemonMessage>,
     /// The connection's MCP channel thread has ended.
@@ -235,7 +237,7 @@ struct ResultOut {
     space: SpaceId,
     panel: String,
     result_id: u64,
-    watch_generation: u64,
+    selected_watch_generation: u64,
     offer: Option<(u64, u64, u64)>,
 }
 
@@ -1681,6 +1683,7 @@ impl Server {
                 result_offers: BTreeMap::new(),
                 watch_unanswered: None,
                 watch_generation: 0,
+                selected_watch_generation: 0,
                 mcp: None,
                 mcp_out: VecDeque::new(),
                 mcp_ended: false,
@@ -1718,6 +1721,8 @@ impl Server {
                         if let Some(state) = self.conns.get_mut(&conn) {
                             if was_watching {
                                 state.watch_generation = state.watch_generation.wrapping_add(1);
+                                state.selected_watch_generation =
+                                    state.selected_watch_generation.wrapping_add(1);
                             }
                             state.watch_unanswered = None;
                             state.stream_appends.clear();
@@ -2048,6 +2053,7 @@ impl Server {
 
     fn watch_layout(&mut self, conn: ConnectionId, request: RequestId, space: String, now: Millis) {
         let space = SpaceId(space);
+        let same_space = self.layouts.watched(conn) == Some(&space);
         let known = self
             .terminals
             .snapshot(None)
@@ -2067,7 +2073,11 @@ impl Server {
                     self.accept_selection_changes();
                 }
                 if let Some(state) = self.conns.get_mut(&conn) {
-                    state.watch_generation = state.watch_generation.wrapping_add(1);
+                    if !same_space {
+                        state.watch_generation = state.watch_generation.wrapping_add(1);
+                    }
+                    state.selected_watch_generation =
+                        state.selected_watch_generation.wrapping_add(1);
                     state.plugins_sent = None;
                     state.plugins_stale = false;
                 }
@@ -2281,7 +2291,7 @@ impl Server {
             space: SpaceId(get.space),
             panel: get.panel,
             result_id: get.result_id,
-            watch_generation: state.watch_generation,
+            selected_watch_generation: state.selected_watch_generation,
             offer,
         });
     }
@@ -4324,6 +4334,7 @@ impl Server {
                     ),
                     PanelOut::Kind(ask) => kind_answer(
                         ask,
+                        conn,
                         watched,
                         state.watch_generation,
                         &self.terminals,
@@ -4363,7 +4374,7 @@ impl Server {
                     &self.terminals,
                     self.stream_host.as_ref(),
                     conn,
-                    state.watch_generation,
+                    state.selected_watch_generation,
                     ask,
                 ));
             }
@@ -4437,6 +4448,7 @@ fn no_manifest_yet(panel: &str, why: &str) -> String {
 
 fn kind_answer(
     ask: KindOut,
+    conn: ConnectionId,
     watched: Option<&SpaceId>,
     watch_generation: u64,
     terminals: &TerminalList,
@@ -4467,7 +4479,7 @@ fn kind_answer(
     if watched != Some(&space) || watch_generation != admitted {
         return not_watching();
     }
-    let Some(definition) = scheduler.kind_definition(&space, &hash) else {
+    let Some(definition) = scheduler.client_kind_definition(&space, conn, &hash) else {
         return invalid("the kind definition is not available");
     };
     kind_reply(request, hash, definition.clone())
@@ -4498,7 +4510,7 @@ fn result_answer(
     terminals: &TerminalList,
     streams: Option<&StreamHost>,
     conn: ConnectionId,
-    watch_generation: u64,
+    selected_watch_generation: u64,
     ask: ResultOut,
 ) -> DaemonMessage {
     let PanelReadWorld {
@@ -4511,7 +4523,7 @@ fn result_answer(
         space,
         panel,
         result_id,
-        watch_generation: admitted_watch,
+        selected_watch_generation: admitted_watch,
         offer,
     } = ask;
     let refused = |code, message| {
@@ -4532,23 +4544,25 @@ fn result_answer(
     if let Err((code, message)) = plugin_target(panels, layouts, conn, &space, &panel, no_result) {
         return refused(code, message);
     }
-    let announcements = scheduler.client_announcements(&space, conn, now);
-    let actual = announcements.get(&panel).and_then(|announced| {
-        let result = announced.result.as_ref()?;
-        let revision = panels.get(&space, &panel).ok()?.0.revision;
-        Some((
-            revision,
-            result.target_generation.unwrap_or(result.generation),
-            result.result_id,
-        ))
-    });
-    if offer.is_none() || offer != actual || admitted_watch != watch_generation {
-        return refused(
-            ErrorCode::ResultGone,
-            format!("the result {result_id} is no longer the panel's current result"),
-        );
-    }
     let dependent = scheduler.is_dependent(&space, &panel);
+    if dependent {
+        let announcements = scheduler.client_announcements(&space, conn, now);
+        let actual = announcements.get(&panel).and_then(|announced| {
+            let result = announced.result.as_ref()?;
+            let revision = panels.get(&space, &panel).ok()?.0.revision;
+            Some((
+                revision,
+                result.target_generation.unwrap_or(result.generation),
+                result.result_id,
+            ))
+        });
+        if offer.is_none() || offer != actual || admitted_watch != selected_watch_generation {
+            return refused(
+                ErrorCode::ResultGone,
+                format!("the result {result_id} is no longer the panel's current result"),
+            );
+        }
+    }
     let stream = (!dependent)
         .then(|| PanelId::new(panel.as_str()).ok())
         .flatten()
@@ -5158,6 +5172,106 @@ mod tests {
                     file: PANEL_FILE,
                     read,
                 });
+            }
+        }
+
+        #[tokio::test]
+        async fn queued_kinds_keep_same_space_identity_but_not_an_ended_or_switched_watch() {
+            for change in ["renew", "unwatch", "unwatch-back", "switch-back"] {
+                let mut rig = Rig::new().await;
+                rig.ready();
+                let conn = rig.connect();
+                rig.watch(conn, 1);
+                let hash = rig.server.scheduler.announcements(&rig.space)["issues"]
+                    .kind
+                    .as_ref()
+                    .unwrap()
+                    .hash
+                    .clone();
+                rig.server.get_kind(
+                    conn,
+                    GetKind {
+                        request: RequestId(2),
+                        hash: hash.clone(),
+                    },
+                );
+                let generation = rig.server.conns[&conn].watch_generation;
+                let selected_generation = rig.server.conns[&conn].selected_watch_generation;
+                match change {
+                    "renew" => rig.watch(conn, 3),
+                    "unwatch" | "unwatch-back" => {
+                        rig.server.handle_event(ConnEvent::Message(
+                            conn,
+                            ClientMessage::UnwatchLayout(combine_protocol::UnwatchLayout {}),
+                        ));
+                        if change == "unwatch-back" {
+                            rig.watch(conn, 3);
+                        }
+                    }
+                    "switch-back" => {
+                        let other = rig._dir.path().join("other");
+                        std::fs::create_dir_all(&other).unwrap();
+                        let other = SpaceId(other.to_str().unwrap().to_owned());
+                        rig.server
+                            .terminals
+                            .apply_event(&crate::model::TermEvent::Created(
+                                crate::model::TermInfo {
+                                    id: TermId("fake:other".to_owned()),
+                                    cwd: other.0.clone(),
+                                    argv: vec!["sh".to_owned()],
+                                    state: crate::model::TermState::Running,
+                                    labels: BTreeMap::new(),
+                                    cols: 80,
+                                    rows: 24,
+                                    title: None,
+                                    agent: None,
+                                    foreground_cwd: None,
+                                    group: None,
+                                },
+                            ));
+                        rig.server.watch_layout(
+                            conn,
+                            RequestId(3),
+                            other.0,
+                            rig.server.clock.now(),
+                        );
+                        rig.watch(conn, 4);
+                    }
+                    _ => unreachable!(),
+                }
+                let state = rig.server.conns.get_mut(&conn).unwrap();
+                assert_ne!(
+                    state.selected_watch_generation, selected_generation,
+                    "{change}"
+                );
+                assert_eq!(
+                    state.watch_generation == generation,
+                    change == "renew",
+                    "{change}"
+                );
+                // No server loop or timer runs between admission and this explicit reply read.
+                let PanelOut::Kind(ask) = state.panel_out.pop_front().unwrap() else {
+                    panic!("the admitted kind request must still be queued");
+                };
+                let reply = kind_answer(
+                    ask,
+                    conn,
+                    rig.server.layouts.watched(conn),
+                    state.watch_generation,
+                    &rig.server.terminals,
+                    &rig.server.scheduler,
+                );
+                if change == "renew" {
+                    assert!(matches!(reply, DaemonMessage::Kind(kind) if kind.hash == hash));
+                } else {
+                    assert!(
+                        matches!(&reply, DaemonMessage::Error(error)
+                        if error.request == Some(RequestId(2))
+                            && error.code == ErrorCode::InvalidRequest
+                            && error.message == "the connection isn't watching that space"),
+                        "{change}: {reply:?}"
+                    );
+                }
             }
         }
 
@@ -6556,6 +6670,7 @@ mod tests {
                 space: Some(SpaceId("/work/vanished".to_owned())),
                 watch_generation: 1,
             },
+            ConnectionId(1),
             Some(&SpaceId("/work/other".to_owned())),
             2,
             &terminals,

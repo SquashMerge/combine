@@ -78,6 +78,29 @@ fn dot_hash(definition: &str) -> String {
     .to_owned()
 }
 
+fn kind_on(
+    world: &World,
+    client: &mut WireClient,
+    request: u64,
+    hash: &str,
+) -> Result<combine_protocol::Kind, ErrorMessage> {
+    client.send(&ClientMessage::GetKind(GetKind {
+        request: RequestId(request),
+        hash: hash.to_owned(),
+    }));
+    world
+        .next(client, WAIT, |message| match message {
+            DaemonMessage::Kind(reply) if reply.request == RequestId(request) => {
+                Some(Ok(reply.clone()))
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                Some(Err(error.clone()))
+            }
+            _ => None,
+        })
+        .expect("the kind lookup must settle")
+}
+
 #[test]
 fn a_listed_fill_and_a_retained_result_can_name_different_definitions() {
     let mut world = World::start();
@@ -330,12 +353,12 @@ fn a_pending_kind_request_is_fenced_by_watch_identity() {
     loop {
         match raw.recv() {
             DaemonMessage::Error(error) if error.request == Some(RequestId(26)) => {
-                assert_eq!(error.code, ErrorCode::InvalidRequest);
-                assert_eq!(error.message, "the connection isn't watching that space");
-                break;
+                panic!("a same-space renewal preserves the captured read: {error:?}");
             }
             DaemonMessage::Kind(reply) if reply.request == RequestId(26) => {
-                panic!("a renewed watch must retire the captured read: {reply:?}")
+                assert_eq!(reply.hash, hash);
+                assert_eq!(reply.definition.as_str(), DOTS);
+                break;
             }
             _ => {}
         }
@@ -1978,7 +2001,7 @@ fn queued_selected_pull_is_fenced_by_a_replacement_watch_even_with_the_same_offe
 }
 
 #[test]
-fn a_dependent_cache_owner_serves_the_exact_old_kind_after_fill_change_and_draw_withdrawal() {
+fn kind_lookup_only_reaches_the_requesters_live_dependent_draw() {
     use combine_protocol::SelectionReason;
     let mut world = World::selection();
     // Change the filled kind's install, not the approved execution plugin. Changing the
@@ -2015,6 +2038,13 @@ fn a_dependent_cache_owner_serves_the_exact_old_kind_after_fill_change_and_draw_
     let result = selected_pull(&world.space, &mut world.client, 832, offer.result_id).unwrap();
     let hash = result.kind_hash.unwrap();
     let original = world.kind(&hash).unwrap().definition;
+    let mut other = world.rig.client();
+    selection_snapshot(&world.space, &mut other, 840);
+    assert_eq!(
+        kind_on(&world, &mut other, 841, &hash).unwrap().definition,
+        original,
+        "a current fill remains available without a dependent draw"
+    );
     install_dot_kind(&world, &DOTS.replace("Dots", "Replacement dots"));
     world.entry_until("detail", |panel| {
         panel
@@ -2025,6 +2055,27 @@ fn a_dependent_cache_owner_serves_the_exact_old_kind_after_fill_change_and_draw_
     });
     world.approve_directly("detail");
     assert!(world.engine.wait_for_runs(4));
+    assert_eq!(
+        world.kind(&hash).unwrap().definition,
+        original,
+        "the requester can resolve its retained draw after the active fill changes"
+    );
+    let error = kind_on(&world, &mut other, 842, &hash).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the kind definition is not available");
+    assert_eq!(
+        kind_on(
+            &world,
+            &mut other,
+            843,
+            &dot_hash(&DOTS.replace("Dots", "Replacement dots"))
+        )
+        .unwrap()
+        .definition
+        .as_str(),
+        DOTS.replace("Dots", "Replacement dots"),
+        "another watcher still has the active-fill fallback"
+    );
     set_selection(
         &world.space,
         &mut world.client,
@@ -2037,23 +2088,250 @@ fn a_dependent_cache_owner_serves_the_exact_old_kind_after_fill_change_and_draw_
     let empty = selection_snapshot(&world.space, &mut world.client, 834);
     let detail = entry(&empty, "detail").plugin.as_ref().unwrap();
     assert!(detail.selection_empty && detail.announcement.is_none());
-    assert_eq!(
-        world.kind(&hash).unwrap().definition,
-        original,
-        "withdrawal and a new active fill do not evict the dependent cache owner"
-    );
+    let error = world.kind(&hash).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the kind definition is not available");
     assert_eq!(
         selected_pull(&world.space, &mut world.client, 835, offer.result_id)
             .unwrap_err()
             .code,
         ErrorCode::ResultGone,
-        "retained kind ownership is not authority to draw the result"
+        "cache ownership outlives the view, but does not authorize a pull or kind lookup"
     );
+    install_dot_kind(&world, DOTS);
+    world.entry_until("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .and_then(|plugin| plugin.kind.as_ref())
+            .is_some_and(|kind| kind.hash.as_str() == hash.as_ref())
+    });
+    set_selection(
+        &world.space,
+        &mut world.client,
+        836,
+        "selected_issue",
+        selection_ref("7"),
+        SelectionReason::Gesture,
+        None,
+    );
+    let restored = selection_offer(&world.space, &mut world.client, 837);
+    assert_eq!(
+        restored.result_id, offer.result_id,
+        "withdrawing the view did not evict its bytes"
+    );
+    assert_eq!(world.kind(&hash).unwrap().definition, original);
     world.rig.panels.close(&world.space, "detail").unwrap();
     world.panels_until(|panels| panels.closed.iter().any(|panel| panel.id == "detail"));
     let error = world.kind(&hash).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert_eq!(error.message, "the kind definition is not available");
+}
+
+#[test]
+fn shared_result_pulls_do_not_acquire_the_selected_offer_watch_fence() {
+    let mut world = World::flushing(Duration::from_millis(500));
+    install_dot_panel(&world, DOTS);
+    world.watch_entry("dots", |panel| panel.state == PanelState::Untrusted);
+    world.run_to_result("dots", 0, r#"[{"x":1}]"#);
+    let id = announced(&world, "dots").result_id;
+    let mut raw = PausedClient::watching(&world);
+    let pull = |request| {
+        ClientMessage::GetPanelResult(GetPanelResult {
+            request: RequestId(request),
+            space: world.space.0.clone(),
+            panel: "dots".to_owned(),
+            result_id: id,
+        })
+    };
+    let watch = |request| {
+        ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(request),
+            space: world.space.0.clone(),
+        })
+    };
+    raw.send(&[pull(20), watch(21)]);
+    loop {
+        match raw.recv() {
+            DaemonMessage::PanelResult(reply) if reply.request == RequestId(20) => {
+                assert_eq!(reply.result_id, id);
+                break;
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(20)) => {
+                panic!("a shared pull was fenced by watch renewal: {error:?}");
+            }
+            _ => {}
+        }
+    }
+    raw.send(&[
+        ClientMessage::UnwatchLayout(UnwatchLayout {}),
+        pull(22),
+        watch(23),
+    ]);
+    loop {
+        match raw.recv() {
+            DaemonMessage::PanelResult(reply) if reply.request == RequestId(22) => {
+                assert_eq!(reply.result_id, id);
+                break;
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(22)) => {
+                panic!("a shared pull must use the watch at flush: {error:?}");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn an_explicit_targets_old_kind_is_not_a_watchers_retained_draw() {
+    let mut world = World::selection();
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                &FILL_PLUGIN.replace(
+                    r#""kind":"shapes@1/dot","loader":"l.js""#,
+                    r#""kind":"shapes@1/dot","reads":["choices@1/issue"],"loader":"l.js""#,
+                ),
+            ),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    install_dot_kind(&world, DOTS);
+    world.panel("detail", "drawing@1/dots");
+    world.entry_until("detail", |panel| panel.state == PanelState::Untrusted);
+    world.approve_directly("detail");
+    let mut mcp = mcp_support::McpWire::open(
+        &world.rig,
+        mcp_support::cwd_caller(&world.rig),
+        mcp_era::Era::Legacy,
+    );
+    mcp.wait_loaded();
+    let args = json!({"panel":"detail","input":{"state":{"selected_issue":selection_ref("9")}}});
+    let refresh = mcp.tool("refresh_panel", args.clone());
+    assert!(!refresh.is_error, "{refresh:?}");
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, r#"[{"x":9}]"#);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = mcp.tool("panel_status", args.clone());
+        if status.body["run"]["last_good"].is_object() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the explicit result must publish: {status:?}"
+        );
+    }
+    let hash = dot_hash(DOTS);
+    assert_eq!(world.kind(&hash).unwrap().definition.as_str(), DOTS);
+    install_dot_kind(&world, &DOTS.replace("Dots", "Replacement dots"));
+    world.entry_until("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .and_then(|plugin| plugin.kind.as_ref())
+            .is_some_and(|kind| kind.hash.as_str() != hash)
+    });
+    let error = world.kind(&hash).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the kind definition is not available");
+    let empty = selection_snapshot(&world.space, &mut world.client, 850);
+    assert!(
+        entry(&empty, "detail")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .selection_empty
+    );
+}
+
+#[test]
+fn shared_retained_kind_bytes_precede_a_newer_dependent_draw_then_the_active_fill() {
+    use combine_protocol::SelectionReason;
+    let mut world = World::selection();
+    // Only dots follows selection; alternate remains a shared fill of the same kind.
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                &FILL_PLUGIN.replacen(
+                    r#""kind":"shapes@1/dot","loader":"l.js""#,
+                    r#""kind":"shapes@1/dot","reads":["choices@1/issue"],"loader":"l.js""#,
+                    1,
+                ),
+            ),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    install_dot_kind(&world, DOTS);
+    world.panel("shared", "drawing@1/alternate");
+    world.entry_until("shared", |panel| panel.state == PanelState::Untrusted);
+    world.run_to_result("shared", 2, r#"[{"x":1}]"#);
+    let hash = dot_hash(DOTS);
+    let dependent_bytes = DOTS.replace(r#""title":"Dots""#, r#""title" : "Dots""#);
+    assert_eq!(hash, dot_hash(&dependent_bytes));
+    install_dot_kind(&world, &dependent_bytes);
+    world.panel("detail", "drawing@1/dots");
+    world.entry_until("detail", |panel| panel.state == PanelState::Untrusted);
+    world.approve_directly("detail");
+    set_selection(
+        &world.space,
+        &mut world.client,
+        860,
+        "selected_issue",
+        selection_ref("7"),
+        SelectionReason::Gesture,
+        None,
+    );
+    assert!(world.engine.wait_for_runs(4));
+    world.finish(3, r#"[{"x":2}]"#);
+    selection_offer(&world.space, &mut world.client, 861);
+    assert_eq!(
+        world.kind(&hash).unwrap().definition.as_str(),
+        DOTS,
+        "a newer dependent result cannot override the shared retained category"
+    );
+    world.rig.panels.close(&world.space, "shared").unwrap();
+    world.panels_until(|panels| panels.closed.iter().any(|panel| panel.id == "shared"));
+    let active_bytes = DOTS.replace(r#""view":{}"#, r#""view" : {}"#);
+    install_dot_kind(&world, &active_bytes);
+    // The unchanged hash does not cause a new load, so the draw still owns the second spelling.
+    let mut other = world.rig.client();
+    selection_snapshot(&world.space, &mut other, 864);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if kind_on(&world, &mut other, 865, &hash)
+            .unwrap()
+            .definition
+            .as_str()
+            == active_bytes
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replacement fill must be accepted"
+        );
+    }
+    assert_eq!(
+        world.kind(&hash).unwrap().definition.as_str(),
+        dependent_bytes,
+        "the requester's retained draw precedes the current fill"
+    );
+    set_selection(
+        &world.space,
+        &mut world.client,
+        862,
+        "selected_issue",
+        json!(null),
+        SelectionReason::Gesture,
+        None,
+    );
+    selection_snapshot(&world.space, &mut world.client, 863);
+    assert_eq!(world.kind(&hash).unwrap().definition.as_str(), active_bytes);
 }
 
 #[test]

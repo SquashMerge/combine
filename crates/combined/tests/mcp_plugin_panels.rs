@@ -335,6 +335,77 @@ fn selected_arguments_reject_duplicate_state_before_panel_lookup(era: Era) {
 
 both_eras!(selected_arguments_reject_duplicate_state_before_panel_lookup);
 
+fn followed_state_raw_bytes_are_bounded_before_lookup_and_schema_checks(era: Era) {
+    let mut world = exact_input_world(era, false);
+    const CAP: usize = 16_657;
+    let small = r#"{"picked":{"n":1,"text":"é"}}"#;
+    let padded = |bytes: usize| {
+        let state = format!(
+            "{}{} }}",
+            &small[..small.len() - 1],
+            " ".repeat(bytes - small.len() - 1)
+        );
+        assert_eq!(state.len(), bytes);
+        state
+    };
+    for tool in ["panel_status", "refresh_panel"] {
+        for panel in ["missing", "detail"] {
+            let args = format!(
+                r#"{{"panel":"{panel}","input":{{"state":{}}}}}"#,
+                padded(CAP + 1)
+            );
+            let reply = raw_tool(&mut world.wire, era, tool, &args);
+            assert_eq!(reply.code(), "invalid_arguments", "{tool}: {reply:?}");
+            if tool == "panel_status" {
+                assert!(reply.body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("input.state exceeds 16657 bytes of JSON text"));
+            }
+        }
+        // Interior padding counts as raw bytes, not canonical value bytes. At the inclusive
+        // boundary this intrinsically small, schema-valid input still reaches the panel.
+        let state = padded(CAP);
+        let missing = format!(r#"{{"panel":"missing","input":{{"state":{state}}}}}"#);
+        assert_eq!(
+            raw_tool(&mut world.wire, era, tool, &missing).code(),
+            "unknown_panel"
+        );
+        let valid = format!(r#"{{"panel":"detail","input":{{"state":{state}}}}}"#);
+        let reply = raw_tool(&mut world.wire, era, tool, &valid);
+        assert!(!reply.is_error, "{tool}: {reply:?}");
+
+        // The raw guard does not replace the later per-value canonical/schema check.
+        for value in [
+            format!(r#"{{"text":"{}"}}"#, "x".repeat(4_096)),
+            "1".to_owned(),
+        ] {
+            let args = format!(r#"{{"panel":"detail","input":{{"state":{{"picked":{value}}}}}}}"#);
+            assert!(args.len() < CAP);
+            let reply = raw_tool(&mut world.wire, era, tool, &args);
+            assert_eq!(reply.code(), "invalid_field", "{tool}: {reply:?}");
+            assert_eq!(reply.body["error"]["field"], "input");
+        }
+    }
+    // Every compact state at the existing four-key, 64-byte-key and 4,096-byte-value maxima
+    // fits the aggregate guard exactly.
+    let entries = (0..4)
+        .map(|index| format!(r#""{}{}":"{}""#, "a".repeat(63), index, "x".repeat(4_094)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let state = format!("{{{entries}}}");
+    assert_eq!(state.len(), CAP);
+    for tool in ["panel_status", "refresh_panel"] {
+        let args = format!(r#"{{"panel":"missing","input":{{"state":{state}}}}}"#);
+        assert_eq!(
+            raw_tool(&mut world.wire, era, tool, &args).code(),
+            "unknown_panel"
+        );
+    }
+}
+
+both_eras!(followed_state_raw_bytes_are_bounded_before_lookup_and_schema_checks);
+
 fn selected_arguments_are_presence_aware_and_bounded(era: Era) {
     let mut world = World::start(era);
     let malformed = [

@@ -187,7 +187,7 @@ pub use scheduler_cache::{DependentCache, DependentCacheLimits, RetainedOutcome,
 pub use selection::{
     AutomaticClear, ClearReason, NonNullSelectionValue, NotLoaded, RefKey, SelectedEvent,
     SelectionInitError, SelectionOperation, SelectionOutcome, SelectionRefusal, SelectionStore,
-    SelectionTurn, SelectionView, SelectionViewError,
+    SelectionTurn, SelectionView, SelectionViewError, SELECTION_VALUE_MAX_BYTES,
 };
 pub use settings_edit::{
     check_setting, edit_setting, same_setting_value, SaveRefusal, SettingEdit,

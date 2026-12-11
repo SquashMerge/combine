@@ -23,7 +23,7 @@ use crate::core::{
     RefreshRefusal, ResolvedParam, ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus,
     SelectedStatusRefusal, SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal,
     StatusSelector, SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult,
-    BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
+    BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
 };
 use crate::model::{
     valid_param_name, ArgWord, EventCursor, Lifetime, PanelBody, PluginPanelFile, PluginRef,
@@ -48,6 +48,8 @@ const PARAMS_NAME_RULE: &str =
     "has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter";
 const REFRESH_ARGUMENTS: &str =
     "refresh_panel takes {panel,input?}: panel a string, input {state,last?}, and no other field";
+/// Four maximum-size values and 64-byte keys, including quotes, colons, commas and braces.
+const FOLLOWED_STATE_MAX_BYTES: usize = 4 * (SELECTION_VALUE_MAX_BYTES + 64 + 3) + 5;
 const NOT_A_PLUGIN_PANEL: &str =
     "the panel is a Mermaid or Markdown panel; only a plugin panel has a loader to run";
 const SPACE_LOADING: &str =
@@ -209,11 +211,18 @@ impl FollowedInputArgs {
     }
 }
 
-/// Bound the map before inserting and reject repeated keys, rather than letting a map
-/// deserializer silently replace an earlier value. Values use serde_json's direct number path.
+/// Check the raw object span before allocating its one state tree. Reject repeated keys rather
+/// than silently replacing an earlier value; numbers use serde_json's direct number path.
 fn followed_state<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, serde_json::Value>, D::Error> {
+    use serde::de::Error;
+    let raw = <&RawValue>::deserialize(deserializer)?;
+    if raw.get().len() > FOLLOWED_STATE_MAX_BYTES {
+        return Err(D::Error::custom(format!(
+            "input.state exceeds {FOLLOWED_STATE_MAX_BYTES} bytes of JSON text"
+        )));
+    }
     struct StateVisitor;
     impl<'de> serde::de::Visitor<'de> for StateVisitor {
         type Value = BTreeMap<String, serde_json::Value>;
@@ -246,7 +255,9 @@ fn followed_state<'de, D: serde::Deserializer<'de>>(
             Ok(state)
         }
     }
-    deserializer.deserialize_map(StateVisitor)
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    serde::de::Deserializer::deserialize_map(&mut deserializer, StateVisitor)
+        .map_err(D::Error::custom)
 }
 
 #[derive(Deserialize)]

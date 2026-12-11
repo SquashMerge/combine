@@ -3429,31 +3429,54 @@ impl Scheduler {
     /// actual panels, not what fit in a connection's last list frame.
     pub fn kind_definition(&self, space: &SpaceId, hash: &str) -> Option<&KindDefinition> {
         let sp = self.spaces.get(space)?;
-        sp.panels
+        self.retained_shared_kind(space, hash).or_else(|| {
+            sp.panels.values().find_map(|panel| {
+                active_fill(sp, panel)
+                    .filter(|kind| kind.kind_hash() == hash)
+                    .map(Kind::raw_definition)
+            })
+        })
+    }
+
+    /// Shared retained results keep their lookup priority. Only this client's live dependent
+    /// draws supplement them; a private explicit target or an unoffered cache hit does not.
+    pub fn client_kind_definition(
+        &self,
+        space: &SpaceId,
+        connection: ConnectionId,
+        hash: &str,
+    ) -> Option<&KindDefinition> {
+        let sp = self.spaces.get(space)?;
+        self.retained_shared_kind(space, hash)
+            .or_else(|| {
+                sp.panels
+                    .iter()
+                    .filter(|(_, panel)| panel.dependent)
+                    .filter_map(|(id, _)| {
+                        let target = self.current_client_target(space, id, connection).ok()?;
+                        let good = self.selection.cache.get_by_id(space, id, target.drawn?)?;
+                        let kind = good.value.kind.as_ref().filter(|kind| kind.hash == hash)?;
+                        Some((good.result_id, &kind.definition))
+                    })
+                    .max_by_key(|(id, _)| *id)
+                    .map(|(_, definition)| definition)
+            })
+            .or_else(|| self.kind_definition(space, hash))
+    }
+
+    fn retained_shared_kind(&self, space: &SpaceId, hash: &str) -> Option<&KindDefinition> {
+        self.spaces
+            .get(space)?
+            .panels
             .values()
+            .filter(|panel| !panel.dependent)
             .filter_map(|panel| {
                 let good = panel.last_good.as_ref()?;
                 let kind = good.kind.as_ref().filter(|kind| kind.hash == hash)?;
                 Some((good.result_id, &kind.definition))
             })
-            .chain(
-                self.selection
-                    .cache
-                    .values_in_space(space)
-                    .filter_map(|good| {
-                        let kind = good.value.kind.as_ref().filter(|kind| kind.hash == hash)?;
-                        Some((good.result_id, &kind.definition))
-                    }),
-            )
             .max_by_key(|(id, _)| *id)
             .map(|(_, definition)| definition)
-            .or_else(|| {
-                sp.panels.values().find_map(|panel| {
-                    active_fill(sp, panel)
-                        .filter(|kind| kind.kind_hash() == hash)
-                        .map(Kind::raw_definition)
-                })
-            })
     }
 
     /// The spaces whose announcements changed since the last call.
