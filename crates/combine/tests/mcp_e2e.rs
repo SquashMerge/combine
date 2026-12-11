@@ -785,7 +785,9 @@ fn list_event_topics_lists_the_built_ins_with_their_listeners_and_types() {
             "panel.removed",
             "panel.pinned",
             "layout.changed",
+            "issue.selected",
             "issue.refreshed",
+            "pull_request.selected",
             "pull_request.refreshed",
         ]
     );

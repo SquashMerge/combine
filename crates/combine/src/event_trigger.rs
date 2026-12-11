@@ -20,8 +20,8 @@ const TOPIC_MAX_BYTES: usize = 128;
 /// The most bytes of an `agent/` topic's name, after the slash.
 const TOPIC_NAME_MAX_BYTES: usize = 64;
 
-/// The 16 built-in space event topics.
-const BUILT_IN_TOPICS: [&str; 16] = [
+/// The built-in space event topics, in daemon catalogue order.
+const BUILT_IN_TOPICS: [&str; 18] = [
     "agent.status",
     "agent.turn",
     "terminal.created",
@@ -36,7 +36,9 @@ const BUILT_IN_TOPICS: [&str; 16] = [
     "panel.removed",
     "panel.pinned",
     "layout.changed",
+    "issue.selected",
     "issue.refreshed",
+    "pull_request.selected",
     "pull_request.refreshed",
 ];
 
