@@ -400,6 +400,25 @@ struct SpacePanels {
 }
 
 impl PanelApi for SpacePanels {
+    fn selected_status(
+        &self,
+        id: &str,
+        revision: Option<u64>,
+        selector: crate::core::StatusSelector,
+    ) -> Result<crate::core::SelectedPanelStatus, crate::core::SelectedStatusRefusal> {
+        self.handle
+            .selected_status(&self.space.get(), id, revision, selector)
+    }
+
+    fn refresh_selected(
+        &self,
+        panel: &str,
+        input: Option<crate::core::SelectionContext>,
+    ) -> Result<Refreshed, crate::core::SelectionRefreshRefusal> {
+        self.handle
+            .refresh_selected(&self.space.get(), panel, input)
+    }
+
     fn create(&self, create: PanelCreate) -> Result<PanelView, PanelApiError> {
         self.handle.create(&self.space.get(), create)
     }

@@ -38,6 +38,7 @@ struct Fake {
     list: Result<PanelList, PanelApiError>,
     renders: Vec<ClientRender>,
     dropped: Option<DroppedNotice>,
+    refresh_refusal: Option<combined::core::SelectionRefreshRefusal>,
     calls: Mutex<Vec<&'static str>>,
     created: Mutex<Vec<PanelCreate>>,
 }
@@ -57,6 +58,7 @@ impl Fake {
             }),
             renders: Vec::new(),
             dropped: None,
+            refresh_refusal: None,
             calls: Mutex::new(Vec::new()),
             created: Mutex::new(Vec::new()),
         }
@@ -100,6 +102,20 @@ impl PanelApi for Fake {
     fn layout_dropped(&self) -> Result<Option<DroppedNotice>, PanelApiError> {
         self.note("layout_dropped");
         Ok(self.dropped.clone())
+    }
+    fn refresh_selected(
+        &self,
+        panel: &str,
+        _: Option<combined::core::SelectionContext>,
+    ) -> Result<combined::core::Refreshed, combined::core::SelectionRefreshRefusal> {
+        self.note("refresh_selected");
+        Err(self.refresh_refusal.clone().unwrap_or_else(|| {
+            combined::core::SelectionRefreshRefusal::Evaluation(
+                combined::core::RefreshRefusal::Api(PanelApiError::UnknownPanel {
+                    id: panel.to_owned(),
+                }),
+            )
+        }))
     }
 }
 
@@ -253,6 +269,65 @@ fn tools_list_is_the_thirteen_tools_in_order_with_closed_schemas(era: Era) {
 }
 
 both_eras!(tools_list_is_the_thirteen_tools_in_order_with_closed_schemas);
+
+fn selected_refresh_refusals_keep_the_existing_error_envelope(era: Era) {
+    use combined::core::{SelectionReadRefusal, SelectionRefreshRefusal};
+    let (server, audit) = server();
+    for (refusal, code, message, field) in [
+        (
+            SelectionRefreshRefusal::Busy,
+            "busy",
+            "an explicit refresh is already in flight",
+            None,
+        ),
+        (
+            SelectionRefreshRefusal::Exhausted,
+            "internal",
+            "the scheduler cannot admit a run",
+            None,
+        ),
+        (
+            SelectionRefreshRefusal::Input(SelectionReadRefusal::InvalidInput),
+            "invalid_field",
+            "invalid followed input for this panel",
+            Some("input"),
+        ),
+        (
+            SelectionRefreshRefusal::Input(SelectionReadRefusal::NotReady),
+            "space_loading",
+            "the space's selection bindings are still loading; try again",
+            None,
+        ),
+    ] {
+        let mut api = Fake::new();
+        api.refresh_refusal = Some(refusal);
+        let (result, is_error) = tool(
+            era,
+            &server,
+            &api,
+            "refresh_panel",
+            r#"{"panel":"p","input":{"state":{"picked":{"secret":"private-input"}}}}"#,
+        );
+        assert!(is_error, "{result}");
+        assert_eq!(result["error"]["code"], code);
+        assert_eq!(result["error"]["message"], message);
+        let error = result["error"].as_object().unwrap();
+        if let Some(field) = field {
+            assert_eq!(error.get("field").unwrap(), field);
+            assert_eq!(error.len(), 3);
+        } else {
+            assert!(!error.contains_key("field"));
+            assert_eq!(error.len(), 2);
+        }
+        assert_eq!(api.calls(), ["refresh_selected"]);
+    }
+    assert!(audit
+        .lines()
+        .iter()
+        .all(|line| !line.contains("private-input") && !line.contains("picked")));
+}
+
+both_eras!(selected_refresh_refusals_keep_the_existing_error_envelope);
 
 fn descriptions_state_the_rules(era: Era) {
     let (server, _) = server();
@@ -913,21 +988,64 @@ fn scan(dir: &Path, found: &mut Vec<String>) {
             scan(&path, found);
             continue;
         }
-        let text = fs::read_to_string(&path).unwrap();
-        for banned in ["serde_json::Value", "json!", "untagged", "flatten", "tag ="] {
-            if text.contains(banned) {
-                found.push(format!("{} has {banned}", path.display()));
-            }
+        scan_json_trees(&path, &fs::read_to_string(&path).unwrap(), found);
+    }
+}
+
+fn scan_json_trees(path: &Path, text: &str, found: &mut Vec<String>) {
+    let mut text = text.to_owned();
+    if path.file_name().is_some_and(|name| name == "calls.rs") {
+        // Selection holds at most four values, decoded directly by its bounded map visitor.
+        // Permit those types once each, not a tree of an envelope or the argument object.
+        for bounded in [
+            "state: BTreeMap<String, serde_json::Value>,",
+            ") -> Result<BTreeMap<String, serde_json::Value>, D::Error> {",
+            "type Value = BTreeMap<String, serde_json::Value>;",
+            "let value = map.next_value::<serde_json::Value>()?;",
+        ] {
+            text = text.replacen(bounded, "", 1);
+        }
+    }
+    for banned in [
+        "serde_json::Value",
+        "serde_json::from_value",
+        "json!",
+        "untagged",
+        "flatten",
+        "tag =",
+    ] {
+        if text.contains(banned) {
+            found.push(format!("{} has {banned}", path.display()));
         }
     }
 }
 
 #[test]
-fn mcp_server_builds_no_json_tree() {
+fn mcp_server_keeps_envelopes_and_arguments_raw() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mcp_server");
     let mut found = Vec::new();
     scan(&dir, &mut found);
     assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn the_raw_argument_guard_does_not_exempt_other_value_uses() {
+    for text in [
+        "let arguments: serde_json::Value = serde_json::from_str(raw)?;",
+        "let arguments = serde_json::from_value(raw)?;",
+        "state: BTreeMap<String, serde_json::Value>,\nstate: BTreeMap<String, serde_json::Value>,",
+    ] {
+        let mut found = Vec::new();
+        scan_json_trees(Path::new("calls.rs"), text, &mut found);
+        assert_eq!(found.len(), 1, "{text}");
+    }
+    let mut found = Vec::new();
+    scan_json_trees(
+        Path::new("jsonrpc.rs"),
+        "state: BTreeMap<String, serde_json::Value>,",
+        &mut found,
+    );
+    assert_eq!(found.len(), 1);
 }
 
 fn remove_reads_back_and_reports_a_conflict(era: Era) {

@@ -450,6 +450,39 @@ fn a_real_dependent_stream_call_publishes_only_a_snapshot_and_keeps_source_check
         "rewatching cannot reload a nonexistent dependent ring"
     );
     assert!(runner.starts().is_empty());
+    for era in [Era::Legacy, Era::Modern] {
+        let mut explicit = McpWire::open(&rig, cwd_caller(&rig), era);
+        let args =
+            json!({"panel":"detail","input":{"state":{"picked":"explicit"},"last":"picked"}});
+        let refreshed = explicit.tool("refresh_panel", args.clone());
+        assert!(!refreshed.is_error, "{refreshed:?}");
+        let mut result_id = None;
+        assert!(wait_until(WAIT, || {
+            let status = explicit.tool("panel_status", args.clone());
+            assert_eq!(status.body["run"]["stream"], Value::Null);
+            assert_eq!(status.body["run"]["dropped"], 0);
+            result_id = status.body["run"]["last_good"]["result_id"]
+                .as_str()
+                .map(str::to_owned);
+            status.body["run"]["last"]["generation"] == refreshed.body["generation"]
+                && status.body["run"]["last"]["outcome"] == "ok"
+                && result_id.is_some()
+        }));
+        assert_ne!(result_id.unwrap(), offered.result_id.to_string());
+        let (_, panels) = panel_support::rewatch_panels(&mut client, &rig.space, 8);
+        let client_result = panels
+            .panels
+            .iter()
+            .find(|panel| panel.id == "detail")
+            .and_then(|panel| panel.plugin.as_ref()?.announcement.as_ref())
+            .unwrap();
+        assert_eq!(client_result.result_id, offered.result_id);
+        assert!(
+            runner.starts().is_empty(),
+            "explicit streaming loads are snapshots too"
+        );
+        assert_eq!(commands.starts(), 0);
+    }
     settings.set_text(ENTRY).unwrap();
     client.send(&ClientMessage::SetSelection(SetSelection {
         request: RequestId(6),
@@ -1120,6 +1153,22 @@ fn panel_status_shows_where_the_stream_stands() {
     assert_eq!(running["retry_in_ms"], Value::Null);
     assert_eq!(running["lines_dropped"], 0);
     assert_eq!(running.as_object().unwrap().len(), 6, "{running}");
+    let runs = rig.engine.runs();
+    let refused = rig.mcp.tool(
+        "refresh_panel",
+        json!({
+            "panel":rig.panel.clone(), "input":{"state":{"picked":"not followed"}}
+        }),
+    );
+    assert_eq!(
+        refused.body["error"],
+        json!({
+            "code":"invalid_field", "field":"input",
+            "message":"invalid followed input for this panel"
+        })
+    );
+    assert_eq!(stream_status(&mut rig, |_| true), running);
+    assert_eq!(rig.engine.runs(), runs);
 
     // A step of the wall clock doesn't move the start.
     rig.rig.wall.advance(3_600_000);

@@ -308,6 +308,795 @@ fn default_selection_status_never_borrows_a_client_run(era: Era) {
 
 both_eras!(default_selection_status_never_borrows_a_client_run);
 
+fn raw_tool(wire: &mut McpWire, era: Era, tool: &str, arguments: &str) -> ToolResult {
+    let params = mcp_era::params_in(
+        era,
+        &format!(r#"{{"name":"{tool}","arguments":{arguments}}}"#),
+    );
+    wire.send_raw(&format!(
+        r#"{{"jsonrpc":"2.0","id":"s-raw","method":"tools/call","params":{params}}}"#
+    ));
+    let reply = wire.recv();
+    assert_eq!(reply["id"], "s-raw");
+    mcp_era::assert_era(era, &reply);
+    mcp_support::tool_result(&reply)
+}
+
+fn selected_arguments_reject_duplicate_state_before_panel_lookup(era: Era) {
+    let mut world = World::start(era);
+    let reply = raw_tool(
+        &mut world.wire,
+        era,
+        "panel_status",
+        r#"{"panel":"missing","input":{"state":{"selected_issue":1,"selected_issue":2}}}"#,
+    );
+    assert_eq!(reply.code(), "invalid_arguments", "{reply:?}");
+}
+
+both_eras!(selected_arguments_reject_duplicate_state_before_panel_lookup);
+
+fn selected_arguments_are_presence_aware_and_bounded(era: Era) {
+    let mut world = World::start(era);
+    let malformed = [
+        r#""connection":null"#,
+        r#""connection":0"#,
+        r#""connection":-1"#,
+        r#""connection":1.0"#,
+        r#""connection":18446744073709551616"#,
+        r#""connection":1,"connection":2"#,
+        r#""input":null"#,
+        r#""input":{}"#,
+        r#""input":{"state":{}}"#,
+        r#""input":{"state":{"a":null}}"#,
+        r#""input":{"state":{"A":1}}"#,
+        r#""input":{"state":{"_a":1}}"#,
+        r#""input":{"state":{"a":1,"b":2,"c":3,"d":4,"e":5}}"#,
+        r#""input":{"state":{"a":1},"last":"b"}"#,
+        r#""input":{"state":{"a":1},"last":1}"#,
+        r#""input":{"state":{"a":1},"last":null,"last":null}"#,
+        r#""input":{"state":{"a":1},"state":{"b":2}}"#,
+        r#""input":{"state":{"a":1},"other":1}"#,
+        r#""input":{"state":{"a":1}},"input":{"state":{"b":2}}"#,
+        r#""connection":1,"input":{"state":{"a":1}}"#,
+        r#""other":1"#,
+    ];
+    for tool in ["panel_status", "refresh_panel"] {
+        for member in malformed {
+            let args = format!(r#"{{"panel":"missing",{member}}}"#);
+            let reply = raw_tool(&mut world.wire, era, tool, &args);
+            assert_eq!(
+                reply.code(),
+                "invalid_arguments",
+                "{tool}: {args}: {reply:?}"
+            );
+        }
+        let long_key = "a".repeat(65);
+        let args = format!(r#"{{"panel":"missing","input":{{"state":{{"{long_key}":1}}}}}}"#);
+        assert_eq!(
+            raw_tool(&mut world.wire, era, tool, &args).code(),
+            "invalid_arguments"
+        );
+        let valid_key = "a".repeat(64);
+        let args = format!(r#"{{"panel":"missing","input":{{"state":{{"{valid_key}":1}}}}}}"#);
+        assert_eq!(
+            raw_tool(&mut world.wire, era, tool, &args).code(),
+            "unknown_panel"
+        );
+    }
+    for input in [
+        r#"{"state":{"a":1}}"#,
+        r#"{"state":{"a":1},"last":null}"#,
+        r#"{"state":{"a":1,"b":[true,{"nested":null}]},"last":"a"}"#,
+        r#"{"state":{"a":1,"b":2,"c":3,"d":4}}"#,
+    ] {
+        for tool in ["panel_status", "refresh_panel"] {
+            let args = format!(r#"{{"panel":"missing","input":{input}}}"#);
+            assert_eq!(
+                raw_tool(&mut world.wire, era, tool, &args).code(),
+                "unknown_panel"
+            );
+        }
+    }
+    let listed = world.wire.call("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    for name in ["panel_status", "refresh_panel"] {
+        let schema = &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
+        let input = &schema["properties"]["input"];
+        assert_eq!(input["additionalProperties"], false);
+        assert_eq!(input["required"], json!(["state"]));
+        assert_eq!(input["properties"]["state"]["minProperties"], 1);
+        assert_eq!(input["properties"]["state"]["maxProperties"], 4);
+        assert_eq!(
+            input["properties"]["state"]["propertyNames"]["pattern"],
+            "^[a-z][a-z0-9_]{0,63}$"
+        );
+        assert_eq!(
+            input["properties"]["state"]["additionalProperties"]["not"]["type"],
+            "null"
+        );
+        assert!(input["description"]
+            .as_str()
+            .unwrap()
+            .contains("Runtime validation"));
+    }
+    let status = &tools
+        .iter()
+        .find(|tool| tool["name"] == "panel_status")
+        .unwrap()["inputSchema"];
+    assert_eq!(status["properties"]["connection"]["minimum"], 1);
+    assert_eq!(
+        status["properties"]["connection"]["maximum"].as_u64(),
+        Some(u64::MAX)
+    );
+    assert_eq!(status["not"]["required"], json!(["connection", "input"]));
+}
+
+both_eras!(selected_arguments_are_presence_aware_and_bounded);
+
+fn select_issue(world: &mut plugin_support::World, id: Option<&str>, request: u64) -> u64 {
+    use combine_protocol::{
+        ClientMessage, DaemonMessage, RequestId, SelectionJson, SelectionReason, SetSelection,
+    };
+    let value = id.map_or(Value::Null, |id| {
+        json!({
+            "backend":"github","site":"github.com","scope":"demo/project","id":id
+        })
+    });
+    world
+        .client
+        .send(&ClientMessage::SetSelection(SetSelection {
+            request: RequestId(request),
+            space: world.space.0.clone(),
+            key: "selected_issue".to_owned(),
+            value: SelectionJson::new(value.to_string()).unwrap(),
+            reason: SelectionReason::Gesture,
+            expected: None,
+        }));
+    world
+        .next(&world.client, WAIT, |message| match message {
+            DaemonMessage::SelectionSet(reply) if reply.request == RequestId(request) => {
+                Some(reply.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    world
+        .rig
+        .events(&world.space, None)
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event.source {
+            combined::model::EventSource::Client { connection }
+                if event.topic == "issue.selected" =>
+            {
+                Some(connection)
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn followed_issue(id: &str) -> Value {
+    json!({"state":{"selected_issue":{
+        "backend":"github","site":"github.com","scope":"demo/project","id":id
+    }},"last":"selected_issue"})
+}
+
+fn assert_neutral_run(run: &Value) {
+    assert_eq!(run["generation"], 0, "{run}");
+    assert_eq!(run["dropped"], 0);
+    for field in ["queued", "deferred", "running"] {
+        assert_eq!(run[field], false, "{field}: {run}");
+    }
+    for field in ["last", "last_good", "stream"] {
+        assert_eq!(run[field], Value::Null, "{field}: {run}");
+    }
+}
+
+fn selected_status_and_explicit_refresh_keep_targets_private(era: Era) {
+    let mut world = plugin_support::World::selection();
+    let mut wire = McpWire::open(&world.rig, cwd_caller(&world.rig), era);
+    let connection = select_issue(&mut world, Some("7"), 810);
+    assert!(world.engine.wait_for_runs(3));
+    let input = followed_issue("7");
+    let client_args = json!({"panel":"detail","connection":connection});
+    let explicit_args = json!({"panel":"detail","input":input});
+    let pending = wire.tool("panel_status", client_args.clone());
+    assert!(!pending.is_error, "{pending:?}");
+    assert_eq!(pending.body["run"]["running"], true);
+    assert_eq!(pending.body["run"]["last"], Value::Null);
+    assert_eq!(pending.body["run"]["last_good"], Value::Null);
+    assert_eq!(pending.body["run"]["stream"], Value::Null);
+    assert_eq!(pending.body["run"]["dropped"], 0);
+    let explicit = wire.tool("panel_status", explicit_args.clone());
+    assert_eq!(explicit.body, pending.body);
+    let revision = pending.body["revision"].as_u64().unwrap();
+    for field in [
+        "plugin",
+        "params",
+        "trust",
+        "problem",
+        "render_status",
+        "file_error",
+        "read_only",
+    ] {
+        assert!(
+            pending.body.get(field).is_some(),
+            "{field}: {:?}",
+            pending.body
+        );
+    }
+    assert!(pending.body["trust"]["manifest"].is_string());
+    world.finish(2, &plugin_support::log_result(1));
+    let client = poll("the selected client result", || {
+        let status = wire.tool("panel_status", client_args.clone());
+        status.body["run"]["last_good"]
+            .is_object()
+            .then_some(status.body)
+    });
+    let first = client["run"]["last_good"]["result_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(client["run"]["last_good"]["mark"], "current");
+    assert_eq!(client["run"]["last"]["outcome"], "ok");
+    assert_eq!(
+        wire.tool("panel_status", explicit_args.clone()).body["run"]["last_good"]["result_id"],
+        first
+    );
+
+    let refreshed = wire.tool("refresh_panel", explicit_args.clone());
+    assert!(!refreshed.is_error, "{refreshed:?}");
+    assert_eq!(refreshed.body.as_object().unwrap().len(), 3);
+    assert_eq!(refreshed.body["revision"], revision);
+    assert!(world.engine.wait_for_runs(4));
+    let admitted = world.engine.run(3);
+    assert!(admitted.scheduled);
+    assert_eq!(
+        admitted.request.selection.as_ref().unwrap().state["selected_issue"],
+        input["state"]["selected_issue"]
+    );
+    assert_eq!(
+        admitted.request.selection.as_ref().unwrap().last.as_deref(),
+        Some("selected_issue")
+    );
+    let attempt = wire.tool("panel_status", explicit_args.clone());
+    assert_eq!(
+        attempt.body["run"]["generation"],
+        refreshed.body["generation"]
+    );
+    assert_eq!(attempt.body["run"]["last"], Value::Null);
+    assert_eq!(attempt.body["run"]["last_good"]["result_id"], first);
+    assert_eq!(attempt.body["run"]["last_good"]["mark"], "stale");
+    assert_eq!(
+        wire.tool("panel_status", client_args.clone()).body["run"],
+        client["run"]
+    );
+    let busy = wire.tool("refresh_panel", explicit_args.clone());
+    assert_eq!(
+        busy.body["error"],
+        json!({"code":"busy","message":"an explicit refresh is already in flight"})
+    );
+    world
+        .engine
+        .finish(3, Ok(failed_run("private loader detail")));
+    let failed = poll("the explicit failure", || {
+        let status = wire.tool("panel_status", explicit_args.clone());
+        (status.body["run"]["last"]["outcome"] == "failed").then_some(status.body)
+    });
+    assert_eq!(
+        failed["run"]["last"]["generation"],
+        refreshed.body["generation"]
+    );
+    assert_eq!(failed["run"]["last_good"]["result_id"], first);
+    assert_eq!(failed["run"]["last_good"]["mark"], "failed");
+    assert_eq!(failed["run"]["last"]["code"], "loader_error");
+    assert!(!failed.to_string().contains("private loader detail"));
+
+    let refreshed = wire.tool("refresh_panel", explicit_args.clone());
+    assert!(!refreshed.is_error);
+    assert!(world.engine.wait_for_runs(5));
+    let records: Value = serde_json::from_str(&plugin_support::log_result(1)).unwrap();
+    world.finish(
+        4,
+        &json!({
+            "type":"combine/log@1","records":records["records"],"as_of":records["as_of"],
+            "errors":[{"source":"test","code":"source_failed","message":"partial"}]
+        })
+        .to_string(),
+    );
+    let partial = poll("the explicit partial result", || {
+        let status = wire.tool("panel_status", explicit_args.clone());
+        (status.body["run"]["last"]["outcome"] == "partial").then_some(status.body)
+    });
+    let second = partial["run"]["last_good"]["result_id"].as_str().unwrap();
+    assert_ne!(
+        first, second,
+        "separate publications must not collapse into one result ID"
+    );
+    assert_eq!(
+        partial["run"]["last_good"]["generation"],
+        refreshed.body["generation"]
+    );
+    assert_eq!(partial["run"]["last_good"]["mark"], "current");
+    assert_eq!(partial["run"]["last"]["records"], 1);
+    assert_eq!(partial["run"]["last"]["errors"], 1);
+    assert_eq!(
+        partial["run"]["last"]["finished_ms"],
+        partial["run"]["last_good"]["finished_ms"]
+    );
+    assert_eq!(partial["run"]["last"]["event"], Value::Null);
+    assert!(partial["run"]["last"]["recent_through"].is_object());
+    assert_eq!(
+        partial["run"]["last"]["recent_through"],
+        partial["run"]["last_good"]["recent_through"]
+    );
+    assert_eq!(
+        wire.tool("panel_status", client_args.clone()).body["run"],
+        client["run"]
+    );
+    assert_neutral_run(&wire.tool("panel_status", json!({"panel":"detail"})).body["run"]);
+    let list = wire.tool("list_panels", json!({}));
+    let listed = list.body["panels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|panel| panel["panel"] == "detail")
+        .unwrap();
+    assert_neutral_run(&listed["run"]);
+    let updated = wire.tool(
+        "update_panel",
+        json!({"panel":"detail","title":"Private detail"}),
+    );
+    assert!(!updated.is_error);
+    assert_neutral_run(&updated.body["run"]);
+
+    let missing = wire.tool(
+        "panel_status",
+        json!({"panel":"detail","input":followed_issue("99")}),
+    );
+    assert!(!missing.is_error);
+    assert_neutral_run(&missing.body["run"]);
+    let invalid = wire.tool(
+        "panel_status",
+        json!({"panel":"detail","input":{"state":{"not_followed":1}}}),
+    );
+    assert_eq!(
+        invalid.body["error"],
+        json!({"code":"invalid_field","field":"input","message":"invalid followed input for this panel"})
+    );
+    let future = wire.tool(
+        "panel_status",
+        json!({"panel":"detail","revision":u64::MAX,"connection":u64::MAX}),
+    );
+    assert_eq!(future.code(), "unknown_revision");
+    assert!(future.body["error"].get("field").is_none());
+    let invalid = wire.tool(
+        "panel_status",
+        json!({"panel":"detail","connection":u64::MAX}),
+    );
+    assert_eq!(
+        invalid.body["error"],
+        json!({"code":"invalid_field","field":"connection","message":"not a live app connection"})
+    );
+
+    select_issue(&mut world, None, 811);
+    let empty = wire.tool("panel_status", client_args.clone());
+    assert!(empty.body["run"]["generation"].as_u64().unwrap() > 0);
+    let mut run = empty.body["run"].clone();
+    run["generation"] = json!(0);
+    assert_neutral_run(&run);
+    let independent = wire.tool(
+        "panel_status",
+        json!({"panel":"issues","connection":connection}),
+    );
+    assert_eq!(
+        independent.body,
+        wire.tool("panel_status", json!({"panel":"issues"})).body
+    );
+    let reads = world.engine.runs();
+    for _ in 0..3 {
+        wire.tool("panel_status", explicit_args.clone());
+    }
+    quiet();
+    assert_eq!(world.engine.runs(), reads, "status must not schedule work");
+}
+
+both_eras!(selected_status_and_explicit_refresh_keep_targets_private);
+
+fn exact_input_world(era: Era, real_loader: bool) -> World {
+    let loader = r#"export default function load(ctx) {
+        if (!Object.isFrozen(ctx.state) || !Object.isFrozen(ctx.selection)) throw new Error("context not frozen");
+        if (Object.keys(ctx.state).length === 0) {
+            if (ctx.selection.last !== null) throw new Error("shared last");
+        } else {
+            if (Object.keys(ctx.state).join(",") !== "picked" || ctx.selection.last !== "picked") throw new Error("wrong followed context");
+            if (!Object.isFrozen(ctx.state.picked) || !Object.isFrozen(ctx.state.picked.nested) ||
+                !Object.isFrozen(ctx.state.picked.nested[0])) throw new Error("nested not frozen");
+            try { ctx.state.picked.nested[0].id = 9; } catch (_) {}
+            if (ctx.state.picked.nested[0].id !== 7) throw new Error("mutable state");
+        }
+        return [];
+    }"#;
+    let mut world = if real_loader {
+        let trust = Arc::new(FixedHostTrust::new());
+        let engine = Arc::new(combined::adapters::loader::QuickJsLoaderEngine::start(
+            combined::adapters::loader::LoaderLimits::default(),
+            Arc::new(WallNow),
+        ));
+        let rig = PanelRig::with_config(PanelServerConfig {
+            options: wire_options(),
+            host_trust: Some(trust.clone()),
+            loader_engine: Some(engine),
+            ..PanelServerConfig::default()
+        });
+        World::over(rig, trust, HeldLoaderEngine::new(), String::new(), era)
+    } else {
+        World::start(era)
+    };
+    world.trust.install(Scope::Host, &[
+        ("plugin.json", r#"{"version":1,"name":"focus","release":"1.0.0","kinds":["choices","detail"],"panels":{
+            "choices":{"title":"Choices","kind":"focus@1/choices","loader":"l.js"},
+            "detail":{"title":"Detail","kind":"focus@1/detail","loader":"l.js"}
+        }}"#),
+        ("l.js", if real_loader { loader } else { LOADER }),
+        ("kinds/choices.json", r#"{"version":1,"title":"Choices","record":"combine/log@1","selection":{"sets":"picked","value":"/text","schema":{"type":"object"}},"view":{}}"#),
+        ("kinds/detail.json", r#"{"version":1,"title":"Detail","record":"combine/log@1","selection":{"reads":"picked"},"view":{}}"#),
+    ]);
+    world.panel("choices", &panel_json("focus@1/choices"));
+    world.panel("detail", &panel_json("focus@1/detail"));
+    world.approve("choices");
+    world.approve("detail");
+    if real_loader {
+        world.wait_state("choices", "validated");
+    } else {
+        assert!(world.engine.wait_for_runs(1));
+        world.finish_ok(0);
+        world.wait_state("choices", "validated");
+    }
+    world
+}
+
+fn explicit_input_preserves_raw_numbers_and_retained_identity(era: Era) {
+    let mut world = exact_input_world(era, false);
+    let input = |n: &str, last: &str| {
+        format!(
+            r#"{{"panel":"detail","input":{{"state":{{"picked":{{"n":{n},"object":{{"z":2,"a":1}}}}}},"last":{last}}}}}"#
+        )
+    };
+    let numbers = [
+        "9007199254740992",
+        "9007199254740993",
+        "18446744073709551615",
+        "-9223372036854775808",
+        "1",
+        "1.00",
+        "-0",
+        "0",
+        "0.0",
+    ];
+    let mut ids = Vec::new();
+    for (index, number) in numbers.iter().enumerate() {
+        let args = input(number, "null");
+        let refreshed = raw_tool(&mut world.wire, era, "refresh_panel", &args);
+        assert!(!refreshed.is_error, "{number}: {refreshed:?}");
+        assert!(world.engine.wait_for_runs(index + 2));
+        let admitted = world.engine.run(index + 1).request.selection.unwrap();
+        assert_eq!(
+            combined::core::canonical_json(&admitted.state["picked"]["n"]),
+            combined::core::canonical_json(&serde_json::from_str::<Value>(number).unwrap())
+        );
+        world.finish_ok(index + 1);
+        let status = poll("the exact explicit publication", || {
+            let status = raw_tool(&mut world.wire, era, "panel_status", &args);
+            (status.body["run"]["last"]["generation"] == refreshed.body["generation"]
+                && status.body["run"]["last_good"].is_object())
+            .then_some(status.body)
+        });
+        let id = status["run"]["last_good"]["result_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!ids.contains(&id));
+        ids.push(id.clone());
+        if *number == "1.00" {
+            let equivalent = r#"{"panel":"detail","input":{"state":{"picked":{"object":{"a":1,"z":2},"n":1e0}}}}"#;
+            assert_eq!(
+                raw_tool(&mut world.wire, era, "panel_status", equivalent).body["run"]["last_good"]
+                    ["result_id"],
+                id
+            );
+        }
+        let changed_last = raw_tool(
+            &mut world.wire,
+            era,
+            "panel_status",
+            &input(number, r#""picked""#),
+        );
+        assert_neutral_run(&changed_last.body["run"]);
+    }
+    for (number, id) in numbers.iter().zip(&ids) {
+        let status = raw_tool(&mut world.wire, era, "panel_status", &input(number, "null"));
+        assert_eq!(
+            status.body["run"]["last_good"]["result_id"], *id,
+            "{number}"
+        );
+        assert_eq!(
+            status.body["run"]["last_good"]["mark"],
+            if *number == "0.0" { "current" } else { "stale" }
+        );
+        if *number != "0.0" {
+            assert_eq!(
+                status.body["run"]["last"],
+                Value::Null,
+                "retained-only status must not invent a terminal attempt"
+            );
+            assert_eq!(
+                status.body["run"]["generation"],
+                status.body["run"]["last_good"]["generation"]
+            );
+        }
+    }
+    let missing = raw_tool(
+        &mut world.wire,
+        era,
+        "panel_status",
+        &input("9007199254740994", "null"),
+    );
+    assert_neutral_run(&missing.body["run"]);
+    assert_eq!(world.engine.runs(), numbers.len() + 1);
+}
+
+both_eras!(explicit_input_preserves_raw_numbers_and_retained_identity);
+
+fn explicit_refresh_reaches_the_real_frozen_loader_context(era: Era) {
+    let mut world = exact_input_world(era, true);
+    let args = json!({"panel":"detail","input":{
+        "state":{"picked":{"nested":[{"id":7}],"array":[1,2]}},"last":"picked"
+    }});
+    let refreshed = world.wire.tool("refresh_panel", args.clone());
+    assert!(!refreshed.is_error, "{refreshed:?}");
+    let status = poll("the real explicit loader outcome", || {
+        let status = world.wire.tool("panel_status", args.clone());
+        status.body["run"]["last"]
+            .is_object()
+            .then_some(status.body)
+    });
+    assert_eq!(status["run"]["last"]["outcome"], "ok", "{status}");
+    assert_eq!(
+        status["run"]["last"]["generation"],
+        refreshed.body["generation"]
+    );
+    assert_eq!(status["run"]["last"]["records"], 0);
+    assert!(status["run"]["last_good"]["result_id"].is_string());
+    assert_neutral_run(&world.status("detail").body["run"]);
+}
+
+both_eras!(explicit_refresh_reaches_the_real_frozen_loader_context);
+
+fn explicit_refresh_keeps_ordinary_refusal_precedence(era: Era) {
+    let mut world = World::start(era);
+    let input = json!({"state":{"not_followed":"private"}});
+    let static_panel = world.wire.tool(
+        "create_panel",
+        json!({
+            "id":"doc","renderer":"markdown","content":"hello"
+        }),
+    );
+    assert!(!static_panel.is_error);
+    assert_eq!(
+        world
+            .wire
+            .tool("refresh_panel", json!({"panel":"missing","input":input}))
+            .code(),
+        "unknown_panel"
+    );
+    assert_eq!(
+        world
+            .wire
+            .tool("refresh_panel", json!({"panel":"doc","input":input}))
+            .code(),
+        "not_a_plugin_panel"
+    );
+    let static_input = world
+        .wire
+        .tool("panel_status", json!({"panel":"doc","input":input}));
+    assert_eq!(
+        static_input.body["error"],
+        json!({
+            "code":"invalid_field","field":"input","message":"invalid followed input for this panel"
+        })
+    );
+    world.panel("untrusted", &panel_json("jira@1/list"));
+    world.wait_state("untrusted", "untrusted");
+    world.panel("unavailable", &panel_json("missing@1/list"));
+    world.wait_state("unavailable", "failed");
+    world.panel(
+        "bad",
+        &panel_json_with("jira@1/proj", json!({"project":"PROJ","limit":0})),
+    );
+    world.wait_state("bad", "failed");
+    for (panel, code) in [
+        ("untrusted", "untrusted"),
+        ("unavailable", "plugin_unavailable"),
+        ("bad", "invalid_params"),
+    ] {
+        let refused = world
+            .wire
+            .tool("refresh_panel", json!({"panel":panel,"input":input}));
+        assert_eq!(refused.code(), code, "{refused:?}");
+        assert!(refused.body["error"].get("field").is_none());
+    }
+    let removed = world
+        .wire
+        .tool("remove_panel", json!({"panel":"untrusted"}));
+    assert!(!removed.is_error);
+    assert_eq!(
+        world
+            .wire
+            .tool("refresh_panel", json!({"panel":"untrusted","input":input}))
+            .code(),
+        "removed"
+    );
+    assert_eq!(world.engine.runs(), 0);
+}
+
+both_eras!(explicit_refresh_keeps_ordinary_refusal_precedence);
+
+fn selected_status_and_refresh_respect_the_real_input_barrier(era: Era) {
+    let (base, store) = plugin_support::World::stalling();
+    let mut world = plugin_support::World::selection_in(base);
+    let mut wire = McpWire::open(&world.rig, cwd_caller(&world.rig), era);
+    let connection = select_issue(&mut world, Some("7"), 820);
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &plugin_support::log_result(1));
+    world.entry_until("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.announcement.is_some())
+    });
+    let lock = store.stall(&world.space, LOCK);
+    world.write(LOCK, r#"{"version":1,"plugins":{}}"#);
+    poll("the selected input barrier", || {
+        store.entered().then_some(())
+    });
+    for args in [
+        json!({"panel":"detail","connection":connection}),
+        json!({"panel":"detail","input":followed_issue("7")}),
+    ] {
+        let refused = wire.tool("panel_status", args);
+        assert_eq!(
+            refused.body["error"],
+            json!({
+                "code":"space_loading",
+                "message":"the space's selection bindings are still loading; try again"
+            })
+        );
+    }
+    let refreshed = wire.tool(
+        "refresh_panel",
+        json!({"panel":"detail","input":followed_issue("7")}),
+    );
+    assert_eq!(refreshed.code(), "space_loading");
+    assert!(refreshed.body["error"].get("field").is_none());
+    let future = wire.tool(
+        "panel_status",
+        json!({"panel":"detail","revision":u64::MAX,"input":followed_issue("7")}),
+    );
+    assert_eq!(future.code(), "unknown_revision");
+    lock.release();
+    poll("the released selected input barrier", || {
+        let status = wire.tool(
+            "panel_status",
+            json!({"panel":"detail","input":followed_issue("7")}),
+        );
+        (!status.is_error).then_some(())
+    });
+}
+
+both_eras!(selected_status_and_refresh_respect_the_real_input_barrier);
+
+fn connection_selector_requires_the_live_app_roster_and_preserves_render_facts(era: Era) {
+    use combine_protocol::{ClientMessage, PanelError, RenderStatus, ReportRender};
+    let mut world = plugin_support::World::selection();
+    let mut wire = McpWire::open(&world.rig, cwd_caller(&world.rig), era);
+    let connection = select_issue(&mut world, Some("7"), 830);
+    let doc = wire.tool(
+        "create_panel",
+        json!({"id":"doc","renderer":"markdown","content":"hello"}),
+    );
+    assert!(!doc.is_error);
+    let revision = doc.body["revision"].as_u64().unwrap();
+    let report = ReportRender {
+        space: world.space.0.clone(),
+        panel: "doc".to_owned(),
+        revision,
+        status: RenderStatus::RenderFailed,
+        error: Some(PanelError {
+            code: "draw_failed".to_owned(),
+            message: "plain render error".to_owned(),
+            line: None,
+            column: None,
+            snippet: None,
+        }),
+    };
+    world
+        .client
+        .send(&ClientMessage::ReportRender(report.clone()));
+    let status = poll("the app render report", || {
+        let status = wire.tool(
+            "panel_status",
+            json!({"panel":"doc","connection":connection,"revision":0}),
+        );
+        (status.body["render_status"]
+            .as_array()
+            .is_some_and(|reports| reports.len() == 1))
+        .then_some(status.body)
+    });
+    assert_eq!(status["superseded"], true);
+    assert_eq!(status["render_status"][0]["status"], "render_failed");
+    assert_eq!(status["render_status"][0]["revision"], revision);
+    assert_eq!(
+        status["render_status"][0]["error"]["message"],
+        "plain render error"
+    );
+    assert!(status.get("run").is_none());
+
+    let mut mcp_only = McpWire::open(&world.rig, cwd_caller(&world.rig), era).into_client();
+    mcp_only.send(&ClientMessage::ReportRender(ReportRender {
+        status: RenderStatus::Rendered,
+        error: None,
+        ..report
+    }));
+    let non_app = poll("the MCP-only transport's render event", || {
+        world
+            .rig
+            .events(&world.space, None)
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| {
+                if event.topic != "panel.rendered" {
+                    return None;
+                }
+                match event.source {
+                    combined::model::EventSource::Client { connection: id } if id != connection => {
+                        Some(id)
+                    }
+                    _ => None,
+                }
+            })
+    });
+    let refused = wire.tool(
+        "panel_status",
+        json!({"panel":"detail","connection":non_app}),
+    );
+    assert_eq!(
+        refused.body["error"],
+        json!({
+            "code":"invalid_field","field":"connection","message":"not a live app connection"
+        })
+    );
+    let missing = wire.tool(
+        "panel_status",
+        json!({"panel":"missing","connection":non_app}),
+    );
+    assert_eq!(missing.code(), "unknown_panel");
+    let replacement = world.rig.client();
+    drop(std::mem::replace(&mut world.client, replacement));
+    poll("the retired app connection", || {
+        let refused = wire.tool(
+            "panel_status",
+            json!({"panel":"detail","connection":connection}),
+        );
+        (refused.is_error && refused.body["error"]["code"] == "invalid_field").then_some(())
+    });
+}
+
+both_eras!(connection_selector_requires_the_live_app_roster_and_preserves_render_facts);
+
 fn prospective_selection_conflicts_refuse_both_fill_and_explicit_read_creates(era: Era) {
     let world = plugin_support::World::selection();
     let mut wire = McpWire::open(&world.rig, cwd_caller(&world.rig), era);
