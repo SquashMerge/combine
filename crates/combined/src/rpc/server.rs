@@ -5212,8 +5212,83 @@ mod tests {
             assert!(rig.server.pending_creates.is_empty());
         }
 
+        async fn create_guard_retains_the_sole_member(route: CreateRoute, failed: bool) {
+            let mut rig = Rig::new().await;
+            rig.ready();
+            let conn = rig.connect();
+            rig.watch(conn, 1);
+            let now = rig.server.clock.now();
+            rig.server.begin_selection_changes();
+            rig.server.panels.close(&rig.space, "detail", now).unwrap();
+            rig.server.accept_selection_changes();
+            rig.drain_panels().await;
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            assert!(rig
+                .server
+                .panels
+                .selection_inventory(&rig.space)
+                .unwrap()
+                .all(|member| member.id != "detail"));
+
+            rig.server.apply_deferred(Deferred::Change(
+                rig.space.clone(),
+                "panels/issues/panel.json".to_owned(),
+            ));
+            if failed {
+                rig.server.begin_selection_changes();
+                rig.server
+                    .panels
+                    .tick(now.saturating_add(Millis(100)), START_WALL_MS);
+                rig.server.accept_selection_changes();
+                let effects = rig.server.panels.take_effects();
+                assert!(effects
+                    .iter()
+                    .any(|effect| matches!(effect, PanelEffect::Read { .. })));
+                rig.read(
+                    "issues",
+                    PanelRead::from(Err(StoreError::Unavailable("offline".to_owned()))),
+                );
+            }
+            let conflict =
+                "the space already has a kind that sets selected_issue with another schema";
+            rig.refuse_create(route, conn, conflict);
+
+            rig.server.begin_selection_changes();
+            rig.server.panels.close(&rig.space, "issues", now).unwrap();
+            rig.server.accept_selection_changes();
+            rig.drain_panels().await;
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            assert!(
+                rig.create(route, conn, "focus@1/wrong").is_ok(),
+                "{route:?}: ending the sole retained membership admits the candidate"
+            );
+            rig.drain_panels().await;
+        }
+
         #[tokio::test]
-        async fn both_create_guards_retain_pending_failed_and_provisionally_removed_member_slots() {
+        async fn mcp_create_guard_retains_the_sole_pending_member() {
+            create_guard_retains_the_sole_member(CreateRoute::Mcp, false).await;
+        }
+
+        #[tokio::test]
+        async fn picker_create_guard_retains_the_sole_pending_member() {
+            create_guard_retains_the_sole_member(CreateRoute::Picker, false).await;
+        }
+
+        #[tokio::test]
+        async fn mcp_create_guard_retains_the_sole_failed_member() {
+            create_guard_retains_the_sole_member(CreateRoute::Mcp, true).await;
+        }
+
+        #[tokio::test]
+        async fn picker_create_guard_retains_the_sole_failed_member() {
+            create_guard_retains_the_sole_member(CreateRoute::Picker, true).await;
+        }
+
+        #[tokio::test]
+        async fn both_create_guards_retain_provisionally_removed_member_slots() {
             let conflict =
                 "the space already has a kind that sets selected_issue with another schema";
             for route in [CreateRoute::Mcp, CreateRoute::Picker] {
@@ -5222,27 +5297,6 @@ mod tests {
                 let conn = rig.connect();
                 rig.watch(conn, 1);
                 let now = rig.server.clock.now();
-                rig.server.apply_deferred(Deferred::Change(
-                    rig.space.clone(),
-                    "panels/issues/panel.json".to_owned(),
-                ));
-                rig.refuse_create(route, conn, conflict);
-                rig.server.begin_selection_changes();
-                rig.server
-                    .panels
-                    .tick(now.saturating_add(Millis(100)), START_WALL_MS);
-                rig.server.accept_selection_changes();
-                // Consume the requested read, but deliver a real failed lane outcome before
-                // any retry. A failed read must not become fictional empty agreement.
-                let effects = rig.server.panels.take_effects();
-                assert!(effects
-                    .iter()
-                    .any(|e| matches!(e, PanelEffect::Read { .. })));
-                rig.read(
-                    "issues",
-                    PanelRead::from(Err(StoreError::Unavailable("offline".to_owned()))),
-                );
-                rig.refuse_create(route, conn, conflict);
                 rig.server.begin_selection_changes();
                 rig.server.panels.remove(&rig.space, "detail", now).unwrap();
                 rig.server.accept_selection_changes();
