@@ -173,14 +173,25 @@ export function ViewTable({ node, records, factory }: {
     const hasGeometry = () => disclosures.every((details) => details.open)
       && host.clientWidth > 0 && host.clientHeight > 0;
     const typeAhead = createTypeAhead();
-    // Each drawn cell piece until the table drops its row: then its tooltip site retires.
+    // Each drawn cell piece until the table drops its row: then its tooltip site retires. A native
+    // scroll repaints the window without an update, so every draw also queues a sweep that runs once
+    // the paint is done, which keeps this to the cells in the window.
     const drawn = new Map<HTMLElement, () => void>();
+    let sweeping = false;
     const retireDropped = (all: boolean) => {
       for (const [element, retire] of drawn) {
         if (!all && element.isConnected) continue;
         drawn.delete(element);
         retire();
       }
+    };
+    const sweep = () => {
+      if (sweeping) return;
+      sweeping = true;
+      queueMicrotask(() => {
+        sweeping = false;
+        retireDropped(false);
+      });
     };
     const presentation: Presentation = {
       cell: ({ rowId, columnIndex }) => {
@@ -192,6 +203,7 @@ export function ViewTable({ node, records, factory }: {
         const draw = (owner: Document, adapter?: PieceInteraction) => {
           const { element, retire } = drawPiece(owner, piece, adapter, { latest, cell: true });
           drawn.set(element, retire);
+          sweep();
           return element;
         };
         if (!hooked) return { key, draw: (owner) => draw(owner) };

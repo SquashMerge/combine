@@ -123,7 +123,11 @@ export function drawPiece(
     ? registerViewTooltip(element, () => {
       const shown = latest();
       return shown.tooltip ?? clippedCellText(element, shown);
-    }, { cell: true })
+    }, {
+      cell: true,
+      // The default belongs to the whole cell; an authored tooltip to its piece.
+      node: () => latest().tooltip === undefined ? element.parentElement ?? element : element,
+    })
     : registerViewTooltip(element, () => latest().tooltip ?? '');
   if (adapter !== undefined) {
     syncPieceInteraction(element, adapter.current());

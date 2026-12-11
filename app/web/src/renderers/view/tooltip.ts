@@ -17,18 +17,21 @@ const MARGIN = 4;
 interface Entry {
   text: () => string;
   cell: boolean;
+  node?: (() => Element) | undefined;
 }
 
 export interface ViewTooltipOptions {
   cell?: boolean;
+  /** The element a hover tooltip describes, its node, when that isn't the site: a cell's default names the cell. */
+  node?: () => Element;
 }
 
 const sites = new WeakMap<Element, Entry>();
 
 interface Active {
-  /** What the pointer is over (hover) or the focused site: moves within it don't restart anything. */
+  /** What the pointer is over (hover) or the focused site: what a delay's check starts from. */
   key: Element;
-  /** The site whose text shows, once it shows. */
+  /** The site whose text shows, once it shows: continuity and dismissal follow it. */
   site: Element;
   trigger: 'hover' | 'focus';
   timer?: ReturnType<typeof setTimeout>;
@@ -83,6 +86,15 @@ function hovered(target: EventTarget | null): Element | null {
     if (site !== undefined && (sites.get(site)!.cell || textOf(site) !== '')) return site;
   }
   return null;
+}
+
+/** Whether the pointer over `key` may still be on `node`'s node: it is that site, or a cell inside it. */
+function within(node: Element, key: Element): boolean {
+  return key === node || (sites.get(key)?.cell === true && node.contains(key));
+}
+
+function hoverNode(site: Element): Element {
+  return sites.get(site)?.node?.() ?? site;
 }
 
 function boxOf(site: Element): Element {
@@ -140,25 +152,48 @@ function show(site: Element, trigger: 'hover' | 'focus', described: Element, key
   describe(described);
 }
 
+/**
+ * Texts are read, and cells measured, when the delay from `key` ends: the innermost site from `key`
+ * outward with text then shows, unless it is the one already showing or the one dismissed.
+ */
+function schedule(key: Element): void {
+  const pending = active!;
+  if (pending.timer !== undefined) clearTimeout(pending.timer);
+  pending.timer = setTimeout(() => {
+    delete pending.timer;
+    if (active !== pending) return;
+    const site = resolve(key);
+    if (pending.element !== undefined && site === pending.site) return;
+    if (site === null || site === suppressed) {
+      if (pending.element !== undefined) clear();
+      return;
+    }
+    show(site, 'hover', hoverNode(site), key);
+  }, VIEW_TOOLTIP_DELAY_MS);
+}
+
 function onMouseOver(event: Event): void {
   if (active?.trigger === 'focus' && active.element !== undefined) return;
   const next = hovered(event.target);
-  if (next !== suppressed) suppressed = null;
+  if (suppressed !== null && (next === null || !within(suppressed, next))) suppressed = null;
   if (next === null) {
     if (active?.trigger === 'hover') clear();
     return;
   }
-  if (next === suppressed || next === active?.key) return;
+  if (next === active?.key || next === suppressed) return;
+  if (active?.element !== undefined && within(active.site, next)) {
+    // Still on the shown tooltip's node: it stays, and a cell's own text is checked when the delay ends.
+    active.key = next;
+    if (next !== active.site) schedule(next);
+    else if (active.timer !== undefined) {
+      clearTimeout(active.timer);
+      delete active.timer;
+    }
+    return;
+  }
   clear();
-  const pending: Active = { key: next, site: next, trigger: 'hover' };
-  active = pending;
-  // Texts are read, and cells measured, when the delay ends: the innermost site from the hovered
-  // one outward with text then shows. With none, nothing shows until the pointer moves on.
-  pending.timer = setTimeout(() => {
-    delete pending.timer;
-    const site = resolve(next);
-    if (site !== null) show(site, 'hover', site, next);
-  }, VIEW_TOOLTIP_DELAY_MS);
+  active = { key: next, site: next, trigger: 'hover' };
+  schedule(next);
 }
 
 function onMouseOut(event: Event): void {
@@ -171,7 +206,7 @@ function onMouseOut(event: Event): void {
 function onMouseDown(): void {
   keyboard = false;
   if (active === null) return;
-  suppressed = active.key;
+  suppressed = active.element !== undefined ? active.site : active.key;
   clear();
 }
 
@@ -179,7 +214,7 @@ function onKeyDown(event: Event): void {
   const key = event as KeyboardEvent;
   keyboard = true;
   if (key.key !== 'Escape' || key.isComposing || active === null) return;
-  suppressed = active.key;
+  suppressed = active.element !== undefined ? active.site : active.key;
   clear();
 }
 
@@ -256,7 +291,7 @@ function acquire(): () => void {
 export function registerViewTooltip(
   site: Element, text: () => string, options: ViewTooltipOptions = {},
 ): () => void {
-  const entry: Entry = { text, cell: options.cell === true };
+  const entry: Entry = { text, cell: options.cell === true, node: options.node };
   sites.set(site, entry);
   return () => {
     if (sites.get(site) === entry) sites.delete(site);
@@ -266,17 +301,18 @@ export function registerViewTooltip(
 }
 
 /**
- * After a draw at or around `scope`: an open tooltip whose site is `scope` or inside it takes the
- * site's current text in place, and clears when that text is now empty or the site is gone.
+ * After a draw at or around `scope`: an open tooltip clears if its site is gone, and one whose site
+ * is `scope` or inside it takes the site's current text in place, clearing if that is now empty.
  */
 export function refreshViewTooltip(scope: Element | null): void {
   const shown = active?.element;
   if (active === null || scope === null || shown === undefined) return;
-  if (active.site !== scope && !scope.contains(active.site)) return;
+  // A site the draw dropped retires wherever it was.
   if (!active.site.isConnected) {
     clear();
     return;
   }
+  if (active.site !== scope && !scope.contains(active.site)) return;
   const text = textOf(active.site);
   if (text === '') {
     clear();

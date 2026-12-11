@@ -484,7 +484,7 @@ describe('AC3', () => {
     else expect(tooltip()?.textContent).toBe(expected);
   }
 
-  async function cellHover(view: unknown, rows: readonly unknown[], clipped: () => boolean) {
+  async function cellHover(view: unknown, rows: readonly unknown[], clipped: (cell: HTMLElement) => boolean) {
     viewport();
     clipCellsWhen(clipped);
     render(show(view, rows));
@@ -509,7 +509,62 @@ describe('AC3', () => {
     hover(q('[role="gridcell"]'));
     advance(500);
     expect(tooltip()?.textContent).toBe(LONG);
-    expect(q('[role="gridcell"] > *').getAttribute('aria-describedby')).toBe(VIEW_TOOLTIP_ID);
+    // The whole cell is the default's node, so the gridcell names it.
+    expect(q('[role="gridcell"]').getAttribute('aria-describedby')).toBe(VIEW_TOOLTIP_ID);
+    expect(q('[role="gridcell"] > *').hasAttribute('aria-describedby')).toBe(false);
+    fireEvent.mouseOut(q('[role="gridcell"]'), { relatedTarget: null });
+    expect(q('[role="gridcell"]').hasAttribute('aria-describedby')).toBe(false);
+  });
+
+  describe("the table's fallback tooltip over fitting cells", () => {
+    const fallback = { ...column({ node: 'text', value: '/t' }), tooltip: 'Table' };
+    const cells = () => [...document.querySelectorAll<HTMLElement>('[role="gridcell"]')];
+
+    async function fallbackShown(rows: readonly unknown[], clipped: (cell: HTMLElement) => boolean = () => false) {
+      await cellHover(fallback, rows, clipped);
+      hover(cells()[0]!);
+      advance(500);
+      expect(tooltip()?.textContent).toBe('Table');
+    }
+
+    it('moving to another fitting cell keeps it shown with no gap', async () => {
+      await fallbackShown([{ t: 'a' }, { t: 'b' }]);
+      const shown = tooltip();
+      hover(cells()[1]!.firstElementChild!);
+      expect(tooltip()).toBe(shown);
+      advance(250);
+      expect(tooltip()).toBe(shown);
+      advance(750);
+      expect(tooltip()).toBe(shown);
+      expect(shown?.textContent).toBe('Table');
+    });
+
+    it("after Escape, another fitting cell doesn't bring it back until the pointer leaves the table", async () => {
+      await fallbackShown([{ t: 'a' }, { t: 'b' }]);
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(tooltip()).toBeNull();
+      hover(cells()[1]!);
+      advance(1000);
+      expect(tooltip()).toBeNull();
+      hover(cells()[0]!.firstElementChild!);
+      advance(1000);
+      expect(tooltip()).toBeNull();
+      fireEvent.mouseOut(cells()[0]!, { relatedTarget: null });
+      hover(cells()[1]!);
+      advance(500);
+      expect(tooltip()?.textContent).toBe('Table');
+    });
+
+    it("moving to a cell that is clipped when its delay ends shows that cell's default", async () => {
+      let clipping = false;
+      await fallbackShown([{ t: 'short' }, { t: LONG }], (cell) => clipping && cell.textContent?.includes(LONG) === true);
+      hover(cells()[1]!);
+      expect(tooltip()?.textContent).toBe('Table');
+      clipping = true;
+      advance(500);
+      expect(tooltip()?.textContent).toBe(LONG);
+      expect(cells()[1]!.getAttribute('aria-describedby')).toBe(VIEW_TOOLTIP_ID);
+    });
   });
 
   it("an authored cell tooltip still wins when the gridcell is hovered", async () => {
@@ -560,6 +615,8 @@ describe('AC3', () => {
     keyboardFocus(label);
     expect(tooltip()?.textContent).toBe(LONG);
     expect(document.activeElement).toBe(label);
+    expect(label.getAttribute('aria-describedby')).toBe(VIEW_TOOLTIP_ID);
+    expect(q('[role="gridcell"]').hasAttribute('aria-describedby')).toBe(false);
     expect(q('[role="gridcell"]').hasAttribute('tabindex')).toBe(false);
   });
 
