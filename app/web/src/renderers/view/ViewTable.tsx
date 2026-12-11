@@ -174,8 +174,9 @@ export function ViewTable({ node, records, factory }: {
       && host.clientWidth > 0 && host.clientHeight > 0;
     const typeAhead = createTypeAhead();
     // Each drawn cell piece until the table drops its row: then its tooltip site retires. A native
-    // scroll repaints the window without an update, so every draw also queues a sweep that runs once
-    // the paint is done, which keeps this to the cells in the window.
+    // scroll repaints the window without an update, so every draw queues a sweep that runs once the
+    // paint is done, and so does every scroll inside the table, for a paint that only removes rows.
+    // That keeps this to the cells in the window.
     const drawn = new Map<HTMLElement, () => void>();
     let sweeping = false;
     const retireDropped = (all: boolean) => {
@@ -193,6 +194,15 @@ export function ViewTable({ node, records, factory }: {
         retireDropped(false);
       });
     };
+    // Capture runs before the scroller's own listener paints, so sweep after this event's dispatch.
+    let afterScroll: ReturnType<typeof setTimeout> | undefined;
+    const onScroll = () => {
+      afterScroll ??= setTimeout(() => {
+        afterScroll = undefined;
+        sweep();
+      }, 0);
+    };
+    host.addEventListener('scroll', onScroll, { capture: true, passive: true });
     const presentation: Presentation = {
       cell: ({ rowId, columnIndex }) => {
         const cell = displayed?.rows.get(rowId)?.pieces[columnIndex];
@@ -301,6 +311,8 @@ export function ViewTable({ node, records, factory }: {
       observer.disconnect();
       visibilityObserver?.disconnect();
       disclosures.forEach((details) => details.removeEventListener('toggle', onSizeOrToggle));
+      host.removeEventListener('scroll', onScroll, { capture: true });
+      if (afterScroll !== undefined) clearTimeout(afterScroll);
       sync.current = null;
       displayed = null;
       committed = null;

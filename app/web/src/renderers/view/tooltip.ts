@@ -117,9 +117,16 @@ function describe(element: Element): void {
   element.setAttribute('aria-describedby', previous === null ? VIEW_TOOLTIP_ID : `${previous} ${VIEW_TOOLTIP_ID}`);
 }
 
+/** The one way a pending hover check stops: every transition that keeps or replaces `active` goes through it. */
+function cancelPending(): void {
+  if (active?.timer === undefined) return;
+  clearTimeout(active.timer);
+  delete active.timer;
+}
+
 function clear(): void {
   if (active === null) return;
-  if (active.timer !== undefined) clearTimeout(active.timer);
+  cancelPending();
   restore();
   active.element?.remove();
   active = null;
@@ -157,8 +164,8 @@ function show(site: Element, trigger: 'hover' | 'focus', described: Element, key
  * outward with text then shows, unless it is the one already showing or the one dismissed.
  */
 function schedule(key: Element): void {
+  cancelPending();
   const pending = active!;
-  if (pending.timer !== undefined) clearTimeout(pending.timer);
   pending.timer = setTimeout(() => {
     delete pending.timer;
     if (active !== pending) return;
@@ -185,10 +192,7 @@ function onMouseOver(event: Event): void {
     // Still on the shown tooltip's node: it stays, and a cell's own text is checked when the delay ends.
     active.key = next;
     if (next !== active.site) schedule(next);
-    else if (active.timer !== undefined) {
-      clearTimeout(active.timer);
-      delete active.timer;
-    }
+    else cancelPending();
     return;
   }
   clear();
@@ -197,10 +201,10 @@ function onMouseOver(event: Event): void {
 }
 
 function onMouseOut(event: Event): void {
-  if ((event as MouseEvent).relatedTarget === null && active?.trigger === 'hover') {
-    clear();
-    suppressed = null;
-  }
+  if ((event as MouseEvent).relatedTarget !== null) return;
+  // The pointer left the window: it is on no node now, so a dismissal ends too.
+  suppressed = null;
+  if (active?.trigger === 'hover') clear();
 }
 
 function onMouseDown(): void {
@@ -228,6 +232,8 @@ function onFocusIn(event: Event): void {
     return;
   }
   if (next === active?.site && active.element !== undefined) {
+    // Keyboard focus takes the open tooltip over: a hover check still pending must not replace it.
+    cancelPending();
     active.trigger = 'focus';
     active.key = next;
     describe(target);
@@ -302,7 +308,8 @@ export function registerViewTooltip(
 
 /**
  * After a draw at or around `scope`: an open tooltip clears if its site is gone, and one whose site
- * is `scope` or inside it takes the site's current text in place, clearing if that is now empty.
+ * is `scope` or inside it takes the site's current text and description target in place, clearing
+ * if that text is now empty.
  */
 export function refreshViewTooltip(scope: Element | null): void {
   const shown = active?.element;
@@ -317,6 +324,12 @@ export function refreshViewTooltip(scope: Element | null): void {
   if (text === '') {
     clear();
     return;
+  }
+  // A hover tooltip describes its node, which can change with the text (a cell's authored text or its
+  // default); a keyboard one keeps describing the focused element.
+  if (active.trigger === 'hover') {
+    const node = hoverNode(active.site);
+    if (active.described?.element !== node) describe(node);
   }
   const next = truncateText(text, VIEW_TOOLTIP_MAX_LENGTH);
   if (shown.textContent === next) return;

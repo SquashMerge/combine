@@ -76,3 +76,30 @@ it('scrolling a virtual view table back and forth keeps only the window\'s cell 
   // The scrolls drew far more cells than the window holds; all but the window's were retired.
   expect(vi.mocked(drawPiece).mock.calls.length).toBeGreaterThan(4 * inWindow);
 });
+
+it('a scroll whose paint only removes rows still retires their cell tooltip sites', async () => {
+  viewport();
+  const records = Array.from({ length: 400 }, (_, i) => ({ t: `row ${i}` }));
+  render(<View
+    view={{ node: 'table', columns: [{ label: 'T', cell: { node: 'text', value: '/t', tooltip: 'Tip {/t}' } }] }}
+    records={records} nowMs={0} zone={0}
+  />);
+  await screen.findByRole('grid');
+  const scroller = document.querySelector<HTMLElement>('.records-scroller')!;
+  const shown = () => document.querySelectorAll('[role="gridcell"] > *').length;
+  const scrollTo = (top: number) => act(async () => {
+    scroller.scrollTop = top;
+    fireEvent.scroll(scroller);
+    await new Promise((done) => setTimeout(done, 0));
+  });
+  const atTop = shown();
+  await scrollTo(2 * ROW);
+  expect(shown()).toBeGreaterThan(atTop);
+  expect(live).toBe(shown());
+  const calls = vi.mocked(drawPiece).mock.calls.length;
+  // Back at the top the window shrinks at its bottom and keeps every row it still shows.
+  await scrollTo(0);
+  expect(vi.mocked(drawPiece).mock.calls.length).toBe(calls);
+  expect(shown()).toBe(atTop);
+  expect(live).toBe(shown());
+});

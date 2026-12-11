@@ -555,6 +555,42 @@ describe('AC3', () => {
       expect(tooltip()?.textContent).toBe('Table');
     });
 
+    it('Escape, then leaving the window directly, ends the dismissal', async () => {
+      await fallbackShown([{ t: 'a' }, { t: 'b' }]);
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(tooltip()).toBeNull();
+      fireEvent.mouseOut(cells()[0]!, { relatedTarget: null });
+      hover(cells()[1]!);
+      advance(499);
+      expect(tooltip()).toBeNull();
+      advance(1);
+      expect(tooltip()?.textContent).toBe('Table');
+    });
+
+    it('keyboard focus on a fitting link keeps its tooltip over a pending cell check', async () => {
+      viewport();
+      clipCells(LONG);
+      const view = { ...column({ node: 'link', label: '/t', url: '/url' }), tooltip: 'Table' };
+      render(interactive(view, [{ t: 'a' }, { t: LONG }, { t: 'b' }], gestures()));
+      const label = await screen.findByRole('link', { name: 'b' });
+      vi.useFakeTimers();
+      hover(cells()[0]!);
+      advance(500);
+      expect(tooltip()?.textContent).toBe('Table');
+      // The pointer moves onto a clipped cell, whose own check would show its default at 500 ms.
+      hover(cells()[1]!);
+      advance(100);
+      keyboardFocus(label);
+      expect(tooltip()?.textContent).toBe('Table');
+      advance(400);
+      expect(tooltip()?.textContent).toBe('Table');
+      advance(1000);
+      expect(tooltip()?.textContent).toBe('Table');
+      expect(label.getAttribute('aria-describedby')).toBe(VIEW_TOOLTIP_ID);
+      expect(cells()[1]!.hasAttribute('aria-describedby')).toBe(false);
+      expect(document.activeElement).toBe(label);
+    });
+
     it("moving to a cell that is clipped when its delay ends shows that cell's default", async () => {
       let clipping = false;
       await fallbackShown([{ t: 'short' }, { t: LONG }], (cell) => clipping && cell.textContent?.includes(LONG) === true);
@@ -605,6 +641,25 @@ describe('AC3', () => {
     // Moving onto the piece inside the same cell keeps it: the cell is still what the pointer is over.
     hover(q('[role="gridcell"] > *'));
     expect(tooltip()?.textContent).toBe('Table');
+  });
+
+  it('an open authored tooltip that binds to empty becomes the default and describes the gridcell', async () => {
+    viewport();
+    clipCells(LONG);
+    const view = column({ node: 'text', value: '/t', tooltip: '{/m}' });
+    const { rerender } = render(show(view, [{ t: LONG, m: 'Own' }]));
+    await screen.findByRole('grid');
+    vi.useFakeTimers();
+    hover(q('[role="gridcell"]'));
+    advance(500);
+    const piece = q('[role="gridcell"] > *');
+    expect(tooltip()?.textContent).toBe('Own');
+    expect(piece.getAttribute('aria-describedby')).toBe(VIEW_TOOLTIP_ID);
+    rerender(show(view, [{ t: LONG }]));
+    expect(q('[role="gridcell"] > *')).toBe(piece);
+    expect(tooltip()?.textContent).toBe(LONG);
+    expect(q('[role="gridcell"]').getAttribute('aria-describedby')).toBe(VIEW_TOOLTIP_ID);
+    expect(piece.hasAttribute('aria-describedby')).toBe(false);
   });
 
   it('keyboard focus on a link in a clipped cell shows the full label', async () => {
