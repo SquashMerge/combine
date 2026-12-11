@@ -96,7 +96,7 @@ fn picker_prospective_guard_waits_for_the_winning_lock_read() {
         .send(&ClientMessage::CreateAndPlace(CreateAndPlace {
             request,
             space: world.space.0.clone(),
-            plugin: "reader@1/wrong-read".to_owned(),
+            plugin: "choices@1/issues".to_owned(),
             params: Default::default(),
             title: None,
             tile: None,
@@ -113,6 +113,48 @@ fn picker_prospective_guard_waits_for_the_winning_lock_read() {
         "the space's selection bindings are still loading; try again"
     );
     stall.release();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let request = world.request();
+        world
+            .client
+            .send(&ClientMessage::CreateAndPlace(CreateAndPlace {
+                request,
+                space: world.space.0.clone(),
+                plugin: "choices@1/issues".to_owned(),
+                params: Default::default(),
+                title: None,
+                tile: None,
+            }));
+        let answer = world
+            .next(&world.client, WAIT, |message| match message {
+                DaemonMessage::PanelCreated(created) if created.request == request => {
+                    Some(Ok(created.panel.clone()))
+                }
+                DaemonMessage::Error(error) if error.request == Some(request) => {
+                    Some(Err(error.clone()))
+                }
+                _ => None,
+            })
+            .expect("the retry must be correlated");
+        match answer {
+            Ok(panel) => {
+                assert!(world.rig.list_ids().contains(&panel));
+                break;
+            }
+            Err(error) => {
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+                assert_eq!(
+                    error.message,
+                    "the space's selection bindings are still loading; try again"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "the winning lock never admitted a retry"
+                );
+            }
+        }
+    }
 }
 
 /// A picker whose first reads have landed and found what `setup` wrote.

@@ -1899,6 +1899,164 @@ fn a_queued_pull_cannot_gain_a_new_offer_when_clear_and_reselection_reuse_its_id
 }
 
 #[test]
+fn queued_selected_pull_is_fenced_by_a_replacement_watch_even_with_the_same_offer() {
+    use combine_protocol::{SelectionReason, WatchLayout};
+    for change in ["replacement", "unwatch", "away-back"] {
+        let mut world = World::selection_in(World::flushing(Duration::from_millis(500)));
+        let other = ShortTempDir::new();
+        world.rig.spawn_terminal_in(other.path());
+        world.rig.wait_listed(other.path());
+        set_selection(
+            &world.space,
+            &mut world.client,
+            820,
+            "selected_issue",
+            selection_ref("7"),
+            SelectionReason::Gesture,
+            None,
+        );
+        assert!(world.engine.wait_for_runs(3));
+        world.finish(2, &log_result(1));
+        let offered = selection_offer(&world.space, &mut world.client, 821);
+        assert!(selected_pull(&world.space, &mut world.client, 822, offered.result_id).is_ok());
+        let mut messages = vec![ClientMessage::GetPanelResult(GetPanelResult {
+            request: RequestId(823),
+            space: world.space.0.clone(),
+            panel: "detail".to_owned(),
+            result_id: offered.result_id,
+        })];
+        match change {
+            "unwatch" => messages.push(ClientMessage::UnwatchLayout(UnwatchLayout {})),
+            "away-back" => messages.push(ClientMessage::WatchLayout(WatchLayout {
+                request: RequestId(826),
+                space: other.path().to_str().unwrap().to_owned(),
+            })),
+            _ => {}
+        }
+        messages.push(ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(824),
+            space: world.space.0.clone(),
+        }));
+        let mut bytes = Vec::new();
+        for message in messages {
+            write_message(&mut bytes, &message).unwrap();
+        }
+        world.client.send_bytes(&bytes);
+        let deadline = Instant::now() + WAIT;
+        let mut reoffered = false;
+        loop {
+            let message = world
+                .client
+                .recv_within(deadline.saturating_duration_since(Instant::now()))
+                .expect("the replacement watch and queued pull must settle");
+            match message {
+                DaemonMessage::Panels(panels) if panels.request == Some(RequestId(824)) => {
+                    let result = entry(&panels, "detail")
+                        .plugin
+                        .as_ref()
+                        .unwrap()
+                        .announcement
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(result.result_id, offered.result_id);
+                    assert_eq!(result.target_generation, offered.target_generation);
+                    reoffered = true;
+                }
+                DaemonMessage::Error(error) if error.request == Some(RequestId(823)) => {
+                    assert_eq!(error.code, ErrorCode::ResultGone);
+                    assert!(reoffered, "the new offer precedes the refused old pull");
+                    break;
+                }
+                DaemonMessage::PanelResult(result) if result.request == RequestId(823) => {
+                    panic!("the old queued pull borrowed the replacement watch's offer");
+                }
+                _ => {}
+            }
+        }
+        assert!(selected_pull(&world.space, &mut world.client, 825, offered.result_id).is_ok());
+    }
+}
+
+#[test]
+fn a_dependent_cache_owner_serves_the_exact_old_kind_after_fill_change_and_draw_withdrawal() {
+    use combine_protocol::SelectionReason;
+    let mut world = World::selection();
+    // Change the filled kind's install, not the approved execution plugin. Changing the
+    // loader's own manifest would correctly purge its old cache on approval revocation.
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                &FILL_PLUGIN.replace(
+                    r#""kind":"shapes@1/dot","loader":"l.js""#,
+                    r#""kind":"shapes@1/dot","reads":["choices@1/issue"],"loader":"l.js""#,
+                ),
+            ),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    install_dot_kind(&world, DOTS);
+    world.panel("detail", "drawing@1/dots");
+    world.entry_until("detail", |panel| panel.state == PanelState::Untrusted);
+    world.approve_directly("detail");
+    set_selection(
+        &world.space,
+        &mut world.client,
+        830,
+        "selected_issue",
+        selection_ref("7"),
+        SelectionReason::Gesture,
+        None,
+    );
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, r#"[{"x":1}]"#);
+    let offer = selection_offer(&world.space, &mut world.client, 831);
+    let result = selected_pull(&world.space, &mut world.client, 832, offer.result_id).unwrap();
+    let hash = result.kind_hash.unwrap();
+    let original = world.kind(&hash).unwrap().definition;
+    install_dot_kind(&world, &DOTS.replace("Dots", "Replacement dots"));
+    world.entry_until("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .and_then(|plugin| plugin.kind.as_ref())
+            .is_some_and(|kind| kind.hash.as_str() != hash.as_ref())
+    });
+    world.approve_directly("detail");
+    assert!(world.engine.wait_for_runs(4));
+    set_selection(
+        &world.space,
+        &mut world.client,
+        833,
+        "selected_issue",
+        json!(null),
+        SelectionReason::Gesture,
+        None,
+    );
+    let empty = selection_snapshot(&world.space, &mut world.client, 834);
+    let detail = entry(&empty, "detail").plugin.as_ref().unwrap();
+    assert!(detail.selection_empty && detail.announcement.is_none());
+    assert_eq!(
+        world.kind(&hash).unwrap().definition,
+        original,
+        "withdrawal and a new active fill do not evict the dependent cache owner"
+    );
+    assert_eq!(
+        selected_pull(&world.space, &mut world.client, 835, offer.result_id)
+            .unwrap_err()
+            .code,
+        ErrorCode::ResultGone,
+        "retained kind ownership is not authority to draw the result"
+    );
+    world.rig.panels.close(&world.space, "detail").unwrap();
+    world.panels_until(|panels| panels.closed.iter().any(|panel| panel.id == "detail"));
+    let error = world.kind(&hash).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the kind definition is not available");
+}
+
+#[test]
 fn checked_registry_publications_reserve_the_first_ring_and_restart_above_its_ceiling() {
     let mut world = World::selection();
     // The tested incarnation starts with the existing inventory, approvals and terminal

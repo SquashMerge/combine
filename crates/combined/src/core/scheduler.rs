@@ -1490,6 +1490,11 @@ impl Scheduler {
         self.spaces.get(space).is_some_and(|sp| sp.selection_loaded)
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn has_run_ticket(&self, ticket: RunTicket) -> bool {
+        self.running.contains_key(&ticket)
+    }
+
     /// A scheduler with no spaces, no installs and nothing approved.
     pub fn new_selection_aware(
         settings: SchedulerSettings,

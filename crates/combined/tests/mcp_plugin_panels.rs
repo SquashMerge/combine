@@ -345,6 +345,54 @@ fn prospective_selection_conflicts_refuse_both_fill_and_explicit_read_creates(er
 
 both_eras!(prospective_selection_conflicts_refuse_both_fill_and_explicit_read_creates);
 
+fn prospective_selection_create_waits_for_the_winning_lock_then_lands_once(era: Era) {
+    let (base, store) = plugin_support::World::stalling();
+    let mut world = plugin_support::World::selection_in(base);
+    let mut wire = McpWire::open(&world.rig, cwd_caller(&world.rig), era);
+    let before = world.rig.list_ids();
+    let approvals = world.trust.recorded().len();
+    let first = store.stall(&world.space, LOCK);
+    world.write(LOCK, r#"{"version":1,"plugins":{}}"#);
+    poll("the pending lock", || store.entered().then_some(()));
+    let args = json!({"plugin":"choices@1/issues","id":"lock-retry","placement":"main"});
+    let pending = wire.tool("create_panel", args.clone());
+    assert_eq!(pending.code(), "space_loading");
+    assert_eq!(
+        pending.body["error"]["message"],
+        "the space's selection bindings are still loading; try again"
+    );
+    assert_eq!(world.rig.list_ids(), before);
+    assert_eq!(world.trust.recorded().len(), approvals);
+    world.rewatch();
+    world.write(LOCK, "{ \"version\":1,\"plugins\":{} }\n");
+    world.panels_until(|panels| panels.request.is_none());
+    let winning = store.stall(&world.space, LOCK);
+    first.release();
+    poll("the winning lock", || store.entered().then_some(()));
+    assert_eq!(
+        wire.tool("create_panel", args.clone()).code(),
+        "space_loading"
+    );
+    assert_eq!(world.rig.list_ids(), before);
+    winning.release();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let retry = wire.tool("create_panel", args.clone());
+        if !retry.is_error {
+            assert_eq!(retry.body["panel"], "lock-retry");
+            assert_eq!(world.rig.list_ids().len(), before.len() + 1);
+            break;
+        }
+        assert_eq!(retry.code(), "space_loading");
+        assert!(
+            Instant::now() < deadline,
+            "the winning lock never admitted the create"
+        );
+    }
+}
+
+both_eras!(prospective_selection_create_waits_for_the_winning_lock_then_lands_once);
+
 fn failed_but_live_idempotent_create_skips_prospective_admission_and_placement(era: Era) {
     let mut world = plugin_support::World::selection();
     let mut wire = McpWire::open(&world.rig, cwd_caller(&world.rig), era);

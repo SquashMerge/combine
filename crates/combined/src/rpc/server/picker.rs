@@ -47,6 +47,24 @@ impl ClientCreateCall {
 }
 
 impl Server {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) fn test_create_for_user(
+        &mut self,
+        conn: ConnectionId,
+        space: SpaceId,
+        file: PluginPanelFile,
+    ) -> Result<(String, u64), (ErrorCode, String)> {
+        self.create_for_user(ClientCreateCall {
+            conn,
+            request: RequestId(901),
+            space,
+            reference: file.reference,
+            params: file.params,
+            title: None,
+            tile: Some("main".to_owned()),
+        })
+    }
+
     /// Queues an error for a panel request.
     fn refuse_request(
         &mut self,
