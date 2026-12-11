@@ -1,10 +1,14 @@
-# Combine — Spec (rev 102)
+# Combine — Spec (rev 103)
 
 Updated 2026-12-10
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 102 (#271: MCP server and rmcp):**
+
+- **The server stays hand-written.** Spike #271 (`docs/m4-rmcp-server-spike.md`) checked `rmcp` 3.13.0. It can take whole messages (`SinkStreamTransport`, and `serve_directly` with no `initialize` lifecycle), so D7's frame reason no longer holds as written. But its typed parse builds a JSON tree and re-encodes request ids, folding `1`, `1.0` and `1e0` into one. It also runs every request at once, and has no events extension. So the bounds and the id echo would need a fork, and the queue, cancellation, event streams and exact texts would all stay outside it. D7's reason is reworded and the open question is closed. Nothing else changes: no code, protocol or wire behaviour.
 
 **Changes from rev 101 (#311: selecting a space or a terminal takes input and shows it at its final size):**
 
@@ -2695,7 +2699,15 @@ The coding agent already running in the space builds panels through the local da
 
 **The MCP server**
 
-The server is a hand-written subset of MCP, not `rmcp` (D7): its messages arrive whole in `mcp` frames, which `rmcp`'s transports don't take, and D7 found no message bound in `rmcp` then. Since rmcp 3.6.0 (rust-sdk#1049) its stdio reader takes a maximum line length, so the client side (`ctx.mcp`, #224) uses `rmcp` with Combine's caps; whether this server moves too is spike #271, outside M4's decisions. 2026-07-28 changes neither the frame reason nor the findings. It speaks two protocol eras, chosen for each request and never stored. A request is **modern** when it is not `initialize`, its `params` is an object whose `_meta` is an object, and that `_meta` holds the key `io.modelcontextprotocol/protocolVersion` (any value, `null` included). Every other request is **legacy**, and `initialize` is always legacy, even with a modern `_meta`. This is a compatible reading of 2026-07-28's rule that legacy is what follows `initialize`: Combine keeps no per-connection state and decides on each request. A request whose `params` repeats `_meta` is legacy, since a legacy handler ignores `_meta`.
+The server is a hand-written subset of MCP, not `rmcp` (D7; kept so by spike #271, below). It speaks two protocol eras, chosen for each request and never stored. A request is **modern** when it is not `initialize`, its `params` is an object whose `_meta` is an object, and that `_meta` holds the key `io.modelcontextprotocol/protocolVersion` (any value, `null` included). Every other request is **legacy**, and `initialize` is always legacy, even with a modern `_meta`. This is a compatible reading of 2026-07-28's rule that legacy is what follows `initialize`: Combine keeps no per-connection state and decides on each request. A request whose `params` repeats `_meta` is legacy, since a legacy handler ignores `_meta`.
+
+- **Why not `rmcp`.** The client side (`ctx.mcp`, #224) uses `rmcp` with Combine's caps: since rmcp 3.6.0 (rust-sdk#1049) its stdio reader takes a maximum line length. Spike #271 (rev 103, `docs/m4-rmcp-server-spike.md`, against `rmcp` 3.13.0) kept this server hand-written. `rmcp` can now take whole `mcp` frames, through `SinkStreamTransport` and `serve_directly`. Four things stop the move:
+  - **Bounds and ids.** #1049 bounds only the byte-stream transport. `rmcp`'s typed parse builds a JSON tree, and it re-encodes ids (`1`, `1.0` and `1e0` become one id). So the Bounds below and the exact id echo would need a fork.
+  - **What stays outside.** `rmcp` runs every request at once and has no events extension. So the tool thread and its queue, Cancellation, event streams and their flush would all stay outside it.
+  - **Error texts.** `rmcp` refuses several requests in its own words before a handler runs. Keeping Combine's texts means checking those requests first.
+  - **Size and pin.** The port adds more glue than it removes, and it would tie the server to the client's exact pin.
+
+  Revisit only if `rmcp` can carry an id's raw text and parse params without a `Value`, if a later MCP revision changes the base protocol enough, or if a second server transport is needed. 2026-07-28 changes none of this.
 
 - **Legacy.** It answers `initialize` (it needn't come first; it offers the requested protocol version if it is `2025-11-25`, `2025-06-18`, `2025-03-26` or `2024-11-05`, else `2025-11-25`, and advertises only `tools`), `ping`, `tools/list` and `tools/call`; takes notifications without a reply; ignores a client's responses; and answers any other method, `server/discover` and `resources/*` included, with `-32601`. Its replies are unchanged from rev 61.
 - **Modern.** It answers `server/discover`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `skills/list`, `skills/get`, `events/list`, `events/poll` and `events/stream`, and answers `events/subscribe` and `events/unsubscribe` with `-32026` (Events, below). Everything else gets `-32601` (`Method not found: <method>`): `ping`, which 2026-07-28 removed, `subscriptions/listen` (a deliberate deviation from the revision's requirement that a server supports its message patterns, which Combine's per-call stdio use does not need), `prompts/*`, `completion/*`, `logging/setLevel`, `resources/directory/read` (the server advertises no `directoryRead`), `resources/subscribe` and `resources/unsubscribe`. A `cursor` in params is ignored, except that `skills/list` refuses one (Skills, below), and `events/poll` and `events/stream` read it as an opaque event cursor, a bad one being `-32602` (Events, below); `events/list` ignores it. No result has `nextCursor` (until E4 #245, which makes `events/list` per space, drops its hints and pages it). `server/discover` answers `{ resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, resources: {}, extensions: { "io.modelcontextprotocol/skills": {}, "io.modelcontextprotocol/events": {} } }, instructions, ttlMs, cacheScope, _meta }`. Every modern result is `resultType: "complete"` first and `_meta` with `io.modelcontextprotocol/serverInfo` `{ name: "combine", version }` last; `server/discover` and `tools/list` also carry `ttlMs` 3,600,000 (1 h) and `cacheScope` `public` (the tool list never changes within a build, so every caller sees the same), `skills/*` and `resources/*` carry `ttlMs` 300,000 (5 min) and `cacheScope` `public`, `events/list` carries `ttlMs` 3,600,000 and `cacheScope` `public`, and `events/poll` and `tools/call` carry no caching hints.
@@ -3294,7 +3306,7 @@ An M0 spike proves terminal fidelity first; M2 is where the idea is proven. Each
 **New in rev 80 (M4 kinds and groups)**
 
 - [ ] Can `rmcp` cap both transports? #224 checks them first, with the hand-written client as the fallback.
-- [ ] Should the agents' MCP server move to `rmcp`? Spike #271.
+- [x] Should the agents' MCP server move to `rmcp`? Decided (rev 103, spike #271): no, it stays hand-written; see Agent integration, The MCP server, and `docs/m4-rmcp-server-spike.md`.
 - [ ] What are Linear's live envelope, issue key and assignee? LN1 #241.
 - [ ] Should a kind be able to name `combine/row@1` or `combine/series@1`? It would need kind-level `columns` or `x_axis`, which would join the kind's contract and its hash. Not in M4 (Panel kinds, Kind references).
 
