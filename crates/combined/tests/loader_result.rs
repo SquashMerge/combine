@@ -1443,7 +1443,7 @@ fn own_report(kind: &combined::core::Kind, text: impl Into<String>) -> RunReport
 
 #[test]
 fn own_envelopes_keep_initial_paging_metadata_without_registry_rules() {
-    let bare = r#"[{"key":"a","links":1,"ext":"own"},{"key":"a"}]"#;
+    let bare = r#"[{"key":"a","links":1,"ext":"own"},{"key":"b"}]"#;
     let plain = own_kind(false);
     let paged = own_kind(true);
     assert_eq!(paged.record_type_name().len(), 75);
@@ -1466,7 +1466,7 @@ fn own_envelopes_keep_initial_paging_metadata_without_registry_rules() {
     let RunReport::Valid(result) = own_report(&paged, envelope.to_string()) else {
         panic!("expected the initial page");
     };
-    assert_eq!(result.records.len(), 2, "unique keys are not checked in K3");
+    assert_eq!(result.records.len(), 2, "the keys are unique");
     assert_eq!(result.page, Some(envelope["page"].clone()));
     assert_eq!(
         failure(own_report(&plain, envelope.to_string()))
@@ -1938,4 +1938,87 @@ fn finish_run_reports_a_host_validator_refusal_as_invalid_output() {
     let whole = refused("", None);
     assert_eq!(whole.index, None);
     assert_eq!(whole.pointer, None);
+}
+
+fn kind_paged_by(record: Value, key: &str) -> combined::core::Kind {
+    let definition = json!({
+        "version": 1, "title": "Paged", "view": {},
+        "record": record,
+        "paging": {"mode": "append", "key": key},
+    });
+    let id = KindId::new(&"p".repeat(32), &"k".repeat(32)).unwrap();
+    parse_kind(id, 999_999_999, definition.to_string().as_bytes()).unwrap()
+}
+
+fn paged_text(kind: &combined::core::Kind, records: Value) -> String {
+    json!({
+        "type": kind.record_type_name(),
+        "records": records,
+        "page": {"next_cursor": null, "truncated": false},
+    })
+    .to_string()
+}
+
+#[test]
+fn a_paged_result_must_not_repeat_its_paging_key() {
+    let kind = kind_paged_by(json!({"type": "object"}), "/id");
+    let refused = failure(own_report(
+        &kind,
+        paged_text(&kind, json!([{"id": 1}, {"id": 1}])),
+    ));
+    assert_eq!(refused.code, RunErrorCode::InvalidOutput);
+    assert_eq!(refused.index, Some(1));
+    assert_eq!(refused.pointer.as_deref(), Some("/id"));
+    assert_eq!(
+        refused.summary,
+        "record 1: the value at the pointer repeats the key of an earlier record"
+    );
+    let objects = failure(own_report(
+        &kind,
+        paged_text(
+            &kind,
+            json!([{"id": {"a": 1, "b": 2}}, {"id": {"b": 2, "a": 1}}]),
+        ),
+    ));
+    assert_eq!(objects.index, Some(1));
+    assert!(matches!(
+        own_report(&kind, paged_text(&kind, json!([{"id": 1}, {"id": "1"}]))),
+        RunReport::Valid(_)
+    ));
+}
+
+#[test]
+fn a_paged_record_must_hold_its_paging_key() {
+    let kind = kind_paged_by(json!({"type": "object"}), "/id");
+    let refused = failure(own_report(&kind, paged_text(&kind, json!([{"name": "x"}]))));
+    assert_eq!(refused.code, RunErrorCode::InvalidOutput);
+    assert_eq!(refused.index, Some(0));
+    assert_eq!(refused.pointer.as_deref(), Some("/id"));
+    assert_eq!(
+        refused.summary,
+        "record 0: the value at the pointer is missing: the panel pages by this key"
+    );
+}
+
+#[test]
+fn a_registry_kind_pages_by_its_own_key() {
+    let issues = || {
+        json!([
+            with(issue(), "ref", ref_with("1")),
+            with(issue(), "ref", ref_with("2")),
+        ])
+    };
+    let paged = kind_paged_by(json!("combine/issue@1"), "/url");
+    let refused = failure(own_report(&paged, paged_text(&paged, issues())));
+    assert_eq!(refused.code, RunErrorCode::InvalidOutput);
+    assert_eq!(refused.index, Some(1));
+    assert_eq!(refused.pointer.as_deref(), Some("/url"));
+
+    let plain = json!({"version": 1, "title": "Plain", "view": {}, "record": "combine/issue@1"});
+    let id = KindId::new(&"p".repeat(32), &"k".repeat(32)).unwrap();
+    let plain = parse_kind(id, 999_999_999, plain.to_string().as_bytes()).unwrap();
+    assert!(matches!(
+        own_report(&plain, issues().to_string()),
+        RunReport::Valid(_)
+    ));
 }
