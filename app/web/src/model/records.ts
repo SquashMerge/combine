@@ -15,6 +15,10 @@ export interface Column {
 
 /** What a panel type's manifest says about drawing its records. */
 export interface RecordsDescriptor {
+  /**
+   * Open wire string, preserved as received even when there is no default view: for example,
+   * `combine/issue_detail@1`, `combine/pull_request_detail@1`, `combine/diff@1`, or an unknown ID.
+   */
   recordType: string;
   columns: Column[] | null;
   xAxis: XAxis | null;
