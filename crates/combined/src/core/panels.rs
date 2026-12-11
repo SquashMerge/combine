@@ -258,7 +258,8 @@ pub fn parse_terminal_panel(panel: &str, bytes: &[u8]) -> Result<TerminalTemplat
         ),
     };
 
-    if root.contains_key("renderer") {
+    // A view panel has `renderer`, a plugin panel `plugin`: neither is a terminal panel.
+    if root.contains_key("renderer") || root.contains_key("plugin") {
         return Err(PanelSkip::NotTerminal);
     }
 

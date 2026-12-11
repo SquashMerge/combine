@@ -366,6 +366,9 @@ impl Spawns {
                         .unwrap_or_else(|| PanelRead::Failed("not read".to_owned()));
                     match self.template_of(&space, &panel, read) {
                         Ok((template, hash)) => templates.push(template_info(&template, &hash)),
+                        // A panel of another kind (view, plugin) never was a template: it isn't
+                        // listed as skipped, which is for templates that failed.
+                        Err(PanelSkip::NotTerminal) => {}
                         Err(skip) => {
                             skipped.insert(panel, clip_reason(&skip));
                         }
