@@ -892,6 +892,85 @@ describe('App selection takes input (#311)', () => {
     expect(claims(stream)).toEqual(takesInput(8));
   });
 
+  /**
+   * Two tiles: t1, focused, pins term-2; t2 shows the follow-active term-1. A click on the selected
+   * space asks t1's term-2, which takes the focus while its first `ownership` is still to come.
+   */
+  async function choiceCompletedInPinnedTile(): Promise<Mounted & { old: MemoryTerminalStream }> {
+    const root: LayoutNode = {
+      type: 'split',
+      dir: 'h',
+      ratio: 0.5,
+      a: tile('t1', [pin('term-2')]),
+      b: tile('t2', [ACTIVE_TERMINAL_TAB]),
+    };
+    const state = stored();
+    const mounted = await mountApp({
+      state: { ...state, spaces: { ...state.spaces, [ALPHA]: { ...spaceState(ALPHA, 'term-1'), focusedTile: 't1' } } },
+      layout: layoutOf(ALPHA, root),
+    });
+    const old = await streamFor(mounted.terminalPort, 'term-2');
+    sizeTerminalViews();
+    await clickSpace('alpha');
+    act(() => old.emit(attachedEvent(1, 7)));
+    await act(async () => {});
+    act(() => old.emit(startedEvent(cursor(7, 1, 0))));
+    await act(async () => {});
+    await act(async () => {});
+    expect(mounted.fake.instances.at(-1)?.focused).toBe(true);
+    expect(claims(old)).toEqual([]);
+    return { ...mounted, old };
+  }
+
+  it('control: with no newer selection, the completed choice in the pinned tile takes input at its late ownership', async () => {
+    const { old } = await choiceCompletedInPinnedTile();
+    act(() => old.emit(ownershipEvent(7, 4, OTHER)));
+    await act(async () => {});
+    expect(claims(old)).toEqual(takesInput(7));
+  });
+
+  it("a newer pick in another tile ends a completed choice: the old tile's late ownership takes nothing back", async () => {
+    const { terminalPort, old } = await choiceCompletedInPinnedTile();
+    // The same terminal, picked in t2's follow-active dropdown.
+    const switchers = screen.getAllByTestId('terminal-switcher');
+    expect(switchers).toHaveLength(2);
+    fireEvent.change(switchers[1] as HTMLElement, { target: { value: 'term-2' } });
+    await act(async () => {});
+    const newer = await streamFor(terminalPort, 'term-2');
+    expect(newer).not.toBe(old);
+    sizeTerminalViews();
+    act(() => {
+      newer.emit(attachedEvent(1, 8));
+      newer.emit(ownershipEvent(8, 5, OTHER));
+      newer.emit(startedEvent(cursor(8, 1, 0)));
+    });
+    await act(async () => {});
+    expect(claims(newer)).toEqual([
+      { op: 'resize', attachment: '8', size: { cols: 100, rows: 20 }, ownershipGeneration: '5' },
+      { op: 'requestOwnership', attachment: '8', ifVacant: null },
+    ]);
+    // The newer attachment took input; the old one's first ownership names it as the owner.
+    act(() => old.emit(ownershipEvent(7, 6, 8)));
+    await act(async () => {});
+    expect(claims(old)).toEqual([]);
+  });
+
+  it('a terminal chosen from the palette ends a completed choice', async () => {
+    const { old } = await choiceCompletedInPinnedTile();
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const palette = await screen.findByRole('dialog', { name: 'Command palette' });
+    fireEvent.change(within(palette).getByRole('combobox'), { target: { value: 'build' } });
+    const option = within(palette)
+      .getAllByRole('option')
+      .find((candidate) => candidate.getAttribute('data-palette-entry') === 'focus-terminal');
+    if (option === undefined) throw new Error('no terminal entry');
+    fireEvent.click(option);
+    await act(async () => {});
+    act(() => old.emit(ownershipEvent(7, 4, OTHER)));
+    await act(async () => {});
+    expect(claims(old)).toEqual([]);
+  });
+
   it("picking a terminal from a pinned tab's dropdown takes input for it once the re-pin is shown", async () => {
     const { layoutPort, terminalPort, fake } = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);

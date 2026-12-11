@@ -20,11 +20,14 @@ export class FocusRequest {
   /**
    * `onEnd` runs once, when the request is claimed, lapses or is cancelled. `stands` says, as the
    * request is claimed, whether what it was made for still holds by the newest events received,
-   * which may not have been rendered yet.
+   * which may not have been rendered yet. `latest` says whether no selection has been made since
+   * this one, in any tile or by any other means (#311); it fences the choice even after the
+   * request completed.
    */
   constructor(
     private readonly onEnd: () => void = () => undefined,
     private readonly stands: () => boolean = () => true,
+    private readonly latest: () => boolean = () => true,
   ) {
     this.origin = document.activeElement;
     document.addEventListener('pointerdown', this.lapse, true);
@@ -38,11 +41,13 @@ export class FocusRequest {
   }
 
   /**
-   * Whether the user's choice it carries still stands, so that choice may take input (#311): the
-   * request is pending and still stands by the newest events, or it was claimed and took the focus.
-   * A request that lapsed, was cancelled or found the focus elsewhere takes no input either.
+   * Whether the user's choice it carries still stands, so that choice may take input (#311): no
+   * selection has been made since, and the request is pending and still stands by the newest
+   * events, or it was claimed and took the focus. A request that lapsed, was cancelled or found the
+   * focus elsewhere takes no input either.
    */
   get chosen(): boolean {
+    if (!this.latest()) return false;
     return this.live ? this.stands() : this.taken;
   }
 
