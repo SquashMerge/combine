@@ -116,10 +116,11 @@ export class LayoutQueue {
 
   /**
    * Puts the panel in the named tile. The tile must still exist: the daemon would put the panel
-   * in the first tile instead.
+   * in the first tile instead. `outcome.onApplied` runs once the daemon has applied it, and
+   * `outcome.onRefused` if it is given up on.
    */
-  addPanelTo(panel: string, tile: string): void {
-    this.enqueue([{ op: 'add_panel', panel, tile }], [{ tile }]);
+  addPanelTo(panel: string, tile: string, outcome: IntentOutcome = {}): void {
+    this.enqueue([{ op: 'add_panel', panel, tile }], [{ tile }], outcome.onRefused, outcome.onApplied);
   }
 
   /** Splits `tile` to the right and puts the panel in the new tile, as one batch. */

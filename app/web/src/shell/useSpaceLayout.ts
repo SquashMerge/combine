@@ -46,8 +46,11 @@ export interface SpaceLayoutView {
   addPanel: (panel: string) => void;
   /** Takes the panel out of every tile. */
   removePanel: (panel: string) => void;
-  /** Puts the panel in the named tile. */
-  addPanelTo: (panel: string, tile: string) => void;
+  /**
+   * Puts the panel in the named tile. `outcome.onApplied` runs once the daemon has applied it, and
+   * `outcome.onRefused` if it is given up on, discarded on a disconnect, or can't be sent.
+   */
+  addPanelTo: (panel: string, tile: string, outcome?: IntentOutcome) => void;
   /** Splits the tile to the right and puts the panel in the new tile, as one batch. */
   openBeside: (tile: string, panel: string) => void;
   /**
@@ -440,10 +443,11 @@ export function useSpaceLayout(
   const close = useCallback((tile: string) => queue.current?.close(tile), []);
   const addPanel = useCallback((panel: string) => queue.current?.addPanel(panel), []);
   const removePanel = useCallback((panel: string) => queue.current?.removePanel(panel), []);
-  const addPanelTo = useCallback(
-    (panel: string, tile: string) => queue.current?.addPanelTo(panel, tile),
-    [],
-  );
+  const addPanelTo = useCallback((panel: string, tile: string, outcome: IntentOutcome = {}) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.();
+    else current.addPanelTo(panel, tile, outcome);
+  }, []);
   const openBeside = useCallback(
     (tile: string, panel: string) => queue.current?.openBeside(tile, panel),
     [],
