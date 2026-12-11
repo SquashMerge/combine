@@ -1,4 +1,4 @@
-# Combine — Spec (rev 103)
+# Combine — Spec (rev 101)
 
 Updated 2026-12-10
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev 102 (#246: tooltips):**
+**Changes from rev 100 (#246: tooltips):**
 
 - **Tooltips.** V7 lifts the reservation on `tooltip`. Every node takes it, a binding shown as plain text 500 ms after the pointer comes over the node and at once on keyboard focus, with no new Tab stops. A `table` cell too narrow for its content shows its full text by default. The protocol and the daemon are unchanged.
 
