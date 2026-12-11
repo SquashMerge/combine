@@ -3,7 +3,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { SpaceKey } from '../../src/model/space';
 import type { TemplateList } from '../../src/model/spawn';
-import { type DescribeOption, describeRequest } from '../../src/model/tileChooser';
+import {
+  ALREADY_OPEN,
+  type DescribeOption,
+  type ExistingTerminalRow,
+  describeRequest,
+} from '../../src/model/tileChooser';
 import type { ActionSession } from '../../src/model/terminalActions';
 import { TileChooser } from '../../src/shell/TileChooser';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
@@ -45,6 +50,9 @@ interface Over {
   describe?: DescribeOption;
   keyHeld?: boolean;
   waiting?: boolean;
+  existing?: ExistingTerminalRow[];
+  /** What the caller's pin answers: true when it placed the terminal. */
+  pins?: boolean;
 }
 
 function mount(over: Over = {}) {
@@ -54,6 +62,11 @@ function mount(over: Over = {}) {
   const handlers = {
     onPlugin: vi.fn(),
     onSpawned: vi.fn(),
+    onPickExisting: vi.fn((_terminal: TermId, beforePin: () => void) => {
+      if (over.pins === false) return false;
+      beforePin();
+      return true;
+    }),
     onSent: vi.fn(),
     onUnsubmitted: vi.fn(),
     onClose: vi.fn(),
@@ -70,6 +83,7 @@ function mount(over: Over = {}) {
       describeLatest={latest}
       keyHeld={over.keyHeld ?? false}
       waiting={over.waiting ?? false}
+      existing={over.existing ?? []}
       {...handlers}
     />
   );
@@ -280,6 +294,90 @@ describe('TileChooser Herdr step', () => {
     await act(async () => {});
     fireEvent.click(button('Back'));
     expect(document.activeElement).toBe(option('herdr'));
+  });
+
+  const SHELL_T = { ...AGENT, id: 'hc:t2' as TermId, name: 'zsh', command: 'zsh -l', state: 'idle' as const };
+  const EXISTING: ExistingTerminalRow[] = [
+    { terminal: AGENT, reason: ALREADY_OPEN },
+    { terminal: SHELL_T, reason: null },
+  ];
+
+  it('lists_existing_terminals_first_with_state_and_command_and_marks_open_ones', async () => {
+    const view = mount({ existing: EXISTING });
+    fireEvent.click(option('herdr'));
+    await act(async () => {});
+    const group = screen.getByRole('group', { name: 'Existing terminals' });
+    const rows = [...group.querySelectorAll<HTMLElement>('[data-chooser-option]')];
+    expect(rows.map((row) => row.dataset.chooserOption)).toEqual(['terminal:hc:agent', 'terminal:hc:t2']);
+    expect(rows[1]?.textContent).toContain('zsh');
+    expect(rows[1]?.textContent).toContain('(idle)');
+    expect(rows[1]?.textContent).toContain('zsh -l');
+    // The open one is marked, stays focusable and does nothing; the focus starts on the first pickable row.
+    expect(isDisabled(option('terminal:hc:agent'))).toBe(true);
+    expect(screen.getByText(ALREADY_OPEN).id).toBe(option('terminal:hc:agent').getAttribute('aria-describedby'));
+    expect(document.activeElement).toBe(option('terminal:hc:t2'));
+    fireEvent.click(option('terminal:hc:agent'));
+    expect(view.onPickExisting).not.toHaveBeenCalled();
+    // The new-terminal items follow them.
+    const all = [...document.querySelectorAll<HTMLElement>('[data-chooser-option]')].map((el) => el.dataset.chooserOption);
+    expect(all.indexOf('shell')).toBe(2);
+  });
+
+  it('with_no_existing_terminals_the_focus_starts_on_shell', async () => {
+    mount();
+    fireEvent.click(option('herdr'));
+    await act(async () => {});
+    expect(screen.queryByRole('group', { name: 'Existing terminals' })).toBeNull();
+    expect(document.activeElement).toBe(option('shell'));
+  });
+
+  it('arrow_keys_reach_the_existing_rows_and_the_new_terminal_items', async () => {
+    mount({ existing: EXISTING });
+    fireEvent.click(option('herdr'));
+    await act(async () => {});
+    const dialog = screen.getByRole('dialog');
+    fireEvent.keyDown(dialog, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(option('terminal:hc:agent'));
+    fireEvent.keyDown(dialog, { key: 'ArrowDown' });
+    fireEvent.keyDown(dialog, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(option('shell'));
+  });
+
+  it('a_pick_hands_the_terminal_to_the_caller_and_moves_the_focus_to_the_plus', async () => {
+    const plus = pageWithPlus();
+    const spawnPort = new MemorySpawnPort();
+    const view = mount({ existing: EXISTING, spawnPort });
+    fireEvent.click(option('herdr'));
+    await act(async () => {});
+    fireEvent.click(option('terminal:hc:t2'), { detail: 1 });
+    expect(view.onPickExisting).toHaveBeenCalledWith('hc:t2', expect.any(Function));
+    expect(spawnPort.spawnCalls()).toHaveLength(0);
+    expect(document.activeElement).toBe(plus);
+  });
+
+  it('a_pick_the_caller_refuses_keeps_the_chooser_and_the_focus', async () => {
+    pageWithPlus();
+    const view = mount({ existing: EXISTING, pins: false });
+    fireEvent.click(option('herdr'));
+    await act(async () => {});
+    fireEvent.click(option('terminal:hc:t2'), { detail: 1 });
+    expect(view.onPickExisting).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(option('terminal:hc:t2'));
+  });
+
+  it('existing_rows_are_disabled_while_the_new_tile_is_awaited_or_a_key_is_held', async () => {
+    const view = mount({ existing: EXISTING, waiting: true });
+    fireEvent.click(option('herdr'));
+    await act(async () => {});
+    expect(isDisabled(option('terminal:hc:t2'))).toBe(true);
+    fireEvent.click(option('terminal:hc:t2'), { detail: 1 });
+    expect(view.onPickExisting).not.toHaveBeenCalled();
+    cleanup();
+    const held = mount({ existing: EXISTING, keyHeld: true });
+    fireEvent.click(option('herdr'), { detail: 1 });
+    await act(async () => {});
+    fireEvent.click(option('terminal:hc:t2'), { detail: 0 });
+    expect(held.onPickExisting).not.toHaveBeenCalled();
   });
 
   it('a_spawn_never_moves_the_focus_into_a_terminal', async () => {

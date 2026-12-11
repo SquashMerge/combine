@@ -53,8 +53,8 @@ import {
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
 import { closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
-import { type DescribeOption, describeOption, pinTarget } from '../model/tileChooser';
-import { type ActionSession, type TerminalActionKind, sameSession } from '../model/terminalActions';
+import { type DescribeOption, describeOption, existingTerminalRows, pinTarget } from '../model/tileChooser';
+import { type ActionSession, type TerminalActionKind, actionSessionOf, sameSession } from '../model/terminalActions';
 import {
   ACTIVE_TERMINAL_TAB,
   type TerminalTabsContext,
@@ -159,7 +159,10 @@ interface FocusIntent {
   space: string;
   target: TerminalFocusTarget | null;
   request: FocusRequest;
-  /** A pinned tab's pick waits for its own re-pin to be applied; no panel gets it until then. */
+  /**
+   * A pinned tab's pick waits for its own re-pin to be applied, and the tile chooser's pick of an
+   * existing terminal for its pin; no panel gets it until then.
+   */
   awaitingRepin: boolean;
   /** The layout session and the host's connection number it was made in: a new one of either ends it. */
   layoutSession: number;
@@ -1083,6 +1086,21 @@ export function App({
   const chooserTileAcknowledged =
     shownChooser !== null && layout.snapshot !== null && layoutTiles(layout.snapshot.root).has(shownChooser.tile);
   const chooserWaiting = shownChooser !== null && shownChooser.awaitingSplit && !chooserTileAcknowledged;
+  // The chooser's Existing terminals: the selected space's terminals, against the shown layout, and
+  // the session whose live list showed them (null when the list isn't a live one), which a pick
+  // checks again.
+  const chooserSession = useMemo(() => {
+    if (shownChooser === null) return null;
+    const host = snapshot?.hosts.find((candidate) => candidate.hostId === shownChooser.space.hostId);
+    return host === undefined ? null : actionSessionOf(host);
+  }, [shownChooser, snapshot]);
+  const chooserExisting = useMemo(
+    () =>
+      shownChooser === null || terminalTabs === null
+        ? []
+        : existingTerminalRows(terminalTabs.spaceTerminals, layout.snapshot, chooserSession?.instance ?? null),
+    [shownChooser, terminalTabs, layout.snapshot, chooserSession],
+  );
   useEffect(() => {
     if (chooserTileAcknowledged) {
       setChooser((current) => (current !== null && current.awaitingSplit ? { ...current, awaitingSplit: false } : current));
@@ -1491,6 +1509,41 @@ export function App({
       });
     },
     [layout, updateFocusIntent],
+  );
+
+  // An existing terminal picked in the tile chooser is pinned in its tile as that tile's active tab,
+  // and asks for the focus as a tab dropdown's pick does: the request waits for this pin to be
+  // applied, and a pin given up on ends it. Returns false, placing nothing, when the terminal can't
+  // be pinned there now: by the newest events, the space must still be selected and the terminal
+  // still listed in it by a live list of the session the chooser's row was shown under, so a row
+  // drawn before a terminal moved, went, or had its ID reused by another backend places nothing.
+  // `beforePin` runs once the pin is certain and before the request is made: the chooser moves the
+  // focus there, and a request lapses at any later focus change.
+  const pinExistingTerminal = useCallback(
+    (space: SpaceKey, tile: string, terminal: TermId, shown: ActionSession | null, beforePin: () => void): boolean => {
+      const current = selectedRef.current;
+      if (current === null || !sameSpace(current, space) || shown === null) return false;
+      const listed = listedTerminal(currentHosts(), space, terminal);
+      if (listed === null || !sameSession(listed.session, shown)) return false;
+      const target = pinTarget(layout.currentSnapshot(space), tile, listed.session.instance, terminal);
+      if (target.kind === 'fallback') return false;
+      beforePin();
+      requestFocus(space, { tile, terminal }, true);
+      const request = focusIntentRef.current?.request ?? null;
+      layout.addPanelTo(target.tab, tile, {
+        onApplied: () => {
+          if (request !== null) updateFocusIntent(request, (current) => ({ ...current, awaitingRepin: false }));
+        },
+        onRefused: () => request?.cancel(),
+      });
+      changeSpaceState(space, (state) => ({
+        ...state,
+        focusedTile: tile,
+        activeTabs: dictWith(state.activeTabs, tile, target.tab),
+      }));
+      return true;
+    },
+    [changeSpaceState, currentHosts, layout, requestFocus, updateFocusIntent],
   );
 
   const selectActiveTerminal = useCallback(
@@ -1943,6 +1996,14 @@ export function App({
           onSpawned={(terminal, instance) => {
             setChooser(null);
             pinWhenListed({ space: shownChooser.space, tile: shownChooser.tile, terminal, instance });
+          }}
+          existing={chooserExisting}
+          onPickExisting={(terminal, beforePin) => {
+            if (!pinExistingTerminal(shownChooser.space, shownChooser.tile, terminal, chooserSession, beforePin)) {
+              return false;
+            }
+            setChooser(null);
+            return true;
           }}
           onSent={() => setChooser(null)}
           onUnsubmitted={(label) => {

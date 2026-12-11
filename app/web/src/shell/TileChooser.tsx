@@ -6,6 +6,7 @@ import type { SpaceKey } from '../model/space';
 import {
   DESCRIBE_MAX_LENGTH,
   type DescribeOption,
+  type ExistingTerminalRow,
   NO_PROMPT_PORT,
   changedRecipientText,
   describeRequest,
@@ -46,6 +47,14 @@ interface TileChooserProps {
   /** Plugin was chosen: the caller closes the chooser and opens the picker. `byKey` says the keyboard chose it. */
   onPlugin: (byKey: boolean, opener: Element | null) => void;
   onSpawned: (terminal: TermId, instance: string | null) => void;
+  /** The space's terminals for the Herdr step's Existing terminals, from the newest snapshot and layout. */
+  existing: readonly ExistingTerminalRow[];
+  /**
+   * An existing terminal was picked: the caller pins it in the tile and closes the chooser, or
+   * returns false when it can't be pinned there now. Once the pin is certain, and before it asks
+   * for the focus for the terminal, it calls `beforePin`, which moves the focus out of the dialog.
+   */
+  onPickExisting: (terminal: TermId, beforePin: () => void) => boolean;
   onSent: () => void;
   onUnsubmitted: (label: string) => void;
   onClose: () => void;
@@ -95,9 +104,14 @@ interface HerdrStepProps {
   onItemKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
   onBusy: (busy: boolean) => void;
   onSpawned: (terminal: TermId, instance: string | null) => void;
+  existing: readonly ExistingTerminalRow[];
+  onPickExisting: (terminal: TermId, beforePin: () => void) => boolean;
 }
 
-/** The Shell and the space's templates, as the rail's Add terminal menu lists them. */
+/**
+ * The space's existing terminals, then the Shell and the space's templates as the rail's Add
+ * terminal menu lists them.
+ */
 function HerdrStep({
   space,
   tile,
@@ -110,10 +124,14 @@ function HerdrStep({
   onItemKeyDown,
   onBusy,
   onSpawned,
+  existing,
+  onPickExisting,
 }: HerdrStepProps) {
   const sources = useSpawnSources(spawnPort, space, connected, true);
   const { starting } = sources;
   const shell = useRef<HTMLButtonElement>(null);
+  const headingId = useId();
+  const disabled = starting !== null || waiting;
 
   // The hook returns new functions each render, so the mount and unmount work reads the latest
   // ones through a ref instead of listing them as dependencies.
@@ -122,7 +140,10 @@ function HerdrStep({
   useEffect(() => {
     latest.current.clearError();
     latest.current.load();
-    shell.current?.focus();
+    const first = dialog.current?.querySelector<HTMLElement>(
+      '[data-chooser-option^="terminal:"]:not([aria-disabled="true"])',
+    );
+    (first ?? shell.current)?.focus();
     return () => {
       latest.current.stop();
     };
@@ -136,11 +157,50 @@ function HerdrStep({
   return (
     <>
       {waiting && <p className="panel-picker-note">{WAITING_NOTE}</p>}
+      {existing.length > 0 && (
+        <div className="panel-picker-existing" role="group" aria-labelledby={headingId}>
+          <h3 id={headingId}>Existing terminals</h3>
+          {existing.map(({ terminal, reason }) => {
+            const reasonId = `${headingId}-${terminal.id}`;
+            return (
+              <div key={terminal.id} className="panel-picker-group">
+                <button
+                  type="button"
+                  className="panel-picker-option"
+                  data-chooser-option={`terminal:${terminal.id}`}
+                  aria-disabled={reason !== null || disabled ? 'true' : undefined}
+                  aria-describedby={reason === null ? undefined : reasonId}
+                  onKeyDown={onItemKeyDown}
+                  onClick={(event) => {
+                    if (reason !== null || disabled || heldKeyClick(event)) return;
+                    // The focus leaves the dialog before the pin asks for it for the terminal: a
+                    // focus request lapses at any later focus change.
+                    onPickExisting(terminal.id, () =>
+                      giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current)),
+                    );
+                  }}
+                >
+                  <span className="label">
+                    {terminal.name} <span className="state">({terminal.state})</span>
+                  </span>
+                  <code className="command">{terminal.command}</code>
+                </button>
+                {reason !== null && (
+                  <p id={reasonId} className="panel-picker-reason">
+                    {reason}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {existing.length > 0 && <h3>New terminal</h3>}
       <SpawnSourceItems
         space={space}
         sources={sources}
         variant="dialog"
-        disabled={starting !== null || waiting}
+        disabled={disabled}
         firstItemRef={shell}
         onItemKeyDown={onItemKeyDown}
         onPick={(event, key, source) => {
@@ -172,6 +232,8 @@ export function TileChooser({
   waiting,
   onPlugin,
   onSpawned,
+  existing,
+  onPickExisting,
   onSent,
   onUnsubmitted,
   onClose,
@@ -566,6 +628,8 @@ export function TileChooser({
             onItemKeyDown={onButtonKeyDown}
             onBusy={setStarting}
             onSpawned={onSpawned}
+            existing={existing}
+            onPickExisting={onPickExisting}
           />
         )}
         {step === 'describe' && (

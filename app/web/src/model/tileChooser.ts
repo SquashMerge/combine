@@ -97,3 +97,32 @@ export function pinTarget(
   for (const held of tiles.values()) if (held.panels.includes(tab)) return { kind: 'fallback' };
   return { kind: 'pin', tab };
 }
+
+export const ALREADY_OPEN = 'Already open in this layout';
+export const UNPINNABLE = "This terminal can't be pinned: its ID is invalid or too long";
+
+/** A row of the Herdr step's Existing terminals: a terminal of the space, and why it can't be picked. */
+export interface ExistingTerminalRow {
+  terminal: TerminalSummary;
+  /** Null when a pick can pin it in the target tile. */
+  reason: string | null;
+}
+
+/**
+ * The space's terminals in the rail's order, for the Herdr step. A layout holds a tab in one tile
+ * only, so a terminal a tile already pins is marked as open and can't be picked, as in a tab's
+ * dropdown; one with no valid tab (no backend instance known, or an ID too long) can't be pinned.
+ */
+export function existingTerminalRows(
+  spaceTerminals: readonly TerminalSummary[],
+  layout: LayoutSnapshot | null,
+  instance: string | null,
+): ExistingTerminalRow[] {
+  const held = new Set<string>();
+  if (layout !== null) for (const tile of layoutTiles(layout.root).values()) for (const panel of tile.panels) held.add(panel);
+  return spaceTerminals.map((terminal) => {
+    const tab = instance === null ? null : terminalTabId(instance, terminal.id);
+    const reason = tab === null ? UNPINNABLE : held.has(tab) ? ALREADY_OPEN : null;
+    return { terminal, reason };
+  });
+}

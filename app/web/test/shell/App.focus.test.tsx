@@ -10,6 +10,8 @@ import { type FakeXterm, fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { MemorySpawnPort } from '../support/memorySpawnPort';
 import {
   MemoryTerminalPort,
   type MemoryTerminalStream,
@@ -40,9 +42,14 @@ const pin = (id: string): string => {
   return tab;
 };
 
-function hostsOf(beta: TerminalSummary[] = BETA_TERMINALS, revision = '1'): HostsSnapshot {
+function hostsOf(
+  beta: TerminalSummary[] = BETA_TERMINALS,
+  revision = '1',
+  alpha: TerminalSummary[] = ALPHA_TERMINALS,
+  backend: BackendView = BACKEND,
+): HostsSnapshot {
   return snapshot(
-    [host('mac', HOST_A, connected, [space(HOST_A, ALPHA, ALPHA_TERMINALS), space(HOST_A, BETA, beta)], BACKEND)],
+    [host('mac', HOST_A, connected, [space(HOST_A, ALPHA, alpha), space(HOST_A, BETA, beta)], backend)],
     revision,
   );
 }
@@ -80,7 +87,8 @@ async function mountApp({
   hosts = hostsOf(),
   state = stored(),
   layout = followActive(ALPHA),
-}: { hosts?: HostsSnapshot; state?: ClientState; layout?: LayoutSnapshot } = {}): Promise<Mounted> {
+  withSpawn = false,
+}: { hosts?: HostsSnapshot; state?: ClientState; layout?: LayoutSnapshot; withSpawn?: boolean } = {}): Promise<Mounted> {
   const hostsPort = new MemoryHostsPort(hosts);
   const layoutPort = new MemoryLayoutPort();
   const terminalPort = new MemoryTerminalPort();
@@ -94,6 +102,7 @@ async function mountApp({
       createAdapter={fake.factory}
       newTileId={() => 't-new'}
       now={() => 9}
+      {...(withSpawn ? { spawnPort: new MemorySpawnPort(INSTANCE), panelPort: new MemoryPanelPort() } : {})}
     />,
   );
   await waitFor(() => expect(layoutPort.listenerCount()).toBe(1));
@@ -224,6 +233,108 @@ describe('App focus on a user choice (#295)', () => {
     const instance = await goLive(fake, stream, 8);
     expect(instance.focused).toBe(true);
     expect(oldStream.commands('focus')).toEqual([]);
+  });
+});
+
+describe('App focus for an existing terminal picked in the tile chooser (#322)', () => {
+  // A follow-active tile showing term-1, and an empty tile beside it.
+  const besideEmpty = (revision = '1', side: string[] = []) =>
+    layoutOf(
+      ALPHA,
+      { type: 'split', dir: 'h', ratio: 0.5, a: tile('main', [ACTIVE_TERMINAL_TAB]), b: tile('side', side) },
+      revision,
+    );
+
+  async function pickInSide() {
+    const mounted = await mountApp({ layout: besideEmpty(), withSpawn: true });
+    await goLive(mounted.fake, await streamFor(mounted.terminalPort, 'term-1'), 7);
+    const side = within(document.querySelector('[data-tile-id="side"]') as HTMLElement);
+    fireEvent.click(side.getByRole('button', { name: 'Add panel' }), { detail: 1 });
+    fireEvent.click(document.querySelector('[data-chooser-option="herdr"]') as HTMLElement, { detail: 1 });
+    await act(async () => {});
+    const row = document.querySelector('[data-chooser-option="terminal:term-2"]') as HTMLElement;
+    expect(row.getAttribute('aria-disabled')).toBeNull();
+    fireEvent.click(row, { detail: 1 });
+    await act(async () => {});
+    expect(screen.queryByRole('dialog', { name: 'Add to this tile' })).toBeNull();
+    expect(mounted.layoutPort.calls.at(-1)).toMatchObject({
+      kind: 'mutate',
+      ops: [{ op: 'add_panel', panel: pin('term-2'), tile: 'side' }],
+    });
+    return mounted;
+  }
+
+  it('the pin, once applied, shows the terminal in the tile and focuses it', async () => {
+    const { layoutPort, terminalPort, fake } = await pickInSide();
+    // The pin's own reply: the watch was request 1, the pin is request 2.
+    act(() => layoutPort.push(HOST_A, besideEmpty('2', [pin('term-2')]), '2' as DecimalU64));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(true);
+    expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '8' }]);
+  });
+
+  it('a refused pin ends its request: a later layout pinning the terminal there takes no focus', async () => {
+    const { layoutPort, terminalPort, fake } = await pickInSide();
+    act(() =>
+      layoutPort.emit({ kind: 'error', hostId: HOST_A, request: '2' as DecimalU64, code: 'invalid_op', message: 'Pin refused' }),
+    );
+    await act(async () => {});
+    act(() => layoutPort.push(HOST_A, besideEmpty('2', [pin('term-2')])));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it.each([
+    ['moved to another space', () => hostsOf([...BETA_TERMINALS, ALPHA_TERMINALS[1] as TerminalSummary], '2', [ALPHA_TERMINALS[0] as TerminalSummary])],
+    ['gone', () => hostsOf(BETA_TERMINALS, '2', [ALPHA_TERMINALS[0] as TerminalSummary])],
+    ['listed by another backend instance', () => hostsOf(BETA_TERMINALS, '2', ALPHA_TERMINALS, { id: 'herdr-core', instance: 'core-b' })],
+  ])('a row drawn before its terminal was %s places nothing and moves no focus', async (_case, next) => {
+    const mounted = await mountApp({ layout: besideEmpty(), withSpawn: true });
+    const side = within(document.querySelector('[data-tile-id="side"]') as HTMLElement);
+    fireEvent.click(side.getByRole('button', { name: 'Add panel' }), { detail: 1 });
+    fireEvent.click(document.querySelector('[data-chooser-option="herdr"]') as HTMLElement, { detail: 1 });
+    await act(async () => {});
+    const row = document.querySelector('[data-chooser-option="terminal:term-2"]') as HTMLElement;
+    row.focus();
+    const before = mounted.layoutPort.calls.length;
+    // The hosts update reaches the app, and the click comes before React draws it.
+    mounted.hostsPort.push(next());
+    expect(row.isConnected).toBe(true);
+    fireEvent.click(row, { detail: 1 });
+    expect(mounted.layoutPort.calls).toHaveLength(before);
+    await act(async () => {});
+    expect(mounted.layoutPort.calls).toHaveLength(before);
+    expect(document.activeElement === row || !row.isConnected).toBe(true);
+  });
+
+  it('a terminal another tile already pins is marked and places nothing', async () => {
+    const { layoutPort } = await mountApp({
+      layout: layoutOf(ALPHA, {
+        type: 'split',
+        dir: 'h',
+        ratio: 0.5,
+        a: tile('main', [pin('term-2')]),
+        b: tile('side', []),
+      }),
+      withSpawn: true,
+    });
+    const side = within(document.querySelector('[data-tile-id="side"]') as HTMLElement);
+    fireEvent.click(side.getByRole('button', { name: 'Add panel' }), { detail: 1 });
+    fireEvent.click(document.querySelector('[data-chooser-option="herdr"]') as HTMLElement, { detail: 1 });
+    await act(async () => {});
+    const row = document.querySelector('[data-chooser-option="terminal:term-2"]') as HTMLElement;
+    expect(row.getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByText('Already open in this layout')).toBeTruthy();
+    const before = layoutPort.calls.length;
+    fireEvent.click(row, { detail: 1 });
+    await act(async () => {});
+    expect(layoutPort.calls).toHaveLength(before);
+    expect(screen.getByRole('dialog', { name: 'Add to this tile' })).toBeTruthy();
   });
 });
 
