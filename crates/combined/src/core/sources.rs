@@ -858,9 +858,21 @@ impl Shared {
                 }
             })
             .collect();
-        SourceCatalog {
+        drop(state);
+        let mut catalog = SourceCatalog {
             settings: snapshot.state.clone(),
             sources,
+            mcp_sources: Vec::new(),
+        };
+        let mcp = snapshot.settings.mcp();
+        for server in mcp.servers() {
+            catalog.add_mcp_source(
+                server.label.clone(),
+                mcp.state(server),
+                server.transport().as_str(),
+                mcp.effective_tools(server).to_vec(),
+            );
         }
+        catalog
     }
 }
