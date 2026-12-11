@@ -13,9 +13,9 @@ use combined::model::{
 };
 use combined::ports::{
     AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck, FileMark,
-    FileStore, GitEntry, GitProbe, HostTrust, LoaderEngine, Monotonic, RunningCommand,
-    ScratchStore, SettingsWatch, SourceRunner, StoreError, StoreRevision, StoredFile, StreamRunner,
-    StreamSink, TerminalBackend, WallClock,
+    FileStore, GitEntry, GitProbe, HostTrust, LoaderEngine, Monotonic, NoCliSources,
+    RunningCommand, ScratchStore, SettingsState, SettingsWatch, SourceCatalog, SourceRunner,
+    StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink, TerminalBackend, WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -744,4 +744,14 @@ fn the_layer_scans_cover_the_cli_source_files() {
             "{expected} is not scanned"
         );
     }
+}
+
+#[test]
+fn the_default_source_catalog_has_neither_cli_nor_mcp_sources() {
+    let sources: &dyn CliSources = &NoCliSources;
+    let catalog = sources.list_sources();
+    assert_eq!(catalog, SourceCatalog::default());
+    assert_eq!(catalog.settings, SettingsState::Missing);
+    assert!(catalog.sources.is_empty());
+    assert!(catalog.mcp_sources.is_empty());
 }

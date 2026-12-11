@@ -12,11 +12,13 @@ mod panel_support;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use combined::adapters::fs::project_dirs::FsProjectDirs;
+use combined::adapters::fs::settings::FsSettingsWatch;
 use combined::adapters::sources::CliRunner;
 use combined::core::{
     CallerMatch, ClientRender, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
@@ -24,12 +26,15 @@ use combined::core::{
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{
-    ArgWord, EntryState, OutputFormat, SettingsError, SettingsErrorKind, Slot, SourceMode, SpaceId,
+    parse_host_settings, ArgWord, EntryState, OutputFormat, SettingsError, SettingsErrorKind, Slot,
+    SourceMode, SpaceId,
 };
 use combined::ports::{
     CacheState, CatalogEntry, CliSources, SettingsState, SettingsWatch, SourceCatalog,
 };
-use combined::testing::{approve_all, FakeWallClock, FixedSettings, ShortTempDir};
+use combined::testing::{
+    approve_all, FakeSourceRunner, FakeWallClock, FixedSettings, ShortTempDir,
+};
 use combined::wiring::clock::MonotonicClock;
 use mcp_era::{assert_era, params_in, Era};
 use mcp_support::{cwd_caller, wire_options, McpWire};
@@ -183,6 +188,7 @@ fn catalog(sources: Vec<CatalogEntry>) -> SourceCatalog {
     SourceCatalog {
         settings: SettingsState::Loaded,
         sources,
+        mcp_sources: Vec::new(),
     }
 }
 
@@ -219,6 +225,9 @@ fn list_sources_is_described(era: Era) {
         "ctx.cli.stream(label, args)",
         "mode (run:",
         "null for a stream source",
+        "Stored MCP servers follow in settings order",
+        "effective approved tool names",
+        "No discovery proposals",
     ] {
         assert!(description.contains(needle), "{needle}");
     }
@@ -358,6 +367,7 @@ fn settings_state_and_error_are_reported(era: Era) {
             detail: "cli[1]: the label isn't valid".to_owned(),
         }),
         sources: vec![entry("kept")],
+        mcp_sources: Vec::new(),
     };
     let reported = |catalog: SourceCatalog| -> Value {
         let (text, is_error) = call_text(&server, &ListSourcesApi::listing(catalog), "{}", era);
@@ -480,6 +490,52 @@ fn the_768_kib_cap_is_measured_on_each_eras_encoding() {
         .collect();
     assert_eq!(labels, ["first"]);
 }
+
+fn the_cap_keeps_a_combined_cli_and_mcp_prefix(era: Era) {
+    let (server, audit) = server();
+    let mixed_catalog = |padding, tail| {
+        let mut padded = entry("padded");
+        padded.args = vec![ArgWord::Literal("x".repeat(padding))];
+        let mut catalog = catalog(vec![entry("first"), padded]);
+        catalog.add_mcp_source("mcp-first".to_owned(), EntryState::Pending, "http", vec![]);
+        if tail {
+            catalog.add_mcp_source("mcp-tail".to_owned(), EntryState::Changed, "stdio", vec![]);
+        }
+        ListSourcesApi::listing(catalog)
+    };
+    let result_len = |raw: &str| raw.split_once(r#""result":"#).unwrap().1.len() - 1;
+    let probe = raw_call(&server, &mixed_catalog(0, false), "{}", era);
+    let padding = REPLY_MAX - 1 - result_len(&probe);
+    let raw = raw_call(&server, &mixed_catalog(padding, false), "{}", era);
+    assert_eq!(result_len(&raw), REPLY_MAX - 1);
+    let raw = raw_call(&server, &mixed_catalog(padding, true), "{}", era);
+    assert!(result_len(&raw) < REPLY_MAX);
+    let reply: Value = serde_json::from_str(&raw).unwrap();
+    assert_era(era, &reply);
+    assert_eq!(reply["result"]["isError"], false);
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["truncated"], true);
+    let labels: Vec<_> = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["first", "padded", "mcp-first"]);
+    assert_eq!(
+        audit.lines().last().unwrap(),
+        r#"mcp list_sources space="/work" slot=null sources=3"#
+    );
+
+    let (text, is_error) = call_text(&server, &mixed_catalog(padding + 1, false), "{}", era);
+    assert!(!is_error);
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["truncated"], true);
+    assert_eq!(body["sources"].as_array().unwrap().len(), 2);
+}
+
+both_eras!(the_cap_keeps_a_combined_cli_and_mcp_prefix);
 
 fn the_audit_line_holds_only_the_count(era: Era) {
     let mut one = entry("SECRET-155-LABEL");
@@ -656,3 +712,139 @@ export default async function load(ctx) {
 }
 
 both_eras!(list_sources_reports_states_and_cache_through_the_channel);
+
+fn list_sources_projects_only_stored_mcp_metadata(era: Era) {
+    let scratch = ShortTempDir::new();
+    let path = scratch.path().join("settings.json");
+    let mut settings = json!({
+        "version": 1,
+        "cli": [
+            {"label": "z-cli", "program": "/bin/pwd"},
+            {"label": "a-cli", "program": "/bin/pwd"}
+        ],
+        "mcp": {"servers": [
+            {"label": "z-local", "transport": "stdio", "program": "/fixture/PRIVATE_PROGRAM",
+             "args": ["PRIVATE_ARG"], "env": {"PRIVATE_ENV": "PRIVATE_ENV_VALUE"},
+             "cwd": "/fixture/PRIVATE_CWD"},
+            {"label": "a-remote", "transport": "http", "url": "https://example.test/PRIVATE_URL",
+             "bearer_env": "PRIVATE_BEARER"},
+            {"label": "stale", "transport": "http", "url": "https://example.test/mcp"}
+        ]}
+    });
+    let parsed = parse_host_settings(&settings.to_string()).unwrap();
+    let hash = &parsed.mcp().servers()[0].definition_hash;
+    let stale_hash = "0".repeat(64);
+    settings["mcp"]["approvals"] = json!({
+        "z-local": {"hash": hash, "tools": ["z.read", "A.read"]},
+        "stale": {"hash": stale_hash, "tools": ["stale.tool"]}
+    });
+    let original = settings.to_string();
+    fs::write(&path, &original).unwrap();
+    let watch = Arc::new(FsSettingsWatch::unwatched(path.clone(), Arc::new(|_| {})));
+    let runner = Arc::new(FakeSourceRunner::new());
+    let sources = Arc::new(SourceBroker::new(SourceParts {
+        settings: watch.clone(),
+        runner: runner.clone(),
+        dirs: Arc::new(FsProjectDirs),
+        clock: Arc::new(MonotonicClock::new()),
+        wall: Arc::new(FakeWallClock::new(START_WALL_MS)),
+    }));
+    let rig = PanelRig::with_config(PanelServerConfig {
+        options: wire_options(),
+        sources: Some(sources),
+        settings: Some(watch.clone()),
+        ..PanelServerConfig::default()
+    });
+    let project = Path::new(&rig.space.0);
+    let proposals = project.join(".mcp.json");
+    fs::write(
+        &proposals,
+        r#"{"mcpServers":{"discovery-only":{"command":"/bin/pwd"},"z-local":{"command":"/bin/echo"}}}"#,
+    )
+    .unwrap();
+    rig.spawn_terminal();
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), era);
+    wire.wait_loaded();
+
+    let mut list = || {
+        let id = wire.send_call("list_sources", json!({}));
+        let raw = wire.recv_raw();
+        let reply: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_era(era, &reply);
+        assert_eq!(reply["result"]["isError"], false);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        for secret in [
+            "PRIVATE_",
+            hash,
+            &stale_hash,
+            "stale.tool",
+            "discovery-only",
+        ] {
+            assert!(!raw.contains(secret), "unexpected catalog data: {secret}");
+        }
+        assert!(text.contains(
+            r#"{"label":"a-remote","kind":"mcp","state":"pending","transport":"http","tools":[]}"#
+        ));
+        serde_json::from_str::<Value>(text).unwrap()
+    };
+    let listed = list();
+    assert_eq!(
+        listed["settings"],
+        json!({"state": "loaded", "error": null})
+    );
+    assert_eq!(listed["truncated"], false);
+    let rows = listed["sources"].as_array().unwrap();
+    assert_eq!(
+        (
+            &rows[0]["label"],
+            &rows[0]["kind"],
+            &rows[1]["label"],
+            &rows[1]["kind"]
+        ),
+        (
+            &json!("z-cli"),
+            &json!("cli"),
+            &json!("a-cli"),
+            &json!("cli")
+        )
+    );
+    assert_eq!(
+        rows[2..],
+        json!([
+            {"label": "z-local", "kind": "mcp", "state": "approved", "transport": "stdio", "tools": ["A.read", "z.read"]},
+            {"label": "a-remote", "kind": "mcp", "state": "pending", "transport": "http", "tools": []},
+            {"label": "stale", "kind": "mcp", "state": "changed", "transport": "http", "tools": []}
+        ])
+        .as_array()
+        .unwrap()[..]
+    );
+    fs::write(
+        &proposals,
+        r#"{"mcpServers":{"z-local":{"command":"/bin/date"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        list(),
+        listed,
+        "a discovery edit does not replace stored settings"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+
+    settings["mcp"]["servers"][0]["program"] = json!("/fixture/PRIVATE_CHANGED");
+    settings["mcp"]["servers"][0]["args"] = json!(["PRIVATE_CHANGED_ARG"]);
+    let edited = settings.to_string();
+    let staged = scratch.path().join("edited.json");
+    fs::write(&staged, &edited).unwrap();
+    fs::rename(staged, &path).unwrap();
+    // Exercise the watcher's real read path without racing the OS watch's startup.
+    watch.reread();
+    let mut expected = listed;
+    expected["sources"][2]["state"] = json!("changed");
+    expected["sources"][2]["tools"] = json!([]);
+    assert_eq!(list(), expected);
+    assert_eq!(fs::read(&path).unwrap(), edited.as_bytes());
+    assert_eq!(runner.starts(), 0);
+}
+
+both_eras!(list_sources_projects_only_stored_mcp_metadata);
