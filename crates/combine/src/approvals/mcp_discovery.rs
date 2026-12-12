@@ -3,9 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
+use serde::de::{value::SeqAccessDeserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -97,17 +100,132 @@ pub struct Discovery {
     pub diagnostics: Vec<String>,
 }
 
+// Preserve the duplicate bit until the object is identified as a server's headers.
+// All other keys retain the normal last-wins map behavior.
+#[derive(Clone)]
+enum ConfigValue {
+    Object(ConfigObject),
+    Other(Value),
+}
+
+#[derive(Clone, Default)]
+struct ConfigObject {
+    fields: BTreeMap<String, ConfigValue>,
+    duplicate_authorization: bool,
+}
+
+impl ConfigValue {
+    fn as_object(&self) -> Option<&ConfigObject> {
+        match self {
+            Self::Object(object) => Some(object),
+            Self::Other(_) => None,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&Self> {
+        self.as_object()?.fields.get(key)
+    }
+
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Object(object) => Value::Object(
+                object
+                    .fields
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.to_json()))
+                    .collect(),
+            ),
+            Self::Other(value) => value.clone(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ConfigValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ConfigVisitor;
+
+        impl<'de> Visitor<'de> for ConfigVisitor {
+            type Value = ConfigValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut object = ConfigObject::default();
+                while let Some((key, value)) = map.next_entry::<String, ConfigValue>()? {
+                    let authorization = key.eq_ignore_ascii_case("authorization");
+                    if object.fields.insert(key, value).is_some() && authorization {
+                        object.duplicate_authorization = true;
+                    }
+                }
+                Ok(ConfigValue::Object(object))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                Value::deserialize(SeqAccessDeserializer::new(seq)).map(ConfigValue::Other)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Other(Value::Null))
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Other(value.into()))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Other(value.into()))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Other(value.into()))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Other(value.into()))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Other(value.into()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Other(value.into()))
+            }
+        }
+
+        deserializer.deserialize_any(ConfigVisitor)
+    }
+}
+
 struct Selected {
     value: Value,
     origin: Origin,
     native: bool,
+    duplicate_authorization: bool,
+}
+
+impl Selected {
+    fn new(value: &ConfigValue, origin: Origin, native: bool) -> Self {
+        let duplicate_authorization = value
+            .get("headers")
+            .and_then(ConfigValue::as_object)
+            .is_some_and(|headers| headers.duplicate_authorization);
+        Self {
+            value: value.to_json(),
+            origin,
+            native,
+            duplicate_authorization,
+        }
+    }
 }
 
 struct Scan<'a> {
     inputs: &'a Inputs,
     project: PathBuf,
     selected: BTreeMap<(String, Family), Selected>,
-    files: BTreeMap<PathBuf, Option<Value>>,
+    files: BTreeMap<PathBuf, Option<ConfigValue>>,
     diagnostics: Vec<String>,
 }
 
@@ -158,8 +276,11 @@ pub fn discover(project: Option<&Path>, inputs: &Inputs) -> Result<Discovery, &'
     if let Some((path, value)) = &claude {
         if let Some(projects) = value.get("projects") {
             if let Some(projects) = projects.as_object() {
-                if let Some(value) = projects.get(project.to_str().expect("checked project")) {
-                    if value.is_object() {
+                if let Some(value) = projects
+                    .fields
+                    .get(project.to_str().expect("checked project"))
+                {
+                    if value.as_object().is_some() {
                         let key = format!("projects[{}].mcpServers", project.display());
                         scan.container(path, Family::Claude, &key, value.get("mcpServers"), false);
                     } else {
@@ -228,6 +349,7 @@ pub fn discover(project: Option<&Path>, inputs: &Inputs) -> Result<Discovery, &'
             bearer_env: selected
                 .value
                 .get("headers")
+                .filter(|_| !selected.duplicate_authorization)
                 .and_then(Value::as_object)
                 .filter(|headers| headers.len() == 1)
                 .and_then(|headers| headers.iter().next())
@@ -276,7 +398,7 @@ impl Scan<'_> {
             .push(format!("{}: {reason}", quote_word(&path.to_string_lossy())));
     }
 
-    fn file(&mut self, path: &Path) -> Option<Value> {
+    fn file(&mut self, path: &Path) -> Option<ConfigValue> {
         if let Some(value) = self.files.get(path) {
             return value.clone();
         }
@@ -285,7 +407,7 @@ impl Scan<'_> {
         value
     }
 
-    fn read_file(&mut self, path: &Path) -> Option<Value> {
+    fn read_file(&mut self, path: &Path) -> Option<ConfigValue> {
         let bytes = match host_files::read_bytes(path, SETTINGS_MAX_BYTES) {
             Ok(Some(bytes)) if bytes.len() <= SETTINGS_MAX_BYTES => bytes,
             Ok(Some(_)) => {
@@ -305,7 +427,7 @@ impl Scan<'_> {
             self.diagnostic(path, "file is not UTF-8");
             return None;
         };
-        let value: Option<Value> = if path.extension().is_some_and(|ext| ext == "jsonc") {
+        let value = if path.extension().is_some_and(|ext| ext == "jsonc") {
             jsonc_parser::parse_to_serde_value(
                 text,
                 &jsonc_parser::ParseOptions {
@@ -327,7 +449,7 @@ impl Scan<'_> {
             serde_json::from_str(text).ok()
         };
         match value {
-            Some(value) if value.is_object() => Some(value),
+            Some(value @ ConfigValue::Object(_)) => Some(value),
             _ => {
                 self.diagnostic(path, "file is not a valid JSON object");
                 None
@@ -340,7 +462,7 @@ impl Scan<'_> {
         path: &Path,
         family: Family,
         key: &str,
-        value: Option<&Value>,
+        value: Option<&ConfigValue>,
         native: bool,
     ) {
         let Some(value) = value else { return };
@@ -348,47 +470,51 @@ impl Scan<'_> {
             self.diagnostic(path, "server container is not an object");
             return;
         };
-        for (name, value) in entries {
+        for (name, value) in &entries.fields {
             self.selected.insert(
                 (name.clone(), family),
-                Selected {
-                    value: value.clone(),
-                    origin: Origin {
+                Selected::new(
+                    value,
+                    Origin {
                         family,
                         path: path.to_owned(),
                         key: format!("{key}[{}]", quote_word(name)),
                     },
                     native,
-                },
+                ),
             );
         }
     }
 
-    fn opencode(&mut self, path: &Path, value: &Value) {
+    fn opencode(&mut self, path: &Path, value: &ConfigValue) {
         let Some(mcp) = value.get("mcp") else { return };
         let Some(object) = mcp.as_object() else {
             self.diagnostic(path, "mcp is not an object");
             return;
         };
-        for (name, value) in object.iter().filter(|(name, _)| name.as_str() != "servers") {
+        for (name, value) in object
+            .fields
+            .iter()
+            .filter(|(name, _)| name.as_str() != "servers")
+        {
             self.selected.insert(
                 (name.clone(), Family::Opencode),
-                Selected {
-                    value: value.clone(),
-                    origin: Origin {
+                Selected::new(
+                    value,
+                    Origin {
                         family: Family::Opencode,
                         path: path.to_owned(),
                         key: format!("mcp[{}]", quote_word(name)),
                     },
-                    native: false,
-                },
+                    false,
+                ),
             );
         }
         self.container(
             path,
             Family::Opencode,
             "mcp.servers",
-            object.get("servers"),
+            object.fields.get("servers"),
             true,
         );
     }
@@ -398,6 +524,9 @@ impl Scan<'_> {
             .value
             .as_object()
             .ok_or("server is not an object")?;
+        if selected.duplicate_authorization {
+            return Err("only one Authorization header is supported");
+        }
         check_substitutions(object, family)?;
         if family == Family::Opencode {
             let flag = if selected.native {
@@ -693,7 +822,10 @@ mod tests {
             ("[]", false),
         ] {
             fs::write(&path, text).unwrap();
-            assert_eq!(scan.read_file(&path).is_some(), accepted, "{text}");
+            assert!(
+                scan.read_file(&path).is_some() == accepted,
+                "unexpected JSONC validity"
+            );
         }
         let strict = inputs.cwd.join("opencode.json");
         for text in ["{/*comment*/}", "{\"a\":1,}"] {
@@ -706,9 +838,15 @@ mod tests {
         assert!(scan.read_file(&strict).is_none());
         // Repeated selection of one file uses its first bounded snapshot.
         fs::write(&path, "{}").unwrap();
-        assert_eq!(scan.file(&path), Some(json!({})));
+        assert!(scan.file(&path).is_some());
         fs::write(&path, "{\"different\":true}").unwrap();
-        assert_eq!(scan.file(&path), Some(json!({})));
+        assert!(scan
+            .file(&path)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .fields
+            .is_empty());
     }
 
     #[test]
@@ -823,9 +961,9 @@ mod tests {
             &paths[5],
             json!({"mcp":{"sample":{"type":"remote","enabled":false}}}),
         );
-        assert_eq!(
-            discover(None, &inputs).unwrap().proposals[0].normalized,
-            Err("server is disabled")
+        assert!(
+            discover(None, &inputs).unwrap().proposals[0].normalized == Err("server is disabled"),
+            "legacy disabled entry did not mask the lower source"
         );
         for path in paths {
             fs::remove_file(path).unwrap();

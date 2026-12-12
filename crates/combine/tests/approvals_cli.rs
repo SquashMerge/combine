@@ -54,11 +54,17 @@ fn binary(dir: &Path, args: &[&str]) -> std::process::Output {
 }
 
 fn stdout(output: &std::process::Output) -> String {
-    String::from_utf8(output.stdout.clone()).unwrap()
+    output_text(&output.stdout)
 }
 
 fn stderr(output: &std::process::Output) -> String {
-    String::from_utf8(output.stderr.clone()).unwrap()
+    output_text(&output.stderr)
+}
+
+fn output_text(bytes: &[u8]) -> String {
+    std::str::from_utf8(bytes)
+        .expect("CLI output is not UTF-8")
+        .to_owned()
 }
 
 fn settings_text(dir: &Path) -> String {
@@ -70,7 +76,7 @@ fn list_shows_each_entry_with_its_state_and_definition() {
     let dir = ShortTempDir::new();
     let (h1, h2) = write_fixture(dir.path());
     let output = binary(dir.path(), &["approvals", "list"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(0), "CLI listing failed");
     let expected = format!(
         "settings.json: {}/settings.json
 gh-prs: pending
@@ -87,7 +93,7 @@ orphan approval gone: no CLI source has this label; it is dropped on the next wr
 ",
         dir.path().display()
     );
-    assert_eq!(stdout(&output), expected);
+    assert!(stdout(&output) == expected, "CLI listing did not match");
 }
 
 #[test]
@@ -95,12 +101,13 @@ fn list_with_no_settings_file_says_so() {
     let dir = ShortTempDir::new();
     let output = binary(dir.path(), &["approvals", "list"]);
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        stdout(&output),
-        format!(
-            "no settings.json at {}/settings.json: no CLI source is allowlisted\n",
-            dir.path().display()
-        )
+    assert!(
+        stdout(&output)
+            == format!(
+                "no settings.json at {}/settings.json: no CLI source is allowlisted\n",
+                dir.path().display()
+            ),
+        "unexpected listing with missing settings"
     );
 }
 
@@ -111,11 +118,14 @@ fn approve_without_a_terminal_refuses_with_exit_2() {
     let before = settings_text(dir.path());
     let output = binary(dir.path(), &["approvals", "approve", "gh-prs"]);
     assert_eq!(output.status.code(), Some(2));
-    assert_eq!(
-        stderr(&output),
-        "combine: approve asks on a terminal, and none is attached: run it in your own shell\n"
+    assert!(
+        stderr(&output) == "combine: approve asks on a terminal, and none is attached: run it in your own shell\n",
+        "unexpected missing-terminal diagnostic"
     );
-    assert_eq!(settings_text(dir.path()), before);
+    assert!(
+        settings_text(dir.path()) == before,
+        "refusal changed settings"
+    );
 }
 
 #[test]
@@ -123,8 +133,11 @@ fn revoke_removes_the_approval_and_drops_orphans() {
     let dir = ShortTempDir::new();
     write_fixture(dir.path());
     let output = binary(dir.path(), &["approvals", "revoke", "date"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(stdout(&output), "revoked date\n");
+    assert_eq!(output.status.code(), Some(0), "revocation failed");
+    assert!(
+        stdout(&output) == "revoked date\n",
+        "unexpected revocation response"
+    );
     let parsed = combined::model::parse_host_settings(&settings_text(dir.path())).unwrap();
     let date = parsed.entry("date").unwrap();
     assert_eq!(parsed.state(date), combined::model::EntryState::Pending);
@@ -139,13 +152,22 @@ fn revoke_without_an_approval_exits_1() {
     let before = settings_text(dir.path());
     let output = binary(dir.path(), &["approvals", "revoke", "gh-prs"]);
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stderr(&output), "combine: gh-prs has no approval\n");
-    assert_eq!(settings_text(dir.path()), before);
+    assert!(
+        stderr(&output) == "combine: gh-prs has no approval\n",
+        "unexpected revocation refusal"
+    );
+    assert!(
+        settings_text(dir.path()) == before,
+        "refusal changed settings"
+    );
 
     let empty = ShortTempDir::new();
     let output = binary(empty.path(), &["approvals", "revoke", "gh-prs"]);
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stderr(&output), "combine: gh-prs has no approval\n");
+    assert!(
+        stderr(&output) == "combine: gh-prs has no approval\n",
+        "unexpected revocation refusal"
+    );
     assert!(!empty.path().join("settings.json").exists());
 }
 
@@ -161,14 +183,17 @@ fn an_invalid_settings_file_is_never_written() {
     ] {
         let output = binary(dir.path(), args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert_eq!(
-            stderr(&output),
-            format!(
+        assert!(
+            stderr(&output) == format!(
                 "combine: {}/settings.json can't be used (version): settings.json must be an object whose version is 1\n",
                 dir.path().display()
-            )
+            ),
+            "unexpected invalid-settings diagnostic"
         );
-        assert_eq!(settings_text(dir.path()), bad);
+        assert!(
+            settings_text(dir.path()) == bad,
+            "invalid settings were overwritten"
+        );
     }
 }
 
@@ -241,8 +266,8 @@ fn approvals(dir: &Path, action: ApprovalsAction, confirm: &mut Scripted) -> Out
     );
     Outcome {
         code,
-        out: String::from_utf8(out).unwrap(),
-        err: String::from_utf8(err).unwrap(),
+        out: output_text(&out),
+        err: output_text(&err),
     }
 }
 
@@ -337,8 +362,8 @@ impl McpFixture {
         );
         Outcome {
             code,
-            out: String::from_utf8(out).unwrap(),
-            err: String::from_utf8(err).unwrap(),
+            out: output_text(&out),
+            err: output_text(&err),
         }
     }
 
@@ -489,13 +514,7 @@ fn terminal_approval(
     let deadline = Instant::now() + Duration::from_secs(15);
     while !shown.ends_with(b"Approve? [y/N] ") {
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let output = child.wait_with_output().unwrap();
-            panic!(
-                "no terminal prompt: {:?}; stderr: {}",
-                String::from_utf8_lossy(&shown),
-                stderr(&output)
-            );
+            panic!("no terminal prompt before the deadline");
         }
         let mut poll = libc::pollfd {
             fd: child.master.as_ref().unwrap().as_raw_fd(),
@@ -516,11 +535,9 @@ fn terminal_approval(
             Err(error) => panic!("read terminal: {error}"),
         }
     }
-    let shown = String::from_utf8(shown).unwrap();
+    let shown = output_text(&shown);
     if !shown.ends_with("Approve? [y/N] ") {
-        let _ = child.kill();
-        let output = child.wait_with_output().unwrap();
-        panic!("child exited before prompt: {shown:?}; {}", stderr(&output));
+        panic!("child exited before the terminal prompt");
     }
     during(&shown);
     child.master.as_mut().unwrap().write_all(answer).unwrap();
@@ -546,8 +563,12 @@ fn approve_shows_the_definition_then_records_its_hash() {
     let (h1, _) = write_fixture(dir.path());
     let mut confirm = Scripted::answering(true);
     let outcome = approvals(dir.path(), approve("gh-prs"), &mut confirm);
-    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
-    assert_eq!(outcome.out, format!("approved gh-prs ({h1})\n"));
+    assert_eq!(outcome.code, 0, "approval failed");
+    assert!(outcome.err.is_empty(), "approval emitted a diagnostic");
+    assert!(
+        outcome.out == format!("approved gh-prs ({h1})\n"),
+        "unexpected approval response"
+    );
     let expected = format!(
         "gh-prs: pending
   A=\"x y\" GH_HOST=github.com /opt/homebrew/bin/gh pr list --json number,title --repo {{repo: string matching [a-z]+/[a-z]+}} --limit {{limit: integer from 1 to 200}} --state {{state: one of open | all}}
@@ -556,7 +577,10 @@ fn approve_shows_the_definition_then_records_its_hash() {
   definition hash: {h1}
 "
     );
-    assert_eq!(confirm.shown, [expected]);
+    assert!(
+        confirm.shown == [expected],
+        "unexpected confirmation display"
+    );
     let parsed = combined::model::parse_host_settings(&settings_text(dir.path())).unwrap();
     assert_eq!(
         parsed.state(parsed.entry("gh-prs").unwrap()),
@@ -577,11 +601,14 @@ fn a_declined_approval_writes_nothing() {
     let mut confirm = Scripted::answering(false);
     let outcome = approvals(dir.path(), approve("gh-prs"), &mut confirm);
     assert_eq!(outcome.code, 1);
-    assert_eq!(
-        outcome.err,
-        "combine: not approved; settings.json is unchanged\n"
+    assert!(
+        outcome.err == "combine: not approved; settings.json is unchanged\n",
+        "unexpected declined-approval diagnostic"
     );
-    assert_eq!(settings_text(dir.path()), before);
+    assert!(
+        settings_text(dir.path()) == before,
+        "decline changed settings"
+    );
     assert_eq!(listing(dir.path()).len(), 1);
 }
 
@@ -606,11 +633,14 @@ fn a_file_changed_during_the_prompt_is_not_written() {
     confirm.during = Some(Box::new(move || fs::write(target, replacement).unwrap()));
     let outcome = approvals(dir.path(), approve("gh-prs"), &mut confirm);
     assert_eq!(outcome.code, 1);
-    assert_eq!(
-        outcome.err,
-        "combine: settings.json changed while this ran, so it was not written; run the command again\n"
+    assert!(
+        outcome.err == "combine: settings.json changed while this ran, so it was not written; run the command again\n",
+        "unexpected competing-write diagnostic"
     );
-    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    assert!(
+        fs::read_to_string(&path).unwrap() == changed,
+        "competing settings were overwritten"
+    );
     assert_eq!(
         listing(dir.path()),
         [".settings.json.lock", "settings.json"]
@@ -624,12 +654,16 @@ fn an_already_approved_entry_needs_no_prompt() {
     let before = settings_text(dir.path());
     let mut confirm = Scripted::answering(false);
     let outcome = approvals(dir.path(), approve("date"), &mut confirm);
-    assert_eq!(
-        (outcome.code, outcome.out.as_str()),
-        (0, "date is already approved\n")
+    assert_eq!(outcome.code, 0, "approval no-op failed");
+    assert!(
+        outcome.out == "date is already approved\n",
+        "unexpected approval no-op response"
     );
     assert!(confirm.shown.is_empty());
-    assert_eq!(settings_text(dir.path()), before);
+    assert!(
+        settings_text(dir.path()) == before,
+        "approval no-op changed settings"
+    );
 }
 
 #[test]
@@ -640,7 +674,7 @@ fn approving_a_changed_entry_records_the_new_hash() {
     fs::write(dir.path().join("settings.json"), stale).unwrap();
     let mut confirm = Scripted::answering(true);
     let outcome = approvals(dir.path(), approve("gh-prs"), &mut confirm);
-    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert_eq!(outcome.code, 0, "reapproval failed");
     assert!(confirm.shown[0].starts_with("gh-prs: changed since approval\n"));
     let parsed = settings::parse(&settings_text(dir.path())).unwrap();
     assert_eq!(parsed.approvals()["gh-prs"], h1);
@@ -716,15 +750,15 @@ fn two_writers_take_turns_and_neither_loses_the_others_change() {
     // second finds the file changed and writes nothing.
     let mut codes = [approved.code, revoked.code];
     codes.sort_unstable();
-    assert_eq!(codes, [0, 1], "{} / {}", approved.err, revoked.err);
+    assert_eq!(codes, [0, 1], "expected one competing write to refuse");
     let loser = if approved.code == 1 {
         &approved
     } else {
         &revoked
     };
-    assert_eq!(
-        loser.err,
-        "combine: settings.json changed while this ran, so it was not written; run the command again\n"
+    assert!(
+        loser.err == "combine: settings.json changed while this ran, so it was not written; run the command again\n",
+        "unexpected competing-write diagnostic"
     );
     let parsed = combined::model::parse_host_settings(&settings_text(&path)).unwrap();
     let approvals = parsed.approvals();
@@ -758,7 +792,7 @@ fn mcp_exact_source_names_require_explicit_valid_destinations_in_both_families()
             .collect::<serde_json::Map<_, _>>();
         fixture.source(family, Value::Object(entries));
         let listed = fixture.binary(&["list"]);
-        assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+        assert_eq!(listed.status.code(), Some(0), "discovery listing failed");
         for name in names {
             assert!(stdout(&listed).contains(&format!(
                 "source {}:",
@@ -766,7 +800,11 @@ fn mcp_exact_source_names_require_explicit_valid_destinations_in_both_families()
             )));
             if !settings::valid_label(name) {
                 let refused = fixture.binary(&["approve", "--proposal", "--", name]);
-                assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+                assert_eq!(
+                    refused.status.code(),
+                    Some(1),
+                    "invalid destination was not refused"
+                );
                 assert!(stderr(&refused).contains("--as <label>"));
                 fixture.no_write();
             }
@@ -775,7 +813,7 @@ fn mcp_exact_source_names_require_explicit_valid_destinations_in_both_families()
             let label = format!("destination-{index}");
             let mut confirm = Scripted::answering(true);
             let result = fixture.run(import(name, Some(&label), None), &mut confirm);
-            assert_eq!(result.code, 0, "{}", result.err);
+            assert_eq!(result.code, 0, "proposal import failed");
             let parsed = fixture.parsed();
             let server = parsed.mcp().server(&label).unwrap();
             assert_eq!(parsed.mcp().state(server), EntryState::Approved);
@@ -787,7 +825,10 @@ fn mcp_exact_source_names_require_explicit_valid_destinations_in_both_families()
             let settings::McpLaunch::Stdio { args, .. } = &server.launch else {
                 panic!()
             };
-            assert_eq!(args, &[format!("exact-{index}")]);
+            assert!(
+                args == &[format!("exact-{index}")],
+                "wrong proposal was imported"
+            );
             let saved: Value = serde_json::from_str(&settings_text(&fixture.host)).unwrap();
             assert_eq!(saved["mcp"]["servers"].as_array().unwrap().len(), index + 1);
             for field in ["source", "origins", "comparison_hash"] {
@@ -865,7 +906,7 @@ fn mcp_flag_restrictions_exit_two_and_legacy_mcp_label_still_works() {
         approve("mcp"),
         &mut Scripted::answering(true),
     );
-    assert_eq!(result.code, 0, "{}", result.err);
+    assert_eq!(result.code, 0, "legacy CLI approval failed");
     assert!(fixture.parsed().approvals().contains_key("mcp"));
 }
 
@@ -896,7 +937,10 @@ fn mcp_collisions_are_visible_safe_and_selected_only_by_resolved_family() {
     assert!(confirm.shown.is_empty());
     for text in [&refusal.err, &stdout(&listed), &stderr(&listed)] {
         for forbidden in ["ENV_SECRET", "ARG_PAYLOAD", "standin"] {
-            assert!(!text.contains(forbidden), "{text}");
+            assert!(
+                !text.contains(forbidden),
+                "collision diagnostic disclosed launch data"
+            );
         }
     }
     assert!(refusal.err.contains("claude"));
@@ -911,20 +955,21 @@ fn mcp_collisions_are_visible_safe_and_selected_only_by_resolved_family() {
             import("sample", Some(destination), Some(family)),
             &mut confirm,
         );
-        assert_eq!(selected.code, 0, "{}", selected.err);
+        assert_eq!(selected.code, 0, "family selection failed");
         let parsed = fixture.parsed();
         let settings::McpLaunch::Stdio { args, .. } =
             &parsed.mcp().server(destination).unwrap().launch
         else {
             panic!()
         };
-        assert_eq!(
-            args[0],
-            if family == Family::Claude {
-                "ARG_PAYLOAD"
-            } else {
-                "DIFFERENT_ARG_PAYLOAD"
-            }
+        assert!(
+            args[0]
+                == if family == Family::Claude {
+                    "ARG_PAYLOAD"
+                } else {
+                    "DIFFERENT_ARG_PAYLOAD"
+                },
+            "the wrong family was selected"
         );
     }
     fixture.source(
@@ -941,7 +986,10 @@ fn mcp_collisions_are_visible_safe_and_selected_only_by_resolved_family() {
     let missing = fixture.run(import("absent", None, Some(Family::Claude)), &mut confirm);
     assert_eq!(missing.code, 1);
     assert_eq!(confirm.shown.len(), count);
-    assert_eq!(settings_text(&fixture.host), before);
+    assert!(
+        settings_text(&fixture.host) == before,
+        "refusal changed settings"
+    );
 }
 
 #[test]
@@ -1090,14 +1138,21 @@ fn mcp_substitutions_are_unsupported_in_every_launch_position_and_family() {
                     }));
                 }
                 let selected = fixture.binary(&["approve", "sample", "--proposal"]);
-                assert_eq!(selected.status.code(), Some(1), "{}", stderr(&selected));
+                assert_eq!(
+                    selected.status.code(),
+                    Some(1),
+                    "substitution was not refused"
+                );
                 for output in [
                     &stdout(&listed),
                     &stderr(&listed),
                     &stdout(&selected),
                     &stderr(&selected),
                 ] {
-                    assert!(!output.contains("SUBSTITUTION_SECRET"), "{output}");
+                    assert!(
+                        !output.contains("SUBSTITUTION_SECRET"),
+                        "substitution was disclosed"
+                    );
                 }
                 fixture.no_write();
             }
@@ -1116,14 +1171,34 @@ fn mcp_substitutions_are_unsupported_in_every_launch_position_and_family() {
             let mut remote = fixture.remote(family);
             remote["headers"]["Authorization"] = json!(authorization);
             fixture.source(family, json!({"sample":remote}));
-            assert_eq!(
-                fixture
-                    .binary(&["approve", "sample", "--proposal"])
-                    .status
-                    .code(),
-                Some(1)
+            let listed = fixture.binary(&["list"]);
+            let selected = fixture.binary(&["approve", "sample", "--proposal"]);
+            assert_eq!(selected.status.code(), Some(1));
+            assert_http_redacted(
+                &[
+                    &stdout(&listed),
+                    &stderr(&listed),
+                    &stdout(&selected),
+                    &stderr(&selected),
+                ],
+                &[],
             );
             fixture.no_write();
+        }
+    }
+}
+
+fn assert_http_redacted(channels: &[&str], placeholders: &[&str]) {
+    for channel in channels {
+        assert!(
+            !channel.contains("Bearer ") && !channel.contains("BEARER_VALUE_SENTINEL"),
+            "HTTP authorization data was disclosed"
+        );
+        for placeholder in placeholders {
+            assert!(
+                !channel.contains(placeholder),
+                "HTTP fixture data was disclosed"
+            );
         }
     }
 }
@@ -1163,43 +1238,184 @@ fn mcp_remote_oauth_and_header_policy_never_look_up_bearer_values() {
                 fixture.source(family, json!({"sample":value}));
                 let output = fixture.binary(&["approve", "sample", "--proposal"]);
                 assert_eq!(output.status.code(), Some(1));
-                assert!(!stderr(&output).contains("OAUTH_SECRET"));
+                assert_http_redacted(&[&stdout(&output), &stderr(&output)], &["OAUTH_SECRET"]);
                 fixture.no_write();
             }
         }
         for headers in [
-            json!({"Authorization":"Bearer literal"}),
-            json!({"Authorization": if family == Family::Claude { "Bearer ${API_KEY}" } else { "Bearer {env:API_KEY}" }, "authorization":"duplicate"}),
-            json!({"Authorization": if family == Family::Claude { "Bearer ${API_KEY}" } else { "Bearer {env:API_KEY}" }, "Other":"HEADER_SECRET"}),
+            json!({"Authorization":"Bearer PLACEHOLDER_LITERAL"}),
+            json!({"Authorization": if family == Family::Claude { "Bearer ${API_KEY}" } else { "Bearer {env:API_KEY}" }, "authorization":"PLACEHOLDER_CASE_VARIANT"}),
+            json!({"Authorization": if family == Family::Claude { "Bearer ${API_KEY}" } else { "Bearer {env:API_KEY}" }, "X-Placeholder-Header":"PLACEHOLDER_EXTRA_VALUE"}),
         ] {
             let mut value = fixture.remote(family);
             value["headers"] = headers;
             fixture.source(family, json!({"sample":value}));
+            let listed = fixture.binary(&["list"]);
             let output = fixture.binary(&["approve", "sample", "--proposal"]);
             assert_eq!(output.status.code(), Some(1));
-            assert!(!stderr(&output).contains("HEADER_SECRET"));
+            assert_http_redacted(
+                &[
+                    &stdout(&listed),
+                    &stderr(&listed),
+                    &stdout(&output),
+                    &stderr(&output),
+                ],
+                &[
+                    "PLACEHOLDER_LITERAL",
+                    "PLACEHOLDER_CASE_VARIANT",
+                    "X-Placeholder-Header",
+                    "PLACEHOLDER_EXTRA_VALUE",
+                ],
+            );
+            fixture.no_write();
         }
         fixture.source(family, json!({"sample":fixture.remote(family)}));
+        let listed = fixture.binary(&["list"]);
+        assert_eq!(listed.status.code(), Some(0));
+        assert!(
+            stdout(&listed).contains("source sample: supported"),
+            "single header was not supported"
+        );
+        let no_terminal = fixture.binary(&["approve", "sample", "--proposal"]);
+        assert_eq!(no_terminal.status.code(), Some(2));
+        assert_http_redacted(
+            &[
+                &stdout(&listed),
+                &stderr(&listed),
+                &stdout(&no_terminal),
+                &stderr(&no_terminal),
+            ],
+            &[],
+        );
+        fixture.no_write();
         let (shown, output) = terminal_approval(
             &fixture,
             &["approve", "sample", "--proposal"],
             b"yes\n",
             |_| {},
         );
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(output.status.code(), Some(0), "single header grant failed");
         assert!(shown.contains("bearer_env: API_KEY"));
-        for channel in [
-            &shown,
-            &stdout(&output),
-            &stderr(&output),
-            &settings_text(&fixture.host),
-        ] {
-            assert!(!channel.contains("BEARER_VALUE_SENTINEL"));
-            assert!(!channel.contains("Bearer "));
-        }
+        assert_http_redacted(
+            &[
+                &shown,
+                &stdout(&output),
+                &stderr(&output),
+                &settings_text(&fixture.host),
+            ],
+            &[],
+        );
         let server = fixture.parsed().mcp().servers()[0].clone();
         assert!(
             matches!(server.launch, settings::McpLaunch::Http { bearer_env: Some(ref name), .. } if name == "API_KEY")
+        );
+    }
+}
+
+#[test]
+fn mcp_duplicate_authorization_members_mask_lower_proposals_without_disclosure() {
+    for (relative, family) in [
+        (".mcp.json", Family::Claude),
+        ("opencode.json", Family::Opencode),
+        ("opencode.jsonc", Family::Opencode),
+    ] {
+        let fixture = McpFixture::new();
+        let lower = json!({"sample":fixture.remote(family)});
+        let authorization = match family {
+            Family::Claude => {
+                fs::write(
+                    fixture.inputs.home.as_ref().unwrap().join(".claude.json"),
+                    json!({"mcpServers":lower}).to_string(),
+                )
+                .unwrap();
+                "Bearer ${DUPLICATE_PLACEHOLDER_LAST}"
+            }
+            Family::Opencode => {
+                if relative == "opencode.jsonc" {
+                    fixture.source(family, lower);
+                } else {
+                    let dir =
+                        std::path::PathBuf::from(fixture.inputs.xdg_config_home.as_ref().unwrap())
+                            .join("opencode");
+                    fs::create_dir(&dir).unwrap();
+                    fs::write(
+                        dir.join("opencode.json"),
+                        json!({"mcp":{"servers":lower}}).to_string(),
+                    )
+                    .unwrap();
+                }
+                "Bearer {env:DUPLICATE_PLACEHOLDER_LAST}"
+            }
+        };
+        let entry = format!(
+            r#"{{"type":"{}","url":"https://example.test/mcp","headers":{{"Authorization":"Bearer DUPLICATE_PLACEHOLDER_FIRST","Authorization":"{authorization}"}}}}"#,
+            if family == Family::Claude {
+                "http"
+            } else {
+                "remote"
+            }
+        );
+        let sibling = fixture.remote(family);
+        let document = match relative {
+            ".mcp.json" => format!(r#"{{"mcpServers":{{"sample":{entry},"sibling":{sibling}}}}}"#),
+            "opencode.json" => {
+                format!(r#"{{"mcp":{{"servers":{{"sample":{entry},"sibling":{sibling}}}}}}}"#)
+            }
+            "opencode.jsonc" => format!(
+                r#"{{/* JSONC */ "mcp":{{"servers":{{"sample":{entry},"sibling":{sibling},}},}},}}"#
+            ),
+            _ => unreachable!(),
+        };
+        let source = fixture.inputs.cwd.join(relative);
+        fs::write(&source, &document).unwrap();
+        let listed = fixture.binary(&["list"]);
+        let listing = stdout(&listed);
+        assert_eq!(listed.status.code(), Some(0), "discovery listing failed");
+        assert!(
+            listing.contains("source sample: unsupported"),
+            "duplicate header must leave an unsupported proposal"
+        );
+        assert!(
+            listing.contains("source sibling: supported"),
+            "discovery skipped the whole file"
+        );
+        assert_eq!(listing.matches("source sample:").count(), 1);
+        assert!(listing.contains("comparison_hash: unavailable"));
+        assert!(listing.contains("only one Authorization header is supported"));
+        assert!(listing.contains(relative), "selected origin was not listed");
+        let refusal =
+            fixture.binary(&["approve", "sample", "--proposal", "--from", family.as_str()]);
+        let diagnostic = stderr(&refusal);
+        assert_eq!(
+            refusal.status.code(),
+            Some(1),
+            "selection did not refuse before prompting"
+        );
+        assert!(diagnostic.contains("only one Authorization header is supported"));
+        assert!(diagnostic.contains("comparison_hash: unavailable"));
+
+        let mut confirm = Scripted::answering(true);
+        let result = fixture.run(import("sample", None, None), &mut confirm);
+        assert_eq!(result.code, 1, "duplicate header was not refused");
+        assert!(
+            confirm.shown.is_empty(),
+            "duplicate header reached confirmation"
+        );
+        assert_http_redacted(
+            &[
+                &listing,
+                &stderr(&listed),
+                &stdout(&refusal),
+                &diagnostic,
+                &result.out,
+                &result.err,
+            ],
+            &["DUPLICATE_PLACEHOLDER_FIRST", "DUPLICATE_PLACEHOLDER_LAST"],
+        );
+        fixture.no_write();
+        assert!(
+            fs::read_to_string(&source).unwrap() == document,
+            "discovery rewrote the source"
         );
     }
 }
@@ -1240,16 +1456,19 @@ fn mcp_terminal_snapshot_tool_grant_and_changed_discovery_are_independent() {
                 fixture.source(family, json!({"sample":replacement}));
             },
         );
-        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
-        assert_eq!(
-            shown.replace("\r\n", "\n"),
-            format!("{}Approve? [y/N] ", scripted.shown[0])
+        assert_eq!(result.status.code(), Some(0), "proposal import failed");
+        assert!(
+            shown.replace("\r\n", "\n") == format!("{}Approve? [y/N] ", scripted.shown[0]),
+            "terminal and scripted confirmation displays differ"
         );
         assert!(shown.find("ENV_SECRET_A").unwrap() < shown.find("Approve? [y/N] ").unwrap());
         assert!(stdout(&result).is_empty());
         assert!(!stderr(&result).contains("ENV_SECRET"));
         let parsed = fixture.parsed();
-        assert_eq!(parsed.mcp().server("chosen").unwrap(), &proposal);
+        assert!(
+            parsed.mcp().server("chosen") == Some(&proposal),
+            "stored definition differs from the prompt"
+        );
         assert!(parsed.mcp().effective_tools(&proposal).is_empty());
         let (tool_shown, tool_result) = terminal_approval(
             &fixture,
@@ -1257,12 +1476,7 @@ fn mcp_terminal_snapshot_tool_grant_and_changed_discovery_are_independent() {
             b"y\n",
             |_| {},
         );
-        assert_eq!(
-            tool_result.status.code(),
-            Some(0),
-            "{}",
-            stderr(&tool_result)
-        );
+        assert_eq!(tool_result.status.code(), Some(0), "tool grant failed");
         assert!(tool_shown.contains("No live catalog check"));
         assert!(tool_shown.contains(&proposal.definition_hash));
         assert!(!tool_shown.contains("ENV_SECRET"));
@@ -1279,7 +1493,10 @@ fn mcp_terminal_snapshot_tool_grant_and_changed_discovery_are_independent() {
         assert!(!stdout(&listed).contains("ENV_SECRET"));
         assert!(!stderr(&listed).contains("ENV_SECRET"));
         assert!(!stdout(&listed).contains("SOURCE_CHANGED"));
-        assert_eq!(settings_text(&fixture.host), before);
+        assert!(
+            settings_text(&fixture.host) == before,
+            "listing changed settings"
+        );
         let mut confirm = Scripted::answering(false);
         assert_eq!(
             fixture
@@ -1288,7 +1505,10 @@ fn mcp_terminal_snapshot_tool_grant_and_changed_discovery_are_independent() {
             1
         );
         assert!(confirm.shown[0].contains("SOURCE_CHANGED"));
-        assert_eq!(settings_text(&fixture.host), before);
+        assert!(
+            settings_text(&fixture.host) == before,
+            "decline changed settings"
+        );
         confirm.answer = Ok(true);
         assert_eq!(
             fixture
@@ -1322,7 +1542,7 @@ fn mcp_no_terminal_decline_eof_and_noop_do_not_create_a_lock() {
             answer,
             |_| {},
         );
-        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(output.status.code(), Some(1), "proposal was not declined");
         fixture.no_write();
     }
     let mut command = fixture.command(&["approve", "sample", "--proposal"]);
@@ -1349,7 +1569,10 @@ fn mcp_no_terminal_decline_eof_and_noop_do_not_create_a_lock() {
         0
     );
     assert!(confirm.shown.is_empty());
-    assert_eq!(settings_text(&fixture.host), before);
+    assert!(
+        settings_text(&fixture.host) == before,
+        "approval no-op changed settings"
+    );
     assert!(!settings_lock_path(&fixture.host.join("settings.json")).exists());
 }
 
@@ -1504,7 +1727,10 @@ fn mcp_first_create_and_existing_file_races_preserve_the_competing_bytes() {
         let outcome = fixture.run(import("sample", None, None), &mut confirm);
         assert_eq!(outcome.code, 1);
         assert!(outcome.err.contains("changed while this ran"));
-        assert_eq!(settings_text(&fixture.host), competing);
+        assert!(
+            settings_text(&fixture.host) == competing,
+            "competing settings were overwritten"
+        );
         assert!(settings_lock_path(&fixture.host.join("settings.json")).exists());
         assert!(!listing(&fixture.host)
             .iter()
@@ -1538,7 +1764,7 @@ fn mcp_two_first_imports_compare_absence_under_the_same_lock() {
                 &mut err,
                 &fixture.inputs,
             );
-            (code, String::from_utf8(err).unwrap())
+            (code, output_text(&err))
         };
         let a = scope.spawn(move || attempt("a"));
         let b = scope.spawn(move || attempt("b"));
@@ -1546,7 +1772,7 @@ fn mcp_two_first_imports_compare_absence_under_the_same_lock() {
     });
     let mut codes = results.iter().map(|r| r.0).collect::<Vec<_>>();
     codes.sort();
-    assert_eq!(codes, [0, 1], "{results:?}");
+    assert_eq!(codes, [0, 1], "expected one competing write to refuse");
     assert!(results
         .iter()
         .find(|r| r.0 == 1)
@@ -1588,8 +1814,15 @@ fn mcp_invalid_oversized_and_nonregular_settings_are_never_overwritten() {
             vec!["revoke", "sample"],
         ] {
             let output = fixture.binary(&args);
-            assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-            assert_eq!(settings_text(&fixture.host), text);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "invalid settings were not refused"
+            );
+            assert!(
+                settings_text(&fixture.host) == text,
+                "invalid settings were overwritten"
+            );
             assert!(!settings_lock_path(&fixture.host.join("settings.json")).exists());
         }
     }
@@ -1603,6 +1836,104 @@ fn mcp_invalid_oversized_and_nonregular_settings_are_never_overwritten() {
         Some(2)
     );
     assert!(!settings_lock_path(&fixture.host.join("settings.json")).exists());
+}
+
+#[test]
+fn mcp_changed_literal_claude_command_requires_fresh_approval() {
+    let fixture = McpFixture::new();
+    let original_program = fixture.inputs.cwd.join("bin/standin");
+    let replacement_program = fixture.inputs.cwd.join("bin/replacement");
+    fs::write(&replacement_program, b"not a program").unwrap();
+    fs::set_permissions(&replacement_program, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut definition = fixture.local(Family::Claude);
+    definition["command"] = json!(original_program);
+    fixture.source(Family::Claude, json!({"sample":definition}));
+
+    let args = ["approve", "sample", "--proposal"];
+    let (_, output) = terminal_approval(&fixture, &args, b"yes\n", |_| {});
+    assert_eq!(output.status.code(), Some(0), "initial server grant failed");
+    let (_, output) = terminal_approval(
+        &fixture,
+        &["approve-tool", "sample", "issues.read"],
+        b"yes\n",
+        |_| {},
+    );
+    assert_eq!(output.status.code(), Some(0), "initial tool grant failed");
+    let stored = fixture.parsed();
+    let original = stored.mcp().server("sample").expect("original server");
+    assert!(
+        matches!(&original.launch, settings::McpLaunch::Stdio { program, .. }
+        if Some(program.as_str()) == original_program.to_str())
+    );
+    assert_eq!(stored.mcp().effective_tools(original), ["issues.read"]);
+    let path = fixture.host.join("settings.json");
+    let original_bytes = fs::read(&path).unwrap();
+    let lock = settings_lock_path(&path);
+    fs::remove_file(&lock).unwrap();
+
+    definition["command"] = json!(replacement_program);
+    fixture.source(Family::Claude, json!({"sample":definition}));
+    let list = fixture.binary(&["list"]);
+    assert_eq!(list.status.code(), Some(0), "discovery listing failed");
+    let listing = stdout(&list);
+    assert!(
+        listing.contains("sample: approved"),
+        "original server lost approval"
+    );
+    assert!(
+        listing.contains("state: changed; stored_match: changed; unapproved proposal"),
+        "a command-only edit must show as a changed, unapproved proposal"
+    );
+    assert!(
+        fs::read(&path).unwrap() == original_bytes,
+        "listing rewrote the approved snapshot"
+    );
+    assert_eq!(
+        fixture.binary(&args).status.code(),
+        Some(2),
+        "a replacement without a terminal must refuse, not take the approval no-op"
+    );
+    let (_, declined) = terminal_approval(&fixture, &args, b"no\n", |_| {});
+    assert_eq!(
+        declined.status.code(),
+        Some(1),
+        "replacement was not declined"
+    );
+    assert!(
+        !lock.exists(),
+        "replacement took a write lock without consent"
+    );
+    assert!(
+        fs::read(&path).unwrap() == original_bytes,
+        "replacement rewrote the snapshot without consent"
+    );
+    let still_stored = fixture.parsed();
+    assert!(still_stored.mcp().server("sample") == Some(original));
+    assert_eq!(
+        still_stored.mcp().effective_tools(original),
+        ["issues.read"]
+    );
+
+    let (shown, accepted) = terminal_approval(&fixture, &args, b"yes\n", |_| {});
+    assert_eq!(accepted.status.code(), Some(0), "replacement grant failed");
+    let replaced = fixture.parsed();
+    let server = replaced.mcp().server("sample").expect("replacement server");
+    assert!(
+        matches!(&server.launch, settings::McpLaunch::Stdio { program, .. }
+        if Some(program.as_str()) == replacement_program.to_str())
+    );
+    assert_ne!(server.definition_hash, original.definition_hash);
+    assert!(
+        shown.contains(&server.definition_hash),
+        "replacement hash was not shown"
+    );
+    let approval = &replaced.mcp().approvals()["sample"];
+    assert_eq!(approval.hash, server.definition_hash);
+    assert!(
+        approval.tools.is_empty(),
+        "replacement retained the old tool grant"
+    );
+    assert!(replaced.mcp().effective_tools(server).is_empty());
 }
 
 #[test]
@@ -1642,7 +1973,10 @@ fn mcp_changed_default_proposal_and_remapping_replace_only_the_destination_in_pl
     assert!(stdout(&list).contains("sample: approved"));
     assert!(stdout(&list).contains("state: changed; stored_match: changed; unapproved proposal"));
     assert!(!stdout(&list).contains("CHANGED_ARG_PAYLOAD"));
-    assert_eq!(settings_text(&fixture.host), bytes);
+    assert!(
+        settings_text(&fixture.host) == bytes,
+        "listing changed settings"
+    );
     assert_eq!(
         fixture
             .run(import("sample", Some("destination"), None), &mut confirm)
@@ -1660,10 +1994,13 @@ fn mcp_changed_default_proposal_and_remapping_replace_only_the_destination_in_pl
         ["sample", "destination", "tail"]
     );
     for label in ["sample", "tail"] {
-        assert_eq!(after.mcp().server(label), before.mcp().server(label));
-        assert_eq!(
-            after.mcp().approvals()[label],
-            before.mcp().approvals()[label]
+        assert!(
+            after.mcp().server(label) == before.mcp().server(label),
+            "remapping changed a different stored server"
+        );
+        assert!(
+            after.mcp().approvals()[label] == before.mcp().approvals()[label],
+            "remapping changed a different approval"
         );
     }
     assert!(after.mcp().approvals()["destination"].tools.is_empty());
@@ -1715,7 +2052,10 @@ fn mcp_limits_apply_to_imports_and_tool_grants_but_not_discovery_listing() {
             }
         );
         assert_eq!(confirm.shown.len(), count);
-        assert_eq!(settings_text(&fixture.host), before);
+        assert!(
+            settings_text(&fixture.host) == before,
+            "no-op or refusal changed settings"
+        );
         assert!(!settings_lock_path(&fixture.host.join("settings.json")).exists());
     }
 }
