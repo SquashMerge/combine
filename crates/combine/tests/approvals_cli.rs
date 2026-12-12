@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use combine_cli::approvals::mcp_discovery::{self, Family, Inputs};
 use combine_cli::approvals::{
-    display_entry, run, run_with_inputs, settings_lock_path, ApprovalsAction, Confirm,
+    display_entry, quote_word, run, run_with_inputs, settings_lock_path, ApprovalsAction, Confirm,
     ConfirmError, McpAction,
 };
 use combine_cli::settings::{self, EntryState};
@@ -1310,6 +1310,119 @@ fn mcp_remote_oauth_and_header_policy_never_look_up_bearer_values() {
             matches!(server.launch, settings::McpLaunch::Http { bearer_env: Some(ref name), .. } if name == "API_KEY")
         );
     }
+}
+
+#[test]
+fn mcp_invalid_jsonc_does_not_mask_a_lower_proposal() {
+    let fixture = McpFixture::new();
+    fixture.source(
+        Family::Opencode,
+        json!({"sample":{"type":"local","command":["standin","lower"]}}),
+    );
+    let lower = fixture.binary(&["list"]);
+    assert_eq!(lower.status.code(), Some(0));
+    assert!(stdout(&lower).contains("source sample: supported"));
+
+    let source = fixture.inputs.cwd.join("opencode.jsonc");
+    let origin = quote_word(source.to_str().unwrap());
+    let diagnostic = format!("combine: {origin}: file is not a valid JSON object");
+    let expected_stderr =
+        stderr(&lower).replace(&format!("combine: {origin}: file is missing"), &diagnostic);
+    let higher = r#"{"mcp":{"servers":{
+        "sample":{"type":"local","command":["standin","higher"]},
+        "higher-only":{"type":"local","command":["standin"]}
+    }},"metadata":null}"#;
+
+    for (case, invalid) in [
+        ("non-JSON whitespace", higher.replacen('{', "{\u{a0}", 1)),
+        ("non-JSON whitespace at EOF", format!("{higher}\x0c")),
+        (
+            "unescaped line break",
+            higher.replace("\"higher\"", "\"higher\narg\""),
+        ),
+        (
+            "unescaped C0 after an escape",
+            higher.replace("\"higher\"", "\"higher\\t\x1farg\""),
+        ),
+        ("unquoted key", higher.replace("\"metadata\"", "metadata")),
+        ("leading-zero number", higher.replace("null", "01")),
+        ("non-JSON escape", higher.replace("null", r#""\x41""#)),
+        (
+            "missing comma",
+            higher.replace(",\"metadata\"", " \"metadata\""),
+        ),
+    ] {
+        fs::write(&source, &invalid).unwrap();
+        let listed = fixture.binary(&["list"]);
+        assert_eq!(listed.status.code(), Some(0), "{case}");
+        assert!(
+            stderr(&listed) == expected_stderr,
+            "{case}: expected only the fixed invalid-file diagnostic for the higher source"
+        );
+        assert!(
+            listed.stdout == lower.stdout,
+            "{case}: malformed JSONC changed the lower-priority listing"
+        );
+        assert!(fs::read_to_string(&source).unwrap() == invalid);
+        fixture.no_write();
+    }
+}
+
+#[test]
+fn mcp_jsonc_comments_and_trailing_commas_preserve_proposal_values() {
+    let fixture = McpFixture::new();
+    fixture.source(
+        Family::Opencode,
+        json!({"sample":{"type":"local","command":[
+            "standin",
+            "https://example.test/*literal*/",
+            "\"// quoted\"",
+            "backslash\\",
+            "escaped:\n\t\u{1f}\u{a0}🚀"
+        ]}}),
+    );
+    let strict = fixture.binary(&["list"]);
+    assert_eq!(strict.status.code(), Some(0));
+    assert!(stdout(&strict).contains("source sample: supported"));
+
+    let source = fixture.inputs.cwd.join("opencode.jsonc");
+    let jsonc = concat!(
+        "\t/* comment with non-JSON whitespace: \u{a0}\x0b and an unmatched \" */\r\n",
+        r#"{"mcp":{"servers":{"sample":{
+            "type": /* a comment between tokens */ "local",
+            "command": [
+                "standin",
+                "https:\/\/example.test/*literal*/",
+                "\"// quoted\"",
+                "backslash\\", // line comment
+                "escaped:\n\t\u001f"#,
+        "\u{a0}",
+        r#"\uD83D\uDE80",
+            ],
+        },},},} // comment at EOF"#
+    );
+    fs::write(&source, jsonc).unwrap();
+    let listed = fixture.binary(&["list"]);
+    assert_eq!(listed.status.code(), Some(0));
+    let listing = stdout(&listed);
+    assert!(
+        listing.contains("opencode.jsonc"),
+        "the JSONC source did not win"
+    );
+    assert!(
+        listing.replace("opencode.jsonc", "opencode.json") == stdout(&strict),
+        "JSONC changed the normalized proposal values"
+    );
+    let missing = format!(
+        "combine: {}: file is missing\n",
+        quote_word(source.to_str().unwrap())
+    );
+    assert!(
+        stderr(&listed) == stderr(&strict).replace(&missing, ""),
+        "valid JSONC emitted an unexpected diagnostic"
+    );
+    assert!(fs::read_to_string(&source).unwrap() == jsonc);
+    fixture.no_write();
 }
 
 #[test]

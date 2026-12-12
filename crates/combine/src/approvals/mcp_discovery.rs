@@ -7,6 +7,7 @@ use std::fmt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
+use jsonc_parser::{tokens::Token, Scanner, ScannerOptions};
 use serde::de::{value::SeqAccessDeserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
@@ -392,6 +393,33 @@ fn comparison_json(server: &McpServer) -> String {
     serde_json::to_string(&fields).expect("JSON fields")
 }
 
+fn has_strict_jsonc_whitespace_and_strings(text: &str) -> bool {
+    // The configured parser checks syntax but accepts extra whitespace and raw string controls.
+    // Check the original token ranges, leaving comment contents and escaped controls alone.
+    let mut scanner = Scanner::new(text, &ScannerOptions::default());
+    let bytes = text.as_bytes();
+    let mut end = 0;
+    loop {
+        let Ok(token) = scanner.scan() else {
+            return false;
+        };
+        let start = scanner.token_start();
+        if !bytes[end..start]
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            return false;
+        }
+        let Some(token) = token else {
+            return true;
+        };
+        end = scanner.token_end();
+        if matches!(token, Token::String(_)) && bytes[start..end].iter().any(|&b| b < 0x20) {
+            return false;
+        }
+    }
+}
+
 impl Scan<'_> {
     fn diagnostic(&mut self, path: &Path, reason: &'static str) {
         self.diagnostics
@@ -445,6 +473,7 @@ impl Scan<'_> {
             )
             .ok()
             .flatten()
+            .filter(|_| has_strict_jsonc_whitespace_and_strings(text))
         } else {
             serde_json::from_str(text).ok()
         };
