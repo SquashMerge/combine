@@ -10,6 +10,7 @@ import type {
 } from '../model/panels';
 import { viewKind, type JsonObject, type RecordsDescriptor, type RecordsResult, type ResultError } from '../model/records';
 import type { RenderOutcome } from '../model/render';
+import { recordCollection } from '../renderers/view/LoadMore';
 import { type LaterPages, initialLaterPages, kindPaging, laterPagesOf, pagesOf } from './laterPages';
 import {
   type Shown,
@@ -421,7 +422,13 @@ function pluginPrepared(state: DataState, token: number, outcome: PreparedView):
 
   const { content, kind } = preparing;
   const page = content.result.page;
-  if (kindPaging(kind.definition) !== null && page != null && typeof page.nextCursor === 'string' && !page.truncated) {
+  // An empty first page that offers more is still drawn by the View, which shows Load more, but only
+  // when the View has a root record collection to draw it under. A kind whose view is `{}` keeps the
+  // default first-page renderer and its notes (SPEC.md, Plugin record kinds, Paging).
+  if (
+    kindPaging(kind.definition) !== null && recordCollection(kind.definition['view']) !== null
+    && page != null && typeof page.nextCursor === 'string' && !page.truncated
+  ) {
     return presentPlugin(state, { ...rendering.drawn, view: preparing, hasTable: false }, { kind: 'clear' });
   }
   // Only a checked null tree reaches here. Own record schemas never have a registry default.

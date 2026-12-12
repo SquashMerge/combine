@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import { PanelRequestError } from '../../src/model/panels';
+import { parseDescriptor } from '../../src/model/records';
 import { DataPanel } from '../../src/panels/DataPanel';
 import { LOADED_ROWS_COPY } from '../../src/panels/dataPanelView';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
@@ -30,7 +31,10 @@ const items = () => screen.getAllByRole('listitem').map((node) => node.textConte
 const status = () => screen.getAllByRole('status').map((node) => node.textContent);
 
 describe('DataPanel paging', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
 
   it('shows Load more and the first-N note for a first page with an offer', async () => {
     const panel = mount();
@@ -178,5 +182,24 @@ describe('DataPanel paging', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Load more' })).toBeTruthy());
     expect(status()).toContain('Showing the first 0 records.');
     expect(status()).toContain(LOADED_ROWS_COPY);
+  });
+
+  it('draws the first page with the default renderer and the notes only for a paged kind whose view is empty', async () => {
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(140);
+    const first = pageContent('10', [{ ref: { id: '1' }, title: 'only issue', state: 'Open' }], 'c2');
+    const descriptor = parseDescriptor({ record_type: 'combine/issue@1' });
+    if (descriptor === null) throw new Error('bad descriptor');
+    const panel = mount({ ...first, descriptor });
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(1));
+    await act(async () => panel.port.resultSends[0]!.resolve({ ...first, descriptor }));
+    await act(async () => panel.port.kindSends[0]!.resolve({
+      record: 'combine/issue@1', paging: { mode: 'append', key: '/ref/id' }, view: {},
+    }));
+    expect(await screen.findByText('only issue')).toBeTruthy();
+    expect(status()).toContain('Showing the first 1 records.');
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+    expect(viewState(panel)).toBe('current');
   });
 });
