@@ -32,6 +32,8 @@ pub(super) enum Stamp {
         len: u64,
         modified: (i64, i64),
         changed: (i64, i64),
+        /// A directory, not a file or a symlink: only a real directory is looked into.
+        dir: bool,
     },
 }
 
@@ -44,6 +46,7 @@ impl Stamp {
                 len: metadata.len(),
                 modified: (metadata.mtime(), metadata.mtime_nsec()),
                 changed: (metadata.ctime(), metadata.ctime_nsec()),
+                dir: metadata.is_dir(),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => Stamp::Missing,
             Err(error) => Stamp::Failed(error.kind()),
@@ -60,15 +63,22 @@ impl Stamp {
         Stamp::of(std::fs::symlink_metadata(path))
     }
 
+    /// Whether the stat found a directory. Stamped with [`Stamp::lstat`], a symlink to one is
+    /// no directory.
+    pub(super) fn is_dir(&self) -> bool {
+        matches!(self, Stamp::Found { dir: true, .. })
+    }
+
     /// What is at the path, and which one: the device and inode, without the times or size.
     pub(super) fn identity(&self) -> Stamp {
         match self {
-            Stamp::Found { dev, ino, .. } => Stamp::Found {
+            Stamp::Found { dev, ino, dir, .. } => Stamp::Found {
                 dev: *dev,
                 ino: *ino,
                 len: 0,
                 modified: (0, 0),
                 changed: (0, 0),
+                dir: *dir,
             },
             other => other.clone(),
         }

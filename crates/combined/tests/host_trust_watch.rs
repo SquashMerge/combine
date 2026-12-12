@@ -438,12 +438,13 @@ fn an_edit_in_place_of_the_same_size_is_read() {
     trust.on_change(Box::new(move || *count.lock().unwrap() += 1));
 
     write_trust(dir.path(), &after);
+    // The snapshot is published before the callbacks run, so once one has run the snapshot
+    // it was told of is the current one.
     assert!(
-        wait_until(CHECKED, || trust.current().file.manifests()[0].hash
-            == "d".repeat(64)),
-        "the edit in place was never read"
+        wait_until(CHECKED, || *woken.lock().unwrap() >= 1),
+        "the edit in place woke no one"
     );
-    assert!(*woken.lock().unwrap() >= 1, "the change woke no one");
+    assert_eq!(trust.current().file.manifests()[0].hash, "d".repeat(64));
     assert_eq!(
         trust.current().plugins[0].approved.as_ref().unwrap().hash,
         hash

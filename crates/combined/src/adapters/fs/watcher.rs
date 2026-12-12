@@ -17,10 +17,13 @@
 //! minutes late (#320, #329), so the re-arm thread also checks every second what each space's
 //! `.workspace/` holds ([`poll`]): it stats, without reading, `.workspace/` itself, the three
 //! files at its top, `panels/`, each panel folder and its panel files, and reports what changed
-//! since the check before. A space costs at most 405 stats a check, and a listing of `panels/`
-//! only when `panels/` itself changed.
+//! since the check before. It never looks through a symlink, as the file store doesn't, and
+//! covers at most [`MAX_PANELS`] panel folders, keeping those it covered ahead of new ones as the
+//! daemon keeps the panels it serves. A space costs at most 405 stats a check, and a listing of
+//! `panels/` only when `panels/` itself changed or the last listing failed.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -265,7 +268,9 @@ fn all_changes(roots: &WatchRoots) -> Vec<FileChange> {
 const TOP_FILES: [&str; 3] = [LAYOUT_FILE, SETTINGS_FILE, LOCKFILE];
 
 /// What one check found of a space's `.workspace/`. Each path is stamped with `lstat`, so a
-/// symlink put in place of a file or folder changes its stamp as any replacement does.
+/// symlink put in place of a file or folder changes its stamp as any replacement does, and
+/// nothing beneath a path is looked at unless the path is a real directory: the file store
+/// refuses a path through a symlink, so a change behind one is no change to the space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
     /// `.workspace/` itself, compared by identity only: its own times change with every entry
@@ -274,10 +279,25 @@ struct Seen {
     /// `layout.json`, `settings.json` and `plugins.lock.json`.
     files: [Stamp; 3],
     /// `panels/` itself: its modification time changes when a folder in it is created, removed
-    /// or renamed, so the folders are listed again only then.
+    /// or renamed, so it is listed again only then.
     panels: Stamp,
-    /// The panel folders, by name.
+    /// The last listing of `panels/` that succeeded.
+    listing: Listing,
+    /// Whether `listing` was read at this `panels` stamp. A listing that failed leaves the one
+    /// before in place and this false, so the next check lists again.
+    listed: bool,
+    /// The panel folders checked every second, by name.
     folders: Vec<SeenFolder>,
+}
+
+/// What a listing of `panels/` found: the entries whose name is a valid panel folder, from at
+/// most [`PANEL_LIST_MAX`] + 1 entries, as the daemon's own listing reads, each sorted by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Listing {
+    /// Real directories.
+    folders: Vec<String>,
+    /// Symlinks, which the daemon lists as skipped and never follows.
+    links: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,7 +306,8 @@ struct SeenFolder {
     /// The folder, compared by identity only: a write of a panel file renames a temp file into
     /// it, which changes its times.
     folder: Stamp,
-    /// `panel.json`, `diagram.mmd` and `content.md`, in [`PANEL_FILES`] order.
+    /// `panel.json`, `diagram.mmd` and `content.md`, in [`PANEL_FILES`] order; missing unless
+    /// the folder is a real directory.
     files: [Stamp; 3],
 }
 
@@ -296,18 +317,29 @@ impl SeenFolder {
     }
 }
 
-/// Stats what `space`'s `.workspace/` holds. `previous` is the check before: its folder list is
-/// kept while `panels/` is unchanged, so `panels/` is listed only when it changed. The listing
-/// reads at most [`PANEL_LIST_MAX`] + 1 entries and keeps the first [`MAX_PANELS`] panel folders
-/// by name, as the daemon's own listing does, so a check costs at most 5 + 4 x [`MAX_PANELS`]
-/// stats.
+/// Stats what `space`'s `.workspace/` holds, listing `panels/` with [`list_panels`].
 fn look(space: &SpaceId, previous: Option<&Seen>) -> Seen {
+    look_with(space, previous, &list_panels)
+}
+
+/// Stats what `space`'s `.workspace/` holds. `previous` is the check before: its listing is kept
+/// while `panels/` is unchanged, so `panels/` is listed only when it changed or the last listing
+/// failed. At most [`MAX_PANELS`] folders are checked, those [`cover`] picks, so a check costs at
+/// most 5 + 4 x [`MAX_PANELS`] stats, and one that lists `panels/` again at most
+/// [`MAX_PANELS`] more.
+fn look_with(
+    space: &SpaceId,
+    previous: Option<&Seen>,
+    list: &dyn Fn(&Path) -> io::Result<Listing>,
+) -> Seen {
     let root = Path::new(&space.0).join(WORKSPACE);
     let workspace = Stamp::lstat(&root);
-    if !matches!(workspace, Stamp::Found { .. }) {
+    if !workspace.is_dir() {
         return Seen {
             files: [Stamp::Missing, Stamp::Missing, Stamp::Missing],
             panels: Stamp::Missing,
+            listing: Listing::default(),
+            listed: true,
             folders: Vec::new(),
             workspace,
         };
@@ -315,27 +347,48 @@ fn look(space: &SpaceId, previous: Option<&Seen>) -> Seen {
     let files = TOP_FILES.map(|name| Stamp::lstat(&root.join(name)));
     let panels_dir = root.join(PANELS_DIR);
     let panels = Stamp::lstat(&panels_dir);
-    let names: Vec<String> = match previous {
-        Some(previous)
-            if previous.panels == panels
-                && previous.workspace.identity() == workspace.identity() =>
-        {
-            previous
-                .folders
-                .iter()
-                .map(|folder| folder.name.clone())
-                .collect()
+    let previous =
+        previous.filter(|previous| previous.workspace.identity() == workspace.identity());
+    let checked = |previous: &Seen| -> Vec<String> {
+        previous
+            .folders
+            .iter()
+            .map(|folder| folder.name.clone())
+            .collect()
+    };
+    let (listing, listed, names) = match previous {
+        _ if !panels.is_dir() => (Listing::default(), true, Vec::new()),
+        Some(previous) if previous.listed && previous.panels == panels => {
+            (previous.listing.clone(), true, checked(previous))
         }
-        _ if matches!(panels, Stamp::Found { .. }) => panel_folders(&panels_dir),
-        _ => Vec::new(),
+        _ => match list(&panels_dir) {
+            Ok(listing) => {
+                let names = cover(
+                    &previous.map(checked).unwrap_or_default(),
+                    &listing.folders,
+                    &panels_dir,
+                );
+                (listing, true, names)
+            }
+            Err(_) => match previous {
+                Some(previous) => (previous.listing.clone(), false, checked(previous)),
+                None => (Listing::default(), false, Vec::new()),
+            },
+        },
     };
     let folders = names
         .into_iter()
         .map(|name| {
-            let folder = panels_dir.join(&name);
+            let path = panels_dir.join(&name);
+            let folder = Stamp::lstat(&path);
+            let files = if folder.is_dir() {
+                PANEL_FILES.map(|file| Stamp::lstat(&path.join(file)))
+            } else {
+                [Stamp::Missing, Stamp::Missing, Stamp::Missing]
+            };
             SeenFolder {
-                folder: Stamp::lstat(&folder),
-                files: PANEL_FILES.map(|file| Stamp::lstat(&folder.join(file))),
+                folder,
+                files,
                 name,
             }
         })
@@ -344,31 +397,64 @@ fn look(space: &SpaceId, previous: Option<&Seen>) -> Seen {
         workspace,
         files,
         panels,
+        listing,
+        listed,
         folders,
     }
 }
 
-/// The panel folders of `panels`: folders and symlinks whose name is a valid panel folder, from
-/// at most [`PANEL_LIST_MAX`] + 1 entries, the first [`MAX_PANELS`] by name. A listing that
-/// fails gives none.
-fn panel_folders(panels: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(panels) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .take(PANEL_LIST_MAX + 1)
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_type()
-                .is_ok_and(|kind| kind.is_dir() || kind.is_symlink())
+/// The folders to check after a listing found `listed`: those `checked` before that are still
+/// there, then the rest of `listed` by name, up to [`MAX_PANELS`]. The daemon keeps a panel it
+/// serves however many folders sort before it, and admits new folders by name while it serves
+/// fewer than [`MAX_PANELS`], so this keeps checking the panels it serves. A folder checked
+/// before that the listing missed, as one past the entries a listing reads can be, is kept
+/// while it is still a directory.
+fn cover(checked: &[String], listed: &[String], panels: &Path) -> Vec<String> {
+    let mut names: Vec<String> = checked
+        .iter()
+        .filter(|name| {
+            listed.binary_search(name).is_ok() || Stamp::lstat(&panels.join(name)).is_dir()
         })
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| valid_panel_folder(name))
+        .cloned()
         .collect();
+    for name in listed {
+        if names.len() >= MAX_PANELS {
+            break;
+        }
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
     names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    names.truncate(MAX_PANELS);
     names
+}
+
+/// Lists `panels`. A listing that fails, or an entry it can't read, is an error, never a
+/// shorter list.
+fn list_panels(panels: &Path) -> io::Result<Listing> {
+    let mut listing = Listing::default();
+    for entry in std::fs::read_dir(panels)?.take(PANEL_LIST_MAX + 1) {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid_panel_folder(&name) {
+            continue;
+        }
+        if kind.is_dir() {
+            listing.folders.push(name);
+        } else if kind.is_symlink() {
+            listing.links.push(name);
+        }
+    }
+    listing
+        .folders
+        .sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    listing
+        .links
+        .sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    Ok(listing)
 }
 
 /// The changes between two checks of `space`, as the watch would report them: another
@@ -389,8 +475,11 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
             path: (*name).to_string(),
         })
         .collect();
-    // `panels/`'s own times change with a temp or dot folder too, which isn't reported.
+    // `panels/`'s own times change with a temp or dot folder too, which isn't reported. A panel
+    // folder created, removed or replaced past those checked, or a symlink, still is, as the
+    // daemon lists it.
     let same_folders = before.panels.identity() == now.panels.identity()
+        && before.listing == now.listing
         && before.folders.len() == now.folders.len()
         && before
             .folders
@@ -1308,6 +1397,112 @@ mod tests {
         roots_within(&rig.shared).remove(&rig.space);
         assert!(polled(&mut rig, &mut seen).is_empty());
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn the_check_never_looks_through_a_symlink() {
+        let (mut rig, mut seen) = checked_rig();
+        let panels = rig.workspace.join("panels");
+        let outside = rig.workspace.with_file_name("outside");
+        std::fs::create_dir_all(outside.join("a")).unwrap();
+        std::fs::write(outside.join("content.md"), "one").unwrap();
+        std::fs::write(outside.join("a/content.md"), "one").unwrap();
+
+        // A symlinked panel folder is listed, as the daemon lists it as skipped...
+        std::os::unix::fs::symlink(&outside, panels.join("link")).unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
+        // ...but a write behind it is no panel edit.
+        std::fs::write(outside.join("content.md"), "two").unwrap();
+        assert!(polled(&mut rig, &mut seen).is_empty());
+        // Replacing the symlink with a folder is seen.
+        std::fs::remove_file(panels.join("link")).unwrap();
+        std::fs::create_dir(panels.join("link")).unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
+
+        // A symlink in place of `panels/` is looked at, never into.
+        std::fs::rename(&panels, rig.workspace.join("panels-old")).unwrap();
+        std::os::unix::fs::symlink(&outside, &panels).unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
+        std::fs::write(outside.join("a/content.md"), "two").unwrap();
+        assert!(polled(&mut rig, &mut seen).is_empty());
+
+        // Nor into a symlink in place of `.workspace/`.
+        let workspace = rig.workspace.with_file_name("workspace-real");
+        std::fs::rename(&rig.workspace, &workspace).unwrap();
+        std::os::unix::fs::symlink(&workspace, &rig.workspace).unwrap();
+        assert_eq!(
+            polled(&mut rig, &mut seen),
+            [
+                "layout.json",
+                "panels",
+                "settings.json",
+                "plugins.lock.json"
+            ]
+        );
+        std::fs::write(workspace.join("layout.json"), "{ }").unwrap();
+        assert!(polled(&mut rig, &mut seen).is_empty());
+    }
+
+    #[test]
+    fn a_panel_stays_checked_when_folders_that_sort_before_it_are_added() {
+        let mut rig = rig();
+        let panels = rig.workspace.join("panels");
+        std::fs::create_dir_all(panels.join("z")).unwrap();
+        std::fs::write(panels.join("z/content.md"), "one").unwrap();
+        let mut seen = BTreeMap::new();
+        assert!(polled(&mut rig, &mut seen).is_empty());
+
+        for n in 0..MAX_PANELS {
+            std::fs::create_dir(panels.join(format!("a{n:03}"))).unwrap();
+        }
+        assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
+        std::fs::write(panels.join("z/content.md"), "two").unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels/z/content.md"]);
+        assert_eq!(seen[&rig.space].folders.len(), MAX_PANELS);
+
+        // A folder that goes frees its place for the next by name.
+        std::fs::remove_dir_all(panels.join("z")).unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
+        let last = format!("a{:03}", MAX_PANELS - 1);
+        std::fs::write(panels.join(&last).join("content.md"), "x").unwrap();
+        assert_eq!(
+            polled(&mut rig, &mut seen),
+            [format!("panels/{last}/content.md")]
+        );
+    }
+
+    #[test]
+    fn a_listing_that_failed_is_tried_again_at_the_next_check() {
+        let (rig, _) = checked_rig();
+        let failing = |_: &Path| -> io::Result<Listing> { Err(io::Error::other("injected")) };
+        let paths = |before: &Seen, now: &Seen| -> Vec<String> {
+            differences(&rig.space, before, now)
+                .into_iter()
+                .map(|change| change.path)
+                .collect()
+        };
+        let content = rig.workspace.join("panels/p/content.md");
+
+        // A first listing that fails is tried again, with `panels/` unchanged since.
+        let failed = look_with(&rig.space, None, &failing);
+        assert!(!failed.listed);
+        let listed = look(&rig.space, Some(&failed));
+        assert_eq!(paths(&failed, &listed), ["panels"]);
+        std::fs::write(&content, "two").unwrap();
+        let edited = look(&rig.space, Some(&listed));
+        assert_eq!(paths(&listed, &edited), ["panels/p/content.md"]);
+
+        // A listing that fails after one that succeeded keeps what that one found, reports
+        // nothing for it, and is tried again.
+        std::fs::create_dir(rig.workspace.join("panels/q")).unwrap();
+        let failed = look_with(&rig.space, Some(&edited), &failing);
+        assert!(paths(&edited, &failed).is_empty());
+        std::fs::write(&content, "six").unwrap();
+        let listed = look(&rig.space, Some(&failed));
+        assert_eq!(paths(&failed, &listed), ["panels"]);
+        std::fs::write(&content, "ten").unwrap();
+        let edited = look(&rig.space, Some(&listed));
+        assert_eq!(paths(&listed, &edited), ["panels/p/content.md"]);
     }
 
     /// A stand-in for [`folder_id`] that, while closed, blocks every lookup until opened, and
