@@ -22,6 +22,10 @@ use combined::testing::WireClient;
 use panel_support::WAIT;
 use plugin_support::{entry, World, LOADER, QUIET};
 use serde_json::{json, Value};
+use std::time::Duration;
+
+/// The least time between two flushes in a world that must queue several messages before one.
+const FLUSH_GAP: Duration = Duration::from_millis(500);
 
 const PAGER: &str = r#"{"version":1,"name":"pager","release":"1.0.0",
 "kinds":["list","snap","detail","bare"],
@@ -68,7 +72,11 @@ fn is_placed(panel: &combine_protocol::PanelSummary) -> bool {
 /// A world with the pager plugin installed and each of `panels` placed, approved and run to its
 /// first page, which offers the cursor `c2`. The first run of the world is the first panel's.
 fn pager(panels: &[&str]) -> World {
-    let mut world = World::start();
+    pager_in(World::start(), panels)
+}
+
+/// [`pager`] in `world`.
+fn pager_in(mut world: World, panels: &[&str]) -> World {
     world.trust.install(
         Scope::Host,
         &[
@@ -587,7 +595,9 @@ fn the_mark_stays_current_while_a_page_runs() {
 
 #[test]
 fn a_followed_panel_pages_the_connections_own_target() {
-    let mut world = pager(&["pages"]);
+    // Flushes at most every FLUSH_GAP, so the pulls written with a watch renewal below are all
+    // queued before the flush that answers them.
+    let mut world = pager_in(World::flushing(FLUSH_GAP), &["pages"]);
     world.panel("followed", "pager@1/followed");
     let mut a = world.rig.client();
     let mut b = world.rig.client();
@@ -646,7 +656,10 @@ fn a_followed_panel_pages_the_connections_own_target() {
     );
 
     // Renewing a same-space watch retires the selected pulls queued before it, the later page's
-    // as well as the first page's.
+    // as well as the first page's. The watch's answer comes from a flush, so the next one is at
+    // least FLUSH_GAP away: the three messages written straight after it are all read and queued
+    // before any flush answers the pulls.
+    watch(&world, &mut a, 113);
     let pull_message = |request: u64, result_id: u64| {
         ClientMessage::GetPanelResult(GetPanelResult {
             request: RequestId(request),
@@ -657,17 +670,17 @@ fn a_followed_panel_pages_the_connections_own_target() {
     };
     let mut bytes = Vec::new();
     for message in [
-        pull_message(113, first_a.result_id),
-        pull_message(114, page),
+        pull_message(114, first_a.result_id),
+        pull_message(115, page),
         ClientMessage::WatchLayout(WatchLayout {
-            request: RequestId(115),
+            request: RequestId(116),
             space: world.space.0.clone(),
         }),
     ] {
         write_message(&mut bytes, &message).unwrap();
     }
     a.send_bytes(&bytes);
-    for request in [113, 114] {
+    for request in [114, 115] {
         let answer = world
             .next(&a, WAIT, |message| match message {
                 DaemonMessage::PanelResult(result) if result.request == RequestId(request) => {
@@ -681,10 +694,10 @@ fn a_followed_panel_pages_the_connections_own_target() {
             .unwrap_or_else(|| panic!("pull {request} was never answered"));
         assert_eq!(error_code(answer), ErrorCode::ResultGone, "pull {request}");
     }
-    let renewed = announced_in(&watch(&world, &mut a, 116), "followed");
+    let renewed = announced_in(&watch(&world, &mut a, 117), "followed");
     assert_eq!(renewed.later_pages, [page]);
     assert_eq!(
-        pull(&world, &mut a, 117, "followed", page)
+        pull(&world, &mut a, 118, "followed", page)
             .unwrap()
             .result
             .as_str(),
