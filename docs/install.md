@@ -132,11 +132,12 @@ A user service gets `XDG_RUNTIME_DIR`, so it finds the default core's socket the
 
 ### macOS
 
-Download the zip for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel), check it against `SHA256SUMS`, and only then unpack `Combine.app` into `/Applications` (or `~/Applications`). As above, the subshell stops at the first failure:
+Download the zip for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel) and check it against `SHA256SUMS`. Only then is it unpacked, into a staging folder beside the destination, and only once `Combine.app` is there does it replace an installed copy; if the swap fails, the old copy is put back. As above, the subshell stops at the first failure:
 
 ```sh
 version=0.1.0
-arch=aarch64   # or x86_64
+arch=aarch64          # or x86_64
+apps=/Applications    # or ~/Applications
 base=https://github.com/SquashMerge/combine/releases/download/v$version
 (
   set -eu
@@ -146,13 +147,23 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
   awk -v f="$file" '$2 == f' SHA256SUMS >"$file.sha256"
   test -s "$file.sha256"
   shasum -a 256 -c "$file.sha256"
-  rm -rf /Applications/Combine.app
-  ditto -x -k "$file" /Applications/
-  xattr -dr com.apple.quarantine /Applications/Combine.app
+  mkdir -p "$apps"
+  stage=$(mktemp -d "$apps/.Combine.XXXXXX")
+  ditto -x -k "$file" "$stage"
+  test -d "$stage/Combine.app"
+  xattr -dr com.apple.quarantine "$stage/Combine.app"
+  if [ -e "$apps/Combine.app" ]; then mv "$apps/Combine.app" "$stage/Combine.app.old"; fi
+  if ! mv "$stage/Combine.app" "$apps/Combine.app"; then
+    if [ -e "$stage/Combine.app.old" ]; then mv "$stage/Combine.app.old" "$apps/Combine.app"; fi
+    exit 1
+  fi
+  rm -rf "$stage"
 )
 ```
 
-The app isn't signed or notarized, so Gatekeeper blocks the first launch of a copy that carries the quarantine flag, which a browser download does. The last command clears it; run `xattr -dr com.apple.quarantine /Applications/Combine.app` yourself if you downloaded the zip another way, after checking it. Without this step, macOS on Apple silicon is likely to say the app "is damaged and can't be opened" and offer no way past it; that means the app has no signature, not that the download is broken. On an Intel Mac, Open Anyway in System Settings, Privacy & Security, should also work.
+A failed unpack leaves the installed app as it was, with a `.Combine.*` staging folder you can delete.
+
+The app isn't signed or notarized, so Gatekeeper blocks the first launch of a copy that carries the quarantine flag, which a browser download does. The block clears it; run `xattr -dr com.apple.quarantine /Applications/Combine.app` yourself if you install the zip another way, after checking it. Without this step, macOS on Apple silicon is likely to say the app "is damaged and can't be opened" and offer no way past it; that means the app has no signature, not that the download is broken. On an Intel Mac, Open Anyway in System Settings, Privacy & Security, should also work.
 
 ### Linux
 
@@ -174,13 +185,14 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
   if [ "$kind" = deb ]; then
     sudo apt install "./$file"
   else
+    mkdir -p ~/.local/bin
     install -m 0755 "$file" ~/.local/bin/Combine.AppImage
   fi
 )
 ```
 
 - **Debian or Ubuntu:** `apt` pulls in WebKitGTK. The app's command is `combine-app`.
-- **AppImage:** run `~/.local/bin/Combine.AppImage`. It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without it, run it with `--appimage-extract-and-run`.
+- **AppImage:** run `~/.local/bin/Combine.AppImage`, or just `Combine.AppImage` once `~/.local/bin` is on your `PATH` (Ubuntu's default `~/.profile` adds it when the folder exists at login; otherwise add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile). It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without it, run it with `--appimage-extract-and-run`.
 
 ## 6. Add hosts
 
