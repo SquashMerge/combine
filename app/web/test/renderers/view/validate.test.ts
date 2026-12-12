@@ -52,6 +52,9 @@ describe('view-check fixtures', () => {
       'reserved-timer-gesture',
       'items-required-in-item-template',
       'valid-tooltip',
+      'diff-valid',
+      'diff-invalid-members',
+      'diff-invalid-placement',
     ]) {
       expect(stems).toContain(stem);
     }
@@ -133,8 +136,8 @@ describe('error classes', () => {
     ['unknown node', { node: 'nope' }, [err('/node', 'names no node the view language has')]],
     [
       'unsupported node',
-      { node: 'stack', children: [{ node: 'diff' }] },
-      [err('/children/0/node', "names diff, which isn't supported yet (V6, issue 233)")],
+      { node: 'stack', children: [{ node: 'chart' }] },
+      [err('/children/0/node', "names chart, which isn't supported yet")],
     ],
     [
       'node out of place',

@@ -6,14 +6,17 @@ import type { RenderOutcome } from '../../../src/model/render';
 import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
 import { errorText } from '../../../src/renderers/view/binder';
 import type { BoundNode, ViewError } from '../../../src/renderers/view/binder';
+import { useMarkdown } from '../../../src/renderers/view/markdown';
 import { View } from '../../../src/renderers/view/View';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 
 vi.mock(import('../../../src/renderers/lazy'), { spy: true });
+vi.mock(import('../../../src/renderers/view/markdown'), { spy: true });
 
 afterEach(() => {
   vi.mocked(renderSource).mockReset();
   vi.mocked(loadRecordsTable).mockClear();
+  vi.mocked(useMarkdown).mockClear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.head.querySelector('style[data-test-view-layout]')?.remove();
@@ -108,6 +111,22 @@ function verify(node: BoundNode, root: Element, covered: Set<string>): void {
       }
       break;
     }
+    case 'diff': {
+      expect(root.className).toBe('combine-view__diff-node');
+      const patch = root.firstElementChild!;
+      expect(patch.className).toBe('combine-view__diff');
+      expect(patch.querySelector('.combine-view__diff-truncated')?.textContent)
+        .toBe(node.truncated ? 'Patch truncated' : undefined);
+      if (node.patch === '') {
+        expect(patch.querySelector('.combine-view__empty')?.textContent).toBe('No patch text.');
+      } else {
+        const lines = [...patch.querySelectorAll('code')].map((code) => code.textContent);
+        const expected = node.patch.replaceAll('\r\n', '\n').split('\n');
+        if (expected.at(-1) === '') expected.pop();
+        expect(lines).toEqual(expected);
+      }
+      break;
+    }
     case 'table': {
       const grid = within(root as HTMLElement).getByRole('grid');
       expect([...grid.querySelectorAll('.records-header-label')].map((label) => label.textContent))
@@ -158,7 +177,7 @@ function expectStep2(errors: readonly ViewError[]) {
   expect(screen.queryByText('Default renderer')).toBeNull();
 }
 
-it('draws exactly the thirteen core nodes from the existing V1 binder fixtures', async () => {
+it('draws exactly the fourteen core nodes from the shared binder fixtures', async () => {
   tableViewport();
   const covered = new Set<string>();
   for (const { name, view, records, inputs, expected } of fixtures) {
@@ -181,7 +200,7 @@ it('draws exactly the thirteen core nodes from the existing V1 binder fixtures',
     unmount();
   }
   expect([...covered].sort()).toEqual([
-    'badge', 'chips', 'empty', 'fields', 'link', 'list', 'markdown', 'row', 'section',
+    'badge', 'chips', 'diff', 'empty', 'fields', 'link', 'list', 'markdown', 'row', 'section',
     'stack', 'table', 'text', 'time',
   ]);
 });
@@ -607,6 +626,59 @@ function fragment(text: string): RenderOutcome {
   fragment.append(paragraph);
   return { ok: true, fragment };
 }
+
+it.each(['Markdown', 'table'])('D6a: prepares only authored siblings and remains pending with %s outstanding', async (last) => {
+  tableViewport();
+  const requests = markdownRequests();
+  let finishTable!: (factory: Awaited<ReturnType<typeof loadRecordsTable>>) => void;
+  vi.mocked(loadRecordsTable).mockImplementationOnce(() => new Promise((finish) => { finishTable = finish; }));
+  const table = await import('../../../src/renderers/records/render');
+  const patch = '@@ -0,0 +1 @@\n+Do not prepare **as Markdown**';
+  const view = { node: 'stack', children: [
+    { node: 'diff', patch: '/patch' },
+    { node: 'markdown', value: 'Only authored Markdown' },
+    { node: 'table', columns: [{ label: 'File', cell: { node: 'text', value: '/file' } }] },
+  ] };
+  const records = [{ patch, file: 'src/main.ts' }];
+  const ready = vi.fn();
+  const draw = (preparing: boolean) => (
+    <View view={view} records={records} nowMs={0} zone={0} preparing={preparing} onReadiness={ready} />
+  );
+  const { container, rerender } = render(draw(true));
+  const finishMarkdown = () => requests[0]!.finish(fragment('Prepared Markdown'));
+  const finishRecords = () => finishTable(table.drawViewTable);
+  const finish = last === 'Markdown' ? [finishRecords, finishMarkdown] : [finishMarkdown, finishRecords];
+
+  expect(ready.mock.calls).toEqual([[{ status: 'pending' }]]);
+  expect(container.childElementCount).toBe(0);
+  await act(async () => { finish[0]!(); });
+  expect(ready.mock.lastCall).toEqual([{ status: 'pending' }]);
+  expect(container.childElementCount).toBe(0);
+  await act(async () => { finish[1]!(); });
+  expect(ready.mock.calls.map(([state]) => state.status)).toEqual(['pending', 'pending', 'ready']);
+  expect(ready.mock.lastCall).toEqual([{ status: 'ready', empty: false, hasTable: true }]);
+  expect(container.childElementCount).toBe(0);
+  rerender(draw(false));
+  expect(screen.getByText('+Do not prepare **as Markdown**').localName).toBe('code');
+  expect(screen.getByText('Prepared Markdown').localName).toBe('p');
+  expect(within(screen.getByRole('grid')).getByText('src/main.ts')).toBeTruthy();
+  expect(new Set(vi.mocked(useMarkdown).mock.calls.map(([batch]) => batch)).size).toBe(1);
+  expect(useMarkdown).toHaveBeenCalledWith([['/children/1/text', 'Only authored Markdown']]);
+  expect(vi.mocked(renderSource).mock.calls).toEqual([['markdown', 'Only authored Markdown']]);
+  expect(vi.mocked(loadRecordsTable).mock.calls).toEqual([[]]);
+});
+
+it('D6a: a fresh diff-only candidate is ready without asset requests', () => {
+  const ready = vi.fn();
+  render(
+    <View view={{ node: 'diff', patch: '/patch' }} records={[{ patch: '# Not Markdown' }]}
+      nowMs={0} zone={0} preparing onReadiness={ready} />,
+  );
+  expect(ready.mock.calls).toEqual([[{ status: 'ready', empty: false, hasTable: false }]]);
+  expect(vi.mocked(useMarkdown).mock.calls).toEqual([[[]]]);
+  expect(renderSource).not.toHaveBeenCalled();
+  expect(loadRecordsTable).not.toHaveBeenCalled();
+});
 
 const markdown = { node: 'markdown', value: '/source' };
 const failed = (message: string): RenderOutcome => ({ ok: false, error: { message, line: 2, column: 4 } });

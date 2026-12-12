@@ -26,6 +26,7 @@ function shows(node: BoundNode): unknown {
     case 'list': return [node.node, node.items.map(({ item }) => shows(item))];
     case 'table': return [node.node, node.columns.map(({ label }) => label),
       node.rows.map(({ cells }) => cells.map(shows))];
+    case 'diff': return ['diff', node.patch, node.truncated === true];
     default: return [node.node, node.text];
   }
 }

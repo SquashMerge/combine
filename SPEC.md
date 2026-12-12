@@ -1,10 +1,15 @@
-# Combine — Spec (rev 113)
+# Combine — Spec (rev 114)
 
 Updated 2026-12-12
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 113 (#233: the `diff` View node):**
+
+- Views can draw a unified patch with old and new line numbers, collapsed unchanged runs, and a marker for per-file truncation.
+- Patch text is displayed literally. Long patches use local pages without changing the result's paging metadata or the wire protocol.
 
 **Changes from rev 112 (#223: MCP server proposals and approvals):**
 
@@ -164,7 +169,7 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 
 **Changes from rev 90 (#217: the view-language core):**
 
-- **The view language's form** (The view language). V1 #217 fixes it, as A0 left it to: a node is an object whose `node` member names it, and an action one whose `type` does. The core nodes are `stack`, `row`, `section`, `empty`, `list`, `table`, `fields`, `markdown`, `text`, `badge`, `chips`, `time` and `link`, each with a closed set of members (Node members). The view check recognizes `tabs`, `diff`, `chart`, `log`, `avatar` and `image` and refuses them as not supported yet; `diff` comes with V6 #233.
+- **The view language's form** (The view language). V1 #217 fixes it, as A0 left it to: a node is an object whose `node` member names it, and an action one whose `type` does. The V1 core nodes are `stack`, `row`, `section`, `empty`, `list`, `table`, `fields`, `markdown`, `text`, `badge`, `chips`, `time` and `link`, each with a closed set of members (Node members). V6 #233 adds `diff` to the core. The view check recognizes `tabs`, `chart`, `log`, `avatar` and `image` and refuses them as not supported yet.
 - **Bindings.** A binding that starts with `/` is a pointer; any other is a template, whose substitutions are `{pointer:formatter(argument)|default}`, each part after the pointer optional, with `\` escaping `{ } \ | : / ( )`. Pointers walk own members only. An absent value or `null` shows as empty text, `true` and `false` as `yes` and `no`, a number in ECMAScript's shortest form, and an object or a list is an error unless `join` shows the list; a default replaces empty text. The outputs of `time`, `relative` (the records table's age text), `number`, `bytes`, `join` and `truncate` are fixed, and the clock and the zone are the binder's inputs, never read from the environment. A numeric time is rounded down to a whole millisecond, an RFC 3339 fraction is cut to three digits, and the zone is an integer offset from -1439 to 1439 minutes.
 - **Markdown stays text in the binder.** The binder gives a `markdown` node's text, like all bound text, as a literal string. V3 #225 reads only that text as Markdown, through the existing sanitized Markdown renderer, and draws every other bound text literally (Bindings).
 - **Item contexts.** A `list` or `table` iterates the result's records, or the list at its `items` pointer, which a collection inside an item template must name. Inside an item template, pointers are relative to the item, and nothing outside it is reachable.
@@ -2348,7 +2353,7 @@ A view is a JSON tree of built-in nodes, rendered by the client's React componen
 | Data | `fields` (label → value pairs), `table`, `list` (an item template repeated per record), `markdown`, `diff`, `chart`, `log` |
 | Pieces | `text`, `badge` (value → tone mapping), `chips` (a string list), `time` (absolute or relative), `link`, `avatar`, `image` (`data:` URLs only; see the action dispatcher) |
 
-A node is a JSON object whose `node` member names it. The core nodes are those that list and detail views need: `stack`, `row`, `section`, `empty`, `list`, `table`, `fields`, `markdown`, `text`, `badge`, `chips`, `time` and `link` (V1 #217). The view check recognizes `tabs`, `diff`, `chart`, `log`, `avatar` and `image` and refuses them as not supported yet; `diff` comes with V6 #233.
+A node is a JSON object whose `node` member names it. The core nodes are `stack`, `row`, `section`, `empty`, `list`, `table`, `fields`, `markdown`, `diff`, `text`, `badge`, `chips`, `time` and `link` (V1 #217 and V6 #233). The view check recognizes `tabs`, `chart`, `log`, `avatar` and `image` and refuses them as not supported yet.
 
 *Node members*
 
@@ -2369,6 +2374,7 @@ A member's value is one of these:
 | `table` | `columns`: a list of columns | `items`, `paging`, `on` (applied to each row) and `empty`, as for `list` |
 | `fields` | `fields`: a list of fields | `on`, `empty` |
 | `markdown` | `value`: binding | `on`, `empty` |
+| `diff` | `patch`: pointer | `truncated`: pointer; `on`, `empty` |
 | `text` | `value`: binding | `tone` (`neutral`); `on`, `empty` |
 | `badge` | `value`: binding | `tones`: an object from text to tone (`{}`); `tone`, for text with no entry (`neutral`); `on`, `empty` |
 | `chips` | `value`: pointer to a list; an absent or `null` value gives no chips, and `null` elements are left out | `on`, `empty` |
@@ -2380,6 +2386,13 @@ A member's value is one of these:
 - `empty` holds an `empty` node, drawn instead of its node when the node has no data: a `list` or `table` with no items, or any node bound while the result holds no records. A view's `empty` node (Selection contract) is its root's `empty`. An `empty` node anywhere else is an error.
 - `children`, `fields` and `columns` may be empty lists.
 - Every node also takes `tooltip`, a binding (Tooltips), and has the reserved members `animate`, `timer` and `countdown` (Animation, Timers). Any other member is an error.
+
+*Diffs* (V6 #233)
+- A `diff` draws one file's patch inline in unified form. In a `list` over `combine/diff@1` records, put `{ "node": "diff", "patch": "/patch", "truncated": "/truncated" }` in a section whose title is `"/path"`. File titles and other metadata belong to the enclosing view. A diff is neither a piece nor an `empty` occupant.
+- A record with no patch text shows `No patch text.`; with no records, the authored `empty` works as for other nodes. `Patch truncated` shows only when the file flag binds to `true`, even on an empty patch. The result's `page.truncated` is independent and does not set the file marker.
+- Lines are split on LF or CRLF without adding an empty row after a final delimiter. All text, including prefixes and whitespace, is drawn literally. Valid two-way hunk headers set old and new line ranges; context consumes both, deletion old only, and addition new only. The range numbers and inclusive ends must be safe integers, with a positive start for a nonzero count; omitting a count means one. Headers, metadata and the no-newline marker get blank gutters. Malformed lines and overruns draw literally with blank gutters and end numbering until the next valid header. An incomplete hunk does not set the file flag.
+- A run of at least four numbered context lines in one hunk is collapsed under a native disclosure. Each renderer page has up to 200 physical lines, including collapsed lines. A run crossing pages has a disclosure for each fragment, labeled with that fragment's count. `Previous` and `Next` reach every page without requesting more records; only the page body changes so a focused paging button remains focused. Disclosures start closed on a new page. Changing the bound patch or flag, or mounting a new instance, starts at page one with disclosures closed.
+- Native disclosure and paging controls adopt their list row on focus without setting selection. Their clicks and keys are not authored gestures; Escape still bubbles for tooltip dismissal, but clears selection only from the row, not from a diff control. Patch text is not a type-ahead label.
 
 *Bindings*
 - Values are JSON pointers into the record (`/title`, `/ref/id`), or small templates (`"{/ref/id} · {/native_state}"`). There is no expression language beyond pointer substitution, defaults (`{/native_priority|none}`) and the formatters `time`, `relative`, `number`, `bytes`, `join` and `truncate`.
@@ -2497,8 +2510,8 @@ Views stay outside the execution manifest, because these rules bound what any vi
 *Tooltips* (`tooltip: <binding>` on any node, V7 #246)
 - **Text only.** A tooltip is its binding's text, set as text and never read as markup or Markdown. It holds no links or controls and takes no pointer events. Empty text means no tooltip. The client shows at most 1,000 code points, cutting longer text as `truncate(1000)` does.
 - **When it shows.** 500 ms after the pointer comes over its node, and at once on keyboard focus (focus that follows a key press, not a pointer press) on the node or inside it, even while its hover delay runs. The node is the innermost one with tooltip text under the pointer, or at or above the focused element. One tooltip shows at a time; one shown for keyboard focus stays while the pointer moves over other nodes.
-- **Focus.** Tooltips add no Tab stops, and showing one never moves focus. A node shows its tooltip on keyboard focus only when it or something inside it takes focus: a link, a node with `on.key`, a collapsible section's summary, a collection row. A list item's row also shows the tooltip of the item template's root. Other nodes show theirs on hover only.
-- **Hiding.** It hides when the pointer leaves its node, when focus leaves it, on a pointer press, on Escape, and on a scroll unless keyboard focus showed it, in which case it follows its node. Escape isn't consumed: it still clears a collection's selection and runs an `on.key` Escape action. After Escape or a press, the node's tooltip shows again only once the pointer moves to another node or focus moves.
+- **Focus.** Tooltips add no Tab stops, and showing one never moves focus. A node shows its tooltip on keyboard focus only when it or something inside it takes focus: for example, a link, a node with `on.key`, a collapsible section's summary, a diff control or a collection row. A list item's row also shows the tooltip of the item template's root. Other nodes show theirs on hover only.
+- **Hiding.** It hides when the pointer leaves its node, when focus leaves it, on a pointer press, on Escape, and on a scroll unless keyboard focus showed it, in which case it follows its node. The tooltip doesn't consume Escape: the key still clears selection on a focused collection row and can run an applicable `on.key` Escape action. After Escape or a press, the node's tooltip shows again only once the pointer moves to another node or focus moves.
 - **Accessibility.** The tooltip has `role="tooltip"`. While it shows, the element that showed it names it in `aria-describedby`: the focused element for keyboard focus, so a screen reader announces it with the focus, otherwise its node. That element's earlier `aria-describedby` comes back when it hides.
 - **Truncated cells.** A `table` cell whose content is wider than the cell, measured when the tooltip would show, has its full text as its tooltip by default: its piece's text, chips joined by `, `, a link's label. The whole cell, padding included, is the node for this default, and the pointer coming over it starts the delay whether or not it is clipped yet. If it fits when the delay ends, the table's own tooltip shows instead, or none. The cell piece's own `tooltip` replaces the default. Cells themselves take no focus, so a keyboard user reaches the default only through a focusable piece in the cell, a link or a piece with `on.key`. Nothing else in a view clips text, so nothing else has a default.
 - **Drawing.** The tooltip is drawn outside the panel's scroll and clip boxes, below its node or above it when the window has no room below. Its position is set through CSSOM properties, never a `style` attribute, and its look comes from the app's stylesheet.
@@ -2517,7 +2530,7 @@ Views stay outside the execution manifest, because these rules bound what any vi
   | Wrong type or value | the value | `must be <what>`, such as `must be a string`, `must be a node object`, `must be a list`, `must be an object` (a non-object `on`, `key`, `tones`, column, field or visibility trigger), `must be an action object`, `must be a list of 1 to 8 actions`, `must be a number from 0 to 1`, `must be an integer from 0 to 60000` (`dwell_ms`), `must be "button" or "infinite"`, `must match [a-z][a-z0-9_]{0,63}` (a `set_state` key) or `must be a tone: neutral, info, success, warning, danger or muted` |
   | Missing member | the object | `needs <member>`, including `needs node` for an object with no `node` and `needs type` for an action with none; a collection inside an item template with no `items` is `needs items`, at the collection |
   | Unknown node | its `node` | `names no node the view language has` |
-  | Unsupported node | its `node` | `names <node>, which isn't supported yet`, with ` (V6, issue 233)` for `diff` |
+  | Unsupported node | its `node` | `names <node>, which isn't supported yet` |
   | Node out of place | its `node` | `names empty, which goes only in an empty member`; `names <node>, which isn't a piece (text, badge, chips, time or link)`; `names <node>; an empty member holds an empty node` |
   | Unknown member | the member | `isn't a member of <a text node, an empty node, a column, a field, a copy action, a visibility trigger, …>` |
   | Unknown trigger | the member of `on` | `isn't a trigger` |
@@ -2533,7 +2546,7 @@ Views stay outside the execution manifest, because these rules bound what any vi
 
 *The bound tree* (`bindView`, V1 #217)
 - `bindView(view, records, { now_ms, zone })` binds a checked view to a result's records and returns `{ ok: true, tree }`, `tree` being `null` for the empty view, or `{ ok: false, errors: [<the first error>] }`.
-- A binder error is `{ "at": "result", "pointer", "message" }`, its pointer into the result's records, so its first step is the record's index, shown as `the result at <pointer> <message>` (`the result at /0/comments must be a list`). The messages are `must be a list`, `must be a string, number, boolean or null`, `must be an RFC 3339 time or epoch milliseconds`, `must be a number` and `must be a number, 0 or more`. The binder stops at the first, walking depth first: a node's own bindings, its `tooltip` last, then its `on`, then its children, fields, items or rows; an item's template or a row's cells before its `on`; triggers and key names in UTF-16 code-unit order.
+- A binder error is `{ "at": "result", "pointer", "message" }`, its pointer into the result's records, so its first step is the record's index, shown as `the result at <pointer> <message>` (`the result at /0/comments must be a list`). The messages are `must be a list`, `must be a string or null`, `must be a string, number, boolean or null`, `must be an RFC 3339 time or epoch milliseconds`, `must be a number` and `must be a number, 0 or more`. The binder stops at the first, walking depth first: a node's own bindings, its `tooltip` last, then its `on`, then its children, fields, items or rows; an item's template or a row's cells before its `on`; triggers and key names in UTF-16 code-unit order.
 
   | Node | Bound |
   |---|---|
@@ -2544,6 +2557,7 @@ Views stay outside the execution manifest, because these rules bound what any vi
   | `table` | `{ node, paging, columns: [{ label, sort?, filter }], rows: [{ at, cells, on? }] }` |
   | `fields` | `{ node, fields: [{ label, value }], on? }` |
   | `markdown` | `{ node, text, on? }` |
+  | `diff` | `{ node, patch, truncated?: true, on? }`: `patch` is the original string, or `''` for an absent or `null` value; other types are an error at the resolved pointer (`must be a string or null`). After `patch`, the optional `truncated` pointer is read; only the boolean `true` puts the flag in the bound node. |
   | `text`, `badge` | `{ node, text, tone, on? }`, a badge's tone being its `tones` entry for the text, else its `tone` |
   | `chips` | `{ node, texts, on? }`: an absent or `null` value gives `texts: []`; a `null` element is left out (as `join` does), and a string, number or boolean element shows by the Text steps; an object or list element is an error at the element's pointer (`must be a string, number, boolean or null`), and a value that isn't a list is `must be a list` |
   | `time` | `{ node, format, text, on? }` |
@@ -2551,7 +2565,7 @@ Views stay outside the execution manifest, because these rules bound what any vi
 
 - A bound `on` has the view's triggers, a visibility trigger as `{ do, threshold, dwell_ms }` with the defaults filled in, and each action bound: `select` as `{ type, value: <the value's pointer into the result> }`, `open_url` as `{ type, url }`, `copy` as `{ type, value }`, `set_state` as `{ type, key, value }` and `refresh` as `{ type }`. `at` is an item's pointer into the result (`/3`, `/0/comments/2`). A node whose `empty` is drawn is replaced by the bound `empty` node; otherwise the `empty` member is left out.
 - A bound node has `tooltip`, its text, when its view node has a `tooltip` whose text isn't empty. A node replaced by its `empty` binds no `tooltip`.
-- **Bound values are strings:** every text, title, label, URL, chip, `at`, `sort` and action argument. Settings copied from the view keep their JSON type, with defaults filled in (`collapsible`, `paging`, `tone`, `format`, `filter`, `threshold`, `dwell_ms`). `select` carries the pointer, not the value: the dispatcher reads the value from the result when it runs (V4 #226), so the bound tree holds only text. A column's `sort` is as written; the client sorts by the value at the row's `at` followed by it.
+- **Bound values are strings:** every text, title, label, patch, URL, chip, `at`, `sort` and action argument, except the bound diff's optional `true` flag. Settings copied from the view keep their JSON type, with defaults filled in (`collapsible`, `paging`, `tone`, `format`, `filter`, `threshold`, `dwell_ms`). `select` carries the pointer, not the value: the dispatcher reads the value from the result when it runs (V4 #226). A column's `sort` is as written; the client sorts by the value at the row's `at` followed by it.
 
 *Conformance fixtures*
 - **Binder fixtures**, `app/web/test/fixtures/binder/<name>.json`: `{ "name": <the file's name without .json>, "description"?: <text>, "view": <a view the check passes>, "records": [<record>, ...], "inputs": { "now_ms": <integer>, "zone": <integer> }, "expected": { "tree": <bound tree or null> } or { "errors": [<error>] } }`.

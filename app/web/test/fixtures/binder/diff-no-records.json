@@ -1,0 +1,14 @@
+{
+  "name": "diff-no-records",
+  "view": {
+    "node": "diff",
+    "patch": "/patch",
+    "truncated": "/truncated",
+    "tooltip": "Patch",
+    "on": { "click": [{ "type": "refresh" }] },
+    "empty": { "node": "empty", "text": "<b title=\"none\">No files.</b>" }
+  },
+  "records": [],
+  "inputs": { "now_ms": 0, "zone": 0 },
+  "expected": { "tree": { "node": "empty", "text": "<b title=\"none\">No files.</b>" } }
+}

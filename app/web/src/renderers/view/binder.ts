@@ -317,6 +317,7 @@ export type BoundNode = (
   | { node: 'table'; paging: Paging; columns: BoundColumn[]; rows: BoundRow[] }
   | { node: 'fields'; fields: { label: string; value: BoundNode }[]; on?: BoundOn }
   | { node: 'markdown'; text: string; on?: BoundOn }
+  | { node: 'diff'; patch: string; truncated?: true; on?: BoundOn }
   | { node: 'text' | 'badge'; text: string; tone: Tone; on?: BoundOn }
   | { node: 'chips'; texts: string[]; on?: BoundOn }
   | { node: 'time'; format: TimeFormat; text: string; on?: BoundOn }
@@ -796,6 +797,21 @@ function bindTime(run: Run, ctx: Context, node: { [name: string]: unknown }): Bo
   return withTooltip(withOn({ node: 'time', format, text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
 }
 
+function bindDiff(run: Run, ctx: Context, node: { [name: string]: unknown }): BoundNode {
+  const tokens = pointerCached(run, needString(node, 'patch'));
+  const value = walk(ctx.value, tokens);
+  if (value !== undefined && value !== null && typeof value !== 'string') {
+    throw stop([...ctx.path, ...tokens], 'must be a string or null');
+  }
+  const bound: { node: 'diff'; patch: string; truncated?: true } = { node: 'diff', patch: value ?? '' };
+  if (member(node, 'truncated') !== undefined
+    && walk(ctx.value, pointerCached(run, needString(node, 'truncated'))) === true) {
+    bound.truncated = true;
+  }
+  const tooltip = bindTooltip(run, ctx, node);
+  return withTooltip(withOn(bound, bindOn(run, ctx, member(node, 'on'))), tooltip);
+}
+
 function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): BoundNode {
   const node = needObject(view);
   const kind = needString(node, 'node');
@@ -901,6 +917,8 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
       const tooltip = bindTooltip(run, ctx, node);
       return withTooltip(withOn({ node: 'markdown', text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
     }
+    case 'diff':
+      return bindDiff(run, ctx, node);
     case 'text': {
       const text = bindText(run, ctx, needString(node, 'value'));
       const tone = member(node, 'tone');
