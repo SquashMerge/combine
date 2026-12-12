@@ -171,6 +171,25 @@ async fn fetch(server: &HttpsServer) -> Result<Value, McpFailure> {
 }
 
 #[tokio::test]
+async fn https_joins_after_initialize_error_without_sending_initialized() {
+    let server = HttpsServer::start(|request| async move {
+        Reply::json(json!({
+            "jsonrpc":"2.0", "id":request.body["id"],
+            "error":{"code":-32603,"message":"fixture initialize failure"}
+        }))
+        .session()
+    })
+    .await;
+    let result = tokio::time::timeout(WAIT + Duration::from_secs(1), fetch(&server))
+        .await
+        .expect("the worker must join even if the service never sends initialized");
+    assert_eq!(result, Err(McpFailure::Failed));
+    let ledger = server.requests();
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger[0].rpc_method(), Some("initialize"));
+}
+
+#[tokio::test]
 async fn one_tool_send_and_joined_startup_cancel() {
     for reply in [
         json!({"resultType":"input_required","requestState":"keep-private"}),
@@ -310,6 +329,7 @@ enum ReplyPath {
     Associated { size: usize },
     AcceptedGet { size: usize },
     AcceptedEof,
+    AcceptedControlEof,
     OptionalGetEof,
 }
 
@@ -359,17 +379,22 @@ async fn https_caps_and_get_reply_scope() {
         (ReplyPath::AcceptedGet { size: CAP }, true),
         (ReplyPath::AcceptedGet { size: CAP + 1 }, false),
         (ReplyPath::AcceptedEof, false),
+        (ReplyPath::AcceptedControlEof, false),
         (ReplyPath::OptionalGetEof, true),
     ] {
         let (tool, get) = watch::channel(None);
+        let (get_arrived, arrived) = watch::channel(false);
         let server = HttpsServer::start(move |request| {
             let tool = tool.clone();
             let mut get = get.clone();
+            let get_arrived = get_arrived.clone();
+            let mut arrived = arrived.clone();
             async move {
                 match request.rpc_method() {
                     Some("initialize") => initialize(&request, true),
                     Some("notifications/initialized") => Reply::status("202 Accepted"),
                     Some("tools/call") => {
+                        let _ = arrived.wait_for(|arrived| *arrived).await;
                         let result = request
                             .respond(json!({"content":[],"structuredContent":{"found":true}}));
                         tool.send_replace(Some(result.clone()));
@@ -385,23 +410,26 @@ async fn https_caps_and_get_reply_scope() {
                             _ => Reply::status("202 Accepted"),
                         }
                     }
-                    _ if request.method == "GET" => match path {
-                        ReplyPath::AcceptedGet { size } => {
-                            let reply = get
-                                .wait_for(Option::is_some)
-                                .await
-                                .unwrap()
-                                .clone()
-                                .unwrap();
-                            pad_sse(Reply::sse(reply), size)
+                    _ if request.method == "GET" => {
+                        get_arrived.send_replace(true);
+                        match path {
+                            ReplyPath::AcceptedGet { size } => {
+                                let reply = matching_reply(&mut get).await;
+                                pad_sse(Reply::sse(reply), size)
+                            }
+                            ReplyPath::AcceptedControlEof => {
+                                let mut reply = Reply::sse(matching_reply(&mut get).await);
+                                reply.body.splice(0..0, b"event: ping\n".iter().copied());
+                                reply
+                            }
+                            ReplyPath::AcceptedEof | ReplyPath::OptionalGetEof => {
+                                let mut reply = Reply::status("200 OK");
+                                reply.content_type = "text/event-stream";
+                                reply
+                            }
+                            _ => Reply::status("405 Method Not Allowed"),
                         }
-                        ReplyPath::AcceptedEof | ReplyPath::OptionalGetEof => {
-                            let mut reply = Reply::status("200 OK");
-                            reply.content_type = "text/event-stream";
-                            reply
-                        }
-                        _ => Reply::status("405 Method Not Allowed"),
-                    },
+                    }
                     _ => Reply::status("204 No Content"),
                 }
             }
@@ -419,12 +447,216 @@ async fn https_caps_and_get_reply_scope() {
         }
         let ledger = server.requests();
         assert_eq!(tool_posts(&ledger), 1);
-        assert!(ledger.iter().filter(|r| r.method == "GET").count() <= 1);
+        assert_eq!(ledger.iter().filter(|r| r.method == "GET").count(), 1);
         assert_eq!(
             ledger.iter().filter(|r| r.method == "DELETE").count(),
             usize::from(expected)
         );
     }
+}
+
+async fn matching_reply(get: &mut watch::Receiver<Option<Value>>) -> Value {
+    get.wait_for(Option::is_some)
+        .await
+        .unwrap()
+        .clone()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn https_common_get_cannot_win_before_post_owns_the_reply() {
+    for (associated, oversized) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (tool, get) = watch::channel(None);
+        let (release, hold_post) = watch::channel(false);
+        let server = HttpsServer::start(move |request| {
+            let tool = tool.clone();
+            let mut get = get.clone();
+            let mut hold_post = hold_post.clone();
+            async move {
+                match request.rpc_method() {
+                    Some("initialize") => initialize(&request, true),
+                    Some("notifications/initialized") => Reply::status("202 Accepted"),
+                    Some("tools/call") => {
+                        tool.send_replace(Some(request.respond(json!({
+                            "content":[], "structuredContent":{"origin":"get"}
+                        }))));
+                        let _ = hold_post.wait_for(|release| *release).await;
+                        let result = request.respond(json!({
+                            "content":[], "structuredContent":{"origin":"post"}
+                        }));
+                        if associated {
+                            let reply = Reply::sse(result);
+                            if oversized {
+                                pad_sse(reply, CAP + 1)
+                            } else {
+                                reply
+                            }
+                        } else {
+                            let mut reply = Reply::json(result);
+                            if oversized {
+                                reply.body.resize(CAP + 1, b' ');
+                            }
+                            reply
+                        }
+                    }
+                    _ if request.method == "GET" => Reply::sse(matching_reply(&mut get).await),
+                    _ => Reply::status("204 No Content"),
+                }
+            }
+        })
+        .await;
+        let mut fixture = HttpsFixture::new(&server.uri, CA_PEM).unwrap();
+        let mut observed = fixture.observe_exchange();
+        observed.allow_delivery();
+        observed.resolving.release();
+        let (_grants, _cancel, task) = start_http(&server, fixture);
+        reached(&mut observed.matching_get).await;
+        assert!(
+            !task.is_finished(),
+            "GET settled the call during an unclassified POST"
+        );
+        release.send_replace(true);
+        let result = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+        if oversized {
+            assert_eq!(result.err(), Some(McpFailure::Failed));
+        } else {
+            assert_eq!(result.unwrap().value["structuredContent"]["origin"], "post");
+        }
+        let ledger = server.requests();
+        assert_eq!(tool_posts(&ledger), 1);
+        assert_eq!(ledger.iter().filter(|r| r.method == "GET").count(), 1);
+        assert_eq!(
+            ledger.iter().filter(|r| r.method == "DELETE").count(),
+            usize::from(!oversized)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_typed_headers_win_over_a_generic_service_completion() {
+    let (release_headers, hold_headers) = watch::channel(false);
+    let (_release_body, hold_body) = watch::channel(false);
+    let server = HttpsServer::start(move |request| {
+        let mut hold_headers = hold_headers.clone();
+        let hold_body = hold_body.clone();
+        async move {
+            match request.rpc_method() {
+                Some("initialize") => initialize(&request, true),
+                Some("notifications/initialized") => Reply::status("202 Accepted"),
+                Some("tools/call") => {
+                    Reply::json(request.respond(json!({"content":[],"isError":true})))
+                }
+                _ if request.method == "GET" => {
+                    let _ = hold_headers.wait_for(|release| *release).await;
+                    let mut reply = Reply::status("401 Unauthorized");
+                    reply.body = vec![b'x'; 4096];
+                    reply.hold = Some(hold_body);
+                    reply
+                }
+                _ => Reply::status("405 Method Not Allowed"),
+            }
+        }
+    })
+    .await;
+    let mut fixture = HttpsFixture::new(&server.uri, CA_PEM).unwrap();
+    let mut observed = fixture.observe_exchange();
+    observed.allow_delivery();
+    let (_grants, _cancel, task) = start_http(&server, fixture);
+    reached(&mut observed.resolving.reached).await;
+    assert!(!*observed.refused_headers.borrow());
+    release_headers.send_replace(true);
+    reached(&mut observed.refused_headers).await;
+    observed.resolving.release();
+    assert_eq!(
+        tokio::time::timeout(WAIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .err(),
+        Some(McpFailure::AuthRequired)
+    );
+    let ledger = server.requests();
+    assert_eq!(tool_posts(&ledger), 1);
+    assert_eq!(ledger.iter().filter(|r| r.method == "GET").count(), 1);
+    assert!(!ledger.iter().any(|r| r.method == "DELETE"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_cancellation_joins_with_a_full_service_proxy_and_sse_flood() {
+    let (tool, get) = watch::channel(None);
+    let server = HttpsServer::start(move |request| {
+        let tool = tool.clone();
+        let mut get = get.clone();
+        async move {
+            match request.rpc_method() {
+                Some("initialize") => initialize(&request, true),
+                Some("notifications/initialized") => Reply::status("202 Accepted"),
+                Some("tools/call") => {
+                    tool.send_replace(Some(request.respond(json!({"content":[]}))));
+                    Reply::status("202 Accepted")
+                }
+                _ if request.method == "GET" => {
+                    let matching = matching_reply(&mut get).await;
+                    let mut reply = Reply::sse(matching.clone());
+                    let mut traffic = format!("event: ping\ndata: {matching}\n\n");
+                    for id in 100..132 {
+                        let unknown = json!({"jsonrpc":"2.0","id":id,"result":{"content":[]}});
+                        traffic.push_str(&format!("data: {unknown}\n\n"));
+                        traffic.push_str("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n");
+                    }
+                    for _ in 0..32 {
+                        traffic.push_str(&format!("data: {matching}\n\n"));
+                    }
+                    reply.body = traffic.into_bytes();
+                    reply
+                }
+                _ => Reply::status("405 Method Not Allowed"),
+            }
+        }
+    }).await;
+    let mut fixture = HttpsFixture::new(&server.uri, CA_PEM).unwrap();
+    let mut observed = fixture.observe_exchange();
+    let mut close = fixture.observe_close();
+    observed.resolving.release();
+    let (_grants, cancel, task) = start_http(&server, fixture);
+    reached(&mut observed.proxy_full).await;
+    assert!(!task.is_finished());
+    cancel.cancel();
+    reached(&mut close.before.reached).await;
+    assert!(!*close.joined.reached.borrow());
+    close.before.release();
+    reached(&mut close.joined.reached).await;
+    assert!(!*close.done.borrow());
+    assert!(!task.is_finished());
+    close.joined.release();
+    assert_eq!(
+        tokio::time::timeout(WAIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .err(),
+        Some(McpFailure::Cancelled)
+    );
+    assert!(*close.done.borrow());
+    // Do not release the service receiver to help cleanup. The actual proxy
+    // was full, and the worker and service have both joined anyway.
+    let ledger = server.requests();
+    assert_eq!(ledger.len(), 4);
+    assert_eq!(tool_posts(&ledger), 1);
+    assert_eq!(ledger.iter().filter(|r| r.method == "GET").count(), 1);
+    assert!(!ledger.iter().any(|r| r.method == "DELETE"));
+}
+
+fn start_http(
+    server: &HttpsServer,
+    fixture: HttpsFixture,
+) -> (McpGrants, McpCancelSender, CallTask) {
+    let runner =
+        Arc::new(ManagedMcpRunner::new(None, Arc::new(NeverSpawn)).with_https_fixture(fixture));
+    let mut grants = McpGrants::default();
+    let approved = approve(&mut grants, &http_settings(server, None), "remote");
+    let (cancel, call) = execution(approved, json!({}), WAIT + WAIT);
+    (grants, cancel, start_call(&runner, call))
 }
 
 #[tokio::test]
@@ -639,6 +871,8 @@ enum Stdio {
 struct Pipes {
     mode: Stdio,
     starts: AtomicUsize,
+    tools: Arc<Mutex<Vec<(usize, String)>>>,
+    hold: Option<PipeHold>,
     closing: Arc<AtomicUsize>,
     reaped: Arc<AtomicUsize>,
     pause: Arc<(Mutex<bool>, Condvar)>,
@@ -649,11 +883,26 @@ impl Pipes {
         Self {
             mode,
             starts: AtomicUsize::new(0),
+            tools: Arc::new(Mutex::new(Vec::new())),
+            hold: None,
             closing: Arc::new(AtomicUsize::new(0)),
             reaped: Arc::new(AtomicUsize::new(0)),
             pause: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
+
+    fn hold_owner(&mut self) -> (watch::Receiver<bool>, watch::Sender<bool>) {
+        let (arrived, started) = watch::channel(false);
+        let (release, wait) = watch::channel(false);
+        self.hold = Some(PipeHold { arrived, wait });
+        (started, release)
+    }
+}
+
+#[derive(Clone)]
+struct PipeHold {
+    arrived: watch::Sender<bool>,
+    wait: watch::Receiver<bool>,
 }
 
 impl McpProcessSpawner for Pipes {
@@ -664,7 +913,15 @@ impl McpProcessSpawner for Pipes {
         let output = Sender::from_owned_fd(child_out.into()).unwrap();
         let id = self.starts.fetch_add(1, Ordering::SeqCst);
         let mode = if id == 0 { self.mode } else { Stdio::Normal };
-        let task = tokio::spawn(serve_pipe(input, output, mode, id));
+        let hold = (id == 0).then(|| self.hold.clone()).flatten();
+        let task = tokio::spawn(serve_pipe(
+            input,
+            output,
+            mode,
+            id,
+            Arc::clone(&self.tools),
+            hold,
+        ));
         Ok(McpProcess {
             stdin: stdin.into(),
             stdout: stdout.into(),
@@ -702,7 +959,14 @@ impl McpProcessGroup for PipeGroup {
     }
 }
 
-async fn serve_pipe(input: Receiver, mut output: Sender, mode: Stdio, id: usize) {
+async fn serve_pipe(
+    input: Receiver,
+    mut output: Sender,
+    mode: Stdio,
+    id: usize,
+    ledger: Arc<Mutex<Vec<(usize, String)>>>,
+    mut hold: Option<PipeHold>,
+) {
     let mut lines = BufReader::new(input).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let request: Value = serde_json::from_str(&line).unwrap();
@@ -717,7 +981,13 @@ async fn serve_pipe(input: Receiver, mut output: Sender, mode: Stdio, id: usize)
             ),
             Some("notifications/initialized") => continue,
             Some("tools/call") => {
-                assert_eq!(request["params"]["name"], "issues.Read");
+                let tool = request["params"]["name"].as_str().unwrap();
+                assert!(matches!(tool, "issues.Read" | "issues.Other"));
+                ledger.lock().unwrap().push((id, tool.to_owned()));
+                if let Some(mut hold) = hold.take() {
+                    hold.arrived.send_replace(true);
+                    let _ = hold.wait.wait_for(|release| *release).await;
+                }
                 match mode {
                     Stdio::PeerError => {
                         assert!(request["params"]["arguments"]["value"] == ARG);
@@ -764,6 +1034,10 @@ async fn serve_pipe(input: Receiver, mut output: Sender, mode: Stdio, id: usize)
 }
 
 fn stdio_settings(labels: impl IntoIterator<Item = String>) -> HostSettings {
+    stdio_tools(labels, &["issues.Read"])
+}
+
+fn stdio_tools(labels: impl IntoIterator<Item = String>, tools: &[&str]) -> HostSettings {
     settings(
         labels
             .into_iter()
@@ -773,8 +1047,148 @@ fn stdio_settings(labels: impl IntoIterator<Item = String>) -> HostSettings {
                 })
             })
             .collect(),
-        &["issues.Read"],
+        tools,
     )
+}
+
+async fn reached(observed: &mut watch::Receiver<bool>) {
+    tokio::time::timeout(WAIT, observed.wait_for(|reached| *reached))
+        .await
+        .expect("fixture checkpoint did not arrive")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stdio_unsent_expiry_cancellation_and_revoke_do_not_retire_the_owner() {
+    let labels = || ["local".to_owned()];
+    let both = stdio_tools(labels(), &["issues.Read", "issues.Other"]);
+    let only_read = stdio_tools(labels(), &["issues.Read"]);
+    for reason in [
+        McpFailure::Timeout,
+        McpFailure::Cancelled,
+        McpFailure::NotApproved,
+    ] {
+        let mut grants = McpGrants::default();
+        let read = approve(&mut grants, &both, "local");
+        let other = ApprovedMcp::new(
+            grants
+                .get(&McpTool::new("local", "issues.Other").unwrap())
+                .unwrap(),
+        );
+        let mut pipes = Pipes::new(Stdio::Normal);
+        let (mut started, release) = pipes.hold_owner();
+        let pipes = Arc::new(pipes);
+        let runner = Arc::new(ManagedMcpRunner::new(None, pipes.clone()));
+        let mut queue = runner.observe_stdio_queue();
+        let (_keep_active, active) = execution(read.clone(), json!({}), WAIT);
+        let active = start_call(&runner, active);
+        reached(&mut started).await;
+        let budget = if reason == McpFailure::Timeout {
+            Duration::from_millis(650)
+        } else {
+            WAIT
+        };
+        let (cancel, unsent) = execution(other, json!({}), budget);
+        let unsent = start_call(&runner, unsent);
+        tokio::time::timeout(WAIT, queue.wait_for(|n| *n == 1))
+            .await
+            .unwrap()
+            .unwrap();
+        match reason {
+            McpFailure::Cancelled => cancel.cancel(),
+            McpFailure::NotApproved => grants.publish(&only_read, || {}),
+            McpFailure::Timeout => {}
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), unsent)
+                .await
+                .expect("unsent work waited for the active owner")
+                .unwrap()
+                .err(),
+            Some(reason)
+        );
+        assert!(!active.is_finished());
+        assert_eq!(pipes.closing.load(Ordering::SeqCst), 0);
+        release.send_replace(true);
+        assert_eq!(
+            active.await.unwrap().unwrap().value["structuredContent"]["identity"],
+            0
+        );
+        let (_cancel, next) = execution(read, json!({}), WAIT);
+        assert_eq!(
+            runner.execute(next).await.unwrap().value["structuredContent"]["identity"],
+            0
+        );
+        assert_eq!(pipes.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *pipes.tools.lock().unwrap(),
+            [(0, "issues.Read".into()), (0, "issues.Read".into())]
+        );
+        runner.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn stdio_revoked_owner_joins_once_before_unrelated_unsent_work_can_restart() {
+    let labels = || ["local".to_owned()];
+    let mut grants = McpGrants::default();
+    let read = approve(
+        &mut grants,
+        &stdio_tools(labels(), &["issues.Read", "issues.Other"]),
+        "local",
+    );
+    let other = ApprovedMcp::new(
+        grants
+            .get(&McpTool::new("local", "issues.Other").unwrap())
+            .unwrap(),
+    );
+    let mut pipes = Pipes::new(Stdio::Normal);
+    let (mut started, _hold) = pipes.hold_owner();
+    let pipes = Arc::new(pipes);
+    let runner = Arc::new(ManagedMcpRunner::new(None, pipes.clone()));
+    let mut queue = runner.observe_stdio_queue();
+    let (_cancel, active) = execution(read, json!({}), WAIT);
+    let active = start_call(&runner, active);
+    reached(&mut started).await;
+    let (_cancel, unsent) = execution(other, json!({}), WAIT);
+    let unsent = start_call(&runner, unsent);
+    tokio::time::timeout(WAIT, queue.wait_for(|n| *n == 1))
+        .await
+        .unwrap()
+        .unwrap();
+    *pipes.pause.0.lock().unwrap() = true;
+    grants.publish(&stdio_tools(labels(), &["issues.Other"]), || {});
+    tokio::time::timeout(WAIT, async {
+        while pipes.closing.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!active.is_finished() && !unsent.is_finished());
+    assert_eq!(pipes.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(pipes.reaped.load(Ordering::SeqCst), 0);
+    *pipes.pause.0.lock().unwrap() = false;
+    pipes.pause.1.notify_all();
+    assert_eq!(active.await.unwrap().err(), Some(McpFailure::NotApproved));
+    assert_eq!(
+        unsent.await.unwrap().unwrap().value["structuredContent"]["identity"],
+        1
+    );
+    assert_eq!(pipes.reaped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *pipes.tools.lock().unwrap(),
+        [(0, "issues.Read".into()), (1, "issues.Other".into())]
+    );
+    runner.shutdown().await;
+}
+
+type CallTask = tokio::task::JoinHandle<Result<combined::ports::McpResult, McpFailure>>;
+
+fn start_call(runner: &Arc<ManagedMcpRunner>, call: McpExecution) -> CallTask {
+    let runner = Arc::clone(runner);
+    tokio::spawn(async move { runner.execute(call).await })
 }
 
 #[tokio::test]

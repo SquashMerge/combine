@@ -31,13 +31,66 @@ const MAX_SESSIONS: usize = 16;
 const IDLE: Duration = Duration::from_secs(10);
 const EXIT_CHECK: Duration = Duration::from_millis(100);
 
-type ResultTx = oneshot::Sender<Result<McpResult, McpFailure>>;
 type Session = RunningService<RoleClient, ()>;
+
+struct Command {
+    work: Arc<Work>,
+    reply: oneshot::Sender<Outcome>,
+}
+
+enum Outcome {
+    Done(Result<McpResult, McpFailure>),
+    RetryUnsent,
+}
+
+struct Work {
+    call: Call,
+    phase: Mutex<Phase>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Unsent,
+    Discarded,
+    Started,
+}
+
+impl Work {
+    fn discard_unsent(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap();
+        if *phase == Phase::Started {
+            return false;
+        }
+        *phase = Phase::Discarded;
+        true
+    }
+
+    fn started(&self) -> bool {
+        *self.phase.lock().unwrap() == Phase::Started
+    }
+
+    fn admit(&self, retiring: &McpCancel) -> Result<(), McpFailure> {
+        self.call
+            .execution
+            .approved
+            .grant()
+            .try_admit_start(|| {
+                self.call.check()?;
+                let mut phase = self.phase.lock().unwrap();
+                if *phase == Phase::Discarded || retiring.is_cancelled() {
+                    return Err(McpFailure::Cancelled);
+                }
+                *phase = Phase::Started;
+                Ok(())
+            })
+            .ok_or(McpFailure::NotApproved)?
+    }
+}
 
 #[derive(Clone)]
 struct Slot {
     hash: String,
-    commands: mpsc::Sender<(Call, ResultTx)>,
+    commands: mpsc::Sender<Command>,
     retire: McpCancelSender,
     retiring: McpCancel,
     done: watch::Receiver<bool>,
@@ -47,6 +100,8 @@ pub(super) struct Sessions {
     slots: Mutex<HashMap<String, Slot>>,
     home: Option<PathBuf>,
     spawner: Arc<dyn McpProcessSpawner>,
+    #[cfg(feature = "test-support")]
+    queued: watch::Sender<u64>,
 }
 
 impl Sessions {
@@ -55,13 +110,53 @@ impl Sessions {
             slots: Mutex::new(HashMap::new()),
             home,
             spawner,
+            #[cfg(feature = "test-support")]
+            queued: watch::Sender::new(0),
         }
     }
 
     pub async fn execute(self: &Arc<Self>, call: Call) -> Result<McpResult, McpFailure> {
+        let work = Arc::new(Work {
+            call,
+            phase: Mutex::new(Phase::Unsent),
+        });
+        loop {
+            let mut rx = self.enqueue(Arc::clone(&work))?;
+            let outcome = tokio::select! {
+                biased;
+                result = &mut rx => result,
+                reason = work.call.interrupted() => {
+                    if work.discard_unsent() {
+                        return Err(reason);
+                    }
+                    // Once started, only the owner can resolve after cleanup.
+                    rx.await
+                }
+            };
+            match outcome.map_err(|_| McpFailure::Failed)? {
+                Outcome::Done(result) => return result,
+                Outcome::RetryUnsent => continue,
+            }
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn observe_queue(&self) -> watch::Receiver<u64> {
+        self.queued.subscribe()
+    }
+
+    fn enqueue(
+        self: &Arc<Self>,
+        work: Arc<Work>,
+    ) -> Result<oneshot::Receiver<Outcome>, McpFailure> {
+        let call = &work.call;
         let label = call.execution.approved.server().label.clone();
         let hash = call.execution.approved.server().definition_hash.clone();
         let (tx, rx) = oneshot::channel();
+        let command = Command {
+            work: Arc::clone(&work),
+            reply: tx,
+        };
         {
             let mut slots = self.slots.lock().unwrap();
             call.check()?;
@@ -75,8 +170,10 @@ impl Sessions {
                     .map_err(|_| McpFailure::Failed)?;
                 let grant = call.execution.approved.grant().clone();
                 grant
-                    .try_admit_start(|| permit.send((call, tx)))
+                    .try_admit_start(|| permit.send(command))
                     .ok_or(McpFailure::NotApproved)?;
+                #[cfg(feature = "test-support")]
+                self.queued.send_modify(|n| *n += 1);
             } else {
                 if slots.len() == MAX_SESSIONS {
                     return Err(McpFailure::Failed);
@@ -97,18 +194,14 @@ impl Sessions {
                                 done,
                             },
                         );
-                        tokio::spawn(Arc::clone(self).own(
-                            label,
-                            pending,
-                            retiring,
-                            finished,
-                            (call, tx),
-                        ));
+                        tokio::spawn(
+                            Arc::clone(self).own(label, pending, retiring, finished, command),
+                        );
                     })
                     .ok_or(McpFailure::NotApproved)?;
             }
         }
-        rx.await.unwrap_or(Err(McpFailure::Failed))
+        Ok(rx)
     }
 
     pub async fn retire(&self, label: &str, definition_hash: &str) {
@@ -132,26 +225,27 @@ impl Sessions {
     async fn own(
         self: Arc<Self>,
         label: String,
-        mut pending: mpsc::Receiver<(Call, ResultTx)>,
+        mut pending: mpsc::Receiver<Command>,
         retiring: McpCancel,
         finished: watch::Sender<bool>,
-        (mut call, mut reply): (Call, ResultTx),
+        mut command: Command,
     ) {
         let writing = Arc::new(Mutex::new(None));
         let mut group = None;
         let mut session = None;
-        let mut stop = call.stop.clone();
+        let mut idle_at = tokio::time::Instant::now() + IDLE;
         let terminal = loop {
-            let params = call.params();
-            *writing.lock().unwrap() = Some(WriteGrant::new(&call, &retiring));
+            let Command { work, reply } = command;
+            let call = &work.call;
             let result = tokio::select! {
                 biased;
                 why = call.interrupted() => Err(why),
                 _ = retiring.cancelled() => Err(McpFailure::Cancelled),
                 result = async {
                     if session.is_none() {
-                        call.check()?;
-                        let process = self.spawn(&call, &retiring)?;
+                        work.admit(&retiring)?;
+                        *writing.lock().unwrap() = Some(WriteGrant::new(call, &retiring));
+                        let process = self.spawn(call, &retiring)?;
                         group = Some(process.group);
                         let stdout = Receiver::from_owned_fd(process.stdout).map_err(|_| McpFailure::Failed)?;
                         let stdin = Sender::from_owned_fd(process.stdin).map_err(|_| McpFailure::Failed)?;
@@ -163,6 +257,9 @@ impl Sessions {
                             Err(_) => return Err(McpFailure::Failed),
                         }
                     }
+                    let params = call.params();
+                    work.admit(&retiring)?;
+                    *writing.lock().unwrap() = Some(WriteGrant::new(call, &retiring));
                     let service: &Session = session.as_ref().unwrap();
                     match service.peer().call_tool(params).await {
                         Ok(result) => project(result),
@@ -174,18 +271,25 @@ impl Sessions {
             *writing.lock().unwrap() = None;
             match result {
                 Ok(result) => {
-                    let _ = reply.send(Ok(result));
+                    idle_at = tokio::time::Instant::now() + IDLE;
+                    let _ = reply.send(Outcome::Done(Ok(result)));
                 }
-                Err(error) => break Some((reply, error)),
+                Err(error) if work.started() => break Some((reply, error)),
+                Err(error) => {
+                    let _ = reply.send(Outcome::Done(Err(error)));
+                    if session.is_none() && pending.is_empty() {
+                        break None;
+                    }
+                }
             }
 
-            let idle = tokio::time::sleep(IDLE);
+            let idle = tokio::time::sleep_until(idle_at);
             tokio::pin!(idle);
             let mut exit = tokio::time::interval(EXIT_CHECK);
             let next = loop {
                 tokio::select! {
                     biased;
-                    _ = stop.cancelled() => break None,
+                    _ = call.stop.cancelled() => break None,
                     _ = retiring.cancelled() => break None,
                     _ = &mut idle => break None,
                     _ = exit.tick() => {
@@ -198,8 +302,7 @@ impl Sessions {
                 }
             };
             let Some(next) = next else { break None };
-            (call, reply) = next;
-            stop = call.stop.clone();
+            command = next;
         };
 
         pending.close();
@@ -209,18 +312,32 @@ impl Sessions {
         if let Some(mut session) = session {
             let _ = session.close().await;
         }
-        self.slots.lock().unwrap().remove(&label);
-        finished.send_replace(true);
+        // Free capacity only after reap. Keep the retire sender alive while
+        // forwarding unsent work: removing the slot isn't an explicit retire.
+        let _slot = self.slots.lock().unwrap().remove(&label);
         let reason = match terminal {
             Some((reply, reason)) => {
-                let _ = reply.send(Err(reason));
-                reason
+                let _ = reply.send(Outcome::Done(Err(reason)));
+                Some(reason)
             }
-            None => McpFailure::Failed,
+            None => None,
         };
-        while let Ok((call, reply)) = pending.try_recv() {
-            let _ = reply.send(Err(call.check().err().unwrap_or(reason)));
+        while let Ok(Command { work, reply }) = pending.try_recv() {
+            let outcome = match (work.call.check(), reason) {
+                (Err(error), _) => Outcome::Done(Err(error)),
+                (Ok(()), Some(McpFailure::Timeout)) => Outcome::Done(Err(McpFailure::Timeout)),
+                // This command was never promoted. A different tool's revoke cannot
+                // deny it or authorize replay of the retired session's active call.
+                (Ok(()), Some(McpFailure::NotApproved | McpFailure::Cancelled) | None)
+                    if !retiring.is_cancelled() =>
+                {
+                    Outcome::RetryUnsent
+                }
+                _ => Outcome::Done(Err(McpFailure::Failed)),
+            };
+            let _ = reply.send(outcome);
         }
+        finished.send_replace(true);
     }
 
     fn spawn(

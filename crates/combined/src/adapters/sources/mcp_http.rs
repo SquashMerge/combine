@@ -11,7 +11,8 @@ use futures::StreamExt;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, Method, StatusCode};
 use rmcp::model::{
-    ClientJsonRpcMessage, ClientNotification, ClientRequest, RequestId, ServerJsonRpcMessage,
+    ClientJsonRpcMessage, ClientNotification, ClientRequest, InitializedNotification, RequestId,
+    ServerJsonRpcMessage,
 };
 use rmcp::service::serve_client_with_ct;
 use rmcp::transport::common::client_side_sse::{BoxedSseResponse, NeverRetry};
@@ -28,6 +29,12 @@ use crate::model::McpLaunch;
 use crate::ports::{McpCancel, McpFailure, McpGrant, McpResult};
 
 const DIAGNOSTICS_MAX: usize = 65_536;
+// rmcp 3.13.0 does not drain its handler receiver in WorkerTransport::close.
+// Upstream of that receiver we admit at most one initialize reply, one tool
+// reply (direct OR SSE), and allow room for the worker's stream-ended error
+// for the single pending tool ID. Discovery, recovery and control POSTs are
+// disabled; initialized is a notification and cannot forward a reply.
+const WORKER_CHANNEL_CAPACITY: usize = 4;
 type Headers = HashMap<HeaderName, HeaderValue>;
 type HttpResult<T> = Result<T, StreamableHttpError<reqwest::Error>>;
 
@@ -51,20 +58,22 @@ struct Exchange {
     cancel: [McpCancel; 3],
     deadline: Instant,
     stop_io: McpCancel,
-    failure: watch::Sender<Option<McpFailure>>,
-    state: Arc<Mutex<State>>,
+    decision: Arc<Decision>,
     _live: Arc<watch::Sender<()>>,
 }
 
 #[derive(Default)]
 struct State {
     posts: u8,
+    init_id: Option<RequestId>,
+    init_replied: bool,
     tool_id: Option<RequestId>,
     mode: Option<PostMode>,
     get_started: bool,
     get_ended: bool,
-    get_replied: bool,
-    normal_close: bool,
+    tool_replied: bool,
+    failure: Option<McpFailure>,
+    settled: Option<bool>,
     delete_started: bool,
 }
 
@@ -73,17 +82,73 @@ enum PostMode {
     Direct,
     Associated,
     Accepted,
+    Failed,
 }
 
-fn signal(tx: &watch::Sender<Option<McpFailure>>, error: McpFailure) {
-    tx.send_if_modified(|current| {
-        if current.is_some() {
-            false
-        } else {
-            *current = Some(error);
-            true
+struct Decision {
+    state: Mutex<State>,
+    changed: watch::Sender<()>,
+    #[cfg(feature = "test-support")]
+    probe: Option<Arc<ExchangeProbe>>,
+}
+
+impl Decision {
+    fn fail(&self, state: &mut State, error: McpFailure) {
+        if state.settled.is_none() && state.failure.is_none() {
+            state.failure = Some(error);
+            self.changed.send_replace(());
         }
-    });
+    }
+
+    fn check_get(&self, state: &mut State) {
+        if state.mode == Some(PostMode::Accepted) && state.get_ended && !state.tool_replied {
+            self.fail(state, McpFailure::Failed);
+        }
+    }
+
+    fn end_stream(&self, origin: Origin) {
+        let mut state = self.state.lock().unwrap();
+        if origin == Origin::Get {
+            state.get_ended = true;
+            self.check_get(&mut state);
+        } else if origin == Origin::Associated && !state.tool_replied {
+            self.fail(&mut state, McpFailure::Failed);
+        }
+    }
+
+    async fn failure(&self) -> McpFailure {
+        let mut changed = self.changed.subscribe();
+        loop {
+            if let Some(error) = self.state.lock().unwrap().failure {
+                return error;
+            }
+            let _ = changed.changed().await;
+        }
+    }
+
+    fn resolve(
+        &self,
+        call: &Call,
+        candidate: Result<McpResult, McpFailure>,
+    ) -> Result<McpResult, McpFailure> {
+        let mut state = self.state.lock().unwrap();
+        // This is also the service-completion path. A ready service future
+        // cannot mask a typed refusal recorded after failure() was polled.
+        let refusal = call
+            .execution
+            .approved
+            .grant()
+            .try_admit_start(|| {
+                let refusal = call.check().err().or(state.failure);
+                state.settled = Some(refusal.is_none() && candidate.is_ok());
+                refusal
+            })
+            .unwrap_or_else(|| {
+                state.settled = Some(false);
+                Some(McpFailure::NotApproved)
+            });
+        refusal.map_or(candidate, Err)
+    }
 }
 
 fn closed<T>() -> HttpResult<T> {
@@ -106,11 +171,12 @@ impl Exchange {
         match bearer(self.name.as_deref()) {
             Ok(current) if current == self.credential => {}
             _ => {
-                signal(&self.failure, McpFailure::AuthRequired);
+                let mut state = self.decision.state.lock().unwrap();
+                self.decision.fail(&mut state, McpFailure::AuthRequired);
                 return false;
             }
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.decision.state.lock().unwrap();
         self.grant.try_admit_start(|| {
             Instant::now() < self.deadline
                 && !self.cancel.iter().any(McpCancel::is_cancelled)
@@ -118,56 +184,103 @@ impl Exchange {
         }) == Some(true)
     }
 
-    fn get_ended(&self, state: &mut State) {
-        state.get_ended = true;
-        self.check_get(state);
-    }
-
-    fn check_get(&self, state: &State) {
-        if state.mode == Some(PostMode::Accepted) && state.get_ended && !state.get_replied {
-            signal(&self.failure, McpFailure::Failed);
-        }
-    }
-
-    fn watch_sse(&self, stream: BoxedSseResponse, origin: Origin) -> BoxedSseResponse {
+    fn bounded_replies(&self, stream: BoxedSseResponse, origin: Origin) -> BoxedSseResponse {
         let exchange = self.clone();
         Box::pin(futures::stream::unfold(
-            (stream, exchange, origin, false),
-            |(mut stream, exchange, origin, mut matched)| async move {
-                let item = tokio::select! {
-                    biased;
-                    _ = exchange.stop_io.cancelled() => return None,
-                    item = stream.next() => item,
-                };
-                {
-                    let mut state = exchange.state.lock().unwrap();
-                    match &item {
-                        Some(Ok(event)) => {
-                            if let Some(message) = event.data.as_deref().and_then(|text| {
-                                serde_json::from_str::<ServerJsonRpcMessage>(text).ok()
-                            }) {
-                                matched |= state
-                                    .tool_id
-                                    .as_ref()
-                                    .is_some_and(|id| is_reply(&message, id));
-                                if origin == Origin::Get && matched {
-                                    state.get_replied = true;
-                                }
-                            }
+            Some((stream, exchange, origin)),
+            |pending| async move {
+                let (mut stream, exchange, origin) = pending?;
+                loop {
+                    tokio::task::consume_budget().await;
+                    let item = tokio::select! {
+                        biased;
+                        _ = exchange.stop_io.cancelled() => return None,
+                        item = stream.next() => item,
+                    };
+                    let event = match item {
+                        Some(Ok(event)) => event,
+                        Some(Err(error)) => {
+                            exchange.decision.end_stream(origin);
+                            return Some((Err(error), None));
                         }
-                        Some(Err(_)) | None => {
-                            if origin == Origin::Get {
-                                exchange.get_ended(&mut state);
-                            } else if origin == Origin::Associated && !matched {
-                                signal(&exchange.failure, McpFailure::Failed);
-                            }
+                        None => {
+                            exchange.decision.end_stream(origin);
+                            return None;
                         }
+                    };
+                    // Match the pinned SSE worker: these cannot carry JSON-RPC replies.
+                    if !matches!(event.event.as_deref(), None | Some("") | Some("message")) {
+                        continue;
+                    }
+                    let Some(message) = event
+                        .data
+                        .as_deref()
+                        .and_then(|data| serde_json::from_str::<ServerJsonRpcMessage>(data).ok())
+                    else {
+                        continue;
+                    };
+                    match exchange.admit_reply(origin, &message).await {
+                        ReplyAdmission::Forward => return Some((Ok(event), None)),
+                        ReplyAdmission::Ignore => {}
+                        ReplyAdmission::Close => return None,
                     }
                 }
-                item.map(|item| (item, (stream, exchange, origin, matched)))
             },
         ))
     }
+
+    async fn admit_reply(&self, origin: Origin, message: &ServerJsonRpcMessage) -> ReplyAdmission {
+        let mut changed = self.decision.changed.subscribe();
+        loop {
+            {
+                let mut state = self.decision.state.lock().unwrap();
+                if state.settled.is_some() {
+                    return ReplyAdmission::Close;
+                }
+                let id = if origin == Origin::Init {
+                    &state.init_id
+                } else {
+                    &state.tool_id
+                };
+                if !id.as_ref().is_some_and(|id| is_reply(message, id)) {
+                    return ReplyAdmission::Ignore;
+                }
+                if origin == Origin::Get {
+                    #[cfg(feature = "test-support")]
+                    if let Some(probe) = &self.decision.probe {
+                        probe.get_candidate.send_replace(true);
+                    }
+                    if state.mode.is_some_and(|mode| mode != PostMode::Accepted) {
+                        return ReplyAdmission::Close;
+                    }
+                }
+                if origin != Origin::Get || state.mode.is_some() {
+                    let replied = if origin == Origin::Init {
+                        &mut state.init_replied
+                    } else {
+                        &mut state.tool_replied
+                    };
+                    if *replied {
+                        return ReplyAdmission::Close;
+                    }
+                    *replied = true;
+                    return ReplyAdmission::Forward;
+                }
+            }
+            // Do not release a common GET reply into rmcp's shared queue until
+            // the tool POST has assigned reply ownership.
+            tokio::select! {
+                _ = self.stop_io.cancelled() => return ReplyAdmission::Close,
+                _ = changed.changed() => {}
+            }
+        }
+    }
+}
+
+enum ReplyAdmission {
+    Forward,
+    Ignore,
+    Close,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,11 +291,18 @@ enum Origin {
 }
 
 fn is_reply(message: &ServerJsonRpcMessage, id: &RequestId) -> bool {
-    match message {
-        ServerJsonRpcMessage::Response(reply) => &reply.id == id,
-        ServerJsonRpcMessage::Error(reply) => reply.id.as_ref() == Some(id),
-        _ => false,
-    }
+    let got = match message {
+        ServerJsonRpcMessage::Response(reply) => Some(&reply.id),
+        ServerJsonRpcMessage::Error(reply) => reply.id.as_ref(),
+        _ => None,
+    };
+    got.is_some_and(|got| {
+        got == id
+            || matches!((id, got),
+                (RequestId::Number(expected), RequestId::String(value))
+                    if value.parse::<i64>().ok() == Some(*expected)
+            )
+    })
 }
 
 impl StreamableHttpClient for Exchange {
@@ -229,14 +349,18 @@ impl StreamableHttpClient for Exchange {
         headers: Headers,
         bounds: StreamableHttpResponseLimits,
     ) -> HttpResult<StreamableHttpPostResponse> {
-        let mut tool = false;
+        let mut origin = None;
         if !self.admit(&uri, |state| {
-            if state.normal_close || self.stop_io.is_cancelled() {
+            if state.settled.is_some() || self.stop_io.is_cancelled() {
                 return false;
             }
             match (&message, state.posts) {
                 (ClientJsonRpcMessage::Request(request), 0)
-                    if matches!(request.request, ClientRequest::InitializeRequest(_)) => {}
+                    if matches!(request.request, ClientRequest::InitializeRequest(_)) =>
+                {
+                    state.init_id = Some(request.id.clone());
+                    origin = Some(Origin::Init);
+                }
                 (ClientJsonRpcMessage::Notification(note), 1)
                     if matches!(
                         note.notification,
@@ -252,7 +376,7 @@ impl StreamableHttpClient for Exchange {
                     state.tool_id = Some(request.id.clone());
                     // A stateless peer cannot send the reply on an initial session GET.
                     state.get_ended |= session.is_none();
-                    tool = true;
+                    origin = Some(Origin::Associated);
                 }
                 _ => return false,
             }
@@ -268,39 +392,33 @@ impl StreamableHttpClient for Exchange {
                 uri, message, session, self.credential.clone(), headers, limits(bounds.max_sse_event_size),
             ) => result,
         };
-        if tool {
-            let mut state = self.state.lock().unwrap();
-            state.mode = match &result {
-                Ok(StreamableHttpPostResponse::Accepted) => Some(PostMode::Accepted),
-                Ok(StreamableHttpPostResponse::Json(reply, _)) => {
-                    if state
-                        .tool_id
-                        .as_ref()
-                        .is_some_and(|id| !is_reply(reply, id))
-                    {
-                        signal(&self.failure, McpFailure::Failed);
-                    }
-                    Some(PostMode::Direct)
-                }
-                Ok(StreamableHttpPostResponse::Sse(..)) => Some(PostMode::Associated),
-                _ => None,
-            };
-            self.check_get(&state);
+        if origin == Some(Origin::Associated) {
+            let mut state = self.decision.state.lock().unwrap();
+            state.mode = Some(match &result {
+                Ok(StreamableHttpPostResponse::Accepted) => PostMode::Accepted,
+                Ok(StreamableHttpPostResponse::Json(..)) => PostMode::Direct,
+                Ok(StreamableHttpPostResponse::Sse(..)) => PostMode::Associated,
+                _ => PostMode::Failed,
+            });
+            self.decision.check_get(&mut state);
+            self.decision.changed.send_replace(());
         }
-        if result.is_err() {
-            signal(&self.failure, McpFailure::Failed);
-        }
-        result.map(|reply| match reply {
-            StreamableHttpPostResponse::Sse(stream, session) => {
-                let origin = if tool {
-                    Origin::Associated
-                } else {
-                    Origin::Init
-                };
-                StreamableHttpPostResponse::Sse(self.watch_sse(stream, origin), session)
+        match (result?, origin) {
+            (StreamableHttpPostResponse::Json(..), None) => {
+                Ok(StreamableHttpPostResponse::Accepted)
             }
-            reply => reply,
-        })
+            (StreamableHttpPostResponse::Json(reply, session), Some(origin)) => {
+                match self.admit_reply(origin, &reply).await {
+                    ReplyAdmission::Forward => Ok(StreamableHttpPostResponse::Json(reply, session)),
+                    _ => closed(),
+                }
+            }
+            (StreamableHttpPostResponse::Sse(stream, session), Some(origin)) => Ok(
+                StreamableHttpPostResponse::Sse(self.bounded_replies(stream, origin), session),
+            ),
+            (StreamableHttpPostResponse::Accepted, _) => Ok(StreamableHttpPostResponse::Accepted),
+            _ => closed(),
+        }
     }
 
     async fn get_stream(
@@ -326,7 +444,7 @@ impl StreamableHttpClient for Exchange {
     ) -> HttpResult<BoxedSseResponse> {
         if !self.admit(&uri, |state| {
             if state.get_started
-                || state.normal_close
+                || state.settled.is_some()
                 || self.stop_io.is_cancelled()
                 || session.is_none()
                 || last.is_some()
@@ -347,9 +465,9 @@ impl StreamableHttpClient for Exchange {
             ) => result,
         };
         match result {
-            Ok(stream) => Ok(self.watch_sse(stream, Origin::Get)),
+            Ok(stream) => Ok(self.bounded_replies(stream, Origin::Get)),
             Err(error) => {
-                self.get_ended(&mut self.state.lock().unwrap());
+                self.decision.end_stream(Origin::Get);
                 Err(error)
             }
         }
@@ -363,7 +481,7 @@ impl StreamableHttpClient for Exchange {
         headers: Headers,
     ) -> HttpResult<()> {
         if !self.admit(&uri, |state| {
-            if !state.normal_close || state.delete_started {
+            if state.settled != Some(true) || state.delete_started {
                 return false;
             }
             state.delete_started = true;
@@ -384,7 +502,7 @@ impl StreamableHttpClient for Exchange {
 }
 
 pub(super) async fn execute(
-    mut call: Call,
+    call: Call,
     #[cfg(feature = "test-support")] fixture: Option<HttpsFixture>,
 ) -> Result<McpResult, McpFailure> {
     let params = call.params();
@@ -392,20 +510,37 @@ pub(super) async fn execute(
     let McpLaunch::Http { url, bearer_env } = &approved.server().launch else {
         return Err(McpFailure::Failed);
     };
+    #[cfg(feature = "test-support")]
+    let fixture = fixture.filter(|fixture| fixture.uri.as_ref() == url);
     let uri = reqwest::Url::parse(url).map_err(|_| McpFailure::Failed)?;
     let host = uri.host_str().ok_or(McpFailure::Failed)?.to_owned();
     let credential = bearer(bearer_env.as_deref())?;
-    let (failure, mut observed) = watch::channel(None);
-    let report = failure.clone();
+    let decision = Arc::new(Decision {
+        state: Mutex::new(State::default()),
+        changed: watch::Sender::new(()),
+        #[cfg(feature = "test-support")]
+        probe: fixture
+            .as_ref()
+            .and_then(|fixture| fixture.exchange.clone()),
+    });
+    let report = Arc::clone(&decision);
     let retry = reqwest::retry::for_host(host)
         .no_budget()
         .max_retries_per_request(1)
         .classify_fn(move |exchange| {
             if matches!(*exchange.method(), Method::POST | Method::GET) {
-                match exchange.status() {
-                    Some(StatusCode::UNAUTHORIZED) => signal(&report, McpFailure::AuthRequired),
-                    Some(StatusCode::FORBIDDEN) => signal(&report, McpFailure::Failed),
-                    _ => {}
+                let error = match exchange.status() {
+                    Some(StatusCode::UNAUTHORIZED) => Some(McpFailure::AuthRequired),
+                    Some(StatusCode::FORBIDDEN) => Some(McpFailure::Failed),
+                    _ => None,
+                };
+                if let Some(error) = error {
+                    let mut state = report.state.lock().unwrap();
+                    report.fail(&mut state, error);
+                    #[cfg(feature = "test-support")]
+                    if let Some(probe) = &report.probe {
+                        probe.headers.send_replace(true);
+                    }
                 }
             }
             exchange.success()
@@ -417,10 +552,7 @@ pub(super) async fn execute(
         .redirect(reqwest::redirect::Policy::none())
         .retry(retry);
     #[cfg(feature = "test-support")]
-    let builder = if let Some(fixture) = fixture
-        .as_ref()
-        .filter(|fixture| fixture.uri.as_ref() == url)
-    {
+    let builder = if let Some(fixture) = fixture.as_ref() {
         builder.tls_certs_only([fixture.ca.clone()])
     } else {
         builder
@@ -428,7 +560,6 @@ pub(super) async fn execute(
     let client = builder.build().map_err(|_| McpFailure::Failed)?;
     let (stop, stop_io) = McpCancel::channel();
     let (live, delegates) = watch::channel(());
-    let state = Arc::new(Mutex::new(State::default()));
     let exchange = Exchange {
         client,
         uri: Arc::from(url.as_str()),
@@ -443,8 +574,7 @@ pub(super) async fn execute(
         ],
         deadline: call.execution.deadline,
         stop_io: stop_io.clone(),
-        failure,
-        state: Arc::clone(&state),
+        decision: Arc::clone(&decision),
         _live: Arc::new(live),
     };
     let mut config = StreamableHttpClientTransportConfig::with_uri(Arc::clone(&exchange.uri))
@@ -452,7 +582,7 @@ pub(super) async fn execute(
     config.retry_config = Arc::new(NeverRetry::default());
     config.reinit_on_expired_session = false;
     config.allow_stateless = true;
-    config.channel_buffer_capacity = 2;
+    config.channel_buffer_capacity = WORKER_CHANNEL_CAPACITY;
     config.max_sse_event_size = MESSAGE_MAX;
     config.max_json_response_size = MESSAGE_MAX;
     config.max_error_response_size = DIAGNOSTICS_MAX;
@@ -463,7 +593,7 @@ pub(super) async fn execute(
         .ok_or(McpFailure::NotApproved)??;
     let transport = StreamableHttpClientTransport::with_client(exchange, config);
     let (to_worker, requests) = mpsc::channel(2);
-    let (to_service, responses) = mpsc::channel(2);
+    let (to_service, responses) = mpsc::channel(1);
     #[cfg(feature = "test-support")]
     let probe = fixture.and_then(|fixture| fixture.probe);
     let owner = tokio::spawn(supervise(
@@ -474,23 +604,34 @@ pub(super) async fn execute(
         delegates,
         #[cfg(feature = "test-support")]
         probe.clone(),
+        #[cfg(feature = "test-support")]
+        Arc::clone(&decision),
     ));
 
     let mut service = None;
-    let result = tokio::select! {
+    let candidate = tokio::select! {
         biased;
         why = call.interrupted() => Err(why),
-        why = observed.wait_for(Option::is_some) => Err(why.ok().and_then(|why| *why).unwrap_or(McpFailure::Failed)),
+        why = decision.failure() => Err(why),
         result = async {
-            let running = serve_client_with_ct((), Proxy { to_worker, responses }, Default::default())
+            let running = serve_client_with_ct((), Proxy {
+                to_worker, responses,
+                #[cfg(feature = "test-support")]
+                delivery_pause: decision.probe.as_ref().map(|probe| probe.delivery.clone()),
+                #[cfg(feature = "test-support")]
+                init_delivered: false,
+            }, Default::default())
                 .await.map_err(|_| McpFailure::Failed)?;
             let peer = running.peer().clone();
             service = Some(running);
             project(peer.call_tool(params).await.map_err(|_| McpFailure::Failed)?)
-        } => call.check().and(result),
+        } => result,
     };
-    // Only the owner of a successful, still authorized call can opt in to a DELETE.
-    state.lock().unwrap().normal_close = result.is_ok();
+    #[cfg(feature = "test-support")]
+    if let Some(probe) = &decision.probe {
+        probe.resolution.reach().await;
+    }
+    let result = decision.resolve(&call, candidate);
     stop.cancel();
     let _ = owner.await;
     if let Some(mut service) = service {
@@ -506,6 +647,10 @@ pub(super) async fn execute(
 struct Proxy {
     to_worker: mpsc::Sender<SendMessage>,
     responses: mpsc::Receiver<ServerJsonRpcMessage>,
+    #[cfg(feature = "test-support")]
+    delivery_pause: Option<watch::Receiver<()>>,
+    #[cfg(feature = "test-support")]
+    init_delivered: bool,
 }
 
 type SendMessage = (ClientJsonRpcMessage, oneshot::Sender<io::Result<()>>);
@@ -519,6 +664,20 @@ impl Transport<RoleClient> for Proxy {
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
         let to_worker = self.to_worker.clone();
         async move {
+            let allowed = match &message {
+                ClientJsonRpcMessage::Request(request) => matches!(
+                    request.request,
+                    ClientRequest::InitializeRequest(_) | ClientRequest::CallToolRequest(_)
+                ),
+                ClientJsonRpcMessage::Notification(note) => matches!(
+                    note.notification,
+                    ClientNotification::InitializedNotification(_)
+                ),
+                _ => false,
+            };
+            if !allowed {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             let (sent, reply) = oneshot::channel();
             to_worker
                 .send((message, sent))
@@ -529,7 +688,19 @@ impl Transport<RoleClient> for Proxy {
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
-        self.responses.recv().await
+        #[cfg(feature = "test-support")]
+        if self.init_delivered {
+            if let Some(pause) = self.delivery_pause.as_mut() {
+                let _ = pause.changed().await;
+            }
+            self.delivery_pause = None;
+        }
+        let reply = self.responses.recv().await?;
+        #[cfg(feature = "test-support")]
+        {
+            self.init_delivered = true;
+        }
+        Some(reply)
     }
 
     async fn close(&mut self) -> io::Result<()> {
@@ -545,6 +716,7 @@ async fn supervise(
     stop: McpCancel,
     mut delegates: watch::Receiver<()>,
     #[cfg(feature = "test-support")] probe: Option<Arc<JoinProbe>>,
+    #[cfg(feature = "test-support")] decision: Arc<Decision>,
 ) {
     let mut sends = futures::stream::FuturesUnordered::new();
     loop {
@@ -562,9 +734,18 @@ async fn supervise(
             response = worker.receive() => {
                 let Some(response) = response else { break };
                 if matches!(response, ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)) {
+                    #[cfg(feature = "test-support")]
+                    let tool_reply = decision.probe.is_some()
+                        && decision.state.lock().unwrap().tool_id.as_ref().is_some_and(|id| is_reply(&response, id));
                     tokio::select! {
                         _ = stop.cancelled() => break,
                         r = responses.send(response) => if r.is_err() { break; },
+                    }
+                    #[cfg(feature = "test-support")]
+                    if tool_reply && responses.capacity() == 0 {
+                        if let Some(probe) = &decision.probe {
+                            probe.buffered.send_replace(true);
+                        }
                     }
                 }
             }
@@ -580,7 +761,14 @@ async fn supervise(
     if let Some(probe) = &probe {
         probe.before_close.reach().await;
     }
-    let _ = worker.close().await;
+    // The pin's two startup receives also await their channel without selecting
+    // on close. Wake either receive with a local notification: stop is already
+    // set, so the delegate refuses it before any HTTP dispatch. The send future
+    // is owned and does not borrow worker while close joins it.
+    let wake = worker.send(ClientJsonRpcMessage::notification(
+        ClientNotification::InitializedNotification(InitializedNotification::default()),
+    ));
+    let _ = tokio::join!(worker.close(), wake);
     drop(worker);
     // The pinned worker aborts its SSE tasks instead of joining them. Wait for those
     // tasks to drop the delegate and its credentials as well as for the worker itself.
@@ -597,6 +785,7 @@ pub struct HttpsFixture {
     uri: Arc<str>,
     ca: reqwest::Certificate,
     probe: Option<Arc<JoinProbe>>,
+    exchange: Option<Arc<ExchangeProbe>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -617,6 +806,7 @@ impl HttpsFixture {
             uri: Arc::from(uri),
             ca,
             probe: None,
+            exchange: None,
         })
     }
 
@@ -635,6 +825,53 @@ impl HttpsFixture {
             done,
         }
     }
+
+    pub fn observe_exchange(&mut self) -> HttpsExchangeObservation {
+        let (delivery_release, delivery) = watch::channel(());
+        let (resolution, resolving) = Barrier::pair();
+        let (buffered, proxy_full) = watch::channel(false);
+        let (get_candidate, matching_get) = watch::channel(false);
+        let (headers, refused_headers) = watch::channel(false);
+        self.exchange = Some(Arc::new(ExchangeProbe {
+            delivery,
+            resolution,
+            buffered,
+            get_candidate,
+            headers,
+        }));
+        HttpsExchangeObservation {
+            delivery_release: Some(delivery_release),
+            resolving,
+            proxy_full,
+            matching_get,
+            refused_headers,
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub struct HttpsExchangeObservation {
+    delivery_release: Option<watch::Sender<()>>,
+    pub resolving: HttpsCheckpoint,
+    pub proxy_full: watch::Receiver<bool>,
+    pub matching_get: watch::Receiver<bool>,
+    pub refused_headers: watch::Receiver<bool>,
+}
+
+#[cfg(feature = "test-support")]
+impl HttpsExchangeObservation {
+    pub fn allow_delivery(&mut self) {
+        self.delivery_release.take();
+    }
+}
+
+#[cfg(feature = "test-support")]
+struct ExchangeProbe {
+    delivery: watch::Receiver<()>,
+    resolution: Barrier,
+    buffered: watch::Sender<bool>,
+    get_candidate: watch::Sender<bool>,
+    headers: watch::Sender<bool>,
 }
 
 #[cfg(feature = "test-support")]

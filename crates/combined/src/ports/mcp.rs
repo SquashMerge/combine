@@ -138,6 +138,10 @@ impl McpArguments {
     pub fn into_object(self) -> Map<String, Value> {
         self.object
     }
+
+    pub(crate) fn object(&self) -> &Map<String, Value> {
+        &self.object
+    }
 }
 
 fn canonical_object(

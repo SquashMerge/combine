@@ -12,8 +12,8 @@ use tokio::sync::watch;
 use super::{mcp_http, mcp_stdio};
 use crate::model::McpLaunch;
 use crate::ports::{
-    ApprovedMcp, McpArguments, McpCancel, McpCancelSender, McpExecution, McpFailure,
-    McpProcessSpawner, McpResult, McpRunner, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
+    ApprovedMcp, McpCancel, McpCancelSender, McpExecution, McpFailure, McpProcessSpawner,
+    McpResult, McpRunner, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
 };
 
 pub(super) const MESSAGE_MAX: usize = 1_048_576;
@@ -40,6 +40,11 @@ impl ManagedMcpRunner {
     pub fn with_https_fixture(mut self, fixture: mcp_http::HttpsFixture) -> Self {
         self.fixture = Some(fixture);
         self
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn observe_stdio_queue(&self) -> watch::Receiver<u64> {
+        self.stdio.observe_queue()
     }
 }
 
@@ -187,14 +192,10 @@ impl Call {
         }
     }
 
-    pub fn params(&mut self) -> CallToolRequestParams {
-        let args = std::mem::replace(
-            &mut self.execution.arguments,
-            McpArguments::new(json!({})).expect("empty arguments"),
-        );
+    pub fn params(&self) -> CallToolRequestParams {
         let mut params =
             CallToolRequestParams::new(self.execution.approved.tool().tool().to_owned());
-        params.arguments = Some(args.into_object());
+        params.arguments = Some(self.execution.arguments.object().clone());
         params
     }
 }
