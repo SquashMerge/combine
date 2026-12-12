@@ -148,3 +148,13 @@
   overflow-wrap: anywhere;
   pointer-events: none;
 }
+
+.combine-view__load-more {
+  align-self: flex-start;
+  margin-block-start: 0.5rem;
+  padding: 3px 10px;
+  border: 1px solid var(--control-border);
+  background: var(--raised);
+  color: var(--text);
+  font-family: var(--font-ui);
+}

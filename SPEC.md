@@ -8,7 +8,7 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 
 **Changes from rev 109 (#230: paging on the wire and in the app):**
 
-- **Why.** Rev 107's P1 kept later pages in the daemon, but no client could ask for one or draw it.
+- **Why.** Rev 108's P1 kept later pages in the daemon, but no client could ask for one or draw it.
 - **Two new frames, protocol 20.** `request_page { request, space, panel, cursor }` asks for the page after the one a client last drew, and one correlated `page_requested` answers it: at once for a refusal, and at the first flush after the page run ends or is overtaken for the rest. Both join protocol 20 under Rule R; the version stays 20 and no `ErrorCode` is added (Version 20 messages, Paging).
 - **`later_pages`.** A plugin entry's `announcement` lists the target's kept later pages as `later_pages`, at most 64, oldest first, absent when empty. A later page is pulled with the unchanged `get_panel_result`, and an evicted page stays listed and answers `result_gone`.
 - **The client.** The app asks for the next page with Load more and merges a list by `paging.key`: a record whose key is already held replaces it in place, at its first position. The selection is kept by key across Load more and a refresh, and "Showing the first N records." counts the assembled records. A table's note says "Filters and sort apply to the loaded rows only." (Paging; Data panels in the app, Notices).
