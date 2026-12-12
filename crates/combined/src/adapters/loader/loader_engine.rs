@@ -13,11 +13,12 @@ use async_trait::async_trait;
 use tokio::sync::oneshot;
 
 use super::diagram_check::{ENGINE_STACK_BYTES, TIME_LIMIT};
-use super::loader_isolate::{self, StartHook, WorkerOutput, WorkerRequest};
+use super::loader_isolate::{self, StartHook, WorkerOutput, WorkerRequest, WorkerRun};
 use crate::model::{cut_json, SpaceId};
 use crate::ports::{
     CliSources, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput,
-    LoaderRequest, LoaderRun, NoCliSources, RunErrorCode, RunFence, SourceCatalog, Trace,
+    LoaderRequest, LoaderRun, LoaderView, NoCliSources, RunErrorCode, RunFence,
+    ScheduledLoaderRequest, ScheduledLoaderRun, ScheduledViewOutcome, SourceCatalog, Trace,
     WallClock, ENGINE_CONCURRENCY, LINES_PLACES, LINES_TIME_LIMIT_MS, LINES_WORKERS,
     LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
 };
@@ -177,13 +178,14 @@ pub(super) struct Job {
     pub(super) request: LoaderRequest,
     /// The space the run's CLI sources run in.
     pub(super) space: Option<SpaceId>,
-    pub(super) reply: oneshot::Sender<Result<LoaderRun, LoaderEngineError>>,
+    pub(super) reply: oneshot::Sender<Result<ScheduledLoaderRun, LoaderEngineError>>,
     pub(super) ticket: Ticket,
     /// A scheduled run's fence: once cancelled, the run is answered `Cancelled` instead of
     /// being started.
     pub(super) fence: Option<RunFence>,
     /// The JSON text of the lines an `onLines` run maps; `None` for a `load` run.
     pub(super) lines: Option<String>,
+    pub(super) view: Option<LoaderView>,
 }
 
 impl Job {
@@ -288,7 +290,7 @@ impl QuickJsLoaderEngine {
                 std::thread::Builder::new()
                     .name(name.into())
                     .spawn(move || {
-                        supervise(shape, &served, &workers_events, &inbox, wall.as_ref(), hook);
+                        supervise(shape, &served, &workers_events, &inbox, &wall, hook);
                     })
                     .err()
                     .map(|error| format!("cannot start the loader thread: {error}"))
@@ -355,7 +357,8 @@ impl QuickJsLoaderEngine {
         request: LoaderRequest,
         fence: Option<RunFence>,
         lines: Option<String>,
-    ) -> Result<LoaderRun, LoaderEngineError> {
+        view: Option<LoaderView>,
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
         if let Some(reason) = &self.refused {
             return Err(LoaderEngineError::Unavailable(reason.clone()));
         }
@@ -369,6 +372,7 @@ impl QuickJsLoaderEngine {
                 ticket,
                 fence,
                 lines,
+                view,
             }))
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
@@ -378,8 +382,9 @@ impl QuickJsLoaderEngine {
 #[async_trait]
 impl LoaderEngine for QuickJsLoaderEngine {
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::RunLoader, None, request, None, None)
+        self.submit(Admission::RunLoader, None, request, None, None, None)
             .await
+            .map(ScheduledLoaderRun::into_run)
     }
 
     async fn run_in(
@@ -387,22 +392,24 @@ impl LoaderEngine for QuickJsLoaderEngine {
         space: SpaceId,
         request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::RunLoader, Some(space), request, None, None)
+        self.submit(Admission::RunLoader, Some(space), request, None, None, None)
             .await
+            .map(ScheduledLoaderRun::into_run)
     }
 
     async fn run_scheduled(
         &self,
         space: SpaceId,
-        request: LoaderRequest,
+        request: ScheduledLoaderRequest,
         fence: RunFence,
-    ) -> Result<LoaderRun, LoaderEngineError> {
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
         self.submit(
             Admission::Scheduled,
             Some(space),
-            request,
+            request.loader,
             Some(fence),
             None,
+            request.view,
         )
         .await
     }
@@ -422,8 +429,9 @@ impl LoaderEngine for QuickJsLoaderEngine {
             may_stream: false,
             ..request
         };
-        self.submit(Admission::Lines, None, request, None, Some(lines))
+        self.submit(Admission::Lines, None, request, None, Some(lines), None)
             .await
+            .map(ScheduledLoaderRun::into_run)
     }
 
     /// Maps `lines` through the loader's `onLines` export for `run_loader`: on `run_loader`'s
@@ -442,8 +450,9 @@ impl LoaderEngine for QuickJsLoaderEngine {
             may_stream: false,
             ..request
         };
-        self.submit(Admission::RunLoader, None, request, None, Some(lines))
+        self.submit(Admission::RunLoader, None, request, None, Some(lines), None)
             .await
+            .map(ScheduledLoaderRun::into_run)
     }
 
     fn list_sources(&self) -> SourceCatalog {
@@ -480,6 +489,7 @@ fn spawn_worker(
     name: String,
     limits: LoaderLimits,
     sources: Arc<dyn CliSources>,
+    wall: Arc<dyn WallClock>,
     events: &mpsc::Sender<Event>,
     hook: Option<StartHook>,
 ) -> Result<Worker, String> {
@@ -496,9 +506,14 @@ fn spawn_worker(
         .stack_size(ENGINE_STACK_BYTES)
         .spawn(move || {
             let _marker = marker;
-            loader_isolate::work(limits, &sources, &inbox, hook.as_ref(), |output| {
-                answers.send(Event::Done { worker: id, output }).is_ok()
-            });
+            loader_isolate::work(
+                limits,
+                &sources,
+                wall.as_ref(),
+                &inbox,
+                hook.as_ref(),
+                |output| answers.send(Event::Done { worker: id, output }).is_ok(),
+            );
         })
         .map_err(|error| format!("cannot start a loader worker: {error}"))?;
     Ok(Worker {
@@ -515,23 +530,31 @@ struct Running {
     limits: LoaderLimits,
     /// When the run is given up, or `None` if that instant can't be represented.
     due: Option<Instant>,
-    reply: oneshot::Sender<Result<LoaderRun, LoaderEngineError>>,
+    reply: oneshot::Sender<Result<ScheduledLoaderRun, LoaderEngineError>>,
     ticket: Ticket,
 }
 
 /// Answers a run: a job's ticket is dropped before its reply is sent, so a caller that hears
 /// back finds its place free.
 fn answer(
-    reply: oneshot::Sender<Result<LoaderRun, LoaderEngineError>>,
+    reply: oneshot::Sender<Result<ScheduledLoaderRun, LoaderEngineError>>,
     ticket: Ticket,
     output: WorkerOutput,
     wall: &dyn WallClock,
 ) {
-    let run = output.map(|(output, trace, stream)| LoaderRun {
-        output,
-        trace,
-        finished_ms: wall.now_unix_ms(),
-        stream,
+    let run = output.map(|run| {
+        let (finished_ms, view) = run
+            .scheduled
+            .unwrap_or_else(|| (wall.now_unix_ms(), ScheduledViewOutcome::Unchecked));
+        ScheduledLoaderRun::new(
+            LoaderRun {
+                output: run.output,
+                trace: run.trace,
+                finished_ms,
+                stream: run.stream,
+            },
+            view,
+        )
     });
     drop(ticket);
     let _ = reply.send(run);
@@ -543,7 +566,7 @@ struct Supervisor<'a> {
     limits: LoaderLimits,
     sources: &'a Arc<dyn CliSources>,
     events: &'a mpsc::Sender<Event>,
-    wall: &'a dyn WallClock,
+    wall: &'a Arc<dyn WallClock>,
     /// The one FIFO, for `run_loader` and scheduled runs alike.
     waiting: VecDeque<Job>,
     idle: Vec<Worker>,
@@ -568,14 +591,14 @@ impl Supervisor<'_> {
                         ..
                     } = self.running.swap_remove(at);
                     self.idle.push(worker);
-                    answer(reply, ticket, output, self.wall);
+                    answer(reply, ticket, output, self.wall.as_ref());
                 }
             }
             Event::Ended { worker } => {
                 self.idle.retain(|idle| idle.id != worker);
                 if let Some(at) = self.running.iter().position(|run| run.worker.id == worker) {
                     let run = self.running.swap_remove(at);
-                    answer(run.reply, run.ticket, Err(stopped()), self.wall);
+                    answer(run.reply, run.ticket, Err(stopped()), self.wall.as_ref());
                 }
             }
             Event::Stop => return false,
@@ -599,12 +622,13 @@ impl Supervisor<'_> {
                 } = self.running.swap_remove(at);
                 self.given_up.push(Arc::clone(&worker.ended));
                 drop(worker);
-                let abandoned = (
-                    failed(RunErrorCode::TimeLimit, abandoned_summary(&limits), None),
-                    Trace::new(),
-                    None,
-                );
-                answer(reply, ticket, Ok(abandoned), self.wall);
+                let abandoned = WorkerRun {
+                    output: failed(RunErrorCode::TimeLimit, abandoned_summary(&limits), None),
+                    trace: Trace::new(),
+                    stream: None,
+                    scheduled: None,
+                };
+                answer(reply, ticket, Ok(abandoned), self.wall.as_ref());
             } else {
                 at += 1;
             }
@@ -626,7 +650,7 @@ impl Supervisor<'_> {
                 job.reply,
                 job.ticket,
                 Err(LoaderEngineError::Cancelled),
-                self.wall,
+                self.wall.as_ref(),
             );
         }
     }
@@ -642,7 +666,7 @@ impl Supervisor<'_> {
                     job.reply,
                     job.ticket,
                     Err(LoaderEngineError::Cancelled),
-                    self.wall,
+                    self.wall.as_ref(),
                 );
                 continue;
             }
@@ -664,19 +688,20 @@ impl Supervisor<'_> {
                     name,
                     self.limits,
                     Arc::clone(self.sources),
+                    Arc::clone(self.wall),
                     self.events,
                     self.hook.clone(),
                 ) {
                     Ok(worker) => worker,
                     Err(reason) => {
                         let error = LoaderEngineError::Unavailable(reason);
-                        answer(job.reply, job.ticket, Err(error), self.wall);
+                        answer(job.reply, job.ticket, Err(error), self.wall.as_ref());
                         continue;
                     }
                 }
             } else if live == 0 {
                 let error = LoaderEngineError::Unavailable(stuck(&self.shape));
-                answer(job.reply, job.ticket, Err(error), self.wall);
+                answer(job.reply, job.ticket, Err(error), self.wall.as_ref());
                 continue;
             } else {
                 self.waiting.push_front(job);
@@ -689,6 +714,7 @@ impl Supervisor<'_> {
                 ticket,
                 fence,
                 lines,
+                view,
             } = job;
             let limits = self.limits.for_run(lines.is_some());
             if worker
@@ -698,10 +724,11 @@ impl Supervisor<'_> {
                     space,
                     fence,
                     lines,
+                    view,
                 })
                 .is_err()
             {
-                answer(reply, ticket, Err(stopped()), self.wall);
+                answer(reply, ticket, Err(stopped()), self.wall.as_ref());
                 continue;
             }
             let wait = limits.time_limit.saturating_add(limits.grace);
@@ -730,7 +757,7 @@ fn supervise(
     sources: &Arc<dyn CliSources>,
     events: &mpsc::Sender<Event>,
     inbox: &Receiver<Event>,
-    wall: &dyn WallClock,
+    wall: &Arc<dyn WallClock>,
     hook: Option<StartHook>,
 ) {
     let mut supervisor = Supervisor {
@@ -827,7 +854,11 @@ pub(super) enum Ending {
     Discard,
 }
 
-fn failed(code: RunErrorCode, summary: String, loader_message: Option<String>) -> LoaderOutput {
+pub(super) fn failed(
+    code: RunErrorCode,
+    summary: String,
+    loader_message: Option<String>,
+) -> LoaderOutput {
     LoaderOutput::Failed(LoaderFailure {
         code,
         summary,
@@ -864,10 +895,17 @@ fn threw_summary(stage: Stage) -> &'static str {
     }
 }
 
-fn time_limit_summary(limits: &LoaderLimits) -> String {
+pub(super) fn time_limit_summary(limits: &LoaderLimits) -> String {
     format!(
         "the loader ran past the time limit ({:?}) and was stopped",
         limits.time_limit
+    )
+}
+
+pub(super) fn memory_limit_summary(limits: &LoaderLimits) -> String {
+    format!(
+        "the loader needed more than the {}-byte memory limit and was stopped",
+        limits.memory_limit
     )
 }
 
@@ -902,12 +940,12 @@ pub(super) fn classify(
         _ => false,
     };
     if out_of_memory {
-        let summary = format!(
-            "the loader needed more than the {}-byte memory limit and was stopped",
-            limits.memory_limit
-        );
         return (
-            failed(RunErrorCode::MemoryLimit, summary, None),
+            failed(
+                RunErrorCode::MemoryLimit,
+                memory_limit_summary(limits),
+                None,
+            ),
             Ending::Discard,
         );
     }
@@ -986,10 +1024,10 @@ mod tests {
     use futures::executor::block_on;
     use futures::FutureExt;
 
-    use super::super::loader_isolate::native_stall;
+    use super::super::loader_isolate::{native_stall, AFTER_RESULT_CHECK};
     use super::super::serial;
     use super::*;
-    use crate::ports::LoaderEvents;
+    use crate::ports::{LoaderEvents, LoaderPreflight, LoaderViewVerdict, RecordSchema};
 
     /// The loader `export default async function load(ctx) { <body> }`.
     fn loader(body: &str) -> LoaderRequest {
@@ -1008,6 +1046,97 @@ mod tests {
     const ABANDONED: &str =
         "the loader ran past the time limit (200ms) in native code that can't be interrupted; \
          its run was abandoned and may still be running until that code returns";
+
+    #[test]
+    fn v2_watchdog_discards_receipt() {
+        let limits = LoaderLimits {
+            time_limit: Duration::from_millis(500),
+            grace: Duration::from_millis(50),
+            ..limits()
+        };
+        let engine = QuickJsLoaderEngine::start(limits, Arc::new(Clock));
+        let space = SpaceId("/work".into());
+        let load = LoaderRequest {
+            record_schema: Some(RecordSchema::Registry("combine/log@1".into())),
+            ..loader("return [];")
+        };
+        for hold_check in [false, true] {
+            let (entered, at_gate) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let (done, finished) = mpsc::channel();
+            let prepared = Arc::new(AtomicBool::new(false));
+            let (view, key) = LoaderView::new("{}".into(), 0, {
+                let prepared = Arc::clone(&prepared);
+                move |_| {
+                    let hold = move || {
+                        entered.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(5)).unwrap();
+                    };
+                    if hold_check {
+                        prepared.store(true, Ordering::SeqCst);
+                        AFTER_RESULT_CHECK.set(Some(Box::new(move || {
+                            hold();
+                            done.send(()).unwrap();
+                        })));
+                        LoaderPreflight::BareArray
+                    } else {
+                        hold();
+                        prepared.store(true, Ordering::SeqCst);
+                        done.send(()).unwrap();
+                        LoaderPreflight::Refused
+                    }
+                }
+            });
+            let mut run = Box::pin(engine.run_scheduled(
+                space.clone(),
+                ScheduledLoaderRequest {
+                    loader: load.clone(),
+                    view: Some(view),
+                },
+                RunFence::new(),
+            ));
+            assert!(run.as_mut().now_or_never().is_none());
+            at_gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (run, outcome) = block_on(run).unwrap().into_parts();
+            assert_eq!(
+                failure(run.output),
+                LoaderFailure {
+                    code: RunErrorCode::TimeLimit,
+                    summary: abandoned_summary(&limits),
+                    loader_message: None,
+                }
+            );
+            assert_eq!(prepared.load(Ordering::SeqCst), hold_check);
+            release.send(()).unwrap();
+            finished.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(prepared.load(Ordering::SeqCst));
+            assert_eq!(
+                outcome,
+                ScheduledViewOutcome::Unchecked,
+                "the slot cannot authorize the watchdog reply"
+            );
+
+            let (view, next_key) = LoaderView::new("{}".into(), 0, |_| LoaderPreflight::BareArray);
+            let next = block_on(engine.run_scheduled(
+                space.clone(),
+                ScheduledLoaderRequest {
+                    loader: load.clone(),
+                    view: Some(view),
+                },
+                RunFence::new(),
+            ))
+            .unwrap();
+            let (run, ScheduledViewOutcome::Checked(receipt)) = next.into_parts() else {
+                panic!("the replacement worker did not return a receipt");
+            };
+            assert_eq!(run.output, LoaderOutput::Returned("[]".into()));
+            assert_eq!(
+                receipt.verdict_for(&next_key),
+                Some(LoaderViewVerdict::Passed)
+            );
+            assert_eq!(receipt.verdict_for(&key), None);
+        }
+    }
 
     /// A run stuck in native code the deadline can't interrupt is answered `time_limit` after
     /// the grace, the run queued behind it is served by a fresh worker, and the stuck worker's
@@ -1069,7 +1198,7 @@ mod tests {
         let run = {
             let (engine, space, fence) = (Arc::clone(&engine), space.clone(), fence.clone());
             std::thread::spawn(move || {
-                block_on(engine.run_scheduled(space, loader("return [1];"), fence))
+                block_on(engine.run_scheduled(space, loader("return [1];").into(), fence))
             })
         };
         arrived
@@ -1084,19 +1213,22 @@ mod tests {
         // From here the hook no longer waits. Every scheduled place is free again.
         drop(go);
         let again: Vec<_> = (0..ENGINE_CONCURRENCY)
-            .map(|_| engine.run_scheduled(space.clone(), loader("return [2];"), RunFence::new()))
+            .map(|_| {
+                engine.run_scheduled(space.clone(), loader("return [2];").into(), RunFence::new())
+            })
             .collect();
         for answer in block_on(futures::future::join_all(again)) {
             assert_eq!(
-                answer.expect("a run").output,
+                answer.expect("a run").into_run().output,
                 LoaderOutput::Returned("[2]".to_owned())
             );
         }
         // A cancel after the worker claimed the run changes nothing.
         let late = RunFence::new();
-        let answer = block_on(engine.run_scheduled(space, loader("return [3];"), late.clone()));
+        let answer =
+            block_on(engine.run_scheduled(space, loader("return [3];").into(), late.clone()));
         assert_eq!(
-            answer.expect("a run").output,
+            answer.expect("a run").into_run().output,
             LoaderOutput::Returned("[3]".to_owned())
         );
         assert!(!late.cancel());

@@ -21,14 +21,18 @@ use rquickjs::{
 use super::combine_loader::{COMBINE_LOADER_NAME, COMBINE_LOADER_SOURCE};
 use super::engine::{JS_STACK_LIMIT, OOM_MARGIN};
 use super::host_validator::HostValidator;
-use super::loader_engine::{classify, Caught, Ending, LoaderLimits, Raw, Settled, Stage};
-use crate::core::{on_answer, select_recent, OnAnswer};
-use crate::model::SpaceId;
+use super::loader_engine::{
+    classify, failed, memory_limit_summary, time_limit_summary, Caught, Ending, LoaderLimits, Raw,
+    Settled, Stage,
+};
+use crate::core::{on_answer, select_recent, OnAnswer, PANEL_ERROR_TEXT_MAX, POINTER_MAX_BYTES};
+use crate::model::{cut_json, json_len, SpaceId};
 use crate::ports::{
     CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError,
-    LoaderEvents, LoaderOutput, LoaderRequest, RunFence, StreamRefusal, StreamRequest, StreamSpec,
-    Trace, TraceEntry, TraceKind, TraceOutcome, ViewCheck, ViewCheckError, ViewDiagnostic,
-    RUN_MARGIN_MS,
+    LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
+    LoaderViewReceipt, LoaderViewVerdict, RunErrorCode, RunFence, ScheduledViewOutcome,
+    StreamRefusal, StreamRequest, StreamSpec, Trace, TraceEntry, TraceKind, TraceOutcome,
+    ViewCheck, ViewCheckError, ViewDiagnostic, WallClock, RUN_MARGIN_MS,
 };
 
 const BINDER_SOURCE: &str = include_str!("vendor/binder.js");
@@ -193,6 +197,84 @@ fn checker_fault(ctx: Option<&Ctx<'_>>, error: Error) -> ViewCheckError {
     } else {
         ViewCheckError::Unavailable
     }
+}
+
+fn malformed_verdict() -> Error {
+    Error::new_from_js("checker reply", "View verdict")
+}
+
+/// Binds the original admitted records and checks the bound inputs without exporting the tree.
+fn check_result_view<'js>(
+    ctx: &Ctx<'js>,
+    binder: &Object<'js>,
+    view_json: &str,
+    text: &str,
+    shape: LoaderPreflight,
+    now_ms: u64,
+) -> rquickjs::Result<Option<String>> {
+    let original = ctx.json_parse(text)?;
+    let records: Array = match shape {
+        LoaderPreflight::BareArray => original.get()?,
+        LoaderPreflight::EnvelopeRecords => original
+            .as_object()
+            .ok_or_else(malformed_verdict)?
+            .get("records")?,
+        LoaderPreflight::Refused => return Err(malformed_verdict()),
+    };
+    let inputs = Object::new(ctx.clone())?;
+    inputs.set("now_ms", now_ms as f64)?;
+    inputs.set("zone", 0)?;
+    let bind: Function = binder.get("bindView")?;
+    let reply: Object = bind.call((ctx.json_parse(view_json)?, records, inputs))?;
+    if !reply.get::<_, bool>("ok")? {
+        let errors: Array = reply.get("errors")?;
+        if errors.len() != 1 {
+            return Err(malformed_verdict());
+        }
+        let error: Object = errors.get(0)?;
+        if error.get::<_, String>("at")? != "result" {
+            return Err(malformed_verdict());
+        }
+        return view_summary("step 2: the result", " ", &error).map(Some);
+    }
+    let tree: Value = reply.get("tree")?;
+    if !(tree.is_null() || tree.is_object()) {
+        return Err(malformed_verdict());
+    }
+    let check: Function = binder.get("validateBoundInputs")?;
+    let error: Value = check.call((tree,))?;
+    if error.is_null() {
+        return Ok(None);
+    }
+    let error = error.as_object().ok_or_else(malformed_verdict)?;
+    view_summary("step 3: the bound view", ": ", error).map(Some)
+}
+
+fn view_summary(prefix: &str, separator: &str, error: &Object<'_>) -> rquickjs::Result<String> {
+    let pointer: String = error.get("pointer")?;
+    let message: String = error.get("message")?;
+    if !pointer.is_empty() && !pointer.starts_with('/') {
+        return Err(malformed_verdict());
+    }
+    let mut summary = prefix.to_owned();
+    let room = PANEL_ERROR_TEXT_MAX.saturating_sub(prefix.len() + " at ".len() + separator.len());
+    let cap = POINTER_MAX_BYTES.min(room.saturating_sub(json_len(&message)));
+    let mut used = 0;
+    let mut end = 0;
+    for segment in pointer.split('/').skip(1) {
+        used += 1 + json_len(segment);
+        if used > cap {
+            break;
+        }
+        end += 1 + segment.len();
+    }
+    if end > 0 {
+        summary.push_str(" at ");
+        summary.push_str(&pointer[..end]);
+    }
+    summary.push_str(separator);
+    summary.push_str(&message);
+    Ok(cut_json(&summary, PANEL_ERROR_TEXT_MAX))
 }
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
@@ -403,6 +485,8 @@ pub(super) struct IsolateState {
     runtime: Option<LoaderRuntime>,
     last_build_error: Option<String>,
     builds: u64,
+    #[cfg(test)]
+    leave_job_pending: bool,
 }
 
 /// One run as the worker receives it: the loader and the space its CLI sources run in.
@@ -413,14 +497,22 @@ pub(super) struct WorkerRequest {
     pub(super) fence: Option<RunFence>,
     /// The JSON text of the lines an `onLines` run maps; `None` for a `load` run.
     pub(super) lines: Option<String>,
+    pub(super) view: Option<LoaderView>,
 }
 
 /// Called on a worker between receiving a run and deciding to start it; tests pause there.
 pub(super) type StartHook = Arc<dyn Fn() + Send + Sync>;
 
-/// What a worker answers: the run's output, the calls it made and the stream it asked for.
-pub(super) type WorkerOutput =
-    Result<(LoaderOutput, Trace, Option<StreamRequest>), LoaderEngineError>;
+/// The supervisor samples the wall clock unless the worker already sampled it at terminal
+/// output for a scheduled preflight.
+pub(super) struct WorkerRun {
+    pub(super) output: LoaderOutput,
+    pub(super) trace: Trace,
+    pub(super) stream: Option<StreamRequest>,
+    pub(super) scheduled: Option<(u64, ScheduledViewOutcome)>,
+}
+
+pub(super) type WorkerOutput = Result<WorkerRun, LoaderEngineError>;
 
 /// Runs on a loader worker thread with a runtime of its own: passes the output of each request
 /// in `requests` to `answer`, in order, until the channel closes or `answer` returns false. A
@@ -429,6 +521,7 @@ pub(super) type WorkerOutput =
 pub(super) fn work(
     limits: LoaderLimits,
     sources: &Arc<dyn CliSources>,
+    wall: &dyn WallClock,
     requests: &Receiver<WorkerRequest>,
     hook: Option<&StartHook>,
     mut answer: impl FnMut(WorkerOutput) -> bool,
@@ -439,6 +532,7 @@ pub(super) fn work(
         space,
         fence,
         lines,
+        view,
     }) = requests.recv()
     {
         if let Some(hook) = hook {
@@ -449,7 +543,13 @@ pub(super) fn work(
         let output = if fence.as_ref().is_some_and(|fence| !fence.claim_start()) {
             Err(LoaderEngineError::Cancelled)
         } else {
-            state.run_streaming(&request, sources, space, lines.as_deref())
+            state.run_worker(
+                &request,
+                sources,
+                space,
+                lines.as_deref(),
+                view.map(|view| (view, wall)),
+            )
         };
         if !answer(output) {
             break;
@@ -1000,6 +1100,8 @@ impl IsolateState {
             runtime: None,
             last_build_error: None,
             builds: 0,
+            #[cfg(test)]
+            leave_job_pending: false,
         }
     }
 
@@ -1033,13 +1135,26 @@ impl IsolateState {
 
     /// [`IsolateState::run`], answering too the stream a `load` run asked for. With `lines`, the
     /// run calls the module's `onLines` on them instead, and may not stream.
-    pub(super) fn run_streaming(
+    #[cfg(test)]
+    fn run_streaming(
         &mut self,
         request: &LoaderRequest,
         sources: &Arc<dyn CliSources>,
         space: Option<SpaceId>,
         lines: Option<&str>,
     ) -> Result<(LoaderOutput, Trace, Option<StreamRequest>), LoaderEngineError> {
+        self.run_worker(request, sources, space, lines, None)
+            .map(|run| (run.output, run.trace, run.stream))
+    }
+
+    fn run_worker(
+        &mut self,
+        request: &LoaderRequest,
+        sources: &Arc<dyn CliSources>,
+        space: Option<SpaceId>,
+        lines: Option<&str>,
+        view: Option<(LoaderView, &dyn WallClock)>,
+    ) -> WorkerOutput {
         let validator = match (&request.record_schema, lines) {
             (Some(schema), None) => Some(Rc::new(
                 HostValidator::new(schema).map_err(LoaderEngineError::Unavailable)?,
@@ -1108,6 +1223,10 @@ impl IsolateState {
             };
             (raw, job_failed)
         });
+        #[cfg(test)]
+        if std::mem::take(&mut self.leave_job_pending) {
+            context.with(|ctx| ctx.eval::<(), _>("queueMicrotask(() => {});").unwrap());
+        }
         let mut record = std::mem::take(&mut *record.borrow_mut());
         if record.refused_not_approved {
             record.trace.note_refused_not_approved();
@@ -1119,19 +1238,19 @@ impl IsolateState {
         }
         // The deadline holds for a run that finished, too: native code that never let the
         // interrupt handler run can return after it, and its result is not taken.
-        let late = u64::try_from(runtime.origin.elapsed().as_nanos()).unwrap_or(u64::MAX) >= due;
-        runtime.deadline.store(0, Ordering::Relaxed);
+        let timed_out = || {
+            runtime.interrupted.load(Ordering::Relaxed)
+                || runtime.origin.elapsed().as_nanos() >= u128::from(due)
+        };
+        let interrupted = timed_out();
+        if view.is_none() {
+            runtime.deadline.store(0, Ordering::Relaxed);
+        }
         let malloc = usize::try_from(runtime.rt.memory_usage().malloc_size).unwrap_or(0);
         let heap_near_limit = malloc + OOM_MARGIN >= self.limits.memory_limit;
-        drop(context);
-        runtime.rt.run_gc();
-        let interrupted = late || runtime.interrupted.load(Ordering::Relaxed);
-        let (mut output, ending) = classify(raw, interrupted, heap_near_limit, &limits);
+        let (mut output, mut ending) = classify(raw, interrupted, heap_near_limit, &limits);
         if let Some(validator) = &validator {
             output = validator.verdict(output);
-        }
-        if ending == Ending::Keep && !job_failed && !runtime.rt.is_job_pending() {
-            self.runtime = Some(runtime);
         }
         let stream = match (&output, record.stream) {
             (LoaderOutput::Failed(_) | LoaderOutput::Refused(_), _) | (_, None) => None,
@@ -1140,8 +1259,114 @@ impl IsolateState {
                 on_lines: record.on_lines,
             }),
         };
-        Ok((output, record.trace, stream))
+        let checked = view.filter(|_| matches!(output, LoaderOutput::Returned(_)));
+        let finished_ms = checked.as_ref().map(|(_, wall)| wall.now_unix_ms());
+        drop(context);
+        runtime.rt.run_gc();
+
+        let mut worker = WorkerRun {
+            output,
+            trace: record.trace,
+            stream,
+            scheduled: None,
+        };
+        if let (Some((view, _)), Some(finished_ms)) = (checked, finished_ms) {
+            let run = LoaderRun {
+                output: worker.output,
+                trace: worker.trace,
+                finished_ms,
+                stream: worker.stream,
+            };
+            let (run, view, view_ending) = if validator.is_some() {
+                finish_view(&runtime.rt, &limits, timed_out, view, run)
+            } else {
+                // A scheduled View needs the host validator's verdict on this exact text.
+                unavailable_view(run)
+            };
+            worker = WorkerRun {
+                output: run.output,
+                trace: run.trace,
+                stream: run.stream,
+                scheduled: Some((finished_ms, view)),
+            };
+            ending = view_ending;
+        }
+        runtime.deadline.store(0, Ordering::Relaxed);
+        if ending == Ending::Keep && !job_failed && !runtime.rt.is_job_pending() {
+            self.runtime = Some(runtime);
+        }
+        Ok(worker)
     }
+}
+
+fn unavailable_view(mut run: LoaderRun) -> (LoaderRun, ScheduledViewOutcome, Ending) {
+    run.stream = None;
+    (run, ScheduledViewOutcome::Unavailable, Ending::Discard)
+}
+
+#[cfg(test)]
+thread_local! {
+    // Tests can hold a native return after conversion, without running any more JS.
+    pub(super) static AFTER_RESULT_CHECK: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+}
+
+fn finish_view(
+    rt: &Runtime,
+    limits: &LoaderLimits,
+    timed_out: impl Fn() -> bool,
+    view: LoaderView,
+    mut run: LoaderRun,
+) -> (LoaderRun, ScheduledViewOutcome, Ending) {
+    let LoaderOutput::Returned(text) = &run.output else {
+        unreachable!("only returned text reaches preflight");
+    };
+    let view_json = Arc::clone(&view.view_json);
+    let now_ms = view.now_ms;
+    let (shape, key) = view.prepare(&run);
+    if shape == LoaderPreflight::Refused {
+        run.stream = None;
+        let receipt = LoaderViewReceipt::new(key, LoaderViewVerdict::PreflightRefused);
+        // There is already a Rust error to report, even when preflight itself finished late.
+        let ending = if timed_out() {
+            Ending::Discard
+        } else {
+            Ending::Keep
+        };
+        return (run, ScheduledViewOutcome::Checked(receipt), ending);
+    }
+    let checked = with_view_checker(rt, limits.memory_limit, timed_out, |ctx, binder| {
+        let result = check_result_view(ctx, binder, &view_json, text, shape, now_ms);
+        #[cfg(test)]
+        AFTER_RESULT_CHECK.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
+        result
+    });
+    let verdict = match checked {
+        Ok(None) => LoaderViewVerdict::Passed,
+        Ok(Some(summary)) => {
+            run.output = failed(RunErrorCode::InvalidOutput, summary, None);
+            run.stream = None;
+            LoaderViewVerdict::ViewRefused
+        }
+        Err(error) => {
+            let (code, summary) = match error {
+                ViewCheckError::TimeLimit => (RunErrorCode::TimeLimit, time_limit_summary(limits)),
+                ViewCheckError::MemoryLimit => {
+                    (RunErrorCode::MemoryLimit, memory_limit_summary(limits))
+                }
+                ViewCheckError::Unavailable => return unavailable_view(run),
+            };
+            run.output = failed(code, summary, None);
+            run.stream = None;
+            return (run, ScheduledViewOutcome::Unchecked, Ending::Discard);
+        }
+    };
+    let receipt = LoaderViewReceipt::new(key, verdict);
+    (run, ScheduledViewOutcome::Checked(receipt), Ending::Keep)
 }
 
 #[cfg(test)]
@@ -1156,7 +1381,7 @@ mod tests {
     use super::super::serial;
     use super::super::LOADER_MEMORY_LIMIT;
     use super::*;
-    use crate::ports::{LoaderFailure, NoCliSources, RecordRefusal, RecordSchema, RunErrorCode};
+    use crate::ports::{LoaderFailure, NoCliSources, RecordRefusal, RecordSchema};
 
     const GOOD: &str = "export default async function load(ctx) { return []; }";
 
@@ -1200,6 +1425,544 @@ mod tests {
         match output {
             LoaderOutput::Returned(text) => text,
             other => panic!("expected a result, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    mod scheduled {
+        use std::sync::Mutex;
+
+        use combine_protocol::HostId;
+
+        use super::*;
+        use crate::core::{
+            EventBus, LastRun, PluginPanelEntry, RecordTypeRegistry, ResultShape, RunOrder,
+            RunOutcome, ScheduledPreparation, Scheduler, SchedulerEffect, SchedulerSettings,
+            RECORD_MAX_BYTES, RESULT_MAX_BYTES, RESULT_MAX_DEPTH, TABLE_RECORDS_MAX,
+        };
+        use crate::model::{Millis, PluginPanelFile, PluginRef, Scope, SpaceFile};
+        use crate::ports::{HostTrust, LoaderViewKey, SourceCatalog, NOT_APPROVED};
+        use crate::testing::FixedHostTrust;
+
+        const FINISH_MS: u64 = 6_100;
+        const DIFF: &str = r#"{"node":"diff","patch":"/x"}"#;
+        const OWN: &str =
+            r#"{"type":"object","required":["x"],"properties":{"x":{"type":"integer"}}}"#;
+
+        struct Clock;
+
+        impl WallClock for Clock {
+            fn now_unix_ms(&self) -> u64 {
+                FINISH_MS
+            }
+        }
+
+        fn dispatch(record: &str, view: &str, paging: &str) -> (Scheduler, RunOrder) {
+            let trust = FixedHostTrust::new();
+            let space = SpaceId("/work".to_owned());
+            trust.install(
+                Scope::Host,
+                &[
+                    ("plugin.json", r#"{"version":1,"name":"check","release":"1.0.0","kinds":["rows"],"panels":{"rows":{"title":"Rows","kind":"check@1/rows","loader":"l.js"}}}"#),
+                    ("l.js", GOOD),
+                    ("kinds/rows.json", &format!(r#"{{"version":1,"title":"Rows","record":{record},"view":{view}{paging}}}"#)),
+                ],
+            );
+            let mut scheduler =
+                Scheduler::new_selection_aware(SchedulerSettings::production(), Default::default());
+            scheduler.trust_changed(trust.current(), Millis(0), FINISH_MS);
+            scheduler.set_panels(
+                &space,
+                vec![PluginPanelEntry {
+                    id: "rows".into(),
+                    revision: 1,
+                    file: PluginPanelFile {
+                        reference: PluginRef::parse("check@1/rows").unwrap(),
+                        params: Default::default(),
+                    },
+                    created_by: None,
+                }],
+                Millis(0),
+                FINISH_MS,
+            );
+            for file in [SpaceFile::Settings, SpaceFile::Lock] {
+                scheduler.apply_space_file(&space, file, Ok(None), Millis(0), FINISH_MS);
+            }
+            let status = scheduler.statuses(&space, Millis(0)).pop().unwrap();
+            let manifest = status.trust.expect("the kind resolved");
+            trust.approve(
+                &manifest.manifest_hash,
+                &space.0,
+                "rows",
+                Default::default(),
+            );
+            scheduler.trust_changed(trust.current(), Millis(0), FINISH_MS);
+            let order = scheduler
+                .drain_effects()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    SchedulerEffect::Run(order) => Some(order),
+                    _ => None,
+                })
+                .expect("dispatch the approved kind");
+            (scheduler, order)
+        }
+
+        fn execute(
+            state: &mut IsolateState,
+            order: &RunOrder,
+            source: &str,
+            view: &str,
+            sources: &Arc<dyn CliSources>,
+        ) -> (WorkerRun, LoaderViewKey, Option<ScheduledPreparation>) {
+            let prepared = Arc::new(Mutex::new(None));
+            let validation = order.s2.validation.clone();
+            let (view, key) = LoaderView::new(Arc::from(view), 0, {
+                let prepared = Arc::clone(&prepared);
+                move |run| {
+                    assert_eq!(run.finished_ms, FINISH_MS);
+                    let verdict = validation.prepare(RecordTypeRegistry::shipped().unwrap(), run);
+                    let shape = match &verdict {
+                        ScheduledPreparation::Refused(_) => LoaderPreflight::Refused,
+                        ScheduledPreparation::Admitted(result) => match result.shape() {
+                            ResultShape::BareArray => LoaderPreflight::BareArray,
+                            ResultShape::EnvelopeRecords => LoaderPreflight::EnvelopeRecords,
+                        },
+                    };
+                    *prepared.lock().unwrap() = Some(verdict);
+                    shape
+                }
+            });
+            let request = LoaderRequest {
+                record_schema: order.record_schema(),
+                page: order.page.clone(),
+                ..request(source)
+            };
+            let reply = state
+                .run_worker(
+                    &request,
+                    sources,
+                    Some(order.space.clone()),
+                    None,
+                    Some((view, &Clock)),
+                )
+                .expect("a worker reply");
+            let prepared = prepared.lock().unwrap().take();
+            (reply, key, prepared)
+        }
+
+        fn verdict(reply: &WorkerRun, key: &LoaderViewKey) -> Option<LoaderViewVerdict> {
+            match &reply.scheduled {
+                Some((ms, ScheduledViewOutcome::Checked(receipt))) => {
+                    assert_eq!(*ms, FINISH_MS);
+                    receipt.verdict_for(key)
+                }
+                _ => None,
+            }
+        }
+
+        fn apply(
+            scheduler: &mut Scheduler,
+            order: &RunOrder,
+            preparation: ScheduledPreparation,
+        ) -> LastRun {
+            let completion = match preparation {
+                ScheduledPreparation::Refused(completion) => completion,
+                ScheduledPreparation::Admitted(prepared) => prepared.seal(),
+            };
+            let mut bus = EventBus::new(HostId("host".to_owned()), Default::default());
+            scheduler.apply_run_with_events(
+                order.ticket,
+                completion,
+                Millis(1),
+                Scheduler::publication_context(&mut bus, FINISH_MS, &mut || Some(1)),
+            );
+            scheduler
+                .statuses(&order.space, Millis(1))
+                .into_iter()
+                .find(|status| status.panel == order.panel)
+                .and_then(|status| status.run)
+                .and_then(|run| run.last)
+                .expect("the completed run")
+        }
+
+        #[test]
+        fn v2_preflight_order() {
+            let (mut scheduler, order) = dispatch(OWN, DIFF, "");
+            let mut state = IsolateState::new(LoaderLimits::default());
+            let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+            // Also fails binding: the diff cannot bind /x to an integer.
+            let (reply, key, prepared) = execute(
+                &mut state,
+                &order,
+                r#"export default () => ({type:"check/rows@1", records:[{x:1}], as_of:"1970-01-01T00:00:06.101Z"})"#,
+                DIFF,
+                &sources,
+            );
+            assert_eq!(
+                verdict(&reply, &key),
+                Some(LoaderViewVerdict::PreflightRefused)
+            );
+            let last = apply(&mut scheduler, &order, prepared.unwrap());
+            assert_eq!(last.code.as_deref(), Some("invalid_output"));
+            assert_eq!(
+                last.message.as_deref(),
+                Some("the value at the pointer is later than the run finished")
+            );
+            assert_eq!(last.finished_unix_ms, FINISH_MS);
+        }
+
+        #[test]
+        fn v2_preflight_keeps_loader_phase_and_step_one_refusals() {
+            let (_, order) = dispatch(OWN, DIFF, "");
+            let mut state = IsolateState::new(LoaderLimits::default());
+            let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+            let (reply, _, preparation) = execute(
+                &mut state,
+                &order,
+                r#"export default () => ({
+                    type:"check/rows@1", records:[{x:"wrong"}, {x:1}],
+                    as_of:"1970-01-01T00:00:06.101Z"
+                })"#,
+                DIFF,
+                &sources,
+            );
+            assert!(reply.scheduled.is_none() && preparation.is_none());
+            assert_eq!(
+                reply.output,
+                LoaderOutput::Refused(RecordRefusal {
+                    index: Some(0),
+                    pointer: "/x".into(),
+                    summary: "record 0: the value at the pointer must be an integer".into(),
+                })
+            );
+            let (reply, _, preparation) = execute(
+                &mut state,
+                &order,
+                "export default () => [{x:1n}];",
+                DIFF,
+                &sources,
+            );
+            assert_eq!(reply.output, LoaderOutput::NotJson);
+            assert!(reply.scheduled.is_none() && preparation.is_none());
+        }
+
+        #[test]
+        fn v2_preflight_keeps_the_full_rust_refusal_order() {
+            const PAGING: &str = r#","paging":{"mode":"append","key":"/x"}"#;
+            let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+            let mut state = IsolateState::new(LoaderLimits::default());
+            let cases = [
+                (OWN, "", format!(r#"() => [{{x:"wrong", body:"a".repeat({RESULT_MAX_BYTES})}}]"#),
+                    "invalid_output", format!("the limit is {RESULT_MAX_BYTES}")),
+                (OWN, "", format!(r#"() => {{let body = 0; for (let i=0;i<{RESULT_MAX_DEPTH};i++) body=[body]; return [{{x:"wrong",body}}];}}"#),
+                    "invalid_output", format!("the result nests deeper than {RESULT_MAX_DEPTH} levels")),
+                (OWN, "", r#"() => [{x:1,body:"\uD800"}]"#.into(),
+                    "invalid_output", "a lone UTF-16 surrogate".into()),
+                (OWN, "", format!(r#"() => Array({}).fill({{x:1}})"#, TABLE_RECORDS_MAX + 1),
+                    "invalid_output", format!("a table result holds at most {TABLE_RECORDS_MAX}")),
+                (OWN, "", format!(r#"() => [{{x:1,body:"a".repeat({RECORD_MAX_BYTES})}}]"#),
+                    "invalid_output", format!("a record holds at most {RECORD_MAX_BYTES}")),
+                (OWN, PAGING, "() => [{x:1}]".into(),
+                    "invalid_output", "a bare array of records is allowed only without paging".into()),
+                (OWN, PAGING, r#"() => ({type:"check/rows@1", records:[{x:1}]})"#.into(),
+                    "invalid_output", "is required: the panel type declares paging".into()),
+                (OWN, PAGING, r#"() => ({type:"check/rows@1", records:[{x:1},{x:1}], page:{next_cursor:null,truncated:false}})"#.into(),
+                    "invalid_output", "record 1: the value at the pointer repeats the key of an earlier record".into()),
+                (r#""combine/log@1""#, "", r#"() => ({type:"check/rows@1", records:[{x:1}]})"#.into(),
+                    "invalid_output", "must be the declared record type, combine/log@1".into()),
+                (OWN, "", r#"async ctx => {
+                    try { await ctx.cli.run("denied"); } catch (_) {}
+                    return {type:"check/rows@1",records:[],errors:[{source:"src",code:"source_failed",message:"loader-chosen text"}]};
+                }"#.into(), "empty_with_errors", NOT_APPROVED.into()),
+            ];
+            for (schema, paging, load, code, diagnostic) in cases {
+                let (mut scheduler, order) = dispatch(schema, DIFF, paging);
+                // A malformed checker input would fail operationally if any refusal entered V2.
+                let (reply, key, prepared) = execute(
+                    &mut state,
+                    &order,
+                    &format!("export default {load}"),
+                    "not JSON",
+                    &sources,
+                );
+                assert_eq!(
+                    verdict(&reply, &key),
+                    Some(LoaderViewVerdict::PreflightRefused),
+                    "{load}"
+                );
+                let Some(ScheduledPreparation::Refused(refused)) = prepared else {
+                    panic!("the Rust check admitted {load}");
+                };
+                let last = apply(
+                    &mut scheduler,
+                    &order,
+                    ScheduledPreparation::Refused(refused),
+                );
+                assert_eq!(last.code.as_deref(), Some(code), "{load}");
+                let message = last.message.unwrap();
+                assert!(message.contains(&diagnostic), "{load}: {message}");
+                if code == "empty_with_errors" {
+                    assert!(reply.trace.refused_not_approved());
+                    assert!(!message.contains("loader-chosen text"));
+                }
+            }
+        }
+
+        struct CachedSource;
+
+        impl CliSources for CachedSource {
+            fn run(&self, call: CliCall) -> CliAnswer {
+                CliAnswer::value(
+                    &call.label,
+                    CliValue::Text("source data".into()),
+                    1_100,
+                    TraceOutcome::Cached,
+                )
+            }
+
+            fn list_sources(&self) -> SourceCatalog {
+                SourceCatalog::default()
+            }
+        }
+
+        #[test]
+        fn v2_preflight_checks_empty_and_partial_without_rewriting_the_result() {
+            let mut state = IsolateState::new(LoaderLimits::default());
+            let sources: Arc<dyn CliSources> = Arc::new(CachedSource);
+            for (load, view, shape, outcome, as_of, original) in [
+                (
+                    "() => []",
+                    "{}",
+                    ResultShape::BareArray,
+                    RunOutcome::Ok,
+                    FINISH_MS,
+                    "[]",
+                ),
+                (
+                    r#"async ctx => {
+                        await ctx.cli.run("cache");
+                        JSON.stringify = () => "[false]";
+                        Array.isArray = () => false;
+                        return {records:[{z:2,x:1,patch:"+diff"}], type:"check/rows@1",
+                                errors:[{source:"src",code:"source_failed",message:"one source failed"}]};
+                    }"#,
+                    r#"{"node":"diff","patch":"/patch"}"#,
+                    ResultShape::EnvelopeRecords,
+                    RunOutcome::Partial,
+                    1_100,
+                    r#"{"records":[{"z":2,"x":1,"patch":"+diff"}],"type":"check/rows@1","errors":[{"source":"src","code":"source_failed","message":"one source failed"}]}"#,
+                ),
+            ] {
+                let (mut scheduler, order) = dispatch(OWN, view, "");
+                let (reply, key, prepared) = execute(
+                    &mut state,
+                    &order,
+                    &format!("export default {load}"),
+                    view,
+                    &sources,
+                );
+                assert_eq!(verdict(&reply, &key), Some(LoaderViewVerdict::Passed));
+                let Some(ScheduledPreparation::Admitted(prepared)) = prepared else {
+                    panic!("the Rust check refused {load}");
+                };
+                assert_eq!(prepared.shape(), shape);
+                assert_eq!(returned(reply.output), original);
+                assert_eq!(
+                    reply.trace.sources_as_of_ms(),
+                    (as_of != FINISH_MS).then_some(as_of)
+                );
+                let last = apply(
+                    &mut scheduler,
+                    &order,
+                    ScheduledPreparation::Admitted(prepared),
+                );
+                assert_eq!(last.outcome, outcome);
+                let kept = scheduler.last_good(&order.space, &order.panel).unwrap();
+                assert_eq!(kept.as_of_unix_ms, as_of);
+                assert_eq!(kept.text.as_ref(), original);
+            }
+            assert_eq!(state.builds, 1);
+        }
+
+        #[test]
+        fn v2_checker_steps_two_and_three_reuse_a_clean_runtime() {
+            let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+            let mut state = IsolateState::new(LoaderLimits::default());
+            let load = r#"export default () => [{x:1,body:"a".repeat(4096)}]"#;
+            let markdown = |count| json!({"node":"markdown", "value":"{/body}".repeat(count)});
+            for (view, expected) in [
+                (markdown(50), None),
+                (markdown(51), Some("step 3: the bound view at /text: Markdown: The source is larger than 204,800 bytes.")),
+                (
+                    json!({"node":"stack","children":[markdown(51),{"node":"diff","patch":"/x"}]}),
+                    Some("step 2: the result at /0/x must be a string or null"),
+                ),
+            ] {
+                let view = view.to_string();
+                let (_, order) = dispatch(OWN, &view, "");
+                let (reply, key, prepared) = execute(&mut state, &order, load, &view, &sources);
+                assert!(matches!(prepared, Some(ScheduledPreparation::Admitted(_))));
+                match expected {
+                    None => assert_eq!(verdict(&reply, &key), Some(LoaderViewVerdict::Passed)),
+                    Some(expected) => {
+                        assert_eq!(verdict(&reply, &key), Some(LoaderViewVerdict::ViewRefused));
+                        let refused = failure(reply.output);
+                        assert_eq!(refused.code, RunErrorCode::InvalidOutput);
+                        assert_eq!(refused.summary, expected);
+                    }
+                }
+            }
+            assert_eq!(
+                state.builds, 1,
+                "authored refusals do not dirty the runtime"
+            );
+            assert!(state.runtime.is_some());
+        }
+
+        #[test]
+        fn v2_checker_lifecycle_discards_memory_and_unavailable_failures() {
+            let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+            let mut state = IsolateState::new(LoaderLimits {
+                memory_limit: 2 * 1024 * 1024,
+                ..LoaderLimits::default()
+            });
+            let (_, order) = dispatch(OWN, "{}", "");
+            let oversized =
+                json!({"node":"markdown","value":"a".repeat(3 * 1024 * 1024)}).to_string();
+            for view in [oversized.as_str(), "not JSON"] {
+                let (reply, key, prepared) = execute(&mut state, &order, GOOD, view, &sources);
+                assert!(matches!(prepared, Some(ScheduledPreparation::Admitted(_))));
+                assert_eq!(verdict(&reply, &key), None);
+                if view == "not JSON" {
+                    assert_eq!(
+                        reply.scheduled,
+                        Some((FINISH_MS, ScheduledViewOutcome::Unavailable))
+                    );
+                } else {
+                    assert_eq!(failure(reply.output).code, RunErrorCode::MemoryLimit);
+                }
+                assert!(state.runtime.is_none());
+            }
+            let (next, key, _) = execute(&mut state, &order, GOOD, "{}", &sources);
+            assert_eq!(verdict(&next, &key), Some(LoaderViewVerdict::Passed));
+            assert_eq!(state.builds, 3);
+        }
+
+        #[test]
+        fn v2_checker_lifecycle_distinguishes_pending_from_failed_drained_jobs() {
+            let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+            let mut state = IsolateState::new(LoaderLimits::default());
+            let (_, order) = dispatch(OWN, "{}", "");
+            let (reply, key, _) = execute(
+                &mut state,
+                &order,
+                "export default () => { queueMicrotask(() => { throw Error('a failed job'); }); return []; }",
+                "{}",
+                &sources,
+            );
+            assert_eq!(verdict(&reply, &key), Some(LoaderViewVerdict::Passed));
+            assert!(
+                state.runtime.is_none(),
+                "a drained, failed job still dirties the runtime"
+            );
+
+            // Leave one real loader-realm job at the handoff, after the normal drain.
+            state.leave_job_pending = true;
+            AFTER_RESULT_CHECK.set(Some(Box::new(|| {
+                panic!("the checker entered with a pending job")
+            })));
+            let (reply, key, prepared) = execute(&mut state, &order, GOOD, "{}", &sources);
+            AFTER_RESULT_CHECK.set(None);
+            assert!(matches!(prepared, Some(ScheduledPreparation::Admitted(_))));
+            assert_eq!(verdict(&reply, &key), None);
+            assert_eq!(
+                reply.scheduled,
+                Some((FINISH_MS, ScheduledViewOutcome::Unavailable))
+            );
+            assert!(
+                state.runtime.is_none(),
+                "the checker does not drain old jobs"
+            );
+
+            let (reply, key, _) = execute(&mut state, &order, GOOD, "{}", &sources);
+            assert_eq!(verdict(&reply, &key), Some(LoaderViewVerdict::Passed));
+            assert_eq!(state.builds, 3);
+        }
+
+        #[test]
+        fn v2_checker_lifecycle_keeps_the_deadline_through_transfer() {
+            let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+            let mut state = IsolateState::new(low());
+            let (_, order) = dispatch(OWN, DIFF, "");
+            assert_eq!(run(&mut state, GOOD), LoaderOutput::Returned("[]".into()));
+            let rt = state.runtime.as_ref().unwrap();
+            let deadline = Arc::clone(&rt.deadline);
+            let interrupted = Arc::clone(&rt.interrupted);
+            let origin = rt.origin;
+            let (view, key) = LoaderView::new(Arc::from(DIFF), 0, move |_| {
+                let due = deadline.load(Ordering::Relaxed);
+                assert_ne!(due, 0, "the loader deadline is still armed in preflight");
+                AFTER_RESULT_CHECK.set(Some(Box::new(move || {
+                    assert_eq!(
+                        deadline.load(Ordering::Relaxed),
+                        due,
+                        "checker reused the loader deadline"
+                    );
+                    std::thread::sleep(
+                        Duration::from_nanos(due).saturating_sub(origin.elapsed())
+                            + Duration::from_millis(5),
+                    );
+                })));
+                LoaderPreflight::BareArray
+            });
+            let request = LoaderRequest {
+                record_schema: order.record_schema(),
+                ..request("export default () => [{x:1}]")
+            };
+            let reply = state
+                .run_worker(&request, &sources, None, None, Some((view, &Clock)))
+                .unwrap();
+            assert_eq!(verdict(&reply, &key), None);
+            assert_eq!(failure(reply.output).code, RunErrorCode::TimeLimit);
+            assert!(
+                !interrupted.load(Ordering::Relaxed),
+                "the native return went late without a JS interrupt"
+            );
+            assert!(state.runtime.is_none());
+            assert_eq!(run(&mut state, GOOD), LoaderOutput::Returned("[]".into()));
+            assert_eq!(state.builds, 2);
+        }
+
+        #[test]
+        fn v2_checker_lifecycle_does_not_restart_the_budget_after_preflight() {
+            let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+            let mut state = IsolateState::new(low());
+            let (_, order) = dispatch(OWN, "{}", "");
+            let request = LoaderRequest {
+                record_schema: order.record_schema(),
+                ..request(GOOD)
+            };
+            for shape in [LoaderPreflight::BareArray, LoaderPreflight::Refused] {
+                let limit = state.limits.time_limit;
+                let (view, key) = LoaderView::new("{}".into(), 0, move |_| {
+                    std::thread::sleep(limit);
+                    shape
+                });
+                let reply = state
+                    .run_worker(&request, &sources, None, None, Some((view, &Clock)))
+                    .unwrap();
+                if shape == LoaderPreflight::Refused {
+                    assert_eq!(
+                        verdict(&reply, &key),
+                        Some(LoaderViewVerdict::PreflightRefused)
+                    );
+                } else {
+                    assert_eq!(verdict(&reply, &key), None);
+                    assert_eq!(failure(reply.output).code, RunErrorCode::TimeLimit);
+                }
+                assert!(state.runtime.is_none());
+            }
         }
     }
 
