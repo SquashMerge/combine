@@ -270,6 +270,57 @@ fn a_panel_created_past_99_empty_folders_shows_an_outside_edit() {
     });
 }
 
+/// A panel the daemon serves is checked though the listing of `panels/` leaves it out: past 256
+/// entries, the daemon reads only the first ones it is handed, and keeps a panel it already
+/// serves (#329).
+#[test]
+fn a_served_panel_past_a_cut_listing_shows_an_outside_edit() {
+    let rig = FsRig::new();
+    rig.panels
+        .create(&rig.space, named("z", markdown("one")))
+        .unwrap();
+    rig.validated("z");
+    let panels = rig.work.join(".workspace/panels");
+    for n in 0..240 {
+        fs::create_dir(panels.join(format!("a{n:03}"))).unwrap();
+    }
+    fs::write(rig.panel_dir("z").join("content.md"), "two").unwrap();
+    rig.wait_for("z", "showed the outside edit", |_, source| source == "two");
+
+    // Plain files until a listing's first 257 entries leave `z` out. Which entries come first
+    // is the file system's order, so the test checks it rather than assume it.
+    let first_257 = || -> Vec<String> {
+        fs::read_dir(&panels)
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+            .take(257)
+            .collect()
+    };
+    let mut files = 0;
+    while files < 10_000 && (files == 0 || first_257().iter().any(|name| name == "z")) {
+        for n in files..files + 2_000 {
+            fs::write(panels.join(format!("f{n:05}")), "").unwrap();
+        }
+        files += 2_000;
+    }
+    assert!(
+        !first_257().iter().any(|name| name == "z"),
+        "this file system lists `z` among the first 257 entries of {files} files"
+    );
+    let cut = wait_until(BOUND, || {
+        rig.panels.list(&rig.space).is_ok_and(|list| {
+            list.error
+                .is_some_and(|error| error.contains("256 entries"))
+        })
+    });
+    assert!(cut, "the daemon never listed the folder past 256 entries");
+
+    fs::write(rig.panel_dir("z").join("content.md"), "outside").unwrap();
+    rig.wait_for("z", "showed the outside edit", |view, source| {
+        source == "outside" && view.state == PanelState::Validated
+    });
+}
+
 #[test]
 fn scratch_panel_lives_under_data_scratch_sha256() {
     let rig = FsRig::new();

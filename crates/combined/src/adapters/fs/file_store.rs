@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use super::safe_write::write_atomic;
-use super::watcher::SpaceWatcher;
+use super::watcher::{ServedPanels, SpaceWatcher};
 use crate::model::{ContentHash, SpaceId};
 use crate::ports::{
     valid_store_path, DirListing, EntryKind, FileChange, FileStore, ListedEntry, StoreError,
@@ -60,6 +60,9 @@ pub struct FsFileStore {
     read_hook: Mutex<Option<ReadHook>>,
     fallback: Option<PathBuf>,
     watcher: Mutex<Option<SpaceWatcher>>,
+    /// The panels the daemon serves, by space, shared with the watcher once it starts, so
+    /// [`FileStore::served_panels`] never waits on a watch setup.
+    served: ServedPanels,
     /// The watcher's notify events are dropped, so only its check of the disk reports a change.
     #[cfg(feature = "test-support")]
     without_events: bool,
@@ -76,6 +79,7 @@ impl Default for FsFileStore {
             read_hook: Mutex::new(None),
             fallback: None,
             watcher: Mutex::new(None),
+            served: ServedPanels::default(),
             #[cfg(feature = "test-support")]
             without_events: false,
             changes_tx,
@@ -290,8 +294,9 @@ fn checked_file(space: &SpaceId, path: &str, create: bool) -> Result<Option<Path
 }
 
 /// Lists the entries of `dir`, skipping names that aren't UTF-8. Stops after `max_entries + 1`
-/// kept entries, sorts them by name and cuts the list to `max_entries`.
-fn read_listing(dir: &Path, max_entries: usize) -> Result<DirListing, StoreError> {
+/// kept entries, sorts them by name and cuts the list to `max_entries`. The watcher's check of
+/// `panels/` lists through this too, so both see the same entries.
+pub(super) fn read_listing(dir: &Path, max_entries: usize) -> Result<DirListing, StoreError> {
     let keep = max_entries.saturating_add(1);
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(unavailable)? {
@@ -536,13 +541,11 @@ impl FileStore for FsFileStore {
         let mut slot = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.is_none() {
             #[cfg(feature = "test-support")]
-            let started = if self.without_events {
-                SpaceWatcher::without_events(self.changes_tx.clone())
-            } else {
-                SpaceWatcher::new(self.changes_tx.clone())
-            };
+            let events = !self.without_events;
             #[cfg(not(feature = "test-support"))]
-            let started = SpaceWatcher::new(self.changes_tx.clone());
+            let events = true;
+            let started =
+                SpaceWatcher::serving(self.changes_tx.clone(), self.served.clone(), events);
             let watcher = started.map_err(|error| StoreError::Unavailable(error.to_string()))?;
             *slot = Some(watcher);
         }
@@ -552,6 +555,10 @@ impl FileStore for FsFileStore {
                 .map_err(|error| StoreError::Unavailable(error.to_string())),
             None => Ok(()),
         }
+    }
+
+    fn served_panels(&self, space: &SpaceId, ids: &[String]) {
+        self.served.set(space, ids);
     }
 
     fn changes(&self) -> BoxStream<'static, FileChange> {

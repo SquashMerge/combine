@@ -17,13 +17,13 @@
 //! minutes late (#320, #329), so the re-arm thread also checks every second what each space's
 //! `.workspace/` holds ([`poll`]): it stats, without reading, `.workspace/` itself, the three
 //! files at its top, `panels/`, each panel folder and its panel files, and reports what changed
-//! since the check before. It never looks through a symlink, as the file store doesn't, and
-//! checks every panel folder the listing reads, so whichever the daemon serves is checked. A
-//! space costs at most 1,433 stats a check, and a listing of `panels/` only when `panels/`
-//! itself changed or the last listing failed.
+//! since the check before. It never looks through a symlink, as the file store doesn't. It
+//! checks the panel folders the daemon serves, which the daemon tells the file store, and every
+//! panel folder among the entries the daemon's own listing reads. A space costs at most 1,429
+//! stats a check, and a listing of `panels/` only when `panels/` itself changed or the last
+//! listing failed.
 
 use std::collections::BTreeMap;
-use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -34,10 +34,11 @@ use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::file_store::read_listing;
 use super::file_watch::{Stamp, CHECK};
 use crate::core::{valid_panel_folder, MAX_PANELS, PANEL_LIST_MAX};
 use crate::model::SpaceId;
-use crate::ports::FileChange;
+use crate::ports::{EntryKind, FileChange, StoreError};
 
 const LAYOUT_FILE: &str = "layout.json";
 const WORKSPACE: &str = ".workspace";
@@ -264,6 +265,32 @@ fn all_changes(roots: &WatchRoots) -> Vec<FileChange> {
         .collect()
 }
 
+/// The panel folders the daemon serves, by space, as the file store is told them
+/// ([`crate::ports::FileStore::served_panels`]). The store and its watcher share it, so telling
+/// it never waits on the watcher.
+#[derive(Clone, Default)]
+pub(super) struct ServedPanels(Arc<Mutex<BTreeMap<SpaceId, Vec<String>>>>);
+
+impl ServedPanels {
+    pub(super) fn set(&self, space: &SpaceId, ids: &[String]) {
+        let mut served = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if ids.is_empty() {
+            served.remove(space);
+        } else {
+            served.insert(space.clone(), ids.to_vec());
+        }
+    }
+
+    fn of(&self, space: &SpaceId) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(space)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
 /// The files at the top of `.workspace/` whose changes are reported, in [`Seen::files`] order.
 const TOP_FILES: [&str; 3] = [LAYOUT_FILE, SETTINGS_FILE, LOCKFILE];
 
@@ -286,22 +313,18 @@ struct Seen {
     /// Whether `listing` was read at this `panels` stamp. A listing that failed leaves the one
     /// before in place and this false, so the next check lists again.
     listed: bool,
-    /// The panel folders checked every second, by name: those [`cover`] picked at the last
-    /// listing.
+    /// The panel folders checked, by name: those [`cover`] picked.
     folders: Vec<SeenFolder>,
 }
 
-/// What a listing of `panels/` found: the entries whose name is a valid panel folder, from at
-/// most [`PANEL_LIST_MAX`] + 1 entries, as the daemon's own listing reads, each sorted by name.
+/// What a listing of `panels/` found: the entries whose name is a valid panel folder, from the
+/// entries the daemon's own listing reads ([`read_listing`]), each sorted by name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Listing {
     /// Real directories.
     folders: Vec<String>,
     /// Symlinks, which the daemon lists as skipped and never follows.
     links: Vec<String>,
-    /// Whether the listing stopped at [`PANEL_LIST_MAX`] + 1 entries, so folders past them
-    /// weren't read.
-    cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,19 +345,20 @@ impl SeenFolder {
 }
 
 /// Stats what `space`'s `.workspace/` holds, listing `panels/` with [`list_panels`].
-fn look(space: &SpaceId, previous: Option<&Seen>) -> Seen {
-    look_with(space, previous, &list_panels)
+fn look(space: &SpaceId, previous: Option<&Seen>, served: &[String]) -> Seen {
+    look_with(space, previous, served, &list_panels)
 }
 
 /// Stats what `space`'s `.workspace/` holds. `previous` is the check before: its listing is kept
 /// while `panels/` is unchanged, so `panels/` is listed only when it changed or the last listing
-/// failed. The folders checked are those [`cover`] picks, at most [`PANEL_LIST_MAX`] + 1 +
-/// [`MAX_PANELS`], so a check costs at most 5 + 4 x 357 = 1,433 stats, and one that lists
-/// `panels/` again at most 357 more.
+/// failed. `served` names the panel folders the daemon serves. The folders checked are those
+/// [`cover`] picks: at most [`MAX_PANELS`] served and [`PANEL_LIST_MAX`] listed, so a check
+/// costs at most 5 + 4 x 356 = 1,429 stats.
 fn look_with(
     space: &SpaceId,
     previous: Option<&Seen>,
-    list: &dyn Fn(&Path) -> io::Result<Listing>,
+    served: &[String],
+    list: &dyn Fn(&Path) -> Result<Listing, StoreError>,
 ) -> Seen {
     let root = Path::new(&space.0).join(WORKSPACE);
     let workspace = Stamp::lstat(&root);
@@ -353,32 +377,25 @@ fn look_with(
     let panels = Stamp::lstat(&panels_dir);
     let previous =
         previous.filter(|previous| previous.workspace.identity() == workspace.identity());
-    let checked = |previous: &Seen| -> Vec<String> {
-        previous
-            .folders
-            .iter()
-            .map(|folder| folder.name.clone())
-            .collect()
-    };
-    let (listing, listed, names) = match previous {
-        _ if !panels.is_dir() => (Listing::default(), true, Vec::new()),
+    let (listing, listed) = match previous {
+        _ if !panels.is_dir() => (Listing::default(), true),
         Some(previous) if previous.listed && previous.panels == panels => {
-            (previous.listing.clone(), true, checked(previous))
+            (previous.listing.clone(), true)
         }
         _ => match list(&panels_dir) {
-            Ok(listing) => {
-                let names = cover(
-                    &previous.map(checked).unwrap_or_default(),
-                    &listing,
-                    &panels_dir,
-                );
-                (listing, true, names)
-            }
-            Err(_) => match previous {
-                Some(previous) => (previous.listing.clone(), false, checked(previous)),
-                None => (Listing::default(), false, Vec::new()),
-            },
+            Ok(listing) => (listing, true),
+            Err(_) => (
+                previous
+                    .map(|previous| previous.listing.clone())
+                    .unwrap_or_default(),
+                false,
+            ),
         },
+    };
+    let names = if panels.is_dir() {
+        cover(served, &listing)
+    } else {
+        Vec::new()
     };
     let folders = names
         .into_iter()
@@ -407,57 +424,37 @@ fn look_with(
     }
 }
 
-/// The folders to check after a listing found `listing`: every real directory it found, so
-/// whichever of them the daemon serves is checked, whatever state the daemon holds it in. When
-/// the listing was cut short, those `checked` before that it missed are kept too while they are
-/// still directories, up to [`MAX_PANELS`]: the daemon keeps a panel it serves that a listing
-/// misses, and serves at most [`MAX_PANELS`].
-fn cover(checked: &[String], listing: &Listing, panels: &Path) -> Vec<String> {
-    let mut names = listing.folders.clone();
-    if listing.cut {
-        let missed: Vec<String> = checked
-            .iter()
-            .filter(|name| {
-                listing.folders.binary_search(name).is_err()
-                    && Stamp::lstat(&panels.join(name)).is_dir()
-            })
-            .take(MAX_PANELS)
-            .cloned()
-            .collect();
-        names.extend(missed);
-        names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    }
+/// The folders to check, sorted by name: those the daemon serves, whatever the listing left
+/// out, and every real directory the listing found, so a `panel.json` written into a folder the
+/// daemon doesn't serve yet is seen too. The daemon serves at most [`MAX_PANELS`]; more is never
+/// checked.
+fn cover(served: &[String], listing: &Listing) -> Vec<String> {
+    let mut names: Vec<String> = served
+        .iter()
+        .filter(|name| valid_panel_folder(name))
+        .take(MAX_PANELS)
+        .chain(&listing.folders)
+        .cloned()
+        .collect();
+    names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    names.dedup();
     names
 }
 
-/// Lists `panels`. A listing that fails, or an entry it can't read, is an error, never a
-/// shorter list.
-fn list_panels(panels: &Path) -> io::Result<Listing> {
+/// Lists `panels` as the daemon's own listing does ([`read_listing`]), so both read the same
+/// entries. A listing that fails, or an entry it can't read, is an error, never a shorter list.
+fn list_panels(panels: &Path) -> Result<Listing, StoreError> {
     let mut listing = Listing::default();
-    let mut read = 0;
-    for entry in std::fs::read_dir(panels)?.take(PANEL_LIST_MAX + 1) {
-        read += 1;
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !valid_panel_folder(&name) {
+    for entry in read_listing(panels, PANEL_LIST_MAX)?.entries {
+        if !valid_panel_folder(&entry.name) {
             continue;
         }
-        if kind.is_dir() {
-            listing.folders.push(name);
-        } else if kind.is_symlink() {
-            listing.links.push(name);
+        match entry.kind {
+            EntryKind::Directory => listing.folders.push(entry.name),
+            EntryKind::Symlink => listing.links.push(entry.name),
+            EntryKind::File | EntryKind::Other => {}
         }
     }
-    listing.cut = read > PANEL_LIST_MAX;
-    listing
-        .folders
-        .sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    listing
-        .links
-        .sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     Ok(listing)
 }
 
@@ -480,21 +477,26 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
         })
         .collect();
     // `panels/`'s own times change with a temp or dot folder too, which isn't reported. A panel
-    // folder created, removed or replaced past those checked, or a symlink, still is, as the
-    // daemon lists it.
+    // folder or symlink the listing finds created or removed is, as the daemon lists it, and so
+    // is a folder checked both times that was removed or replaced. A folder checked only one of
+    // the times, as one the daemon started or stopped serving, is compared with nothing.
+    let both = || {
+        now.folders.iter().filter_map(|now| {
+            before
+                .folders
+                .binary_search_by(|before| before.name.as_bytes().cmp(now.name.as_bytes()))
+                .ok()
+                .map(|at| (&before.folders[at], now))
+        })
+    };
     let same_folders = before.panels.identity() == now.panels.identity()
         && before.listing == now.listing
-        && before.folders.len() == now.folders.len()
-        && before
-            .folders
-            .iter()
-            .zip(&now.folders)
-            .all(|(before, now)| before.same_folder(now));
+        && both().all(|(before, now)| before.same_folder(now));
     if !same_folders {
         changes.push(panels_change(space));
         return changes;
     }
-    for (before, now) in before.folders.iter().zip(&now.folders) {
+    for (before, now) in both() {
         for (file, (was, is)) in PANEL_FILES.iter().zip(before.files.iter().zip(&now.files)) {
             if was != is {
                 changes.push(FileChange {
@@ -523,8 +525,9 @@ fn poll(shared: &Shared, seen: &mut BTreeMap<SpaceId, Seen>) {
         if let Some(baseline) = baseline {
             seen.insert(space.clone(), baseline);
         }
+        let served = shared.served.of(&space);
         let before = seen.get(&space);
-        let now = look(&space, before);
+        let now = look(&space, before, &served);
         if let Some(before) = before {
             for change in differences(&space, before, &now) {
                 let _ = shared.changes.send(change);
@@ -550,6 +553,8 @@ type Identify = Box<dyn Fn(&Path) -> Option<FolderId> + Send + Sync>;
 struct Shared {
     roots: Mutex<WatchRoots>,
     identify: Identify,
+    /// The panels the daemon serves, which [`poll`] checks whatever the listing leaves out.
+    served: ServedPanels,
     changes: UnboundedSender<FileChange>,
     /// The number of successful [`arm`] calls.
     arms: AtomicU64,
@@ -780,7 +785,13 @@ impl SpaceWatcher {
     /// Reports what the notify watch reports, and what a check of the disk every [`CHECK`]
     /// finds changed ([`poll`]).
     pub fn new(changes: UnboundedSender<FileChange>) -> notify::Result<SpaceWatcher> {
-        Self::start(changes, ARM_RETRY, Some(CHECK), true)
+        Self::start(
+            changes,
+            ARM_RETRY,
+            Some(CHECK),
+            true,
+            ServedPanels::default(),
+        )
     }
 
     /// [`SpaceWatcher::new`] without the check every [`CHECK`]: only the notify watch reports a
@@ -795,14 +806,30 @@ impl SpaceWatcher {
         changes: UnboundedSender<FileChange>,
         arm_retry: Duration,
     ) -> notify::Result<SpaceWatcher> {
-        Self::start(changes, arm_retry, None, true)
+        Self::start(changes, arm_retry, None, true, ServedPanels::default())
     }
 
     /// [`SpaceWatcher::new`] with a notify watch that is armed but never reports an event, as
     /// when `fseventsd` holds the events back: only the check every [`CHECK`] reports a change.
     #[cfg(feature = "test-support")]
     pub fn without_events(changes: UnboundedSender<FileChange>) -> notify::Result<SpaceWatcher> {
-        Self::start(changes, ARM_RETRY, Some(CHECK), false)
+        Self::start(
+            changes,
+            ARM_RETRY,
+            Some(CHECK),
+            false,
+            ServedPanels::default(),
+        )
+    }
+
+    /// [`SpaceWatcher::new`] whose check also covers the panels `served` names for each space,
+    /// as the file store is told them. With `events` unset, as [`SpaceWatcher::without_events`].
+    pub(super) fn serving(
+        changes: UnboundedSender<FileChange>,
+        served: ServedPanels,
+        events: bool,
+    ) -> notify::Result<SpaceWatcher> {
+        Self::start(changes, ARM_RETRY, Some(CHECK), events, served)
     }
 
     /// A watcher whose watches are compared with the disk every `arm_retry`, whose files are
@@ -813,10 +840,12 @@ impl SpaceWatcher {
         arm_retry: Duration,
         check: Option<Duration>,
         events: bool,
+        served: ServedPanels,
     ) -> notify::Result<SpaceWatcher> {
         let shared = Arc::new(Shared {
             roots: Mutex::new(WatchRoots::new()),
             identify: Box::new(folder_id),
+            served,
             changes,
             arms: AtomicU64::new(0),
             registered: Mutex::new(Vec::new()),
@@ -853,7 +882,9 @@ impl SpaceWatcher {
     /// the first check compares with, so a change made once this returns is reported.
     pub fn watch(&self, space: &SpaceId) -> notify::Result<()> {
         let spellings = workspace_spellings(space);
-        let baseline = self.check.then(|| look(space, None));
+        let baseline = self
+            .check
+            .then(|| look(space, None, &self.shared.served.of(space)));
         if !self.shared.roots().add_spelled(space, spellings, baseline) {
             if self.shared.arm_error(space).is_none() {
                 return Ok(());
@@ -1095,6 +1126,7 @@ mod tests {
         let shared = Shared {
             roots: Mutex::new(WatchRoots::new()),
             identify,
+            served: ServedPanels::default(),
             changes: tx,
             arms: AtomicU64::new(0),
             registered: Mutex::new(Vec::new()),
@@ -1385,7 +1417,7 @@ mod tests {
     fn a_space_compares_its_first_check_with_what_was_found_when_it_was_added() {
         let mut rig = rig();
         std::fs::create_dir(&rig.workspace).unwrap();
-        let baseline = look(&rig.space, None);
+        let baseline = look(&rig.space, None, &[]);
         roots_within(&rig.shared).remove(&rig.space);
         assert!(roots_within(&rig.shared).add_spelled(
             &rig.space,
@@ -1497,39 +1529,57 @@ mod tests {
         );
     }
 
+    /// A panel the daemon serves is checked whatever the listing leaves out, as a listing that
+    /// stopped at its first entries can leave out any folder.
     #[test]
-    fn a_listing_cut_short_keeps_the_folders_it_missed() {
+    fn a_served_panel_the_listing_left_out_is_checked() {
         let mut rig = rig();
         let panels = rig.workspace.join("panels");
-        std::fs::create_dir_all(panels.join("p")).unwrap();
-        std::fs::write(panels.join("p/content.md"), "one").unwrap();
-        let mut seen = BTreeMap::new();
-        assert!(polled(&mut rig, &mut seen).is_empty());
-
-        // A listing that stopped before `p`, as one of a folder past 257 entries can.
-        let cut = |_: &Path| -> io::Result<Listing> {
+        for name in ["a", "z"] {
+            std::fs::create_dir_all(panels.join(name)).unwrap();
+            std::fs::write(panels.join(name).join("content.md"), "one").unwrap();
+        }
+        let only_a = |_: &Path| -> Result<Listing, StoreError> {
             Ok(Listing {
-                folders: vec!["q".to_string()],
+                folders: vec!["a".to_string()],
                 links: Vec::new(),
-                cut: true,
             })
         };
-        std::fs::create_dir(panels.join("q")).unwrap();
-        let before = seen[&rig.space].clone();
-        let now = look_with(&rig.space, Some(&before), &cut);
-        let names: Vec<&str> = now.folders.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["p", "q"]);
-        // A folder that is gone is not kept.
-        std::fs::remove_dir_all(panels.join("p")).unwrap();
-        let after = look_with(&rig.space, Some(&before), &cut);
-        let names: Vec<&str> = after.folders.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["q"]);
+        let served = ["z".to_string()];
+        let paths = |before: &Seen, now: &Seen| -> Vec<String> {
+            differences(&rig.space, before, now)
+                .into_iter()
+                .map(|change| change.path)
+                .collect()
+        };
+        let first = look_with(&rig.space, None, &served, &only_a);
+        let names: Vec<&str> = first.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["a", "z"]);
+
+        std::fs::write(panels.join("z/content.md"), "two").unwrap();
+        let edited = look_with(&rig.space, Some(&first), &served, &only_a);
+        assert_eq!(paths(&first, &edited), ["panels/z/content.md"]);
+
+        // A served folder that goes is reported, though the listing never showed it.
+        std::fs::remove_dir_all(panels.join("z")).unwrap();
+        let gone = look_with(&rig.space, Some(&edited), &served, &only_a);
+        assert_eq!(paths(&edited, &gone), ["panels"]);
+
+        // Told it through the store, the check covers it too.
+        std::fs::create_dir(panels.join("z")).unwrap();
+        rig.shared.served.set(&rig.space, &served);
+        let mut seen = BTreeMap::new();
+        assert!(polled(&mut rig, &mut seen).is_empty());
+        std::fs::write(panels.join("z/content.md"), "six").unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels/z/content.md"]);
     }
 
     #[test]
     fn a_listing_that_failed_is_tried_again_at_the_next_check() {
         let (rig, _) = checked_rig();
-        let failing = |_: &Path| -> io::Result<Listing> { Err(io::Error::other("injected")) };
+        let failing = |_: &Path| -> Result<Listing, StoreError> {
+            Err(StoreError::Unavailable("injected".to_string()))
+        };
         let paths = |before: &Seen, now: &Seen| -> Vec<String> {
             differences(&rig.space, before, now)
                 .into_iter()
@@ -1539,24 +1589,24 @@ mod tests {
         let content = rig.workspace.join("panels/p/content.md");
 
         // A first listing that fails is tried again, with `panels/` unchanged since.
-        let failed = look_with(&rig.space, None, &failing);
+        let failed = look_with(&rig.space, None, &[], &failing);
         assert!(!failed.listed);
-        let listed = look(&rig.space, Some(&failed));
+        let listed = look(&rig.space, Some(&failed), &[]);
         assert_eq!(paths(&failed, &listed), ["panels"]);
         std::fs::write(&content, "two").unwrap();
-        let edited = look(&rig.space, Some(&listed));
+        let edited = look(&rig.space, Some(&listed), &[]);
         assert_eq!(paths(&listed, &edited), ["panels/p/content.md"]);
 
         // A listing that fails after one that succeeded keeps what that one found, reports
         // nothing for it, and is tried again.
         std::fs::create_dir(rig.workspace.join("panels/q")).unwrap();
-        let failed = look_with(&rig.space, Some(&edited), &failing);
+        let failed = look_with(&rig.space, Some(&edited), &[], &failing);
         assert!(paths(&edited, &failed).is_empty());
         std::fs::write(&content, "six").unwrap();
-        let listed = look(&rig.space, Some(&failed));
+        let listed = look(&rig.space, Some(&failed), &[]);
         assert_eq!(paths(&failed, &listed), ["panels"]);
         std::fs::write(&content, "ten").unwrap();
-        let edited = look(&rig.space, Some(&listed));
+        let edited = look(&rig.space, Some(&listed), &[]);
         assert_eq!(paths(&listed, &edited), ["panels/p/content.md"]);
     }
 
