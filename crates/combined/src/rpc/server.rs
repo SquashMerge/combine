@@ -205,7 +205,7 @@ struct ConnState {
     /// The connection's last `panels` message was the loading form, so it is owed another once
     /// the space has loaded.
     panels_loading_sent: bool,
-    result_offers: BTreeMap<String, (u64, u64, u64)>,
+    result_offers: BTreeMap<String, ResultOffer>,
     /// The request of a `watch_layout` whose answer has not been flushed. No `panels` push
     /// precedes that answer.
     watch_unanswered: Option<RequestId>,
@@ -255,7 +255,30 @@ struct ResultOut {
     panel: String,
     result_id: u64,
     selected_watch_generation: u64,
-    offer: Option<(u64, u64, u64)>,
+    offer: Option<ResultOffer>,
+}
+
+/// What a connection's last `panels` announced for one plugin panel: the panel revision, the
+/// target generation and the first page's result ID, which a selected pull is tied to, and the
+/// later pages it listed, each of which may be pulled under the same offer.
+#[derive(Debug, Clone)]
+struct ResultOffer {
+    revision: u64,
+    target_generation: u64,
+    result_id: u64,
+    later_pages: Vec<u64>,
+}
+
+impl ResultOffer {
+    /// Whether `result_id` is the announced first page or one of its listed later pages.
+    fn names(&self, result_id: u64) -> bool {
+        self.result_id == result_id || self.later_pages.contains(&result_id)
+    }
+
+    /// The revision, target generation and first page's result ID the offer was made for.
+    fn first_page(&self) -> (u64, u64, u64) {
+        (self.revision, self.target_generation, self.result_id)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2308,8 +2331,8 @@ impl Server {
         let offer = state
             .result_offers
             .get(&get.panel)
-            .copied()
-            .filter(|offer| offer.2 == get.result_id);
+            .filter(|offer| offer.names(get.result_id))
+            .cloned();
         state.result_out.push_back(ResultOut {
             request: get.request,
             space: SpaceId(get.space),
@@ -4763,17 +4786,10 @@ fn result_answer(
     if let Err((code, message)) = plugin_target(panels, layouts, conn, &space, &panel, no_result) {
         return refused(code, message);
     }
-    if let Some(good) = scheduler.kept_page(&space, &panel, Audience::Client(conn), result_id) {
-        return match panel_result(request, &space, &panel, good, None) {
-            Ok(result) => DaemonMessage::PanelResult(result),
-            Err(detail) => refused(
-                ErrorCode::Internal,
-                format!("the result of panel {panel} can't be sent: {detail}"),
-            ),
-        };
-    }
     let dependent = scheduler.is_dependent(&space, &panel);
     if dependent {
+        // A selected pull, of the first page or of a later page the offer listed, is tied to
+        // that offer and to the watch it was admitted under (Version 20, Selected result pulls).
         let announcements = scheduler.client_announcements(&space, conn, now);
         let actual = announcements.get(&panel).and_then(|announced| {
             let result = announced.result.as_ref()?;
@@ -4784,12 +4800,22 @@ fn result_answer(
                 result.result_id,
             ))
         });
-        if offer.is_none() || offer != actual || admitted_watch != selected_watch_generation {
+        let current = actual.is_some() && offer.as_ref().map(ResultOffer::first_page) == actual;
+        if !current || admitted_watch != selected_watch_generation {
             return refused(
                 ErrorCode::ResultGone,
                 format!("the result {result_id} is no longer the panel's current result"),
             );
         }
+    }
+    if let Some(good) = scheduler.kept_page(&space, &panel, Audience::Client(conn), result_id) {
+        return match panel_result(request, &space, &panel, good, None) {
+            Ok(result) => DaemonMessage::PanelResult(result),
+            Err(detail) => refused(
+                ErrorCode::Internal,
+                format!("the result of panel {panel} can't be sent: {detail}"),
+            ),
+        };
     }
     let stream = (!dependent)
         .then(|| PanelId::new(panel.as_str()).ok())
@@ -4960,11 +4986,12 @@ fn panels_for(
             let result = panel.plugin.as_ref()?.announcement.as_ref()?;
             Some((
                 panel.id.clone(),
-                (
-                    panel.revision,
-                    result.target_generation.unwrap_or(result.generation),
-                    result.result_id,
-                ),
+                ResultOffer {
+                    revision: panel.revision,
+                    target_generation: result.target_generation.unwrap_or(result.generation),
+                    result_id: result.result_id,
+                    later_pages: result.later_pages.clone(),
+                },
             ))
         })
         .collect();

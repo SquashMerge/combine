@@ -11,10 +11,10 @@ mod panel_support;
 mod plugin_support;
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetPanelResult, PageRefusalCode,
-    PageRequested, PageRequestedOutcome, PanelResult, Panels, RequestId, RequestPage,
-    ResultAnnouncement, ResultMark, SelectionJson, SelectionReason, SelectionSetOutcome,
-    SetSelection, WatchLayout,
+    write_message, ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetPanelResult,
+    PageRefusalCode, PageRequested, PageRequestedOutcome, PanelResult, Panels, RequestId,
+    RequestPage, ResultAnnouncement, ResultMark, SelectionJson, SelectionReason,
+    SelectionSetOutcome, SetSelection, WatchLayout,
 };
 use combined::model::{Scope, SpaceId};
 use combined::ports::PageContext;
@@ -643,6 +643,53 @@ fn a_followed_panel_pages_the_connections_own_target() {
     assert_eq!(
         error_code(pull(&world, &mut b, 112, "followed", page)),
         ErrorCode::ResultGone
+    );
+
+    // Renewing a same-space watch retires the selected pulls queued before it, the later page's
+    // as well as the first page's.
+    let pull_message = |request: u64, result_id: u64| {
+        ClientMessage::GetPanelResult(GetPanelResult {
+            request: RequestId(request),
+            space: world.space.0.clone(),
+            panel: "followed".to_owned(),
+            result_id,
+        })
+    };
+    let mut bytes = Vec::new();
+    for message in [
+        pull_message(113, first_a.result_id),
+        pull_message(114, page),
+        ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(115),
+            space: world.space.0.clone(),
+        }),
+    ] {
+        write_message(&mut bytes, &message).unwrap();
+    }
+    a.send_bytes(&bytes);
+    for request in [113, 114] {
+        let answer = world
+            .next(&a, WAIT, |message| match message {
+                DaemonMessage::PanelResult(result) if result.request == RequestId(request) => {
+                    Some(Ok(result.clone()))
+                }
+                DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                    Some(Err(error.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("pull {request} was never answered"));
+        assert_eq!(error_code(answer), ErrorCode::ResultGone, "pull {request}");
+    }
+    let renewed = announced_in(&watch(&world, &mut a, 116), "followed");
+    assert_eq!(renewed.later_pages, [page]);
+    assert_eq!(
+        pull(&world, &mut a, 117, "followed", page)
+            .unwrap()
+            .result
+            .as_str(),
+        text,
+        "a pull under the renewed watch reads the page"
     );
 }
 
