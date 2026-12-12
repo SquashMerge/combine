@@ -1,4 +1,4 @@
-# Combine — Spec (rev 115)
+# Combine — Spec (rev 116)
 
 Updated 2026-12-12
 
@@ -6,10 +6,14 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
+**Changes from rev 115 (release: ad-hoc signed macOS app):**
+
+- **Signing.** The macOS app is signed ad hoc (`bundle.macOS.signingIdentity: "-"`), so the whole bundle carries a sealed signature; `tools/release/build` and the release workflow check it on each app unpacked from its zip (exact `Identifier=com.squashmerge.combine`, `Signature=adhoc`, sealed resources, a bound `Info.plist`). A downloaded app is still rejected on first launch until the user allows it once with Open Anyway; clearing the quarantine flag is the fallback (Releases and supported platforms, "Signing"). No key, secret or notarization.
+
 **Changes from rev 114 (release prep: 0.1.0, release workflow, Linux build):**
 
 - **Versions.** The workspace, the app and `app/web` are 0.1.0; the first release is the tag `v0.1.0`. The wire protocol keeps its own number (20).
-- **Release workflow.** `.github/workflows/release.yml` builds the daemon and CLI tarballs and the apps (the macOS app signed ad hoc) for macOS arm64 and x86_64 and Linux x86_64 and arm64 with `tools/release/build`, and on a tag creates a draft GitHub Release with `SHA256SUMS` (Releases and supported platforms).
+- **Release workflow.** `.github/workflows/release.yml` builds the daemon and CLI tarballs and the unsigned apps for macOS arm64 and x86_64 and Linux x86_64 and arm64 with `tools/release/build`, and on a tag creates a draft GitHub Release with `SHA256SUMS` (Releases and supported platforms).
 - **Linux.** The workspace builds and its tests pass on Linux; a `linux` CI job runs them and isn't a required check. The daemon ships a systemd user unit beside the launchd plist. Install steps are in `docs/install.md`.
 
 **Changes from rev 113 (#233: the `diff` View node):**
