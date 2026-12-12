@@ -67,7 +67,10 @@ paths = ["crates/combined/src/adapters/sources.rs", "crates/combined/src/adapter
 [layers.adapter-loader]
 app = "combined"
 order = 2
-paths = ["crates/combined/src/adapters/loader.rs", "crates/combined/src/adapters/loader/**"]
+paths = [
+  "crates/combined/src/adapters/loader.rs", "crates/combined/src/adapters/loader/**",
+  "crates/combined/src/adapters/loader/vendor/binder.js",
+]
 external = [
   { language = "rust", package = "rquickjs", stdlib = false },
   { language = "rust", package = "deno_core", stdlib = false },
@@ -252,4 +255,4 @@ paths = ["spike/**"]
 app = "combined"
 display = "hidden"
 order = 1
-paths = ["tools/**"]
+paths = ["tools/**", "tools/build-binder"]
