@@ -111,11 +111,14 @@ impl From<ServeError> for StartError {
 
 /// The daemon's entry point: runs the command named on the command line. `limits` is the
 /// process's open-file limit, which `serve` raises before it watches anything.
-pub fn main(limits: &dyn FdLimits) -> ExitCode {
+pub fn main(
+    limits: &dyn FdLimits,
+    mcp_spawner: Arc<dyn crate::ports::McpProcessSpawner>,
+) -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let result = cli::parse(args).and_then(|command| match command {
         Command::Serve { config } => {
-            run_serve(config.as_deref(), limits).map(|()| ExitCode::SUCCESS)
+            run_serve(config.as_deref(), limits, mcp_spawner).map(|()| ExitCode::SUCCESS)
         }
         Command::Connect { socket, config } => run_connect(socket, config.as_deref()),
         Command::Version => {
@@ -331,7 +334,11 @@ fn serve_options() -> ServeOptions {
 
 /// Runs the daemon until it fails or gets SIGTERM or SIGINT, which write every pending layout
 /// before it returns.
-fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), StartError> {
+fn run_serve(
+    config_flag: Option<&Path>,
+    limits: &dyn FdLimits,
+    mcp_spawner: Arc<dyn crate::ports::McpProcessSpawner>,
+) -> Result<(), StartError> {
     let env = DaemonEnv::from_process();
     let file = load_config(config_flag, &env)?;
     let resolved = config::resolve(file, &env)?;
@@ -380,48 +387,54 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
         // Pele's warm runtime builds now, beside the backend, and lives as long as the daemon.
         let diagram_check = diagram::build(DiagramLimits::default());
         let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
-        let wiring = sources::build(settings, env.home.clone(), Arc::clone(&wall));
-        let host_trust = plugins::build(config::config_dir(config_flag, &env));
-        let Some(backend) =
-            rpc::until_shutdown(shutdown.as_mut(), backend::build(&resolved.backend)).await
-        else {
-            return Ok(Served::Cancelled);
-        };
-        let mut parts = server_parts_with_panels(
-            backend?,
-            id_base,
-            host_id,
-            ids,
-            Arc::new(FsFileStore::with_fallback(layouts_dir)),
-            LayoutTiming::default(),
-            PanelParts {
-                diagram_check,
-                wall_clock: Arc::clone(&wall),
-                scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
-                timing: PanelTiming::default(),
-                loader: loader::build_with_sources(
-                    LoaderLimits::default(),
-                    Arc::clone(&wall),
-                    wiring.sources,
-                ),
-            },
-        )?;
-        parts.caller_identity = backend::caller_identity(&resolved.backend);
-        parts.host_trust = host_trust;
-        parts.streams = Some(StreamParts {
-            runner: wiring.streams,
-            lane: loader::build_lane(wall),
-            settings: wiring.settings,
-            limits: StreamLimits::production(),
-        });
-        serve_after_build_with(
-            parts,
-            &resolved.socket,
-            shutdown.as_mut(),
-            Arc::new(ServerStats::new()),
-            options,
-        )
-        .await
+        let wiring = sources::build(settings, env.home.clone(), Arc::clone(&wall), mcp_spawner);
+        let mcp = Arc::clone(&wiring.mcp);
+        let served = async {
+            let host_trust = plugins::build(config::config_dir(config_flag, &env));
+            let Some(backend) =
+                rpc::until_shutdown(shutdown.as_mut(), backend::build(&resolved.backend)).await
+            else {
+                return Ok(Served::Cancelled);
+            };
+            let mut parts = server_parts_with_panels(
+                backend?,
+                id_base,
+                host_id,
+                ids,
+                Arc::new(FsFileStore::with_fallback(layouts_dir)),
+                LayoutTiming::default(),
+                PanelParts {
+                    diagram_check,
+                    wall_clock: Arc::clone(&wall),
+                    scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
+                    timing: PanelTiming::default(),
+                    loader: loader::build_with_sources(
+                        LoaderLimits::default(),
+                        Arc::clone(&wall),
+                        wiring.sources,
+                    ),
+                },
+            )?;
+            parts.caller_identity = backend::caller_identity(&resolved.backend);
+            parts.host_trust = host_trust;
+            parts.streams = Some(StreamParts {
+                runner: wiring.streams,
+                lane: loader::build_lane(wall),
+                settings: wiring.settings,
+                limits: StreamLimits::production(),
+            });
+            serve_after_build_with(
+                parts,
+                &resolved.socket,
+                shutdown.as_mut(),
+                Arc::new(ServerStats::new()),
+                options,
+            )
+            .await
+        }
+        .await;
+        mcp.shutdown().await;
+        served
     });
     drop(data_dir);
     if let Ok(Served::Cancelled) = served {

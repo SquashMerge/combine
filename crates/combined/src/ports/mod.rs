@@ -8,6 +8,7 @@ mod file_store;
 mod git_probe;
 mod host_trust;
 mod loader_engine;
+mod mcp;
 mod monotonic;
 mod project_dirs;
 mod scratch_store;
@@ -46,10 +47,17 @@ pub use loader_engine::{
     LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES, LOADER_WORKERS, TRACE_MAX_BYTES,
     TRACE_MAX_ENTRIES,
 };
+pub use mcp::{
+    ApprovedMcp, McpArguments, McpCancel, McpCancelSender, McpExecution, McpFailure, McpProcess,
+    McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult, McpRunner, McpSpawnFailure,
+    McpTool, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
+};
 pub use monotonic::Monotonic;
 pub use project_dirs::{DirRefusal, ProjectDirs};
 pub use scratch_store::{ScratchDir, ScratchListing, ScratchStore};
-pub use settings_watch::{NoSettings, SettingsSnapshot, SettingsState, SettingsWatch};
+pub use settings_watch::{
+    McpGrant, McpGrants, NoSettings, SettingsSnapshot, SettingsState, SettingsWatch,
+};
 pub use source_runner::{
     CliCommand, CommandDone, CommandEnd, CommandFailure, RunningCommand, SourceRunner,
     CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES,

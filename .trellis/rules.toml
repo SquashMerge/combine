@@ -62,6 +62,10 @@ paths = ["crates/combined/src/adapters/herdr_core.rs", "crates/combined/src/adap
 app = "combined"
 order = 2
 paths = ["crates/combined/src/adapters/sources.rs", "crates/combined/src/adapters/sources/**"]
+external = [
+  { language = "rust", package = "rmcp", stdlib = false },
+  { language = "rust", package = "reqwest", stdlib = false },
+]
 
 # The loader isolate. The JS engine crates belong here and nowhere else.
 [layers.adapter-loader]

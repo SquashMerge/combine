@@ -1,8 +1,13 @@
 //! The host's settings.json, as the daemon last read it.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use crate::model::{HostSettings, SettingsError};
+use tokio::sync::watch;
+
+use super::McpTool;
+use crate::model::{HostSettings, McpServer, SettingsError};
 
 /// What the last read of settings.json found.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -50,6 +55,121 @@ impl SettingsSnapshot {
 pub trait SettingsWatch: Send + Sync {
     /// The settings now in force; never blocks on the file.
     fn current(&self) -> SettingsSnapshot;
+
+    /// Snapshot-only settings providers have no publication fence and cannot grant MCP access.
+    fn mcp_grant(&self, _tool: &McpTool) -> Option<McpGrant> {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct McpGrant(Arc<Grant>);
+
+struct Grant {
+    generation: u64,
+    gate: Arc<Mutex<()>>,
+    current: watch::Sender<bool>,
+    server: Arc<McpServer>,
+    tool: McpTool,
+}
+
+impl McpGrant {
+    pub fn generation(&self) -> u64 {
+        self.0.generation
+    }
+
+    pub fn server(&self) -> &McpServer {
+        &self.0.server
+    }
+
+    pub fn tool(&self) -> &McpTool {
+        &self.0.tool
+    }
+
+    pub fn is_current(&self) -> bool {
+        *self.0.current.borrow()
+    }
+
+    pub async fn revoked(&self) {
+        let _ = self
+            .0
+            .current
+            .subscribe()
+            .wait_for(|current| !*current)
+            .await;
+    }
+
+    /// Commit a nonblocking start marker under the publication gate. The callback must
+    /// not do I/O, wait for anything, or call back into the publisher.
+    pub fn try_admit_start<T>(&self, commit: impl FnOnce() -> T) -> Option<T> {
+        let gate = self.0.gate.lock().unwrap();
+        if !self.is_current() {
+            drop(gate);
+            return None;
+        }
+        Some(commit())
+    }
+}
+
+/// Keep this beside the snapshot under the publisher's existing lock. `publish` also
+/// orders the snapshot replacement and grant transition with admissions on old handles.
+#[derive(Default)]
+pub struct McpGrants {
+    gate: Arc<Mutex<()>>,
+    handles: BTreeMap<(String, String, String), McpGrant>,
+}
+
+impl McpGrants {
+    pub fn get(&self, tool: &McpTool) -> Option<McpGrant> {
+        self.handles
+            .values()
+            .find(|grant| grant.tool() == tool)
+            .cloned()
+    }
+
+    pub fn publish(&mut self, settings: &HostSettings, replace_snapshot: impl FnOnce()) {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+        let _gate = self.gate.lock().unwrap();
+        let mut next = BTreeMap::new();
+        for server in settings.mcp().servers() {
+            let server = Arc::new(server.clone());
+            for name in settings.mcp().effective_tools(&server) {
+                let Ok(tool) = McpTool::new(&server.label, name) else {
+                    continue;
+                };
+                let key = (
+                    server.label.clone(),
+                    server.definition_hash.clone(),
+                    name.clone(),
+                );
+                let grant = self.handles.remove(&key).unwrap_or_else(|| {
+                    McpGrant(Arc::new(Grant {
+                        generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+                        gate: Arc::clone(&self.gate),
+                        current: watch::Sender::new(true),
+                        server: Arc::clone(&server),
+                        tool,
+                    }))
+                });
+                next.insert(key, grant);
+            }
+        }
+        for removed in self.handles.values() {
+            removed.0.current.send_replace(false);
+        }
+        self.handles = next;
+        replace_snapshot();
+    }
+}
+
+impl Drop for McpGrants {
+    fn drop(&mut self) {
+        let _gate = self.gate.lock().unwrap();
+        for grant in self.handles.values() {
+            grant.0.current.send_replace(false);
+        }
+    }
 }
 
 /// No settings: every read answers [`SettingsSnapshot::missing`].
@@ -59,5 +179,78 @@ pub struct NoSettings;
 impl SettingsWatch for NoSettings {
     fn current(&self) -> SettingsSnapshot {
         SettingsSnapshot::missing()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::parse_host_settings;
+
+    fn approved(tools: &[&str]) -> HostSettings {
+        let mut file = serde_json::json!({
+            "version":1, "mcp":{"servers":[{"label":"host","transport":"http","url":"https://example.test/mcp"}]}
+        });
+        let bare = parse_host_settings(&file.to_string()).unwrap();
+        file["mcp"]["approvals"]["host"] = serde_json::json!({
+            "hash":bare.mcp().servers()[0].definition_hash, "tools":tools
+        });
+        parse_host_settings(&file.to_string()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn publication_invalidates_only_removed_tools_and_renewal_has_a_new_identity() {
+        let mut grants = McpGrants::default();
+        let read = McpTool::new("host", "Read").unwrap();
+        let other = McpTool::new("host", "Other").unwrap();
+        let both = approved(&["Read", "Other"]);
+        grants.publish(&both, || {});
+        let read_first = grants.get(&read).unwrap();
+        let other_first = grants.get(&other).unwrap();
+        assert!(read_first.try_admit_start(|| true).unwrap());
+        let wait = tokio::spawn({
+            let read_first = read_first.clone();
+            async move { read_first.revoked().await }
+        });
+        grants.publish(&approved(&["Other"]), || {});
+        tokio::time::timeout(std::time::Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!read_first.is_current());
+        assert!(read_first
+            .try_admit_start(|| panic!("old grant admitted a start"))
+            .is_none());
+        assert!(grants.get(&read).is_none());
+        assert!(other_first.is_current());
+        assert_eq!(
+            grants.get(&other).unwrap().generation(),
+            other_first.generation()
+        );
+        grants.publish(&both, || {});
+        assert_ne!(
+            grants.get(&read).unwrap().generation(),
+            read_first.generation()
+        );
+        assert!(!read_first.is_current());
+        assert!(grants.get(&read).unwrap().is_current());
+    }
+
+    #[test]
+    fn snapshot_only_provider_cannot_admit_an_mcp_start() {
+        struct SnapshotOnly(SettingsSnapshot);
+        impl SettingsWatch for SnapshotOnly {
+            fn current(&self) -> SettingsSnapshot {
+                self.0.clone()
+            }
+        }
+        let watch = SnapshotOnly(SettingsSnapshot {
+            settings: Arc::new(approved(&["Read"])),
+            state: SettingsState::Loaded,
+            generation: 1,
+        });
+        assert!(watch
+            .mcp_grant(&McpTool::new("host", "Read").unwrap())
+            .is_none());
     }
 }
