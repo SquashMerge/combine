@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::model::{
@@ -541,6 +541,130 @@ fn v2_scan_budget_rotates_uncached_checks_and_publishes_only_whole_snapshots() {
         &last,
         next.plugins[4].approved.as_ref().unwrap()
     ));
+}
+
+#[test]
+fn v2_scan_budget_shares_the_remainder_restarts_an_install_and_forgets_a_removed_cursor() {
+    struct ScriptedWork {
+        ms: Arc<AtomicU64>,
+        second_kind_calls: AtomicUsize,
+        seen: Mutex<Vec<String>>,
+        real: Arc<dyn ViewCheck>,
+    }
+
+    impl ViewCheck for ScriptedWork {
+        fn check(
+            &self,
+            view: &str,
+            expired: Arc<dyn Fn() -> bool + Send + Sync>,
+            stop: Arc<AtomicBool>,
+        ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+            let view_json: serde_json::Value = serde_json::from_str(view).unwrap();
+            let marker = view_json["value"].as_str().unwrap();
+            self.seen.lock().unwrap().push(marker.to_owned());
+            assert!(!expired(), "a check was started after expiry: {marker}");
+            let result = self.real.check(view, expired.clone(), stop);
+            let spent = match marker {
+                "a" => 600,
+                "b-first" => 250,
+                "b-second" => {
+                    let first = self.second_kind_calls.fetch_add(1, Ordering::Relaxed) == 0;
+                    self.ms.fetch_add(149, Ordering::Relaxed);
+                    assert!(
+                        !expired(),
+                        "the deadline is inclusive of the last millisecond"
+                    );
+                    self.ms.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(
+                        expired(),
+                        first,
+                        "B inherits A's spent time on the first pass only"
+                    );
+                    0
+                }
+                _ => 0,
+            };
+            self.ms.fetch_add(spent, Ordering::Relaxed);
+            result
+        }
+    }
+
+    let dir = ShortTempDir::new();
+    let put = |name: &str, kinds: &[(&str, &str)]| {
+        let manifest = json!({
+            "version": 1, "name": name, "release": "1.0.0",
+            "kinds": kinds.iter().map(|(name, _)| name).collect::<Vec<_>>()
+        });
+        let mut files = vec![("plugin.json".to_owned(), manifest.to_string())];
+        files.extend(kinds.iter().map(|(name, marker)| {
+            (
+                format!("kinds/{name}.json"),
+                json!({
+                    "version": 1, "title": "View", "record": "combine/issue@1",
+                    "view": {"node": "markdown", "value": marker}
+                })
+                .to_string(),
+            )
+        }));
+        install(name, "1.0.0", &store(dir.path(), &files))
+    };
+    let a = put("a", &[("list", "a")]);
+    let b = put(
+        "b",
+        &[
+            ("first", "b-first"),
+            ("second", "b-second"),
+            ("third", "b-third"),
+        ],
+    );
+    let c = put("c", &[("list", "c")]);
+    let trust_file = |installs: &[&PluginInstall]| {
+        installs.iter().fold(TrustFile::empty(), |file, install| {
+            file.with_install((*install).clone()).unwrap()
+        })
+    };
+    write_trust(dir.path(), &trust_file(&[&a, &b, &c]));
+    let ms = Arc::new(AtomicU64::new(0));
+    let check = Arc::new(ScriptedWork {
+        ms: ms.clone(),
+        second_kind_calls: AtomicUsize::new(0),
+        seen: Mutex::default(),
+        real: build_view_check(),
+    });
+    let origin = Instant::now();
+    let trust = FsHostTrust::unwatched_with_view_clock(
+        dir.path(),
+        Arc::new(|_| {}),
+        check.clone(),
+        Arc::new(move || origin + Duration::from_millis(ms.load(Ordering::Relaxed))),
+    );
+    let take_calls = || std::mem::take(&mut *check.seen.lock().unwrap());
+    let first = trust.current();
+    assert_eq!(take_calls(), ["a", "b-first", "b-second"]);
+    assert!(first.plugins[0].approved.is_ok());
+    assert_eq!(
+        first.plugins[1].approved.as_ref().unwrap_err(),
+        "the kind b/second: the view check could not finish (time limit)"
+    );
+    assert_eq!(
+        first.plugins[2].approved.as_ref().unwrap_err(),
+        "its view check could not finish (scan budget exhausted)"
+    );
+
+    trust.reread();
+    assert_eq!(take_calls(), ["c", "b-first", "b-second", "b-third"]);
+    assert!(trust.current().plugins.iter().all(|p| p.approved.is_ok()));
+
+    // Remove the last attempted identity on a scan that checks nothing. Reintroducing
+    // it must not pick up the old cursor and let the new D go ahead of B.
+    write_trust(dir.path(), &trust_file(&[&a, &c]));
+    trust.reread();
+    assert!(take_calls().is_empty());
+    let d = put("d", &[("list", "d")]);
+    write_trust(dir.path(), &trust_file(&[&a, &b, &c, &d]));
+    trust.reread();
+    assert_eq!(take_calls(), ["b-first", "b-second", "b-third", "d"]);
+    assert!(trust.current().plugins.iter().all(|p| p.approved.is_ok()));
 }
 
 #[test]

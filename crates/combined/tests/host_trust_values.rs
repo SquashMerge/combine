@@ -208,6 +208,162 @@ fn v2_initial_snapshot_refuses_an_unknown_node() {
 }
 
 #[test]
+fn v2_initial_snapshot_reports_only_the_first_ordered_authored_error() {
+    let checker = build_view_check();
+    for (view, pointer, expected) in [
+        (
+            r#"{"node":"stack","aardvark":true}"#,
+            "/aardvark",
+            "the kind acme/list: the view at /aardvark ",
+        ),
+        (
+            r#"{"node":"stack","zebra":true}"#,
+            "",
+            "the kind acme/list: the view needs children",
+        ),
+    ] {
+        let diagnostics = checker
+            .check(view, Arc::new(|| false), Arc::default())
+            .unwrap();
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0].pointer, pointer);
+        let kind = KIND.replace(r#""view":{}"#, &format!(r#""view":{view}"#));
+        let dir = kind_plugin(&kind);
+        let trust = open(dir.path());
+        let reason = trust.current().plugins[0].approved.clone().unwrap_err();
+        assert!(reason.starts_with(expected), "{reason}");
+        let first = &diagnostics[0];
+        let at = if first.pointer.is_empty() {
+            String::new()
+        } else {
+            format!(" at {}", first.pointer)
+        };
+        assert_eq!(
+            reason,
+            format!("the kind acme/list: the view{at} {}", first.message)
+        );
+        assert!(!reason.contains(&diagnostics[1].message));
+    }
+}
+
+#[test]
+fn v2_checks_and_approves_the_captured_bytes_even_if_a_later_kind_file_is_edited() {
+    struct EditDuringCheck {
+        edit: Mutex<Option<PathBuf>>,
+        real: Arc<dyn ViewCheck>,
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl ViewCheck for EditDuringCheck {
+        fn check(
+            &self,
+            view: &str,
+            expired: Arc<dyn Fn() -> bool + Send + Sync>,
+            stop: Arc<AtomicBool>,
+        ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+            if let Some(file) = self.edit.lock().unwrap().take() {
+                let edited = KIND.replace(r#""view":{}"#, r#""view":{"node":"unknown"}"#);
+                fs::write(file, edited).unwrap();
+            }
+            self.seen.lock().unwrap().push(view.to_owned());
+            self.real.check(view, expired, stop)
+        }
+    }
+
+    let dir = ShortTempDir::new();
+    let manifest = MANIFEST.replace(r#"["list"]"#, r#"["zeta","list"]"#);
+    // Whitespace is deliberate: the check receives the actual captured View JSON text.
+    let later = KIND.replace(
+        r#""view":{}"#,
+        r#""view":{ "node":"markdown", "value":"before" }"#,
+    );
+    let install = store(
+        &dir,
+        &[
+            ("plugin.json", manifest.as_bytes()),
+            ("l.js", LOADER.as_bytes()),
+            ("kinds/zeta.json", KIND.as_bytes()),
+            ("kinds/list.json", later.as_bytes()),
+        ],
+    );
+    let file = dir
+        .path()
+        .join("plugins")
+        .join(&install.hash)
+        .join("kinds/list.json");
+    write(&dir, &TrustFile::empty().with_install(install).unwrap());
+    let checker = Arc::new(EditDuringCheck {
+        edit: Mutex::new(Some(file.clone())),
+        real: build_view_check(),
+        seen: Mutex::default(),
+    });
+    let trust = FsHostTrust::unwatched_checked(dir.path(), Arc::new(|_| {}), checker.clone());
+    let snapshot = trust.current();
+    let approved = snapshot.plugins[0].approved.as_ref().unwrap();
+    assert_eq!(
+        checker.seen.lock().unwrap().as_slice(),
+        ["{}", r#"{ "node":"markdown", "value":"before" }"#]
+    );
+    assert_eq!(&*approved.kinds["list"], later.as_bytes());
+    assert!(fs::read_to_string(file)
+        .unwrap()
+        .contains(r#""node":"unknown""#));
+
+    trust.reread();
+    let changed = trust.current();
+    assert!(changed.plugins[0]
+        .approved
+        .as_ref()
+        .unwrap_err()
+        .contains("no longer match"));
+    assert_eq!(
+        checker.seen.lock().unwrap().len(),
+        2,
+        "hash mismatch wins before checking"
+    );
+}
+
+#[test]
+fn v2_unreadable_trust_reuses_file_records_but_not_a_previously_verified_install() {
+    let dir = kind_plugin(KIND);
+    let trust = open(dir.path());
+    let value = approval("acme.test", json!("prior"), 1);
+    trust.record_value(value.clone()).unwrap();
+    let before = trust.current();
+    assert!(before.plugins[0].approved.is_ok());
+    let path = dir.path().join("trust.json");
+    let saved = dir.path().join("saved.json");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    let kind = dir
+        .path()
+        .join("plugins")
+        .join(&before.plugins[0].install.hash)
+        .join("kinds/list.json");
+    fs::write(&kind, b"{}").unwrap();
+    trust.reread();
+    let unreadable = trust.current();
+    let TrustState::Invalid(error) = unreadable.state else {
+        panic!("expected unreadable trust");
+    };
+    assert!(error.detail.contains("couldn't be read"), "{error}");
+    assert!(Arc::ptr_eq(&unreadable.file, &before.file));
+    assert_eq!(unreadable.file.values(), [value]);
+    assert!(unreadable.plugins[0]
+        .approved
+        .as_ref()
+        .unwrap_err()
+        .contains("no longer match"));
+
+    fs::remove_dir(&path).unwrap();
+    fs::rename(saved, path).unwrap();
+    fs::write(&kind, KIND).unwrap();
+    trust.reread();
+    assert_eq!(trust.current().state, TrustState::Loaded);
+    assert!(trust.current().plugins[0].approved.is_ok());
+}
+
+#[test]
 fn v2_initial_snapshot_bounds_and_escapes_authored_pointers() {
     let reason = |member: &str| {
         let view = json!({

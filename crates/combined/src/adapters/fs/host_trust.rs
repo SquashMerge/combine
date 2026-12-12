@@ -62,6 +62,7 @@ const MANIFEST_FILE: &str = "plugin.json";
 
 type Log = Arc<dyn Fn(&str) + Send + Sync>;
 type Hook = Arc<dyn Fn() + Send + Sync>;
+type ViewClock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// What one read of trust.json found, as compared with the read before.
 #[derive(PartialEq, Eq)]
@@ -175,6 +176,7 @@ struct Inner {
     dir: PathBuf,
     log: Log,
     checker: Arc<dyn ViewCheck>,
+    view_clock: ViewClock,
     work: Mutex<Work>,
     snapshot: Mutex<HostTrustSnapshot>,
     hooks: Mutex<Vec<Hook>>,
@@ -224,11 +226,22 @@ impl FsHostTrust {
         checker: Arc<dyn ViewCheck>,
         stop: &Arc<AtomicBool>,
     ) -> Arc<FsHostTrust> {
+        Self::prepare_with_view_clock(config_dir, log, checker, stop, Arc::new(Instant::now))
+    }
+
+    fn prepare_with_view_clock(
+        config_dir: impl Into<PathBuf>,
+        log: Log,
+        checker: Arc<dyn ViewCheck>,
+        stop: &Arc<AtomicBool>,
+        view_clock: ViewClock,
+    ) -> Arc<FsHostTrust> {
         let trust = Arc::new(FsHostTrust {
             inner: Arc::new(Inner {
                 dir: config_dir.into(),
                 log,
                 checker,
+                view_clock,
                 work: Mutex::new(Work::default()),
                 snapshot: Mutex::new(HostTrustSnapshot::missing()),
                 hooks: Mutex::new(Vec::new()),
@@ -246,6 +259,17 @@ impl FsHostTrust {
         checker: Arc<dyn ViewCheck>,
     ) -> Arc<FsHostTrust> {
         Self::prepare(config_dir, log, checker, &Arc::default())
+    }
+
+    /// Reads a real store with a test clock for the cooperative ViewCheck budget only.
+    #[cfg(feature = "test-support")]
+    pub fn unwatched_with_view_clock(
+        config_dir: impl Into<PathBuf>,
+        log: Log,
+        checker: Arc<dyn ViewCheck>,
+        view_clock: ViewClock,
+    ) -> Arc<FsHostTrust> {
+        Self::prepare_with_view_clock(config_dir, log, checker, &Arc::default(), view_clock)
     }
 
     /// Reads trust.json again, then checks each loaded plugin's files against their
@@ -470,14 +494,16 @@ impl Inner {
                         Err(KindViewRefusal::ScanBudget)
                     } else {
                         work.cursor = Some(install.clone());
-                        let start = Instant::now();
+                        let start = (self.view_clock)();
                         let deadline = start + remaining;
+                        let now = self.view_clock.clone();
                         let expired: Arc<dyn Fn() -> bool + Send + Sync> =
-                            Arc::new(move || Instant::now() >= deadline);
+                            Arc::new(move || now() >= deadline);
                         let checked = files.definitions.iter().try_for_each(|kind| {
                             check_kind_view(kind, &*self.checker, Arc::clone(&expired), stop)
                         });
-                        remaining = remaining.saturating_sub(start.elapsed());
+                        remaining = remaining
+                            .saturating_sub((self.view_clock)().saturating_duration_since(start));
                         checked
                     };
                     let verdict = checked
@@ -832,6 +858,19 @@ fn watch_loop(inner: Weak<Inner>, reread: Duration, arm: ArmFn, ready: Option<mp
 mod tests {
     use super::*;
 
+    struct NoKinds;
+
+    impl ViewCheck for NoKinds {
+        fn check(
+            &self,
+            _: &str,
+            _: Arc<dyn Fn() -> bool + Send + Sync>,
+            _: Arc<AtomicBool>,
+        ) -> Result<Vec<crate::ports::ViewDiagnostic>, crate::ports::ViewCheckError> {
+            panic!("the staging test has no kinds to check")
+        }
+    }
+
     fn approval(hash: &str) -> ManifestApproval {
         ManifestApproval {
             hash: hash.to_string(),
@@ -850,11 +889,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(TRUST_FILE);
         fs::write(&path, TrustFile::empty().encode()).unwrap();
-        let trust = FsHostTrust::unwatched_checked(
-            &dir,
-            Arc::new(|_: &str| {}),
-            crate::wiring::loader::build_view_check(),
-        );
+        let trust = FsHostTrust::unwatched_checked(&dir, Arc::new(|_: &str| {}), Arc::new(NoKinds));
         let edited = TrustFile::empty()
             .with_approval(approval(&"b".repeat(64)))
             .encode();

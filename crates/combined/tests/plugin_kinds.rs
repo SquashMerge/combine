@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use combined::core::{
     check_plugin, check_plugin_kinds, input_hash, kind_descriptor, resolve, resolve_panel_kinds,
-    resolve_params, Descriptor, ExecutionManifest, KindIndex, LockInput, ManifestRead, PanelKinds,
-    ProblemCode, SettingsInput,
+    resolve_params, Descriptor, ExecutionManifest, KindIndex, KindRegistry, LockInput,
+    ManifestRead, PanelKinds, ProblemCode, SettingsInput,
 };
 use combined::model::{
-    parse_plugin_manifest, ApprovedPlugin, ParamSchema, PluginInstall, PluginRef, Release, Scope,
+    parse_plugin_manifest, ApprovedPlugin, KindId, ParamSchema, PluginInstall, PluginRef, Release,
+    Scope,
 };
 use combined::ports::LoadedPlugin;
 
@@ -65,6 +66,13 @@ fn v2_unknown_node_is_structural_input() {
     let manifest = parse_plugin_manifest(PLUGIN.as_bytes()).unwrap();
     let unknown = LIST.replace(r#""view":{}"#, r#""view":{"node":"unknown"}"#);
     assert_eq!(check(&manifest, &[("kinds/list.json", &unknown)]), Ok(()));
+    let id = KindId::parse("acme/list").unwrap();
+    let mut registry = KindRegistry::with_built_ins().unwrap();
+    let registered = registry
+        .register_plugin_kind(id.clone(), 1, unknown.as_bytes())
+        .unwrap();
+    assert!(Arc::ptr_eq(&registered, &registry.resolve(&id).unwrap()));
+    assert_eq!(registered.view().unwrap()["node"], "unknown");
 }
 
 #[test]

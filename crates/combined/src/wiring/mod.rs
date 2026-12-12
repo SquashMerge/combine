@@ -284,17 +284,29 @@ pub async fn serve_after_build<S: Future<Output = ()>>(
 pub async fn serve_after_build_with<S: Future<Output = ()>>(
     parts: ServerParts,
     socket_path: &Path,
+    shutdown: Pin<&mut S>,
+    stats: Arc<ServerStats>,
+    options: ServeOptions,
+) -> Result<Served, StartError> {
+    serve_after_build_then(parts, socket_path, shutdown, stats, options, |_| {}).await
+}
+
+async fn serve_after_build_then<S: Future<Output = ()>>(
+    mut parts: ServerParts,
+    socket_path: &Path,
     mut shutdown: Pin<&mut S>,
     stats: Arc<ServerStats>,
     options: ServeOptions,
+    activate: impl FnOnce(&mut ServerParts),
 ) -> Result<Served, StartError> {
     let backend = Arc::clone(parts.driver.backend());
     let Some(watched) = rpc::until_shutdown(shutdown.as_mut(), rpc::watch_backend(&*backend)).await
     else {
         return Ok(Served::Cancelled);
     };
-    let watched = watched.map_err(StartError::from)?;
+    let watched = watched?;
     let bound = socket::bind(socket_path)?;
+    activate(&mut parts);
     rpc::serve_watched(bound, parts, watched, options, shutdown, stats)
         .await
         .map_err(StartError::from)?;
@@ -328,6 +340,12 @@ fn serve_options() -> ServeOptions {
 
 struct PreparedTrust(Option<Arc<FsHostTrust>>);
 
+impl PreparedTrust {
+    fn activate(self, parts: &mut ServerParts) {
+        parts.host_trust = plugins::watch(self.0);
+    }
+}
+
 async fn prepare_trust<S: Future<Output = ()>>(
     dir: Option<PathBuf>,
     checker: Arc<dyn ViewCheck>,
@@ -337,7 +355,7 @@ async fn prepare_trust<S: Future<Output = ()>>(
     let mut preparation = tokio::task::spawn_blocking({
         let stop = Arc::clone(&stop);
         move || {
-            panels::check_shipped(&*checker, &stop)?;
+            panels::check_shipped(&*checker, &stop, std::time::Instant::now)?;
             Ok(PreparedTrust(plugins::prepare(dir, checker, &stop)))
         }
     });
@@ -371,6 +389,13 @@ struct Startup {
     home: Option<PathBuf>,
 }
 
+struct StartupInputs<B, A> {
+    backend: B,
+    checker: Arc<dyn ViewCheck>,
+    loader_limits: LoaderLimits,
+    activate: A,
+}
+
 impl Startup {
     fn open(
         resolved: ResolvedConfig,
@@ -398,8 +423,10 @@ impl Startup {
 
     async fn serve<S: Future<Output = ()>>(
         self,
-        checker: Arc<dyn ViewCheck>,
-        loader_limits: LoaderLimits,
+        inputs: StartupInputs<
+            impl Future<Output = Result<Arc<dyn TerminalBackend>, StartError>>,
+            impl FnOnce(PreparedTrust, &mut ServerParts),
+        >,
         mut shutdown: Pin<&mut S>,
         options: ServeOptions,
     ) -> Result<Served, StartError> {
@@ -414,8 +441,7 @@ impl Startup {
             settings,
             home,
         } = self;
-        let Some(PreparedTrust(host_trust)) =
-            prepare_trust(config_dir, checker, shutdown.as_mut()).await?
+        let Some(host_trust) = prepare_trust(config_dir, inputs.checker, shutdown.as_mut()).await?
         else {
             return Ok(Served::Cancelled);
         };
@@ -423,9 +449,7 @@ impl Startup {
         let diagram_check = diagram::build(DiagramLimits::default());
         let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
         let wiring = sources::build(settings, home, Arc::clone(&wall));
-        let Some(backend) =
-            rpc::until_shutdown(shutdown.as_mut(), backend::build(&resolved.backend)).await
-        else {
+        let Some(backend) = rpc::until_shutdown(shutdown.as_mut(), inputs.backend).await else {
             return Ok(Served::Cancelled);
         };
         let mut parts = server_parts_with_panels(
@@ -441,7 +465,7 @@ impl Startup {
                 scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
                 timing: PanelTiming::default(),
                 loader: loader::build_with_sources(
-                    loader_limits,
+                    inputs.loader_limits,
                     Arc::clone(&wall),
                     wiring.sources,
                 ),
@@ -454,19 +478,13 @@ impl Startup {
             settings: wiring.settings,
             limits: StreamLimits::production(),
         });
-        if rpc::until_shutdown(shutdown.as_mut(), std::future::ready(()))
-            .await
-            .is_none()
-        {
-            return Ok(Served::Cancelled);
-        }
-        parts.host_trust = plugins::watch(host_trust);
-        serve_after_build_with(
+        serve_after_build_then(
             parts,
             &resolved.socket,
             shutdown,
             Arc::new(ServerStats::new()),
             options,
+            |parts| (inputs.activate)(host_trust, parts),
         )
         .await
     }
@@ -491,6 +509,7 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
     );
     let options = serve_options();
 
+    let backend_choice = resolved.backend.clone();
     let startup = Startup::open(resolved, config_flag, &env)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -513,8 +532,12 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
         });
         startup
             .serve(
-                loader::build_view_check(),
-                LoaderLimits::default(),
+                StartupInputs {
+                    backend: backend::build(&backend_choice),
+                    checker: loader::build_view_check(),
+                    loader_limits: LoaderLimits::default(),
+                    activate: PreparedTrust::activate,
+                },
                 shutdown.as_mut(),
                 options,
             )
@@ -530,13 +553,21 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
 mod v2_startup {
     use super::*;
     use crate::adapters::fs::data_dir::DataDirError;
-    use crate::model::{plugin_hash, PluginInstall, Release, Scope, TrustFile};
-    use crate::ports::{ViewCheckError, ViewDiagnostic};
-    use crate::testing::{ShortTempDir, WireClient};
+    use crate::model::{
+        plugin_hash, PluginInstall, Release, Scope, SpawnSpec, TermEvent, TermInfo, TrustFile,
+    };
+    use crate::ports::{
+        AttachOptions, Attachment, BackendResult, Capabilities, LoaderEngineError, LoaderEvents,
+        LoaderRequest, PromptOutcome, ViewCheckError, ViewDiagnostic,
+    };
+    use crate::testing::{FakeBackend, FakeConfig, ShortTempDir, WireClient};
+    use combine_protocol::TermId;
+    use futures::stream::BoxStream;
     use std::fs;
+    use std::sync::atomic::AtomicU64;
     use std::sync::{mpsc, Mutex};
     use std::time::{Duration, Instant};
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, Notify};
     use tokio::time::timeout;
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -555,6 +586,22 @@ mod v2_startup {
             &DaemonEnv::default(),
         )
         .unwrap()
+    }
+
+    fn inputs<A>(
+        checker: Arc<dyn ViewCheck>,
+        loader_limits: LoaderLimits,
+        activate: A,
+    ) -> StartupInputs<impl Future<Output = Result<Arc<dyn TerminalBackend>, StartError>>, A>
+    where
+        A: FnOnce(PreparedTrust, &mut ServerParts),
+    {
+        StartupInputs {
+            backend: backend::build(&backend::BackendChoice::Fake),
+            checker,
+            loader_limits,
+            activate,
+        }
     }
 
     fn install(dir: &ShortTempDir) {
@@ -620,6 +667,7 @@ mod v2_startup {
                 seen: Mutex::default(),
             });
             let (stop, stopped) = oneshot::channel();
+            let (serving, engine) = oneshot::channel();
             let checker = check.clone();
             let task = tokio::spawn(async move {
                 let mut shutdown = std::pin::pin!(async {
@@ -631,7 +679,14 @@ mod v2_startup {
                     ..LoaderLimits::default()
                 };
                 startup
-                    .serve(checker, limits, shutdown.as_mut(), ServeOptions::default())
+                    .serve(
+                        inputs(checker, limits, |trust, parts| {
+                            assert!(serving.send(Arc::clone(&parts.loader_engine)).is_ok());
+                            trust.activate(parts);
+                        }),
+                        shutdown.as_mut(),
+                        ServeOptions::default(),
+                    )
                     .await
             });
             timeout(WAIT, async {
@@ -645,6 +700,21 @@ mod v2_startup {
             tokio::task::spawn_blocking(move || WireClient::open(&socket))
                 .await
                 .unwrap();
+            let engine = timeout(WAIT, engine).await.unwrap().unwrap();
+            let run = engine.run(LoaderRequest {
+                source: "export default () => [];".into(),
+                params: "{}".into(),
+                selection: None,
+                allowed_cli: None,
+                events: LoaderEvents::default(),
+                may_stream: false,
+                record_schema: None,
+                page: None,
+            });
+            assert!(matches!(
+                timeout(WAIT, run).await.unwrap(),
+                Err(LoaderEngineError::Unavailable(_))
+            ));
             stop.send(()).unwrap();
             assert_eq!(
                 timeout(WAIT, task).await.unwrap().unwrap().unwrap(),
@@ -697,11 +767,14 @@ mod v2_startup {
             let mut shutdown = std::pin::pin!(std::future::pending());
             let error = startup
                 .serve(
-                    Arc::new(Broken {
-                        real: loader::build_view_check(),
-                        authored,
-                    }),
-                    LoaderLimits::default(),
+                    inputs(
+                        Arc::new(Broken {
+                            real: loader::build_view_check(),
+                            authored,
+                        }),
+                        LoaderLimits::default(),
+                        PreparedTrust::activate,
+                    ),
                     shutdown.as_mut(),
                     ServeOptions::default(),
                 )
@@ -765,6 +838,43 @@ mod v2_startup {
         assert!(!dir.sock("daemon.sock.lock").exists());
     }
 
+    #[test]
+    fn shipped_kinds_share_the_remainder_and_reject_a_late_pass() {
+        struct Advance(Arc<AtomicU64>);
+        impl ViewCheck for Advance {
+            fn check(
+                &self,
+                view: &str,
+                expired: Expired,
+                _: Arc<AtomicBool>,
+            ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+                assert_eq!(view, "{}");
+                assert!(!expired());
+                if self.0.load(Ordering::Relaxed) == 0 {
+                    self.0.store(700, Ordering::Relaxed);
+                    assert!(!expired());
+                } else {
+                    self.0.store(999, Ordering::Relaxed);
+                    assert!(!expired());
+                    self.0.store(1000, Ordering::Relaxed);
+                    assert!(expired(), "the second kind must not get a fresh second");
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        let base = Instant::now();
+        let ms = Arc::new(AtomicU64::new(0));
+        let checker = Advance(ms.clone());
+        let result = panels::check_shipped(&checker, &Arc::default(), move || {
+            base + Duration::from_millis(ms.load(Ordering::Relaxed))
+        });
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the kind combine/placeholder-notes: the view check could not finish (time limit)"
+        );
+    }
+
     #[tokio::test]
     async fn shutdown_joins_the_initial_trust_read_before_releasing_the_data_dir() {
         let dir = ShortTempDir::new();
@@ -781,13 +891,16 @@ mod v2_startup {
             });
             startup
                 .serve(
-                    Arc::new(HeldRead {
-                        real: loader::build_view_check(),
-                        entered: Mutex::new(Some(entered)),
-                        cancelled: Mutex::new(Some(cancelled)),
-                        release: Mutex::new(held),
-                    }),
-                    LoaderLimits::default(),
+                    inputs(
+                        Arc::new(HeldRead {
+                            real: loader::build_view_check(),
+                            entered: Mutex::new(Some(entered)),
+                            cancelled: Mutex::new(Some(cancelled)),
+                            release: Mutex::new(held),
+                        }),
+                        LoaderLimits::default(),
+                        |_, _| panic!("trust watcher started on cancelled preparation"),
+                    ),
                     shutdown.as_mut(),
                     ServeOptions::default(),
                 )
@@ -809,5 +922,106 @@ mod v2_startup {
         );
         assert!(DataDir::open(&data).is_ok());
         assert_no_listener(&dir);
+    }
+
+    struct HeldBackend {
+        hold_watch: bool,
+        entered: Arc<Notify>,
+        capabilities: Capabilities,
+    }
+
+    #[async_trait::async_trait]
+    impl TerminalBackend for HeldBackend {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+
+        fn instance(&self) -> Option<String> {
+            None
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.capabilities
+        }
+
+        async fn watch(&self) -> BackendResult<BoxStream<'static, TermEvent>> {
+            if self.hold_watch {
+                self.entered.notify_one();
+                std::future::pending().await
+            } else {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+        }
+
+        async fn list(&self) -> BackendResult<Vec<TermInfo>> {
+            assert!(!self.hold_watch);
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+
+        async fn spawn(&self, _: SpawnSpec) -> BackendResult<TermId> {
+            unreachable!("no socket was bound")
+        }
+
+        async fn attach(&self, _: &TermId, _: AttachOptions) -> BackendResult<Box<dyn Attachment>> {
+            unreachable!("no socket was bound")
+        }
+
+        async fn kill(&self, _: &TermId) -> BackendResult<()> {
+            unreachable!("no socket was bound")
+        }
+
+        async fn remove(&self, _: &TermId) -> BackendResult<()> {
+            unreachable!("no socket was bound")
+        }
+
+        async fn send_prompt(&self, _: &TermId, _: &str) -> BackendResult<PromptOutcome> {
+            unreachable!("no socket was bound")
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_backend_watch_or_list_never_activates_the_trust_watcher() {
+        for hold_watch in [true, false] {
+            let dir = ShortTempDir::new();
+            install(&dir);
+            let startup = startup(&dir, true);
+            let entered = Arc::new(Notify::new());
+            let backend: Arc<dyn TerminalBackend> = Arc::new(HeldBackend {
+                hold_watch,
+                entered: entered.clone(),
+                capabilities: FakeBackend::new(FakeConfig::default()).0.capabilities(),
+            });
+            let (stop, stopped) = oneshot::channel();
+            let (activated, activation) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let mut shutdown = std::pin::pin!(async {
+                    let _ = stopped.await;
+                });
+                startup
+                    .serve(
+                        StartupInputs {
+                            backend: std::future::ready(Ok(backend)),
+                            checker: loader::build_view_check(),
+                            loader_limits: LoaderLimits::default(),
+                            activate: |trust: PreparedTrust, parts: &mut ServerParts| {
+                                activated.send(()).unwrap();
+                                trust.activate(parts);
+                            },
+                        },
+                        shutdown.as_mut(),
+                        ServeOptions::default(),
+                    )
+                    .await
+            });
+            timeout(WAIT, entered.notified()).await.unwrap();
+            stop.send(()).unwrap();
+            assert_eq!(
+                timeout(WAIT, task).await.unwrap().unwrap().unwrap(),
+                Served::Cancelled
+            );
+            assert!(activation.await.is_err(), "trust watcher was activated");
+            assert_no_listener(&dir);
+        }
     }
 }

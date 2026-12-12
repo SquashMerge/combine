@@ -13,11 +13,12 @@ use crate::ports::{DiagramCheck, LoaderEngine, ScratchStore, ViewCheck, WallCloc
 pub(super) fn check_shipped(
     checker: &dyn ViewCheck,
     stop: &Arc<AtomicBool>,
+    now: impl Fn() -> Instant + Send + Sync + 'static,
 ) -> Result<(), StartError> {
     let kinds = shipped_kinds()
         .map_err(|_| StartError::Runtime("a shipped kind failed its structural checks".into()))?;
-    let deadline = Instant::now() + KIND_VIEW_BUDGET;
-    let expired: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || Instant::now() >= deadline);
+    let deadline = now() + KIND_VIEW_BUDGET;
+    let expired: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || now() >= deadline);
     for kind in kinds {
         check_kind_view(kind, checker, Arc::clone(&expired), stop)
             .map_err(|refusal| StartError::Runtime(refusal.reason()))?;
