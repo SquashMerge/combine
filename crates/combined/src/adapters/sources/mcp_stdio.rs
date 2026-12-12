@@ -1,6 +1,6 @@
 //! One owner per stdio process group, including startup and retirement.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
@@ -24,7 +24,7 @@ use super::{CLI_LANG, CLI_PATH};
 use crate::model::McpLaunch;
 use crate::ports::{
     McpCancel, McpCancelSender, McpFailure, McpGrant, McpProcessLaunch, McpProcessSpawner,
-    McpResult,
+    McpResult, McpStdioReservation,
 };
 
 const MAX_SESSIONS: usize = 16;
@@ -92,12 +92,37 @@ struct Slot {
     hash: String,
     commands: mpsc::Sender<Command>,
     retire: McpCancelSender,
-    retiring: McpCancel,
     done: watch::Receiver<bool>,
+    phase: SlotPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotPhase {
+    Busy,
+    Idle,
+    Retiring,
+}
+
+#[derive(Default)]
+struct SlotBook {
+    sessions: HashMap<String, Slot>,
+    reserved: HashSet<String>,
+}
+
+impl SlotBook {
+    fn occupied(&self) -> usize {
+        self.sessions.len()
+            + self
+                .reserved
+                .iter()
+                .filter(|label| !self.sessions.contains_key(*label))
+                .count()
+    }
 }
 
 pub(super) struct Sessions {
-    slots: Mutex<HashMap<String, Slot>>,
+    slots: Mutex<SlotBook>,
+    changed: watch::Sender<()>,
     home: Option<PathBuf>,
     spawner: Arc<dyn McpProcessSpawner>,
     #[cfg(feature = "test-support")]
@@ -107,12 +132,34 @@ pub(super) struct Sessions {
 impl Sessions {
     pub fn new(home: Option<PathBuf>, spawner: Arc<dyn McpProcessSpawner>) -> Self {
         Self {
-            slots: Mutex::new(HashMap::new()),
+            slots: Mutex::new(SlotBook::default()),
+            changed: watch::Sender::new(()),
             home,
             spawner,
             #[cfg(feature = "test-support")]
             queued: watch::Sender::new(0),
         }
+    }
+
+    pub fn readiness(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    pub fn reserve(self: &Arc<Self>, label: &str, hash: &str) -> Option<McpStdioReservation> {
+        let mut slots = self.slots.lock().unwrap();
+        let ready = match slots.sessions.get(label) {
+            Some(slot) => slot.hash == hash && slot.phase == SlotPhase::Idle,
+            None => slots.occupied() < MAX_SESSIONS,
+        };
+        if !ready || !slots.reserved.insert(label.to_owned()) {
+            return None;
+        }
+        let sessions = Arc::clone(self);
+        let label = label.to_owned();
+        Some(McpStdioReservation::new(move || {
+            sessions.slots.lock().unwrap().reserved.remove(&label);
+            sessions.changed.send_replace(());
+        }))
     }
 
     pub async fn execute(self: &Arc<Self>, call: Call) -> Result<McpResult, McpFailure> {
@@ -160,8 +207,8 @@ impl Sessions {
         {
             let mut slots = self.slots.lock().unwrap();
             call.check()?;
-            if let Some(slot) = slots.get(&label) {
-                if slot.hash != hash || slot.retiring.is_cancelled() {
+            if let Some(slot) = slots.sessions.get_mut(&label) {
+                if slot.hash != hash || slot.phase == SlotPhase::Retiring {
                     return Err(McpFailure::Failed);
                 }
                 let permit = slot
@@ -172,10 +219,11 @@ impl Sessions {
                 grant
                     .try_admit_start(|| permit.send(command))
                     .ok_or(McpFailure::NotApproved)?;
+                slot.phase = SlotPhase::Busy;
                 #[cfg(feature = "test-support")]
                 self.queued.send_modify(|n| *n += 1);
             } else {
-                if slots.len() == MAX_SESSIONS {
+                if !slots.reserved.contains(&label) && slots.occupied() >= MAX_SESSIONS {
                     return Err(McpFailure::Failed);
                 }
                 let (commands, pending) = mpsc::channel(1);
@@ -184,14 +232,14 @@ impl Sessions {
                 let grant = call.execution.approved.grant().clone();
                 grant
                     .try_admit_start(|| {
-                        slots.insert(
+                        slots.sessions.insert(
                             label.clone(),
                             Slot {
                                 hash,
                                 commands,
                                 retire,
-                                retiring: retiring.clone(),
                                 done,
+                                phase: SlotPhase::Busy,
                             },
                         );
                         tokio::spawn(
@@ -209,16 +257,30 @@ impl Sessions {
             .slots
             .lock()
             .unwrap()
-            .get(label)
+            .sessions
+            .get_mut(label)
             .filter(|slot| slot.hash == definition_hash)
-            .cloned();
+            .map(|slot| {
+                slot.phase = SlotPhase::Retiring;
+                slot.clone()
+            });
         if let Some(slot) = slot {
             retire_slot(slot).await;
         }
     }
 
     pub async fn shutdown(&self) {
-        let slots: Vec<_> = self.slots.lock().unwrap().values().cloned().collect();
+        let slots: Vec<_> = self
+            .slots
+            .lock()
+            .unwrap()
+            .sessions
+            .values_mut()
+            .map(|slot| {
+                slot.phase = SlotPhase::Retiring;
+                slot.clone()
+            })
+            .collect();
         futures::future::join_all(slots.into_iter().map(retire_slot)).await;
     }
 
@@ -272,39 +334,51 @@ impl Sessions {
             match result {
                 Ok(result) => {
                     idle_at = tokio::time::Instant::now() + IDLE;
+                    self.between_calls(&label, &pending, false);
                     let _ = reply.send(Outcome::Done(Ok(result)));
                 }
                 Err(error) if work.started() => break Some((reply, error)),
                 Err(error) => {
-                    let _ = reply.send(Outcome::Done(Err(error)));
-                    if session.is_none() && pending.is_empty() {
-                        break None;
+                    if self.between_calls(&label, &pending, session.is_none()) {
+                        break Some((reply, error));
                     }
+                    let _ = reply.send(Outcome::Done(Err(error)));
                 }
             }
 
+            let mut changed = self.readiness();
             let idle = tokio::time::sleep_until(idle_at);
             tokio::pin!(idle);
             let mut exit = tokio::time::interval(EXIT_CHECK);
+            let mut retire_idle = false;
             let next = loop {
+                if retire_idle && self.mark_idle_retiring(&label) {
+                    break None;
+                }
                 tokio::select! {
                     biased;
                     _ = call.stop.cancelled() => break None,
                     _ = retiring.cancelled() => break None,
-                    _ = &mut idle => break None,
-                    _ = exit.tick() => {
-                        if session.as_ref().is_some_and(Session::is_closed)
-                            || group.as_mut().is_some_and(|group| group.has_exited()) {
-                            break None;
-                        }
+                    _ = &mut idle, if !retire_idle => retire_idle = true,
+                    _ = exit.tick(), if !retire_idle => {
+                        retire_idle = session.as_ref().is_some_and(Session::is_closed)
+                            || group.as_mut().is_some_and(|group| group.has_exited());
                     }
                     next = pending.recv() => break next,
+                    _ = changed.changed(), if retire_idle => {}
                 }
             };
             let Some(next) = next else { break None };
             command = next;
         };
 
+        self.slots
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(&label)
+            .unwrap()
+            .phase = SlotPhase::Retiring;
         pending.close();
         if let Some(group) = group {
             let _ = tokio::task::spawn_blocking(move || group.kill_and_reap()).await;
@@ -314,7 +388,8 @@ impl Sessions {
         }
         // Free capacity only after reap. Keep the retire sender alive while
         // forwarding unsent work: removing the slot isn't an explicit retire.
-        let _slot = self.slots.lock().unwrap().remove(&label);
+        let _slot = self.slots.lock().unwrap().sessions.remove(&label);
+        self.changed.send_replace(());
         let reason = match terminal {
             Some((reply, reason)) => {
                 let _ = reply.send(Outcome::Done(Err(reason)));
@@ -338,6 +413,41 @@ impl Sessions {
             let _ = reply.send(outcome);
         }
         finished.send_replace(true);
+    }
+
+    fn between_calls(
+        &self,
+        label: &str,
+        pending: &mpsc::Receiver<Command>,
+        empty_session: bool,
+    ) -> bool {
+        let mut slots = self.slots.lock().unwrap();
+        let slot = slots.sessions.get_mut(label).unwrap();
+        if !pending.is_empty() || slot.phase == SlotPhase::Retiring {
+            return false;
+        }
+        if empty_session {
+            slot.phase = SlotPhase::Retiring;
+            return true;
+        }
+        slot.phase = SlotPhase::Idle;
+        self.changed.send_replace(());
+        false
+    }
+
+    fn mark_idle_retiring(&self, label: &str) -> bool {
+        let mut slots = self.slots.lock().unwrap();
+        // Unsolicited cleanup must win this transition before it can close the
+        // queue. A reservation that got here first will either enqueue or drop.
+        if slots.reserved.contains(label) {
+            return false;
+        }
+        let slot = slots.sessions.get_mut(label).unwrap();
+        if slot.phase != SlotPhase::Idle {
+            return false;
+        }
+        slot.phase = SlotPhase::Retiring;
+        true
     }
 
     fn spawn(

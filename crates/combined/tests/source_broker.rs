@@ -6,7 +6,7 @@
 mod mcp_https;
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,8 +22,8 @@ use combined::model::{parse_host_settings, EntryState, SpaceId};
 use combined::ports::{
     ApprovedMcp, CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, CommandEnd,
     CommandFailure, DirRefusal, McpAnswer, McpArguments, McpCall, McpExecution, McpFailure,
-    McpProcess, McpProcessLaunch, McpProcessSpawner, McpResult, McpRunner, McpSources,
-    McpSpawnFailure, McpTool, Monotonic, ProjectDirs, SettingsSnapshot, SettingsState,
+    McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult, McpRunner,
+    McpSources, McpSpawnFailure, McpTool, Monotonic, ProjectDirs, SettingsSnapshot, SettingsState,
     SettingsWatch, StreamRefusal, StreamSpec, TraceOutcome, NOT_APPROVED, RUN_MARGIN_MS,
 };
 use combined::testing::{
@@ -31,6 +31,8 @@ use combined::testing::{
     ShortTempDir,
 };
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::pipe::{Receiver, Sender};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -2333,6 +2335,159 @@ impl McpProcessSpawner for NeverSpawnMcp {
     fn spawn(&self, _: McpProcessLaunch<'_>) -> Result<McpProcess, McpSpawnFailure> {
         panic!("the HTTPS fixture cannot launch a process")
     }
+}
+
+struct ExitingStdio {
+    starts: AtomicUsize,
+    reaped: Arc<AtomicUsize>,
+    exited: Arc<AtomicBool>,
+    first_cleanup: Mutex<Option<HeldReap>>,
+}
+
+struct HeldReap {
+    reached: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+struct FixtureGroup {
+    peer: JoinHandle<()>,
+    exited: Option<Arc<AtomicBool>>,
+    reaped: Arc<AtomicUsize>,
+    hold: Option<HeldReap>,
+}
+
+impl McpProcessGroup for FixtureGroup {
+    fn has_exited(&mut self) -> bool {
+        self.exited
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn kill_and_reap(mut self: Box<Self>) {
+        self.peer.abort();
+        let runtime = tokio::runtime::Handle::current();
+        let _ = runtime.block_on(&mut self.peer);
+        if let Some(hold) = self.hold.take() {
+            let _ = hold.reached.send(());
+            let _ =
+                runtime.block_on(async { tokio::time::timeout(MCP_WAIT * 2, hold.release).await });
+        }
+        self.reaped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl McpProcessSpawner for ExitingStdio {
+    fn spawn(&self, _: McpProcessLaunch<'_>) -> Result<McpProcess, McpSpawnFailure> {
+        let index = self.starts.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            self.reaped.load(Ordering::SeqCst),
+            index,
+            "replacement before reap"
+        );
+        let (peer_in, stdin) = std::io::pipe().unwrap();
+        let (stdout, peer_out) = std::io::pipe().unwrap();
+        let peer_in = Receiver::from_owned_fd(peer_in.into()).unwrap();
+        let mut peer_out = Sender::from_owned_fd(peer_out.into()).unwrap();
+        let peer = tokio::spawn(async move {
+            let mut lines = BufReader::new(peer_in).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let result = match request["method"].as_str() {
+                    Some("initialize") => json!({
+                        "protocolVersion":request["params"]["protocolVersion"],
+                        "capabilities":{"tools":{}},
+                        "serverInfo":{"name":"stdio-broker-fixture","version":"1"}
+                    }),
+                    Some("notifications/initialized") => continue,
+                    Some("tools/call") => {
+                        json!({"content":[],"structuredContent":{"process":index}})
+                    }
+                    _ => panic!("unexpected fixture method"),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                if peer_out
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(McpProcess {
+            stdin: stdin.into(),
+            stdout: stdout.into(),
+            group: Box::new(FixtureGroup {
+                peer,
+                exited: (index == 0).then(|| Arc::clone(&self.exited)),
+                reaped: Arc::clone(&self.reaped),
+                hold: self.first_cleanup.lock().unwrap().take(),
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn mcp_stdio_exit_retirement_waits_without_spending_a_shared_permit() {
+    let (reached, cleanup) = oneshot::channel();
+    let (reap, release) = oneshot::channel();
+    let spawner = Arc::new(ExitingStdio {
+        starts: AtomicUsize::new(0),
+        reaped: Arc::new(AtomicUsize::new(0)),
+        exited: Arc::new(AtomicBool::new(false)),
+        first_cleanup: Mutex::new(Some(HeldReap { reached, release })),
+    });
+    let runner = Arc::new(ManagedMcpRunner::new(None, spawner.clone()));
+    let rig = mcp_rig(
+        &mcp_stdio(8_000, 0),
+        runner.clone(),
+        SourceLimits::default(),
+    );
+    let _release = Release(&rig);
+    let args = json!({"same":"key"});
+    let first = mcp_start(&rig, TOOL, args.clone(), MCP_WAIT);
+    let initial = mcp_bound(first).await.unwrap().unwrap();
+    assert_eq!(initial.value["structuredContent"]["process"], 0);
+    let cli = hold_cli(&rig, 7).await;
+
+    // The broker did not request retirement. The actual stdio owner detects
+    // the exit, closes its queue and enters the fixture's held group reap.
+    spawner.exited.store(true, Ordering::SeqCst);
+    mcp_bound(cleanup).await.unwrap();
+    assert_eq!(spawner.reaped.load(Ordering::SeqCst), 0);
+    let mut waits = rig.broker.observe_mcp_waits();
+    let after = *waits.borrow_and_update();
+    let expired = mcp_start(&rig, TOOL, args.clone(), Duration::from_millis(750));
+    mcp_waiting(&mut waits, after).await;
+
+    let eighth = cli_start(&rig, 7);
+    cli_started(&rig, 8).await;
+    rig.runner.finish(7, ok("unrelated eighth source"));
+    assert!(mcp_bound(eighth).await.unwrap().result.is_ok());
+    assert_eq!(
+        mcp_bound(expired).await.unwrap().unwrap_err(),
+        McpFailure::Timeout
+    );
+    assert_eq!(spawner.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(spawner.reaped.load(Ordering::SeqCst), 0);
+
+    let after = *waits.borrow_and_update();
+    let later = mcp_start(&rig, TOOL, args, MCP_WAIT);
+    mcp_waiting(&mut waits, after).await;
+    assert!(!later.is_finished());
+    assert_eq!(spawner.starts.load(Ordering::SeqCst), 1);
+    reap.send(()).unwrap();
+    let later = mcp_bound(later).await.unwrap().unwrap();
+    assert_eq!(later.value["structuredContent"]["process"], 1);
+    assert_eq!(later.outcome, TraceOutcome::Ok);
+    assert_eq!(spawner.reaped.load(Ordering::SeqCst), 1);
+
+    for (index, pending) in cli.into_iter().enumerate() {
+        rig.runner.finish(index, ok("original holder"));
+        assert!(mcp_bound(pending).await.unwrap().result.is_ok());
+    }
+    runner.shutdown().await;
+    assert_eq!(spawner.reaped.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

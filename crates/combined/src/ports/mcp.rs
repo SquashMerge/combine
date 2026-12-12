@@ -302,10 +302,38 @@ pub struct McpExecution {
     pub cancel: McpCancel,
 }
 
+/// Keeps a stdio label available to the admitted call until its runner returns.
+pub struct McpStdioReservation(Option<Box<dyn FnOnce() + Send>>);
+
+impl McpStdioReservation {
+    pub(crate) fn new(release: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(release)))
+    }
+}
+
+impl Drop for McpStdioReservation {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release();
+        }
+    }
+}
+
 #[async_trait]
 pub trait McpRunner: Send + Sync {
     /// Check credentials before cache/dedup reuse, without retaining or returning them.
     fn eligible(&self, approved: &ApprovedMcp) -> Result<(), McpFailure>;
+
+    /// Subscribe before trying to reserve a stdio label. Runners without their
+    /// own session slots use the broker's label accounting alone.
+    fn stdio_readiness(&self) -> Option<watch::Receiver<()>> {
+        None
+    }
+
+    /// Try once, without awaiting I/O or taking the grant publication lock.
+    fn reserve_stdio(&self, _server: &McpServer) -> Option<McpStdioReservation> {
+        Some(McpStdioReservation(None))
+    }
 
     /// Resolve only after all started cleanup has joined.
     async fn execute(&self, execution: McpExecution) -> Result<McpResult, McpFailure>;

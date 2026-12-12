@@ -10,10 +10,10 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use super::{mcp_http, mcp_stdio};
-use crate::model::McpLaunch;
+use crate::model::{McpLaunch, McpServer};
 use crate::ports::{
     ApprovedMcp, McpCancel, McpCancelSender, McpExecution, McpFailure, McpProcessSpawner,
-    McpResult, McpRunner, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
+    McpResult, McpRunner, McpStdioReservation, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
 };
 
 pub(super) const MESSAGE_MAX: usize = 1_048_576;
@@ -58,6 +58,14 @@ impl McpRunner for ManagedMcpRunner {
             mcp_http::bearer(bearer_env.as_deref())?;
         }
         Ok(())
+    }
+
+    fn stdio_readiness(&self) -> Option<watch::Receiver<()>> {
+        Some(self.stdio.readiness())
+    }
+
+    fn reserve_stdio(&self, server: &McpServer) -> Option<McpStdioReservation> {
+        self.stdio.reserve(&server.label, &server.definition_hash)
     }
 
     async fn execute(&self, execution: McpExecution) -> Result<McpResult, McpFailure> {
