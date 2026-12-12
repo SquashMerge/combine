@@ -48,15 +48,15 @@ pub use loader_engine::{
     TRACE_MAX_ENTRIES,
 };
 pub use mcp::{
-    ApprovedMcp, McpArguments, McpCancel, McpCancelSender, McpExecution, McpFailure, McpProcess,
-    McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult, McpRunner, McpSpawnFailure,
-    McpTool, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
+    ApprovedMcp, McpAnswer, McpArguments, McpCall, McpCancel, McpCancelSender, McpExecution,
+    McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult,
+    McpRunner, McpSources, McpSpawnFailure, McpTool, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
 };
 pub use monotonic::Monotonic;
 pub use project_dirs::{DirRefusal, ProjectDirs};
 pub use scratch_store::{ScratchDir, ScratchListing, ScratchStore};
 pub use settings_watch::{
-    McpGrant, McpGrants, NoSettings, SettingsSnapshot, SettingsState, SettingsWatch,
+    McpDefinition, McpGrant, McpGrants, NoSettings, SettingsSnapshot, SettingsState, SettingsWatch,
 };
 pub use source_runner::{
     CliCommand, CommandDone, CommandEnd, CommandFailure, RunningCommand, SourceRunner,

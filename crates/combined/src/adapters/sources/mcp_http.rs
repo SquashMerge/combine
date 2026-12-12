@@ -38,13 +38,13 @@ const WORKER_CHANNEL_CAPACITY: usize = 4;
 type Headers = HashMap<HeaderName, HeaderValue>;
 type HttpResult<T> = Result<T, StreamableHttpError<reqwest::Error>>;
 
-pub(super) fn bearer(name: Option<&str>) -> Result<Option<String>, McpFailure> {
-    let Some(name) = name else { return Ok(None) };
+pub(super) fn bearer(name: Option<&str>) -> Result<String, McpFailure> {
+    let name = name.ok_or(McpFailure::AuthRequired)?;
     let value = std::env::var(name).map_err(|_| McpFailure::AuthRequired)?;
     if value.is_empty() || HeaderValue::from_str(&format!("Bearer {value}")).is_err() {
         return Err(McpFailure::AuthRequired);
     }
-    Ok(Some(value))
+    Ok(value)
 }
 
 #[derive(Clone)]
@@ -52,7 +52,7 @@ struct Exchange {
     client: Client,
     uri: Arc<str>,
     name: Option<String>,
-    credential: Option<String>,
+    credential: String,
     tool: String,
     grant: McpGrant,
     cancel: [McpCancel; 3],
@@ -389,7 +389,7 @@ impl StreamableHttpClient for Exchange {
             biased;
             _ = self.stop_io.cancelled() => return closed(),
             result = self.client.post_message_with_response_limits(
-                uri, message, session, self.credential.clone(), headers, limits(bounds.max_sse_event_size),
+                uri, message, session, Some(self.credential.clone()), headers, limits(bounds.max_sse_event_size),
             ) => result,
         };
         if origin == Some(Origin::Associated) {
@@ -461,7 +461,7 @@ impl StreamableHttpClient for Exchange {
             biased;
             _ = self.stop_io.cancelled() => return closed(),
             result = self.client.get_stream_with_max_sse_event_size(
-                uri, session, None, self.credential.clone(), headers, sse.min(MESSAGE_MAX),
+                uri, session, None, Some(self.credential.clone()), headers, sse.min(MESSAGE_MAX),
             ) => result,
         };
         match result {
@@ -496,7 +496,7 @@ impl StreamableHttpClient for Exchange {
             _ = self.cancel[1].cancelled() => Ok(()),
             _ = self.cancel[2].cancelled() => Ok(()),
             _ = tokio::time::sleep_until(self.deadline.into()) => Ok(()),
-            result = self.client.delete_session(uri, session, self.credential.clone(), headers) => result,
+            result = self.client.delete_session(uri, session, Some(self.credential.clone()), headers) => result,
         }
     }
 }

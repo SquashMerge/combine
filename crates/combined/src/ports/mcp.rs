@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -10,7 +11,8 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 use super::McpGrant;
-use crate::model::{valid_mcp_tool, McpServer, McpTransport};
+use crate::model::{valid_mcp_tool, McpServer, McpTransport, SpaceId};
+use crate::ports::TraceOutcome;
 
 pub const MCP_VALUE_MAX_BYTES: usize = 983_040;
 pub const MCP_VALUE_MAX_DEPTH: usize = 32;
@@ -178,31 +180,117 @@ pub struct McpResult {
     pub compact_bytes: usize,
 }
 
+pub struct McpCall {
+    pub space: SpaceId,
+    pub approved: ApprovedMcp,
+    pub arguments: McpArguments,
+    /// The host entry time, before authorization and argument checks.
+    pub entered_at: Instant,
+    pub loader_deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpAnswer {
+    pub value: Arc<Value>,
+    pub fetched_unix_ms: u64,
+    pub outcome: TraceOutcome,
+}
+
+#[async_trait]
+pub trait McpSources: Send + Sync {
+    /// Probe an exact effective grant before inspecting loader-supplied arguments.
+    fn approve(&self, tool: &McpTool) -> Result<ApprovedMcp, McpFailure>;
+
+    async fn call(&self, call: McpCall) -> Result<McpAnswer, McpFailure>;
+}
+
 /// A sticky, async cancellation signal. Dropping all senders also cancels.
 #[derive(Clone)]
-pub struct McpCancel(watch::Receiver<bool>);
+pub struct McpCancel(watch::Receiver<CancelState>);
 
 #[derive(Clone)]
-pub struct McpCancelSender(watch::Sender<bool>);
+pub struct McpCancelSender(watch::Sender<CancelState>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelState {
+    Open,
+    Until(Instant),
+    Cancelled,
+}
+
+impl CancelState {
+    fn elapsed(self) -> bool {
+        match self {
+            Self::Open => false,
+            Self::Until(deadline) => Instant::now() >= deadline,
+            Self::Cancelled => true,
+        }
+    }
+}
 
 impl McpCancelSender {
     pub fn cancel(&self) {
-        self.0.send_replace(true);
+        self.0.send_replace(CancelState::Cancelled);
+    }
+
+    /// Bound a fetch by its last live waiter's deadline. An elapsed fetch cannot
+    /// be revived by a caller that reaches it before the owner polls cancellation.
+    pub(crate) fn set_deadline(&self, deadline: Instant) -> bool {
+        let mut accepted = false;
+        self.0.send_if_modified(|state| {
+            if state.elapsed() {
+                return false;
+            }
+            accepted = true;
+            let next = CancelState::Until(deadline);
+            if *state == next {
+                return false;
+            }
+            *state = next;
+            true
+        });
+        accepted
     }
 }
 
 impl McpCancel {
     pub fn channel() -> (McpCancelSender, Self) {
-        let (sender, receiver) = watch::channel(false);
+        let (sender, receiver) = watch::channel(CancelState::Open);
         (McpCancelSender(sender), Self(receiver))
     }
 
     pub fn is_cancelled(&self) -> bool {
-        *self.0.borrow() || self.0.has_changed().is_err()
+        self.0.borrow().elapsed() || self.0.has_changed().is_err()
     }
 
     pub async fn cancelled(&self) {
-        let _ = self.0.clone().wait_for(|value| *value).await;
+        let mut rx = self.0.clone();
+        loop {
+            let state = *rx.borrow_and_update();
+            match state {
+                CancelState::Cancelled => return,
+                CancelState::Open => {
+                    if rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+                CancelState::Until(deadline) => {
+                    tokio::select! {
+                        biased;
+                        result = rx.changed() => {
+                            if result.is_err() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep_until(deadline.into()) => {
+                            if rx.borrow().elapsed() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

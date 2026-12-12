@@ -358,6 +358,7 @@ fn a_real_dependent_stream_call_publishes_only_a_snapshot_and_keeps_source_check
     let sources = Arc::new(SourceBroker::new(SourceParts {
         settings: settings.clone(),
         runner: commands.clone(),
+        mcp_runner: Arc::new(combined::testing::NoMcpRunner),
         dirs: Arc::new(FsProjectDirs),
         clock: Arc::new(FakeMonotonic::new(0)),
         wall: Arc::new(FakeWallClock::new(plugin_support::finished_ms())),

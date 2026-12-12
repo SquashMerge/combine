@@ -68,6 +68,7 @@ fn sources(scripts: &ShortTempDir) -> Arc<dyn CliSources> {
     Arc::new(SourceBroker::new(SourceParts {
         settings,
         runner: Arc::new(CliRunner::new(None)),
+        mcp_runner: Arc::new(combined::testing::NoMcpRunner),
         dirs: Arc::new(FsProjectDirs),
         clock: Arc::new(MonotonicClock::new()),
         wall: Arc::new(FakeWallClock::new(panel_support::START_WALL_MS - 5_000)),

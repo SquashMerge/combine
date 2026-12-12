@@ -42,6 +42,7 @@ fn broker(settings: &str, runner: Arc<dyn SourceRunner>) -> Arc<dyn CliSources> 
     Arc::new(SourceBroker::new(SourceParts {
         settings,
         runner,
+        mcp_runner: Arc::new(combined::testing::NoMcpRunner),
         dirs: Arc::new(FsProjectDirs),
         clock: Arc::new(MonotonicClock::new()),
         wall: Arc::new(FakeWallClock::new(FETCH_WALL_MS)),
