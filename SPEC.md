@@ -882,7 +882,7 @@ Every machine that runs agents runs a daemon that listens only on a local Unix s
 
 **Client** (the Tauri app)
 
-- Holds a list of hosts, each with an SSH destination (e.g. `mini`, `jcarreira@work-mbp.local`, or an `~/.ssh/config` alias). The local daemon is reached over its Unix socket directly.
+- Holds a list of hosts, each with an SSH destination (e.g. `homebox`, `me@laptop.local`, or an `~/.ssh/config` alias). The local daemon is reached over its Unix socket directly.
 - **Terminal list:** on every connection, right after the handshake, the client sends `watch_terminals` and builds the host's spaces and terminals from each `terminals` snapshot. A terminal's and a space's name are the daemon's `name` for them (Version 16 messages); the client never reads labels for a name, and shows a terminal whose name is blank by its ID.
 - **Add terminal and the first terminal:** the rail offers Add terminal on the selected space's row (see Navigation). Choosing an item in its menu is the approval: the client sends `spawn_terminal`, and nothing else starts a terminal. In a space herdr manages, a new terminal that starts at the space root (the shell, or a template with no subfolder `cwd`) also joins that herdr space, so the herdr app shows it as a tab, unnamed for now (#318) (Core concepts and data model, New terminals join the herdr space); the app does nothing different. Selecting a space with no active terminal makes the first terminal in the space's list that hasn't exited its active terminal (see Client state file); a stored active terminal that is still listed is kept, whatever its state.
 - **Layout watch:** the client watches the selected space's layout and nothing else, one space per connection.
