@@ -1,11 +1,12 @@
-import sys, time, re, struct
-sys.path.insert(0, '/Users/jcarreira/projects/squashmerge/combine/spike/m0/tools')
+import os, sys, time, re, struct
+M0 = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(M0, 'tools'))
 from hcframe import *
 c = Conn()
 # big main-screen terminal with history: flood 1 MB into a 200x60 terminal
 try: c.call("terminal.kill", {"terminal": "big"}); c.call("terminal.rm", {"terminal": "big"})
 except Exception: pass
-c.call("terminal.run", {"argv": ["python3", "/Users/jcarreira/projects/squashmerge/combine/spike/m0/fixtures/flood.py", "1"], "name": "big", "no_parent": True, "size": {"cols": 200, "rows": 60}})
+c.call("terminal.run", {"argv": ["python3", os.path.join(M0, 'fixtures/flood.py'), "1"], "name": "big", "no_parent": True, "size": {"cols": 200, "rows": 60}})
 time.sleep(0.3)
 a = c.attach("big", 200, 60); ch = a["channel"]; c.frame(2); c.credit(ch, 1<<30)
 c.send(ch, DATA, b"g"); 

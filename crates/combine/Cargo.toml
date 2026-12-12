@@ -25,4 +25,4 @@ sha2 = "=0.11.3"
 url = "=2.5.9"
 
 [dev-dependencies]
-combined = { path = "../combined", version = "=0.0.0", features = ["test-support"] }
+combined = { path = "../combined", version = "=0.1.0", features = ["test-support"] }

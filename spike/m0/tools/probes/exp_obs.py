@@ -1,5 +1,6 @@
-import sys, time, struct, json
-sys.path.insert(0, '/Users/jcarreira/projects/squashmerge/combine/spike/m0/tools')
+import os, sys, time, struct, json
+M0 = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(M0, 'tools'))
 from hcframe import *
 def drain(c, ch, t=0.6, label=""):
     out=[]

@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "combine"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "combine-protocol",
  "combined",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "combine-app"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "combine-protocol",
  "combined",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "combine-protocol"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "combined"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "combine-protocol",
