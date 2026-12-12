@@ -1,5 +1,4 @@
-//! Builds the CLI sources the loader engine calls: settings.json watched, the runner that
-//! spawns the commands and the broker over them (SPEC.md, Data sources).
+//! Composes the watched settings, CLI broker and stream runner, and managed MCP transport.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,25 +6,26 @@ use std::sync::Arc;
 use super::clock::MonotonicClock;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::settings::FsSettingsWatch;
-use crate::adapters::sources::{CliRunner, StreamCliRunner};
+use crate::adapters::sources::{CliRunner, ManagedMcpRunner, StreamCliRunner};
 use crate::core::{SourceBroker, SourceParts};
-use crate::ports::{CliSources, NoSettings, SettingsWatch, StreamRunner, WallClock};
+use crate::ports::{
+    CliSources, McpProcessSpawner, McpRunner, NoSettings, SettingsWatch, StreamRunner, WallClock,
+};
 
-/// What the daemon runs CLI sources with: the broker, the one settings watch it and the streams
-/// read, and the runner of streaming commands.
 pub struct SourceWiring {
     pub sources: Arc<dyn CliSources>,
     pub settings: Arc<dyn SettingsWatch>,
     pub streams: Arc<dyn StreamRunner>,
+    pub mcp: Arc<dyn McpRunner>,
 }
 
-/// Starts the settings watch, if `settings` names a file, and builds the broker and the stream
-/// runner over it. The commands run with `home` as their HOME. With no settings path there is
-/// no allowlist, and that is logged once.
+/// Starts the settings watch, if configured, and builds the source runners without starting
+/// any source execution. Child processes use `home` as their default HOME.
 pub fn build(
     settings: Option<PathBuf>,
     home: Option<PathBuf>,
     wall: Arc<dyn WallClock>,
+    mcp_spawner: Arc<dyn McpProcessSpawner>,
 ) -> SourceWiring {
     let settings: Arc<dyn SettingsWatch> = match settings {
         Some(path) => Arc::new(FsSettingsWatch::start(path)),
@@ -37,6 +37,7 @@ pub fn build(
         }
     };
     let streams = Arc::new(StreamCliRunner::new(home.clone(), Arc::new(FsProjectDirs)));
+    let mcp = Arc::new(ManagedMcpRunner::new(home.clone(), mcp_spawner));
     let sources = Arc::new(SourceBroker::new(SourceParts {
         settings: Arc::clone(&settings),
         runner: Arc::new(CliRunner::new(home)),
@@ -48,6 +49,7 @@ pub fn build(
         sources,
         settings,
         streams,
+        mcp,
     }
 }
 
@@ -62,6 +64,16 @@ mod tests {
     use crate::wiring::config::{settings_path, DaemonEnv};
 
     struct Fixed;
+    struct NeverSpawn;
+
+    impl McpProcessSpawner for NeverSpawn {
+        fn spawn(
+            &self,
+            _: crate::ports::McpProcessLaunch<'_>,
+        ) -> Result<crate::ports::McpProcess, crate::ports::McpSpawnFailure> {
+            panic!("building sources must not start MCP")
+        }
+    }
 
     impl WallClock for Fixed {
         fn now_unix_ms(&self) -> u64 {
@@ -100,7 +112,7 @@ mod tests {
 
     #[test]
     fn no_settings_path_lists_no_sources() {
-        let sources = build(None, None, Arc::new(Fixed)).sources;
+        let sources = build(None, None, Arc::new(Fixed), Arc::new(NeverSpawn)).sources;
         let catalog = sources.list_sources();
         assert!(catalog.sources.is_empty());
         assert_eq!(catalog.settings, SettingsState::Missing);
@@ -115,12 +127,19 @@ mod tests {
             r#"{"version":1,"cli":[{"label":"pwd","program":"/bin/pwd"}]}"#,
         )
         .expect("a settings file");
-        let sources = build(Some(path), None, Arc::new(Fixed)).sources;
+        let sources = build(Some(path), None, Arc::new(Fixed), Arc::new(NeverSpawn)).sources;
         let catalog = sources.list_sources();
         assert_eq!(catalog.settings, SettingsState::Loaded);
         assert_eq!(catalog.sources.len(), 1);
         assert_eq!(catalog.sources[0].label, "pwd");
         assert_eq!(catalog.sources[0].state, EntryState::Pending);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn idle_mcp_transport_has_no_startup_work_to_join() {
+        let wiring = build(None, None, Arc::new(Fixed), Arc::new(NeverSpawn));
+        wiring.mcp.shutdown().await;
+        wiring.mcp.shutdown().await;
     }
 }

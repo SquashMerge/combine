@@ -1,7 +1,15 @@
-//! The sources adapter: the CLI runner (SPEC.md, Data sources). The MCP client comes later.
+//! The CLI runners and outbound MCP client (SPEC.md, Data sources).
 
 mod cli_runner;
+mod mcp_http;
+mod mcp_runner;
+mod mcp_stdio;
 mod stream_runner;
 
 pub use cli_runner::{CliRunner, CLI_LANG, CLI_PATH};
+#[cfg(feature = "test-support")]
+pub use mcp_http::{
+    HttpsCheckpoint, HttpsCloseObservation, HttpsExchangeObservation, HttpsFixture,
+};
+pub use mcp_runner::ManagedMcpRunner;
 pub use stream_runner::StreamCliRunner;
