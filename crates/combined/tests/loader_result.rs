@@ -750,7 +750,7 @@ fn detail_count_allows_empty_with_errors_only_as_a_loader_failure() {
             panic!("{name}: source errors must reach the loader's outcome policy");
         };
         assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
-        assert_eq!(valid.errors, [source_error.clone()]);
+        assert_eq!(valid.errors.as_slice(), std::slice::from_ref(&source_error));
         assert_eq!(refusal(check_value(&descriptor, &raw)).pointer, "/records");
         let raw = json!({"type": name, "records": [], "errors": [{"source": "detail", "code": "not_found"}]});
         let error = failure(finish(&raw));
