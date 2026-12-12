@@ -197,6 +197,22 @@ impl<T: AsRef<str>> DependentCache<T> {
         result: RetainedResult<T>,
         retained_bytes: usize,
     ) -> Option<PreparedDependentResult<'_, T>> {
+        self.prepare_replacing(space, panel, canonical_input, result, retained_bytes, &[])
+    }
+
+    /// Plans admission of a result that replaces `superseded`, the IDs it takes the place of at
+    /// this panel: they leave the cache only when the plan commits, and the plan counts them as
+    /// gone, so they never make room by evicting anything else. IDs held elsewhere or not held at
+    /// all are ignored. Dropping the plan keeps them.
+    pub(super) fn prepare_replacing(
+        &mut self,
+        space: SpaceId,
+        panel: String,
+        canonical_input: String,
+        result: RetainedResult<T>,
+        retained_bytes: usize,
+        superseded: &[u64],
+    ) -> Option<PreparedDependentResult<'_, T>> {
         let bytes = retained_bytes
             .checked_add(canonical_input.len())?
             .checked_add(space.0.len())?
@@ -208,21 +224,32 @@ impl<T: AsRef<str>> DependentCache<T> {
             return None;
         }
 
+        let mut replaced = Vec::new();
         let mut kept_bytes = self.accounted_bytes;
+        for id in superseded {
+            if let Some(entry) = self
+                .by_id
+                .get(id)
+                .filter(|entry| entry.at_panel(&space, &panel) && !replaced.contains(id))
+            {
+                kept_bytes = kept_bytes.saturating_sub(entry.bytes);
+                replaced.push(*id);
+            }
+        }
+        let held = self.by_id.len() - replaced.len();
         let mut evicted = Vec::new();
-        if kept_bytes > remaining_bytes || self.by_id.len() > remaining_entries {
+        if kept_bytes > remaining_bytes || held > remaining_entries {
             let mut oldest: Vec<_> = self
                 .by_id
                 .iter()
+                .filter(|(id, _)| !replaced.contains(*id))
                 .map(|(&id, entry)| (entry.result.finished_at, id, entry.bytes))
                 .collect();
             oldest.sort_unstable();
             for (_, id, bytes) in oldest {
                 kept_bytes = kept_bytes.saturating_sub(bytes);
                 evicted.push(id);
-                if kept_bytes <= remaining_bytes
-                    && self.by_id.len() - evicted.len() <= remaining_entries
-                {
+                if kept_bytes <= remaining_bytes && held - evicted.len() <= remaining_entries {
                     break;
                 }
             }
@@ -239,6 +266,7 @@ impl<T: AsRef<str>> DependentCache<T> {
                 bytes,
             },
             evicted,
+            replaced,
             accounted_bytes,
         })
     }
@@ -248,13 +276,16 @@ pub struct PreparedDependentResult<'a, T> {
     cache: &'a mut DependentCache<T>,
     entry: Entry<T>,
     evicted: Vec<u64>,
+    /// The superseded IDs the result replaces, removed on commit and not reported as evicted.
+    replaced: Vec<u64>,
     accounted_bytes: usize,
 }
 
 impl<T> PreparedDependentResult<'_, T> {
-    /// Keeps the prepared result and returns the IDs evicted, oldest first.
+    /// Keeps the prepared result, drops the results it replaces, and returns the IDs evicted,
+    /// oldest first.
     pub fn commit(self) -> Vec<u64> {
-        for id in &self.evicted {
+        for id in self.evicted.iter().chain(&self.replaced) {
             self.cache.by_id.remove(id);
         }
         self.cache

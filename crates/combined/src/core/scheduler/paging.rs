@@ -67,6 +67,11 @@ impl TargetPages {
         self.drain()
     }
 
+    /// The IDs of every kept page, whatever first page they belong to.
+    pub(super) fn kept_ids(&self) -> Vec<u64> {
+        self.kept.iter().map(|entry| entry.result_id).collect()
+    }
+
     fn drain(&mut self) -> Vec<u64> {
         self.kept.drain(..).map(|entry| entry.result_id).collect()
     }
@@ -316,7 +321,17 @@ impl Scheduler {
         let id = good.result_id;
         let finished_at = good.finished_at;
         let retained_bytes = good.retained_bytes();
-        let Some(admission) = self.selection.pages.prepare_sized(
+        let mode = paging_of(&slot.descriptor).map_or(PagingMode::Append, |paging| paging.mode);
+        // A snapshot takes its predecessor's place: the plan counts that page as gone, so making
+        // room never evicts another target's page for it, and a refused page keeps it.
+        let superseded = match mode {
+            PagingMode::Append => Vec::new(),
+            PagingMode::Snapshot => self
+                .target(&slot.key)
+                .map(|target| target.pages.kept_ids())
+                .unwrap_or_default(),
+        };
+        let Some(admission) = self.selection.pages.prepare_replacing(
             space.clone(),
             panel.clone(),
             input.to_string(),
@@ -331,6 +346,7 @@ impl Scheduler {
                 value: good,
             },
             retained_bytes,
+            &superseded,
         ) else {
             return false;
         };
@@ -338,7 +354,6 @@ impl Scheduler {
         // whose result is gone reads as gone.
         admission.commit();
         self.next_result_id = next;
-        let mode = paging_of(&slot.descriptor).map_or(PagingMode::Append, |paging| paging.mode);
         let replaced = self
             .target_mut(&slot.key)
             .map(|target| target.pages.later_page(mode, Arc::clone(cursor), id, page))

@@ -2851,16 +2851,30 @@ impl Scheduler {
         if entry.explicit.as_ref().is_some_and(|target| !target.idle()) {
             return Err(SelectionRefreshRefusal::Busy);
         }
-        let dropped = entry
+        // The same input in the same incarnation keeps the slot's later pages until the new
+        // first page publishes (`discard_pages`); one that fails keeps them. Any other input
+        // discards them now.
+        let (same, mut pages) = entry
             .explicit
-            .as_mut()
-            .map(|target| target.pages.clear())
+            .take()
+            .map(|target| {
+                let same = target.incarnation == Some(incarnation)
+                    && target.effective_input.as_ref() == Some(&input);
+                (same, target.pages)
+            })
             .unwrap_or_default();
+        let dropped = if same {
+            pages.cancel_pending();
+            Vec::new()
+        } else {
+            pages.clear()
+        };
         entry.explicit = Some(TargetState {
             eligible: true,
             incarnation: Some(incarnation),
             selection: Some(context),
             effective_input: Some(input),
+            pages,
             ..TargetState::default()
         });
         self.selection.pages.remove(space, panel, &dropped);

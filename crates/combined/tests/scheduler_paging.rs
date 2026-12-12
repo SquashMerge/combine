@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 
 use combine_protocol::{HostId, TermId};
 use combined::core::{
-    canonical_json, AppendTime, Audience, BuiltIn, BuiltInNote, ConnectionId, EventBus,
-    EventLimits, IdSource, NonNullSelectionValue, PageRefusal, PanelFolder, PanelRead, PanelStore,
-    PanelTiming, RecordTypeRegistry, RunOrder, RunOutcome, RunTicket, Scheduler, SchedulerEffect,
-    SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectionOperation, SelectionStore,
-    PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES,
+    canonical_json, AppendTime, Audience, BuiltIn, BuiltInNote, ConnectionId, DependentCacheLimits,
+    EventBus, EventLimits, IdSource, NonNullSelectionValue, PageRefusal, PanelFolder, PanelRead,
+    PanelStore, PanelTiming, RecordTypeRegistry, RefreshRefusal, RunOrder, RunOutcome, RunTicket,
+    Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming,
+    SelectionOperation, SelectionReadRefusal, SelectionStore, PAGES_MAX, PANEL_FILE, QUEUE_MAX,
+    RESULTS_MAX_BYTES,
 };
 use combined::model::{ContentHash, Millis, Provenance, Scope, SpaceFile, SpaceId};
 use combined::ports::{
@@ -120,6 +121,11 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
+        Rig::with_limits(DependentCacheLimits::default())
+    }
+
+    /// A rig whose dependent results cache and page cache have `limits`.
+    fn with_limits(limits: DependentCacheLimits) -> Rig {
         let trust = FixedHostTrust::new();
         install(&trust);
         let space = SpaceId("/work/p".to_owned());
@@ -136,7 +142,7 @@ impl Rig {
                         busy_retry_ms: 1_000,
                     },
                 },
-                Default::default(),
+                limits,
             ),
             trust,
             space: space.clone(),
@@ -168,7 +174,10 @@ impl Rig {
 
     /// The panels placed and approved; the first runs wait in `runs`.
     fn placed(list: &[&str]) -> Rig {
-        let mut rig = Rig::new();
+        Rig::placed_in(Rig::new(), list)
+    }
+
+    fn placed_in(mut rig: Rig, list: &[&str]) -> Rig {
         let members: Vec<(&str, String)> = list
             .iter()
             .map(|id| (*id, format!("jira@2/{id}")))
@@ -726,17 +735,52 @@ fn a_connections_later_pages_are_kept_for_its_target() {
     assert!(rig.cache("follows").is_empty());
 }
 
+fn explicit_state(id: &str) -> BTreeMap<String, Value> {
+    BTreeMap::from([("selected_issue".to_owned(), json!({ "id": id }))])
+}
+
+impl Rig {
+    fn refresh_explicit(&mut self, id: &str) {
+        let at = self.at();
+        self.sched
+            .refresh_explicit(&self.space, "follows", explicit_state(id), None, at)
+            .unwrap();
+        self.step();
+    }
+
+    fn explicit_offer(&self) -> Option<&str> {
+        self.sched
+            .page_offer(&self.space, "follows", Audience::Explicit)
+    }
+
+    /// `follows` with its explicit slot's first page for issue 1 published and one later page
+    /// kept, offering `c2`. Returns the kept page's result ID.
+    fn explicit_paged() -> (Rig, u64) {
+        let mut rig = Rig::placed(&["follows"]);
+        let first = rig.take("follows");
+        rig.finish_with(&first, &page_text(&["1"], None, false));
+        rig.refresh_explicit("1");
+        let explicit_first = rig.take("follows");
+        rig.finish_with(&explicit_first, &page_text(&["1"], Some("c1"), false));
+        rig.request("follows", Audience::Explicit, "c1").unwrap();
+        let one = rig.take("follows");
+        rig.finish_with(&one, &page_text(&["2"], Some("c2"), false));
+        let kept = rig.kept("follows", Audience::Explicit);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, "c1");
+        let cached = kept[0].1;
+        assert!(rig.cache("follows").contains(&cached));
+        assert_eq!(rig.explicit_offer(), Some("c2"));
+        (rig, cached)
+    }
+}
+
 #[test]
-fn the_explicit_slot_pages_and_a_later_explicit_refresh_discards_them() {
+fn the_explicit_slot_pages_and_refuses_a_refresh_while_a_page_runs() {
     let mut rig = Rig::placed(&["follows"]);
     let first = rig.take("follows");
     rig.finish_with(&first, &page_text(&["1"], None, false));
-    let state = || BTreeMap::from([("selected_issue".to_owned(), json!({"id":"1"}))]);
-    let at = rig.at();
-    rig.sched
-        .refresh_explicit(&rig.space, "follows", state(), None, at)
-        .unwrap();
-    rig.step();
+    rig.refresh_explicit("1");
     let explicit_first = rig.take("follows");
     rig.finish_with(&explicit_first, &page_text(&["1"], Some("c1"), false));
 
@@ -754,11 +798,12 @@ fn the_explicit_slot_pages_and_a_later_explicit_refresh_discards_them() {
         .as_ref()
         .expect("an explicit run has a selection");
     assert!(!selection.state.is_empty());
+    let at = rig.at();
     assert_eq!(
         format!(
             "{:?}",
             rig.sched
-                .refresh_explicit(&rig.space, "follows", state(), None, at)
+                .refresh_explicit(&rig.space, "follows", explicit_state("1"), None, at)
                 .unwrap_err()
         ),
         "Busy"
@@ -767,17 +812,197 @@ fn the_explicit_slot_pages_and_a_later_explicit_refresh_discards_them() {
     let kept = rig.kept("follows", Audience::Explicit);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].0, "c1");
-    let cached = kept[0].1;
-    assert!(rig.cache("follows").contains(&cached));
+    assert!(rig.cache("follows").contains(&kept[0].1));
+}
 
-    rig.sched
-        .refresh_explicit(&rig.space, "follows", state(), None, at)
-        .unwrap();
-    rig.step();
-    assert!(rig.kept("follows", Audience::Explicit).is_empty());
-    assert!(!rig.cache("follows").contains(&cached));
+#[test]
+fn a_same_input_explicit_refresh_keeps_the_pages_while_its_first_page_runs() {
+    let (mut rig, cached) = Rig::explicit_paged();
+    let kept = rig.kept("follows", Audience::Explicit);
+    rig.refresh_explicit("1");
     let rerun = rig.take("follows");
     assert_eq!(rerun.page, Some(PageContext { cursor: None }));
+    assert_eq!(rig.kept("follows", Audience::Explicit), kept);
+    assert!(rig.cache("follows").contains(&cached));
+    assert_eq!(rig.explicit_offer(), Some("c2"));
+    assert_eq!(
+        rig.request("follows", Audience::Explicit, "c2"),
+        Err(PageRefusal::Busy)
+    );
+    assert!(rig.runs.is_empty());
+}
+
+#[test]
+fn a_same_input_explicit_refresh_that_fails_keeps_the_pages_and_the_offer() {
+    let (mut rig, cached) = Rig::explicit_paged();
+    let kept = rig.kept("follows", Audience::Explicit);
+    rig.refresh_explicit("1");
+    let rerun = rig.take("follows");
+    rig.finish_with(&rerun, "[]");
+    assert_eq!(rig.kept("follows", Audience::Explicit), kept);
+    assert!(rig.cache("follows").contains(&cached));
+    assert_eq!(rig.explicit_offer(), Some("c2"));
+    rig.request("follows", Audience::Explicit, "c2").unwrap();
+    let two = rig.take("follows");
+    assert_eq!(
+        two.page,
+        Some(PageContext {
+            cursor: Some("c2".to_owned())
+        })
+    );
+}
+
+#[test]
+fn a_same_input_explicit_refresh_that_publishes_discards_the_pages() {
+    let (mut rig, cached) = Rig::explicit_paged();
+    rig.refresh_explicit("1");
+    let rerun = rig.take("follows");
+    rig.finish_with(&rerun, &page_text(&["1"], Some("d1"), false));
+    assert!(rig.kept("follows", Audience::Explicit).is_empty());
+    assert!(!rig.cache("follows").contains(&cached));
+    assert_eq!(rig.explicit_offer(), Some("d1"));
+    assert_eq!(
+        rig.request("follows", Audience::Explicit, "c2"),
+        Err(PageRefusal::NotOffered)
+    );
+}
+
+#[test]
+fn an_explicit_refresh_for_another_input_discards_the_pages_at_once() {
+    let (mut rig, cached) = Rig::explicit_paged();
+    rig.refresh_explicit("2");
+    assert!(rig.kept("follows", Audience::Explicit).is_empty());
+    assert!(!rig.cache("follows").contains(&cached));
+    assert_eq!(rig.explicit_offer(), None);
+    let rerun = rig.take("follows");
+    assert_eq!(rerun.page, Some(PageContext { cursor: None }));
+    rig.finish_with(&rerun, "[]");
+    assert!(rig.kept("follows", Audience::Explicit).is_empty());
+    assert_eq!(rig.explicit_offer(), None);
+}
+
+#[test]
+fn replacing_a_snapshot_in_a_full_page_cache_keeps_another_targets_page() {
+    let rig = Rig::with_limits(DependentCacheLimits {
+        max_bytes: 16 * 1024,
+        max_entries: 2,
+    });
+    let mut rig = Rig::placed_in(rig, &["appends", "snapshots"]);
+    for panel in ["appends", "snapshots"] {
+        let first = rig.take(panel);
+        rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    }
+    rig.now += 1_000;
+    let one = rig.page("appends", "c1");
+    rig.finish_with(&one, &page_text(&["2"], Some("c2"), false));
+    rig.now += 1_000;
+    let snap = rig.page("snapshots", "c1");
+    rig.finish_with(&snap, &page_text(&["2"], Some("c2"), false));
+    let append_page = rig.kept("appends", Audience::Shared)[0].1;
+    let old = rig.kept("snapshots", Audience::Shared)[0].1;
+    assert_eq!(rig.cache("appends"), [append_page]);
+    assert_eq!(rig.cache("snapshots"), [old]);
+
+    rig.now += 1_000;
+    let next = rig.page("snapshots", "c2");
+    rig.finish_with(&next, &page_text(&["3"], Some("c3"), false));
+    let kept = rig.kept("snapshots", Audience::Shared);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, "c2");
+    assert_ne!(kept[0].1, old);
+    assert_eq!(rig.cache("snapshots"), [kept[0].1]);
+    assert_eq!(rig.cache("appends"), [append_page]);
+    for panel in ["appends", "snapshots"] {
+        for page in rig.sched.kept_pages(&rig.space, panel, Audience::Shared) {
+            assert!(page.result.is_some(), "{panel}'s page was evicted");
+        }
+    }
+
+    // A replacement the cache can't take keeps the snapshot it would have replaced.
+    let replacing = kept[0].1;
+    rig.now += 1_000;
+    let big = rig.page("snapshots", "c3");
+    let ids: Vec<String> = (0..100).map(|i| format!("r{i}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    rig.finish_with(&big, &page_text(&ids, Some("c4"), false));
+    let run = rig
+        .sched
+        .last_page_run(&rig.space, "snapshots", Audience::Shared)
+        .unwrap();
+    assert_eq!(run.code.as_deref(), Some("result_unavailable"));
+    assert_eq!(
+        rig.kept("snapshots", Audience::Shared),
+        [("c2".to_owned(), replacing)]
+    );
+    assert_eq!(rig.cache("snapshots"), [replacing]);
+    assert_eq!(rig.cache("appends"), [append_page]);
+    assert_eq!(rig.offer("snapshots"), Some("c3"));
+}
+
+#[test]
+fn an_append_target_keeping_the_most_pages_is_refused_as_full() {
+    let mut rig = Rig::paged("appends");
+    for i in 1..=PAGES_MAX {
+        let page = rig.page("appends", &format!("c{i}"));
+        let (id, next) = (format!("p{i}"), format!("c{}", i + 1));
+        rig.finish_with(
+            &page,
+            &page_text(&[id.as_str()], Some(next.as_str()), false),
+        );
+    }
+    assert_eq!(rig.kept("appends", Audience::Shared).len(), PAGES_MAX);
+    let next = format!("c{}", PAGES_MAX + 1);
+    assert_eq!(rig.offer("appends"), Some(next.as_str()));
+    assert_eq!(
+        rig.request("appends", Audience::Shared, &next),
+        Err(PageRefusal::Full)
+    );
+    assert!(rig.runs.is_empty());
+}
+
+#[test]
+fn a_page_request_for_the_wrong_audience_is_refused_without_a_run() {
+    let mut rig = Rig::placed(&["appends", "follows"]);
+    let first = rig.take("appends");
+    rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    let first = rig.take("follows");
+    rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    let refused = |rig: &mut Rig, panel: &str, audience: Audience, expect: PageRefusal| {
+        assert_eq!(rig.request(panel, audience, "c1"), Err(expect), "{panel}");
+        assert!(rig.runs.is_empty(), "{panel}");
+    };
+
+    refused(
+        &mut rig,
+        "appends",
+        Audience::Explicit,
+        PageRefusal::Input(SelectionReadRefusal::InvalidInput),
+    );
+    refused(
+        &mut rig,
+        "follows",
+        Audience::Shared,
+        PageRefusal::Evaluation(RefreshRefusal::FollowedInputRequired),
+    );
+    refused(
+        &mut rig,
+        "follows",
+        Audience::Client(ConnectionId(9)),
+        PageRefusal::Input(SelectionReadRefusal::Gone),
+    );
+    refused(
+        &mut rig,
+        "follows",
+        Audience::Explicit,
+        PageRefusal::Input(SelectionReadRefusal::Gone),
+    );
+
+    // An independent panel's connection pages its shared target.
+    rig.request("appends", Audience::Client(ConnectionId(1)), "c1")
+        .unwrap();
+    let one = rig.take("appends");
+    rig.finish_with(&one, &page_text(&["2"], None, false));
+    assert_eq!(rig.cursors("appends"), ["c1"]);
 }
 
 #[test]
