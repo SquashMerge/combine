@@ -17,7 +17,7 @@ One machine can be both an agent host and a client. `SPEC.md` is the design; [da
 | Linux, x86_64 | `combined-<version>-x86_64-unknown-linux-gnu.tar.gz` | `.AppImage` or `.deb` of the same name |
 | Linux, arm64 | `combined-<version>-aarch64-unknown-linux-gnu.tar.gz` | `.AppImage` or `.deb` of the same name |
 
-Every file is on the [GitHub release](https://github.com/SquashMerge/combine/releases), with `SHA256SUMS`. The Linux builds are made on Ubuntu 24.04 and need its glibc (2.39) or newer. The apps aren't signed or notarized (see "Install the app").
+Every file is on the [GitHub release](https://github.com/SquashMerge/combine/releases), with `SHA256SUMS`. The Linux builds are made on Ubuntu 24.04 and need its glibc (2.39) or newer. The macOS app is signed ad hoc, not with an Apple Developer ID, and isn't notarized (see "Install the app").
 
 On Linux the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. Everything else is the same.
 
@@ -151,7 +151,6 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
   stage=$(mktemp -d "$apps/.Combine.XXXXXX")
   ditto -x -k "$file" "$stage"
   test -d "$stage/Combine.app"
-  xattr -dr com.apple.quarantine "$stage/Combine.app"
   if [ -e "$apps/Combine.app" ]; then mv "$apps/Combine.app" "$stage/Combine.app.old"; fi
   if ! mv "$stage/Combine.app" "$apps/Combine.app"; then
     if [ -e "$stage/Combine.app.old" ]; then mv "$stage/Combine.app.old" "$apps/Combine.app"; fi
@@ -163,7 +162,15 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 A failed unpack leaves the installed app as it was, with a `.Combine.*` staging folder you can delete.
 
-The app isn't signed or notarized, so Gatekeeper blocks the first launch of a copy that carries the quarantine flag, which a browser download does. The block clears it; run `xattr -dr com.apple.quarantine /Applications/Combine.app` yourself if you install the zip another way, after checking it. Without this step, macOS on Apple silicon is likely to say the app "is damaged and can't be opened" and offer no way past it; that means the app has no signature, not that the download is broken. On an Intel Mac, Open Anyway in System Settings, Privacy & Security, should also work.
+`curl` sets no quarantine flag, so a copy installed this way opens like any other app.
+
+**Downloaded with a browser:** the app is signed ad hoc, not with an Apple Developer ID, and isn't notarized, so macOS blocks the first launch of a quarantined copy: it says Apple could not verify that Combine is free of malware. Check the zip against `SHA256SUMS` first, then allow it once:
+
+1. Open Combine, and close the warning with Done.
+2. In System Settings, Privacy & Security, find the line saying Combine was blocked and click Open Anyway.
+3. Confirm with your password, and click Open Anyway in the dialog that follows.
+
+After that the app opens normally. An update downloaded the same way asks once more. If Open Anyway doesn't appear, clear the flag yourself after checking the zip: `xattr -dr com.apple.quarantine /Applications/Combine.app`.
 
 ### Linux
 
