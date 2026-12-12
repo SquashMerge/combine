@@ -144,7 +144,7 @@ pub trait PanelApi {
             "this panel API runs no loader engine".to_owned(),
         ))
     }
-    /// The CLI sources a loader may call; an API with none lists none.
+    /// The CLI allowlist and stored MCP server metadata. An API with no catalog lists neither.
     fn list_sources(&self) -> SourceCatalog {
         SourceCatalog::default()
     }

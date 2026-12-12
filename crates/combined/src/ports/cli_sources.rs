@@ -155,11 +155,39 @@ pub struct CatalogEntry {
     pub cache: CacheState,
 }
 
+/// A stored MCP server's catalog metadata, without its launch definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCatalogEntry {
+    pub label: String,
+    pub state: EntryState,
+    pub transport: &'static str,
+    pub tools: Vec<String>,
+}
+
 /// Every source and the state of the settings they came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceCatalog {
     pub settings: SettingsState,
     pub sources: Vec<CatalogEntry>,
+    pub mcp_sources: Vec<McpCatalogEntry>,
+}
+
+impl SourceCatalog {
+    /// Appends a stored server's public metadata. `tools` contains only effective approvals.
+    pub fn add_mcp_source(
+        &mut self,
+        label: String,
+        state: EntryState,
+        transport: &'static str,
+        tools: Vec<String>,
+    ) {
+        self.mcp_sources.push(McpCatalogEntry {
+            label,
+            state,
+            transport,
+            tools,
+        });
+    }
 }
 
 /// The allowlisted commands a loader may call.
@@ -168,7 +196,7 @@ pub trait CliSources: Send + Sync {
     /// latest, except that the folder check is a blocking filesystem call that can run past it.
     fn run(&self, call: CliCall) -> CliAnswer;
 
-    /// The sources, their states and their cache counts.
+    /// The CLI sources with cache counts and the stored MCP server metadata.
     fn list_sources(&self) -> SourceCatalog;
 
     /// Checks that `label` is an approved entry in stream mode and resolves it with

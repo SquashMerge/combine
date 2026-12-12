@@ -197,6 +197,145 @@ fn a_rename_over_the_file_is_read_by_the_watch() {
     );
 }
 
+fn mcp_file() -> serde_json::Value {
+    serde_json::json!({
+        "version": 1,
+        "cli": [{"label":"sample","program":"/bin/date"}],
+        "mcp": {"servers": [
+            {"label":"sample","transport":"stdio","program":"/opt/mcp/server",
+             "cwd":"/workspace","env":{"TOKEN":"LITERAL-MCP-ENV"}},
+            {"label":"remote","transport":"http","url":"https://example.test/mcp",
+             "bearer_env":"MCP_API_KEY"}
+        ]}
+    })
+}
+
+fn approved_mcp_file() -> serde_json::Value {
+    let mut file = mcp_file();
+    let parsed = combined::model::parse_host_settings(&file.to_string()).unwrap();
+    let hash = &parsed.mcp().servers()[0].definition_hash;
+    file["mcp"]["approvals"] = serde_json::json!({
+        "sample":{"hash":hash,"tools":["issues.read"]},
+        "gone":{"hash":"a".repeat(64),"tools":["orphan.read"]}
+    });
+    file
+}
+
+fn assert_only_settings(rig: &Rig, expected: &[u8]) {
+    assert_eq!(fs::read(&rig.path).unwrap(), expected);
+    let names = fs::read_dir(rig.path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["settings.json"]);
+}
+
+#[test]
+fn mcp_reload_is_read_only_and_keeps_last_good_until_missing() {
+    let rig = Rig::new();
+    let original = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&approved_mcp_file()).unwrap()
+    );
+    fs::write(&rig.path, &original).unwrap();
+    let watch = rig.unwatched();
+    let good = watch.current();
+    let mcp = good.settings.mcp();
+    assert_eq!(good.state, SettingsState::Loaded);
+    assert_eq!(mcp.state(&mcp.servers()[0]).as_str(), "approved");
+    assert_eq!(mcp.effective_tools(&mcp.servers()[0]), ["issues.read"]);
+    assert_eq!(mcp.state(&mcp.servers()[1]).as_str(), "pending");
+    assert!(mcp.effective_tools(&mcp.servers()[1]).is_empty());
+    assert_eq!(mcp.orphans(), ["gone"]);
+    watch.reread();
+    assert_only_settings(&rig, original.as_bytes());
+
+    let mut changed = approved_mcp_file();
+    changed["mcp"]["servers"][0]["args"] = serde_json::json!(["changed"]);
+    let changed = changed.to_string();
+    fs::write(&rig.path, &changed).unwrap();
+    watch.reread();
+    let last_good = watch.current();
+    let mcp = last_good.settings.mcp();
+    assert!(last_good.generation > good.generation);
+    assert_eq!(mcp.state(&mcp.servers()[0]).as_str(), "changed");
+    assert!(mcp.effective_tools(&mcp.servers()[0]).is_empty());
+    assert_eq!(mcp.approvals()["sample"].tools, ["issues.read"]);
+    assert_only_settings(&rig, changed.as_bytes());
+
+    for invalid in [
+        r#"{"version":1,"mcp":{"servers":null}}"#,
+        r#"{"version":1,"mcp":{"servers":[{"label":"SECRET-MCP","transport":"stdio","program":"relative","cwd":"/workspace"}]}}"#,
+        "{",
+    ] {
+        fs::write(&rig.path, invalid).unwrap();
+        watch.reread();
+        let snapshot = watch.current();
+        assert!(matches!(snapshot.state, SettingsState::Invalid(_)));
+        assert_eq!(snapshot.settings, last_good.settings);
+        assert_eq!(snapshot.generation, last_good.generation);
+        assert_only_settings(&rig, invalid.as_bytes());
+    }
+    let oversized = " ".repeat(1_048_577);
+    fs::write(&rig.path, &oversized).unwrap();
+    watch.reread();
+    let snapshot = watch.current();
+    assert_eq!(invalid_kind(&snapshot), SettingsErrorKind::TooLarge);
+    assert_eq!(snapshot.settings, last_good.settings);
+    assert_only_settings(&rig, oversized.as_bytes());
+    fs::remove_file(&rig.path).unwrap();
+    fs::create_dir(&rig.path).unwrap();
+    watch.reread();
+    let unreadable = watch.current();
+    assert_eq!(invalid_kind(&unreadable), SettingsErrorKind::Unreadable);
+    assert_eq!(unreadable.settings, last_good.settings);
+    assert!(fs::read_dir(&rig.path).unwrap().next().is_none());
+    fs::remove_dir(&rig.path).unwrap();
+    watch.reread();
+    let missing = watch.current();
+    assert_eq!(missing.state, SettingsState::Missing);
+    assert!(missing.settings.entries().is_empty());
+    assert!(missing.settings.mcp().servers().is_empty());
+    assert!(missing.settings.mcp().approvals().is_empty());
+    assert!(fs::read_dir(rig.path.parent().unwrap())
+        .unwrap()
+        .next()
+        .is_none());
+    for line in rig.lines() {
+        for secret in [
+            "SECRET-MCP",
+            "LITERAL-MCP-ENV",
+            "MCP_API_KEY",
+            "issues.read",
+        ] {
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+}
+
+#[test]
+fn the_directory_watch_reloads_changed_mcp_without_writing() {
+    let rig = Rig::new();
+    let original = approved_mcp_file().to_string();
+    fs::write(&rig.path, &original).unwrap();
+    let watch = FsSettingsWatch::start_with_log(rig.path.clone(), rig.log());
+    assert_only_settings(&rig, original.as_bytes());
+    let mut next = approved_mcp_file();
+    next["mcp"]["servers"][0]["program"] = serde_json::json!("/opt/mcp/other");
+    let next = next.to_string();
+    let staged = rig.path.with_file_name("settings.json.next");
+    fs::write(&staged, &next).unwrap();
+    fs::rename(staged, &rig.path).unwrap();
+    assert!(wait_until(BOUND, || {
+        let snapshot = watch.current();
+        let mcp = snapshot.settings.mcp();
+        mcp.server("sample").is_some_and(|server| {
+            mcp.state(server).as_str() == "changed" && mcp.effective_tools(server).is_empty()
+        })
+    }));
+    assert_only_settings(&rig, next.as_bytes());
+}
+
 // #320: under heavy file activity elsewhere on the host, `fseventsd` delivers the watch's events
 // minutes late, so a revoke written by `combine approvals` went unseen until the 30 s re-read.
 // The watch here never reports anything; only the identity check can see the edits in time.

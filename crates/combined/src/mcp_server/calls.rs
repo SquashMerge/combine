@@ -2019,7 +2019,20 @@ impl McpServer {
             return error.reply().result(era);
         }
         let catalog = api.list_sources();
-        let sources: Vec<SourceJson<'_>> = catalog.sources.iter().map(SourceJson::of).collect();
+        let sources: Vec<_> = catalog
+            .sources
+            .iter()
+            .map(|entry| SourceJson::Cli(CliSourceJson::of(entry)))
+            .chain(catalog.mcp_sources.iter().map(|entry| {
+                SourceJson::Mcp(McpSourceJson {
+                    label: &entry.label,
+                    kind: "mcp",
+                    state: entry.state.as_str(),
+                    transport: entry.transport,
+                    tools: &entry.tools,
+                })
+            }))
+            .collect();
         let settings = SettingsJson::of(&catalog);
         let result_of = |kept: usize| {
             Reply {
@@ -2236,8 +2249,31 @@ impl<'a> SettingsJson<'a> {
     }
 }
 
+enum SourceJson<'a> {
+    Cli(CliSourceJson<'a>),
+    Mcp(McpSourceJson<'a>),
+}
+
+impl Serialize for SourceJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Cli(row) => row.serialize(serializer),
+            Self::Mcp(row) => row.serialize(serializer),
+        }
+    }
+}
+
 #[derive(Serialize)]
-struct SourceJson<'a> {
+struct McpSourceJson<'a> {
+    label: &'a str,
+    kind: &'static str,
+    state: &'static str,
+    transport: &'static str,
+    tools: &'a [String],
+}
+
+#[derive(Serialize)]
+struct CliSourceJson<'a> {
     label: &'a str,
     kind: &'static str,
     state: &'static str,
@@ -2253,10 +2289,10 @@ struct SourceJson<'a> {
     cache: CacheJson,
 }
 
-impl<'a> SourceJson<'a> {
-    fn of(entry: &'a CatalogEntry) -> SourceJson<'a> {
+impl<'a> CliSourceJson<'a> {
+    fn of(entry: &'a CatalogEntry) -> CliSourceJson<'a> {
         let run = entry.mode == SourceMode::Run;
-        SourceJson {
+        CliSourceJson {
             label: &entry.label,
             kind: "cli",
             state: entry.state.as_str(),

@@ -342,7 +342,7 @@ async fn a_run_without_a_space_passes_none() {
 
 #[tokio::test]
 async fn list_sources_comes_from_the_sources() {
-    let catalog = SourceCatalog {
+    let mut catalog = SourceCatalog {
         settings: SettingsState::Loaded,
         sources: vec![CatalogEntry {
             label: "s".to_owned(),
@@ -357,7 +357,14 @@ async fn list_sources_comes_from_the_sources() {
             ttl_ms: 10_000,
             cache: Default::default(),
         }],
+        mcp_sources: Vec::new(),
     };
+    catalog.add_mcp_source(
+        "s".to_owned(),
+        EntryState::Approved,
+        "http",
+        vec!["issues.read".to_owned()],
+    );
     let sources = Arc::new(Scripted {
         catalog: catalog.clone(),
         ..Scripted::default()
