@@ -106,14 +106,19 @@ describe('record text is drawn as text', () => {
     adjacent.mockRestore();
   });
 
-  it('fails, rather than draws, a record type it has no view for', async () => {
-    const descriptor = parseDescriptor({ record_type: 'combine/diff@1' });
+  it.each([
+    { record_type: 'combine/issue_detail@1' },
+    { record_type: 'combine/pull_request_detail@1' },
+    { record_type: 'combine/diff@1' },
+    { record_type: 'example/custom_record@7' },
+  ])('reports that $record_type has no view rather than drawing it', async (wire) => {
+    const descriptor = parseDescriptor(wire);
     const result = parseResult([]);
     if (descriptor === null || result === null) throw new Error('bad fixture');
     const outcome = await renderRecords(descriptor, result, { onOpen: () => undefined, nowMs: 0 });
     expect(outcome).toEqual({
       ok: false,
-      error: { message: "Records of type combine/diff@1 can't be drawn." },
+      error: { message: `Records of type ${wire.record_type} can't be drawn.` },
     });
   });
 });

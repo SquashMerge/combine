@@ -1,4 +1,4 @@
-//! Protocol 20: selection requests and outcomes, and the result visible to a connection.
+//! Protocol 20: selection requests and outcomes, and detail and diff results.
 
 mod common;
 
@@ -53,6 +53,81 @@ fn version_19_is_refused_in_both_directions() {
             "protocol version mismatch: client 20, daemon 19"
         );
     }
+}
+
+fn panel_result(record_type: &str, raw: String) -> PanelResult {
+    PanelResult {
+        request: RequestId(21),
+        space: "/workspace".into(),
+        panel: "detail".into(),
+        result_id: 7,
+        descriptor_hash: HASH.into(),
+        kind_hash: Some(HASH.into()),
+        descriptor: ResultDescriptor {
+            record_type: record_type.into(),
+            columns: None,
+            x_axis: None,
+        },
+        result: ResultJson::new(raw).unwrap(),
+        appended: 0,
+        lines_dropped: 0,
+    }
+}
+
+#[test]
+fn panel_result_round_trips_detail_and_diff_types_without_rewriting_json() {
+    let issue = format!(
+        r#"{{"issue":{{"ref":{{"backend":"github","site":"github.com","scope":"o/r","id":"1"}},"title":"\u0041","state":"Open","native_state":"open","url":"https://github.com/o/r/issues/1","assignees":[],"labels":[],"updated_at":"2026-01-01T00:00:00Z"}}, "body_markdown" : "{}", "comments" : []}}"#,
+        "x".repeat(8_192),
+    );
+    assert!(issue.len() > 8_192);
+    let pr = r#"{"pull_request":{"ref":{"backend":"github","site":"github.com","scope":"o/r","id":"2"},"title":"\u0042","state":"Open","author":"dev","url":"https://github.com/o/r/pull/2","head":"feature","base":"main","updated_at":"2026-01-01T00:00:00Z"}, "body_markdown" : "", "comments" : []}"#;
+    let diff = r#"{"path":"src\/lib.rs", "status":"Modified","binary":false,"additions":1,"deletions":0,"patch":"+x\n","truncated":true}"#;
+    for (record_type, record) in [
+        ("combine/issue_detail@1", issue.as_str()),
+        ("combine/pull_request_detail@1", pr),
+        ("combine/diff@1", diff),
+    ] {
+        let raw = format!(r#"{{ "type" : "{record_type}", "records" : [ {record} ] }}"#);
+        let message = DaemonMessage::PanelResult(panel_result(record_type, raw.clone()));
+        let frame = message.encode().unwrap();
+        let length = u32::from_be_bytes(frame[..4].try_into().unwrap());
+        assert_eq!(frame[4], 1);
+        assert_eq!(length as usize, frame.len() - 4);
+        assert!(length <= 1_048_576);
+        let (DaemonMessage::PanelResult(reply), consumed) = DaemonMessage::decode(&frame).unwrap()
+        else {
+            panic!("expected panel_result");
+        };
+        assert_eq!(consumed, frame.len());
+        assert_eq!(reply.descriptor.record_type, record_type);
+        assert_eq!(reply.result.as_str().len(), raw.len());
+        assert_eq!(reply.result.as_str().as_bytes(), raw.as_bytes());
+        assert_eq!(DaemonMessage::PanelResult(reply).encode().unwrap(), frame);
+    }
+}
+
+#[test]
+fn panel_result_frame_limit_counts_the_kind_byte() {
+    assert_eq!(MAX_FRAME_LEN, 1_048_576);
+    let ty = "combine/diff@1";
+    let frame = |pad| {
+        let raw = format!(r#"{{"type":"{ty}","records":[{}]}}"#, " ".repeat(pad));
+        DaemonMessage::PanelResult(panel_result(ty, raw)).encode()
+    };
+    // Padding exercises the wire cap, not the daemon's smaller raw-result limit.
+    let pad = MAX_FRAME_LEN as usize + 4 - frame(0).unwrap().len();
+    let exact = frame(pad).unwrap();
+    assert_eq!(&exact[..4], &MAX_FRAME_LEN.to_be_bytes());
+    assert_eq!(exact.len(), 4 + MAX_FRAME_LEN as usize);
+    assert_eq!(DaemonMessage::decode(&exact).unwrap().1, exact.len());
+    assert_eq!(
+        frame(pad + 1).unwrap_err(),
+        EncodeError::FrameTooLarge {
+            length: 1_048_577,
+            max: 1_048_576,
+        }
+    );
 }
 
 fn set_selection(fields: &str) -> String {

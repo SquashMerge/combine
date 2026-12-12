@@ -54,20 +54,25 @@ Read the schema of the type before writing records. Each is served beside this f
 | `combine/check@1` | `references/check.json` |
 | `combine/log@1` | `references/log.json` |
 | `combine/series@1` | `references/series.json` |
+| `combine/issue_detail@1` | `references/issue_detail.json` |
+| `combine/pull_request_detail@1` | `references/pull_request_detail.json` |
+| `combine/diff@1` | `references/diff.json` |
 
 The result envelope's schema is `references/envelope.json`.
 
 - Rows need `columns`, a list of `{id, label, type}`: 1 to 32 columns; the type is text, number, time, url, state, user or tags; the id is 1 to 64 bytes of a-z, 0-9 and `_`, starting with a letter; the label is 1 to 512 bytes.
 - Series need `x_axis`, either `time` or `category`.
 - Issues, pull requests and checks each carry a `ref`, unique within a result. Issues and pull requests may carry `links`.
+- A detail embeds its list record (still capped at 8 KiB) and has a Markdown body up to 64 KiB and up to 100 comments with bodies up to 16 KiB each. Include the total comment count only when it exceeds the number returned. Record links may appear on both the detail and the list record.
+- A diff describes one file, with patch text up to 192 KiB and a required flag saying whether that file's patch was cut, independent of whether the page was truncated.
 
 ## Returning records
 
 Return `ok(...)`, or a bare array of records when there is no paging.
 
-- `paging` is `{mode, key}`. The `mode` is `append` or `snapshot`, and the `key` is `/key` for rows and `/ref` for issues, pull requests and checks. It makes `page` required. Logs and series take no paging.
+- Direct `paging` is table-only: `{mode, key}` with `mode` `append` or `snapshot` and `key` `/key` for rows or `/ref` for issues, pull requests and checks. It makes `page` required. A plugin that fills a kind uses the kind's own paging declaration instead.
 - `plugin` names the one `ext` key that records may carry. Without it, records carry no `ext`.
-- Caps: 960 KiB (983,040 bytes) per result, 8 KiB per record, 1,000 records in a table and 1,000 points in a series result, across all its series. A result over a cap is refused with `invalid_output`.
+- Caps: 960 KiB (983,040 bytes) per result, 256 KiB per detail or diff record and 8 KiB per other record. An accepted issue or pull request detail result holds exactly one record. A diff or table result holds at most 1,000 records and a series result at most 1,000 points across all its series. A result over a cap is refused with `invalid_output`.
 - Ask the source for one page and only the fields the panel shows, such as `gh ... --limit` and `--json number,title`.
 - Every record is checked against its type's schema.
 
@@ -91,7 +96,7 @@ It returns `outcome`, `type`, `error`, `counts`, `page`, `as_of`, `trace`, `show
 
 - `outcome` is `ok`, `partial` (records, with source errors) or `failed`.
 - A failed run's `error` has a code: `loader_error`, `time_limit`, `memory_limit`, `invalid_output` (with the record index and a JSON pointer to the problem), `not_approved` or `empty_with_errors`. It also holds the daemon's message and the loader's own message, at most 1 KiB.
-- `records` and `errors` show at most the first 20 and 5, and `shown` counts them. The reply is kept under 64 KiB, so large records can leave fewer shown: `counts` has the totals.
+- `counts` describes the validated result, not the sample. `records` and `errors` show at most the first 20 whole records and five errors, and `shown` counts the sample. The encoded reply has a separate 64 KiB budget: whole records are dropped before errors to fit.
 - `trace` lists each `ctx.cli.run` call with its source's label and outcome.
 - `as_of` defaults to the oldest fetch time of the CLI results the run used.
 - Up to 4 loaders run at once on a host, and up to 8 `run_loader` calls may be running or waiting. Past that the call fails with `busy`.

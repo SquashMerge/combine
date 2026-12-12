@@ -8,7 +8,7 @@ use combined::core::{
 };
 use serde_json::{json, Value};
 
-const SHIPPED: [(&str, &str); 7] = [
+const SHIPPED: [(&str, &str); 10] = [
     ("row", include_str!("../src/core/records/schemas/row.json")),
     (
         "issue",
@@ -26,6 +26,18 @@ const SHIPPED: [(&str, &str); 7] = [
     (
         "series",
         include_str!("../src/core/records/schemas/series.json"),
+    ),
+    (
+        "issue_detail",
+        include_str!("../src/core/records/schemas/issue_detail.json"),
+    ),
+    (
+        "pull_request_detail",
+        include_str!("../src/core/records/schemas/pull_request_detail.json"),
+    ),
+    (
+        "diff",
+        include_str!("../src/core/records/schemas/diff.json"),
     ),
     (
         "envelope",
@@ -59,7 +71,7 @@ fn texts(value: &Value) -> Vec<&str> {
 }
 
 #[test]
-fn the_registry_holds_the_six_types_by_name() {
+fn the_registry_holds_the_types_in_order() {
     let registry = registry();
     let names = [
         "combine/row@1",
@@ -68,15 +80,26 @@ fn the_registry_holds_the_six_types_by_name() {
         "combine/check@1",
         "combine/log@1",
         "combine/series@1",
+        "combine/issue_detail@1",
+        "combine/pull_request_detail@1",
+        "combine/diff@1",
     ];
-    let shorts = ["row", "issue", "pull_request", "check", "log", "series"];
-    assert_eq!(RecordType::ALL.len(), 6);
+    assert_eq!(RecordType::ALL.len(), names.len());
     for (at, record_type) in RecordType::ALL.into_iter().enumerate() {
         assert_eq!(record_type.name(), names[at]);
-        assert_eq!(record_type.short(), shorts[at]);
+        assert_eq!(record_type.short(), SHIPPED[at].0);
         assert_eq!(registry.lookup(names[at]), Some(record_type));
         assert_eq!(RecordType::from_name(names[at]), Some(record_type));
-        assert_eq!(registry.schema(record_type).json()["type"], "object");
+        assert_eq!(
+            registry.schema(record_type).json(),
+            schema(SHIPPED[at].1).json()
+        );
+        assert_eq!(
+            record_type.record_max_bytes_override(),
+            (at >= 6).then_some(262_144),
+            "{}",
+            names[at]
+        );
     }
     let flags: Vec<(bool, bool, bool)> = RecordType::ALL
         .into_iter()
@@ -90,6 +113,9 @@ fn the_registry_holds_the_six_types_by_name() {
             (true, true, true),
             (true, true, false),
             (false, false, false),
+            (false, false, false),
+            (false, false, true),
+            (false, false, true),
             (false, false, false),
         ]
     );
@@ -117,7 +143,7 @@ fn an_unknown_name_is_not_a_type() {
 
 #[test]
 fn every_shipped_schema_loads_in_the_subset() {
-    assert_eq!(SHIPPED.len(), 7);
+    assert_eq!(SHIPPED.len(), RecordType::ALL.len() + 1);
     for (name, text) in SHIPPED {
         let loaded = Schema::load(text).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(loaded.json()["type"], "object", "{name}");
@@ -225,8 +251,24 @@ fn the_shipped_enums_and_required_fields_are_the_proposals() {
     );
     assert_eq!(required(RecordType::Log), "at,text");
     assert_eq!(required(RecordType::Series), "series,x,y");
+    assert_eq!(
+        required(RecordType::IssueDetail),
+        "issue,body_markdown,comments"
+    );
+    assert_eq!(
+        required(RecordType::PullRequestDetail),
+        "pull_request,body_markdown,comments"
+    );
+    assert_eq!(
+        required(RecordType::Diff),
+        "path,status,binary,additions,deletions,patch,truncated"
+    );
 
     let enum_of = |value: &Value| texts(&value["enum"]).join(",");
+    assert_eq!(
+        enum_of(&json(RecordType::Diff)["properties"]["status"]),
+        "Added,Modified,Deleted,Renamed,Copied"
+    );
     let issue = json(RecordType::Issue);
     assert_eq!(
         enum_of(&issue["properties"]["state"]),
@@ -645,14 +687,39 @@ fn refused(spec: &DescriptorSpec<'_>) -> DescriptorRefusal {
 }
 
 #[test]
+fn embedded_list_schemas_and_detail_links_match_the_shipped_lists() {
+    for (detail, field, list) in [
+        (RecordType::IssueDetail, "issue", RecordType::Issue),
+        (
+            RecordType::PullRequestDetail,
+            "pull_request",
+            RecordType::PullRequest,
+        ),
+    ] {
+        let properties = &registry().schema(detail).json()["properties"];
+        let expected = registry().schema(list).json();
+        assert_eq!(&properties[field], expected);
+        assert!(texts(&properties[field]["required"]).contains(&"updated_at"));
+        for name in ["links", "ext"] {
+            assert_eq!(properties[name], expected["properties"][name]);
+        }
+        assert_eq!(
+            properties["comments"]["items"]["required"],
+            json!(["author", "created_at", "body_markdown"])
+        );
+    }
+}
+
+#[test]
 fn descriptor_checks_follow_the_manifest_rules() {
     assert_eq!(
         refused(&spec("combine/nope@1")),
         DescriptorRefusal::UnknownType
     );
-    assert!(DescriptorRefusal::UnknownType
-        .message()
-        .starts_with("type must be one of combine/row@1, combine/issue@1"));
+    assert_eq!(
+        DescriptorRefusal::UnknownType.message(),
+        "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1 and combine/diff@1"
+    );
 
     let row = |columns| DescriptorSpec {
         columns: Some(columns),
@@ -792,6 +859,29 @@ fn descriptor_checks_follow_the_manifest_rules() {
         DescriptorRefusal::PagingNotAllowed.message(),
         "combine/log@1 and combine/series@1 take no paging"
     );
+    for ty in [
+        RecordType::IssueDetail,
+        RecordType::PullRequestDetail,
+        RecordType::Diff,
+    ] {
+        assert!(Descriptor::check(&spec(ty.name())).is_ok());
+        let mut declaration = DescriptorSpec {
+            paging: Some(("wrong-mode", "/wrong-key")),
+            plugin: Some("!"),
+            x_axis: Some("time"),
+            columns: Some(vec![]),
+            ..spec(ty.name())
+        };
+        assert_eq!(refused(&declaration), DescriptorRefusal::ColumnsNotRow);
+        declaration.columns = None;
+        assert_eq!(refused(&declaration), DescriptorRefusal::XAxisNotSeries);
+        declaration.x_axis = None;
+        let error = refused(&declaration);
+        assert_eq!(error, DescriptorRefusal::PagingNotAllowedFor(ty));
+        assert_eq!(error.message(), format!("{} takes no paging", ty.name()));
+        declaration.paging = None;
+        assert_eq!(refused(&declaration), DescriptorRefusal::Plugin);
+    }
     assert_eq!(
         refused(&DescriptorSpec {
             paging: Some(("stream", "/ref")),

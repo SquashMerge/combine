@@ -1,4 +1,4 @@
-//! Loader output: the envelope, Combine's six record types and their registry, the descriptor,
+//! Loader output: the envelope, Combine's record types and their registry, the descriptor,
 //! and the checks the daemon runs on every result (SPEC.md, Loader output). Pure: no I/O; the
 //! schemas are Combine's own files, compiled in.
 

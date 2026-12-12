@@ -668,6 +668,13 @@ fn discover_instructions_name_every_skill() {
     }
     assert!(instructions.contains("run_loader"));
     assert!(instructions.contains("emit_event"));
+    assert!(instructions.contains("supported records as tables, logs and charts"));
+    assert!(instructions.contains("detail and diff types have no default records view"));
+    let legacy = legacy(&server, "initialize", r#"{"protocolVersion":"2025-06-18"}"#);
+    assert_eq!(
+        legacy["result"]["instructions"],
+        "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated."
+    );
 }
 
 /// The code text of a SKILL.md: every fenced block and every single-backtick span outside fences.

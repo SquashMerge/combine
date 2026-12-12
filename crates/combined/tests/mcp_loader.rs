@@ -294,7 +294,7 @@ fn argument_refusals_use_fixed_texts(era: Era) {
         (
             r#"{"source":"x","type":"combine/nope@1"}"#.to_owned(),
             "invalid_arguments",
-            "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1 and combine/series@1".to_owned(),
+            "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1 and combine/diff@1".to_owned(),
         ),
         (
             r#"{"source":"x","type":"combine/row@1"}"#.to_owned(),
@@ -352,7 +352,20 @@ fn argument_refusals_use_fixed_texts(era: Era) {
                 .to_owned(),
         ),
     ];
-    for (arguments, code, message) in cases {
+    let detail_paging_refusals = [
+        "combine/issue_detail@1",
+        "combine/pull_request_detail@1",
+        "combine/diff@1",
+    ]
+    .map(|ty| {
+        (
+            json!({"source": "x", "type": ty, "paging": {"mode": "append", "key": "/ref"}})
+                .to_string(),
+            "invalid_arguments",
+            format!("{ty} takes no paging"),
+        )
+    });
+    for (arguments, code, message) in cases.into_iter().chain(detail_paging_refusals) {
         let (server, _) = server();
         let api = LoaderApi::returning(logs(0));
         let (reply, is_error) = call(era, &server, &api, &arguments);
@@ -592,6 +605,75 @@ fn the_reply_stays_within_64_kib_and_keeps_whole_records(era: Era) {
 }
 
 both_eras!(the_reply_stays_within_64_kib_and_keeps_whole_records);
+
+fn a_valid_large_issue_detail_counts_but_does_not_fit_the_sample(era: Era) {
+    let (server, _) = server();
+    let ty = "combine/issue_detail@1";
+    let comment = |bytes| {
+        json!({
+            "author": "dev", "created_at": "2026-01-01T00:00:00Z", "body_markdown": "c".repeat(bytes)
+        })
+    };
+    let mut detail = json!({
+        "issue": {
+            "ref": {"backend": "github", "site": "github.com", "scope": "o/r", "id": "1"},
+            "title": "Issue", "state": "Open", "native_state": "open",
+            "url": "https://github.com/o/r/issues/1", "assignees": [], "labels": [],
+            "updated_at": "2026-01-01T00:00:00Z",
+        },
+        "body_markdown": "b".repeat(65_536),
+        "comments": [comment(16_384), comment(16_384), comment(0)],
+    });
+    detail["comments"][2] = comment(102_400 - detail.to_string().len());
+    assert_eq!(detail.to_string().len(), 102_400);
+    let raw = json!({"type": ty, "records": [detail]}).to_string();
+    let api = LoaderApi::returning(LoaderOutput::Returned(raw));
+    let reply = raw_call(
+        era,
+        &server,
+        &api,
+        &json!({"source": "x", "type": ty}).to_string(),
+    );
+    assert!(result_len(&reply) <= REPLY_MAX);
+    let outer: Value = serde_json::from_str(&reply).unwrap();
+    assert_era(era, &outer);
+    assert_eq!(outer["result"]["isError"], false);
+    let body: Value =
+        serde_json::from_str(outer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["outcome"], "ok");
+    assert_eq!(body["type"], ty);
+    assert_eq!(body.get("error"), Some(&Value::Null));
+    assert_eq!(body["counts"], json!({"records": 1, "errors": 0}));
+    assert_eq!(body.get("page"), Some(&Value::Null));
+    assert_eq!(body["shown"], json!({"records": 0, "errors": 0}));
+    assert_eq!(body["records"], json!([]));
+    assert_eq!(body["errors"], json!([]));
+}
+
+both_eras!(a_valid_large_issue_detail_counts_but_does_not_fit_the_sample);
+
+fn an_empty_issue_detail_with_source_errors_is_a_failed_run(era: Era) {
+    let (server, _) = server();
+    let ty = "combine/issue_detail@1";
+    let error = source_error(0);
+    let raw = json!({"type": ty, "records": [], "errors": [error]}).to_string();
+    let api = LoaderApi::returning(LoaderOutput::Returned(raw));
+    let (reply, is_error) = call(
+        era,
+        &server,
+        &api,
+        &json!({"source": "x", "type": ty}).to_string(),
+    );
+    assert!(!is_error);
+    assert_eq!(reply["outcome"], "failed");
+    assert_eq!(reply["type"], ty);
+    assert_eq!(reply["error"]["code"], "empty_with_errors");
+    assert_eq!(reply["counts"], json!({"records": 0, "errors": 1}));
+    assert_eq!(reply["shown"], json!({"records": 0, "errors": 1}));
+    assert_eq!(reply["errors"], json!([error]));
+}
+
+both_eras!(an_empty_issue_detail_with_source_errors_is_a_failed_run);
 
 fn a_reply_at_every_cap_still_fits(era: Era) {
     let (server, _) = server();

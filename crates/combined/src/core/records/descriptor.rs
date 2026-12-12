@@ -166,6 +166,7 @@ pub enum DescriptorRefusal {
     XAxisNotSeries,
     XAxisValue,
     PagingNotAllowed,
+    PagingNotAllowedFor(RecordType),
     PagingMode,
     PagingKey,
     Plugin,
@@ -174,7 +175,7 @@ pub enum DescriptorRefusal {
 impl DescriptorRefusal {
     pub fn message(&self) -> String {
         match self {
-            DescriptorRefusal::UnknownType => "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1 and combine/series@1".to_owned(),
+            DescriptorRefusal::UnknownType => "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1 and combine/diff@1".to_owned(),
             DescriptorRefusal::ColumnsMissing => {
                 "combine/row@1 needs columns: 1 to 32 of {id, label, type}".to_owned()
             }
@@ -197,6 +198,9 @@ impl DescriptorRefusal {
             DescriptorRefusal::XAxisValue => "x_axis is time or category".to_owned(),
             DescriptorRefusal::PagingNotAllowed => {
                 "combine/log@1 and combine/series@1 take no paging".to_owned()
+            }
+            DescriptorRefusal::PagingNotAllowedFor(record_type) => {
+                format!("{} takes no paging", record_type.name())
             }
             DescriptorRefusal::PagingMode => "paging mode is append or snapshot".to_owned(),
             DescriptorRefusal::PagingKey => "paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1".to_owned(),
@@ -355,7 +359,10 @@ fn check_paging(
         return Ok(None);
     };
     if !record_type.is_table() {
-        return Err(DescriptorRefusal::PagingNotAllowed);
+        return Err(match record_type {
+            RecordType::Log | RecordType::Series => DescriptorRefusal::PagingNotAllowed,
+            _ => DescriptorRefusal::PagingNotAllowedFor(record_type),
+        });
     }
     let mode = match mode {
         "append" => PagingMode::Append,
