@@ -937,6 +937,7 @@ async fn run_order(
         allowed_cli,
         descriptor,
         s2,
+        page,
         ..
     } = order;
     let shared = s2.selection.is_none();
@@ -952,7 +953,7 @@ async fn run_order(
         RunDescriptor::Own(_) => (false, None),
     };
     let request = LoaderRequest {
-        page: None,
+        page,
         source: loader.to_string(),
         params,
         selection: Some(s2.selection.map(|selection| *selection).unwrap_or_default()),

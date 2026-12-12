@@ -8,7 +8,7 @@ use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use super::descriptor::{ColumnType, Descriptor, OwnDescriptor, RunDescriptor, XAxis};
-use super::paging::check_paging_keys;
+use super::paging::{check_paging_keys, ResultPage};
 use super::registry::{
     RecordType, RecordTypeRegistry, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES,
 };
@@ -262,6 +262,7 @@ impl ScheduledValidation {
             _ => None,
         };
         let count = valid.records.len();
+        let page = valid.page.as_ref().and_then(ResultPage::of);
         let refreshed = topic.map(|topic| ValidatedRefresh {
             topic,
             as_of: valid.as_of,
@@ -288,6 +289,7 @@ impl ScheduledValidation {
             },
             refreshed,
         )
+        .with_page(page)
     }
 }
 
