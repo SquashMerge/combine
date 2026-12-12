@@ -148,6 +148,10 @@ const SITES: Site[] = [
     site: '[data-testid="view-markdown"]', text: 'Md one',
   },
   {
+    name: 'diff', view: { node: 'diff', patch: '/patch', tooltip: 'Patch {/t}' },
+    site: '.combine-view__diff-node', text: 'Patch one',
+  },
+  {
     name: 'list', view: { node: 'list', tooltip: 'List {/t}', item: { node: 'text', value: '/t' } },
     site: '[data-testid="view-list"]', text: 'List one', layout: 'list',
   },
@@ -250,6 +254,39 @@ describe('AC1', () => {
     expect(q('.combine-view__stack').hasAttribute('aria-describedby')).toBe(false);
     fireEvent.keyDown(label, { key: 'Escape' });
     expect(label.getAttribute('aria-describedby')).toBe('note');
+  });
+
+  it.each([
+    ['summary', '.combine-view__diff-summary'],
+    ['paging button', '.combine-view__diff-button:last-child'],
+  ])('T1: a focused diff %s gets literal tooltip text and Escape restores its description', (_name, selector) => {
+    const literal = '<b title="tip">https://example.test</b>';
+    const filler = '😀'.repeat(999 - literal.length);
+    const patch = ['@@ -1,4 +1,4 @@', ' a', ' b', ' c', ' d', ...Array<string>(200).fill('literal')].join('\n');
+    const { container } = render(<>
+      <p id="note">Existing description</p>
+      {show({ node: 'diff', patch: '/patch', tooltip: '/tip' }, [{ patch, tip: literal + filler + 'cut' }])}
+    </>);
+    const host = q('.combine-view__diff-node');
+    const control = q(selector);
+    control.setAttribute('aria-describedby', 'note');
+    keyboardFocus(control);
+    const tip = screen.getByRole('tooltip');
+    expect(document.activeElement).toBe(control);
+    expect(tip.id).toBe(VIEW_TOOLTIP_ID);
+    expect(document.getElementById(tip.id)).toBe(tip);
+    expect(control.getAttribute('aria-describedby')).toBe(`note ${tip.id}`);
+    expect(host.hasAttribute('aria-describedby')).toBe(false);
+    expect(tip.textContent).toBe(`${literal}${filler}…`);
+    expect([...tip.textContent!]).toHaveLength(1_000);
+    expect(tip.childElementCount).toBe(0);
+    expect(container.querySelector('[tabindex]')).toBeNull();
+    expect(host.querySelectorAll('summary, button')).toHaveLength(3);
+
+    expect(fireEvent.keyDown(control, { key: 'Escape' })).toBe(true);
+    expect(screen.queryByRole('tooltip')).toBeNull();
+    expect(control.getAttribute('aria-describedby')).toBe('note');
+    expect(document.activeElement).toBe(control);
   });
 
   it('list item row keyboard focus', () => {

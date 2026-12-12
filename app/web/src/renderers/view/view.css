@@ -55,6 +55,74 @@
 .combine-view__danger { color: var(--danger); }
 .combine-view__muted { color: var(--text-muted); }
 
+.combine-view__diff-node {
+  min-inline-size: 0;
+}
+
+.combine-view__diff {
+  color: var(--text);
+}
+
+.combine-view__diff-headings,
+.combine-view__diff-row {
+  display: grid;
+  grid-template-columns: min(16ch, 24%) min(16ch, 24%) minmax(0, 1fr);
+  gap: 0.5ch;
+  align-items: start;
+  font-family: var(--font-mono);
+}
+
+.combine-view__diff-headings,
+.combine-view__diff-gutter,
+.combine-view__diff-hunk,
+.combine-view__diff-summary,
+.combine-view__diff-status {
+  color: var(--text-muted);
+}
+
+.combine-view__diff-gutter,
+.combine-view__diff-heading {
+  min-inline-size: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.combine-view__diff-gutter {
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+
+.combine-view__diff-code {
+  min-inline-size: 0;
+  font: inherit;
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+}
+
+.combine-view__diff-addition { color: var(--success); }
+.combine-view__diff-deletion { color: var(--danger); }
+.combine-view__diff-truncated { color: var(--amber); }
+
+.combine-view__diff > p {
+  margin: 0;
+}
+
+.combine-view__diff-summary {
+  cursor: pointer;
+}
+
+.combine-view__diff-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-block-start: 0.5rem;
+}
+
+.combine-view__diff-button[aria-disabled="true"] {
+  color: var(--text-muted);
+}
+
 .combine-view__action-boundary {
   display: contents;
 }
@@ -94,7 +162,10 @@
 }
 
 .combine-view__list-item:focus-visible,
-.combine-view__link-label[role="link"]:focus-visible {
+.combine-view__link-label[role="link"]:focus-visible,
+.combine-view__diff-node:focus-visible,
+.combine-view__diff-summary:focus-visible,
+.combine-view__diff-button:focus-visible {
   outline: 2px solid var(--lavender);
   outline-offset: -2px;
 }
@@ -149,12 +220,16 @@
   pointer-events: none;
 }
 
-.combine-view__load-more {
-  align-self: flex-start;
-  margin-block-start: 0.5rem;
+.combine-view__load-more,
+.combine-view__diff-button {
   padding: 3px 10px;
   border: 1px solid var(--control-border);
   background: var(--raised);
   color: var(--text);
   font-family: var(--font-ui);
+}
+
+.combine-view__load-more {
+  align-self: flex-start;
+  margin-block-start: 0.5rem;
 }
