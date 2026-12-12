@@ -46,8 +46,10 @@ const NO_IMAGE: u8 = 0;
 const IMAGE: u8 = 1;
 const TOO_LARGE: u8 = 2;
 
-/// One type's data on the clipboard.
+/// One type's data on the clipboard. Only the macOS pasteboard reads any; elsewhere only the tests
+/// build one.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Data {
     Bytes(Vec<u8>),
     /// Over the limit the read was given: only its size.

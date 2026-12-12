@@ -2,6 +2,8 @@
 
 `combined` is the daemon: one per agent host, running as you. `SPEC.md`, "Hosts and connections" and "Persistence", is the design; this page is how to install and check it. Combine never runs the commands below, and never writes `~/Library/LaunchAgents` itself. You run them.
 
+To install from a release, on macOS or Linux, follow [install.md](install.md); it also has the systemd user unit for Linux. This page builds from source on macOS.
+
 ## Paths
 
 | Name | Path | Holds |

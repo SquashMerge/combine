@@ -1,0 +1,160 @@
+#!/bin/sh
+# Builds Combine's release artifacts into an output directory (SPEC.md, "Releases and supported
+# platforms"). It builds and packages only: it installs nothing, signs nothing and uploads
+# nothing.
+#
+#   tools/release/build <output dir>
+#
+# On macOS it builds aarch64-apple-darwin and x86_64-apple-darwin; on Linux, the machine's own
+# target (x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu). COMBINE_RELEASE_TARGETS, a
+# space-separated list, overrides that. For each target it writes:
+#
+#   combined-<version>-<target>.tar.gz         combined and combine, LICENSE and the service sample
+#   Combine-<version>-<target>.app.zip         macOS: the unsigned Combine.app
+#   Combine-<version>-<target>.AppImage        Linux: the app as an AppImage
+#   Combine-<version>-<target>.deb             Linux: the app as a Debian package
+#
+# and then SHA256SUMS over every file in the output directory. Run it from a clean checkout, whole,
+# under heavy-medium.sh on a shared machine (AGENTS.md). It needs Rust with each target installed
+# (rustup target add ...), Node and npm, and on Linux Tauri's build packages (docs/install.md,
+# "Building from source").
+set -eu
+
+if [ "$#" -ne 1 ]; then
+  echo "usage: tools/release/build <output dir>" >&2
+  exit 2
+fi
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root"
+
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+
+# The release is unsigned (SPEC.md, "Releases and supported platforms"). Clear anything that would
+# make Tauri sign or notarize with a key from the environment.
+unset APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD \
+  APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER \
+  TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+
+# A build directory outside the checkout unless one is given (AGENTS.md: one per checkout).
+: "${CARGO_TARGET_DIR:=$root/target}"
+export CARGO_TARGET_DIR
+
+os=$(uname -s)
+if [ -n "${COMBINE_RELEASE_TARGETS:-}" ]; then
+  targets=$COMBINE_RELEASE_TARGETS
+else
+  case $os in
+    Darwin) targets="aarch64-apple-darwin x86_64-apple-darwin" ;;
+    Linux)
+      case $(uname -m) in
+        x86_64 | amd64) targets=x86_64-unknown-linux-gnu ;;
+        aarch64 | arm64) targets=aarch64-unknown-linux-gnu ;;
+        *) echo "build: no release target for $(uname -m)" >&2; exit 2 ;;
+      esac
+      ;;
+    *) echo "build: releases are built on macOS or Linux, not $os" >&2; exit 2 ;;
+  esac
+fi
+
+# The workspace version, the one every package and the app take (Cargo.toml [workspace.package]).
+version=$(cargo metadata --no-deps --format-version 1 --locked |
+  python3 -I -c 'import json, sys
+print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "combined"))')
+echo "build: Combine $version for $targets into $out"
+
+host=$(rustc -vV | sed -n 's/^host: //p')
+
+# lipo's name for a target's architecture.
+darwin_arch() {
+  case $1 in
+    aarch64-*) echo arm64 ;;
+    *) echo "${1%%-*}" ;;
+  esac
+}
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+
+# The frontend is the same for every target; the app bundles app/web/dist.
+npm ci --prefix app/web --ignore-scripts </dev/null
+npm run build --prefix app/web </dev/null
+
+for target in $targets; do
+  echo "build: $target"
+  case $target in
+    *-apple-darwin) service=crates/combined/launchd/com.squashmerge.combined.plist ;;
+    *-linux-*) service=crates/combined/systemd/combined.service ;;
+    *) echo "build: unknown target $target" >&2; exit 2 ;;
+  esac
+
+  # The daemon and the CLI, without test-support. The binary names pick the packages, since a
+  # dependency is also called `combine`.
+  cargo build --release --locked --target "$target" --bin combined --bin combine </dev/null
+  bin="$CARGO_TARGET_DIR/$target/release"
+  name="combined-$version-$target"
+  stage="$out/.stage/$name"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  install -m 0755 "$bin/combined" "$bin/combine" "$stage/"
+  install -m 0644 LICENSE "$service" "$stage/"
+  # Run the daemon only where it can run; a cross-compiled one is checked by its architecture.
+  if [ "$target" = "$host" ]; then
+    "$stage/combined" --version
+  elif [ "$os" = Darwin ]; then
+    for exe in "$stage/combined" "$stage/combine"; do
+      archs=$(/usr/bin/lipo -archs "$exe")
+      [ "$archs" = "$(darwin_arch "$target")" ] || { echo "build: $exe is $archs" >&2; exit 1; }
+    done
+  fi
+  tar -C "$out/.stage" -czf "$out/$name.tar.gz" "$name"
+
+  # The app: Tauri builds the bundle from app/web/dist without the csp-probe feature.
+  case $target in
+    *-apple-darwin)
+      (cd app/src-tauri && ../web/node_modules/.bin/tauri build --target "$target" --bundles app </dev/null)
+      app="$CARGO_TARGET_DIR/$target/release/bundle/macos/Combine.app"
+      exe="$app/Contents/MacOS/$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
+      want=$(darwin_arch "$target")
+      archs=$(/usr/bin/lipo -archs "$exe")
+      if [ "$archs" != "$want" ]; then
+        echo "build: $app is $archs, not $want" >&2
+        exit 1
+      fi
+      shipped=$exe
+      rm -f "$out/Combine-$version-$target.app.zip"
+      /usr/bin/ditto -c -k --keepParent "$app" "$out/Combine-$version-$target.app.zip"
+      ;;
+    *-linux-*)
+      (cd app/src-tauri && ../web/node_modules/.bin/tauri build --target "$target" --bundles deb,appimage </dev/null)
+      bundle="$CARGO_TARGET_DIR/$target/release/bundle"
+      shipped="$CARGO_TARGET_DIR/$target/release/combine-app"
+      set -- "$bundle"/deb/*_"$version"_*.deb
+      [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "build: expected one .deb for $version in $bundle/deb" >&2; exit 1; }
+      cp "$1" "$out/Combine-$version-$target.deb"
+      set -- "$bundle"/appimage/*_"$version"_*.AppImage
+      [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "build: expected one AppImage for $version in $bundle/appimage" >&2; exit 1; }
+      cp "$1" "$out/Combine-$version-$target.AppImage"
+      chmod 0755 "$out/Combine-$version-$target.AppImage"
+      ;;
+  esac
+  if grep -a -q -e COMBINE_CSP_PROBE_OUT -e COMBINE_CSP_PROBE_DATA "$shipped"; then
+    echo "build: probe code in the shipped app $shipped" >&2
+    exit 1
+  fi
+done
+
+rm -rf "$out/.stage"
+(
+  cd "$out"
+  rm -f SHA256SUMS
+  for file in *; do
+    case $file in SHA256SUMS*) continue ;; esac
+    [ -f "$file" ] && sha256 "$file"
+  done >SHA256SUMS.tmp
+  mv SHA256SUMS.tmp SHA256SUMS
+)
+echo "build: done"
+ls -l "$out"
