@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use combined::adapters::fs::settings::FsSettingsWatch;
 use combined::core::{
     SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
     SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES, SOURCE_CACHE_MAX_BYTES,
@@ -18,7 +19,8 @@ use combined::ports::{
     StreamRefusal, StreamSpec, NOT_APPROVED,
 };
 use combined::testing::{
-    approve_all, FakeMonotonic, FakeSourceRunner, FakeWallClock, FixedSettings,
+    approve_all, wait_until, FakeMonotonic, FakeSourceRunner, FakeWallClock, FixedSettings,
+    ShortTempDir,
 };
 use serde_json::{json, Value};
 
@@ -1409,4 +1411,76 @@ fn a_revoked_entry_is_never_served_from_its_cache() {
     let again = run_one(&rig, call("plain", None, 60_000), ok("after"));
     assert_eq!(text_of(&again), "after");
     assert_eq!(rig.runner.starts(), 2);
+}
+
+/// Replaces the file at `path` with `text` through a temp file and a rename, as
+/// `combine approvals` does.
+fn replace_file(path: &std::path::Path, text: &str) {
+    let temp = path.with_file_name(".settings.json.test.tmp");
+    std::fs::write(&temp, text).unwrap();
+    std::fs::rename(&temp, path).unwrap();
+}
+
+/// How soon a change the watch never reports must reach the broker: the 1 s identity check plus
+/// slack for a loaded host. A check every 5 s misses it within a few cycles.
+const SEEN_WITHIN: Duration = Duration::from_millis(2500);
+
+// #320: with the watch's events held back, as `fseventsd` does on a loaded host, revoking an entry
+// that stays on the allowlist reaches the broker through the watch's identity check within
+// seconds, and refuses the entry's fresh cached result. Five revoke and re-approve cycles each
+// have to be seen within `SEEN_WITHIN`.
+#[test]
+fn a_revoke_the_watch_never_reports_refuses_a_cached_entry_within_seconds() {
+    let scratch = ShortTempDir::new();
+    let path = scratch.path().join("settings.json");
+    let approved = settings_text(entries());
+    let revoked_text = revoked(entries(), "plain");
+    replace_file(&path, &approved);
+    let watch = Arc::new(FsSettingsWatch::start_without_events(
+        path.clone(),
+        Arc::new(|_: &str| {}),
+    ));
+    let rig = rig_built(
+        entries(),
+        |_| Arc::new(Dirs),
+        Some(watch),
+        SourceLimits::default(),
+    );
+    let plain_state = |rig: &Rig| {
+        let catalog = rig.broker.list_sources();
+        catalog
+            .sources
+            .iter()
+            .find(|s| s.label == "plain")
+            .unwrap()
+            .state
+    };
+
+    for cycle in 0..5 {
+        let fetched = run_one(&rig, call("plain", None, 60_000), ok("fetched"));
+        assert_eq!(text_of(&fetched), "fetched");
+        let cached = rig.broker.run(call("plain", None, 60_000));
+        assert_eq!(outcome_of(&cached), "cached", "cycle {cycle}");
+        let starts = rig.runner.starts();
+
+        replace_file(&path, &revoked_text);
+        assert!(
+            wait_until(SEEN_WITHIN, || rig.broker.run(call("plain", None, 60_000))
+                == CliAnswer::denied()),
+            "cycle {cycle}: the revoke wasn't seen within {SEEN_WITHIN:?}"
+        );
+        assert_eq!(
+            rig.runner.starts(),
+            starts,
+            "cycle {cycle}: a revoked entry ran"
+        );
+        assert_eq!(plain_state(&rig), EntryState::Pending);
+
+        replace_file(&path, &approved);
+        assert!(
+            wait_until(SEEN_WITHIN, || plain_state(&rig) == EntryState::Approved),
+            "cycle {cycle}: the approval wasn't seen within {SEEN_WITHIN:?}"
+        );
+        assert_eq!(rig.runner.starts(), starts);
+    }
 }
