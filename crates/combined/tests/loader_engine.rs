@@ -11,8 +11,8 @@ use combined::adapters::loader::{
 use combined::model::SelectionContext;
 use combined::ports::{
     DiagramCheck, DiagramVerdict, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure,
-    LoaderOutput, LoaderRequest, RecentEvent, RunErrorCode, RunFence, TriggerContext, WallClock,
-    ENGINE_CONCURRENCY, LOADER_WORKERS,
+    LoaderOutput, LoaderRequest, PageContext, RecentEvent, RunErrorCode, RunFence, TriggerContext,
+    WallClock, ENGINE_CONCURRENCY, LOADER_WORKERS,
 };
 use serde_json::{json, Value};
 
@@ -47,6 +47,7 @@ fn low() -> LoaderLimits {
 
 fn request(source: &str, params: &str) -> LoaderRequest {
     LoaderRequest {
+        page: None,
         source: source.to_owned(),
         params: params.to_owned(),
         selection: None,
@@ -291,6 +292,45 @@ async fn every_absent_member_throws_a_clear_error() {
             "{message}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_paged_run_sees_its_cursor_in_ctx_page() {
+    let source = body(
+        "return { cursor: ctx.page.cursor, frozen: Object.isFrozen(ctx.page), keys: Object.keys(ctx).sort() };",
+    );
+    let run = |page: Option<&str>, selection: Option<SelectionContext>| {
+        let mut request = request(&source, "{}");
+        request.page = Some(PageContext {
+            cursor: page.map(str::to_owned),
+        });
+        request.selection = selection;
+        async move {
+            let output = engine()
+                .run(request)
+                .await
+                .expect("the engine answers")
+                .output;
+            serde_json::from_str::<Value>(&text(output)).expect("the result is JSON")
+        }
+    };
+    assert_eq!(
+        run(None, None).await,
+        json!({ "cursor": null, "frozen": true, "keys": ["cli", "event", "events", "page", "params"] })
+    );
+    assert_eq!(run(Some("c1"), None).await["cursor"], json!("c1"));
+    assert_eq!(
+        run(None, Some(SelectionContext::default())).await["keys"],
+        json!([
+            "cli",
+            "event",
+            "events",
+            "page",
+            "params",
+            "selection",
+            "state"
+        ])
+    );
 }
 
 fn envelope(seq: u64, topic: &str, payload: &Value) -> Arc<str> {

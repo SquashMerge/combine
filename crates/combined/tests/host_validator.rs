@@ -30,6 +30,7 @@ fn engine() -> QuickJsLoaderEngine {
 
 fn request(source: &str, record_schema: Option<RecordSchema>) -> LoaderRequest {
     LoaderRequest {
+        page: None,
         source: source.to_owned(),
         params: "{}".to_owned(),
         selection: None,
