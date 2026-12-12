@@ -136,6 +136,32 @@ impl<T: AsRef<str>> DependentCache<T> {
         purged
     }
 
+    /// Drops the listed IDs held at this panel and lowers the accounted bytes. IDs held elsewhere
+    /// or not held at all are left alone.
+    pub(super) fn remove(&mut self, space: &SpaceId, panel: &str, ids: &[u64]) {
+        for id in ids {
+            if self
+                .by_id
+                .get(id)
+                .is_some_and(|entry| entry.at_panel(space, panel))
+            {
+                if let Some(entry) = self.by_id.remove(id) {
+                    self.accounted_bytes = self.accounted_bytes.saturating_sub(entry.bytes);
+                }
+            }
+        }
+    }
+
+    /// The IDs held at this panel, ascending.
+    #[cfg(feature = "test-support")]
+    pub fn ids_at(&self, space: &SpaceId, panel: &str) -> Vec<u64> {
+        self.by_id
+            .iter()
+            .filter(|(_, entry)| entry.at_panel(space, panel))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
     /// Plans admission without changing the cache. The exclusive borrow keeps the plan valid
     /// until commit, and dropping it preserves all held results.
     #[cfg(feature = "test-support")]
