@@ -166,9 +166,9 @@ A failed unpack leaves the installed app as it was, with a `.Combine.*` staging 
 
 **Downloaded with a browser:** the app is signed ad hoc, not with an Apple Developer ID, and isn't notarized, so macOS blocks the first launch of a quarantined copy: it says Apple could not verify that Combine is free of malware. Check the zip against `SHA256SUMS` first, then allow it once:
 
-1. Open Combine, and close the warning with Done.
-2. In System Settings, Privacy & Security, find the line saying Combine was blocked and click Open Anyway.
-3. Confirm with your password, and click Open Anyway in the dialog that follows.
+1. Open Combine, and close the warning.
+2. In System Settings, Privacy & Security, find the note that Combine was blocked and click Open Anyway.
+3. Confirm the prompt to open Combine.
 
 After that the app opens normally. An update downloaded the same way asks once more. If Open Anyway doesn't appear, clear the flag yourself after checking the zip: `xattr -dr com.apple.quarantine /Applications/Combine.app`.
 

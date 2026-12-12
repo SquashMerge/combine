@@ -77,22 +77,21 @@ darwin_arch() {
   esac
 }
 
-# Checks that a macOS app carries a sealed ad-hoc signature over the whole bundle. The linker's own
-# ad-hoc signature on the executable also reports Signature=adhoc, so require a verified seal, a
-# bound Info.plist and the bundle identifier as well.
+# Checks that a macOS app carries a sealed ad-hoc signature over the whole bundle, made for this
+# app's identifier. The linker's own ad-hoc signature on the executable also reports
+# Signature=adhoc, so require a verified seal, a bound Info.plist and the exact identifier as well.
+# Each match is on a whole line of codesign's output.
 check_adhoc() {
   /usr/bin/codesign --verify --deep --strict --verbose=2 "$1"
   info=$(/usr/bin/codesign -dv "$1" 2>&1)
-  for want in Signature=adhoc "Identifier=$bundle_id" "Sealed Resources version=2 "; do
-    case $info in
-      *"$want"*) ;;
-      *) echo "build: $1 is not sealed ad hoc (no \"$want\"):" >&2; echo "$info" >&2; exit 1 ;;
-    esac
-  done
-  case $info in
-    *"Info.plist=not bound"* | *linker-signed*)
-      echo "build: $1 has only the linker's signature:" >&2; echo "$info" >&2; exit 1 ;;
-  esac
+  if ! printf '%s\n' "$info" | grep -qxF Signature=adhoc ||
+    ! printf '%s\n' "$info" | grep -qxF "Identifier=$bundle_id" ||
+    ! printf '%s\n' "$info" | grep -q '^Sealed Resources version=2 ' ||
+    printf '%s\n' "$info" | grep -q -e '^Info.plist=not bound$' -e 'linker-signed'; then
+    echo "build: $1 is not sealed ad hoc as $bundle_id:" >&2
+    echo "$info" >&2
+    exit 1
+  fi
 }
 
 sha256() {

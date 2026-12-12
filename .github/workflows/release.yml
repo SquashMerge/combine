@@ -98,8 +98,9 @@ jobs:
       - name: Build
         run: CARGO_TARGET_DIR="$RUNNER_TEMP/combine-target" sh tools/release/build "$RUNNER_TEMP/dist"
 
-      # Unpack each app zip as a user would and check its sealed ad-hoc signature. The linker's
-      # signature on a bare executable also says Signature=adhoc, so require a sealed bundle too.
+      # Unpack each app zip as a user would and check its sealed ad-hoc signature and identifier.
+      # The linker's signature on a bare executable also says Signature=adhoc, so require a sealed
+      # bundle too. Each match is on a whole line of codesign's output.
       - name: Check the app signatures
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -114,9 +115,10 @@ jobs:
             codesign --verify --deep --strict --verbose=2 "$dir/Combine.app"
             info=$(codesign -dv "$dir/Combine.app" 2>&1)
             echo "$info"
-            grep -qx 'Signature=adhoc' <<<"$info"
+            grep -qxF 'Signature=adhoc' <<<"$info"
+            grep -qxF 'Identifier=com.squashmerge.combine' <<<"$info"
             grep -q '^Sealed Resources version=2 ' <<<"$info"
-            if grep -q -e 'Info.plist=not bound' -e 'linker-signed' <<<"$info"; then
+            if grep -q -e '^Info.plist=not bound$' -e 'linker-signed' <<<"$info"; then
               echo "$arch: only the linker's signature" >&2
               exit 1
             fi
