@@ -3,9 +3,10 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::adapters::fs::config as config_file;
@@ -14,6 +15,7 @@ use crate::adapters::fs::data_dir::DataDir;
 use crate::adapters::fs::file_store::FsFileStore;
 use crate::adapters::fs::git_probe::FsGitProbe;
 use crate::adapters::fs::host_id;
+use crate::adapters::fs::host_trust::FsHostTrust;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::scratch_store::FsScratchStore;
 use crate::adapters::loader::{DiagramLimits, LoaderLimits};
@@ -22,13 +24,13 @@ use crate::core::{
     TerminalList,
 };
 use crate::mcp_server::StderrAudit;
-use crate::ports::{FileStore, NoHostTrust, TerminalBackend, WallClock};
+use crate::ports::{FileStore, NoHostTrust, TerminalBackend, ViewCheck, WallClock};
 use crate::rpc::socket::{self, BindError};
 use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats, StreamParts};
 use cli::Command;
 use clock::{MonotonicClock, SystemWallClock};
 use combine_protocol::{BackendInfo, HostId};
-use config::{DaemonConfigError, DaemonEnv};
+use config::{DaemonConfigError, DaemonEnv, ResolvedConfig};
 use fd_limit::FdLimits;
 use ids::IdReservation;
 use panels::PanelParts;
@@ -324,9 +326,150 @@ fn serve_options() -> ServeOptions {
     options
 }
 
+struct PreparedTrust(Option<Arc<FsHostTrust>>);
+
+async fn prepare_trust<S: Future<Output = ()>>(
+    dir: Option<PathBuf>,
+    checker: Arc<dyn ViewCheck>,
+    shutdown: Pin<&mut S>,
+) -> Result<Option<PreparedTrust>, StartError> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut preparation = tokio::task::spawn_blocking({
+        let stop = Arc::clone(&stop);
+        move || {
+            panels::check_shipped(&*checker, &stop)?;
+            Ok(PreparedTrust(plugins::prepare(dir, checker, &stop)))
+        }
+    });
+    match rpc::until_shutdown(shutdown, &mut preparation).await {
+        Some(prepared) => prepared
+            .map_err(|_| StartError::Runtime("cannot prepare plugin trust".into()))?
+            .map(Some),
+        None => {
+            stop.store(true, Ordering::Relaxed);
+            // The data directory lock must outlive all of the preparation, even if it is
+            // holding an open file or still unwinding a checker invocation.
+            let _ = preparation.await;
+            Ok(None)
+        }
+    }
+}
+
 #[cfg(not(feature = "test-support"))]
 fn serve_options() -> ServeOptions {
     ServeOptions::default()
+}
+
+struct Startup {
+    resolved: ResolvedConfig,
+    data_dir: DataDir,
+    host_id: HostId,
+    ids: IdReservation,
+    id_base: u64,
+    config_dir: Option<PathBuf>,
+    settings: Option<PathBuf>,
+    home: Option<PathBuf>,
+}
+
+impl Startup {
+    fn open(
+        resolved: ResolvedConfig,
+        config_flag: Option<&Path>,
+        env: &DaemonEnv,
+    ) -> Result<Self, StartError> {
+        let data_dir = DataDir::open(&resolved.data_dir)
+            .map_err(|error| StartError::Data(error.to_string()))?;
+        let host_id = host_id::load_or_create(&data_dir).map_err(|error| match error {
+            host_id::HostIdError::Write { .. } => StartError::Runtime(error.to_string()),
+            _ => StartError::Data(error.to_string()),
+        })?;
+        let (ids, id_base) = IdReservation::start(&data_dir.ids_json())?;
+        Ok(Self {
+            resolved,
+            data_dir,
+            host_id,
+            ids,
+            id_base,
+            config_dir: config::config_dir(config_flag, env),
+            settings: config::settings_path(config_flag, env),
+            home: env.home.clone(),
+        })
+    }
+
+    async fn serve<S: Future<Output = ()>>(
+        self,
+        checker: Arc<dyn ViewCheck>,
+        loader_limits: LoaderLimits,
+        mut shutdown: Pin<&mut S>,
+        options: ServeOptions,
+    ) -> Result<Served, StartError> {
+        // The data directory lock stays held during preparation, serving and shutdown.
+        let Self {
+            resolved,
+            data_dir,
+            host_id,
+            ids,
+            id_base,
+            config_dir,
+            settings,
+            home,
+        } = self;
+        let Some(PreparedTrust(host_trust)) =
+            prepare_trust(config_dir, checker, shutdown.as_mut()).await?
+        else {
+            return Ok(Served::Cancelled);
+        };
+        // Pele's warm runtime builds now, beside the backend, and lives as long as the daemon.
+        let diagram_check = diagram::build(DiagramLimits::default());
+        let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
+        let wiring = sources::build(settings, home, Arc::clone(&wall));
+        let Some(backend) =
+            rpc::until_shutdown(shutdown.as_mut(), backend::build(&resolved.backend)).await
+        else {
+            return Ok(Served::Cancelled);
+        };
+        let mut parts = server_parts_with_panels(
+            backend?,
+            id_base,
+            host_id,
+            ids,
+            Arc::new(FsFileStore::with_fallback(data_dir.path().join("spaces"))),
+            LayoutTiming::default(),
+            PanelParts {
+                diagram_check,
+                wall_clock: Arc::clone(&wall),
+                scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
+                timing: PanelTiming::default(),
+                loader: loader::build_with_sources(
+                    loader_limits,
+                    Arc::clone(&wall),
+                    wiring.sources,
+                ),
+            },
+        )?;
+        parts.caller_identity = backend::caller_identity(&resolved.backend);
+        parts.streams = Some(StreamParts {
+            runner: wiring.streams,
+            lane: loader::build_lane(wall),
+            settings: wiring.settings,
+            limits: StreamLimits::production(),
+        });
+        if rpc::until_shutdown(shutdown.as_mut(), std::future::ready(()))
+            .await
+            .is_none()
+        {
+            return Ok(Served::Cancelled);
+        }
+        parts.host_trust = plugins::watch(host_trust);
+        serve_after_build_with(
+            parts,
+            &resolved.socket,
+            shutdown,
+            Arc::new(ServerStats::new()),
+            options,
+        )
+        .await
+    }
 }
 
 /// Runs the daemon until it fails or gets SIGTERM or SIGINT, which write every pending layout
@@ -348,22 +491,13 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
     );
     let options = serve_options();
 
-    // Held until this function returns: it is the data directory's lock.
-    let data_dir =
-        DataDir::open(&resolved.data_dir).map_err(|error| StartError::Data(error.to_string()))?;
-    let host_id = host_id::load_or_create(&data_dir).map_err(|error| match error {
-        host_id::HostIdError::Write { .. } => StartError::Runtime(error.to_string()),
-        _ => StartError::Data(error.to_string()),
-    })?;
-    let (ids, id_base) = IdReservation::start(&data_dir.ids_json())?;
+    let startup = Startup::open(resolved, config_flag, &env)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|error| StartError::Runtime(format!("cannot start the runtime: {error}")))?;
 
-    let layouts_dir = data_dir.path().join("spaces");
-    let settings = config::settings_path(config_flag, &env);
     let served = runtime.block_on(async {
         let signals = |kind| {
             signal(kind)
@@ -377,55 +511,303 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
                 _ = interrupt.recv() => {}
             }
         });
-        // Pele's warm runtime builds now, beside the backend, and lives as long as the daemon.
-        let diagram_check = diagram::build(DiagramLimits::default());
-        let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
-        let wiring = sources::build(settings, env.home.clone(), Arc::clone(&wall));
-        let host_trust = plugins::build(config::config_dir(config_flag, &env));
-        let Some(backend) =
-            rpc::until_shutdown(shutdown.as_mut(), backend::build(&resolved.backend)).await
-        else {
-            return Ok(Served::Cancelled);
-        };
-        let mut parts = server_parts_with_panels(
-            backend?,
-            id_base,
-            host_id,
-            ids,
-            Arc::new(FsFileStore::with_fallback(layouts_dir)),
-            LayoutTiming::default(),
-            PanelParts {
-                diagram_check,
-                wall_clock: Arc::clone(&wall),
-                scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
-                timing: PanelTiming::default(),
-                loader: loader::build_with_sources(
-                    LoaderLimits::default(),
-                    Arc::clone(&wall),
-                    wiring.sources,
-                ),
-            },
-        )?;
-        parts.caller_identity = backend::caller_identity(&resolved.backend);
-        parts.host_trust = host_trust;
-        parts.streams = Some(StreamParts {
-            runner: wiring.streams,
-            lane: loader::build_lane(wall),
-            settings: wiring.settings,
-            limits: StreamLimits::production(),
-        });
-        serve_after_build_with(
-            parts,
-            &resolved.socket,
-            shutdown.as_mut(),
-            Arc::new(ServerStats::new()),
-            options,
-        )
-        .await
+        startup
+            .serve(
+                loader::build_view_check(),
+                LoaderLimits::default(),
+                shutdown.as_mut(),
+                options,
+            )
+            .await
     });
-    drop(data_dir);
     if let Ok(Served::Cancelled) = served {
         eprintln!("combined: stopped by a signal during start-up");
     }
     served.map(|_| ())
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod v2_startup {
+    use super::*;
+    use crate::adapters::fs::data_dir::DataDirError;
+    use crate::model::{plugin_hash, PluginInstall, Release, Scope, TrustFile};
+    use crate::ports::{ViewCheckError, ViewDiagnostic};
+    use crate::testing::{ShortTempDir, WireClient};
+    use std::fs;
+    use std::sync::{mpsc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    const WAIT: Duration = Duration::from_secs(10);
+    const VIEW: &str = r#"{"node":"unknown"}"#;
+    type Expired = Arc<dyn Fn() -> bool + Send + Sync>;
+
+    fn startup(dir: &ShortTempDir, configured: bool) -> Startup {
+        let flag = dir.path().join("daemon.json");
+        Startup::open(
+            ResolvedConfig {
+                data_dir: dir.path().join("data"),
+                socket: dir.sock("daemon.sock"),
+                backend: backend::BackendChoice::Fake,
+            },
+            configured.then_some(flag.as_path()),
+            &DaemonEnv::default(),
+        )
+        .unwrap()
+    }
+
+    fn install(dir: &ShortTempDir) {
+        let manifest = br#"{"version":1,"name":"acme","release":"1.0.0","kinds":["dot"]}"#;
+        let kind =
+            format!(r#"{{"version":1,"title":"Dot","record":{{"type":"object"}},"view":{VIEW}}}"#);
+        let files = [
+            ("plugin.json", manifest.as_slice()),
+            ("kinds/dot.json", kind.as_bytes()),
+        ];
+        let hash = plugin_hash(&files);
+        let folder = dir.path().join("plugins").join(&hash);
+        fs::create_dir_all(folder.join("kinds")).unwrap();
+        for (name, bytes) in files {
+            fs::write(folder.join(name), bytes).unwrap();
+        }
+        let file = TrustFile::empty()
+            .with_install(PluginInstall {
+                scope: Scope::Host,
+                name: "acme".into(),
+                release: Release::parse("1.0.0").unwrap(),
+                hash,
+                at_ms: 1,
+            })
+            .unwrap();
+        fs::write(dir.path().join("trust.json"), file.encode()).unwrap();
+    }
+
+    struct Observe {
+        real: Arc<dyn ViewCheck>,
+        socket: PathBuf,
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl ViewCheck for Observe {
+        fn check(
+            &self,
+            view: &str,
+            expired: Expired,
+            stop: Arc<AtomicBool>,
+        ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+            assert!(
+                !self.socket.exists(),
+                "checking after the daemon bound its socket"
+            );
+            self.seen.lock().unwrap().push(view.to_owned());
+            self.real.check(view, expired, stop)
+        }
+    }
+
+    #[tokio::test]
+    async fn shipped_kinds_are_checked_before_serving_with_or_without_host_trust() {
+        for configured in [true, false] {
+            let dir = ShortTempDir::new();
+            if configured {
+                install(&dir);
+            }
+            let startup = startup(&dir, configured);
+            let socket = startup.resolved.socket.clone();
+            let check = Arc::new(Observe {
+                real: loader::build_view_check(),
+                socket: socket.clone(),
+                seen: Mutex::default(),
+            });
+            let (stop, stopped) = oneshot::channel();
+            let checker = check.clone();
+            let task = tokio::spawn(async move {
+                let mut shutdown = std::pin::pin!(async {
+                    let _ = stopped.await;
+                });
+                // A failed ordinary pool must not prevent a daemon with checked kinds from serving.
+                let limits = LoaderLimits {
+                    memory_limit: 0,
+                    ..LoaderLimits::default()
+                };
+                startup
+                    .serve(checker, limits, shutdown.as_mut(), ServeOptions::default())
+                    .await
+            });
+            timeout(WAIT, async {
+                while !socket.exists() {
+                    assert!(!task.is_finished(), "daemon stopped before binding");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::task::spawn_blocking(move || WireClient::open(&socket))
+                .await
+                .unwrap();
+            stop.send(()).unwrap();
+            assert_eq!(
+                timeout(WAIT, task).await.unwrap().unwrap().unwrap(),
+                Served::Stopped
+            );
+            let expected = if configured {
+                vec!["{}", "{}", VIEW]
+            } else {
+                vec!["{}", "{}"]
+            };
+            // The watcher may reread, but it must not recheck an unchanged authored refusal.
+            assert_eq!(*check.seen.lock().unwrap(), expected);
+        }
+    }
+
+    struct Broken {
+        real: Arc<dyn ViewCheck>,
+        authored: bool,
+    }
+
+    impl ViewCheck for Broken {
+        fn check(
+            &self,
+            _: &str,
+            expired: Expired,
+            stop: Arc<AtomicBool>,
+        ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+            if self.authored {
+                self.real.check(VIEW, expired, stop)
+            } else {
+                Err(ViewCheckError::Unavailable)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_or_uncheckable_shipped_view_is_fatal_even_without_host_trust() {
+        for (authored, reason) in [
+            (
+                true,
+                "the view at /node names no node the view language has",
+            ),
+            (
+                false,
+                "the view check could not finish (checker unavailable)",
+            ),
+        ] {
+            let dir = ShortTempDir::new();
+            let startup = startup(&dir, false);
+            let mut shutdown = std::pin::pin!(std::future::pending());
+            let error = startup
+                .serve(
+                    Arc::new(Broken {
+                        real: loader::build_view_check(),
+                        authored,
+                    }),
+                    LoaderLimits::default(),
+                    shutdown.as_mut(),
+                    ServeOptions::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, StartError::Runtime(_)));
+            assert_eq!(
+                error.to_string(),
+                format!("the kind combine/placeholder-issues: {reason}")
+            );
+            assert_no_listener(&dir);
+        }
+    }
+
+    struct HeldRead {
+        real: Arc<dyn ViewCheck>,
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        cancelled: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl ViewCheck for HeldRead {
+        fn check(
+            &self,
+            view: &str,
+            expired: Expired,
+            stop: Arc<AtomicBool>,
+        ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+            if view != VIEW {
+                return self.real.check(view, expired, stop);
+            }
+            self.entered
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            let until = Instant::now() + WAIT;
+            while !stop.load(Ordering::Relaxed) {
+                assert!(
+                    Instant::now() < until,
+                    "cancellation never reached the checker"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.cancelled
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            self.release.lock().unwrap().recv_timeout(WAIT).unwrap();
+            Err(ViewCheckError::TimeLimit)
+        }
+    }
+
+    fn assert_no_listener(dir: &ShortTempDir) {
+        assert!(!dir.sock("daemon.sock").exists());
+        assert!(!dir.sock("daemon.sock.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_the_initial_trust_read_before_releasing_the_data_dir() {
+        let dir = ShortTempDir::new();
+        install(&dir);
+        let startup = startup(&dir, true);
+        let data = startup.resolved.data_dir.clone();
+        let (entered, entering) = oneshot::channel();
+        let (cancelled, cancelling) = oneshot::channel();
+        let (release, held) = mpsc::channel();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut shutdown = std::pin::pin!(async {
+                let _ = stopped.await;
+            });
+            startup
+                .serve(
+                    Arc::new(HeldRead {
+                        real: loader::build_view_check(),
+                        entered: Mutex::new(Some(entered)),
+                        cancelled: Mutex::new(Some(cancelled)),
+                        release: Mutex::new(held),
+                    }),
+                    LoaderLimits::default(),
+                    shutdown.as_mut(),
+                    ServeOptions::default(),
+                )
+                .await
+        });
+        timeout(WAIT, entering).await.unwrap().unwrap();
+        stop.send(()).unwrap();
+        timeout(WAIT, cancelling).await.unwrap().unwrap();
+        assert!(!task.is_finished());
+        assert!(matches!(
+            DataDir::open(&data),
+            Err(DataDirError::Locked { .. })
+        ));
+        assert_no_listener(&dir);
+        release.send(()).unwrap();
+        assert_eq!(
+            timeout(WAIT, task).await.unwrap().unwrap().unwrap(),
+            Served::Cancelled
+        );
+        assert!(DataDir::open(&data).is_ok());
+        assert_no_listener(&dir);
+    }
 }

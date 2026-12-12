@@ -15,6 +15,11 @@ fn refuse(kind: ManifestErrorKind, detail: String) -> ManifestError {
     ManifestError::new(kind, detail)
 }
 
+/// The same compiled definitions the index resolves, retaining any structural error.
+pub(crate) fn shipped_kinds() -> Result<&'static [Arc<Kind>], &'static super::KindError> {
+    built_in_kinds()
+}
+
 /// Phase 4 of the plugin checks, after `check_loader_files`; the first failure wins.
 ///
 /// 1. Each kind file parses, in list order, as `<plugin>/<name>` at the release's major.
@@ -26,8 +31,16 @@ pub fn check_plugin_kinds(
     manifest: &PluginManifest,
     files: &[(&str, &[u8])],
 ) -> Result<(), ManifestError> {
+    parse_plugin_kinds(manifest, files).map(drop)
+}
+
+/// The same phase 4 checks, retaining the parsed definitions in declaration order.
+pub(crate) fn parse_plugin_kinds(
+    manifest: &PluginManifest,
+    files: &[(&str, &[u8])],
+) -> Result<Vec<Kind>, ManifestError> {
     let major = manifest.release.major;
-    let mut kinds: BTreeMap<&str, Kind> = BTreeMap::new();
+    let mut kinds: Vec<Kind> = Vec::new();
     let mut setters: Vec<(String, String, String)> = Vec::new();
     for name in &manifest.kinds {
         let path = format!("kinds/{name}.json");
@@ -57,7 +70,7 @@ pub fn check_plugin_kinds(
                 }
             }
         }
-        kinds.insert(name.as_str(), kind);
+        kinds.push(kind);
     }
 
     for (t, panel) in &manifest.panels {
@@ -70,7 +83,7 @@ pub fn check_plugin_kinds(
             if reference.plugin != manifest.name || reference.major != major {
                 continue;
             }
-            let Some(kind) = kinds.get(reference.kind.as_str()) else {
+            let Some(kind) = kinds.iter().find(|kind| kind.id().kind() == reference.kind) else {
                 continue;
             };
             let Some(key) = kind.selection().and_then(|selection| selection.sets()) else {
@@ -90,7 +103,7 @@ pub fn check_plugin_kinds(
             keys.push((i, key));
         }
     }
-    Ok(())
+    Ok(kinds)
 }
 
 /// The kinds a panel can fill or follow: the built-in kinds, and the kinds of each loaded plugin,

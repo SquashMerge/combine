@@ -91,6 +91,9 @@ pub use image_paste::{
     check_paste_path, check_paste_size, paste_audit_line, paste_file_name, ImageUpload,
     PasteRefusal, Pushed, IMAGE_PASTES_MAX, PASTE_PATH_MAX_BYTES,
 };
+pub(crate) use kinds::{
+    check_kind_view, parse_plugin_kinds, shipped_kinds, KindViewRefusal, KIND_VIEW_BUDGET,
+};
 pub use kinds::{
     check_plugin_kinds, parse_kind, resolve_panel_kinds, Kind, KindError, KindIndex, KindNotFound,
     KindRecord, KindRefusal, KindRegistry, KindSelection, RegisterRefusal, BUILT_IN_KINDS,

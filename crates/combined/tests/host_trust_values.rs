@@ -2,17 +2,22 @@
 //! `HostTrust::record_value`: `FsHostTrust` writes a value approval under the file's lock, and
 //! `NoHostTrust` and `FixedHostTrust` answer it. `FsHostTrust` also loads a plugin's kind files.
 
-use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::{collections::BTreeMap, fs};
 
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::model::{
-    parse_trust_file, plugin_hash, PluginInstall, Release, Scope, TrustFile, ValueApproval,
+    parse_trust_file, plugin_hash, ManifestApproval, Origin, PluginInstall, Release, Scope,
+    TrustFile, ValueApproval,
 };
-use combined::ports::{HostTrust, NoHostTrust, TrustWriteError};
+use combined::ports::{
+    HostTrust, NoHostTrust, TrustState, TrustWriteError, ViewCheck, ViewCheckError, ViewDiagnostic,
+};
 use combined::testing::{FixedHostTrust, ShortTempDir};
+use combined::wiring::loader::build_view_check;
 use serde_json::json;
 
 fn approval(key: &str, value: serde_json::Value, at_ms: u64) -> ValueApproval {
@@ -25,7 +30,7 @@ fn approval(key: &str, value: serde_json::Value, at_ms: u64) -> ValueApproval {
 }
 
 fn open(dir: &std::path::Path) -> Arc<FsHostTrust> {
-    FsHostTrust::unwatched(dir, Arc::new(|_: &str| {}))
+    FsHostTrust::unwatched_checked(dir, Arc::new(|_: &str| {}), build_view_check())
 }
 
 #[test]
@@ -88,9 +93,10 @@ fn record_value_never_writes_an_invalid_file() {
         b"{ not json"
     );
 
-    let none = FsHostTrust::unwatched(
+    let none = FsHostTrust::unwatched_checked(
         PathBuf::from("/nonexistent-combined-trust/inner"),
         Arc::new(|_: &str| {}),
+        build_view_check(),
     );
     assert!(none.record_value(approval("a.b", json!(1), 1)).is_err());
 }
@@ -128,38 +134,45 @@ fn the_fixed_host_trust_records_values_and_can_fail() {
 }
 
 const KIND: &str = r#"{"version":1,"title":"List","record":"combine/issue@1","selection":{"sets":"selected_issue","value":"/ref","schema":{"type":"object"}},"view":{}}"#;
+const MANIFEST: &str = r#"{"version":1,"name":"acme","release":"1.0.0","kinds":["list"],"panels":{"mine":{"title":"Mine","kind":"acme@1/list","loader":"l.js"}}}"#;
+const LOADER: &str = "export default async () => [];";
+const UNKNOWN: &str = "the kind acme/list: the view at /node names no node the view language has";
 
 /// Writes a plugin `acme` 1.0.0 with the kind `list` holding `kind`, installs it in trust.json
 /// and returns the folder holding both.
 fn kind_plugin(kind: &str) -> ShortTempDir {
     let dir = ShortTempDir::new();
-    let manifest = r#"{"version":1,"name":"acme","release":"1.0.0","kinds":["list"],"panels":{"mine":{"title":"Mine","kind":"acme@1/list","loader":"l.js"}}}"#;
-    let files = [
-        ("kinds/list.json", kind),
-        ("l.js", "export default async () => [];"),
-        ("plugin.json", manifest),
-    ];
-    let refs: Vec<(&str, &[u8])> = files
-        .iter()
-        .map(|(path, text)| (*path, text.as_bytes()))
-        .collect();
-    let hash = plugin_hash(&refs);
+    let install = store(
+        &dir,
+        &[
+            ("kinds/list.json", kind.as_bytes()),
+            ("l.js", LOADER.as_bytes()),
+            ("plugin.json", MANIFEST.as_bytes()),
+        ],
+    );
+    write(&dir, &TrustFile::empty().with_install(install).unwrap());
+    dir
+}
+
+fn store(dir: &ShortTempDir, files: &[(&str, &[u8])]) -> PluginInstall {
+    let hash = plugin_hash(files);
     let folder = dir.path().join("plugins").join(&hash);
     for (path, text) in files {
         let target = folder.join(path);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(target, text).unwrap();
     }
-    let install = PluginInstall {
+    PluginInstall {
         scope: Scope::Host,
         name: "acme".to_owned(),
         release: Release::parse("1.0.0").unwrap(),
         hash,
         at_ms: 1,
-    };
-    let file = TrustFile::empty().with_install(install).unwrap();
+    }
+}
+
+fn write(dir: &ShortTempDir, file: &TrustFile) {
     fs::write(dir.path().join("trust.json"), file.encode()).unwrap();
-    dir
 }
 
 #[test]
@@ -181,4 +194,250 @@ fn an_invalid_kind_file_makes_the_plugin_unavailable() {
         reason.contains("the kind acme/list: /version must be 1"),
         "{reason}"
     );
+}
+
+#[test]
+fn v2_initial_snapshot_refuses_an_unknown_node() {
+    let invalid = KIND.replace(r#""view":{}"#, r#""view":{"node":"unknown"}"#);
+    let dir = kind_plugin(&invalid);
+    let trust = open(dir.path());
+    assert_eq!(
+        trust.current().plugins[0].approved.as_ref().unwrap_err(),
+        UNKNOWN
+    );
+}
+
+#[test]
+fn v2_initial_snapshot_bounds_and_escapes_authored_pointers() {
+    let reason = |member: &str| {
+        let view = json!({
+            "node": "stack", "children": [{"node": "stack", "children": [], (member): true}]
+        });
+        let kind = KIND.replace(r#""view":{}"#, &format!(r#""view":{view}"#));
+        let dir = kind_plugin(&kind);
+        open(dir.path()).current().plugins[0]
+            .approved
+            .clone()
+            .unwrap_err()
+    };
+    let long = reason(&"é".repeat(1024));
+    assert!(long.len() <= 1024);
+    assert!(
+        long.starts_with("the kind acme/list: the view at /children/0 isn't"),
+        "{long}"
+    );
+    let control = reason("a\nb");
+    assert!(!control.contains('\n'));
+    assert!(control.contains(r"at /children/0/a\nb"), "{control}");
+}
+
+#[test]
+fn v2_initial_snapshot_runs_after_all_old_checks_and_in_declaration_order() {
+    let dir = ShortTempDir::new();
+    let manifest = MANIFEST.replace(r#"["list"]"#, r#"["zeta","list"]"#);
+    let wrong_node = KIND.replace(r#""view":{}"#, r#""view":{"node":"unknown"}"#);
+    let case = |name: &str, release: &str, loader: &[u8], list: &[u8], expected: &str| {
+        let mut install = store(
+            &dir,
+            &[
+                ("plugin.json", manifest.as_bytes()),
+                ("l.js", loader),
+                ("kinds/list.json", list),
+                ("kinds/zeta.json", wrong_node.as_bytes()),
+            ],
+        );
+        install.name = name.to_owned();
+        install.release = Release::parse(release).unwrap();
+        write(&dir, &TrustFile::empty().with_install(install).unwrap());
+        let snapshot = open(dir.path()).current();
+        let reason = snapshot.plugins[0].approved.as_ref().unwrap_err();
+        assert!(reason.contains(expected), "{reason}");
+    };
+    case(
+        "acme",
+        "1.0.0",
+        LOADER.as_bytes(),
+        wrong_node.as_bytes(),
+        "the kind acme/zeta: the view at /node names no node the view language has",
+    );
+    case(
+        "acme",
+        "1.0.0",
+        LOADER.as_bytes(),
+        br#"{"version":2}"#,
+        "the kind acme/list: /version must be 1",
+    );
+    case(
+        "acme",
+        "1.0.0",
+        b"\xff",
+        wrong_node.as_bytes(),
+        "panels.mine.loader isn't UTF-8 text",
+    );
+    case(
+        "not-acme",
+        "1.0.0",
+        LOADER.as_bytes(),
+        wrong_node.as_bytes(),
+        "its plugin.json names acme 1.0.0, not the installed not-acme 1.0.0",
+    );
+    case(
+        "acme",
+        "1.2.0",
+        LOADER.as_bytes(),
+        wrong_node.as_bytes(),
+        "its plugin.json names acme 1.0.0, not the installed acme 1.2.0",
+    );
+}
+
+struct CountingCheck {
+    real: Arc<dyn ViewCheck>,
+    calls: AtomicUsize,
+    fail: AtomicBool,
+}
+
+impl ViewCheck for CountingCheck {
+    fn check(
+        &self,
+        view: &str,
+        expired: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail.swap(false, Ordering::Relaxed) {
+            return Err(ViewCheckError::MemoryLimit);
+        }
+        self.real.check(view, expired, stop)
+    }
+}
+
+#[test]
+fn v2_cache_and_recovery_rechecks_changed_or_unverified_inputs() {
+    let invalid = KIND.replace(r#""view":{}"#, r#""view":{"node":"unknown"}"#);
+    let dir = kind_plugin(&invalid);
+    let path = dir.path().join("trust.json");
+    let bad_file = parse_trust_file(&fs::read(&path).unwrap()).unwrap();
+    let bad_hash = &bad_file.plugins()[0].hash;
+    let bad_kind = dir
+        .path()
+        .join("plugins")
+        .join(bad_hash)
+        .join("kinds/list.json");
+    let checker = Arc::new(CountingCheck {
+        real: build_view_check(),
+        calls: AtomicUsize::new(0),
+        fail: AtomicBool::new(false),
+    });
+    let calls = || checker.calls.load(Ordering::Relaxed);
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = lines.clone();
+    let trust = FsHostTrust::unwatched_checked(
+        dir.path(),
+        Arc::new(move |line| log.lock().unwrap().push(line.to_string())),
+        checker.clone(),
+    );
+    let reason = || trust.current().plugins[0].approved.clone().unwrap_err();
+    assert_eq!(reason(), UNKNOWN);
+    let generation = trust.current().generation;
+    trust.reread();
+    assert_eq!(calls(), 1);
+    assert_eq!(trust.current().generation, generation);
+    {
+        let lines = lines.lock().unwrap();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.ends_with("the kind acme/list: invalid view"))
+                .count(),
+            1
+        );
+        assert!(!lines.iter().any(|line| line.contains("/node")));
+    }
+
+    let value = approval("acme.test", json!("kept"), 4);
+    let prior = ManifestApproval {
+        hash: "a".repeat(64),
+        space: value.space.clone(),
+        panel: "mine".into(),
+        origin: Origin::User,
+        at_ms: 4,
+        settings: BTreeMap::new(),
+    };
+    trust.record(prior.clone()).unwrap();
+    trust.record_value(value.clone()).unwrap();
+    assert_eq!(calls(), 1);
+
+    // Invalid trust falls back to the file's records, not to previous verification.
+    fs::write(&path, b"{ no trust file").unwrap();
+    fs::remove_file(&bad_kind).unwrap();
+    trust.reread();
+    assert!(matches!(trust.current().state, TrustState::Invalid(_)));
+    assert!(reason().contains("no longer match"), "{}", reason());
+    assert_eq!(
+        trust.current().file.manifests(),
+        std::slice::from_ref(&prior)
+    );
+    assert_eq!(trust.current().file.values(), [value]);
+    assert_eq!(calls(), 1);
+    fs::write(&bad_kind, &invalid).unwrap();
+    trust.reread();
+    assert_eq!(reason(), UNKNOWN);
+    assert_eq!(calls(), 2);
+
+    let valid = store(
+        &dir,
+        &[
+            ("plugin.json", MANIFEST.as_bytes()),
+            ("kinds/list.json", KIND.as_bytes()),
+            ("l.js", LOADER.as_bytes()),
+        ],
+    );
+    let good_file = trust.current().file.with_install(valid.clone()).unwrap();
+    checker.fail.store(true, Ordering::Relaxed);
+    write(&dir, &good_file);
+    trust.reread();
+    assert_eq!(
+        reason(),
+        "the kind acme/list: the view check could not finish (memory limit)"
+    );
+    assert_eq!(calls(), 3);
+    trust.reread();
+    assert_eq!(calls(), 4);
+    let approved = trust.current().plugins[0].approved.clone().unwrap();
+    trust.reread();
+    assert_eq!(calls(), 4);
+    assert!(Arc::ptr_eq(
+        &approved,
+        trust.current().plugins[0].approved.as_ref().unwrap()
+    ));
+    assert_eq!(trust.current().file.manifests(), [prior]);
+
+    let project = PluginInstall {
+        scope: Scope::Project("/work/p".into()),
+        ..valid
+    };
+    write(&dir, &good_file.with_install(project).unwrap());
+    trust.reread();
+    assert_eq!(
+        calls(),
+        5,
+        "the same files under a new install identity need a check"
+    );
+    assert!(trust
+        .current()
+        .plugins
+        .iter()
+        .all(|plugin| plugin.approved.is_ok()));
+
+    fs::remove_file(&path).unwrap();
+    trust.reread();
+    assert_eq!(trust.current().state, TrustState::Missing);
+    assert!(trust.current().plugins.is_empty());
+    assert!(trust.current().file.manifests().is_empty());
+    assert!(trust.current().file.values().is_empty());
+
+    write(&dir, &good_file);
+    trust.reread();
+    assert_eq!(calls(), 6, "a removed install loses its verdict");
+    assert!(trust.current().plugins[0].approved.is_ok());
 }

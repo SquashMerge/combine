@@ -61,6 +61,13 @@ fn kind_files_that_pass_the_metamodel_pass_phase_four() {
 }
 
 #[test]
+fn v2_unknown_node_is_structural_input() {
+    let manifest = parse_plugin_manifest(PLUGIN.as_bytes()).unwrap();
+    let unknown = LIST.replace(r#""view":{}"#, r#""view":{"node":"unknown"}"#);
+    assert_eq!(check(&manifest, &[("kinds/list.json", &unknown)]), Ok(()));
+}
+
+#[test]
 fn a_refused_kind_file_names_its_id_and_the_first_failure_wins() {
     let manifest = plugin(r#"["list","detail"]"#, MINE);
     let files = [("kinds/list.json", "[]"), ("kinds/detail.json", "{")];

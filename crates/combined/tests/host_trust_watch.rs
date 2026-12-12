@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use combined::adapters::fs::host_trust::FsHostTrust;
@@ -13,8 +14,11 @@ use combined::model::{
     parse_trust_file, plugin_hash, ManifestApproval, Origin, PluginInstall, Release, Scope,
     TrustFile,
 };
-use combined::ports::{HostTrust, TrustState, TrustWriteError};
+use combined::ports::{
+    HostTrust, TrustState, TrustWriteError, ViewCheck, ViewCheckError, ViewDiagnostic,
+};
 use combined::testing::{wait_until, ShortTempDir};
+use combined::wiring::loader::build_view_check;
 use serde_json::json;
 
 const LOADER: &str = "export default async () => [];";
@@ -82,9 +86,10 @@ fn approval(hash: &str, origin: Origin) -> ManifestApproval {
 fn open(dir: &Path) -> (Arc<FsHostTrust>, Lines) {
     let lines: Lines = Arc::default();
     let sink = lines.clone();
-    let trust = FsHostTrust::unwatched(
+    let trust = FsHostTrust::unwatched_checked(
         dir,
         Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_string())),
+        build_view_check(),
     );
     (trust, lines)
 }
@@ -392,7 +397,150 @@ fn an_invalid_trust_file_keeps_the_last_good() {
 const CHECKED: Duration = Duration::from_secs(10);
 
 fn watch_without_events(dir: &Path) -> Arc<FsHostTrust> {
-    FsHostTrust::start_without_events(dir, Arc::new(|_: &str| {}))
+    FsHostTrust::start_without_events(dir, Arc::new(|_: &str| {}), build_view_check())
+}
+
+struct SlowView {
+    real: Arc<dyn ViewCheck>,
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl ViewCheck for SlowView {
+    fn check(
+        &self,
+        view: &str,
+        expired: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+        if view.contains("slow view") {
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                entered.send(()).unwrap();
+            }
+            while !expired() && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Even a late pass from a checker must not become a verified verdict.
+            return Ok(Vec::new());
+        }
+        self.real.check(view, expired, stop)
+    }
+}
+
+#[test]
+fn v2_scan_budget_rotates_uncached_checks_and_publishes_only_whole_snapshots() {
+    let dir = ShortTempDir::new();
+    let add = |file: TrustFile, name: &str, kind: serde_json::Value| {
+        let hash = store(
+            dir.path(),
+            &[
+                (
+                    "plugin.json".into(),
+                    json!({
+                        "version": 1, "name": name, "release": "1.0.0", "kinds": ["list"]
+                    })
+                    .to_string(),
+                ),
+                ("kinds/list.json".into(), kind.to_string()),
+            ],
+        );
+        file.with_install(install(name, "1.0.0", &hash)).unwrap()
+    };
+    let kind = |view: serde_json::Value| {
+        json!({
+            "version": 1, "title": "List", "record": "combine/issue@1", "view": view
+        })
+    };
+    let valid = kind(json!({}));
+    let initial = add(
+        add(TrustFile::empty(), "y", valid.clone()),
+        "z",
+        valid.clone(),
+    );
+    write_trust(dir.path(), &initial);
+    let (entered, entering) = mpsc::channel();
+    let trust = FsHostTrust::start_without_events(
+        dir.path(),
+        Arc::new(|_| {}),
+        Arc::new(SlowView {
+            real: build_view_check(),
+            entered: Mutex::new(Some(entered)),
+        }),
+    );
+    let before = trust.current();
+    let last = before.plugins[1].approved.clone().unwrap();
+    assert!(before.plugins[0].approved.is_ok());
+    let changed = add(
+        initial,
+        "a",
+        kind(json!({"node": "text", "text": "slow view"})),
+    );
+    let changed = add(changed, "b", valid);
+    let changed = add(changed, "x", json!({"version": 2}));
+
+    // Replace Y with the exact bytes but a new inode. Its old success must not be used.
+    let folder = dir
+        .path()
+        .join("plugins")
+        .join(&before.plugins[0].install.hash)
+        .join("kinds");
+    let path = folder.join("list.json");
+    let replacement = folder.join("replacement");
+    fs::copy(&path, &replacement).unwrap();
+    fs::rename(replacement, path).unwrap();
+
+    let (hook, published) = mpsc::channel();
+    trust.on_change(Box::new(move || {
+        let _ = hook.send(());
+    }));
+    write_trust(dir.path(), &changed);
+    entering.recv_timeout(CHECKED).unwrap();
+    assert_eq!(trust.current().generation, before.generation);
+    assert!(Arc::ptr_eq(&trust.current().plugins, &before.plugins));
+    assert!(published.try_recv().is_err());
+
+    published.recv_timeout(CHECKED).unwrap();
+    let first = trust.current();
+    assert_eq!(first.generation, before.generation + 1);
+    assert_eq!(
+        first
+            .plugins
+            .iter()
+            .map(|p| p.install.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "x", "y", "z"]
+    );
+    let reason = |at: usize| first.plugins[at].approved.as_ref().unwrap_err().as_str();
+    assert_eq!(
+        reason(0),
+        "the kind a/list: the view check could not finish (time limit)"
+    );
+    assert_eq!(
+        reason(1),
+        "its view check could not finish (scan budget exhausted)"
+    );
+    assert!(reason(2).contains("the kind x/list: /version must be 1"));
+    assert_eq!(reason(3), reason(1));
+    assert!(Arc::ptr_eq(
+        &last,
+        first.plugins[4].approved.as_ref().unwrap()
+    ));
+
+    // A later watcher read has a fresh budget; B and Y get a turn ahead of A.
+    fs::write(
+        dir.path().join("trust.json"),
+        format!("{}\n", changed.encode()),
+    )
+    .unwrap();
+    published.recv_timeout(CHECKED).unwrap();
+    let next = trust.current();
+    assert_eq!(next.generation, first.generation + 1);
+    assert_eq!(next.plugins[0].approved.as_ref().unwrap_err(), reason(0));
+    assert!(next.plugins[1].approved.is_ok());
+    assert!(next.plugins[3].approved.is_ok());
+    assert!(Arc::ptr_eq(
+        &last,
+        next.plugins[4].approved.as_ref().unwrap()
+    ));
 }
 
 #[test]
@@ -533,9 +681,10 @@ fn record_never_writes_an_invalid_file() {
         b"{ not json"
     );
 
-    let none = FsHostTrust::unwatched(
+    let none = FsHostTrust::unwatched_checked(
         PathBuf::from("/nonexistent-combined-trust/inner"),
         Arc::new(|_: &str| {}),
+        build_view_check(),
     );
     assert!(none
         .record(approval(&"a".repeat(64), Origin::Agent))

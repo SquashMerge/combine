@@ -1,11 +1,29 @@
 //! What the panels run on: the diagram check, the wall clock, the scratch area, the timing and the
 //! loader engine.
 
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
+use std::time::Instant;
 
 use super::clock::SystemWallClock;
-use crate::core::PanelTiming;
-use crate::ports::{DiagramCheck, LoaderEngine, ScratchStore, WallClock};
+use super::StartError;
+use crate::core::{check_kind_view, shipped_kinds, PanelTiming, KIND_VIEW_BUDGET};
+use crate::ports::{DiagramCheck, LoaderEngine, ScratchStore, ViewCheck, WallClock};
+
+/// Check the compiled kinds before the production daemon makes any available to panels.
+pub(super) fn check_shipped(
+    checker: &dyn ViewCheck,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), StartError> {
+    let kinds = shipped_kinds()
+        .map_err(|_| StartError::Runtime("a shipped kind failed its structural checks".into()))?;
+    let deadline = Instant::now() + KIND_VIEW_BUDGET;
+    let expired: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || Instant::now() >= deadline);
+    for kind in kinds {
+        check_kind_view(kind, checker, Arc::clone(&expired), stop)
+            .map_err(|refusal| StartError::Runtime(refusal.reason()))?;
+    }
+    Ok(())
+}
 
 /// The panel parts of [`crate::rpc::ServerParts`].
 pub struct PanelParts {
