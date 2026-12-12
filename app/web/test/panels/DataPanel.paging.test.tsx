@@ -1,11 +1,11 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import { PanelRequestError } from '../../src/model/panels';
 import { DataPanel } from '../../src/panels/DataPanel';
 import { LOADED_ROWS_COPY } from '../../src/panels/dataPanelView';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
-import { PAGED_LIST_KIND, PANEL, SPACE, issue, pageContent, pagedEntry } from '../fixtures/paging';
+import { PAGED_LIST_KIND, PAGED_TABLE_KIND, PANEL, SPACE, issue, pageContent, pagedEntry } from '../fixtures/paging';
 
 const HOST = 'host-1' as HostId;
 
@@ -30,6 +30,8 @@ const items = () => screen.getAllByRole('listitem').map((node) => node.textConte
 const status = () => screen.getAllByRole('status').map((node) => node.textContent);
 
 describe('DataPanel paging', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   it('shows Load more and the first-N note for a first page with an offer', async () => {
     const panel = mount();
     await panel.draw();
@@ -133,5 +135,48 @@ describe('DataPanel paging', () => {
     expect(items()).toEqual(['a', 'b', 'c old']);
     expect(screen.queryByRole('button')).toBeNull();
     expect(panel.container.querySelector('[data-view-state]')?.getAttribute('data-view-state')).toBe('current');
+  });
+  const viewState = (panel: { container: HTMLElement }) => panel.container.querySelector('[data-view-state]')?.getAttribute('data-view-state');
+
+  it('keeps the header Current while a later page is loading', async () => {
+    const panel = mount();
+    await panel.draw();
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    expect(screen.getByRole('button', { name: 'Loading…' })).toBeTruthy();
+    expect(viewState(panel)).toBe('current');
+    await act(async () => panel.port.pageRequests[0]!.resolve({ outcome: 'published', resultId: '11' as DecimalU64 }));
+    act(() => panel.announce(['11']));
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(2));
+    expect(viewState(panel)).toBe('current');
+  });
+
+  it('offers Load more on an empty first page with a next cursor, and draws the page it loads', async () => {
+    const panel = mount(pageContent('10', [], 'c2'));
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(1));
+    await act(async () => panel.port.resultSends[0]!.resolve(pageContent('10', [], 'c2')));
+    await act(async () => panel.port.kindSends[0]!.resolve(PAGED_LIST_KIND('append')));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Load more' })).toBeTruthy());
+    expect(status()).toContain('Showing the first 0 records.');
+    expect(viewState(panel)).toBe('current');
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    expect(panel.port.pageRequests).toMatchObject([{ cursor: 'c2' }]);
+    await act(async () => panel.port.pageRequests[0]!.resolve({ outcome: 'published', resultId: '11' as DecimalU64 }));
+    act(() => panel.announce(['11']));
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(2));
+    await act(async () => panel.port.resultSends[1]!.resolve(pageContent('11', [issue(1, 'a'), issue(2, 'b')], null)));
+    expect(items()).toEqual(['a', 'b']);
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(viewState(panel)).toBe('current');
+  });
+
+  it('says the loaded-rows copy for an empty first page of a table with a next cursor', async () => {
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+    const panel = mount(pageContent('10', [], 'c2'));
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(1));
+    await act(async () => panel.port.resultSends[0]!.resolve(pageContent('10', [], 'c2')));
+    await act(async () => panel.port.kindSends[0]!.resolve(PAGED_TABLE_KIND('append')));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Load more' })).toBeTruthy());
+    expect(status()).toContain('Showing the first 0 records.');
+    expect(status()).toContain(LOADED_ROWS_COPY);
   });
 });
