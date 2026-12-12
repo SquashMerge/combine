@@ -106,6 +106,7 @@ fn lane(sources: &Arc<Scripted>) -> QuickJsLoaderEngine {
 /// A loader whose `load` is `<body>`, followed by `extra` module code.
 fn loader(body: &str, extra: &str, may_stream: bool) -> LoaderRequest {
     LoaderRequest {
+        page: None,
         source: format!("export default async function load(ctx) {{ {body} }}\n{extra}"),
         params: r#"{"pod":"web"}"#.to_owned(),
         selection: None,
