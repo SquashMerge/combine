@@ -1,0 +1,63 @@
+{
+  "name": "diff-bindings",
+  "description": "Only an explicitly bound true flag is carried; absent or null patches are empty strings.",
+  "view": {
+    "node": "stack",
+    "children": [
+      { "node": "diff", "patch": "/absent", "truncated": "/truncated" },
+      { "node": "diff", "patch": "/null", "truncated": "/absent" },
+      { "node": "diff", "patch": "/file~1patch" },
+      { "node": "diff", "patch": "/file~1patch", "truncated": "/null" },
+      { "node": "diff", "patch": "/file~1patch", "truncated": "/false" },
+      { "node": "diff", "patch": "/file~1patch", "truncated": "/string" },
+      { "node": "diff", "patch": "/file~1patch", "truncated": "/number" },
+      { "node": "diff", "patch": "/file~1patch", "truncated": "/object" },
+      { "node": "diff", "patch": "/file~1patch", "truncated": "/list" },
+      {
+        "node": "diff",
+        "patch": "/file~1patch",
+        "truncated": "/truncated",
+        "tooltip": "Patch for {/path}",
+        "on": { "key": { "F2": [{ "type": "copy", "value": "/file~1patch" }] } }
+      }
+    ]
+  },
+  "records": [
+    {
+      "path": "src/main.ts",
+      "file/patch": "+changed",
+      "truncated": true,
+      "null": null,
+      "false": false,
+      "string": "true",
+      "number": 1,
+      "object": {},
+      "list": [true]
+    },
+    { "file/patch": "Do not read the second record." }
+  ],
+  "inputs": { "now_ms": 0, "zone": 0 },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        { "node": "diff", "patch": "", "truncated": true },
+        { "node": "diff", "patch": "" },
+        { "node": "diff", "patch": "+changed" },
+        { "node": "diff", "patch": "+changed" },
+        { "node": "diff", "patch": "+changed" },
+        { "node": "diff", "patch": "+changed" },
+        { "node": "diff", "patch": "+changed" },
+        { "node": "diff", "patch": "+changed" },
+        { "node": "diff", "patch": "+changed" },
+        {
+          "node": "diff",
+          "patch": "+changed",
+          "truncated": true,
+          "tooltip": "Patch for src/main.ts",
+          "on": { "key": { "F2": [{ "type": "copy", "value": "+changed" }] } }
+        }
+      ]
+    }
+  }
+}

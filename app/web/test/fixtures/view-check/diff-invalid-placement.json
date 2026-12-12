@@ -1,0 +1,28 @@
+{
+  "name": "diff-invalid-placement",
+  "view": {
+    "node": "stack",
+    "children": [
+      { "node": "fields", "fields": [{ "label": "Patch", "value": { "node": "diff", "patch": "/patch" } }] },
+      { "node": "table", "columns": [{ "label": "Patch", "cell": { "node": "diff", "patch": "/patch" } }] },
+      { "node": "text", "value": "Label", "empty": { "node": "diff", "patch": "/patch" } }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0/fields/0/value/node",
+      "message": "names diff, which isn't a piece (text, badge, chips, time or link)"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/columns/0/cell/node",
+      "message": "names diff, which isn't a piece (text, badge, chips, time or link)"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/empty/node",
+      "message": "names diff; an empty member holds an empty node"
+    }
+  ]
+}
