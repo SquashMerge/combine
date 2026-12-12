@@ -1,10 +1,16 @@
-# Combine — Spec (rev 107)
+# Combine — Spec (rev 108)
 
 Updated 2026-12-11
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 107 (#320: a revoked CLI approval no longer waits on late file events):**
+
+- **Why.** On macOS the settings watch's events come through `fseventsd`. When it is saturated by file activity elsewhere on the host, such as builds, it delivers them late: a probe on a loaded host measured about 100 s from a rename to its event, with `fseventsd` at a full core. The daemon's only other notice was the 30 s re-read, so a `combine approvals revoke` could leave the entry running, from its cache too, for up to 30 s, and an approval went unseen as long.
+- **The identity check.** The daemon now also checks `settings.json`'s identity every second, by its device, inode, size and modification and change times, and reads the file when that changed. A revoke, an approval or any other edit takes effect within about a second, whatever the watch reports. The watch and the 30 s re-read stay. A stat a second is the only new cost.
+- **A revoked entry's cached result.** Unchanged and now tested directly: once the daemon has read a revoke, the entry's cache is dropped and a call to it is refused as `not_approved` (A loader's CLI calls).
 
 **Changes from rev 106 (#322: the tile chooser puts an existing terminal in the tile):**
 
@@ -524,7 +530,7 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 
 **Changes from rev 54 (#155, M3-L2: CLI sources, the allowlist and CLI approvals):**
 
-- **The allowlist.** `settings.json`, beside `daemon.json`, holds the CLI allowlist and its approvals: `{ "version": 1, "cli": [entry…], "approvals": { "<label>": "<64 hex>" } }`. Each entry has a label, an absolute program, an argument template whose words are literals or exactly `{slot}`, typed slots (`string` with a pattern matched in full, `one_of`, `integer` with a range), env, `timeout_ms`, `ttl_ms` and an output of `text` or `json`. The parse is strict and bounded: unknown fields, a bad template or pattern, and every cap in Limits refuse the whole file. The daemon watches the file and re-reads it every 30 s; an invalid or unreadable file keeps the last good allowlist and is logged once per distinct content, with its kind and a detail that never holds file text; a missing file is an empty allowlist.
+- **The allowlist.** `settings.json`, beside `daemon.json`, holds the CLI allowlist and its approvals: `{ "version": 1, "cli": [entry…], "approvals": { "<label>": "<64 hex>" } }`. Each entry has a label, an absolute program, an argument template whose words are literals or exactly `{slot}`, typed slots (`string` with a pattern matched in full, `one_of`, `integer` with a range), env, `timeout_ms`, `ttl_ms` and an output of `text` or `json`. The parse is strict and bounded: unknown fields, a bad template or pattern, and every cap in Limits refuse the whole file. The daemon watches the file, checks its identity (device, inode, size, modification and change times) every second and reads it when that changed, and re-reads it every 30 s, so an edit such as a revoke takes effect within about a second even when the watch's events come late; an invalid or unreadable file keeps the last good allowlist and is logged once per distinct content, with its kind and a detail that never holds file text; a missing file is an empty allowlist.
 - **Approvals.** `combine approvals list|approve|revoke` (host CLI) approves an entry in the user's own terminal, per entry and by the hash of its definition: a changed entry is `changed` and doesn't run until it is approved again. `approve` shows the definition on the terminal and asks there; it writes `settings.json` atomically with mode 0600, holding a lock file so two `combine approvals` writers take turns. No MCP tool approves or revokes.
 - **`ctx.cli.run`.** `await ctx.cli.run(label, args)` runs an approved entry and returns `{ text }` or the parsed JSON value. It throws a `SourceError` with the code `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited` and the daemon's own message; an uncaught `not_approved` fails the run with the new run code `not_approved`. A call's waits for a permit and for its command end 500 ms before the run's time limit, counted from when the call is made.
 - **The runner.** The program runs with its arguments passed as an argv array, never interpolated by a shell, in the space's folder, with `PATH`, `LANG`, `HOME` and the entry's env, in its own process group, with a 10 MB stdout cap, stderr discarded and a timeout that kills the group. A command that exits normally isn't signalled. The approved program may itself be a script, run by its interpreter, or by `/bin/sh` when it has no `#!` line. A failed call is reported by a daemon summary, never the command's output, error text or arguments.

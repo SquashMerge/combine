@@ -1388,3 +1388,25 @@ fn run_refuses_a_stream_entry_as_not_approved() {
     let ran = run_one(&rig, call("plain", None, 60_000), ok("x"));
     assert_eq!(text_of(&ran), "x");
 }
+
+// #320: once the daemon has read a revoke, a fresh cached result of the entry is refused like any
+// unapproved call, and approving it again fetches anew rather than serving the old result.
+#[test]
+fn a_revoked_entry_is_never_served_from_its_cache() {
+    let rig = rig();
+    run_one(&rig, call("plain", None, 60_000), ok("before"));
+    let cached = rig.broker.run(call("plain", None, 60_000));
+    assert_eq!(text_of(&cached), "before");
+    assert_eq!(rig.runner.starts(), 1);
+
+    rig.settings.set_text(&revoked(entries(), "plain")).unwrap();
+    assert_eq!(
+        rig.broker.run(call("plain", None, 60_000)),
+        CliAnswer::denied()
+    );
+
+    rig.settings.set_text(&settings_text(entries())).unwrap();
+    let again = run_one(&rig, call("plain", None, 60_000), ok("after"));
+    assert_eq!(text_of(&again), "after");
+    assert_eq!(rig.runner.starts(), 2);
+}
