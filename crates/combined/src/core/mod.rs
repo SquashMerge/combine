@@ -174,14 +174,14 @@ pub use render_status::{
 pub use scheduler::{
     AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, Audience, ClientView, CreateRefusal,
     ExplicitStatus, KeptPage, LastGood, LastGoodMark, LastGoodStatus, LastRun, ManifestRefusal,
-    ManifestView, PageRefusal, PanelAnnouncement, PluginPanelStatus, Priority, ProjectOrder,
-    PublicationContext, RefreshRefusal, Refreshed, ResultKind, ResultRefusal, RunDone, RunOrder,
-    RunOutcome, RunStatus, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
-    SchedulerSettings, SchedulerTiming, SelectedPanelStatus, SelectedStatusRefusal,
-    SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, TrustStatus, UserApproval,
-    ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS, JUMP_STREAK_MAX,
-    MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
-    SPEC_SPACE_RUNS,
+    ManifestView, PageRefusal, PageRunState, PanelAnnouncement, PluginPanelStatus, Priority,
+    ProjectOrder, PublicationContext, RefreshRefusal, Refreshed, ResultKind, ResultRefusal,
+    RunDone, RunOrder, RunOutcome, RunStatus, RunTicket, ScheduledResult, Scheduler,
+    SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectedPanelStatus,
+    SelectedStatusRefusal, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector,
+    TrustStatus, UserApproval, ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS,
+    JUMP_STREAK_MAX, MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESULTS_MAX_BYTES,
+    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 #[cfg(feature = "test-support")]
 pub use scheduler_cache::{DependentCache, DependentCacheLimits, RetainedOutcome, RetainedResult};

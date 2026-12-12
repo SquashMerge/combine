@@ -309,3 +309,24 @@ fn v12_create_and_save_requests_get_invalid_request_from_core() {
         assert!(core.take_effects().is_empty());
     }
 }
+
+#[test]
+fn request_page_is_not_available_in_core() {
+    let mut core = core();
+    let connection = core.connect();
+    core.client_message(
+        connection,
+        wire::ClientMessage::RequestPage(wire::RequestPage {
+            request: wire::RequestId(12),
+            space: "/work/repo".to_string(),
+            panel: "issues".to_string(),
+            cursor: "c2".to_string(),
+        }),
+        Millis(0),
+    );
+    assert_eq!(
+        core.pull(connection, usize::MAX, Millis(0)),
+        vec![error("paging is not available", 12)]
+    );
+    assert!(core.take_effects().is_empty());
+}

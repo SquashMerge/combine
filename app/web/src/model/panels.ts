@@ -52,7 +52,15 @@ export interface ResultAnnouncement {
   mark: ResultMark;
   /** Missing on older callers; the parser supplies false. */
   freshPublication?: boolean;
+  /**
+   * The kept later pages of the result, oldest first, at most {@link LATER_PAGES_MAX}. Absent when
+   * the daemon holds none: the parser never produces an empty list.
+   */
+  laterPages?: readonly DecimalU64[];
 }
+
+/** The most later pages the daemon announces for a result. */
+export const LATER_PAGES_MAX = 64;
 
 /** `reference` is `<plugin>@<major>/<panel type>`. */
 export interface PluginPanel {
@@ -263,8 +271,29 @@ export type PanelsChanged =
       linesDropped: DecimalU64;
     }
   | { kind: 'disconnected'; hostId: string; nativeSession: DecimalU64 }
+  | PageRequested
   | SelectionReply
   | { kind: 'selection_cleared'; hostId: string; nativeSession: DecimalU64; space: string; key: string; reason: 'no_setter' | 'schema_changed' | 'schema_disagreement' };
+
+/** How the daemon answered a `request_page`. */
+export type PageOutcome =
+  | { outcome: 'published'; resultId: DecimalU64 }
+  | { outcome: 'failed'; code: string; message: string }
+  | { outcome: 'superseded' }
+  | {
+      outcome: 'refused';
+      code: 'not_paged' | 'not_offered' | 'busy' | 'full' | 'not_runnable';
+      message: string;
+    };
+
+export type PageRequested = {
+  kind: 'page_requested';
+  hostId: string;
+  nativeSession: DecimalU64;
+  request: DecimalU64;
+  space: string;
+  panel: string;
+} & PageOutcome;
 
 export type SelectionReply = {
   kind: 'selection_reply';
@@ -424,6 +453,7 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
     throw new ModelError(`${what}.mark must be "current", "failed" or "stale"`);
   }
   const targetGeneration = r['targetGeneration'];
+  const laterPages = r['laterPages'];
   return {
     resultId: parseDecimalU64(r['resultId']),
     generation: parseDecimalU64(r['generation']),
@@ -438,7 +468,50 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
     finishedMs: count(r['finishedMs'], `${what}.finishedMs`),
     mark,
     freshPublication: omittedFalse(r['freshPublication'], `${what}.freshPublication`),
+    ...(laterPages === undefined ? {} : { laterPages: parseLaterPages(laterPages, `${what}.laterPages`) }),
   };
+}
+
+function parseLaterPages(value: unknown, what: string): DecimalU64[] {
+  const pages = array(value, what);
+  if (pages.length === 0 || pages.length > LATER_PAGES_MAX) {
+    throw new ModelError(`${what} must hold 1 to ${LATER_PAGES_MAX} result IDs`);
+  }
+  return pages.map((id) => parseDecimalU64(id));
+}
+
+const PAGE_REFUSALS: readonly string[] = ['not_paged', 'not_offered', 'busy', 'full', 'not_runnable'];
+
+function parsePageRequested(r: Record<string, unknown>, hostId: string): PageRequested {
+  const base = {
+    kind: 'page_requested' as const,
+    hostId,
+    nativeSession: parseDecimalU64(r['nativeSession']),
+    request: parseDecimalU64(r['request']),
+    space: str(r['space'], 'page reply.space'),
+    panel: str(r['panel'], 'page reply.panel'),
+  };
+  switch (r['outcome']) {
+    case 'published':
+      return { ...base, outcome: 'published', resultId: parseDecimalU64(r['resultId']) };
+    case 'superseded':
+      return { ...base, outcome: 'superseded' };
+    case 'failed':
+      return {
+        ...base, outcome: 'failed',
+        code: str(r['code'], 'page reply.code'), message: str(r['message'], 'page reply.message'),
+      };
+    case 'refused': {
+      const code = str(r['code'], 'page reply.code');
+      if (!PAGE_REFUSALS.includes(code)) throw new ModelError('invalid page refusal code');
+      return {
+        ...base, outcome: 'refused', code: code as Extract<PageOutcome, { outcome: 'refused' }>['code'],
+        message: str(r['message'], 'page reply.message'),
+      };
+    }
+    default:
+      throw new ModelError('invalid page reply outcome');
+  }
 }
 
 function parsePlugin(value: unknown, what: string): PluginPanel | null {
@@ -840,6 +913,8 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       };
     case 'disconnected':
       return { kind: 'disconnected', hostId, nativeSession: parseDecimalU64(r['nativeSession']) };
+    case 'page_requested':
+      return parsePageRequested(r, hostId);
     case 'selection_reply': {
       const base = {
         kind: 'selection_reply' as const, hostId,
@@ -939,6 +1014,8 @@ export class PanelRequestError extends Error {
 }
 
 export const PANEL_FETCH_TIMEOUT_MS = 30_000;
+/** A page run waits in the loader queue, then runs for up to 10 s plus its grace. */
+export const PAGE_REQUEST_TIMEOUT_MS = 120_000;
 export const EARLY_PANEL_REPLY_LIMIT = 32;
 
 type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' }>;
@@ -956,7 +1033,7 @@ function replyKey(hostId: string, request: DecimalU64): string {
 
 /**
  * Matches each reply to a `get_panel`, `get_panel_result`, `get_kind`, `get_execution_manifest`, `approve_panel`,
- * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place` or `save_setting` request to the call that waits for it, whichever of the two comes first.
+ * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place`, `save_setting` or `request_page` request to the call that waits for it, whichever of the two comes first.
  */
 export class PanelReplies {
   private readonly pending = new Map<string, PendingWait>();
@@ -1028,7 +1105,27 @@ export class PanelReplies {
     throw unexpectedReply();
   }
 
-  private waitEvent(hostId: HostId | string, request: DecimalU64): Promise<ReplyEvent> {
+  /** Resolves with how the host answered a `request_page`; rejects on an `error` reply, a disconnect or the timeout. */
+  async waitPage(hostId: HostId | string, request: DecimalU64): Promise<PageOutcome> {
+    const event = await this.waitEvent(hostId, request, PAGE_REQUEST_TIMEOUT_MS);
+    if (event.kind !== 'page_requested') throw unexpectedReply();
+    switch (event.outcome) {
+      case 'published':
+        return { outcome: 'published', resultId: event.resultId };
+      case 'superseded':
+        return { outcome: 'superseded' };
+      case 'failed':
+        return { outcome: 'failed', code: event.code, message: event.message };
+      case 'refused':
+        return { outcome: 'refused', code: event.code, message: event.message };
+    }
+  }
+
+  private waitEvent(
+    hostId: HostId | string,
+    request: DecimalU64,
+    timeoutMs: number = PANEL_FETCH_TIMEOUT_MS,
+  ): Promise<ReplyEvent> {
     const key = replyKey(hostId, request);
     const buffered = this.early.get(key);
     if (buffered !== undefined) {
@@ -1044,8 +1141,8 @@ export class PanelReplies {
     return new Promise<ReplyEvent>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key);
-        reject(new PanelRequestError(null, 'No reply from the host within 30 s.'));
-      }, PANEL_FETCH_TIMEOUT_MS);
+        reject(new PanelRequestError(null, `No reply from the host within ${timeoutMs / 1000} s.`));
+      }, timeoutMs);
       this.pending.set(key, { hostId, resolve, reject, timer });
     });
   }

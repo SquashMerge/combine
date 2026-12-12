@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
+import type { ViewPaging } from '../renderers/view/LoadMore';
 import { View, type ViewReadiness } from '../renderers/view/View';
 import type { ViewInteraction } from '../renderers/view/viewInteraction';
 import type { KindDraw, PreparedView } from './dataPanelMachine';
@@ -16,7 +17,7 @@ export interface KindViewActions {
   selection?: ViewInteraction['selection'];
 }
 
-export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, onPrepared, actions }: {
+export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging }: {
   draw: KindDraw;
   preparing: boolean;
   visible: boolean;
@@ -24,6 +25,9 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
   openUrlPort: OpenUrlPort;
   onPrepared: (token: number, outcome: PreparedView) => void;
   actions?: KindViewActions;
+  /** The records to draw and click on, when they aren't the draw's own first page. */
+  records?: readonly unknown[];
+  paging?: ViewPaging;
 }) {
   const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -39,10 +43,10 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
     return attachRenderedLinks(element, openUrlPort);
   }, [openUrlPort, preparing, visible]);
 
-  const committed = useRef({ draw, preparing, visible, openUrlPort, actions });
+  const committed = useRef({ draw, preparing, visible, openUrlPort, actions, records });
   useLayoutEffect(() => {
-    committed.current = { draw, preparing, visible, openUrlPort, actions };
-  }, [draw, preparing, visible, openUrlPort, actions]);
+    committed.current = { draw, preparing, visible, openUrlPort, actions, records };
+  }, [draw, preparing, visible, openUrlPort, actions, records]);
   const enabled = useCallback(() => {
     const { visible, preparing, actions } = committed.current;
     const element = content.current;
@@ -50,9 +54,9 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
   }, []);
   const dispatcher = useMemo(() => createViewActionDispatcher(() => {
     if (!enabled()) return null;
-    const { draw, openUrlPort, actions } = committed.current;
+    const { draw, openUrlPort, actions, records } = committed.current;
     return {
-      records: draw.content.result.records,
+      records: records ?? draw.content.result.records,
       openUrl: (url) => openUrlPort.openUrl(url),
       copy: (value) => navigator.clipboard?.writeText(value),
       ...actions?.readSession(),
@@ -90,13 +94,14 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
     >
       <View
         view={draw.kind.definition.view}
-        records={draw.content.result.records}
+        records={records ?? draw.content.result.records}
         nowMs={nowMs}
         zone={localZone}
         preparing={preparing}
         onReadiness={preparing ? ready : undefined}
         onRelativeBoundary={preparing ? undefined : setBoundary}
         interaction={interaction}
+        paging={paging}
       />
     </div>
   );

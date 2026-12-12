@@ -5,6 +5,7 @@ import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { JsonObject } from '../../src/model/records';
 import {
   type ExecutionManifest,
+  type PageOutcome,
   type PanelContent,
   PanelRequestError,
   PanelFetchQueue,
@@ -34,6 +35,16 @@ export interface ResultSend {
   panel: string;
   resultId: DecimalU64;
   resolve: (content: PanelResultContent) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
+/** One `request_page` call, left unanswered until the test settles it. */
+export interface PageRequestSend {
+  hostId: HostId;
+  space: string;
+  panel: string;
+  cursor: string;
+  resolve: (outcome: PageOutcome) => void;
   reject: (error: PanelRequestError) => void;
 }
 
@@ -111,6 +122,7 @@ export class MemoryPanelPort implements PanelPort {
   readonly sends: RawSend[] = [];
   readonly resultSends: ResultSend[] = [];
   readonly kindSends: KindSend[] = [];
+  readonly pageRequests: PageRequestSend[] = [];
   readonly manifestSends: ManifestSend[] = [];
   readonly actions: PanelAction[] = [];
   readonly creates: CreateSend[] = [];
@@ -171,6 +183,12 @@ export class MemoryPanelPort implements PanelPort {
   fetchExecutionManifest(hostId: HostId, space: string, panel: string): Promise<ExecutionManifest> {
     return new Promise<ExecutionManifest>((resolve, reject) => {
       this.manifestSends.push({ hostId, space, panel, resolve, reject });
+    });
+  }
+
+  requestPage(hostId: HostId, space: string, panel: string, cursor: string): Promise<PageOutcome> {
+    return new Promise<PageOutcome>((resolve, reject) => {
+      this.pageRequests.push({ hostId, space, panel, cursor, resolve, reject });
     });
   }
 
@@ -250,6 +268,9 @@ export class MemoryPanelPort implements PanelPort {
       this.queue.disconnected(event.hostId as HostId);
       this.resultQueue.disconnected(event.hostId as HostId);
       for (const send of this.resultSends.filter((s) => s.hostId === event.hostId)) {
+        send.reject(new PanelRequestError(null, 'The host disconnected.'));
+      }
+      for (const send of this.pageRequests.filter((s) => s.hostId === event.hostId)) {
         send.reject(new PanelRequestError(null, 'The host disconnected.'));
       }
       for (const send of this.kindSends.filter((s) => s.hostId === event.hostId)) {
