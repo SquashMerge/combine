@@ -13,6 +13,7 @@ import { validateView } from './validate';
 import { useViewTooltip, useViewTooltipLayer, useViewTooltipOn } from './tooltip';
 import { useViewActions, useViewBoundary, ViewInteractionContext } from './viewEvents';
 import type { ViewInteraction } from './viewInteraction';
+import { ViewDiff } from './ViewDiff';
 import { ViewList } from './ViewList';
 import { ViewTable } from './ViewTable';
 import './view.css';
@@ -148,6 +149,12 @@ function DrawNode({ node, path, drawing }: {
     }
     case 'markdown':
       return <Markdown fragment={drawing.fragments?.get(`${path}/text`)} pending={!drawing.markdownFailed} on={node.on} tooltip={node.tooltip} />;
+    case 'diff':
+      return (
+        <div className="combine-view__diff-node" ref={ref} tabIndex={site.tabIndex}>
+          <ViewDiff patch={node.patch} truncated={node.truncated} />
+        </div>
+      );
     case 'text':
     case 'badge':
     case 'chips':

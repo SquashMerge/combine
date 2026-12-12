@@ -1,0 +1,28 @@
+{
+  "name": "diff-invalid-members",
+  "view": {
+    "node": "stack",
+    "children": [
+      { "node": "diff" },
+      { "node": "diff", "patch": 3, "truncated": true },
+      { "node": "diff", "patch": "/bad~2", "truncated": "{/flags/cut}" },
+      { "node": "diff", "patch": "{/patch}", "truncated": "/bad~" },
+      { "node": "diff", "patch": "/patch", "path": "/path", "split": true },
+      { "node": "diff", "patch": "/patch", "timer": {}, "countdown": {}, "animate": {} }
+    ]
+  },
+  "errors": [
+    { "at": "view", "pointer": "/children/0", "message": "needs patch" },
+    { "at": "view", "pointer": "/children/1/patch", "message": "must be a string" },
+    { "at": "view", "pointer": "/children/1/truncated", "message": "must be a string" },
+    { "at": "view", "pointer": "/children/2/patch", "message": "isn't a valid pointer: has a ~ that isn't ~0 or ~1" },
+    { "at": "view", "pointer": "/children/2/truncated", "message": "isn't a valid pointer: doesn't start with /" },
+    { "at": "view", "pointer": "/children/3/patch", "message": "isn't a valid pointer: doesn't start with /" },
+    { "at": "view", "pointer": "/children/3/truncated", "message": "isn't a valid pointer: has a ~ that isn't ~0 or ~1" },
+    { "at": "view", "pointer": "/children/4/path", "message": "isn't a member of a diff node" },
+    { "at": "view", "pointer": "/children/4/split", "message": "isn't a member of a diff node" },
+    { "at": "view", "pointer": "/children/5/animate", "message": "is reserved for animations (V9, issue 248)" },
+    { "at": "view", "pointer": "/children/5/countdown", "message": "is reserved for countdowns (V8, issue 247)" },
+    { "at": "view", "pointer": "/children/5/timer", "message": "is reserved for timers (V8, issue 247)" }
+  ]
+}
