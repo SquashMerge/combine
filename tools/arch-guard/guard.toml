@@ -133,6 +133,16 @@ in = ["app/web/src/**"]
 forbid_extensions = [".js", ".jsx", ".mjs", ".cjs"]
 reason = "Frontend sources are TypeScript, so trellis's TypeScript selectors see every import."
 
+[[source_language]]
+id = "daemon-js-is-vendored"
+in = ["crates/combined/src/**"]
+except = [
+  "crates/combined/src/adapters/loader/vendor/pele-1.13.0.global.js",
+  "crates/combined/src/adapters/loader/vendor/binder.js",
+]
+forbid_extensions = [".js", ".jsx", ".mjs", ".cjs"]
+reason = "Only the loader adapter's exact Pele and binder bundles are daemon JavaScript sources."
+
 # --- Production code never reaches spike, test or test-support paths, or the first-party
 # plugins, in any app. Checks Cargo path dependencies, Rust `#[path]` and `include!`-family
 # macros (normal and raw string literals), and relative frontend imports, including a
