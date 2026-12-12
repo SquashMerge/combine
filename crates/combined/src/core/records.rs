@@ -19,10 +19,10 @@ pub use registry::{
 };
 pub use result::{
     check_result, check_result_records, empty_with_errors_summary, finish_lines_run, finish_run,
-    finish_scheduled_run, InvalidOutput, ResultOutcome, RunFailure, RunReport, ValidResult,
-    CELLS_MAX, CELL_TEXT_MAX_BYTES, EXT_MAX_BYTES, FIRST_ERROR_CHARS_MAX, POINTER_MAX_BYTES,
-    RECORD_MAX_BYTES, RESULT_MAX_BYTES, RESULT_MAX_DEPTH, TABLE_RECORDS_MAX, TAGS_MAX,
-    TAG_MAX_BYTES,
+    finish_scheduled_run, InvalidOutput, PreparedScheduledResult, ResultOutcome, ResultShape,
+    RunFailure, RunReport, ScheduledPreparation, ValidResult, CELLS_MAX, CELL_TEXT_MAX_BYTES,
+    EXT_MAX_BYTES, FIRST_ERROR_CHARS_MAX, POINTER_MAX_BYTES, RECORD_MAX_BYTES, RESULT_MAX_BYTES,
+    RESULT_MAX_DEPTH, TABLE_RECORDS_MAX, TAGS_MAX, TAG_MAX_BYTES,
 };
 pub use schema::{
     valid_url, Schema, SchemaError, SchemaRefusal, SchemaRoot, Violation, LIMITED_SCHEMA_DEPTH_MAX,

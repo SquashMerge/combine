@@ -91,12 +91,29 @@ pub enum RunReport {
     Failed(RunFailure),
 }
 
+impl RunReport {
+    fn from_checked(checked: Result<CheckedResult<'_>, RunFailure>) -> Self {
+        match checked {
+            Ok(checked) => Self::Valid(checked.valid),
+            Err(failure) => Self::Failed(failure),
+        }
+    }
+}
+
 /// Reports what a finished run came to.
 pub fn finish_run(
     registry: &RecordTypeRegistry,
     descriptor: &Descriptor,
     run: &LoaderRun,
 ) -> RunReport {
+    RunReport::from_checked(check_registry_run(registry, descriptor, run))
+}
+
+fn check_registry_run<'a>(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    run: &'a LoaderRun,
+) -> Result<CheckedResult<'a>, RunFailure> {
     finish_with(run, |text, finished, default| {
         check_result_as_of(
             registry,
@@ -116,8 +133,17 @@ pub fn finish_scheduled_run(
     kind: Option<&Kind>,
     run: &LoaderRun,
 ) -> RunReport {
+    RunReport::from_checked(check_scheduled_run(registry, descriptor, kind, run))
+}
+
+fn check_scheduled_run<'a>(
+    registry: &RecordTypeRegistry,
+    descriptor: &RunDescriptor,
+    kind: Option<&Kind>,
+    run: &'a LoaderRun,
+) -> Result<CheckedResult<'a>, RunFailure> {
     match descriptor {
-        RunDescriptor::Registry(descriptor) => finish_run(registry, descriptor, run),
+        RunDescriptor::Registry(descriptor) => check_registry_run(registry, descriptor, run),
         RunDescriptor::Own(descriptor) => {
             let Some(KindRecord::Own(schema)) = kind.map(Kind::record) else {
                 return finish_with(run, |_, _, _| {
@@ -138,12 +164,12 @@ pub fn finish_scheduled_run(
     }
 }
 
-fn finish_with(
-    run: &LoaderRun,
-    check: impl FnOnce(&str, u64, u64) -> Result<ValidResult, InvalidOutput>,
-) -> RunReport {
+fn finish_with<'a>(
+    run: &'a LoaderRun,
+    check: impl FnOnce(&'a str, u64, u64) -> Result<CheckedResult<'a>, InvalidOutput>,
+) -> Result<CheckedResult<'a>, RunFailure> {
     let invalid = |summary: &str| {
-        RunReport::Failed(RunFailure {
+        Err(RunFailure {
             code: RunErrorCode::InvalidOutput,
             summary: summary.to_owned(),
             loader_message: None,
@@ -152,14 +178,14 @@ fn finish_with(
         })
     };
     match &run.output {
-        LoaderOutput::Failed(failure) => RunReport::Failed(RunFailure {
+        LoaderOutput::Failed(failure) => Err(RunFailure {
             code: failure.code,
             summary: failure.summary.clone(),
             loader_message: failure.loader_message.clone(),
             index: None,
             pointer: None,
         }),
-        LoaderOutput::Refused(refused) => RunReport::Failed(RunFailure {
+        LoaderOutput::Refused(refused) => Err(RunFailure {
             code: RunErrorCode::InvalidOutput,
             summary: refused.summary.clone(),
             loader_message: None,
@@ -182,17 +208,56 @@ fn finish_with(
                 .trace
                 .sources_as_of_ms()
                 .map_or(run.finished_ms, |oldest| oldest.min(run.finished_ms));
-            match check(text, run.finished_ms, default_ms) {
-                Ok(valid) => RunReport::Valid(valid),
-                Err(refused) => RunReport::Failed(RunFailure {
-                    code: RunErrorCode::InvalidOutput,
-                    summary: refused.summary,
-                    loader_message: None,
-                    index: refused.index,
-                    pointer: (!refused.pointer.is_empty()).then_some(refused.pointer),
-                }),
-            }
+            let checked = check(text, run.finished_ms, default_ms);
+            checked.map_err(|refused| RunFailure {
+                code: RunErrorCode::InvalidOutput,
+                summary: refused.summary,
+                loader_message: None,
+                index: refused.index,
+                pointer: (!refused.pointer.is_empty()).then_some(refused.pointer),
+            })
         }
+    }
+}
+
+/// Where the checked records are in the original returned JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultShape {
+    BareArray,
+    EnvelopeRecords,
+}
+
+struct CheckedResult<'a> {
+    text: &'a str,
+    shape: ResultShape,
+    valid: ValidResult,
+}
+
+/// The Rust admission verdict, before any further checks on an accepted result.
+pub enum ScheduledPreparation {
+    Refused(ValidatedScheduledCompletion),
+    Admitted(PreparedScheduledResult),
+}
+
+/// A result that passed Rust admission, tied to the dispatch that checked it.
+pub struct PreparedScheduledResult {
+    validation: ScheduledValidation,
+    shape: ResultShape,
+    result: ScheduledResult,
+    refreshed: Option<ValidatedRefresh>,
+    page: Option<ResultPage>,
+}
+
+impl PreparedScheduledResult {
+    pub fn shape(&self) -> ResultShape {
+        self.shape
+    }
+
+    /// Completes the original dispatch without looking at the loader output again.
+    pub fn seal(self) -> ValidatedScheduledCompletion {
+        self.validation
+            .seal(self.result, self.refreshed)
+            .with_page(self.page)
     }
 }
 
@@ -220,8 +285,17 @@ impl ScheduledValidation {
         registry: &RecordTypeRegistry,
         run: &LoaderRun,
     ) -> ValidatedScheduledCompletion {
+        match self.prepare(registry, run) {
+            ScheduledPreparation::Refused(completion) => completion,
+            ScheduledPreparation::Admitted(prepared) => prepared.seal(),
+        }
+    }
+
+    /// Checks the exact returned text with the run's trace and finish time. A refusal is already
+    /// a completion; an admitted result can be held for further checks before it is sealed.
+    pub fn prepare(&self, registry: &RecordTypeRegistry, run: &LoaderRun) -> ScheduledPreparation {
         let failed = |code: &str, message: String| {
-            self.seal(
+            ScheduledPreparation::Refused(self.seal(
                 ScheduledResult {
                     finished_unix_ms: run.finished_ms,
                     outcome: RunOutcome::Failed,
@@ -233,13 +307,14 @@ impl ScheduledValidation {
                     text: None,
                 },
                 None,
-            )
+            ))
         };
         let descriptor = self.descriptor();
-        let valid = match finish_scheduled_run(registry, descriptor, self.kind(), run) {
-            RunReport::Failed(error) => return failed(error.code.as_str(), error.summary),
-            RunReport::Valid(valid) => valid,
-        };
+        let CheckedResult { text, shape, valid } =
+            match check_scheduled_run(registry, descriptor, self.kind(), run) {
+                Ok(checked) => checked,
+                Err(error) => return failed(error.code.as_str(), error.summary),
+            };
         let outcome = match valid.outcome() {
             ResultOutcome::Complete => RunOutcome::Ok,
             ResultOutcome::Partial => RunOutcome::Partial,
@@ -249,9 +324,6 @@ impl ScheduledValidation {
                     empty_with_errors_summary(&valid, &run.trace),
                 );
             }
-        };
-        let LoaderOutput::Returned(text) = &run.output else {
-            return failed("invalid_output", "the loader returned no value".to_owned());
         };
         let as_of_unix_ms = parse_rfc3339_ms(&valid.as_of)
             .and_then(|ms| u64::try_from(ms).ok())
@@ -279,8 +351,10 @@ impl ScheduledValidation {
                 })
                 .collect(),
         });
-        self.seal(
-            ScheduledResult {
+        ScheduledPreparation::Admitted(PreparedScheduledResult {
+            validation: self.clone(),
+            shape,
+            result: ScheduledResult {
                 finished_unix_ms: run.finished_ms,
                 outcome,
                 code: None,
@@ -288,11 +362,11 @@ impl ScheduledValidation {
                 records: Some(count),
                 errors: Some(valid.errors.len()),
                 as_of_unix_ms: Some(as_of_unix_ms),
-                text: Some(Arc::from(text.as_str())),
+                text: Some(Arc::from(text)),
             },
             refreshed,
-        )
-        .with_page(page)
+            page,
+        })
     }
 }
 
@@ -703,6 +777,7 @@ pub fn check_result(
         finished_ms,
         false,
     )
+    .map(|checked| checked.valid)
 }
 
 enum Declaration<'a> {
@@ -726,14 +801,14 @@ fn own_envelope(registry: &RecordTypeRegistry) -> Result<&'static Schema, Invali
 /// [`check_result`] with the `as_of` a result gets when the loader names none: `default_ms`,
 /// the oldest source fetch or the finish. A loader's own `as_of` is still bounded by
 /// `finished_ms`.
-fn check_result_as_of(
+fn check_result_as_of<'a>(
     registry: &RecordTypeRegistry,
     declaration: Declaration<'_>,
-    text: &str,
+    text: &'a str,
     finished_ms: u64,
     default_ms: u64,
     allow_empty_detail_with_errors: bool,
-) -> Result<ValidResult, InvalidOutput> {
+) -> Result<CheckedResult<'a>, InvalidOutput> {
     if text.len() > RESULT_MAX_BYTES {
         return Err(root(format!(
             "the result is {} bytes of JSON; the limit is {RESULT_MAX_BYTES}",
@@ -768,7 +843,7 @@ fn check_result_as_of(
     };
 
     let default_as_of = format_rfc3339_ms(default_ms);
-    let (records, page, as_of, errors) = match value {
+    let (shape, records, page, as_of, errors) = match value {
         Value::Array(records) => {
             if paged {
                 return Err(root(
@@ -776,7 +851,13 @@ fn check_result_as_of(
                         .to_owned(),
                 ));
             }
-            (records, None, default_as_of, Vec::new())
+            (
+                ResultShape::BareArray,
+                records,
+                None,
+                default_as_of,
+                Vec::new(),
+            )
         }
         Value::Object(_) => {
             let schema = if registry_descriptor.is_none() {
@@ -831,7 +912,13 @@ fn check_result_as_of(
                 Some(Value::Array(errors)) => errors,
                 _ => Vec::new(),
             };
-            (records, envelope.remove("page"), as_of, errors)
+            (
+                ResultShape::EnvelopeRecords,
+                records,
+                envelope.remove("page"),
+                as_of,
+                errors,
+            )
         }
         _ => {
             return Err(root(
@@ -904,11 +991,15 @@ fn check_result_as_of(
     if let Some(key) = paging_key {
         check_paging_keys(key, &records)?;
     }
-    Ok(ValidResult {
-        records,
-        page,
-        as_of,
-        errors,
+    Ok(CheckedResult {
+        text,
+        shape,
+        valid: ValidResult {
+            records,
+            page,
+            as_of,
+            errors,
+        },
     })
 }
 
