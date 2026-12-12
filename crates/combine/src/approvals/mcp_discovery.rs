@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::quote_word;
 use crate::host_files;
-use crate::settings::{McpServer, SETTINGS_MAX_BYTES};
+use crate::settings::{McpServer, SettingsErrorKind, SETTINGS_MAX_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Family {
@@ -91,7 +91,10 @@ impl Proposal {
         let mut value: Value = serde_json::from_str(&server.canonical_json())
             .map_err(|_| "invalid normalized definition")?;
         value["label"] = Value::String(label.to_owned());
-        McpServer::parse(&value.to_string()).map_err(|_| "invalid storage definition")
+        McpServer::parse(&value.to_string()).map_err(|error| match error.kind {
+            SettingsErrorKind::TooLarge => "MCP definition exceeds 1 MiB",
+            _ => "invalid storage definition",
+        })
     }
 }
 

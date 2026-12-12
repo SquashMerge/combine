@@ -993,6 +993,69 @@ fn mcp_collisions_are_visible_safe_and_selected_only_by_resolved_family() {
 }
 
 #[test]
+fn mcp_oversized_at_the_default_label_is_refused_without_hiding_other_proposals() {
+    let fixture = McpFixture::new();
+    let name = "a".repeat(64);
+    let mut claude = fixture.local(Family::Claude);
+    fixture.source(Family::Claude, json!({&name: &claude}));
+    let discovery = mcp_discovery::discover(None, &fixture.inputs).unwrap();
+    let default_size = discovery.proposals[0]
+        .at_label(&name)
+        .unwrap()
+        .canonical_json()
+        .len();
+    // Account for the scratch absolute paths and normalized defaults. The definition is one
+    // byte over the cap at the default label but fits at discovery's shorter temporary label.
+    let padding = "x".repeat(settings::SETTINGS_MAX_BYTES + 1 - default_size);
+    claude["args"] = json!([format!("ARG_PAYLOAD{padding}")]);
+    fixture.source(Family::Claude, json!({&name: claude}));
+    assert!(
+        fs::metadata(fixture.inputs.cwd.join(".mcp.json"))
+            .unwrap()
+            .len()
+            <= settings::SETTINGS_MAX_BYTES as u64
+    );
+    fixture.source(
+        Family::Opencode,
+        json!({&name: fixture.remote(Family::Opencode), "z-other": fixture.local(Family::Opencode)}),
+    );
+
+    let diagnostic = "MCP definition exceeds 1 MiB";
+    let refused_row = format!("source {name}: refused at default label");
+    let supported_row = format!("source {name}: supported");
+    let listed = fixture.binary(&["list"]);
+    assert_eq!(listed.status.code(), Some(0));
+    let listing = stdout(&listed);
+    assert!(listing.contains(&refused_row));
+    assert!(listing.contains(diagnostic));
+    assert!(listing.contains(&supported_row));
+    assert!(listing.contains("source z-other: supported"));
+
+    let ambiguous = fixture.binary(&["approve", &name, "--proposal"]);
+    assert_eq!(ambiguous.status.code(), Some(1));
+    let ambiguity = stderr(&ambiguous);
+    assert!(ambiguity.contains("cannot select source"));
+    assert!(ambiguity.contains(&refused_row));
+    assert!(ambiguity.contains(diagnostic));
+    assert!(ambiguity.contains(&supported_row));
+
+    let selected = fixture.binary(&["approve", &name, "--proposal", "--from", "claude"]);
+    assert_eq!(selected.status.code(), Some(1));
+    assert!(stderr(&selected).contains(diagnostic));
+    for output in [&listed, &ambiguous, &selected] {
+        for text in [stdout(output), stderr(output)] {
+            assert!(
+                !["ARG_PAYLOAD", "ENV_SECRET", "standin", "Approve?"]
+                    .iter()
+                    .any(|forbidden| text.contains(forbidden)),
+                "listing or refusal disclosed launch data or asked for approval"
+            );
+        }
+    }
+    fixture.no_write();
+}
+
+#[test]
 fn mcp_equal_launches_coalesce_without_binding_source_names_or_storage_labels() {
     let fixture = McpFixture::new();
     fixture.source(

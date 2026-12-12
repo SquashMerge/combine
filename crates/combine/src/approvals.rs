@@ -517,42 +517,47 @@ fn proposal_metadata(proposal: &Proposal, settings: &Settings) -> String {
         .map(|o| o.display())
         .collect::<Vec<_>>()
         .join("; ");
+    let default_definition =
+        settings::valid_label(&proposal.name).then(|| proposal.at_label(&proposal.name));
+    let status = match (&proposal.normalized, &default_definition) {
+        (Err(_), _) => "unsupported",
+        (Ok(_), Some(Err(_))) => "refused at default label",
+        (Ok(_), _) => "supported",
+    };
     let mut text = format!(
-        "source {}: {}\n  origins: {origins}\n  comparison_hash: {}\n",
+        "source {}: {status}\n  origins: {origins}\n  comparison_hash: {}\n",
         quote_word(&proposal.name),
-        if proposal.normalized.is_ok() {
-            "supported"
-        } else {
-            "unsupported"
-        },
         proposal.comparison_hash.as_deref().unwrap_or("unavailable"),
     );
     match &proposal.normalized {
         Ok(server) => {
             text.push_str(&format!("  {}\n", env_names(server)));
-            if settings::valid_label(&proposal.name) {
-                let server = proposal
-                    .at_label(&proposal.name)
-                    .expect("valid default label");
-                let (stored_match, state) = match settings.mcp().server(&proposal.name) {
-                    Some(stored) if stored.definition_hash == server.definition_hash => {
-                        ("same", settings.mcp().state(stored))
-                    }
-                    Some(_) => ("changed", EntryState::Changed),
-                    None => ("absent", EntryState::Pending),
-                };
-                text.push_str(&format!(
-                    "  definition_hash: {}; state: {}; stored_match: {stored_match}; {}\n",
-                    server.definition_hash,
-                    state.as_str(),
-                    if state == EntryState::Approved {
-                        "approved stored snapshot"
-                    } else {
-                        "unapproved proposal"
-                    },
-                ));
-            } else {
-                text.push_str("  source name is not a storage label; use --as <label>\n");
+            match default_definition {
+                Some(Ok(server)) => {
+                    let (stored_match, state) = match settings.mcp().server(&proposal.name) {
+                        Some(stored) if stored.definition_hash == server.definition_hash => {
+                            ("same", settings.mcp().state(stored))
+                        }
+                        Some(_) => ("changed", EntryState::Changed),
+                        None => ("absent", EntryState::Pending),
+                    };
+                    text.push_str(&format!(
+                        "  definition_hash: {}; state: {}; stored_match: {stored_match}; {}\n",
+                        server.definition_hash,
+                        state.as_str(),
+                        if state == EntryState::Approved {
+                            "approved stored snapshot"
+                        } else {
+                            "unapproved proposal"
+                        },
+                    ));
+                }
+                Some(Err(reason)) => {
+                    text.push_str(&format!("  reason: {}\n", quote_word(reason)));
+                }
+                None => {
+                    text.push_str("  source name is not a storage label; use --as <label>\n");
+                }
             }
         }
         Err(reason) => {
