@@ -81,4 +81,14 @@ describe('brand logo', () => {
     const original = readFileSync(join(webRoot, '../../docs/brand/combine-icon-small.svg'));
     expect(shipped.equals(original)).toBe(true);
   });
+
+  it.each(['combine-mark.svg', 'combine-icon.svg', 'combine-icon-small.svg', 'combine-app-icon.svg'])(
+    '%s uses four hollow rings',
+    (name) => {
+      const svg = read(join(webRoot, '../../docs/brand', name));
+      const nodes = svg.match(/<circle\b[^>]*\/>/g) ?? [];
+      expect(nodes).toHaveLength(4);
+      for (const node of nodes) expect(node).toMatch(/\bstroke-width="[\d.]+"/);
+    },
+  );
 });

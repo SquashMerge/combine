@@ -1,5 +1,7 @@
 # Combine
 
+<img src="docs/brand/combine-mark.svg" alt="" width="144" height="144">
+
 Combine is one desktop window over the [herdr-core](https://github.com/herdrdev/herdr-core) agent terminals on each of your machines, plus the panels your agents build next to them: diagrams, tables, logs and views of the tools they use. It is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 A small daemon on each agent host owns the terminals, the agents' MCP server and the panel loaders. The macOS app is a client that reaches each daemon over SSH, or over a Unix socket on the same machine. The daemon opens no network port.
