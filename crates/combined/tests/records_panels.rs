@@ -248,6 +248,43 @@ fn get_panel_serves_the_raw_descriptor_and_result() {
 }
 
 #[test]
+fn a_large_static_detail_round_trips_but_an_empty_detail_with_errors_is_refused() {
+    let descriptor = r#"{"record_type":"combine/issue_detail@1","columns":null,"x_axis":null}"#;
+    let result = format!(
+        r#"{{ "type": "combine/issue_detail@1", "records": [{{ "issue": {{"ref":{{"backend":"github","site":"github.com","scope":"o/r","id":"1"}},"title":"\u0041","state":"Open","native_state":"open","url":"https://github.com/o/r/issues/1","assignees":[],"labels":[],"updated_at":"2026-01-01T00:00:00Z"}}, "body_markdown":"{}", "comments":[] }}] }}"#,
+        "a".repeat(9_000),
+    );
+    let file = format!(r#"{{"descriptor":{descriptor},"result":{result}}}"#);
+    let mut rig = Rig::new();
+    assert_eq!(rig.scratch(&file).unwrap().state, PanelState::Validated);
+    rig.finish_save();
+    let (view, source) = rig.get();
+    assert_eq!(source, file);
+    let reply = panel_reply(RequestId(9), &view, &source).unwrap();
+    assert_eq!(
+        *reply.descriptor.unwrap(),
+        combine_protocol::ResultDescriptor {
+            record_type: "combine/issue_detail@1".to_owned(),
+            columns: None,
+            x_axis: None,
+        }
+    );
+    assert_eq!(reply.result.unwrap().as_str(), result);
+
+    let empty = r#"{"type":"combine/issue_detail@1","records":[],"errors":[{"source":"issue","code":"not_found","message":"Missing"}]}"#;
+    let refused = check_records_file(
+        registry(),
+        &format!(r#"{{"descriptor":{descriptor},"result":{empty}}}"#),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, "invalid_output");
+    assert_eq!(
+        refused.message,
+        "/records: the value at the pointer holds 0 records; a detail result holds exactly 1"
+    );
+}
+
+#[test]
 fn a_records_file_past_the_source_cap_is_validated() {
     let mut rig = Rig::new();
     let text = file_text(2_000);

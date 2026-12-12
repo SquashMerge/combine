@@ -3,9 +3,9 @@
 
 use combined::core::{
     check_result, empty_with_errors_summary, finish_run, finish_scheduled_run, format_rfc3339_ms,
-    kind_descriptor, parse_kind, ColumnSpec, Descriptor, DescriptorSpec, InvalidOutput,
-    RecordTypeRegistry, ResultOutcome, RunReport, ValidResult, FIRST_ERROR_CHARS_MAX,
-    PANEL_ERROR_TEXT_MAX, RECORD_MAX_BYTES, RESULT_MAX_BYTES,
+    kind_descriptor, parse_kind, ColumnSpec, Descriptor, DescriptorSpec, InvalidOutput, Paging,
+    PagingMode, RecordType, RecordTypeRegistry, ResultOutcome, RunReport, ValidResult,
+    FIRST_ERROR_CHARS_MAX, PANEL_ERROR_TEXT_MAX, RECORD_MAX_BYTES, RESULT_MAX_BYTES,
 };
 use combined::model::KindId;
 use combined::ports::{
@@ -122,6 +122,39 @@ fn pull_request() -> Value {
         "ref": reference(), "title": "T", "state": "Open", "author": "a",
         "url": "https://example.com/1", "head": "h", "base": "b", "updated_at": WHEN,
     })
+}
+
+fn details() -> [(&'static str, &'static str, Value); 2] {
+    [
+        ("combine/issue_detail@1", "issue", detail("issue", issue())),
+        (
+            "combine/pull_request_detail@1",
+            "pull_request",
+            detail("pull_request", pull_request()),
+        ),
+    ]
+}
+
+fn detail(field: &str, list: Value) -> Value {
+    json!({ (field): list, "body_markdown": "", "comments": [] })
+}
+
+fn comment(body_bytes: usize) -> Value {
+    json!({
+        "author": "dev", "created_at": "2026-01-01T00:00:00Z", "body_markdown": "c".repeat(body_bytes)
+    })
+}
+
+fn sized_detail(mut detail: Value, full_comments: usize, bytes: usize) -> Value {
+    let mut comments = vec![comment(16_384); full_comments];
+    comments.push(comment(0));
+    detail["body_markdown"] = json!("b".repeat(65_536));
+    detail["comments"] = json!(comments);
+    let remaining = bytes - detail.to_string().len();
+    assert!(remaining < 16_384);
+    detail["comments"][full_comments] = comment(remaining);
+    assert_eq!(detail.to_string().len(), bytes);
+    detail
 }
 
 fn check_record() -> Value {
@@ -306,6 +339,561 @@ fn a_valid_record_of_each_type_passes() {
     assert!(records(&series_descriptor("time"), vec![series_point()]).is_ok());
     let row = json!({"key": "k", "url": "https://example.com", "cells": {"t": "x", "n": 1}});
     assert!(records(&row_descriptor(), vec![row]).is_ok());
+    for (name, _, record) in details() {
+        assert_eq!(
+            records(&plain(name), vec![record.clone()]).unwrap().records,
+            [record]
+        );
+    }
+    assert!(records(&plain("combine/diff@1"), vec![diff("src/lib.rs")]).is_ok());
+}
+
+fn diff(path: &str) -> Value {
+    json!({
+        "path": path, "status": "Modified", "binary": false,
+        "additions": 0, "deletions": 0, "patch": "", "truncated": false
+    })
+}
+
+#[test]
+fn diff_count_is_independent_of_table_paging() {
+    let plain = plain("combine/diff@1");
+    let paged = Descriptor::of_kind(
+        RecordType::Diff,
+        Some(Paging {
+            mode: PagingMode::Append,
+            key: "/path".to_owned(),
+        }),
+        None,
+    );
+    for descriptor in [&plain, &paged] {
+        for count in [0, 1_000, 1_001] {
+            let mut envelope = json!({
+                "type": "combine/diff@1",
+                "records": (0..count).map(|n| diff(&format!("src/file-{n}"))).collect::<Vec<_>>(),
+            });
+            if descriptor.paging.is_some() {
+                envelope["page"] = json!({"next_cursor": "next", "truncated": false});
+            }
+            let result = check_value(descriptor, &envelope);
+            if count == 1_001 {
+                assert_eq!(
+                    result.err().map(|error| (error.index, error.pointer, error.summary)),
+                    Some((None, "/records".to_owned(), "the value at the pointer holds 1001 records; a diff result holds at most 1000".to_owned())),
+                );
+            } else {
+                assert_eq!(
+                    result.expect("diff result within the cap").records.len(),
+                    count
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_issue_detail_can_hold_a_100_kib_record() {
+    let record = sized_detail(detail("issue", issue()), 2, 102_400);
+    let valid = records(&plain("combine/issue_detail@1"), vec![record.clone()]).unwrap();
+    assert_eq!(valid.records, [record]);
+}
+
+#[test]
+fn each_detail_type_has_a_256_kib_compact_record_cap() {
+    for (name, _, record) in details() {
+        let descriptor = plain(name);
+        let mut record = sized_detail(record, 11, 262_144);
+        assert!(records(&descriptor, vec![record.clone()]).is_ok(), "{name}");
+        let body = record["comments"][11]["body_markdown"].as_str().unwrap();
+        assert!(body.len() < 16_384);
+        record["comments"][11]["body_markdown"] = json!(format!("{body}x"));
+        assert_eq!(record.to_string().len(), 262_145);
+        assert_eq!(
+            refusal(records(&descriptor, vec![record])),
+            InvalidOutput {
+                index: Some(0),
+                pointer: String::new(),
+                summary: "record 0 is 262145 bytes of JSON; a record holds at most 262144"
+                    .to_owned(),
+            },
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn detail_bodies_and_authors_use_encoded_string_lengths() {
+    let descriptor = plain("combine/issue_detail@1");
+    let original = with(detail("issue", issue()), "comments", json!([comment(0)]));
+    for (pointer, limit) in [
+        ("/body_markdown", 65_536),
+        ("/comments/0/body_markdown", 16_384),
+        ("/comments/0/author", 4_096),
+    ] {
+        // UTF-8 é, backslash, quote and newline count as 2, 2, 2 and 6 bytes.
+        let mut at_limit = format!("{}é\\\"\n", "é".repeat((limit - 12) / 2));
+        let mut record = original.clone();
+        *record.pointer_mut(pointer).unwrap() = json!(at_limit);
+        assert!(
+            records(&descriptor, vec![record.clone()]).is_ok(),
+            "{pointer}"
+        );
+        at_limit.push('x');
+        *record.pointer_mut(pointer).unwrap() = json!(at_limit);
+        let error = refusal(records(&descriptor, vec![record]));
+        assert_eq!((error.index, error.pointer.as_str()), (Some(0), pointer));
+        assert_eq!(
+            error.summary,
+            format!(
+                "record 0: the value at the pointer is {} bytes of JSON text; the limit is {limit}",
+                limit + 1
+            )
+        );
+    }
+}
+
+#[test]
+fn comments_have_a_count_cap_and_rfc3339_timestamps() {
+    let descriptor = plain("combine/issue_detail@1");
+    let mut record = with(
+        detail("issue", issue()),
+        "comments",
+        json!(vec![comment(0); 100]),
+    );
+    assert!(records(&descriptor, vec![record.clone()]).is_ok());
+    record["comments"].as_array_mut().unwrap().push(comment(0));
+    let error = refusal(records(&descriptor, vec![record.clone()]));
+    assert_eq!(error.pointer, "/comments");
+    assert_eq!(
+        error.summary,
+        "record 0: the value at the pointer holds 101 entries; the limit is 100"
+    );
+
+    let time = format!("2026-01-01T00:00:00.{}Z", "0".repeat(4_075));
+    assert_eq!(time.len(), 4_096);
+    record["comments"] = json!([comment(0)]);
+    record["comments"][0]["created_at"] = json!(time);
+    assert!(records(&descriptor, vec![record.clone()]).is_ok());
+    for (time, message) in [
+        (
+            format!("2026-01-01T00:00:00.{}Z", "0".repeat(4_076)),
+            "is 4097 bytes of JSON text; the limit is 4096",
+        ),
+        (
+            "2026-02-30T00:00:00Z".to_owned(),
+            "must be an RFC 3339 time",
+        ),
+    ] {
+        record["comments"][0]["created_at"] = json!(time);
+        let error = refusal(records(&descriptor, vec![record.clone()]));
+        assert_eq!(
+            (error.index, error.pointer.as_str()),
+            (Some(0), "/comments/0/created_at")
+        );
+        assert_eq!(
+            error.summary,
+            format!("record 0: the value at the pointer {message}")
+        );
+    }
+}
+
+#[test]
+fn detail_comments_total_is_a_safe_integer_greater_than_the_returned_count() {
+    for (name, field, mut record) in details() {
+        let descriptor = plain(name);
+        record["comments"] = json!([comment(0)]);
+        assert!(records(&descriptor, vec![record.clone()]).is_ok(), "{name}");
+        for (token, message) in [
+            ("2", None),
+            ("2.0", None),
+            ("2e0", None),
+            ("9007199254740991", None),
+            ("0", Some("must exceed the number of returned comments")),
+            ("1.0", Some("must exceed the number of returned comments")),
+            ("-1", Some("must be at least 0")),
+            ("1.5", Some("must be an integer")),
+            ("9007199254740992", Some("must be at most 9007199254740991")),
+            ("null", Some("must be an integer")),
+        ] {
+            let raw = format!(
+                r#"{{"type":"{name}","records":[{{{},"comments_total":{token}}}]}}"#,
+                record
+                    .to_string()
+                    .strip_prefix('{')
+                    .unwrap()
+                    .strip_suffix('}')
+                    .unwrap()
+            );
+            let result = check(&descriptor, &raw);
+            if let Some(message) = message {
+                let error = refusal(result);
+                assert_eq!(
+                    (error.index, error.pointer.as_str()),
+                    (Some(0), "/comments_total"),
+                    "{name} {token}"
+                );
+                assert_eq!(
+                    error.summary,
+                    format!("record 0: the value at the pointer {message}"),
+                    "{name} {token}"
+                );
+            } else {
+                assert!(result.is_ok(), "{name} {token}: {result:?}");
+            }
+        }
+
+        record["comments_total"] = json!(1.0);
+        record[field]["links"] = json!([{"rel": "relates", "label": "Where?"}]);
+        let error = refusal(records(&descriptor, vec![record]));
+        assert_eq!(error.pointer, format!("/{field}/links/0"));
+        assert_eq!(
+            error.summary,
+            "record 0: the value at the pointer needs ref or url"
+        );
+    }
+}
+
+#[test]
+fn detail_and_comment_objects_are_closed() {
+    for (name, field, mut record) in details() {
+        let descriptor = plain(name);
+        record["comments"] = json!([comment(0)]);
+        let absent = |at: &str, key: &str| {
+            let mut broken = record.clone();
+            broken
+                .pointer_mut(at)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            refusal(records(&descriptor, vec![broken]))
+        };
+        for (object, key) in [
+            ("".to_owned(), field),
+            ("".to_owned(), "body_markdown"),
+            ("".to_owned(), "comments"),
+            (format!("/{field}"), "updated_at"),
+            ("/comments/0".to_owned(), "author"),
+            ("/comments/0".to_owned(), "created_at"),
+            ("/comments/0".to_owned(), "body_markdown"),
+        ] {
+            let error = absent(&object, key);
+            assert_eq!(error.pointer, format!("{object}/{key}"));
+            assert_eq!(
+                error.summary,
+                "record 0: the value at the pointer is required"
+            );
+        }
+        for (pointer, value) in [("", json!(0)), ("/comments/0", Value::Null)] {
+            let mut extra = record.clone();
+            extra.pointer_mut(pointer).unwrap()["extra"] = value;
+            let error = refusal(records(&descriptor, vec![extra]));
+            assert_eq!(error.pointer, format!("{pointer}/extra"));
+        }
+        record["comments"][0]["author"] = json!("");
+        let error = refusal(records(&descriptor, vec![record]));
+        assert_eq!(error.pointer, "/comments/0/author");
+        assert!(error.summary.contains("the least is 1"));
+    }
+}
+
+#[test]
+fn a_detail_does_not_raise_the_embedded_list_record_cap() {
+    let url = "https://example.com/";
+    for (name, field, mut record) in details() {
+        let descriptor = plain(name);
+        let text_field = if field == "issue" {
+            "native_state"
+        } else {
+            "head"
+        };
+        record[field]["url"] = json!(format!("{url}{}", "u".repeat(4_096 - url.len())));
+        record[field][text_field] = json!("");
+        let pad = 8_192 - record[field].to_string().len();
+        assert!(pad < 4_096);
+        record[field][text_field] = json!("x".repeat(pad));
+        assert_eq!(record[field].to_string().len(), 8_192);
+        assert!(records(&descriptor, vec![record.clone()]).is_ok());
+        record[field][text_field] = json!("x".repeat(pad + 1));
+        let error = refusal(records(&descriptor, vec![record.clone()]));
+        assert_eq!(error.index, Some(0));
+        assert_eq!(error.pointer, format!("/{field}"));
+        assert_eq!(
+            error.summary,
+            "record 0 is 8193 bytes of JSON; a record holds at most 8192"
+        );
+
+        record["links"] = json!([{"rel": "relates", "label": "Where?"}]);
+        assert_eq!(
+            refusal(records(&descriptor, vec![record])).pointer,
+            "/links/0"
+        );
+    }
+}
+
+#[test]
+fn a_detail_checks_links_and_extensions_independently_on_both_objects() {
+    let linked = json!({"rel": "fixes", "label": "L", "type": "issue", "ref": ref_with("2"), "state": "Open"});
+    let bounded_ext = |pad| json!({"jira": "x".repeat(pad)});
+    let at_limit = 4_096 - bounded_ext(0).to_string().len();
+    let ext = bounded_ext(at_limit);
+    assert_eq!(ext.to_string().len(), 4_096);
+    let mut links = vec![json!({"rel": "fixes", "label": "", "url": "https://x"}); 31];
+    links.push(linked.clone());
+    for (name, field, mut record) in details() {
+        let plugin = with_plugin(name);
+        record["links"] = json!(links);
+        record["ext"] = ext.clone();
+        record[field]["links"] = json!(links);
+        record[field]["ext"] = ext.clone();
+        assert!(records(&plugin, vec![record.clone()]).is_ok(), "{name}");
+        for base in [String::new(), format!("/{field}")] {
+            for (property, replacement, suffix, message) in [
+                (
+                    "links",
+                    json!([{"rel": "fixes", "label": "L", "ref": ref_with("2")}]),
+                    "/links/0/type",
+                    "is required on a link with ref",
+                ),
+                (
+                    "links",
+                    json!([with(linked.clone(), "state", json!("Merged"))]),
+                    "/links/0/state",
+                    "must be a state of the link's type: Open, InProgress, Closed",
+                ),
+                (
+                    "links",
+                    json!(vec![linked.clone(); 33]),
+                    "/links",
+                    "holds 33 entries; the limit is 32",
+                ),
+                (
+                    "ext",
+                    json!({"other/~": {}}),
+                    "/ext/other~1~0",
+                    "isn't the producing plugin's key",
+                ),
+                (
+                    "ext",
+                    bounded_ext(at_limit + 1),
+                    "/ext",
+                    "is 4097 bytes of JSON; the limit is 4096",
+                ),
+            ] {
+                let mut broken = record.clone();
+                broken.pointer_mut(&base).unwrap()[property] = replacement;
+                let error = refusal(records(&plugin, vec![broken]));
+                assert_eq!(error.index, Some(0));
+                assert_eq!(error.pointer, format!("{base}{suffix}"), "{name}");
+                assert_eq!(
+                    error.summary,
+                    format!("record 0: the value at the pointer {message}")
+                );
+            }
+            let mut retired = record.clone();
+            retired.pointer_mut(&base).unwrap()["links"] =
+                json!([{"kind": "issue", "label": "L", "url": "https://example.com"}]);
+            assert!(refusal(records(&plugin, vec![retired]))
+                .pointer
+                .starts_with(&format!("{base}/links/0/")));
+        }
+        let no_plugin = plain(name);
+        let error = refusal(records(&no_plugin, vec![record.clone()]));
+        assert_eq!((error.index, error.pointer.as_str()), (Some(0), "/ext"));
+        record.as_object_mut().unwrap().remove("ext");
+        let error = refusal(records(&no_plugin, vec![record.clone()]));
+        assert_eq!(error.index, Some(0));
+        assert_eq!(error.pointer, format!("/{field}/ext"));
+        assert_eq!(
+            error.summary,
+            "record 0: the value at the pointer isn't allowed: no producing plugin is named"
+        );
+
+        // The unprefixed pointer fits; adding the list field must make it drop the last segment.
+        record[field]["ext"] = json!({"k".repeat(1_018): {}});
+        let error = refusal(records(&plugin, vec![record]));
+        assert_eq!(error.index, Some(0));
+        assert_eq!(error.pointer, format!("/{field}/ext"));
+        assert_eq!(
+            error.summary,
+            "record 0: the value at the pointer isn't the producing plugin's key"
+        );
+    }
+}
+
+#[test]
+fn detail_count_allows_empty_with_errors_only_as_a_loader_failure() {
+    let source_error = json!({"source": "detail", "code": "not_found", "message": "Missing"});
+    for (name, _, record) in details() {
+        let descriptor = plain(name);
+        let finish = |value: &Value| {
+            finish_run(
+                registry(),
+                &descriptor,
+                &run_of(LoaderOutput::Returned(value.to_string())),
+            )
+        };
+        for (count, items) in [(0, vec![]), (2, vec![record.clone(), record.clone()])] {
+            let raw = json!({"type": name, "records": items});
+            let expected = format!(
+                "the value at the pointer holds {count} records; a detail result holds exactly 1"
+            );
+            let error = refusal(check_value(&descriptor, &raw));
+            assert_eq!((error.index, error.pointer.as_str()), (None, "/records"));
+            assert_eq!(error.summary, expected);
+            let error = failure(finish(&raw));
+            assert_eq!(error.pointer.as_deref(), Some("/records"));
+            assert_eq!(error.summary, expected);
+        }
+        let raw = json!({"type": name, "records": [], "errors": [source_error.clone()]});
+        let RunReport::Valid(valid) = finish(&raw) else {
+            panic!("{name}: source errors must reach the loader's outcome policy");
+        };
+        assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
+        assert_eq!(valid.errors.as_slice(), std::slice::from_ref(&source_error));
+        assert_eq!(refusal(check_value(&descriptor, &raw)).pointer, "/records");
+        let raw = json!({"type": name, "records": [], "errors": [{"source": "detail", "code": "not_found"}]});
+        let error = failure(finish(&raw));
+        assert_eq!(error.index, None);
+        assert_eq!(error.pointer.as_deref(), Some("/errors/0/message"));
+        assert_eq!(error.summary, "the value at the pointer is required");
+
+        let raw = json!({"type": name, "records": [record], "errors": [source_error.clone()]});
+        let RunReport::Valid(valid) = finish(&raw) else {
+            panic!("{name}: a detail with source errors may be partial");
+        };
+        assert_eq!(valid.records.len(), 1);
+        assert_eq!(valid.outcome(), ResultOutcome::Partial);
+    }
+}
+
+#[test]
+fn a_diff_kind_requires_an_initial_page_and_keeps_patch_truncation_separate() {
+    let descriptor = Descriptor::of_kind(
+        RecordType::Diff,
+        Some(Paging {
+            mode: PagingMode::Append,
+            key: "/path".to_owned(),
+        }),
+        None,
+    );
+    let record = diff("src/lib.rs");
+    let bare = json!([record.clone()]);
+    assert!(refusal(check_value(&descriptor, &bare))
+        .summary
+        .contains("a bare array of records is allowed only without paging"));
+    let mut envelope = json!({"type": "combine/diff@1", "records": [record]});
+    assert_eq!(
+        refusal(check_value(&descriptor, &envelope)).pointer,
+        "/page"
+    );
+    for (patch_cut, page_cut) in [(true, false), (false, true)] {
+        envelope["records"][0]["truncated"] = json!(patch_cut);
+        envelope["page"] = json!({"next_cursor": "next", "truncated": page_cut});
+        let valid = check_value(&descriptor, &envelope).unwrap();
+        assert_eq!(valid.records[0]["truncated"], patch_cut);
+        assert_eq!(valid.page.unwrap()["truncated"], page_cut);
+    }
+    envelope["records"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("truncated");
+    let error = refusal(check_value(&descriptor, &envelope));
+    assert_eq!(
+        (error.index, error.pointer.as_str()),
+        (Some(0), "/truncated")
+    );
+    assert_eq!(
+        error.summary,
+        "record 0: the value at the pointer is required"
+    );
+    for value in [Value::Null, json!("true")] {
+        envelope["records"][0]["truncated"] = value;
+        let error = refusal(check_value(&descriptor, &envelope));
+        assert_eq!(
+            (error.index, error.pointer.as_str()),
+            (Some(0), "/truncated")
+        );
+        assert_eq!(
+            error.summary,
+            "record 0: the value at the pointer must be a boolean"
+        );
+    }
+}
+
+#[test]
+fn diff_fields_are_bounded_but_not_interpreted() {
+    let descriptor = plain("combine/diff@1");
+    for status in ["Added", "Modified", "Deleted", "Renamed", "Copied"] {
+        let mut record = with(diff("src/lib.rs"), "status", json!(status));
+        record["binary"] = json!(true);
+        record["additions"] = json!(9_007_199_254_740_991u64);
+        assert!(records(&descriptor, vec![record]).is_ok(), "{status}");
+    }
+    let base = diff("src/lib.rs");
+    for (field, invalid) in [
+        ("path", json!("")),
+        ("old_path", json!("x".repeat(4_097))),
+        ("old_path", Value::Null),
+        ("status", json!("Changed")),
+        ("binary", json!(0)),
+        ("additions", json!(9_007_199_254_740_992u64)),
+        ("deletions", json!(-1)),
+        ("deletions", json!(0.5)),
+        ("links", json!([])),
+        ("ext", json!({})),
+    ] {
+        let error = refusal(records(
+            &descriptor,
+            vec![with(base.clone(), field, invalid)],
+        ));
+        assert_eq!(error.index, Some(0));
+        assert_eq!(error.pointer, format!("/{field}"));
+    }
+    let mut at_limit = with(base, "patch", json!("p".repeat(196_608)));
+    at_limit["old_path"] = json!("x".repeat(4_096));
+    assert!(records(&descriptor, vec![at_limit.clone()]).is_ok());
+    at_limit["patch"] = json!("p".repeat(196_609));
+    assert!(at_limit.to_string().len() < 262_144);
+    let error = refusal(records(&descriptor, vec![at_limit]));
+    assert_eq!((error.index, error.pointer.as_str()), (Some(0), "/patch"));
+    assert_eq!(
+        error.summary,
+        "record 0: the value at the pointer is 196609 bytes of JSON text; the limit is 196608"
+    );
+}
+
+#[test]
+fn individually_valid_diffs_share_a_960_kib_raw_result_limit() {
+    let descriptor = plain("combine/diff@1");
+    let mut items: Vec<_> = (0..6).map(|n| diff(&format!("src/file-{n}"))).collect();
+    for record in &mut items[..5] {
+        record["patch"] = json!("x".repeat(160 * 1_024));
+    }
+    let mut envelope = json!({"type": "combine/diff@1", "records": items});
+    let pad = 983_040 - envelope.to_string().len();
+    envelope["records"][5]["patch"] = json!("p".repeat(pad));
+    for record in envelope["records"].as_array().unwrap() {
+        assert!(records(&descriptor, vec![record.clone()]).is_ok());
+    }
+    let raw = envelope.to_string();
+    assert_eq!(raw.len(), 983_040);
+    let valid = check(&descriptor, &raw).unwrap();
+    assert_eq!(valid.records, *envelope["records"].as_array().unwrap());
+
+    envelope["records"][5]["patch"] = json!("p".repeat(pad + 1));
+    assert!(records(&descriptor, vec![envelope["records"][5].clone()]).is_ok());
+    for too_big in [envelope.to_string(), format!("{raw} ")] {
+        assert_eq!(too_big.len(), 983_041);
+        assert_eq!(
+            refusal(check(&descriptor, &too_big)),
+            InvalidOutput {
+                index: None,
+                pointer: String::new(),
+                summary: "the result is 983041 bytes of JSON; the limit is 983040".to_owned(),
+            }
+        );
+    }
 }
 
 #[test]
@@ -1500,8 +2088,12 @@ fn own_result_limits_are_inclusive_and_measure_escaped_bytes() {
         own_report(&kind, format!("[{record_at_limit}]")),
         RunReport::Valid(_)
     ));
-    let too_big = format!("[{}]", record((RECORD_MAX_BYTES - record(0).len()) / 2 + 1));
-    assert!(failure(own_report(&kind, too_big)).summary.contains("8192"));
+    let too_big = format!("[{}]", record_at_limit.replacen("\"}", "x\"}", 1));
+    assert_eq!(too_big.len() - 2, 8_193);
+    assert_eq!(
+        failure(own_report(&kind, too_big)).summary,
+        "record 0 is 8193 bytes of JSON; a record holds at most 8192"
+    );
 
     let many = |n| Value::Array(vec![json!({}); n]).to_string();
     assert!(matches!(

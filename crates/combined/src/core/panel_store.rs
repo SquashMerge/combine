@@ -2962,6 +2962,23 @@ impl PanelStore {
         })
     }
 
+    /// The IDs of the space's panels whose folder is in `.workspace/panels/`: its persistent
+    /// panels that aren't removed, closed ones too, in ID order; the panel limit bounds them.
+    /// Empty for a space the store doesn't know.
+    pub fn workspace_panels(&self, space: &SpaceId) -> Vec<String> {
+        self.spaces
+            .get(space)
+            .map(|state| {
+                state
+                    .records
+                    .iter()
+                    .filter(|(_, rec)| rec.lifetime == Lifetime::Persistent && rec.live())
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The panel and its served source.
     pub fn get(&self, space: &SpaceId, id: &str) -> Result<(PanelView, &str), PanelApiError> {
         let state = self.spaces.get(space).ok_or(PanelApiError::UnknownSpace)?;
