@@ -6,9 +6,9 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev 108 (#230: paging on the wire and in the app):**
+**Changes from rev 109 (#230: paging on the wire and in the app):**
 
-- **Why.** P1 kept later pages in the daemon, but no client could ask for one or draw it.
+- **Why.** Rev 107's P1 kept later pages in the daemon, but no client could ask for one or draw it.
 - **Two new frames, protocol 20.** `request_page { request, space, panel, cursor }` asks for the page after the one a client last drew, and one correlated `page_requested` answers it: at once for a refusal, and at the first flush after the page run ends or is overtaken for the rest. Both join protocol 20 under Rule R; the version stays 20 and no `ErrorCode` is added (Version 20 messages, Paging).
 - **`later_pages`.** A plugin entry's `announcement` lists the target's kept later pages as `later_pages`, at most 64, oldest first, absent when empty. A later page is pulled with the unchanged `get_panel_result`, and an evicted page stays listed and answers `result_gone`.
 - **The client.** The app asks for the next page with Load more and merges a list by `paging.key`: a record whose key is already held replaces it in place, at its first position. The selection is kept by key across Load more and a refresh, and "Showing the first N records." counts the assembled records. A table's note says "Filters and sort apply to the loaded rows only." (Paging; Data panels in the app, Notices).
@@ -2228,7 +2228,8 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 - **Refresh in the client:** while a newer first page is announced but not yet drawn, the client keeps the assembled records it shows, with no Load more and the header's "loading newer…". When the new first page is drawn, the client drops its held pages and follows the new `later_pages`.
 - **Interval:** each interval's first page discards the loaded pages, kept from P1; keeping them across an interval or event refresh is a follow-up.
 - **The count:** "showing the first N" counts the assembled records after the merge removes duplicates. An empty first page that offers a next page shows Load more with "Showing the first 0 records.".
-- **Which panels page in the app (P2):** Load more and the merge cover kind panels drawn by their View. A panel that `produces` a record type, and a kind whose view is `{}`, draw the first page with the notes only, because the wire descriptor `{ record_type, columns, x_axis }` carries no paging (a follow-up). `paging: "infinite"` shows the same button until the `appear` sentinel arrives.- **Caching and staleness:** the cursor is part of the run's effective input, later pages are kept in the page cache, apart from the first page, and late pages are dropped by the generation rule (Loader runs, Later pages).
+- **Which panels page in the app (P2):** Load more and the merge cover kind panels drawn by their View. A panel that `produces` a record type, and a kind whose view is `{}`, draw the first page with the notes only, because the wire descriptor `{ record_type, columns, x_axis }` carries no paging (a follow-up). `paging: "infinite"` shows the same button until the `appear` sentinel arrives.
+- **Caching and staleness:** the cursor is part of the run's effective input, later pages are kept in the page cache, apart from the first page, and late pages are dropped by the generation rule (Loader runs, Later pages).
 - **Refresh:** a refresh reloads the first page and discards the rest; in the daemon, any first page that publishes discards the target's later pages.
 - **More than the source will return:** `truncated: true` says more records exist than the source can return. The panel shows "showing the first N" instead of offering more. The daemon offers no later page after a page with `truncated: true` or `next_cursor: null`, until the next first page.
 

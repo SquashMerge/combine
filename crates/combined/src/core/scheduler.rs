@@ -4542,6 +4542,7 @@ impl Scheduler {
             }
         }
         if !self.holds(&slot, ticket) || !self.runnable_target(&slot.key) {
+            // Defensive: every path that gets here has already ended the page run.
             self.drop_page_run(&slot);
             return false;
         }

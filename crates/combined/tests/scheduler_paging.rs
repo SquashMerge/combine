@@ -1291,7 +1291,7 @@ fn a_page_reply_dropped_after_it_was_held_does_not_leave_the_page_run_pending() 
     let _ = rig.page_ended();
 
     // The reply lands while the space's selection bindings are being rebuilt, so it is held;
-    // the approval is taken away before it is released, which drops it unfinished.
+    // the revoke fence then drops the target's pages and cancels the pending page.
     rig.sched.invalidate_selection(&rig.space);
     let completion = run.s2.validation.validate(
         RecordTypeRegistry::shipped().unwrap(),
