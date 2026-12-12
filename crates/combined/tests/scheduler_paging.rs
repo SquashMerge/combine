@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use combine_protocol::{HostId, TermId};
 use combined::core::{
     canonical_json, AppendTime, Audience, BuiltIn, BuiltInNote, ConnectionId, DependentCacheLimits,
-    EventBus, EventLimits, IdSource, NonNullSelectionValue, PageRefusal, PanelFolder, PanelRead,
-    PanelStore, PanelTiming, RecordTypeRegistry, RefreshRefusal, RunOrder, RunOutcome, RunTicket,
-    Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming,
+    EventBus, EventLimits, IdSource, NonNullSelectionValue, PageRefusal, PageRunState, PanelFolder,
+    PanelRead, PanelStore, PanelTiming, RecordTypeRegistry, RefreshRefusal, RunOrder, RunOutcome,
+    RunTicket, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming,
     SelectionOperation, SelectionReadRefusal, SelectionStore, PAGES_MAX, PANEL_FILE, QUEUE_MAX,
     RESULTS_MAX_BYTES,
 };
@@ -1106,4 +1106,479 @@ fn a_page_run_leaves_the_interval_due_on_schedule() {
     rig.finish_with(&two, &page_text(&["2"], None, false));
     let again = rig.take("ticking");
     assert_eq!(again.page, Some(PageContext { cursor: None }));
+}
+
+impl Rig {
+    fn page_run(&self, panel: &str, audience: Audience, generation: u64) -> PageRunState {
+        self.sched
+            .page_run(&self.space, panel, audience, generation)
+    }
+
+    /// Whether `take_page_ends` names the space, draining it.
+    fn page_ended(&mut self) -> bool {
+        self.sched.take_page_ends().contains(&self.space)
+    }
+
+    fn running(&self, panel: &str) -> (bool, Option<combined::core::LastGoodMark>) {
+        let run = self
+            .sched
+            .statuses(&self.space, self.at())
+            .into_iter()
+            .find(|status| status.panel == panel)
+            .unwrap()
+            .run
+            .unwrap();
+        (run.running, run.last_good.map(|good| good.mark))
+    }
+
+    fn announced_pages(&self, panel: &str) -> Vec<u64> {
+        self.sched.announcements(&self.space)[panel]
+            .result
+            .as_ref()
+            .unwrap()
+            .later_pages
+            .clone()
+    }
+}
+
+#[test]
+fn a_page_run_is_pending_until_it_publishes() {
+    let mut rig = Rig::paged("appends");
+    let generation = rig.request("appends", Audience::Shared, "c1").unwrap();
+    let one = rig.take("appends");
+    assert_eq!(one.generation, generation);
+    assert_eq!(
+        rig.page_run("appends", Audience::Shared, generation),
+        PageRunState::Pending
+    );
+    rig.finish_with(&one, &page_text(&["3"], None, false));
+    let id = rig.kept("appends", Audience::Shared)[0].1;
+    assert_eq!(
+        rig.page_run("appends", Audience::Shared, generation),
+        PageRunState::Published(id)
+    );
+}
+
+#[test]
+fn a_page_run_that_fails_reads_failed_with_its_code_and_message() {
+    let mut rig = Rig::paged("appends");
+    let generation = rig.request("appends", Audience::Shared, "c1").unwrap();
+    let one = rig.take("appends");
+    rig.finish_with(&one, &page_text(&["7", "7"], Some("c2"), false));
+    let last = rig
+        .sched
+        .last_page_run(&rig.space, "appends", Audience::Shared)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        rig.page_run("appends", Audience::Shared, generation),
+        PageRunState::Failed {
+            code: last.code.clone().unwrap(),
+            message: last.message.clone().unwrap_or_default(),
+        }
+    );
+    assert_eq!(last.code.as_deref(), Some("invalid_output"));
+}
+
+#[test]
+fn a_page_run_a_refresh_overtakes_reads_superseded() {
+    let mut rig = Rig::paged("appends");
+    let queued = rig.request("appends", Audience::Shared, "c1").unwrap();
+    assert_eq!(
+        rig.page_run("appends", Audience::Shared, queued),
+        PageRunState::Pending
+    );
+    let _ = rig.page_ended();
+    rig.refresh("appends");
+    assert!(rig.page_ended(), "the cancelled page is a page end");
+    assert_eq!(
+        rig.page_run("appends", Audience::Shared, queued),
+        PageRunState::Superseded
+    );
+    let rerun = rig.take("appends");
+    let late = rig.take("appends");
+    rig.finish_with(&late, &page_text(&["9"], None, false));
+    assert_eq!(
+        rig.page_run("appends", Audience::Shared, queued),
+        PageRunState::Superseded
+    );
+    rig.finish_with(&rerun, &page_text(&["1"], Some("d1"), false));
+}
+
+#[test]
+fn a_page_run_whose_pages_were_dropped_reads_superseded() {
+    let mut rig = Rig::paged("appends");
+    let generation = rig.request("appends", Audience::Shared, "c1").unwrap();
+    let one = rig.take("appends");
+    let _ = rig.page_ended();
+    rig.revoke();
+    assert!(rig.page_ended(), "dropping a pending page is a page end");
+    assert_eq!(
+        rig.page_run("appends", Audience::Shared, generation),
+        PageRunState::Superseded
+    );
+    rig.finish_with(&one, &page_text(&["3"], None, false));
+    assert_eq!(
+        rig.page_run("appends", Audience::Shared, generation),
+        PageRunState::Superseded
+    );
+    assert_eq!(
+        rig.page_run("missing", Audience::Shared, generation),
+        PageRunState::Superseded
+    );
+}
+
+#[test]
+fn a_published_page_still_reads_published_after_another_connections_run_failed() {
+    let mut rig = Rig::paged("appends");
+    let (one, two) = (
+        Audience::Client(ConnectionId(1)),
+        Audience::Client(ConnectionId(2)),
+    );
+    let first = rig.request("appends", one, "c1").unwrap();
+    let run = rig.take("appends");
+    rig.finish_with(&run, &page_text(&["3"], Some("c2"), false));
+    let kept = rig.kept("appends", Audience::Shared)[0].1;
+    let second = rig.request("appends", two, "c2").unwrap();
+    let run = rig.take("appends");
+    rig.finish_with(&run, &page_text(&["7", "7"], Some("c3"), false));
+    assert_eq!(
+        rig.page_run("appends", one, first),
+        PageRunState::Published(kept)
+    );
+    assert!(matches!(
+        rig.page_run("appends", two, second),
+        PageRunState::Failed { .. }
+    ));
+}
+
+#[test]
+fn a_snapshots_older_page_reads_superseded_once_a_later_one_publishes() {
+    let mut rig = Rig::paged("snapshots");
+    let first = rig.request("snapshots", Audience::Shared, "c1").unwrap();
+    let run = rig.take("snapshots");
+    rig.finish_with(&run, &page_text(&["3"], Some("c2"), false));
+    let kept = rig.kept("snapshots", Audience::Shared)[0].1;
+    assert_eq!(
+        rig.page_run("snapshots", Audience::Shared, first),
+        PageRunState::Published(kept)
+    );
+    let second = rig.request("snapshots", Audience::Shared, "c2").unwrap();
+    let run = rig.take("snapshots");
+    rig.finish_with(&run, &page_text(&["4"], None, false));
+    assert_eq!(
+        rig.page_run("snapshots", Audience::Shared, first),
+        PageRunState::Superseded
+    );
+    assert!(matches!(
+        rig.page_run("snapshots", Audience::Shared, second),
+        PageRunState::Published(_)
+    ));
+}
+
+#[test]
+fn a_page_reply_dropped_after_it_was_held_does_not_leave_the_page_run_pending() {
+    let mut rig = Rig::placed(&["follows"]);
+    let client = Audience::Client(ConnectionId(1));
+    let first = rig.take("follows");
+    rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    let generation = rig.request("follows", client, "c1").unwrap();
+    let run = rig.take("follows");
+    assert_eq!(
+        rig.page_run("follows", client, generation),
+        PageRunState::Pending
+    );
+    let _ = rig.page_ended();
+
+    // The reply lands while the space's selection bindings are being rebuilt, so it is held;
+    // the approval is taken away before it is released, which drops it unfinished.
+    rig.sched.invalidate_selection(&rig.space);
+    let completion = run.s2.validation.validate(
+        RecordTypeRegistry::shipped().unwrap(),
+        &LoaderRun {
+            output: LoaderOutput::Returned(page_text(&["2"], None, false)),
+            trace: Trace::default(),
+            finished_ms: WALL,
+            stream: None,
+        },
+    );
+    rig.sched.apply_run_with_events(
+        run.ticket,
+        completion,
+        rig.at(),
+        Scheduler::publication_context(&mut rig.bus, WALL, &mut || {
+            rig.epoch += 1;
+            Some(rig.epoch)
+        }),
+    );
+    assert_eq!(
+        rig.page_run("follows", client, generation),
+        PageRunState::Pending,
+        "a held reply has not ended the run"
+    );
+    rig.revoke();
+    assert!(rig.page_ended(), "a dropped page reply is a page end");
+    assert_eq!(
+        rig.page_run("follows", client, generation),
+        PageRunState::Superseded
+    );
+    assert!(rig.kept("follows", client).is_empty());
+    rig.approve_all();
+    assert_eq!(
+        rig.page_run("follows", client, generation),
+        PageRunState::Superseded
+    );
+}
+
+#[test]
+fn every_page_end_names_the_space() {
+    let mut rig = Rig::paged("appends");
+    let _ = rig.page_ended();
+
+    let run = rig.page("appends", "c1");
+    assert!(!rig.page_ended(), "a run in flight has not ended");
+    rig.finish_with(&run, &page_text(&["7", "7"], Some("c2"), false));
+    assert!(rig.page_ended(), "a failed page run");
+
+    let run = rig.page("appends", "c1");
+    rig.finish_with(&run, &page_text(&["3"], Some("c2"), false));
+    assert!(rig.page_ended(), "a published page run");
+
+    rig.request("appends", Audience::Shared, "c2").unwrap();
+    assert!(!rig.page_ended());
+    rig.refresh("appends");
+    assert!(rig.page_ended(), "a page cancelled by a refresh");
+
+    let cancelled = rig.take("appends");
+    let rerun = rig.take("appends");
+    rig.finish_with(&cancelled, &page_text(&["9"], None, false));
+    rig.finish_with(&rerun, &page_text(&["1"], Some("d1"), false));
+    let _ = rig.page_ended();
+    assert!(rig.sched.take_page_ends().is_empty(), "the set is drained");
+}
+
+#[test]
+fn a_page_the_cache_cannot_keep_is_a_page_end() {
+    let rig = Rig::with_limits(DependentCacheLimits {
+        max_bytes: 16 * 1024,
+        max_entries: 2,
+    });
+    let mut rig = Rig::placed_in(rig, &["snapshots"]);
+    let first = rig.take("snapshots");
+    rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    let _ = rig.page_ended();
+    let generation = rig.request("snapshots", Audience::Shared, "c1").unwrap();
+    let big = rig.take("snapshots");
+    let ids: Vec<String> = (0..100).map(|i| format!("r{i}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    rig.finish_with(&big, &page_text(&ids, Some("c2"), false));
+    assert!(rig.page_ended());
+    assert_eq!(
+        rig.page_run("snapshots", Audience::Shared, generation),
+        PageRunState::Failed {
+            code: "result_unavailable".to_owned(),
+            message: "the scheduled result could not be retained and published".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn a_published_page_changes_the_announcement_and_is_listed() {
+    let mut rig = Rig::paged("appends");
+    let first = rig.good("appends");
+    assert!(rig.sched.announcements(&rig.space)["appends"]
+        .result
+        .as_ref()
+        .unwrap()
+        .later_pages
+        .is_empty());
+    let _ = rig.sched.take_wire_changes();
+    let run = rig.page("appends", "c1");
+    assert!(!rig.sched.take_wire_changes().contains(&rig.space));
+    rig.finish_with(&run, &page_text(&["3"], Some("c2"), false));
+    assert!(rig.sched.take_wire_changes().contains(&rig.space));
+    let ids: Vec<u64> = rig
+        .kept("appends", Audience::Shared)
+        .iter()
+        .map(|(_, id)| *id)
+        .collect();
+    assert_eq!(rig.announced_pages("appends"), ids);
+    let announced = rig.sched.announcements(&rig.space)["appends"]
+        .result
+        .clone()
+        .unwrap();
+    assert_eq!(announced.result_id, first);
+    assert_eq!(
+        announced.generation,
+        rig.sched
+            .last_good(&rig.space, "appends")
+            .unwrap()
+            .generation
+    );
+    assert_eq!(announced.target_generation, Some(announced.generation));
+
+    let run = rig.page("appends", "c2");
+    rig.finish_with(&run, &page_text(&["4"], None, false));
+    let ids: Vec<u64> = rig
+        .kept("appends", Audience::Shared)
+        .iter()
+        .map(|(_, id)| *id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(rig.announced_pages("appends"), ids);
+
+    let _ = rig.sched.take_wire_changes();
+    rig.refresh("appends");
+    let rerun = rig.take("appends");
+    rig.finish_with(&rerun, &page_text(&["1"], Some("d1"), false));
+    assert!(rig.sched.take_wire_changes().contains(&rig.space));
+    assert!(rig.announced_pages("appends").is_empty());
+}
+
+#[test]
+fn dropping_kept_pages_changes_the_announcement_at_once() {
+    let mut rig = Rig::paged("appends");
+    let run = rig.page("appends", "c1");
+    rig.finish_with(&run, &page_text(&["3"], None, false));
+    assert_eq!(rig.announced_pages("appends").len(), 1);
+    let _ = rig.sched.take_wire_changes();
+    rig.revoke();
+    assert!(rig.sched.take_wire_changes().contains(&rig.space));
+    rig.approve_all();
+    assert!(rig
+        .sched
+        .announcements(&rig.space)
+        .get("appends")
+        .and_then(|announced| announced.result.as_ref())
+        .is_none_or(|result| result.later_pages.is_empty()));
+}
+
+#[test]
+fn a_clients_announcement_lists_only_its_own_pages() {
+    let mut rig = Rig::placed(&["follows"]);
+    let client = Audience::Client(ConnectionId(1));
+    let first = rig.take("follows");
+    rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    rig.request("follows", client, "c1").unwrap();
+    let run = rig.take("follows");
+    rig.finish_with(&run, &page_text(&["2"], None, false));
+    let kept: Vec<u64> = rig
+        .kept("follows", client)
+        .iter()
+        .map(|(_, id)| *id)
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let listed = |rig: &Rig, connection: u64| {
+        rig.sched
+            .client_announcements(&rig.space, ConnectionId(connection), rig.at())["follows"]
+            .result
+            .as_ref()
+            .map(|result| result.later_pages.clone())
+    };
+    assert_eq!(listed(&rig, 1), Some(kept));
+    assert_ne!(
+        listed(&rig, 2),
+        Some(
+            rig.kept("follows", client)
+                .iter()
+                .map(|(_, id)| *id)
+                .collect()
+        )
+    );
+}
+
+#[test]
+fn a_kept_page_is_readable_until_it_is_evicted_or_discarded() {
+    let mut rig = Rig::paged("appends");
+    let run = rig.page("appends", "c1");
+    rig.finish_with(&run, &page_text(&["3"], Some("c2"), false));
+    let id = rig.kept("appends", Audience::Shared)[0].1;
+    let read = |rig: &Rig, id: u64| {
+        rig.sched
+            .kept_page(&rig.space, "appends", Audience::Shared, id)
+            .map(|good| good.result_id)
+    };
+    assert_eq!(read(&rig, id), Some(id));
+    assert_eq!(read(&rig, id + 1000), None);
+    assert_eq!(
+        rig.sched
+            .kept_page(&rig.space, "appends", Audience::Client(ConnectionId(1)), id)
+            .map(|good| good.result_id),
+        Some(id),
+        "an independent panel's connection reads its shared target"
+    );
+
+    rig.refresh("appends");
+    let rerun = rig.take("appends");
+    rig.finish_with(&rerun, &page_text(&["1"], Some("d1"), false));
+    assert_eq!(read(&rig, id), None, "a discarded page");
+
+    let rig = Rig::with_limits(DependentCacheLimits {
+        max_bytes: 16 * 1024,
+        max_entries: 1,
+    });
+    let mut rig = Rig::placed_in(rig, &["appends"]);
+    let first = rig.take("appends");
+    rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    let run = rig.page("appends", "c1");
+    rig.finish_with(&run, &page_text(&["2"], Some("c2"), false));
+    let old = rig.kept("appends", Audience::Shared)[0].1;
+    let run = rig.page("appends", "c2");
+    rig.finish_with(&run, &page_text(&["3"], None, false));
+    let kept = rig.kept("appends", Audience::Shared);
+    assert_eq!(kept.len(), 2, "an evicted page stays listed");
+    assert_eq!(read(&rig, old), None, "an evicted page");
+    assert_eq!(read(&rig, kept[1].1), Some(kept[1].1));
+}
+
+#[test]
+fn a_page_run_leaves_the_last_good_result_current() {
+    let mut rig = Rig::paged("appends");
+    assert_eq!(
+        rig.running("appends").1,
+        Some(combined::core::LastGoodMark::Current)
+    );
+    let run = rig.page("appends", "c1");
+    let (running, mark) = rig.running("appends");
+    assert!(running);
+    assert_eq!(mark, Some(combined::core::LastGoodMark::Current));
+    assert_eq!(
+        rig.sched.announcements(&rig.space)["appends"]
+            .result
+            .as_ref()
+            .map(|result| (result.stale, result.failed)),
+        Some((false, false))
+    );
+    rig.finish_with(&run, &page_text(&["3"], None, false));
+
+    let mut rig = Rig::placed(&["follows"]);
+    let client = Audience::Client(ConnectionId(1));
+    let first = rig.take("follows");
+    rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    rig.request("follows", client, "c1").unwrap();
+    let run = rig.take("follows");
+    let combined::core::ClientView::Eligible { status, .. } =
+        rig.sched
+            .client_view(&rig.space, "follows", ConnectionId(1), rig.at())
+    else {
+        panic!("the client's target is eligible");
+    };
+    assert!(status.running);
+    assert_eq!(
+        status.last_good.map(|good| good.mark),
+        Some(combined::core::LastGoodMark::Current)
+    );
+    let announced = rig
+        .sched
+        .client_announcements(&rig.space, ConnectionId(1), rig.at())["follows"]
+        .result
+        .clone()
+        .unwrap();
+    assert!(!announced.stale);
+    rig.finish_with(&run, &page_text(&["2"], None, false));
+}
+
+#[test]
+fn the_later_page_limits_agree() {
+    assert_eq!(PAGES_MAX, combine_protocol::LATER_PAGES_MAX);
 }

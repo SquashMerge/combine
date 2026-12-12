@@ -58,6 +58,7 @@ macro_rules! with_commands {
             panels::create_and_place,
             panels::save_setting,
             panels::set_selection,
+            panels::request_page,
             panels::report_render,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
@@ -155,7 +156,9 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use combine_protocol::{ClientMessage, ErrorCode, GetKind, HostId, LayoutSnapshot, RequestId};
+    use combine_protocol::{
+        ClientMessage, ErrorCode, GetKind, HostId, LayoutSnapshot, RequestId, RequestPage,
+    };
     use combined::testing::ShortTempDir;
     use serde_json::{json, Value};
     use tauri::ipc::{CallbackFn, InvokeBody};
@@ -356,6 +359,68 @@ mod tests {
             "a retired native registration cannot enqueue"
         );
         assert!(rx.try_recv().is_err());
+        app.state::<HostsService>().stop();
+    }
+
+    #[test]
+    fn request_page_invoke_queues_a_panel_request() {
+        let contract = ipc_contract();
+        let invoke = &contract["requestPageInvoke"];
+        let args = &invoke["args"];
+        let host = HostId(args["hostId"].as_str().expect("host ID").to_string());
+        let data = ShortTempDir::new();
+        let deps = ServiceDeps::system(
+            Arc::new(Ignore),
+            Arc::new(Ignore),
+            Arc::new(TauriTerminalSink::default()),
+        );
+        let service = HostsService::start(data.path(), deps, Arc::new(Ignore));
+        let outbound = service.outbound();
+        let (tx, rx) = mpsc::channel();
+        let _registration = outbound.register(&host, tx);
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .expect("a mock app");
+        app.manage(service);
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("a mock window");
+        let response = get_ipc_response(
+            &window,
+            InvokeRequest {
+                cmd: contract["commands"]["requestPage"]
+                    .as_str()
+                    .expect("command name")
+                    .to_string(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: "tauri://localhost".parse().expect("a URL"),
+                body: InvokeBody::Json(args.clone()),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("request_page is queued")
+        .deserialize::<Value>()
+        .expect("JSON ack");
+
+        assert_eq!(response, invoke["ack"]);
+        assert_eq!(response, json!("1"));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(30))
+                .expect("a queued message"),
+            Outgoing::Message(ClientMessage::RequestPage(RequestPage {
+                request: RequestId(1),
+                space: "/work".to_string(),
+                panel: "issues".to_string(),
+                cursor: "c2".to_string(),
+            }))
+        );
+        assert_eq!(
+            outbound.kind_of(&host, RequestId(1)),
+            Some(RequestKind::Panel)
+        );
         app.state::<HostsService>().stop();
     }
 }

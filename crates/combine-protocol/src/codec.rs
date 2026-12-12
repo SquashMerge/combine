@@ -8,16 +8,16 @@ use crate::client::{
     validate_selection_key, Ack, ApprovePanel, Attach, AutomaticReply, ClientMessage, ClosePanel,
     CreateAndPlace, Detach, EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetKind,
     GetPanel, GetPanelResult, Hello, ImageData, Input, ListTemplates, McpOpen, MutateLayout,
-    PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, Resize,
-    Resume, SaveSetting, SendPrompt, SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout,
-    WatchLayout, WatchTerminals,
+    PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, RequestPage,
+    Resize, Resume, SaveSetting, SendPrompt, SetDisplay, SetSelection, SpawnTerminal,
+    UnwatchLayout, WatchLayout, WatchTerminals,
 };
 use crate::daemon::{
     Attached, Closed, DaemonMessage, Data, ErrorMessage, ExecutionManifest, Facts, Gap,
-    ImagePasted, Kind, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed,
-    PanelCreated, PanelPinned, PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent,
-    Resized, Resumed, Resynced, SelectionCleared, SelectionSet, SettingSaved, Spawned, Started,
-    SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    ImagePasted, Kind, Layout, Lost, McpOpened, Ownership, PageRequested, Panel, PanelApproved,
+    PanelClosed, PanelCreated, PanelPinned, PanelReopened, PanelResult, PanelResultAppend, Panels,
+    PromptSent, Resized, Resumed, Resynced, SelectionCleared, SelectionSet, SettingSaved, Spawned,
+    Started, SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
@@ -244,6 +244,7 @@ impl sealed::Sealed for ClientMessage {
                     "create_and_place" => Self::CreateAndPlace(parse::<CreateAndPlace>(text)?),
                     "save_setting" => Self::SaveSetting(parse::<SaveSetting>(text)?),
                     "set_selection" => Self::SetSelection(SetSelection::decode(text)?),
+                    "request_page" => Self::RequestPage(RequestPage::decode(text)?),
                     "report_render" => Self::ReportRender(parse::<ReportRender>(text)?),
                     "close_panel" => Self::ClosePanel(parse::<ClosePanel>(text)?),
                     "pin_panel" => Self::PinPanel(parse::<PinPanel>(text)?),
@@ -338,6 +339,7 @@ impl sealed::Sealed for DaemonMessage {
                     "setting_saved" => Self::SettingSaved(parse::<SettingSaved>(text)?),
                     "selection_set" => Self::SelectionSet(SelectionSet::decode(text)?),
                     "selection_cleared" => Self::SelectionCleared(SelectionCleared::decode(text)?),
+                    "page_requested" => Self::PageRequested(PageRequested::decode(text)?),
                     "space_plugins" => Self::SpacePlugins(parse::<SpacePlugins>(text)?),
                     "panel_closed" => Self::PanelClosed(parse::<PanelClosed>(text)?),
                     "panel_pinned" => Self::PanelPinned(parse::<PanelPinned>(text)?),
@@ -387,6 +389,7 @@ impl sealed::Sealed for DaemonMessage {
             Self::Panels(m) => check_selection_empty(m).map_err(invalid_shape)?,
             Self::SelectionSet(m) => validate_selection_key(&m.key).map_err(invalid_shape)?,
             Self::SelectionCleared(m) => validate_selection_key(&m.key).map_err(invalid_shape)?,
+            Self::PageRequested(m) => m.validate().map_err(invalid_shape)?,
             _ => {}
         }
         to_json(self)

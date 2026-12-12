@@ -59,7 +59,7 @@ use combine_protocol::{KindDefinition, PanelKind, PanelState};
 
 mod paging;
 
-pub use paging::{KeptPage, PageRefusal, PAGES_MAX};
+pub use paging::{KeptPage, PageRefusal, PageRunState, PAGES_MAX};
 use paging::{PendingPage, TargetPages};
 
 /// How many loader runs SPEC.md lets a host run at once.
@@ -612,6 +612,8 @@ pub struct AnnouncedResult {
     pub stale: bool,
     pub target_generation: Option<u64>,
     pub fresh_publication: bool,
+    /// The IDs of the target's kept later pages, oldest first. Evicted pages stay listed.
+    pub later_pages: Vec<u64>,
 }
 
 /// What a plugin panel's `panels` entry says of the panel, as the scheduler computes it. It shows
@@ -1008,6 +1010,15 @@ struct TargetState {
 }
 
 impl TargetState {
+    /// The IDs of the later pages the target keeps under its current input, oldest first.
+    fn later_page_ids(&self) -> Vec<u64> {
+        self.pages
+            .kept(self.effective_input.as_ref())
+            .iter()
+            .map(|entry| entry.result_id)
+            .collect()
+    }
+
     fn live_page(&self) -> Option<&PendingPage> {
         self.pages
             .live(self.generation, self.effective_input.as_ref())
@@ -1283,6 +1294,9 @@ pub struct Scheduler {
     announced: BTreeMap<SpaceId, BTreeMap<String, PanelAnnouncement>>,
     /// The spaces whose announcements changed since `take_wire_changes`.
     wire_changed: BTreeSet<SpaceId>,
+    /// The spaces where a page run ended, or a pending page was dropped, since the last call to
+    /// [`Scheduler::take_page_ends`].
+    page_ends: BTreeSet<SpaceId>,
     /// The spaces whose plugin listing may have changed since `take_listing_changes`.
     listing_changed: BTreeSet<SpaceId>,
     /// The spaces nothing uses now: no terminal is listed in them, no client watches them, no
@@ -1611,6 +1625,7 @@ impl Scheduler {
             projections: BTreeSet::new(),
             announced: BTreeMap::new(),
             wire_changed: BTreeSet::new(),
+            page_ends: BTreeSet::new(),
             listing_changed: BTreeSet::new(),
             inactive: BTreeSet::new(),
             selection: SelectionScheduling {
@@ -1889,12 +1904,16 @@ impl Scheduler {
 
     fn fence_target(&mut self, key: &TargetKey) {
         self.unqueue(key);
+        let mut ended = false;
         if let Some(target) = self.target_mut(key) {
             target.running = None;
             target.fresh_result = None;
             target.due = None;
             target.trigger = None;
-            target.pages.cancel_pending();
+            ended = target.pages.cancel_pending();
+        }
+        if ended {
+            self.page_ends.insert(key.panel.0.clone());
         }
     }
 
@@ -2863,6 +2882,7 @@ impl Scheduler {
                 (same, target.pages)
             })
             .unwrap_or_default();
+        let pending = pages.has_pending();
         let dropped = if same {
             pages.cancel_pending();
             Vec::new()
@@ -2878,6 +2898,9 @@ impl Scheduler {
             ..TargetState::default()
         });
         self.selection.pages.remove(space, panel, &dropped);
+        if pending {
+            self.page_ends.insert(space.clone());
+        }
         self.request_target(
             TargetKey {
                 panel: key,
@@ -3509,7 +3532,7 @@ impl Scheduler {
                         } else {
                             LastGoodMark::Current
                         };
-                        announced.result = Some(announced_good(
+                        let mut result = announced_good(
                             &good.value,
                             mark,
                             Some(status.generation),
@@ -3518,7 +3541,10 @@ impl Scheduler {
                                     && target.fresh_result == Some(good.result_id)
                                     && good.value.generation == target.generation
                             }),
-                        ));
+                        );
+                        result.later_pages =
+                            target.map(TargetState::later_page_ids).unwrap_or_default();
+                        announced.result = Some(result);
                     }
                 }
                 _ => {}
@@ -3584,6 +3610,12 @@ impl Scheduler {
     /// The spaces whose announcements changed since the last call.
     pub fn take_wire_changes(&mut self) -> Vec<SpaceId> {
         std::mem::take(&mut self.wire_changed).into_iter().collect()
+    }
+
+    /// The spaces where a page run ended with any outcome, or where a pending page was dropped
+    /// before it ran, since the last call. A page ask in one of them may have its answer.
+    pub fn take_page_ends(&mut self) -> Vec<SpaceId> {
+        std::mem::take(&mut self.page_ends).into_iter().collect()
     }
 
     /// The panel's last good result, if it is the one with `result_id`.
@@ -4014,7 +4046,7 @@ impl Scheduler {
         };
         target.ever_admitted = true;
         target.generation = generation;
-        target.pages.cancel_pending();
+        let page_ended = target.pages.cancel_pending();
         target.fresh_result = None;
         target.due = None;
         let automatic = cause == Cause::Automatic;
@@ -4024,6 +4056,9 @@ impl Scheduler {
             automatic
         };
         if waiting == Some(level) && !was_deferred {
+            if page_ended {
+                self.page_ends.insert(key.panel.0.clone());
+            }
             self.reuse_for_view(key);
             self.note_target(key);
             return true;
@@ -4031,6 +4066,9 @@ impl Scheduler {
         target.queued = Some(level);
         target.deferred = None;
         target.stamp = stamp;
+        if page_ended {
+            self.page_ends.insert(key.panel.0.clone());
+        }
         match waiting {
             Some(_) if was_deferred => {
                 self.deferred.remove(&old);
@@ -4293,9 +4331,7 @@ impl Scheduler {
         let Some(target) = panel.target_mut(key.audience) else {
             return;
         };
-        if page_run.is_none() {
-            target.pages.cancel_pending();
-        }
+        let page_dropped = page_run.is_none() && target.pages.cancel_pending();
         let trigger = if page_run.is_some() {
             None
         } else {
@@ -4376,6 +4412,9 @@ impl Scheduler {
                 self.since_initial = self.since_initial.saturating_add(1);
                 self.jumps_since_interval = self.jumps_since_interval.saturating_add(1);
             }
+        }
+        if page_dropped {
+            self.page_ends.insert(key.panel.0.clone());
         }
         self.cursors[priority.index()] = Some(key.panel.0);
         self.effects.push(SchedulerEffect::Run(order));
@@ -4503,6 +4542,7 @@ impl Scheduler {
             }
         }
         if !self.holds(&slot, ticket) || !self.runnable_target(&slot.key) {
+            self.drop_page_run(&slot);
             return false;
         }
         match reply {
@@ -4526,6 +4566,25 @@ impl Scheduler {
             }
         }
         true
+    }
+
+    /// A page run's reply was dropped, so nothing will finish it: its pending page ends, which
+    /// wakes the page ask waiting on it. A newer page the target has since admitted stays.
+    fn drop_page_run(&mut self, slot: &RunSlot) {
+        if slot.page.is_none() {
+            return;
+        }
+        if let Some(target) = self.target_mut(&slot.key) {
+            if target
+                .pages
+                .pending
+                .as_ref()
+                .is_some_and(|page| page.generation == slot.generation)
+            {
+                target.pages.cancel_pending();
+            }
+        }
+        self.page_ends.insert(slot.key.panel.0.clone());
     }
 
     fn finish_validated(
@@ -4565,6 +4624,7 @@ impl Scheduler {
             if let Some(target) = self.target_mut(&slot.key) {
                 target.pages.finish(last);
             }
+            self.page_ends.insert(slot.key.panel.0.clone());
             self.note_target(&slot.key);
             return;
         }
@@ -5179,7 +5239,7 @@ fn run_status(
             || target.last.as_ref().is_some_and(|last| {
                 last.outcome == RunOutcome::Failed && last.generation >= good.generation
             });
-        let stale = !target.idle()
+        let stale = (!target.idle() && target.live_page().is_none())
             || projecting
             || (target.effective_input.is_some()
                 && target.incarnation.is_some()
@@ -5283,7 +5343,7 @@ fn announcement_of(id: &str, panel: &PanelSched, fill: Option<&Kind>) -> PanelAn
         None => None,
     };
     let result = panel.last_good.as_ref().map(|good| {
-        announced_good(
+        let mut announced = announced_good(
             good,
             if eval.is_some_and(is_kind_missing)
                 || failed_last.is_some_and(|last| last.generation >= good.generation)
@@ -5295,7 +5355,9 @@ fn announcement_of(id: &str, panel: &PanelSched, fill: Option<&Kind>) -> PanelAn
             Some(panel.shared.generation),
             panel.shared.fresh_result == Some(good.result_id)
                 && panel.shared.generation == good.generation,
-        )
+        );
+        announced.later_pages = panel.shared.later_page_ids();
+        announced
     });
     PanelAnnouncement {
         panel: id.to_owned(),
@@ -5339,6 +5401,7 @@ fn announced_good(
         stale: mark == LastGoodMark::Stale,
         target_generation,
         fresh_publication,
+        later_pages: Vec::new(),
     }
 }
 

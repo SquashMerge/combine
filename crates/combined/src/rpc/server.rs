@@ -17,9 +17,10 @@ use std::time::Duration;
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EndTerminal,
     ErrorCode, ErrorMessage, GetExecutionManifest, GetKind, GetPanel, GetPanelResult, HostId,
-    JsonRpcMessage, Kind, KindDefinition, Layout, Mcp, McpOpen, McpOpened, PanelApproved,
-    PanelClosed, PanelReopened, PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson,
-    RemoveTerminal, RenderStatus, Renderer, ReopenPanel, ReportRender, RequestId, SpacePlugins,
+    JsonRpcMessage, Kind, KindDefinition, Layout, Mcp, McpOpen, McpOpened, PageRefusalCode,
+    PageRequested, PageRequestedOutcome, PanelApproved, PanelClosed, PanelReopened,
+    PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus,
+    Renderer, ReopenPanel, ReportRender, RequestId, RequestPage, SpacePlugins,
     SubscriptionDelivery, TermId, WireMessage,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
@@ -44,20 +45,20 @@ use crate::core::{
     ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
     panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer, render,
     resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn, ActionEffect,
-    ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, AutomaticClear, BuiltIn,
-    BuiltInNote, ClearReason, ClientRender, ConnectionId, CreateLanding, DeleteFailure,
+    ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience, AutomaticClear,
+    BuiltIn, BuiltInNote, ClearReason, ClientRender, ConnectionId, CreateLanding, DeleteFailure,
     DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal, EventBus, EventDelivery,
     EventStreams, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
-    ManifestRefusal, MutateError, NonNullSelectionValue, PanelApiError, PanelCreate, PanelEffect,
-    PanelEvent, PanelList, PanelStore, PanelView, PendingAppends, PluginPanelStatus, ProjectOrder,
-    ProjectionInput, RecordType, RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded,
-    RenderStatuses, ResultOutcome, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome,
-    RunReport, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
-    SelectionOperation, SelectionOutcome, SelectionRefusal, SelectionStore, SendTicket,
-    SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal,
-    SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList,
-    UserApproval, ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE,
-    MANIFEST_STILL_READING, PANELS_DIR,
+    ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState, PanelApiError,
+    PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends,
+    PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry,
+    RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome, RunDescriptor,
+    RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler,
+    SchedulerEffect, SelectedEvent, SelectionOperation, SelectionOutcome, SelectionReadRefusal,
+    SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
+    StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
+    TerminalActions, TerminalList, TopicList, UserApproval, ValidatedScheduledCompletion,
+    WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
 };
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
@@ -102,6 +103,8 @@ const APPROVALS_MAX: usize = 4;
 const SETTING_SAVES_MAX: usize = 4;
 /// How many `send_prompt` requests a connection may have running.
 const PROMPT_REQUESTS_MAX: usize = 4;
+/// The `request_page` requests a connection may have admitted and not answered.
+const PAGE_REQUESTS_MAX: usize = 4;
 
 /// Why the server stopped.
 #[derive(Debug)]
@@ -134,6 +137,15 @@ impl fmt::Display for ServeError {
 
 impl std::error::Error for ServeError {}
 
+/// An admitted `request_page` whose page run has not ended.
+struct PageAsk {
+    request: RequestId,
+    space: SpaceId,
+    panel: String,
+    /// The page run's generation. It never leaves the server.
+    generation: u64,
+}
+
 struct ConnState {
     writer: mpsc::Sender<WriterCmd>,
     socket: StdUnixStream,
@@ -159,6 +171,11 @@ struct ConnState {
     /// Panel control replies, in the order they arose.
     panel_out: VecDeque<PanelOut>,
     selection_out: VecDeque<DaemonMessage>,
+    /// The `request_page` requests admitted and not answered, at most [`PAGE_REQUESTS_MAX`].
+    page_asks: Vec<PageAsk>,
+    /// A page run in a space of one of `page_asks` ended, or something announced there changed,
+    /// since the last flush, so an ask may be answerable.
+    page_asks_due: bool,
     /// The `get_panel_result` requests not answered yet. A flush answers the oldest one, after
     /// the connection's terminal output, once the writer has written the answer before it.
     /// With `results_unwritten`, at most [`RESULT_REQUESTS_MAX`].
@@ -1671,6 +1688,8 @@ impl Server {
                 terminal_out: VecDeque::new(),
                 panel_out: VecDeque::new(),
                 selection_out: VecDeque::new(),
+                page_asks: Vec::new(),
+                page_asks_due: false,
                 result_out: VecDeque::new(),
                 results_unwritten,
                 stream_appends: BTreeMap::new(),
@@ -1755,6 +1774,7 @@ impl Server {
                     ClientMessage::GetPanelResult(get) => self.get_panel_result(conn, get),
                     ClientMessage::GetKind(get) => self.get_kind(conn, get),
                     ClientMessage::SetSelection(set) => self.set_selection(conn, set),
+                    ClientMessage::RequestPage(page) => self.request_page(conn, page),
                     ClientMessage::GetExecutionManifest(get) => {
                         self.get_execution_manifest(conn, get)
                     }
@@ -1859,6 +1879,8 @@ impl Server {
                 state.terminal_out.clear();
                 state.panel_out.clear();
                 state.selection_out.clear();
+                state.page_asks.clear();
+                state.page_asks_due = false;
                 state.result_out.clear();
                 state.approvals = 0;
                 state.plugins_stale = false;
@@ -2298,6 +2320,79 @@ impl Server {
         });
     }
 
+    /// Queues a `request_page`: refused at once when it can't start a page run, else admitted
+    /// and answered by the first flush after the run ends or is overtaken.
+    fn request_page(&mut self, conn: ConnectionId, request: RequestPage) {
+        let RequestPage {
+            request,
+            space,
+            panel,
+            cursor,
+        } = request;
+        let Some(state) = self.conns.get(&conn) else {
+            return;
+        };
+        let refuse = |server: &mut Server, code, message: String| {
+            let error = ErrorMessage {
+                code,
+                message,
+                request: Some(request),
+                attachment: None,
+            };
+            server.queue_panel_out(conn, PanelOut::Error(error));
+        };
+        if state.page_asks.len() >= PAGE_REQUESTS_MAX {
+            let message =
+                format!("too many page requests in flight; the limit is {PAGE_REQUESTS_MAX}");
+            return refuse(self, ErrorCode::InvalidRequest, message);
+        }
+        if let Some(why) = panel_folder_refusal(&panel) {
+            let message = format!("the panel ID isn't valid: {why}");
+            return refuse(self, ErrorCode::InvalidRequest, message);
+        }
+        let space = SpaceId(space);
+        if !self.terminals.space_listed(&space) {
+            let message = "the host lists no such space".to_owned();
+            return refuse(self, ErrorCode::UnknownSpace, message);
+        }
+        let no_result = || format!("the panel {panel} has no loader result; get_panel fetches it");
+        if let Err((code, message)) =
+            plugin_target(&self.panels, &self.layouts, conn, &space, &panel, no_result)
+        {
+            return refuse(self, code, message);
+        }
+        self.sync_scheduler_space(&space);
+        let audience = Audience::Client(conn);
+        match self
+            .scheduler
+            .request_page(&space, &panel, audience, &cursor, self.clock.now())
+        {
+            Ok(refreshed) => {
+                if let Some(state) = self.conns.get_mut(&conn) {
+                    state.page_asks.push(PageAsk {
+                        request,
+                        space,
+                        panel,
+                        generation: refreshed.generation,
+                    });
+                }
+            }
+            Err(refusal) => {
+                let answer = page_refusal_answer(request, &space, &panel, &refusal);
+                self.queue_panel_out(conn, PanelOut::Answer(answer));
+            }
+        }
+    }
+
+    /// Marks every connection holding a page ask in `space` as owing a look at its asks.
+    fn mark_page_asks(&mut self, space: &SpaceId) {
+        for state in self.conns.values_mut() {
+            if state.page_asks.iter().any(|ask| &ask.space == space) {
+                state.page_asks_due = true;
+            }
+        }
+    }
+
     fn get_kind(&mut self, conn: ConnectionId, get: GetKind) {
         let Some(state) = self.conns.get(&conn) else {
             return;
@@ -2735,6 +2830,7 @@ impl Server {
                 || !state.terminal_out.is_empty()
                 || !state.panel_out.is_empty()
                 || !state.selection_out.is_empty()
+                || state.page_asks_due
                 || !state.result_out.is_empty()
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || (state.plugins_stale && state.watch_unanswered.is_none())
@@ -3251,6 +3347,10 @@ impl Server {
         // client is shown, never a clock.
         for space in self.scheduler.take_wire_changes() {
             self.mark_panel_watchers(&space);
+            self.mark_page_asks(&space);
+        }
+        for space in self.scheduler.take_page_ends() {
+            self.mark_page_asks(&space);
         }
         for space in self.scheduler.take_listing_changes() {
             self.mark_plugin_watchers(&space);
@@ -4346,6 +4446,37 @@ impl Server {
                     PanelOut::Answer(message) => message,
                 });
             }
+            state.page_asks_due = false;
+            let scheduler = &self.scheduler;
+            state.page_asks.retain(|ask| {
+                let answer = match scheduler.page_run(
+                    &ask.space,
+                    &ask.panel,
+                    Audience::Client(conn),
+                    ask.generation,
+                ) {
+                    PageRunState::Pending => return true,
+                    PageRunState::Published(result_id) => {
+                        PageRequestedOutcome::Published { result_id }
+                    }
+                    PageRunState::Failed { code, message } => PageRequestedOutcome::Failed {
+                        code: if is_failed_code(&code) {
+                            code
+                        } else {
+                            "failed".to_owned()
+                        },
+                        message,
+                    },
+                    PageRunState::Superseded => PageRequestedOutcome::Superseded,
+                };
+                batch.push(DaemonMessage::PageRequested(PageRequested {
+                    request: ask.request,
+                    space: ask.space.0.clone(),
+                    panel: ask.panel.clone(),
+                    outcome: answer,
+                }));
+                false
+            });
             batch.extend(state.mcp_out.drain(..));
             push_event_streams(
                 &mut self.event_streams,
@@ -4505,6 +4636,92 @@ fn kind_reply(request: RequestId, hash: String, definition: KindDefinition) -> D
     }
 }
 
+/// Whether a failed page run's code may go on the wire: `[a-z][a-z0-9_]{0,63}`.
+fn is_failed_code(code: &str) -> bool {
+    code.len() <= 64
+        && code.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// What a refused `request_page` is answered with. The refusals a client can act on are the
+/// semantic `page_requested` ones; a panel the request can't name or a daemon fault is an
+/// `error`.
+fn page_refusal_answer(
+    request: RequestId,
+    space: &SpaceId,
+    panel: &str,
+    refusal: &PageRefusal,
+) -> DaemonMessage {
+    let error = |code, message: String| {
+        DaemonMessage::Error(ErrorMessage {
+            code,
+            message,
+            request: Some(request),
+            attachment: None,
+        })
+    };
+    let refused = |code, message: String| {
+        DaemonMessage::PageRequested(PageRequested {
+            request,
+            space: space.0.clone(),
+            panel: panel.to_owned(),
+            outcome: PageRequestedOutcome::Refused { code, message },
+        })
+    };
+    let not_runnable = |message: String| refused(PageRefusalCode::NotRunnable, message);
+    match refusal {
+        PageRefusal::NotPaged => refused(
+            PageRefusalCode::NotPaged,
+            format!("the panel {panel} doesn't page"),
+        ),
+        PageRefusal::NotOffered => refused(
+            PageRefusalCode::NotOffered,
+            "the cursor isn't the panel's next page; the list has changed since it was shown"
+                .to_owned(),
+        ),
+        PageRefusal::Busy => refused(
+            PageRefusalCode::Busy,
+            "the panel is running; load more when it finishes".to_owned(),
+        ),
+        PageRefusal::Full => refused(
+            PageRefusalCode::Full,
+            format!("the panel already keeps {PAGES_MAX} later pages; refresh it to start again"),
+        ),
+        PageRefusal::Evaluation(RefreshRefusal::Pending) => not_runnable(
+            "the space's settings and plugin lockfile are still being read; try again".to_owned(),
+        ),
+        PageRefusal::Evaluation(RefreshRefusal::Untrusted) => {
+            not_runnable(format!("the panel {panel} isn't approved"))
+        }
+        PageRefusal::Evaluation(
+            RefreshRefusal::PluginUnavailable(message) | RefreshRefusal::InvalidParams(message),
+        ) => not_runnable(message.clone()),
+        PageRefusal::Evaluation(RefreshRefusal::FollowedInputRequired) => not_runnable(format!(
+            "the panel {panel} follows a selection this connection doesn't hold"
+        )),
+        PageRefusal::Evaluation(RefreshRefusal::Api(_)) => error(
+            ErrorCode::UnknownPanel,
+            format!("the space has no panel {panel}"),
+        ),
+        PageRefusal::Evaluation(RefreshRefusal::NotPluginPanel) => error(
+            ErrorCode::InvalidRequest,
+            format!("the panel {panel} has no loader result; get_panel fetches it"),
+        ),
+        PageRefusal::Input(SelectionReadRefusal::NotReady) => {
+            not_runnable("the space's selection bindings are still loading; try again".to_owned())
+        }
+        PageRefusal::Input(_) => not_runnable(format!(
+            "the panel {panel} has no current result for this connection"
+        )),
+        PageRefusal::Exhausted => error(
+            ErrorCode::Internal,
+            "the daemon has run out of run generations".to_owned(),
+        ),
+    }
+}
+
 /// The answer to a `get_panel_result`, read from the scheduler at the flush.
 fn result_answer(
     world: PanelReadWorld<'_>,
@@ -4545,6 +4762,15 @@ fn result_answer(
     }
     if let Err((code, message)) = plugin_target(panels, layouts, conn, &space, &panel, no_result) {
         return refused(code, message);
+    }
+    if let Some(good) = scheduler.kept_page(&space, &panel, Audience::Client(conn), result_id) {
+        return match panel_result(request, &space, &panel, good, None) {
+            Ok(result) => DaemonMessage::PanelResult(result),
+            Err(detail) => refused(
+                ErrorCode::Internal,
+                format!("the result of panel {panel} can't be sent: {detail}"),
+            ),
+        };
     }
     let dependent = scheduler.is_dependent(&space, &panel);
     if dependent {
@@ -4805,6 +5031,200 @@ fn layout_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn refusal_answer(refusal: PageRefusal) -> DaemonMessage {
+        page_refusal_answer(
+            RequestId(31),
+            &SpaceId("/work".to_owned()),
+            "issues",
+            &refusal,
+        )
+    }
+
+    fn refused(code: PageRefusalCode, message: &str) -> DaemonMessage {
+        DaemonMessage::PageRequested(PageRequested {
+            request: RequestId(31),
+            space: "/work".to_owned(),
+            panel: "issues".to_owned(),
+            outcome: PageRequestedOutcome::Refused {
+                code,
+                message: message.to_owned(),
+            },
+        })
+    }
+
+    fn errored(code: ErrorCode, message: &str) -> DaemonMessage {
+        DaemonMessage::Error(ErrorMessage {
+            code,
+            message: message.to_owned(),
+            request: Some(RequestId(31)),
+            attachment: None,
+        })
+    }
+
+    #[test]
+    fn a_panel_that_does_not_page_is_refused_not_paged() {
+        assert_eq!(
+            refusal_answer(PageRefusal::NotPaged),
+            refused(PageRefusalCode::NotPaged, "the panel issues doesn't page")
+        );
+    }
+
+    #[test]
+    fn a_cursor_that_is_not_offered_is_refused_not_offered() {
+        assert_eq!(
+            refusal_answer(PageRefusal::NotOffered),
+            refused(
+                PageRefusalCode::NotOffered,
+                "the cursor isn't the panel's next page; the list has changed since it was shown"
+            )
+        );
+    }
+
+    #[test]
+    fn a_running_panel_is_refused_busy() {
+        assert_eq!(
+            refusal_answer(PageRefusal::Busy),
+            refused(
+                PageRefusalCode::Busy,
+                "the panel is running; load more when it finishes"
+            )
+        );
+    }
+
+    #[test]
+    fn a_full_panel_is_refused_full() {
+        assert_eq!(
+            refusal_answer(PageRefusal::Full),
+            refused(
+                PageRefusalCode::Full,
+                "the panel already keeps 64 later pages; refresh it to start again"
+            )
+        );
+    }
+
+    #[test]
+    fn a_pending_evaluation_is_refused_not_runnable() {
+        assert_eq!(
+            refusal_answer(PageRefusal::Evaluation(RefreshRefusal::Pending)),
+            refused(
+                PageRefusalCode::NotRunnable,
+                "the space's settings and plugin lockfile are still being read; try again"
+            )
+        );
+    }
+
+    #[test]
+    fn an_unapproved_panel_is_refused_not_runnable() {
+        assert_eq!(
+            refusal_answer(PageRefusal::Evaluation(RefreshRefusal::Untrusted)),
+            refused(
+                PageRefusalCode::NotRunnable,
+                "the panel issues isn't approved"
+            )
+        );
+    }
+
+    #[test]
+    fn an_unavailable_plugin_or_invalid_params_are_refused_with_their_message() {
+        for refusal in [
+            RefreshRefusal::PluginUnavailable("the plugin gh isn't installed".to_owned()),
+            RefreshRefusal::InvalidParams("the parameter state isn't valid".to_owned()),
+        ] {
+            let message = match &refusal {
+                RefreshRefusal::PluginUnavailable(message)
+                | RefreshRefusal::InvalidParams(message) => message.clone(),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                refusal_answer(PageRefusal::Evaluation(refusal)),
+                refused(PageRefusalCode::NotRunnable, &message)
+            );
+        }
+    }
+
+    #[test]
+    fn a_followed_input_this_connection_lacks_is_refused_not_runnable() {
+        assert_eq!(
+            refusal_answer(PageRefusal::Evaluation(
+                RefreshRefusal::FollowedInputRequired
+            )),
+            refused(
+                PageRefusalCode::NotRunnable,
+                "the panel issues follows a selection this connection doesn't hold"
+            )
+        );
+    }
+
+    #[test]
+    fn an_unknown_panel_is_an_unknown_panel_error() {
+        assert_eq!(
+            refusal_answer(PageRefusal::Evaluation(RefreshRefusal::Api(
+                PanelApiError::UnknownPanel {
+                    id: "issues".to_owned()
+                }
+            ))),
+            errored(ErrorCode::UnknownPanel, "the space has no panel issues")
+        );
+    }
+
+    #[test]
+    fn a_panel_with_no_loader_is_an_invalid_request_error() {
+        assert_eq!(
+            refusal_answer(PageRefusal::Evaluation(RefreshRefusal::NotPluginPanel)),
+            errored(
+                ErrorCode::InvalidRequest,
+                "the panel issues has no loader result; get_panel fetches it"
+            )
+        );
+    }
+
+    #[test]
+    fn selection_bindings_still_loading_are_refused_not_runnable() {
+        assert_eq!(
+            refusal_answer(PageRefusal::Input(SelectionReadRefusal::NotReady)),
+            refused(
+                PageRefusalCode::NotRunnable,
+                "the space's selection bindings are still loading; try again"
+            )
+        );
+    }
+
+    #[test]
+    fn any_other_input_refusal_is_refused_not_runnable_with_no_current_result() {
+        for refusal in [
+            SelectionReadRefusal::InvalidInput,
+            SelectionReadRefusal::Gone,
+        ] {
+            assert_eq!(
+                refusal_answer(PageRefusal::Input(refusal)),
+                refused(
+                    PageRefusalCode::NotRunnable,
+                    "the panel issues has no current result for this connection"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn run_generations_running_out_is_an_internal_error() {
+        assert_eq!(
+            refusal_answer(PageRefusal::Exhausted),
+            errored(
+                ErrorCode::Internal,
+                "the daemon has run out of run generations"
+            )
+        );
+    }
+
+    #[test]
+    fn only_lowercase_identifiers_go_out_as_a_failed_pages_code() {
+        assert!(is_failed_code("loader_failed"));
+        assert!(is_failed_code(&"a".repeat(64)));
+        for code in ["", "Loader", "1a", "a-b", "a b", &"a".repeat(65)] {
+            assert!(!is_failed_code(code), "{code}");
+        }
+    }
 
     #[cfg(feature = "test-support")]
     thread_local! {
