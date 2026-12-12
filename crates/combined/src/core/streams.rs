@@ -1070,6 +1070,7 @@ impl Streams {
                     key: key.clone(),
                     batch,
                     request: LoaderRequest {
+                        page: None,
                         source: entry.inputs.source.to_string(),
                         params: entry.inputs.params.to_string(),
                         selection: None,

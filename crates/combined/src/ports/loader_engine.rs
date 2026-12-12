@@ -119,6 +119,13 @@ pub struct LoaderEvents {
     pub through: Option<EventCursor>,
 }
 
+/// `ctx.page` of a `load` run whose panel or descriptor declares paging; `cursor` is null for the
+/// first page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageContext {
+    pub cursor: Option<String>,
+}
+
 /// One loader run to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaderRequest {
@@ -128,6 +135,8 @@ pub struct LoaderRequest {
     /// Scheduled loads expose this snapshot as `ctx.state` and `ctx.selection`.
     /// Standalone and `onLines` runs have no selection context.
     pub selection: Option<SelectionContext>,
+    /// `None` leaves `ctx.page` absent, so reading it throws; `onLines` runs ignore it.
+    pub page: Option<PageContext>,
     /// The CLI source labels the run may call: `None` filters nothing, `Some` answers every
     /// other label as not approved, before the sources hear of it.
     pub allowed_cli: Option<Vec<String>>,
