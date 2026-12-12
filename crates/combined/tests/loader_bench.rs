@@ -153,6 +153,7 @@ struct Input {
 impl Input {
     fn request(&self) -> LoaderRequest {
         LoaderRequest {
+            page: None,
             source: self.source.to_owned(),
             params: json!({ "n": self.records, "pad": self.pad }).to_string(),
             selection: None,

@@ -49,7 +49,7 @@ fn an_unreadable_project_is_an_error_and_arms_once_readable() {
     let _restore = Restore(folder.clone());
     let space = SpaceId(folder.to_str().unwrap().to_string());
     let (tx, _rx) = mpsc::unbounded_channel();
-    let watcher = SpaceWatcher::new(tx).unwrap();
+    let watcher = SpaceWatcher::events_only(tx).unwrap();
 
     for mode in [0o000, 0o400] {
         chmod(&folder, mode);
@@ -106,7 +106,7 @@ fn space_in(scratch: &ShortTempDir, name: &str, workspace: bool) -> SpaceId {
 fn warm_up_fsevents(scratch: &ShortTempDir) {
     let space = space_in(scratch, "warm-up", true);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let watcher = SpaceWatcher::new(tx).unwrap();
+    let watcher = SpaceWatcher::events_only(tx).unwrap();
     watcher.watch(&space).unwrap();
     let deadline = Instant::now() + BOUND;
     let mut round = 0;

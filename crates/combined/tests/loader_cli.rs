@@ -93,6 +93,7 @@ fn engine_with(limits: LoaderLimits, sources: &Arc<Scripted>) -> QuickJsLoaderEn
 /// The loader `export default async function load(ctx) { <body> }`.
 fn request(body: &str) -> LoaderRequest {
     LoaderRequest {
+        page: None,
         source: format!("export default async function load(ctx) {{ {body} }}"),
         params: "{}".to_owned(),
         selection: None,
@@ -458,6 +459,7 @@ try {{
 
 fn request_allowing(body: &str, labels: &[&str]) -> LoaderRequest {
     LoaderRequest {
+        page: None,
         allowed_cli: Some(labels.iter().map(|label| (*label).to_owned()).collect()),
         events: combined::ports::LoaderEvents::default(),
         may_stream: false,

@@ -1,8 +1,9 @@
-//! Loader output: the envelope, Combine's six record types and their registry, the descriptor,
+//! Loader output: the envelope, Combine's record types and their registry, the descriptor,
 //! and the checks the daemon runs on every result (SPEC.md, Loader output). Pure: no I/O; the
 //! schemas are Combine's own files, compiled in.
 
 mod descriptor;
+mod paging;
 mod registry;
 mod result;
 mod schema;
@@ -12,6 +13,7 @@ pub use descriptor::{
     descriptor_canonical, descriptor_hash, Column, ColumnSpec, ColumnType, Descriptor,
     DescriptorRefusal, DescriptorSpec, Paging, PagingMode, RunDescriptor, XAxis,
 };
+pub use paging::{paging_of, ResultPage};
 pub use registry::{
     RecordType, RecordTypeRegistry, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES,
 };

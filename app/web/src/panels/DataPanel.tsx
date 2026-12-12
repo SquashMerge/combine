@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import { type PanelEntry, type PanelResultContent, type ResultAnnouncement, PanelRequestError } from '../model/panels';
@@ -22,6 +22,7 @@ import {
   initialState,
 } from './dataPanelMachine';
 import { PENDING_COPY, dataView } from './dataPanelView';
+import { laterPagesOf, pagesOf } from './laterPages';
 import { useNow } from './useNow';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
 import { INERT_OPEN_URL } from './ViewPanel';
@@ -284,6 +285,43 @@ function DataPanelInstance({
           );
           return;
         }
+        case 'fetchPage': {
+          const registration = nativeRef.current;
+          port.fetchResult(hostId, space, panelId, effect.resultId, false).then(
+            (fetched) => {
+              if (nativeRef.current !== registration) return;
+              if (fetched.space !== space || fetched.panel !== panelId) {
+                dispatch({
+                  kind: 'pageFetchFailed', token: effect.token, code: null,
+                  message: 'The result reply did not match the requested panel.',
+                });
+              } else {
+                dispatch({ kind: 'pageFetched', token: effect.token, content: fetched });
+              }
+            },
+            (cause: unknown) => dispatch({
+              kind: 'pageFetchFailed',
+              token: effect.token,
+              code: cause instanceof PanelRequestError ? cause.code : null,
+              message: cause instanceof Error ? cause.message : String(cause),
+            }),
+          );
+          return;
+        }
+        case 'requestPage': {
+          const registration = nativeRef.current;
+          port.requestPage(hostId, space, panelId, effect.cursor).then(
+            (outcome) => {
+              if (nativeRef.current === registration) dispatch({ kind: 'pageRequested', token: effect.token, outcome });
+            },
+            (cause: unknown) => dispatch({
+              kind: 'pageRequestFailed',
+              token: effect.token,
+              message: cause instanceof Error ? cause.message : String(cause),
+            }),
+          );
+          return;
+        }
         case 'fetchKind':
           port.fetchKind(hostId, effect.hash).then(
             (definition) => dispatch({ kind: 'kindFetched', token: effect.token, hash: effect.hash, definition }),
@@ -369,6 +407,8 @@ function DataPanelInstance({
     }
   }, []);
 
+  const loadMore = useCallback(() => dispatch({ kind: 'loadMore' }), [dispatch]);
+
   const prepared = useCallback((token: number, outcome: PreparedView) => {
     dispatch({ kind: 'prepared', token, outcome });
   }, [dispatch]);
@@ -434,8 +474,16 @@ function DataPanelInstance({
     onShownRevision?.(shownRevision);
   }, [onShownRevision, shownRevision]);
 
-  const view = dataView(state, entry, panelId, nowMs);
   const drawn = state.plugin.drawn;
+  const listed = state.plugin.listed?.summary.plugin?.announcement ?? null;
+  const statePages = state.plugin.pages;
+  const pages = useMemo(
+    () => laterPagesOf({
+      drawn, announcement: listed, pages: pagesOf({ pages: statePages }), session: state.session, connected: state.connected,
+    }),
+    [drawn, listed, statePages, state.session, state.connected],
+  );
+  const view = dataView(state, entry, panelId, nowMs, pages);
   const shown = drawn?.view;
   let viewActions: KindViewActions | undefined;
   if (drawn !== null && shown != null && view.content) {
@@ -553,6 +601,9 @@ function DataPanelInstance({
           openUrlPort={openUrlPort ?? INERT_OPEN_URL}
           onPrepared={prepared}
           actions={draw === shown ? viewActions : undefined}
+          records={draw === shown ? pages?.records : undefined}
+          paging={draw === shown && pages?.control != null && (view.state === 'current' || view.state === 'stale')
+            ? { state: pages.control, onLoadMore: loadMore } : undefined}
         />
       ))}
       <div

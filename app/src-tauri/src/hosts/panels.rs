@@ -2,9 +2,9 @@
 
 use super::outbound::PendingSelection;
 use combine_protocol::{
-    ErrorCode, ExecutionManifest, Kind, Panel, PanelApproved, PanelClosed, PanelCreated,
-    PanelPinned, PanelReopened, PanelResult, RequestId, SelectionCleared, SelectionSetOutcome,
-    SettingSaved,
+    ErrorCode, ExecutionManifest, Kind, PageRequested, Panel, PanelApproved, PanelClosed,
+    PanelCreated, PanelPinned, PanelReopened, PanelResult, RequestId, SelectionCleared,
+    SelectionSetOutcome, SettingSaved,
 };
 
 /// Ordered, registration-scoped panel traffic, independent of the currently watched space.
@@ -49,6 +49,8 @@ pub enum PanelReply {
     Created(PanelCreated),
     /// The daemon saved a space setting.
     SettingSaved(SettingSaved),
+    /// The daemon answered a `request_page`: refused, or how the page run ended.
+    PageRequested(PageRequested),
     /// The daemon refused a panel request. `message` is trimmed external text.
     Error {
         request: RequestId,

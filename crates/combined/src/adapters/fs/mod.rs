@@ -1,10 +1,12 @@
 //! The filesystem adapter: the daemon's data directory, its identity and ID files, the start-up
 //! config, the git probe, project folder checks, the on-disk file store and its watcher, and the
-//! scratch panel store, the host settings, and host trust (trust.json watch and plugin store).
+//! scratch panel store, the host settings, and host trust (trust.json watch and plugin store),
+//! whose two watches share one file watch loop.
 
 pub mod config;
 pub mod data_dir;
 pub mod file_store;
+mod file_watch;
 pub mod git_probe;
 pub mod host_id;
 pub mod host_trust;

@@ -335,3 +335,50 @@ fn the_directory_watch_reloads_changed_mcp_without_writing() {
     }));
     assert_only_settings(&rig, next.as_bytes());
 }
+
+// #320: under heavy file activity elsewhere on the host, `fseventsd` delivers the watch's events
+// minutes late, so a revoke written by `combine approvals` went unseen until the 30 s re-read.
+// The watch here never reports anything; only the identity check can see the edits in time.
+
+#[test]
+fn a_rename_over_the_file_the_watch_never_reports_is_read_well_before_the_30_s_reread() {
+    let rig = Rig::new();
+    fs::write(&rig.path, TWO).unwrap();
+    let watch = FsSettingsWatch::start_without_events(rig.path.clone(), rig.log());
+    assert_eq!(labels(&watch.current()), ["one", "two"]);
+    let next = rig.path.with_file_name(".settings.json.next");
+    fs::write(&next, ONE).unwrap();
+    fs::rename(&next, &rig.path).unwrap();
+    assert!(
+        wait_until(BOUND, || labels(&watch.current()) == ["one"]),
+        "the rename over the file was never read"
+    );
+}
+
+#[test]
+fn an_edit_in_place_of_the_same_size_the_watch_never_reports_is_read() {
+    const OTHER: &str = r#"{"version":1,"cli":[{"label":"two","program":"/bin/date"}]}"#;
+    assert_eq!(OTHER.len(), ONE.len());
+    let rig = Rig::new();
+    fs::write(&rig.path, ONE).unwrap();
+    let watch = FsSettingsWatch::start_without_events(rig.path.clone(), rig.log());
+    assert_eq!(labels(&watch.current()), ["one"]);
+    fs::write(&rig.path, OTHER).unwrap();
+    assert!(
+        wait_until(BOUND, || labels(&watch.current()) == ["two"]),
+        "the edit in place was never read"
+    );
+}
+
+#[test]
+fn a_removal_the_watch_never_reports_empties_the_allowlist() {
+    let rig = Rig::new();
+    fs::write(&rig.path, ONE).unwrap();
+    let watch = FsSettingsWatch::start_without_events(rig.path.clone(), rig.log());
+    assert_eq!(watch.current().state, SettingsState::Loaded);
+    fs::remove_file(&rig.path).unwrap();
+    assert!(
+        wait_until(BOUND, || watch.current().state == SettingsState::Missing),
+        "the removal was never read"
+    );
+}

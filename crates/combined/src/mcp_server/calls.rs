@@ -30,8 +30,8 @@ use crate::model::{
     RefreshPolicy, Slot, SourceMode, PARAMS_MAX,
 };
 use crate::ports::{
-    CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, RunErrorCode,
-    SettingsState, SourceCatalog, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES,
+    CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, PageContext,
+    RunErrorCode, SettingsState, SourceCatalog, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES,
 };
 
 const LATER_MILESTONES_SUFFIX: &str =
@@ -1927,6 +1927,7 @@ impl McpServer {
             )
         })?;
         let request = LoaderRequest {
+            page: descriptor.paging.as_ref().map(|_| PageContext::default()),
             source,
             params: params.to_owned(),
             selection: None,

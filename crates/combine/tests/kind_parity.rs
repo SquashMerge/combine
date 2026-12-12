@@ -465,6 +465,13 @@ fn the_cli_record_types_are_the_daemons() {
         .map(|record_type| record_type.name())
         .collect();
     assert_eq!(cli::RECORD_TYPES.to_vec(), daemon_names);
+    for name in [
+        "combine/issue_detail@1",
+        "combine/pull_request_detail@1",
+        "combine/diff@1",
+    ] {
+        alike(name, &bytes(&with("record", json!(name)))).expect("a registry kind");
+    }
 }
 
 #[test]

@@ -1,8 +1,9 @@
 #![cfg(feature = "test-support")]
 //! The panels over real folders: `FsFileStore` and its watcher, `FsScratchStore`, no client and
-//! no layout watch. FSEvents can be slow, so a change that the watcher must report gets the
-//! bound `fs_watcher.rs` uses and is repeated until it shows. AC6 to AC9 are proved here on disk
-//! as `daemon_panels.rs` proves them on the in-memory stores.
+//! no layout watch. The watcher's notify events are dropped, as when `fseventsd` holds them back
+//! on a busy host (#329), so a change made outside the daemon is reported only by the watcher's
+//! check of the disk every second, and is seen within `BOUND` without depending on FSEvents.
+//! AC6 to AC9 are proved here on disk as `daemon_panels.rs` proves them on the in-memory stores.
 
 mod common;
 mod daemon_support;
@@ -24,6 +25,8 @@ use combined::testing::{FakeBackend, FakeConfig, FakeDiagramCheck, FakeWallClock
 use daemon_support::{wait_until, work_dir, DaemonPaths, ShortTempDir};
 use panel_support::{launch, markdown, named, scratch, START_WALL_MS, TEST_TIMING};
 
+/// How soon the daemon must show a change made outside it: the watcher's 1 s check with slack
+/// for a loaded host.
 const BOUND: Duration = Duration::from_secs(10);
 
 struct FsRig {
@@ -47,7 +50,7 @@ impl FsRig {
         fs::create_dir_all(work.join(".git")).unwrap();
         let data = DaemonPaths::in_scratch(&dir, "p").data_dir;
         let (backend, _control) = FakeBackend::new(FakeConfig::default());
-        let served: Arc<dyn FileStore> = Arc::new(FsFileStore::new());
+        let served: Arc<dyn FileStore> = Arc::new(FsFileStore::without_events());
         let scratch: Arc<dyn ScratchStore> = Arc::new(FsScratchStore::new(data.join("scratch")));
         let wall = Arc::new(FakeWallClock::new(START_WALL_MS));
         let server = start(&dir, 1, &backend, &served, &scratch, &wall);
@@ -158,25 +161,12 @@ fn real_watcher_reports_an_outside_panel_edit_with_no_client() {
         .unwrap();
     let (before, _) = rig.validated("p");
 
-    let content = rig.panel_dir("p").join("content.md");
-    let started = Instant::now();
-    let mut n = 0;
-    let (after, source) = loop {
-        n += 1;
-        fs::write(&content, format!("outside {n}")).unwrap();
-        std::thread::sleep(Duration::from_millis(250));
-        if let Ok((view, source)) = rig.get("p") {
-            if source.starts_with("outside") && view.state == PanelState::Validated {
-                break (view, source);
-            }
-        }
-        assert!(
-            started.elapsed() < BOUND,
-            "the watcher never reported the edit"
-        );
-    };
+    fs::write(rig.panel_dir("p").join("content.md"), "outside").unwrap();
+    let (after, source) = rig.wait_for("p", "showed the outside edit", |view, source| {
+        source == "outside" && view.state == PanelState::Validated
+    });
     assert!(after.revision > before.revision);
-    assert!(source.starts_with("outside"));
+    assert_eq!(source, "outside");
     assert_eq!(rig.server.stats().connections(), 0);
 }
 
@@ -234,6 +224,178 @@ fn a_panel_folder_replaced_by_rename_is_reread() {
     assert!(after.revision > before.revision);
     assert_eq!(source, "replaced");
     assert_eq!(rig.server.stats().connections(), 0);
+}
+
+/// The check covers whichever panels the daemon serves: here a panel created past 99 empty
+/// folders, which hold no panel and take no place under the limit, while the folders checked
+/// before already number 100 (#329).
+#[test]
+fn a_panel_created_past_99_empty_folders_shows_an_outside_edit() {
+    let rig = FsRig::new();
+    rig.panels
+        .create(&rig.space, named("a000", markdown("one")))
+        .unwrap();
+    rig.validated("a000");
+    for n in 0..99 {
+        fs::create_dir(rig.panel_dir(&format!("e{n:03}"))).unwrap();
+    }
+    // An edit seen after the empty folders were made: the check has listed them by then.
+    fs::write(rig.panel_dir("a000").join("content.md"), "two").unwrap();
+    rig.wait_for("a000", "showed the outside edit", |_, source| {
+        source == "two"
+    });
+
+    let deadline = Instant::now() + BOUND;
+    loop {
+        match rig.panels.create(&rig.space, named("z", markdown("one"))) {
+            Err(PanelApiError::PanelLimit { .. }) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            created => {
+                created.unwrap();
+                break;
+            }
+        }
+    }
+    rig.validated("z");
+    // Past the relist of `panels/` that the create caused.
+    std::thread::sleep(Duration::from_millis(1_500));
+    fs::write(rig.panel_dir("z").join("content.md"), "outside").unwrap();
+    fs::write(rig.panel_dir("a000").join("content.md"), "three").unwrap();
+    rig.wait_for("z", "showed the outside edit", |view, source| {
+        source == "outside" && view.state == PanelState::Validated
+    });
+    rig.wait_for("a000", "showed the outside edit", |_, source| {
+        source == "three"
+    });
+}
+
+/// A panel the daemon serves is checked though the listing of `panels/` leaves it out: past 256
+/// entries, the daemon reads only the first ones it is handed, and keeps a panel it already
+/// serves (#329).
+#[test]
+fn a_served_panel_past_a_cut_listing_shows_an_outside_edit() {
+    let rig = FsRig::new();
+    rig.panels
+        .create(&rig.space, named("z", markdown("one")))
+        .unwrap();
+    rig.validated("z");
+    let panels = rig.work.join(".workspace/panels");
+    for n in 0..240 {
+        fs::create_dir(panels.join(format!("a{n:03}"))).unwrap();
+    }
+    fs::write(rig.panel_dir("z").join("content.md"), "two").unwrap();
+    rig.wait_for("z", "showed the outside edit", |_, source| source == "two");
+
+    // Plain files until a listing's first 257 entries leave `z` out. Which entries come first
+    // is the file system's order, so the test checks it rather than assume it.
+    let first_257 = || -> Vec<String> {
+        fs::read_dir(&panels)
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+            .take(257)
+            .collect()
+    };
+    let mut files = 0;
+    while files < 10_000 && (files == 0 || first_257().iter().any(|name| name == "z")) {
+        for n in files..files + 2_000 {
+            fs::write(panels.join(format!("f{n:05}")), "").unwrap();
+        }
+        files += 2_000;
+    }
+    assert!(
+        !first_257().iter().any(|name| name == "z"),
+        "this file system lists `z` among the first 257 entries of {files} files"
+    );
+    wait_cut(&rig);
+
+    fs::write(rig.panel_dir("z").join("content.md"), "outside").unwrap();
+    rig.wait_for("z", "showed the outside edit", |view, source| {
+        source == "outside" && view.state == PanelState::Validated
+    });
+}
+
+/// Waits until the daemon's panel list says `panels/` holds more entries than it read.
+fn wait_cut(rig: &FsRig) {
+    let cut = wait_until(BOUND, || {
+        rig.panels.list(&rig.space).is_ok_and(|list| {
+            list.error
+                .is_some_and(|error| error.contains("256 entries"))
+        })
+    });
+    assert!(cut, "the daemon never listed the folder past 256 entries");
+}
+
+/// A panel the daemon starts serving where its listing doesn't reach, here a scratch panel
+/// pinned into a `panels/` of 2,000 files, is read again once the check first covers it, so an
+/// edit made between the pin and that check shows (#329).
+#[test]
+fn a_panel_pinned_past_a_cut_listing_shows_an_edit_made_at_once() {
+    let rig = FsRig::new();
+    rig.panels
+        .create(&rig.space, named("z", scratch(markdown("one"))))
+        .unwrap();
+    rig.validated("z");
+    let panels = rig.work.join(".workspace/panels");
+    fs::create_dir_all(&panels).unwrap();
+    for n in 0..2_000 {
+        fs::write(panels.join(format!("f{n:04}")), "").unwrap();
+    }
+    wait_cut(&rig);
+
+    rig.panels.pin(&rig.space, "z").unwrap();
+    let pinned = wait_until(BOUND, || rig.panel_dir("z").join("panel.json").exists());
+    assert!(pinned, "the pin never wrote z");
+    fs::write(rig.panel_dir("z").join("content.md"), "outside").unwrap();
+
+    // Which entries a listing reads first is the file system's order: the test proves
+    // something only when `z` isn't among them.
+    let first_257: Vec<String> = fs::read_dir(&panels)
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .take(257)
+        .collect();
+    assert!(
+        !first_257.iter().any(|name| name == "z"),
+        "this file system lists `z` among the first 257 entries"
+    );
+    rig.wait_for("z", "showed the outside edit", |view, source| {
+        source == "outside" && view.lifetime == Lifetime::Persistent
+    });
+}
+
+/// The daemon refuses new panels while `panels/` holds more entries than it reads, so a
+/// listing that reads them all again, though it finds the same folders, lets it create again
+/// (#329).
+#[test]
+fn a_panels_folder_back_under_the_listing_limit_takes_panels_again() {
+    let rig = FsRig::new();
+    rig.panels
+        .create(&rig.space, named("a", markdown("one")))
+        .unwrap();
+    rig.validated("a");
+    // With `a`, 257 entries: one more than the listing reads. `a` sorts first, so the listing
+    // finds the same folders either way and only its being cut short changes.
+    let panels = rig.work.join(".workspace/panels");
+    for n in 0..256 {
+        fs::write(panels.join(format!("f{n:03}")), "").unwrap();
+    }
+    wait_cut(&rig);
+    assert!(matches!(
+        rig.panels.create(&rig.space, named("p", markdown("x"))),
+        Err(PanelApiError::PanelLimit { .. })
+    ));
+
+    fs::remove_file(panels.join("f000")).unwrap();
+    let whole = wait_until(BOUND, || {
+        rig.panels
+            .list(&rig.space)
+            .is_ok_and(|list| list.error.is_none())
+    });
+    assert!(whole, "the daemon never listed the folder again");
+    rig.panels
+        .create(&rig.space, named("p", markdown("x")))
+        .unwrap();
 }
 
 #[test]
@@ -300,21 +462,10 @@ fn an_invalid_panel_json_on_disk_is_never_rewritten() {
         .unwrap();
     rig.validated("p");
     let file = rig.panel_dir("p").join("panel.json");
-    let started = Instant::now();
-    loop {
-        fs::write(&file, "{not json").unwrap();
-        std::thread::sleep(Duration::from_millis(250));
-        if rig
-            .get("p")
-            .is_ok_and(|(view, _)| view.file_error.is_some())
-        {
-            break;
-        }
-        assert!(
-            started.elapsed() < BOUND,
-            "the watcher never reported the invalid file"
-        );
-    }
+    fs::write(&file, "{not json").unwrap();
+    rig.wait_for("p", "reported the invalid file", |view, _| {
+        view.file_error.is_some()
+    });
 
     rig.panels
         .update(

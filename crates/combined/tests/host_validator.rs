@@ -6,13 +6,15 @@ use std::sync::Arc;
 
 use combined::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
 use combined::core::{
-    finish_run, Descriptor, DescriptorSpec, KindRegistry, RecordTypeRegistry, RunReport,
+    check_result, finish_run, Descriptor, DescriptorSpec, KindRegistry, RecordType,
+    RecordTypeRegistry, RunReport,
 };
 use combined::model::KindId;
 use combined::ports::{
     LoaderEngine, LoaderEvents, LoaderOutput, LoaderRequest, LoaderRun, RecordRefusal,
     RecordSchema, WallClock,
 };
+use serde_json::{json, Value};
 
 struct FixedClock;
 
@@ -28,6 +30,7 @@ fn engine() -> QuickJsLoaderEngine {
 
 fn request(source: &str, record_schema: Option<RecordSchema>) -> LoaderRequest {
     LoaderRequest {
+        page: None,
         source: source.to_owned(),
         params: "{}".to_owned(),
         selection: None,
@@ -166,5 +169,81 @@ async fn a_valid_result_is_returned_unchanged_with_a_record_schema() {
     assert_eq!(
         with.output,
         LoaderOutput::Returned(r#"[{"at":"2023-11-14T22:00:00Z","text":"hello"}]"#.to_owned())
+    );
+}
+
+fn issue_detail(comment_count: usize) -> Value {
+    let comment = json!({
+        "author": "dev", "created_at": "2026-01-01T00:00:00Z", "body_markdown": "c".repeat(16_384),
+    });
+    json!({
+        "issue": {
+            "ref": {"backend": "github", "site": "github.com", "scope": "o/r", "id": "1"},
+            "title": "Issue", "state": "Open", "native_state": "open",
+            "url": "https://github.com/o/r/issues/1", "assignees": [], "labels": [],
+            "updated_at": "2026-01-01T00:00:00Z",
+        },
+        "body_markdown": "b".repeat(65_536), "comments": vec![comment; comment_count],
+    })
+}
+
+#[tokio::test]
+async fn a_large_valid_detail_passes_the_isolate_and_post_run_checks() {
+    let registry = RecordTypeRegistry::shipped().unwrap();
+    let ty = RecordType::IssueDetail;
+    let raw = json!({"type": ty.name(), "records": [issue_detail(3)]}).to_string();
+    assert!(raw.len() > 102_400);
+    let done = run(&loader(&raw), Some(ty.record_schema())).await;
+    assert_eq!(done.output, LoaderOutput::Returned(raw));
+    assert!(matches!(
+        finish_run(registry, &Descriptor::of_kind(ty, None, None), &done),
+        RunReport::Valid(result) if result.records.len() == 1
+    ));
+}
+
+#[tokio::test]
+async fn a_registry_schema_fault_in_the_isolate_precedes_the_post_run_compact_cap() {
+    let registry = RecordTypeRegistry::shipped().unwrap();
+    let ty = RecordType::IssueDetail;
+    let descriptor = Descriptor::of_kind(ty, None, None);
+    let mut record = issue_detail(12);
+    let size = record.to_string().len();
+    assert!(size > 262_144);
+    record["comments"][0]["created_at"] = json!("2026-02-30T00:00:00Z");
+    assert_eq!(record.to_string().len(), size);
+    let raw = json!({"type": ty.name(), "records": [record]}).to_string();
+    assert!(raw.len() <= 983_040);
+    let source = loader(&raw);
+    let unchecked = run(&source, None).await;
+    assert_eq!(unchecked.output, LoaderOutput::Returned(raw.clone()));
+    let checked = run(&source, Some(ty.record_schema())).await;
+    let RunReport::Failed(failure) = finish_run(registry, &descriptor, &checked) else {
+        panic!("the checked result must fail");
+    };
+    assert_eq!(failure.index, Some(0));
+    assert_eq!(failure.pointer.as_deref(), Some("/comments/0/created_at"));
+    let direct = check_result(registry, &descriptor, &raw, checked.finished_ms).unwrap_err();
+    assert_eq!((direct.index, direct.pointer.as_str()), (Some(0), ""));
+    assert_eq!(
+        direct.summary,
+        format!("record 0 is {size} bytes of JSON; a record holds at most 262144")
+    );
+}
+
+#[tokio::test]
+async fn a_diff_with_no_patch_truncation_flag_is_refused_in_the_isolate() {
+    let done = run(
+        &loader(r#"[{path:"src/lib.rs",status:"Modified",binary:false,additions:0,deletions:0,patch:""}]"#),
+        Some(RecordType::Diff.record_schema()),
+    )
+    .await;
+    let refused = refusal(done.output);
+    assert_eq!(
+        (refused.index, refused.pointer.as_str()),
+        (Some(0), "/truncated")
+    );
+    assert_eq!(
+        refused.summary,
+        "record 0: the value at the pointer is required"
     );
 }

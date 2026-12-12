@@ -55,6 +55,7 @@ mod tests {
 
     fn request(source: &str) -> LoaderRequest {
         LoaderRequest {
+            page: None,
             source: source.to_owned(),
             params: "{}".to_owned(),
             selection: None,

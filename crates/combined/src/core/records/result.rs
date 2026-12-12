@@ -8,6 +8,7 @@ use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use super::descriptor::{ColumnType, Descriptor, OwnDescriptor, RunDescriptor, XAxis};
+use super::paging::{check_paging_keys, ResultPage};
 use super::registry::{
     RecordType, RecordTypeRegistry, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES,
 };
@@ -27,6 +28,7 @@ pub const RESULT_MAX_DEPTH: usize = 32;
 pub const RECORD_MAX_BYTES: usize = 8_192;
 pub const TABLE_RECORDS_MAX: usize = 1_000;
 const SERIES_POINTS_MAX: usize = 1_000;
+const DIFF_RECORDS_MAX: usize = 1_000;
 pub const EXT_MAX_BYTES: usize = 4_096;
 pub const CELLS_MAX: usize = 32;
 pub const TAGS_MAX: usize = 16;
@@ -102,6 +104,7 @@ pub fn finish_run(
             text,
             finished,
             default,
+            true,
         )
     })
 }
@@ -128,6 +131,7 @@ pub fn finish_scheduled_run(
                     text,
                     finished,
                     default,
+                    false,
                 )
             })
         }
@@ -261,6 +265,7 @@ impl ScheduledValidation {
             _ => None,
         };
         let count = valid.records.len();
+        let page = valid.page.as_ref().and_then(ResultPage::of);
         let refreshed = topic.map(|topic| ValidatedRefresh {
             topic,
             as_of: valid.as_of,
@@ -287,6 +292,7 @@ impl ScheduledValidation {
             },
             refreshed,
         )
+        .with_page(page)
     }
 }
 
@@ -508,7 +514,7 @@ fn envelope_violation(violation: Violation) -> InvalidOutput {
     }
 }
 
-fn record_violation(index: usize, violation: Violation) -> InvalidOutput {
+pub(super) fn record_violation(index: usize, violation: Violation) -> InvalidOutput {
     InvalidOutput {
         index: Some(index),
         pointer: cut_pointer(&violation.pointer),
@@ -695,6 +701,7 @@ pub fn check_result(
         text,
         finished_ms,
         finished_ms,
+        false,
     )
 }
 
@@ -725,6 +732,7 @@ fn check_result_as_of(
     text: &str,
     finished_ms: u64,
     default_ms: u64,
+    allow_empty_detail_with_errors: bool,
 ) -> Result<ValidResult, InvalidOutput> {
     if text.len() > RESULT_MAX_BYTES {
         return Err(root(format!(
@@ -740,16 +748,22 @@ fn check_result_as_of(
     let value: Value = serde_json::from_str(text).map_err(|_| {
         lone_surrogate(text).unwrap_or_else(|| root("the result isn't valid JSON".to_owned()))
     })?;
-    let (declared, paged, registry_descriptor) = match declaration {
+    let (declared, paged, paging_key, registry_descriptor) = match declaration {
         Declaration::Registry(descriptor) => (
             descriptor.record_type.name(),
             descriptor.paging.is_some(),
+            descriptor.paging.as_ref().map(|paging| paging.key.as_str()),
             Some(descriptor),
         ),
         Declaration::Own(descriptor, schema) => {
             // Keep the isolate's ordering even when the engine hands back unchecked text.
             validate_records(schema, descriptor.name(), &value)?;
-            (descriptor.name(), descriptor.paging().is_some(), None)
+            (
+                descriptor.name(),
+                descriptor.paging().is_some(),
+                descriptor.paging().map(|paging| paging.key.as_str()),
+                None,
+            )
         }
     };
 
@@ -847,6 +861,33 @@ fn check_result_as_of(
         )));
     }
 
+    match record_type {
+        Some(RecordType::IssueDetail | RecordType::PullRequestDetail)
+            if records.len() != 1
+                && !(allow_empty_detail_with_errors
+                    && records.is_empty()
+                    && !errors.is_empty()) =>
+        {
+            return Err(envelope_violation(at(
+                "/records",
+                &format!(
+                    "holds {} records; a detail result holds exactly 1",
+                    records.len()
+                ),
+            )));
+        }
+        Some(RecordType::Diff) if records.len() > DIFF_RECORDS_MAX => {
+            return Err(envelope_violation(at(
+                "/records",
+                &format!(
+                    "holds {} records; a diff result holds at most {DIFF_RECORDS_MAX}",
+                    records.len()
+                ),
+            )));
+        }
+        _ => {}
+    }
+
     match registry_descriptor {
         Some(descriptor) => {
             let mut seen = Seen::default();
@@ -859,6 +900,9 @@ fn check_result_as_of(
                 check_record_size(index, record)?;
             }
         }
+    }
+    if let Some(key) = paging_key {
+        check_paging_keys(key, &records)?;
     }
     Ok(ValidResult {
         records,
@@ -878,13 +922,22 @@ struct Seen {
 }
 
 fn check_record_size(index: usize, record: &Value) -> Result<(), InvalidOutput> {
+    check_record_size_at(index, record, RECORD_MAX_BYTES, "")
+}
+
+fn check_record_size_at(
+    index: usize,
+    record: &Value,
+    max_bytes: usize,
+    pointer: &str,
+) -> Result<(), InvalidOutput> {
     let size = serde_json::to_string(record).map_or(0, |text| text.len());
-    if size > RECORD_MAX_BYTES {
+    if size > max_bytes {
         return Err(InvalidOutput {
             index: Some(index),
-            pointer: String::new(),
+            pointer: pointer.to_owned(),
             summary: format!(
-                "record {index} is {size} bytes of JSON; a record holds at most {RECORD_MAX_BYTES}"
+                "record {index} is {size} bytes of JSON; a record holds at most {max_bytes}"
             ),
         });
     }
@@ -898,8 +951,11 @@ fn check_record(
     record: &Value,
     seen: &mut Seen,
 ) -> Result<(), InvalidOutput> {
-    check_record_size(index, record)?;
     let record_type = descriptor.record_type;
+    let max_bytes = record_type
+        .record_max_bytes_override()
+        .unwrap_or(RECORD_MAX_BYTES);
+    check_record_size_at(index, record, max_bytes, "")?;
     registry
         .schema(record_type)
         .validate(record)
@@ -914,6 +970,11 @@ fn check_record(
     }
     if let Some(ext) = fields.get("ext") {
         check_ext(descriptor, ext).map_err(fail)?;
+    }
+    match record_type {
+        RecordType::IssueDetail => check_detail(descriptor, index, fields, "issue")?,
+        RecordType::PullRequestDetail => check_detail(descriptor, index, fields, "pull_request")?,
+        _ => {}
     }
     if record_type == RecordType::Row {
         check_cells(descriptor, fields).map_err(fail)?;
@@ -939,6 +1000,42 @@ fn check_record(
         let reference = [part("backend"), part("site"), part("scope"), part("id")];
         if !seen.refs.insert(reference) {
             return Err(fail(at("/ref", "repeats the ref of an earlier record")));
+        }
+    }
+    Ok(())
+}
+
+fn check_detail(
+    descriptor: &Descriptor,
+    index: usize,
+    fields: &Map<String, Value>,
+    list_field: &str,
+) -> Result<(), InvalidOutput> {
+    let Some(record @ Value::Object(list)) = fields.get(list_field) else {
+        return Ok(()); // The schema requires the embedded list record.
+    };
+    let base = child("", list_field);
+    check_record_size_at(index, record, RECORD_MAX_BYTES, &base)?;
+    let nested = |mut violation: Violation| {
+        violation.pointer.insert_str(0, &base);
+        record_violation(index, violation)
+    };
+    check_links(list).map_err(nested)?;
+    if let Some(ext) = list.get("ext") {
+        check_ext(descriptor, ext).map_err(nested)?;
+    }
+    if let (Some(total), Some(comments)) = (
+        fields.get("comments_total").and_then(Value::as_f64),
+        fields.get("comments").and_then(Value::as_array),
+    ) {
+        if total <= comments.len() as f64 {
+            return Err(record_violation(
+                index,
+                at(
+                    "/comments_total",
+                    "must exceed the number of returned comments",
+                ),
+            ));
         }
     }
     Ok(())

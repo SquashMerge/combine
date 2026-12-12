@@ -203,6 +203,13 @@ pub trait FileStore: Send + Sync {
     ) -> Result<Option<DirListing>, StoreError>;
     /// Starts reporting changes under the space's `.workspace/` on [`FileStore::changes`].
     async fn watch(&self, space: &SpaceId) -> Result<(), StoreError>;
+    /// Tells the store which panel folders of `space` the daemon serves, by panel ID, replacing
+    /// what it was told before. A store that checks the disk for changes keeps checking these
+    /// whatever its own listing of `panels/` leaves out. Returns at once: it does no file work
+    /// and waits on none. The default does nothing.
+    fn served_panels(&self, space: &SpaceId, ids: &[String]) {
+        let _ = (space, ids);
+    }
     /// The stream of changes in the spaces being watched. The first call gets it; later calls
     /// get an empty stream.
     fn changes(&self) -> BoxStream<'static, FileChange>;

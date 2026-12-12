@@ -2,9 +2,13 @@
 //!
 //! `<config>/trust.json` is read whole, strictly, through [`parse_trust_file`]. A notify watch on
 //! `<config>` (creations, removals and modifications; never access events, which the re-read's
-//! own open would cause) and a re-read every [`TRUST_REREAD_MS`] on its own deadline notice a
-//! change, including a rename over the file. A file that is invalid or can't be read keeps the
-//! last good installs and approvals; a missing one empties them.
+//! own open would cause), a check of the file's identity every second and a re-read every
+//! [`TRUST_REREAD_MS`] on its own deadline notice a change, including a rename over the file. The
+//! check is what bounds how late an install or approval takes effect: on macOS the watch's events
+//! come through `fseventsd`, which under heavy file activity elsewhere on the host delivers them
+//! minutes late (#329). The loop is the settings watch's ([`super::file_watch`]). A file that is
+//! invalid or can't be read keeps the last good installs and approvals; a missing one empties
+//! them.
 //!
 //! Each install's files are in `<config>/plugins/<plugin hash>/`. The daemon runs only the bytes
 //! it approved, so each file there is opened once (`O_NOFOLLOW`, `O_NONBLOCK`, and a type check
@@ -13,8 +17,9 @@
 //! from a second read. Every re-read compares each loaded plugin's files with their fingerprint
 //! (length, mtime, ctime, device and inode) and loads and hashes again when anything differs,
 //! so a store file changed after the install makes the plugin unavailable. The ctime catches a
-//! same-size write whose mtime was set back. `<config>/plugins` must be a real folder: a
-//! symlink there makes every install unavailable.
+//! same-size write whose mtime was set back. The check every second looks only at trust.json,
+//! so a store file's change is found by the next re-read, at the latest the timed one.
+//! `<config>/plugins` must be a real folder: a symlink there makes every install unavailable.
 //!
 //! A log line holds paths, names, error kinds and counts, and never any of a file's text.
 
@@ -23,13 +28,14 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
+use super::file_watch::{self, Armed};
 use super::safe_write;
 use crate::core::{check_plugin, check_plugin_kinds};
 use crate::model::{
@@ -188,12 +194,35 @@ impl FsHostTrust {
         log: Log,
         reread: Duration,
     ) -> Arc<FsHostTrust> {
+        FsHostTrust::start_inner(config_dir, log, reread, arm, None)
+    }
+
+    /// [`FsHostTrust::start_with_log`] with a watch that is armed but never reports an event, as
+    /// when `fseventsd` holds the events back. Returns once the thread has armed it and read the
+    /// file, so a change made after this returns can only be seen by the thread's own checks.
+    #[cfg(feature = "test-support")]
+    pub fn start_without_events(config_dir: impl Into<PathBuf>, log: Log) -> Arc<FsHostTrust> {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let deaf: ArmFn = |_, _| Some(Box::new(()));
+        let reread = Duration::from_millis(TRUST_REREAD_MS);
+        let trust = FsHostTrust::start_inner(config_dir, log, reread, deaf, Some(ready_tx));
+        let _ = ready_rx.recv();
+        trust
+    }
+
+    fn start_inner(
+        config_dir: impl Into<PathBuf>,
+        log: Log,
+        reread: Duration,
+        arm: ArmFn,
+        ready: Option<mpsc::Sender<()>>,
+    ) -> Arc<FsHostTrust> {
         let trust = FsHostTrust::unwatched(config_dir, log);
         let weak = Arc::downgrade(&trust.inner);
         // A thread that won't spawn leaves the trust state as read at start.
         let _ = thread::Builder::new()
             .name("combined-trust".to_string())
-            .spawn(move || watch_loop(weak, reread));
+            .spawn(move || watch_loop(weak, reread, arm, ready));
         trust
     }
 
@@ -680,8 +709,11 @@ impl Wakes {
     }
 }
 
+/// Arms a watch on the config folder whose events go to the [`Wakes`], or None when it can't.
+type ArmFn = fn(&Path, &Wakes) -> Option<Armed>;
+
 /// Arms a non-recursive watch on the config folder, asking only for [`WATCHED`] events.
-fn arm(folder: &Path, events: &Wakes) -> Option<RecommendedWatcher> {
+fn arm(folder: &Path, events: &Wakes) -> Option<Armed> {
     let events = events.clone();
     let mut watcher = RecommendedWatcher::new(
         move |event: notify::Result<notify::Event>| events.notice(&event),
@@ -689,39 +721,29 @@ fn arm(folder: &Path, events: &Wakes) -> Option<RecommendedWatcher> {
     )
     .ok()?;
     watcher.watch(folder, RecursiveMode::NonRecursive).ok()?;
-    Some(watcher)
+    Some(Box::new(watcher))
 }
 
-/// Re-reads on each wake, and on its own deadline every `reread` whatever the wakes, so a
-/// steady stream of events neither starves nor postpones the timed re-read.
-fn watch_loop(inner: Weak<Inner>, reread: Duration) {
+/// Re-reads as [`file_watch::watch_loop`] says, with the timed re-read every `reread`: on each
+/// wake of a watch `arm` arms, when trust.json's identity changed, and on the deadline. `ready`
+/// is told once the first attempt to arm has been made and, when it armed, the file read.
+fn watch_loop(inner: Weak<Inner>, reread: Duration, arm: ArmFn, ready: Option<mpsc::Sender<()>>) {
+    let Some((dir, path)) = inner
+        .upgrade()
+        .map(|inner| (inner.dir.clone(), inner.trust_path()))
+    else {
+        return;
+    };
     let (events_tx, events_rx) = wakes();
-    let mut watcher: Option<RecommendedWatcher> = None;
-    let mut deadline = Instant::now() + reread;
-    loop {
-        if watcher.is_none() {
-            let Some(dir) = inner.upgrade().map(|inner| inner.dir.clone()) else {
-                return;
-            };
-            watcher = arm(&dir, &events_tx);
-            if watcher.is_some() {
-                // Whatever changed before the watch was armed.
-                if let Some(inner) = inner.upgrade() {
-                    inner.reread();
-                }
-            }
-        }
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match events_rx.recv_timeout(wait) {
-            Ok(()) => {}
-            Err(RecvTimeoutError::Timeout) => deadline = Instant::now() + reread,
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
-        inner.reread();
-    }
+    file_watch::watch_loop(
+        inner,
+        &path,
+        reread,
+        &events_rx,
+        || arm(&dir, &events_tx),
+        Inner::reread,
+        ready,
+    );
 }
 
 #[cfg(test)]

@@ -110,7 +110,7 @@ Keystroke echo at typing speed, measured for #42 (`docs/m1-acceptance.md`), agai
 
 | Bridge | p95 | p99 | Within budget |
 | --- | --- | --- | --- |
-| OpenSSH, LAN name (`Jasons-Mac-Mini.local`) | 11.4 ms | 28.0 ms | yes |
+| OpenSSH, LAN name (`homebox.local`) | 11.4 ms | 28.0 ms | yes |
 | macOS `sshd` over the tailnet (tailnet IP, Tailscale SSH off) | 13.3 ms | 36.0 ms | close, no |
 | Tailscale SSH (MagicDNS name, `RunSSH` on) | 25.9 ms | 61.4 ms | no |
 
@@ -120,8 +120,8 @@ Tailscale SSH answers in `tailscaled`, not in `sshd`, and adds most of the tail.
 
 ```
 Host mini
-  HostName Jasons-Mac-Mini.local
-  User jcarreira
+  HostName homebox.local
+  User me
 ```
 
 **Away from home:** use the tailnet, but reach `sshd` rather than Tailscale SSH.

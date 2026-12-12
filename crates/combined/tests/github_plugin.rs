@@ -384,6 +384,7 @@ async fn run_panel(
         dyn_sources,
     );
     let request = LoaderRequest {
+        page: None,
         source: file_text(&panel_type.loader),
         params: params.to_string(),
         selection: None,
