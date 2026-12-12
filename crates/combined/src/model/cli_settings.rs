@@ -1,4 +1,4 @@
-//! settings.json's CLI allowlist and its approvals: the strict parse, the checks, the canonical
+//! settings.json's CLI and MCP definitions and approvals: the strict parse, the checks, the canonical
 //! JSON and the definition hash, and how a loader's args fill a template (SPEC.md, Data layout
 //! and CLI allowlist). Pure: no I/O.
 
@@ -36,6 +36,10 @@ pub const CLI_TIMEOUT_MAX_MS: u64 = 8_000;
 pub const CLI_TTL_DEFAULT_MS: u64 = 10_000;
 /// The longest `ttl_ms` an entry may set.
 pub const CLI_TTL_MAX_MS: u64 = 3_600_000;
+/// The most stored MCP server definitions.
+pub const MCP_SERVERS_MAX: usize = 16;
+/// The most tool names in one MCP approval.
+pub const MCP_TOOLS_MAX: usize = 64;
 /// The most bytes of the args JSON text a loader passes to a source.
 pub const CLI_ARGS_MAX_BYTES: usize = 16_384;
 
@@ -360,9 +364,15 @@ impl CliEntry {
 pub struct HostSettings {
     entries: Vec<CliEntry>,
     approvals: BTreeMap<String, String>,
+    mcp: McpSettings,
 }
 
 impl HostSettings {
+    /// Stored MCP definitions and approvals, independent of the CLI allowlist.
+    pub fn mcp(&self) -> &McpSettings {
+        &self.mcp
+    }
+
     /// No entries and no approvals.
     pub fn empty() -> HostSettings {
         HostSettings::default()
@@ -453,6 +463,8 @@ struct RawSettings {
     cli: Vec<RawEntry>,
     #[serde(default)]
     approvals: BTreeMap<String, String>,
+    #[serde(default)]
+    mcp: McpObject<RawMcpSettings>,
 }
 
 #[derive(Deserialize)]
@@ -547,6 +559,7 @@ pub fn parse_host_settings(text: &str) -> Result<HostSettings, SettingsError> {
             .map_err(|detail| refuse(SettingsErrorKind::Entry, detail))?;
         entries.push(entry);
     }
+    let servers = check_mcp_servers(raw.mcp.0.servers)?;
     if raw.approvals.values().any(|hash| !is_hash(hash)) {
         return Err(refuse(
             SettingsErrorKind::Approvals,
@@ -556,6 +569,7 @@ pub fn parse_host_settings(text: &str) -> Result<HostSettings, SettingsError> {
     Ok(HostSettings {
         entries,
         approvals: raw.approvals,
+        mcp: check_mcp_approvals(servers, raw.mcp.0.approvals)?,
     })
 }
 
@@ -785,4 +799,456 @@ fn hex_sha256(bytes: &[u8]) -> String {
         hex.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
     }
     hex
+}
+
+/// The stored transport, not a running connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTransport {
+    Stdio,
+    Http,
+}
+
+impl McpTransport {
+    /// The stable lower-case spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+        }
+    }
+}
+
+/// Literal launch data. HTTP stores only the bearer variable's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpLaunch {
+    Stdio {
+        program: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        cwd: String,
+    },
+    Http {
+        url: String,
+        bearer_env: Option<String>,
+    },
+}
+
+/// A validated, label-bound MCP definition with explicit defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServer {
+    pub label: String,
+    pub launch: McpLaunch,
+    pub timeout_ms: u64,
+    pub ttl_ms: u64,
+    pub definition_hash: String,
+}
+
+impl McpServer {
+    /// The definition's transport.
+    pub fn transport(&self) -> McpTransport {
+        match &self.launch {
+            McpLaunch::Stdio { .. } => McpTransport::Stdio,
+            McpLaunch::Http { .. } => McpTransport::Http,
+        }
+    }
+
+    /// Compact UTF-8 launch JSON, in ASCII key order, including defaults but no approval data.
+    pub fn canonical_json(&self) -> String {
+        #[derive(Serialize)]
+        struct Stdio<'a> {
+            args: &'a [String],
+            cwd: &'a str,
+            env: &'a BTreeMap<String, String>,
+            label: &'a str,
+            program: &'a str,
+            timeout_ms: u64,
+            transport: &'static str,
+            ttl_ms: u64,
+        }
+        #[derive(Serialize)]
+        struct Http<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            bearer_env: Option<&'a str>,
+            label: &'a str,
+            timeout_ms: u64,
+            transport: &'static str,
+            ttl_ms: u64,
+            url: &'a str,
+        }
+        match &self.launch {
+            McpLaunch::Stdio {
+                program,
+                args,
+                env,
+                cwd,
+            } => serde_json::to_string(&Stdio {
+                args,
+                cwd,
+                env,
+                label: &self.label,
+                program,
+                timeout_ms: self.timeout_ms,
+                transport: "stdio",
+                ttl_ms: self.ttl_ms,
+            }),
+            McpLaunch::Http { url, bearer_env } => serde_json::to_string(&Http {
+                bearer_env: bearer_env.as_deref(),
+                label: &self.label,
+                timeout_ms: self.timeout_ms,
+                transport: "http",
+                ttl_ms: self.ttl_ms,
+                url,
+            }),
+        }
+        .unwrap_or_default()
+    }
+}
+
+/// An approval's tools are normalized, even when its hash is stale or its label is orphaned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpApproval {
+    pub hash: String,
+    pub tools: Vec<String>,
+}
+
+/// Stored definitions in file order, with independently validated approvals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpSettings {
+    servers: Vec<McpServer>,
+    approvals: BTreeMap<String, McpApproval>,
+}
+
+impl McpSettings {
+    /// The stored definitions, in file order.
+    pub fn servers(&self) -> &[McpServer] {
+        &self.servers
+    }
+
+    /// The definition at a storage label.
+    pub fn server(&self, label: &str) -> Option<&McpServer> {
+        self.servers.iter().find(|server| server.label == label)
+    }
+
+    /// All approvals, including stale and orphaned ones.
+    pub fn approvals(&self) -> &BTreeMap<String, McpApproval> {
+        &self.approvals
+    }
+
+    /// Only the label-bound definition hash can approve a server.
+    pub fn state(&self, server: &McpServer) -> EntryState {
+        match self.approvals.get(&server.label) {
+            Some(approval) if approval.hash == server.definition_hash => EntryState::Approved,
+            Some(_) => EntryState::Changed,
+            None => EntryState::Pending,
+        }
+    }
+
+    /// Sorted tools, effective only while the definition hash matches.
+    pub fn effective_tools(&self, server: &McpServer) -> &[String] {
+        match self.approvals.get(&server.label) {
+            Some(approval) if approval.hash == server.definition_hash => &approval.tools,
+            _ => &[],
+        }
+    }
+
+    /// Approval labels with no stored definition, in byte order.
+    pub fn orphans(&self) -> Vec<&str> {
+        self.approvals
+            .keys()
+            .map(String::as_str)
+            .filter(|label| self.server(label).is_none())
+            .collect()
+    }
+}
+
+// Serde structs also accept positional arrays; these settings members require JSON objects.
+#[derive(Default)]
+struct McpObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for McpObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = McpObject<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(McpObject)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMcpSettings {
+    #[serde(default)]
+    servers: Vec<RawMcpServer>,
+    #[serde(default)]
+    approvals: BTreeMap<String, McpObject<RawMcpApproval>>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "transport", rename_all = "lowercase", deny_unknown_fields)]
+enum RawMcpServer {
+    Stdio {
+        label: String,
+        program: String,
+        cwd: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default = "mcp_timeout_default")]
+        timeout_ms: u64,
+        #[serde(default = "mcp_ttl_default")]
+        ttl_ms: u64,
+    },
+    Http {
+        label: String,
+        url: String,
+        #[serde(default, deserialize_with = "present_bearer")]
+        bearer_env: Option<String>,
+        #[serde(default = "mcp_timeout_default")]
+        timeout_ms: u64,
+        #[serde(default = "mcp_ttl_default")]
+        ttl_ms: u64,
+    },
+}
+
+fn mcp_timeout_default() -> u64 {
+    CLI_TIMEOUT_MAX_MS
+}
+
+fn mcp_ttl_default() -> u64 {
+    CLI_TTL_DEFAULT_MS
+}
+
+fn present_bearer<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMcpApproval {
+    hash: String,
+    tools: Vec<String>,
+}
+
+impl McpServer {
+    /// Validates a proposed normalized definition at its selected storage label and computes its hash.
+    /// This does not read paths, resolve environment variables or grant any approval.
+    pub fn parse(text: &str) -> Result<McpServer, SettingsError> {
+        if text.len() > SETTINGS_MAX_BYTES {
+            return Err(refuse(
+                SettingsErrorKind::TooLarge,
+                "MCP definition is over 1048576 bytes",
+            ));
+        }
+        let raw = serde_json::from_str(text).map_err(|_| {
+            refuse(
+                SettingsErrorKind::Schema,
+                "MCP definition doesn't follow the schema",
+            )
+        })?;
+        check_mcp_server(0, raw).map_err(|detail| refuse(SettingsErrorKind::Entry, detail))
+    }
+}
+
+fn check_mcp_servers(raw: Vec<RawMcpServer>) -> Result<Vec<McpServer>, SettingsError> {
+    if raw.len() > MCP_SERVERS_MAX {
+        return Err(refuse(
+            SettingsErrorKind::Entry,
+            "mcp.servers holds more than 16 definitions",
+        ));
+    }
+    let mut servers: Vec<McpServer> = Vec::with_capacity(raw.len());
+    for (i, raw) in raw.into_iter().enumerate() {
+        let server =
+            check_mcp_server(i, raw).map_err(|detail| refuse(SettingsErrorKind::Entry, detail))?;
+        if let Some(j) = servers
+            .iter()
+            .position(|before| before.label == server.label)
+        {
+            return Err(refuse(
+                SettingsErrorKind::Entry,
+                format!("mcp.servers[{i}].label repeats the label of mcp.servers[{j}]"),
+            ));
+        }
+        servers.push(server);
+    }
+    Ok(servers)
+}
+
+fn check_mcp_server(i: usize, raw: RawMcpServer) -> Result<McpServer, String> {
+    let (label, launch, timeout_ms, ttl_ms) = match raw {
+        RawMcpServer::Stdio {
+            label,
+            program,
+            cwd,
+            args,
+            env,
+            timeout_ms,
+            ttl_ms,
+        } => {
+            if [&program, &cwd]
+                .iter()
+                .any(|path| !path.starts_with('/') || path.contains('\0'))
+            {
+                return Err(format!(
+                    "mcp.servers[{i}].program and cwd must be absolute paths with no NUL"
+                ));
+            }
+            if args.iter().any(|arg| arg.contains('\0')) {
+                return Err(format!("mcp.servers[{i}].args must contain no NUL"));
+            }
+            if env.keys().any(|name| !valid_mcp_env_name(name, false)) {
+                return Err(format!("mcp.servers[{i}].env has an invalid variable name"));
+            }
+            if env.values().any(|value| value.contains('\0')) {
+                return Err(format!("mcp.servers[{i}].env values must contain no NUL"));
+            }
+            (
+                label,
+                McpLaunch::Stdio {
+                    program,
+                    args,
+                    env,
+                    cwd,
+                },
+                timeout_ms,
+                ttl_ms,
+            )
+        }
+        RawMcpServer::Http {
+            label,
+            url,
+            bearer_env,
+            timeout_ms,
+            ttl_ms,
+        } => {
+            if !valid_mcp_url(&url) {
+                return Err(format!("mcp.servers[{i}].url must be absolute HTTPS with a host and no whitespace, control, userinfo or fragment"));
+            }
+            if bearer_env
+                .as_ref()
+                .is_some_and(|name| !valid_mcp_env_name(name, true))
+            {
+                return Err(format!(
+                    "mcp.servers[{i}].bearer_env has an invalid variable name"
+                ));
+            }
+            (
+                label,
+                McpLaunch::Http { url, bearer_env },
+                timeout_ms,
+                ttl_ms,
+            )
+        }
+    };
+    if !valid_label(&label) {
+        return Err(format!("mcp.servers[{i}].label must be 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit"));
+    }
+    if !(1..=CLI_TIMEOUT_MAX_MS).contains(&timeout_ms) {
+        return Err(format!(
+            "mcp.servers[{i}].timeout_ms must be from 1 to 8000"
+        ));
+    }
+    if ttl_ms > CLI_TTL_MAX_MS {
+        return Err(format!("mcp.servers[{i}].ttl_ms must be from 0 to 3600000"));
+    }
+    let mut server = McpServer {
+        label,
+        launch,
+        timeout_ms,
+        ttl_ms,
+        definition_hash: String::new(),
+    };
+    server.definition_hash = hex_sha256(server.canonical_json().as_bytes());
+    Ok(server)
+}
+
+fn valid_mcp_env_name(name: &str, uppercase: bool) -> bool {
+    let letter =
+        |b: u8| b.is_ascii_uppercase() || (!uppercase && b.is_ascii_lowercase()) || b == b'_';
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && letter(bytes[0])
+        && bytes.iter().all(|b| letter(*b) || b.is_ascii_digit())
+}
+
+fn valid_mcp_url(text: &str) -> bool {
+    if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if !scheme.eq_ignore_ascii_case("https") || authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    url::Url::parse(text).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+/// Whether a case-sensitive MCP tool name follows the stored approval grammar.
+pub fn valid_mcp_tool(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn check_mcp_approvals(
+    servers: Vec<McpServer>,
+    raw: BTreeMap<String, McpObject<RawMcpApproval>>,
+) -> Result<McpSettings, SettingsError> {
+    let mut approvals = BTreeMap::new();
+    for (label, McpObject(approval)) in raw {
+        if !valid_label(&label) || !is_hash(&approval.hash) {
+            return Err(refuse(
+                SettingsErrorKind::Approvals,
+                "mcp.approvals requires valid labels and 64 lowercase hex hashes",
+            ));
+        }
+        let mut tools = approval.tools;
+        if tools.len() > MCP_TOOLS_MAX || tools.iter().any(|tool| !valid_mcp_tool(tool)) {
+            return Err(refuse(
+                SettingsErrorKind::Approvals,
+                "mcp.approvals tools must be at most 64 valid tool names",
+            ));
+        }
+        tools.sort_unstable();
+        if tools.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(refuse(
+                SettingsErrorKind::Approvals,
+                "mcp.approvals tools must be distinct",
+            ));
+        }
+        approvals.insert(
+            label,
+            McpApproval {
+                hash: approval.hash,
+                tools,
+            },
+        );
+    }
+    Ok(McpSettings { servers, approvals })
 }

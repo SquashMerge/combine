@@ -16,11 +16,13 @@ path = "src/main.rs"
 
 [dependencies]
 combine-protocol = { path = "../combine-protocol" }
+jsonc-parser = { version = "=0.34.2", default-features = false, features = ["serde"] }
 libc = "=0.2.191"
 regex = "=1.13.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value"] }
 sha2 = "=0.11.3"
+url = "=2.5.9"
 
 [dev-dependencies]
 combined = { path = "../combined", version = "=0.0.0", features = ["test-support"] }

@@ -315,3 +315,708 @@ fn both_hash_mode_the_same_way() {
         assert_eq!(cli.entries()[0].definition_hash, hex(pinned));
     }
 }
+
+fn mcp_stdio(label: &str) -> Value {
+    json!({"label":label,"transport":"stdio","program":"/opt/mcp/server","cwd":"/workspace"})
+}
+
+fn mcp_file(server: Value) -> Value {
+    json!({"version":1,"mcp":{"servers":[server]}})
+}
+
+#[test]
+fn stale_mcp_approval_suppresses_tools() {
+    let mut file = mcp_file(mcp_stdio("sample"));
+    file["mcp"]["approvals"] = json!({"sample":{"hash":HASH,"tools":["issues.read"]}});
+    let text = file.to_string();
+    let cli = settings::parse(&text).unwrap();
+    let daemon = model::parse_host_settings(&text).unwrap();
+    let server = &cli.mcp().servers()[0];
+    assert_eq!(cli.mcp().state(server).as_str(), "changed");
+    assert!(
+        cli.mcp().effective_tools(server).is_empty(),
+        "stale tools must be ineffective"
+    );
+    let server = &daemon.mcp().servers()[0];
+    assert_eq!(daemon.mcp().state(server).as_str(), "changed");
+    assert!(
+        daemon.mcp().effective_tools(server).is_empty(),
+        "stale tools must be ineffective"
+    );
+}
+
+fn mcp_http() -> Value {
+    json!({"label":"sample","transport":"http","url":"https://example.test/mcp"})
+}
+
+fn assert_mcp_parity(text: &str) -> settings::Settings {
+    let cli = settings::parse(text).unwrap();
+    let daemon = model::parse_host_settings(text).unwrap();
+    // Includes every normalized field, defaults, stored approvals, hashes and server order.
+    assert_eq!(format!("{:?}", cli.mcp()), format!("{:?}", daemon.mcp()));
+    assert_eq!(cli.mcp().orphans(), daemon.mcp().orphans());
+    for (a, b) in cli.mcp().servers().iter().zip(daemon.mcp().servers()) {
+        assert_eq!(a.canonical_json(), b.canonical_json());
+        assert_eq!(a.transport().as_str(), b.transport().as_str());
+        assert_eq!(cli.mcp().state(a).as_str(), daemon.mcp().state(b).as_str());
+        assert_eq!(
+            cli.mcp().effective_tools(a),
+            daemon.mcp().effective_tools(b)
+        );
+    }
+    assert_eq!(cli_summary(text), daemon_summary(text));
+    cli
+}
+
+fn assert_mcp_refused(text: &str, kind: &str) {
+    let cli = settings::parse(text).expect_err(text);
+    let daemon = model::parse_host_settings(text).expect_err(text);
+    assert_eq!(cli.kind.as_str(), kind, "{text}");
+    assert_eq!(cli.kind.as_str(), daemon.kind.as_str(), "{text}");
+    assert_eq!(cli.detail, daemon.detail, "{text}");
+}
+
+#[test]
+fn mcp_canonical_bytes_and_hashes_are_golden() {
+    let stdio = r#"{"args":[],"cwd":"/workspace","env":{},"label":"sample","program":"/opt/mcp/server","timeout_ms":8000,"transport":"stdio","ttl_ms":10000}"#;
+    let http = r#"{"bearer_env":"MCP_API_KEY","label":"sample","timeout_ms":8000,"transport":"http","ttl_ms":10000,"url":"https://example.test/mcp"}"#;
+    let no_bearer = r#"{"label":"sample","timeout_ms":8000,"transport":"http","ttl_ms":10000,"url":"https://example.test/mcp"}"#;
+    let mut bearer = mcp_http();
+    bearer["bearer_env"] = json!("MCP_API_KEY");
+    for (server, bytes, hash) in [
+        (
+            mcp_stdio("sample"),
+            stdio,
+            "d9849aec32fa7930f69d2ad2a122d7b4fcad513896720a8632d2ef2dca601fe0",
+        ),
+        (
+            bearer,
+            http,
+            "1a34bc2356b0a70737bc78e64b57e2c9fe7633789129f694aaa8a80f911d555a",
+        ),
+        (
+            mcp_http(),
+            no_bearer,
+            "6d1d8c90385239ac9d746c496eee914801477afbe44085fdbb3fb73103f771d6",
+        ),
+    ] {
+        let parsed = assert_mcp_parity(&mcp_file(server.clone()).to_string());
+        let actual = &parsed.mcp().servers()[0];
+        assert_eq!(actual.canonical_json(), bytes);
+        assert_eq!(actual.definition_hash, hash);
+        assert_eq!(actual.timeout_ms, 8000);
+        assert_eq!(actual.ttl_ms, 10000);
+        assert_eq!(parsed.mcp().state(actual).as_str(), "pending");
+        assert!(parsed.mcp().effective_tools(actual).is_empty());
+        assert_eq!(
+            settings::McpServer::parse(&server.to_string()).unwrap(),
+            *actual
+        );
+        assert_eq!(settings::McpServer::parse(bytes).unwrap(), *actual);
+        let mut explicit = server;
+        explicit["timeout_ms"] = json!(8000);
+        explicit["ttl_ms"] = json!(10000);
+        if actual.transport().as_str() == "stdio" {
+            explicit["args"] = json!([]);
+            explicit["env"] = json!({});
+            assert_eq!(
+                actual.launch,
+                settings::McpLaunch::Stdio {
+                    program: "/opt/mcp/server".into(),
+                    cwd: "/workspace".into(),
+                    args: vec![],
+                    env: Default::default(),
+                }
+            );
+        }
+        let explicit = assert_mcp_parity(&mcp_file(explicit).to_string());
+        assert_eq!(explicit.mcp().servers()[0], *actual);
+    }
+}
+
+#[test]
+fn mcp_defaults_mixed_settings_maps_and_orphans_agree() {
+    for text in [
+        r#"{"version":1}"#,
+        r#"{"version":1,"mcp":{}}"#,
+        r#"{"version":1,"mcp":{"servers":[]}}"#,
+        r#"{"version":1,"mcp":{"approvals":{}}}"#,
+        r#"{"version":1,"cli":[{"label":"sample","program":"/bin/date"}]}"#,
+    ] {
+        let parsed = assert_mcp_parity(text);
+        assert!(parsed.mcp().servers().is_empty());
+        assert!(parsed.mcp().approvals().is_empty());
+    }
+    let mut file = mcp_file(mcp_stdio("sample"));
+    file["cli"] = json!([entry("sample")]);
+    file["approvals"] = json!({"sample":HASH});
+    file["mcp"]["servers"].as_array_mut().unwrap().push(json!({
+        "label":"remote","transport":"http","url":"HTTPS://Example.test:443/%6dcp?b=2&a=1"
+    }));
+    file["mcp"]["approvals"] = json!({
+        "z-gone":{"hash":HASH,"tools":["read"]},
+        "a-gone":{"hash":HASH,"tools":[]}
+    });
+    let parsed = assert_mcp_parity(&file.to_string());
+    assert_eq!(parsed.entries().len(), 1);
+    assert_eq!(
+        parsed
+            .mcp()
+            .servers()
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect::<Vec<_>>(),
+        ["sample", "remote"]
+    );
+    assert_eq!(parsed.mcp().orphans(), ["a-gone", "z-gone"]);
+    assert_eq!(
+        parsed.mcp().server("sample"),
+        Some(&parsed.mcp().servers()[0])
+    );
+    assert!(parsed.mcp().server("missing").is_none());
+    assert_eq!(
+        parsed.mcp().state(&parsed.mcp().servers()[0]).as_str(),
+        "pending"
+    );
+
+    let text = format!(
+        r#"{{"version":1,"mcp":{{"servers":[{{"label":"sample","transport":"stdio","program":"/opt/mcp/server","cwd":"/workspace","env":{{"Z":"first","a":"literal","Z":"last"}}}}],"approvals":{{"sample":{{"hash":"bad","tools":[]}},"sample":{{"hash":"{HASH}","tools":["a","Z","_","-",".","A"]}}}}}}}}"#
+    );
+    let parsed = assert_mcp_parity(&text);
+    assert_eq!(
+        parsed.mcp().approvals()["sample"].tools,
+        ["-", ".", "A", "Z", "_", "a"]
+    );
+    match &parsed.mcp().servers()[0].launch {
+        settings::McpLaunch::Stdio { env, .. } => {
+            assert_eq!(env["Z"], "last");
+            assert_eq!(env["a"], "literal");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn mcp_hashes_bind_literal_launch_data_but_not_approvals() {
+    let mut base = mcp_stdio("sample");
+    base["args"] = json!(["{slot}", "--literal=a b", "é"]);
+    base["env"] = json!({"Z":"last","A":"first"});
+    let parsed = assert_mcp_parity(&mcp_file(base.clone()).to_string());
+    let original = &parsed.mcp().servers()[0];
+    let reordered = r#"{"version":1,"mcp":{"servers":[{"env":{"A":"first","Z":"last"},"cwd":"/workspace","program":"/opt/mcp/server","transport":"stdio","label":"sample","args":["{slot}","--literal=a b","é"]}]}}"#;
+    assert_eq!(assert_mcp_parity(reordered).mcp().servers()[0], *original);
+    for (key, value) in [
+        ("label", json!("other")),
+        ("program", json!("/opt/mcp/other")),
+        ("cwd", json!("/workspace/.")),
+        ("args", json!(["é", "--literal=a b", "{slot}"])),
+        ("env", json!({"Z":"changed","A":"first"})),
+        ("env", json!({"OTHER":"last","A":"first"})),
+        ("timeout_ms", json!(1)),
+        ("ttl_ms", json!(0)),
+    ] {
+        let mut changed = base.clone();
+        changed[key] = value;
+        let changed = assert_mcp_parity(&mcp_file(changed).to_string());
+        assert_ne!(
+            changed.mcp().servers()[0].definition_hash,
+            original.definition_hash,
+            "{key}"
+        );
+    }
+    let mut file = mcp_file(base);
+    file["mcp"]["approvals"] = json!({
+        "sample":{"hash":original.definition_hash,"tools":["z.read","A.read","a.read"]}
+    });
+    let approved = assert_mcp_parity(&file.to_string());
+    let server = &approved.mcp().servers()[0];
+    assert_eq!(server, original);
+    assert_eq!(approved.mcp().state(server).as_str(), "approved");
+    assert_eq!(
+        approved.mcp().effective_tools(server),
+        ["A.read", "a.read", "z.read"]
+    );
+    for (key, value) in [
+        ("program", json!("/opt/mcp/other")),
+        ("args", json!(["changed"])),
+    ] {
+        let mut changed = file.clone();
+        changed["mcp"]["servers"][0][key] = value;
+        let changed = assert_mcp_parity(&changed.to_string());
+        let server = &changed.mcp().servers()[0];
+        assert_eq!(changed.mcp().state(server).as_str(), "changed");
+        assert!(changed.mcp().effective_tools(server).is_empty());
+        assert_eq!(
+            changed.mcp().approvals()["sample"].tools,
+            ["A.read", "a.read", "z.read"]
+        );
+    }
+    let mut no_approval = file;
+    no_approval["mcp"]["approvals"] = json!({});
+    let pending = assert_mcp_parity(&no_approval.to_string());
+    assert_eq!(pending.mcp().servers()[0], *original);
+    assert!(pending
+        .mcp()
+        .effective_tools(&pending.mcp().servers()[0])
+        .is_empty());
+
+    let base = mcp_http();
+    let original = assert_mcp_parity(&mcp_file(base.clone()).to_string());
+    for (key, value) in [
+        ("url", json!("https://EXAMPLE.test/mcp")),
+        ("url", json!("https://example.test/%6dcp")),
+        ("bearer_env", json!("MCP_API_KEY")),
+        ("timeout_ms", json!(1)),
+        ("ttl_ms", json!(0)),
+    ] {
+        let mut changed = base.clone();
+        changed[key] = value;
+        let changed = assert_mcp_parity(&mcp_file(changed).to_string());
+        assert_ne!(
+            original.mcp().servers()[0].definition_hash,
+            changed.mcp().servers()[0].definition_hash
+        );
+    }
+}
+
+#[test]
+fn mcp_schema_is_strict_in_both_parsers() {
+    for value in [Value::Null, json!([]), json!("wrong"), json!(false)] {
+        assert_mcp_refused(&json!({"version":1,"mcp":value}).to_string(), "schema");
+    }
+    for key in ["servers", "approvals", "unknown"] {
+        assert_mcp_refused(&json!({"version":1,"mcp":{key:null}}).to_string(), "schema");
+    }
+    for server in [mcp_stdio("sample"), mcp_http()] {
+        for key in server.as_object().unwrap().keys() {
+            let mut missing = server.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert_mcp_refused(&mcp_file(missing).to_string(), "schema");
+        }
+        for key in ["label", "transport", "timeout_ms", "ttl_ms"] {
+            for value in [Value::Null, json!([]), json!(false), json!(-1), json!(1.5)] {
+                let mut invalid = server.clone();
+                invalid[key] = value;
+                assert_mcp_refused(&mcp_file(invalid).to_string(), "schema");
+            }
+        }
+        let mut unknown = server;
+        unknown["unknown"] = json!(true);
+        assert_mcp_refused(&mcp_file(unknown).to_string(), "schema");
+    }
+    for (base, fields) in [
+        (
+            mcp_stdio("sample"),
+            vec![
+                ("url", json!("https://example.test/mcp")),
+                ("bearer_env", json!("TOKEN")),
+            ],
+        ),
+        (
+            mcp_http(),
+            vec![
+                ("program", json!("/opt/mcp/server")),
+                ("args", json!([])),
+                ("env", json!({})),
+                ("cwd", json!("/workspace")),
+            ],
+        ),
+    ] {
+        for (field, value) in fields {
+            let mut invalid = base.clone();
+            invalid[field] = value;
+            assert_mcp_refused(&mcp_file(invalid).to_string(), "schema");
+        }
+    }
+    for (base, fields) in [
+        (mcp_stdio("sample"), vec!["program", "cwd", "args", "env"]),
+        (mcp_http(), vec!["url", "bearer_env"]),
+    ] {
+        for field in fields {
+            let mut invalid = base.clone();
+            invalid[field] = Value::Null;
+            assert_mcp_refused(&mcp_file(invalid).to_string(), "schema");
+        }
+    }
+    for transport in ["sse", "STDIO", "HTTP", "local", ""] {
+        let mut invalid = mcp_stdio("sample");
+        invalid["transport"] = json!(transport);
+        assert_mcp_refused(&mcp_file(invalid).to_string(), "schema");
+    }
+    for approval in [
+        Value::Null,
+        json!([HASH, []]),
+        json!({}),
+        json!({"hash":HASH}),
+        json!({"tools":[]}),
+        json!({"hash":HASH,"tools":null}),
+        json!({"hash":null,"tools":[]}),
+        json!({"hash":HASH,"tools":[],"unknown":true}),
+        json!({"hash":HASH,"tools":[1]}),
+        json!({"hash":HASH,"tools":"read"}),
+    ] {
+        assert_mcp_refused(
+            &json!({"version":1,"mcp":{"approvals":{"gone":approval}}}).to_string(),
+            "schema",
+        );
+    }
+    for text in [
+        r#"{"version":1,"mcp":{},"mcp":{}}"#,
+        r#"{"version":1,"mcp":{"servers":[],"servers":[]}}"#,
+        r#"{"version":1,"mcp":{"approvals":{},"approvals":{}}}"#,
+        r#"{"version":1,"mcp":{"servers":[{"transport":"stdio","transport":"stdio","label":"sample","program":"/opt/mcp/server","cwd":"/workspace"}]}}"#,
+        r#"{"version":1,"mcp":{"servers":[{"transport":"stdio","label":"sample","label":"sample","program":"/opt/mcp/server","cwd":"/workspace"}]}}"#,
+        r#"{"version":1,"mcp":{"servers":[{"transport":"http","label":"sample","url":"https://example.test","url":"https://example.test"}]}}"#,
+    ] {
+        assert_mcp_refused(text, "schema");
+    }
+    for field in ["hash", "tools"] {
+        let text = format!(
+            r#"{{"version":1,"mcp":{{"approvals":{{"gone":{{"hash":"{HASH}","tools":[],"{field}":null}}}}}}}}"#
+        );
+        assert_mcp_refused(&text, "schema");
+    }
+}
+
+#[test]
+fn mcp_labels_paths_urls_and_names_are_validated_without_io() {
+    for label in [
+        "".to_owned(),
+        "-first".into(),
+        "Upper".into(),
+        "a_b".into(),
+        "é".into(),
+        "x".repeat(65),
+    ] {
+        assert_mcp_refused(&mcp_file(mcp_stdio(&label)).to_string(), "entry");
+        assert_mcp_refused(
+            &json!({"version":1,"mcp":{"approvals":{label:{"hash":HASH,"tools":[]}}}}).to_string(),
+            "approvals",
+        );
+    }
+    for key in ["program", "cwd"] {
+        for path in ["", "relative/path", "~/server", "/bad\0path"] {
+            let mut invalid = mcp_stdio("sample");
+            invalid[key] = json!(path);
+            assert_mcp_refused(&mcp_file(invalid).to_string(), "entry");
+        }
+    }
+    for (key, value) in [
+        ("args", json!(["bad\0arg"])),
+        ("env", json!({"VALID":"bad\0value"})),
+        ("timeout_ms", json!(0)),
+        ("timeout_ms", json!(8001)),
+        ("ttl_ms", json!(3_600_001)),
+    ] {
+        for mut invalid in [mcp_stdio("sample"), mcp_http()] {
+            if invalid["transport"] == "http" && matches!(key, "args" | "env") {
+                continue;
+            }
+            invalid[key] = value.clone();
+            assert_mcp_refused(&mcp_file(invalid).to_string(), "entry");
+        }
+    }
+    for name in [
+        "".to_owned(),
+        "1FIRST".into(),
+        "A-B".into(),
+        "A=B".into(),
+        "é".into(),
+        "A\0B".into(),
+        "A".repeat(65),
+    ] {
+        let mut invalid = mcp_stdio("sample");
+        invalid["env"] = json!({name.clone():"value"});
+        assert_mcp_refused(&mcp_file(invalid).to_string(), "entry");
+        let mut invalid = mcp_http();
+        invalid["bearer_env"] = json!(name);
+        assert_mcp_refused(&mcp_file(invalid).to_string(), "entry");
+    }
+    let mut invalid = mcp_http();
+    invalid["bearer_env"] = json!("lowercase");
+    assert_mcp_refused(&mcp_file(invalid).to_string(), "entry");
+    for url in [
+        "",
+        "/relative",
+        "http://example.test/mcp",
+        "https:example.test/mcp",
+        "https://",
+        "https:///example.test",
+        "https://user@example.test/mcp",
+        "https://user:password@example.test",
+        "https://@example.test",
+        "https://example.test/#",
+        "https://example.test/#fragment",
+        "https://example.test/a b",
+        " https://example.test",
+        "https://example.test/\n",
+        "https://example.test/\u{7f}",
+        "https://example.test/\u{a0}",
+    ] {
+        let mut invalid = mcp_http();
+        invalid["url"] = json!(url);
+        assert_mcp_refused(&mcp_file(invalid).to_string(), "entry");
+    }
+    for url in [
+        "https://example.test:8443/a?x=%20",
+        "https://[::1]/mcp",
+        "HTTPS://Example.test:443/%6dcp",
+    ] {
+        let mut server = mcp_http();
+        server["url"] = json!(url);
+        let parsed = assert_mcp_parity(&mcp_file(server).to_string());
+        assert_eq!(
+            serde_json::from_str::<Value>(&parsed.mcp().servers()[0].canonical_json()).unwrap()
+                ["url"],
+            url
+        );
+    }
+    for hash in [
+        "".to_owned(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+    ] {
+        assert_mcp_refused(
+            &json!({"version":1,"mcp":{"approvals":{"gone":{"hash":hash,"tools":[]}}}}).to_string(),
+            "approvals",
+        );
+    }
+    for tool in [
+        "".to_owned(),
+        "a/b".into(),
+        "a b".into(),
+        "é".into(),
+        "a\0b".into(),
+        "a".repeat(129),
+    ] {
+        assert_mcp_refused(
+            &json!({"version":1,"mcp":{"approvals":{"gone":{"hash":HASH,"tools":[tool]}}}})
+                .to_string(),
+            "approvals",
+        );
+    }
+    assert_mcp_refused(
+        &json!({"version":1,"mcp":{"approvals":{"gone":{"hash":HASH,"tools":["read","read"]}}}})
+            .to_string(),
+        "approvals",
+    );
+    assert_mcp_refused(
+        &json!({"version":1,"mcp":{"servers":[mcp_stdio("sample"),mcp_stdio("sample")]}})
+            .to_string(),
+        "entry",
+    );
+}
+
+#[test]
+fn mcp_exact_bounds_and_no_extra_cli_corpus_limits() {
+    let mut server = mcp_stdio(&"a".repeat(64));
+    server["program"] = json!(format!("/{}", "p".repeat(5000)));
+    server["cwd"] = json!("/workspace/./named/../directory");
+    server["args"] = json!(vec!["literal".repeat(700); 65]);
+    server["env"] = json!((0..40)
+        .map(|n| (format!("e_{n}"), "value"))
+        .collect::<std::collections::BTreeMap<_, _>>());
+    server["timeout_ms"] = json!(1);
+    server["ttl_ms"] = json!(0);
+    let parsed = assert_mcp_parity(&mcp_file(server.clone()).to_string());
+    assert_eq!(parsed.mcp().servers()[0].timeout_ms, 1);
+    assert_eq!(parsed.mcp().servers()[0].ttl_ms, 0);
+    let canonical: Value =
+        serde_json::from_str(&parsed.mcp().servers()[0].canonical_json()).unwrap();
+    assert_eq!(canonical["cwd"], server["cwd"]);
+    assert_eq!(canonical["args"], server["args"]);
+    assert_eq!(canonical["env"], server["env"]);
+    let tools = (0..64).map(|n| format!("Tool-{n:02}")).collect::<Vec<_>>();
+    let mut servers = (0..16)
+        .map(|n| mcp_stdio(&format!("server-{n}")))
+        .collect::<Vec<_>>();
+    let file = json!({"version":1,"mcp":{"servers":servers,"approvals":{
+        "server-0":{"hash":HASH,"tools":tools},
+        "gone":{"hash":HASH,"tools":["t".repeat(128),"Case","case"]}
+    }}});
+    let parsed = assert_mcp_parity(&file.to_string());
+    assert_eq!(parsed.mcp().servers().len(), 16);
+    assert_eq!(parsed.mcp().approvals()["server-0"].tools.len(), 64);
+    servers.push(mcp_stdio("server-16"));
+    assert_mcp_refused(
+        &json!({"version":1,"mcp":{"servers":servers}}).to_string(),
+        "entry",
+    );
+    assert_mcp_refused(
+        &json!({"version":1,"mcp":{"approvals":{"gone":{
+            "hash":HASH,"tools":(0..65).map(|n| format!("tool{n}")).collect::<Vec<_>>()
+        }}}})
+        .to_string(),
+        "approvals",
+    );
+    for mut server in [mcp_stdio("sample"), mcp_http()] {
+        server["timeout_ms"] = json!(8000);
+        server["ttl_ms"] = json!(3_600_000);
+        if server["transport"] == "http" {
+            server["bearer_env"] = json!("A".repeat(64));
+        } else {
+            server["env"] = json!({"a".repeat(64):"value","_":"value"});
+        }
+        assert_mcp_parity(&mcp_file(server).to_string());
+    }
+}
+
+#[test]
+fn mcp_preserves_parser_failure_order_and_safe_diagnostics() {
+    let mut file = mcp_file(mcp_stdio("sample"));
+    file["mcp"]["servers"][0]["program"] = json!("REJECTED-PAYLOAD");
+    file["mcp"]["approvals"] = json!({"gone":{"hash":"bad","tools":[]}});
+    assert_mcp_refused(&file.to_string(), "entry");
+    let error = settings::parse(&file.to_string()).unwrap_err();
+    assert!(!error.detail.contains("REJECTED-PAYLOAD"));
+    file["version"] = json!(2);
+    file["mcp"] = Value::Null;
+    assert_mcp_refused(&file.to_string(), "version");
+    assert_mcp_refused(&format!("{}{}", file, " ".repeat(1_048_576)), "too_large");
+    assert_mcp_refused(r#"{"version":1,"mcp":{}"#, "json");
+    let mut file = mcp_file(mcp_stdio("sample"));
+    file["cli"] = json!([{"label":"Bad","program":"/bin/date"}]);
+    file["mcp"]["servers"][0]["program"] = json!("relative");
+    let error = settings::parse(&file.to_string()).unwrap_err();
+    assert!(error.detail.starts_with("cli[0].label"));
+    assert_mcp_refused(&file.to_string(), "entry");
+}
+
+#[test]
+fn mcp_http_approvals_are_bound_to_url_and_bearer_name() {
+    let mut definition = mcp_http();
+    definition["bearer_env"] = json!("MCP_API_KEY");
+    let normalized = settings::McpServer::parse(&definition.to_string()).unwrap();
+    let mut file = mcp_file(definition);
+    file["mcp"]["approvals"] = json!({
+        "sample":{"hash":normalized.definition_hash,"tools":["read"]}
+    });
+    let approved = assert_mcp_parity(&file.to_string());
+    assert_eq!(
+        approved.mcp().state(&approved.mcp().servers()[0]).as_str(),
+        "approved"
+    );
+    assert_eq!(
+        approved.mcp().effective_tools(&approved.mcp().servers()[0]),
+        ["read"]
+    );
+    for (field, value) in [
+        ("url", json!("https://example.test/changed")),
+        ("bearer_env", json!("OTHER_API_KEY")),
+    ] {
+        let mut changed = file.clone();
+        changed["mcp"]["servers"][0][field] = value;
+        let changed = assert_mcp_parity(&changed.to_string());
+        let server = &changed.mcp().servers()[0];
+        assert_eq!(changed.mcp().state(server).as_str(), "changed");
+        assert!(changed.mcp().effective_tools(server).is_empty());
+        assert_eq!(changed.mcp().approvals()["sample"].tools, ["read"]);
+    }
+    file["mcp"]["servers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("bearer_env");
+    let changed = assert_mcp_parity(&file.to_string());
+    assert_eq!(
+        changed.mcp().state(&changed.mcp().servers()[0]).as_str(),
+        "changed"
+    );
+    assert!(changed
+        .mcp()
+        .effective_tools(&changed.mcp().servers()[0])
+        .is_empty());
+}
+
+#[test]
+fn proposed_mcp_validation_refuses_bad_selected_labels_and_launches() {
+    for (mut server, field, value) in [
+        (mcp_stdio("sample"), "label", json!("Invalid Source Name")),
+        (mcp_stdio("sample"), "program", json!("relative")),
+        (mcp_http(), "url", json!("http://example.test")),
+    ] {
+        server[field] = value;
+        let error = settings::McpServer::parse(&server.to_string()).unwrap_err();
+        assert_eq!(error.kind.as_str(), "entry");
+    }
+    assert_eq!(
+        settings::McpServer::parse(&" ".repeat(1_048_577))
+            .unwrap_err()
+            .kind
+            .as_str(),
+        "too_large"
+    );
+    assert_eq!(
+        settings::McpServer::parse("{}").unwrap_err().kind.as_str(),
+        "schema"
+    );
+}
+
+#[test]
+fn actual_cli_and_mcp_writes_preserve_each_others_accepted_branches_and_parser_parity() {
+    use combine_cli::approvals::{self, ApprovalsAction, Confirm, ConfirmError, McpAction};
+    use combined::testing::ShortTempDir;
+    struct Yes;
+    impl Confirm for Yes {
+        fn confirm(&mut self, _: &str) -> Result<bool, ConfirmError> {
+            Ok(true)
+        }
+    }
+    let dir = ShortTempDir::new();
+    let path = dir.path().join("settings.json");
+    let mut http = mcp_http();
+    http["label"] = json!("remote");
+    let original = json!({
+        "version":1, "cli":[full_entry()],
+        "approvals":{"cli-orphan":HASH},
+        "mcp":{"servers":[mcp_stdio("sample"), http],
+            "approvals":{"mcp-orphan":{"hash":HASH,"tools":["orphan.tool"]}}}
+    });
+    std::fs::write(&path, original.to_string()).unwrap();
+    let mut previous = original;
+    for action in [
+        ApprovalsAction::Approve("git-log".into()),
+        ApprovalsAction::Mcp(McpAction::Approve {
+            name: "sample".into(),
+            proposal: false,
+            label: None,
+            from: None,
+            project: None,
+        }),
+        ApprovalsAction::Mcp(McpAction::ApproveTool {
+            label: "sample".into(),
+            tool: "issues.read".into(),
+        }),
+        ApprovalsAction::Revoke("git-log".into()),
+        ApprovalsAction::Mcp(McpAction::RevokeTool {
+            label: "sample".into(),
+            tool: "issues.read".into(),
+        }),
+        ApprovalsAction::Mcp(McpAction::Revoke("sample".into())),
+    ] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            approvals::run(&action, &path, &mut Yes, &mut out, &mut err),
+            0,
+            "{action:?}: {}",
+            String::from_utf8_lossy(&err)
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let current: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(current["cli"], previous["cli"]);
+        assert_eq!(current["mcp"]["servers"], previous["mcp"]["servers"]);
+        if matches!(action, ApprovalsAction::Mcp(_)) {
+            assert_eq!(current["approvals"], previous["approvals"]);
+        } else if previous["mcp"]["approvals"].get("mcp-orphan").is_none() {
+            assert_eq!(current["mcp"]["approvals"], previous["mcp"]["approvals"]);
+        }
+        assert!(current["approvals"].get("cli-orphan").is_none());
+        assert!(current["mcp"]["approvals"].get("mcp-orphan").is_none());
+        let parsed = assert_mcp_parity(&text);
+        assert!(parsed.orphans().is_empty());
+        assert!(parsed.mcp().orphans().is_empty());
+        assert_eq!(cli_summary(&text), daemon_summary(&text));
+        previous = current;
+    }
+}
