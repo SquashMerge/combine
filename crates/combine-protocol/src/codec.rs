@@ -27,6 +27,7 @@ use crate::frame::{
 use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, Seq};
 use crate::mcp::Mcp;
 use crate::plugins::SpacePlugins;
+use crate::results::LATER_PAGES_MAX;
 
 pub(crate) mod sealed {
     pub trait Sealed: Sized {
@@ -386,13 +387,32 @@ impl sealed::Sealed for DaemonMessage {
                     &m.bytes,
                 ));
             }
-            Self::Panels(m) => check_selection_empty(m).map_err(invalid_shape)?,
+            Self::Panels(m) => {
+                check_selection_empty(m).map_err(invalid_shape)?;
+                check_later_pages(m).map_err(invalid_shape)?;
+            }
             Self::SelectionSet(m) => validate_selection_key(&m.key).map_err(invalid_shape)?,
             Self::SelectionCleared(m) => validate_selection_key(&m.key).map_err(invalid_shape)?,
             Self::PageRequested(m) => m.validate().map_err(invalid_shape)?,
             _ => {}
         }
         to_json(self)
+    }
+}
+
+/// The encoder refuses what the decoder would: an announcement lists at most
+/// [`LATER_PAGES_MAX`] later pages.
+fn check_later_pages(panels: &Panels) -> Result<(), &'static str> {
+    if panels.panels.iter().any(|panel| {
+        panel
+            .plugin
+            .as_ref()
+            .and_then(|plugin| plugin.announcement.as_ref())
+            .is_some_and(|announcement| announcement.later_pages.len() > LATER_PAGES_MAX)
+    }) {
+        Err("later_pages lists more than 64 pages")
+    } else {
+        Ok(())
     }
 }
 

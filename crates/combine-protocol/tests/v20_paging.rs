@@ -240,3 +240,33 @@ fn later_pages_accepts_64_and_rejects_65_null_and_non_integers() {
         assert!(is_bad_json(decode_daemon(&panels_with(bad))), "{bad}");
     }
 }
+
+#[test]
+fn later_pages_encodes_64_and_refuses_65() {
+    let with_pages = |n: u64| {
+        let mut message = decode_daemon(&panels_with("")).unwrap();
+        let DaemonMessage::Panels(list) = &mut message else {
+            panic!("expected panels");
+        };
+        let announcement = list.panels[0]
+            .plugin
+            .as_mut()
+            .and_then(|plugin| plugin.announcement.as_mut())
+            .expect("an announcement");
+        announcement.later_pages = (1..=n).collect();
+        message
+    };
+    let encoded = with_pages(LATER_PAGES_MAX as u64).encode().unwrap();
+    let ids: Vec<String> = (1..=64).map(|id| id.to_string()).collect();
+    assert_eq!(
+        encoded,
+        control_frame(&panels_with(&format!(
+            r#","later_pages":[{}]"#,
+            ids.join(",")
+        )))
+    );
+    assert!(matches!(
+        with_pages(LATER_PAGES_MAX as u64 + 1).encode(),
+        Err(EncodeError::Json { .. })
+    ));
+}
