@@ -16,18 +16,18 @@ SPEC.md, rev 21, is the source of truth for the behavior checked here.
 
 | Machine | Role | Hardware and OS | Software |
 | --- | --- | --- | --- |
-| personal MBP (`jason.local`) | client | Intel (x86_64), macOS 27.2 | `Combine.app`, built on the mini for `x86_64-apple-darwin` |
-| `mini` (`jasons-mac-mini`) | agent host | Apple Silicon, macOS | `combined` (release) under launchd |
+| personal MBP (`laptop.local`) | client | Intel (x86_64), macOS 27.2 | `Combine.app`, built on the mini for `x86_64-apple-darwin` |
+| `mini` (`homebox`) | agent host | Apple Silicon, macOS | `combined` (release) under launchd |
 | `work-mbp` (hostname `Mac`) | agent host | Apple Silicon, macOS | `combined` (release) under launchd |
 
 - **Build.** Both hosts ran the same `combined` release build, made from main `ffb4bcb` (PR #39 merged). The app came from the S9 branch, which adds packaging and the CSP fix below.
 - **herdr-core.** Each host ran an isolated herdr-core session, `m1demo`, under `/tmp/m1d`, started with `tools/m1demo/m1demo.sh up`. Each core has two demo projects, `<host>-alpha` and `<host>-beta`, holding zsh, `top`, vim and the latency echo program. `daemon.json` points `combined` at that session's socket. The default herdr-core, which runs the agents on these machines, was not used.
-- **Client config.** `hosts.json` on the MBP has two entries: `{ "name": "mini", "ssh": "jcarreira@jasons-mac-mini" }` and `{ "name": "work-mbp", "ssh": "work-mbp" }`. On first contact the client recorded both host IDs: mini `e9ac53d8-…`, work-mbp `0bb928f1-…`.
-- **Network.** `jasons-mac-mini` resolves through Tailscale MagicDNS to its tailnet address, and the mini has Tailscale SSH on. So the app's ssh to `mini` is answered by `tailscaled`, over WireGuard, not by OpenSSH. Ping between the MBP and the mini is about 0.2 ms.
+- **Client config.** `hosts.json` on the MBP has two entries: `{ "name": "mini", "ssh": "me@homebox" }` and `{ "name": "work-mbp", "ssh": "work-mbp" }`. On first contact the client recorded both host IDs: mini `e9ac53d8-…`, work-mbp `0bb928f1-…`.
+- **Network.** `homebox` resolves through Tailscale MagicDNS to its tailnet address, and the mini has Tailscale SSH on. So the app's ssh to `mini` is answered by `tailscaled`, over WireGuard, not by OpenSSH. Ping between the MBP and the mini is about 0.2 ms.
 
 ## Switching and restored layouts: pass
 
-- **Both hosts in the rail.** The rail showed both hosts as Connected, with their spaces: `jasons-mac-mini-alpha` and `jasons-mac-mini-beta`; `mac-alpha` and `mac-beta`.
+- **Both hosts in the rail.** The rail showed both hosts as Connected, with their spaces: `homebox-alpha` and `homebox-beta`; `mac-alpha` and `mac-beta`.
 - **Live terminals.** Selecting a space showed its first live terminal in the focused tile, painted from herdr-core. Typing reached the program, and the header showed `input: this panel` after the first keystroke.
 - **Switching both ways.** Switching between `mini` and `work-mbp` spaces kept every terminal live. Earlier output was still there when a space was selected again.
 - **Full-screen programs.** `top` updated live and vim rendered.
@@ -35,7 +35,7 @@ SPEC.md, rev 21, is the source of truth for the behavior checked here.
 
 ## Crash path: pass
 
-1. The test started with `jasons-mac-mini-alpha`'s zsh visible in the panel.
+1. The test started with `homebox-alpha`'s zsh visible in the panel.
 2. `tools/m1demo/m1demo.sh crash` sent SIGKILL to the `m1demo` core's own process. It checked the core id against the default core's first, and never signals the holder. After review, the script was made fail-closed. It pins the demo core id at `up`, and the default core's id must be read successfully. The id and the pid it kills now come from one status reply. It excludes every holder and our own process tree, and it checks the live process is herdr-core (`tools/m1demo/test_m1demo.py`).
 3. The holder kept zsh alive, and the next `hc server start` adopted it.
 4. The daemon did not restart: the adapter reconnected within its reopen window.
@@ -64,9 +64,9 @@ A bridge through a remote pty (`ssh -tt` with `stty raw`, so OpenSSH sets `TCP_N
 
 ### Runs under the lock: Tailscale SSH vs OpenSSH over the LAN
 
-These runs were taken under the large lock on 2026-11-24, from the livingroom MBP (`jason.local`, on Wi-Fi) to the mini's `combined connect`. Each has 2000 samples and 0 timeouts. They compare three bridges:
-- **Tailscale SSH:** `jasons-mac-mini`, answered by `tailscaled`.
-- **OpenSSH on the LAN:** `Jasons-Mac-Mini.local`.
+These runs were taken under the large lock on 2026-11-24, from a personal MBP (`laptop.local`, on Wi-Fi) to the mini's `combined connect`. Each has 2000 samples and 0 timeouts. They compare three bridges:
+- **Tailscale SSH:** `homebox`, answered by `tailscaled`.
+- **OpenSSH on the LAN:** `homebox.local`.
 - **macOS `sshd` over the tailnet:** `100.95.124.51`, with Tailscale SSH turned off on the mini, so port 22 on the tailnet reaches `sshd`.
 
 `tailscale ping` showed a direct path between the two machines (via 192.168.1.25:41641), not a DERP relay.
