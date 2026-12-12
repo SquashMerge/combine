@@ -341,3 +341,39 @@ fn on_lines_output_over_the_depth_cap_says_so(era: Era) {
 }
 
 both_eras!(on_lines_output_over_the_depth_cap_says_so);
+
+const PAGED_LOADER: &str = r#"import { ok, ref } from "@combine/loader";
+export default async function load(ctx) {
+  const issue = {
+    ref: ref("github", "github.com", "o/r", "1"),
+    title: "T",
+    state: "Open",
+    native_state: "open",
+    url: "https://example.com/1",
+    assignees: [],
+    labels: [],
+    updated_at: "2023-11-14T22:00:00Z",
+  };
+  return ok("combine/issue@1", [issue], { page: { next_cursor: ctx.page.cursor === null ? "c1" : "x", truncated: false } });
+}"#;
+
+fn run_loader_gives_a_paged_loader_a_null_cursor(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let paged = json!({
+        "source": PAGED_LOADER,
+        "type": "combine/issue@1",
+        "paging": {"mode": "append", "key": "/ref"},
+    });
+    let run = wire.tool("run_loader", paged);
+    assert!(!run.is_error, "{:?}", run.body);
+    assert_eq!(run.body["outcome"], "ok", "{:?}", run.body);
+    assert_eq!(run.body["page"]["next_cursor"], "c1");
+
+    let unpaged = json!({"source": PAGED_LOADER, "type": "combine/issue@1"});
+    let run = wire.tool("run_loader", unpaged);
+    assert!(!run.is_error, "{:?}", run.body);
+    assert_eq!(run.body["outcome"], "failed");
+    assert_eq!(run.body["error"]["code"], "loader_error");
+}
+
+both_eras!(run_loader_gives_a_paged_loader_a_null_cursor);

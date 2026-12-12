@@ -41,7 +41,9 @@ use crate::ports::{
 /// `false` for anything else JSON can't hold. Scheduled loads also get a deep-frozen selection
 /// snapshot as `ctx.state` and `ctx.selection`. Its ninth argument, `recordCheck`, is the host
 /// validator's function or `null`: when it isn't `null`, the runner calls it once with the text
-/// `JSON.stringify` gave, and answers that same text.
+/// `JSON.stringify` gave, and answers that same text. Its eleventh, `pageText`, is the JSON of
+/// `{ cursor }` for a `load` run of a paged panel, or `null`: the runner deep-freezes it as
+/// `ctx.page`, and without it reading `ctx.page` throws.
 ///
 /// It first replaces the builtins whose native code QuickJS can't interrupt and that a loader
 /// can do without: `normalize` throws, and `localeCompare` compares code points in JS, which the
@@ -179,7 +181,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
-  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck, selectionText) {
+  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck, selectionText, pageText) {
     const triggered = parse(eventText);
     let event = null;
     if (triggered !== null) {
@@ -193,6 +195,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       members.state = selection.state;
       members.selection = freeze({ last: selection.last });
     }
+    if (pageText != null) members.page = deepFreeze(parse(pageText));
     const ctx = new ProxyOf(freeze(members), {
       __proto__: null,
       get(target, key, receiver) {
@@ -785,7 +788,12 @@ fn run_in<'js>(
         .map(|selection| {
             serde_json::json!({ "state": selection.state, "last": selection.last }).to_string()
         });
-    let mut arguments = Args::new(ctx.clone(), 10);
+    let page_text = request
+        .page
+        .as_ref()
+        .filter(|_| lines.is_none())
+        .map(|page| serde_json::json!({ "cursor": page.cursor }).to_string());
+    let mut arguments = Args::new(ctx.clone(), 11);
     let pushed = arguments
         .push_arg(load)
         .and_then(|()| arguments.push_arg(request.params.as_str()))
@@ -796,7 +804,8 @@ fn run_in<'js>(
         .and_then(|()| arguments.push_arg(stream))
         .and_then(|()| arguments.push_arg(lines_arg))
         .and_then(|()| arguments.push_arg(record_check))
-        .and_then(|()| arguments.push_arg(selection_text.as_deref()));
+        .and_then(|()| arguments.push_arg(selection_text.as_deref()))
+        .and_then(|()| arguments.push_arg(page_text.as_deref()));
     if let Err(error) = pushed {
         return Raw::Threw(Stage::Setup, caught_from(ctx, error));
     }
@@ -975,6 +984,7 @@ mod tests {
 
     fn request(source: &str) -> LoaderRequest {
         LoaderRequest {
+            page: None,
             source: source.to_owned(),
             params: "{}".to_owned(),
             selection: None,
@@ -1205,6 +1215,7 @@ export default async function load(ctx) { return value; }"#,
         ];
         for selection in selections {
             let request = LoaderRequest {
+                page: None,
                 selection: selection.clone(),
                 ..request(
                     r#"export default function load(ctx) {
@@ -1293,6 +1304,7 @@ export default async function load(ctx) { return value; }"#,
     ) -> LoaderOutput {
         let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
         let request = LoaderRequest {
+            page: None,
             record_schema,
             ..request(source)
         };
@@ -1415,6 +1427,7 @@ export default async function load(ctx) { return value; }"#,
         let mut state = IsolateState::new(low());
         let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
         let request = LoaderRequest {
+            page: None,
             record_schema: Some(kind_schema()),
             selection: Some(crate::model::SelectionContext {
                 state: [(
@@ -1506,6 +1519,7 @@ export default async function load(ctx) { return value; }"#,
             },
         ] {
             let request = LoaderRequest {
+                page: None,
                 record_schema: Some(schema),
                 ..request(GOOD)
             };

@@ -8,6 +8,7 @@ use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use super::descriptor::{ColumnType, Descriptor, OwnDescriptor, RunDescriptor, XAxis};
+use super::paging::{check_paging_keys, ResultPage};
 use super::registry::{
     RecordType, RecordTypeRegistry, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES,
 };
@@ -261,6 +262,7 @@ impl ScheduledValidation {
             _ => None,
         };
         let count = valid.records.len();
+        let page = valid.page.as_ref().and_then(ResultPage::of);
         let refreshed = topic.map(|topic| ValidatedRefresh {
             topic,
             as_of: valid.as_of,
@@ -287,6 +289,7 @@ impl ScheduledValidation {
             },
             refreshed,
         )
+        .with_page(page)
     }
 }
 
@@ -508,7 +511,7 @@ fn envelope_violation(violation: Violation) -> InvalidOutput {
     }
 }
 
-fn record_violation(index: usize, violation: Violation) -> InvalidOutput {
+pub(super) fn record_violation(index: usize, violation: Violation) -> InvalidOutput {
     InvalidOutput {
         index: Some(index),
         pointer: cut_pointer(&violation.pointer),
@@ -740,16 +743,22 @@ fn check_result_as_of(
     let value: Value = serde_json::from_str(text).map_err(|_| {
         lone_surrogate(text).unwrap_or_else(|| root("the result isn't valid JSON".to_owned()))
     })?;
-    let (declared, paged, registry_descriptor) = match declaration {
+    let (declared, paged, paging_key, registry_descriptor) = match declaration {
         Declaration::Registry(descriptor) => (
             descriptor.record_type.name(),
             descriptor.paging.is_some(),
+            descriptor.paging.as_ref().map(|paging| paging.key.as_str()),
             Some(descriptor),
         ),
         Declaration::Own(descriptor, schema) => {
             // Keep the isolate's ordering even when the engine hands back unchecked text.
             validate_records(schema, descriptor.name(), &value)?;
-            (descriptor.name(), descriptor.paging().is_some(), None)
+            (
+                descriptor.name(),
+                descriptor.paging().is_some(),
+                descriptor.paging().map(|paging| paging.key.as_str()),
+                None,
+            )
         }
     };
 
@@ -859,6 +868,9 @@ fn check_result_as_of(
                 check_record_size(index, record)?;
             }
         }
+    }
+    if let Some(key) = paging_key {
+        check_paging_keys(key, &records)?;
     }
     Ok(ValidResult {
         records,

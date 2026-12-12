@@ -415,6 +415,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
         lines: String,
     ) -> Result<LoaderRun, LoaderEngineError> {
         let request = LoaderRequest {
+            page: None,
             selection: None,
             allowed_cli: Some(Vec::new()),
             events: LoaderEvents::default(),
@@ -434,6 +435,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
         lines: String,
     ) -> Result<LoaderRun, LoaderEngineError> {
         let request = LoaderRequest {
+            page: None,
             selection: None,
             allowed_cli: Some(Vec::new()),
             events: LoaderEvents::default(),
@@ -992,6 +994,7 @@ mod tests {
     /// The loader `export default async function load(ctx) { <body> }`.
     fn loader(body: &str) -> LoaderRequest {
         LoaderRequest {
+            page: None,
             source: format!("export default async function load(ctx) {{ {body} }}"),
             params: "{}".to_owned(),
             selection: None,
@@ -1344,6 +1347,7 @@ mod tests {
 
     fn request() -> LoaderRequest {
         LoaderRequest {
+            page: None,
             source: String::new(),
             params: "{}".to_owned(),
             selection: None,
@@ -1743,6 +1747,7 @@ mod tests {
     /// A loader whose `onLines` is `<body>`.
     fn mapper(body: &str) -> LoaderRequest {
         LoaderRequest {
+            page: None,
             source: format!(
                 "export default async function load(ctx) {{ return []; }}\n\
                  export async function onLines(ctx, lines) {{ {body} }}"
