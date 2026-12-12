@@ -433,16 +433,24 @@ fn an_edit_in_place_of_the_same_size_is_read() {
     write_trust(dir.path(), &before);
     let trust = watch_without_events(dir.path());
     assert_eq!(trust.current().file.manifests()[0].hash, "c".repeat(64));
-    let woken = Arc::new(Mutex::new(0u32));
-    let count = woken.clone();
-    trust.on_change(Box::new(move || *count.lock().unwrap() += 1));
+    // Each callback records the approval it was told of. The write truncates and then writes,
+    // so a check between the two can publish, and call back for, an invalid file first.
+    let told = Arc::new(Mutex::new(Vec::<String>::new()));
+    let record = told.clone();
+    let watched = Arc::downgrade(&trust);
+    trust.on_change(Box::new(move || {
+        if let Some(trust) = watched.upgrade() {
+            let current = trust.current();
+            let hash = current.file.manifests().first().map(|m| m.hash.clone());
+            record.lock().unwrap().extend(hash);
+        }
+    }));
 
     write_trust(dir.path(), &after);
-    // The snapshot is published before the callbacks run, so once one has run the snapshot
-    // it was told of is the current one.
     assert!(
-        wait_until(CHECKED, || *woken.lock().unwrap() >= 1),
-        "the edit in place woke no one"
+        wait_until(CHECKED, || told.lock().unwrap().contains(&"d".repeat(64))),
+        "no callback was told of the edit in place; told {:?}",
+        told.lock().unwrap()
     );
     assert_eq!(trust.current().file.manifests()[0].hash, "d".repeat(64));
     assert_eq!(

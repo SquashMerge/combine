@@ -18,9 +18,9 @@
 //! `.workspace/` holds ([`poll`]): it stats, without reading, `.workspace/` itself, the three
 //! files at its top, `panels/`, each panel folder and its panel files, and reports what changed
 //! since the check before. It never looks through a symlink, as the file store doesn't, and
-//! covers at most [`MAX_PANELS`] panel folders, keeping those it covered ahead of new ones as the
-//! daemon keeps the panels it serves. A space costs at most 405 stats a check, and a listing of
-//! `panels/` only when `panels/` itself changed or the last listing failed.
+//! checks every panel folder the listing reads, so whichever the daemon serves is checked. A
+//! space costs at most 1,433 stats a check, and a listing of `panels/` only when `panels/`
+//! itself changed or the last listing failed.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -286,7 +286,8 @@ struct Seen {
     /// Whether `listing` was read at this `panels` stamp. A listing that failed leaves the one
     /// before in place and this false, so the next check lists again.
     listed: bool,
-    /// The panel folders checked every second, by name.
+    /// The panel folders checked every second, by name: those [`cover`] picked at the last
+    /// listing.
     folders: Vec<SeenFolder>,
 }
 
@@ -298,6 +299,9 @@ struct Listing {
     folders: Vec<String>,
     /// Symlinks, which the daemon lists as skipped and never follows.
     links: Vec<String>,
+    /// Whether the listing stopped at [`PANEL_LIST_MAX`] + 1 entries, so folders past them
+    /// weren't read.
+    cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,9 +328,9 @@ fn look(space: &SpaceId, previous: Option<&Seen>) -> Seen {
 
 /// Stats what `space`'s `.workspace/` holds. `previous` is the check before: its listing is kept
 /// while `panels/` is unchanged, so `panels/` is listed only when it changed or the last listing
-/// failed. At most [`MAX_PANELS`] folders are checked, those [`cover`] picks, so a check costs at
-/// most 5 + 4 x [`MAX_PANELS`] stats, and one that lists `panels/` again at most
-/// [`MAX_PANELS`] more.
+/// failed. The folders checked are those [`cover`] picks, at most [`PANEL_LIST_MAX`] + 1 +
+/// [`MAX_PANELS`], so a check costs at most 5 + 4 x 357 = 1,433 stats, and one that lists
+/// `panels/` again at most 357 more.
 fn look_with(
     space: &SpaceId,
     previous: Option<&Seen>,
@@ -365,7 +369,7 @@ fn look_with(
             Ok(listing) => {
                 let names = cover(
                     &previous.map(checked).unwrap_or_default(),
-                    &listing.folders,
+                    &listing,
                     &panels_dir,
                 );
                 (listing, true, names)
@@ -403,29 +407,26 @@ fn look_with(
     }
 }
 
-/// The folders to check after a listing found `listed`: those `checked` before that are still
-/// there, then the rest of `listed` by name, up to [`MAX_PANELS`]. The daemon keeps a panel it
-/// serves however many folders sort before it, and admits new folders by name while it serves
-/// fewer than [`MAX_PANELS`], so this keeps checking the panels it serves. A folder checked
-/// before that the listing missed, as one past the entries a listing reads can be, is kept
-/// while it is still a directory.
-fn cover(checked: &[String], listed: &[String], panels: &Path) -> Vec<String> {
-    let mut names: Vec<String> = checked
-        .iter()
-        .filter(|name| {
-            listed.binary_search(name).is_ok() || Stamp::lstat(&panels.join(name)).is_dir()
-        })
-        .cloned()
-        .collect();
-    for name in listed {
-        if names.len() >= MAX_PANELS {
-            break;
-        }
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
+/// The folders to check after a listing found `listing`: every real directory it found, so
+/// whichever of them the daemon serves is checked, whatever state the daemon holds it in. When
+/// the listing was cut short, those `checked` before that it missed are kept too while they are
+/// still directories, up to [`MAX_PANELS`]: the daemon keeps a panel it serves that a listing
+/// misses, and serves at most [`MAX_PANELS`].
+fn cover(checked: &[String], listing: &Listing, panels: &Path) -> Vec<String> {
+    let mut names = listing.folders.clone();
+    if listing.cut {
+        let missed: Vec<String> = checked
+            .iter()
+            .filter(|name| {
+                listing.folders.binary_search(name).is_err()
+                    && Stamp::lstat(&panels.join(name)).is_dir()
+            })
+            .take(MAX_PANELS)
+            .cloned()
+            .collect();
+        names.extend(missed);
+        names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     }
-    names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     names
 }
 
@@ -433,7 +434,9 @@ fn cover(checked: &[String], listed: &[String], panels: &Path) -> Vec<String> {
 /// shorter list.
 fn list_panels(panels: &Path) -> io::Result<Listing> {
     let mut listing = Listing::default();
+    let mut read = 0;
     for entry in std::fs::read_dir(panels)?.take(PANEL_LIST_MAX + 1) {
+        read += 1;
         let entry = entry?;
         let kind = entry.file_type()?;
         let Ok(name) = entry.file_name().into_string() else {
@@ -448,6 +451,7 @@ fn list_panels(panels: &Path) -> io::Result<Listing> {
             listing.links.push(name);
         }
     }
+    listing.cut = read > PANEL_LIST_MAX;
     listing
         .folders
         .sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
@@ -1458,17 +1462,68 @@ mod tests {
         assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
         std::fs::write(panels.join("z/content.md"), "two").unwrap();
         assert_eq!(polled(&mut rig, &mut seen), ["panels/z/content.md"]);
-        assert_eq!(seen[&rig.space].folders.len(), MAX_PANELS);
-
-        // A folder that goes frees its place for the next by name.
-        std::fs::remove_dir_all(panels.join("z")).unwrap();
-        assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
         let last = format!("a{:03}", MAX_PANELS - 1);
         std::fs::write(panels.join(&last).join("content.md"), "x").unwrap();
         assert_eq!(
             polled(&mut rig, &mut seen),
             [format!("panels/{last}/content.md")]
         );
+    }
+
+    /// The other order: the folders checked before are empty, which the daemon doesn't count
+    /// against its panel limit, and a panel is then created past them.
+    #[test]
+    fn a_panel_created_past_a_hundred_empty_folders_is_checked() {
+        let mut rig = rig();
+        let panels = rig.workspace.join("panels");
+        for n in 0..MAX_PANELS - 1 {
+            std::fs::create_dir_all(panels.join(format!("e{n:03}"))).unwrap();
+        }
+        std::fs::create_dir(panels.join("a000")).unwrap();
+        std::fs::write(panels.join("a000/content.md"), "one").unwrap();
+        let mut seen = BTreeMap::new();
+        assert!(polled(&mut rig, &mut seen).is_empty());
+        std::fs::write(panels.join("a000/content.md"), "two").unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels/a000/content.md"]);
+
+        std::fs::create_dir(panels.join("z")).unwrap();
+        std::fs::write(panels.join("z/content.md"), "one").unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
+        std::fs::write(panels.join("z/content.md"), "two").unwrap();
+        std::fs::write(panels.join("a000/content.md"), "six").unwrap();
+        assert_eq!(
+            polled(&mut rig, &mut seen),
+            ["panels/a000/content.md", "panels/z/content.md"]
+        );
+    }
+
+    #[test]
+    fn a_listing_cut_short_keeps_the_folders_it_missed() {
+        let mut rig = rig();
+        let panels = rig.workspace.join("panels");
+        std::fs::create_dir_all(panels.join("p")).unwrap();
+        std::fs::write(panels.join("p/content.md"), "one").unwrap();
+        let mut seen = BTreeMap::new();
+        assert!(polled(&mut rig, &mut seen).is_empty());
+
+        // A listing that stopped before `p`, as one of a folder past 257 entries can.
+        let cut = |_: &Path| -> io::Result<Listing> {
+            Ok(Listing {
+                folders: vec!["q".to_string()],
+                links: Vec::new(),
+                cut: true,
+            })
+        };
+        std::fs::create_dir(panels.join("q")).unwrap();
+        let before = seen[&rig.space].clone();
+        let now = look_with(&rig.space, Some(&before), &cut);
+        let names: Vec<&str> = now.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["p", "q"]);
+        // A folder that is gone is not kept.
+        std::fs::remove_dir_all(panels.join("p")).unwrap();
+        let after = look_with(&rig.space, Some(&before), &cut);
+        let names: Vec<&str> = after.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["q"]);
     }
 
     #[test]

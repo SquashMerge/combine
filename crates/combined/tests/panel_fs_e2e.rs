@@ -226,6 +226,50 @@ fn a_panel_folder_replaced_by_rename_is_reread() {
     assert_eq!(rig.server.stats().connections(), 0);
 }
 
+/// The check covers whichever panels the daemon serves: here a panel created past 99 empty
+/// folders, which hold no panel and take no place under the limit, while the folders checked
+/// before already number 100 (#329).
+#[test]
+fn a_panel_created_past_99_empty_folders_shows_an_outside_edit() {
+    let rig = FsRig::new();
+    rig.panels
+        .create(&rig.space, named("a000", markdown("one")))
+        .unwrap();
+    rig.validated("a000");
+    for n in 0..99 {
+        fs::create_dir(rig.panel_dir(&format!("e{n:03}"))).unwrap();
+    }
+    // An edit seen after the empty folders were made: the check has listed them by then.
+    fs::write(rig.panel_dir("a000").join("content.md"), "two").unwrap();
+    rig.wait_for("a000", "showed the outside edit", |_, source| {
+        source == "two"
+    });
+
+    let deadline = Instant::now() + BOUND;
+    loop {
+        match rig.panels.create(&rig.space, named("z", markdown("one"))) {
+            Err(PanelApiError::PanelLimit { .. }) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            created => {
+                created.unwrap();
+                break;
+            }
+        }
+    }
+    rig.validated("z");
+    // Past the relist of `panels/` that the create caused.
+    std::thread::sleep(Duration::from_millis(1_500));
+    fs::write(rig.panel_dir("z").join("content.md"), "outside").unwrap();
+    fs::write(rig.panel_dir("a000").join("content.md"), "three").unwrap();
+    rig.wait_for("z", "showed the outside edit", |view, source| {
+        source == "outside" && view.state == PanelState::Validated
+    });
+    rig.wait_for("a000", "showed the outside edit", |_, source| {
+        source == "three"
+    });
+}
+
 #[test]
 fn scratch_panel_lives_under_data_scratch_sha256() {
     let rig = FsRig::new();
