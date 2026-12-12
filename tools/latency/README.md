@@ -91,7 +91,7 @@ On the MacBook, from a checkout of this repository (only `tools/latency/echo_lat
 
 ```sh
 R=/tmp/c9lat.XXXXXX   # the root from step 1
-HEAVY=$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy.sh
+HEAVY=/path/on/the/mini/to/heavy-lock/heavy.sh   # an absolute path on the measured host, not the MacBook
 for iv in 3 100; do
   python3 -I tools/latency/echo_latency.py --label role=echo --samples 2000 --interval-ms $iv \
     --connect-timeout-ms 14400000 --json "latency-mini-i$iv.json" \

@@ -22,7 +22,7 @@ SPEC.md, rev 21, is the source of truth for the behavior checked here.
 
 - **Build.** Both hosts ran the same `combined` release build, made from main `ffb4bcb` (PR #39 merged). The app came from the S9 branch, which adds packaging and the CSP fix below.
 - **herdr-core.** Each host ran an isolated herdr-core session, `m1demo`, under `/tmp/m1d`, started with `tools/m1demo/m1demo.sh up`. Each core has two demo projects, `<host>-alpha` and `<host>-beta`, holding zsh, `top`, vim and the latency echo program. `daemon.json` points `combined` at that session's socket. The default herdr-core, which runs the agents on these machines, was not used.
-- **Client config.** `hosts.json` on the MBP has two entries: `{ "name": "mini", "ssh": "me@homebox" }` and `{ "name": "work-mbp", "ssh": "work-mbp" }`. On first contact the client recorded both host IDs: mini `e9ac53d8-…`, work-mbp `0bb928f1-…`.
+- **Client config.** `hosts.json` on the MBP has two entries: `{ "name": "mini", "ssh": "me@homebox" }` and `{ "name": "work-mbp", "ssh": "workbox" }`. On first contact the client recorded both host IDs.
 - **Network.** `homebox` resolves through Tailscale MagicDNS to its tailnet address, and the mini has Tailscale SSH on. So the app's ssh to `mini` is answered by `tailscaled`, over WireGuard, not by OpenSSH. Ping between the MBP and the mini is about 0.2 ms.
 
 ## Switching and restored layouts: pass
@@ -67,9 +67,9 @@ A bridge through a remote pty (`ssh -tt` with `stty raw`, so OpenSSH sets `TCP_N
 These runs were taken under the large lock on 2026-11-24, from a personal MBP (`laptop.local`, on Wi-Fi) to the mini's `combined connect`. Each has 2000 samples and 0 timeouts. They compare three bridges:
 - **Tailscale SSH:** `homebox`, answered by `tailscaled`.
 - **OpenSSH on the LAN:** `homebox.local`.
-- **macOS `sshd` over the tailnet:** `100.95.124.51`, with Tailscale SSH turned off on the mini, so port 22 on the tailnet reaches `sshd`.
+- **macOS `sshd` over the tailnet:** the mini's tailnet address, with Tailscale SSH turned off on the mini, so port 22 on the tailnet reaches `sshd`.
 
-`tailscale ping` showed a direct path between the two machines (via 192.168.1.25:41641), not a DERP relay.
+`tailscale ping` showed a direct path between the two machines (via its LAN address), not a DERP relay.
 
 | Bridge | Interval | p50 | p95 | p99 | max |
 | --- | --- | --- | --- | --- | --- |
