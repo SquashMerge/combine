@@ -101,11 +101,15 @@ struct World {
 
 impl World {
     fn start() -> World {
+        Self::with_plugin(PLUGIN)
+    }
+
+    fn with_plugin(manifest: &str) -> World {
         let scratch = ShortTempDir::new();
         let cfg = scratch.path().join("cfg");
         let plugin = scratch.path().join("plugin");
         fs::create_dir_all(&plugin).unwrap();
-        fs::write(plugin.join("plugin.json"), PLUGIN).unwrap();
+        fs::write(plugin.join("plugin.json"), manifest).unwrap();
         fs::write(plugin.join("l.js"), LOADER).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = combine_cli::plugins::run(
@@ -329,6 +333,41 @@ fn approve_records_the_manifests_space_and_settings() {
     assert_eq!(mode & 0o777, 0o600);
     assert!(confirm.shown[0].contains(&format!("  space: {}\n", record.space)));
     assert!(confirm.shown[0].ends_with(&format!("  manifest hash: {hash}\n")));
+}
+
+#[test]
+fn approve_shows_the_installed_plugins_mcp_declarations_and_records_the_exact_hash() {
+    let plugin = PLUGIN.replace(
+        r#""cli":["jira-search"]"#,
+        r#""cli":["jira-search"],"mcp":["jira/search","jira/Issue.Read"]"#,
+    );
+    let world = World::with_plugin(&plugin);
+    world.panel(world.space(), "p1");
+    let status = world.status(world.space(), "p1");
+    assert_eq!(status["trust"]["state"], "untrusted");
+    let hash = status["trust"]["manifest_hash"].as_str().unwrap();
+    let text = status["trust"]["manifest"].as_str().unwrap();
+    let without_mcp = text.replace(r#""mcp":["jira/Issue.Read","jira/search"]"#, r#""mcp":[]"#);
+    assert_ne!(sha256_hex(&without_mcp), hash);
+
+    let mut confirm = Scripted::answering(true);
+    let outcome = trust(
+        &approve(hash),
+        Some(world.space()),
+        world.socket(),
+        &world.cfg,
+        &mut confirm,
+    );
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert_eq!(outcome.out, format!("approved {hash}\n"));
+    assert_eq!(confirm.shown.len(), 1);
+    assert!(confirm.shown[0]
+        .contains("\n  capabilities: cli jira-search; mcp jira/Issue.Read, jira/search\n"));
+    assert!(confirm.shown[0].ends_with(&format!("  manifest hash: {hash}\n")));
+    let trust = world.trust_file().unwrap();
+    assert_eq!(trust.manifests().len(), 1);
+    assert_eq!(trust.approval(hash).unwrap().origin, Origin::User);
+    assert!(!world.cfg.join("settings.json").exists());
 }
 
 /// A stand-in daemon with one space and one panel whose answers a test chooses.
