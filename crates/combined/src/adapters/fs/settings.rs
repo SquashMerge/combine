@@ -11,15 +11,15 @@
 
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use notify::{RecursiveMode, Watcher};
 
+use super::file_watch::{self, Armed};
 use crate::model::{
     parse_host_settings, EntryState, HostSettings, SettingsError, SettingsErrorKind,
     SETTINGS_MAX_BYTES,
@@ -29,10 +29,6 @@ use crate::ports::{SettingsSnapshot, SettingsState, SettingsWatch};
 /// How often the file is read again even when the watch reported nothing, and a watch that
 /// failed to arm is tried again.
 const REREAD: Duration = Duration::from_secs(30);
-
-/// How often the file's identity is checked, so a change the watch reports late or never is read
-/// within about this long.
-const CHECK: Duration = Duration::from_secs(1);
 
 /// What one read of the file found, as compared with the read before.
 #[derive(PartialEq, Eq)]
@@ -241,40 +237,6 @@ fn read_file(path: &Path) -> Found {
     }
 }
 
-/// What a stat of the file found: enough to tell a write, a rename over it or a removal from
-/// the file a read saw, without reading it. A write changes the modification time, a rename over
-/// the file its inode, and either one the change time.
-#[derive(Debug, PartialEq, Eq)]
-enum Stamp {
-    Missing,
-    Failed(io::ErrorKind),
-    File {
-        dev: u64,
-        ino: u64,
-        len: u64,
-        modified: (i64, i64),
-        changed: (i64, i64),
-    },
-}
-
-/// Stats the file at `path`, following a symlink as the read does.
-fn stamp(path: &Path) -> Stamp {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Stamp::File {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            len: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Stamp::Missing,
-        Err(error) => Stamp::Failed(error.kind()),
-    }
-}
-
-/// What keeps a watch reporting; dropping it ends the watch.
-type Armed = Box<dyn Send>;
-
 /// Arms a watch on the folder of `path` that sends a unit for each event, or None when it can't.
 type ArmFn = fn(&Path, &mpsc::Sender<()>) -> Option<Armed>;
 
@@ -294,60 +256,20 @@ fn arm(path: &Path, events: &mpsc::Sender<()>) -> Option<Armed> {
     Some(Box::new(watcher))
 }
 
-/// Reads the file when the watch reports an event, when a check every [`CHECK`] finds its
-/// identity changed since the last read, and every [`REREAD`] whatever happened, so a steady
-/// stream of events neither starves nor postpones the timed re-read. A watch that failed to arm
-/// is tried again at each timed re-read. `ready` is told once the first attempt to arm has been
-/// made and, when it armed, the file read.
-fn watch_loop(inner: Weak<Inner>, arm: ArmFn, mut ready: Option<mpsc::Sender<()>>) {
+/// Reads the file as [`file_watch::watch_loop`] says, through a watch `arm` arms. `ready` is told
+/// once the first attempt to arm has been made and, when it armed, the file read.
+fn watch_loop(inner: Weak<Inner>, arm: ArmFn, ready: Option<mpsc::Sender<()>>) {
     let Some(path) = inner.upgrade().map(|inner| inner.path.clone()) else {
         return;
     };
     let (events_tx, events_rx) = mpsc::channel();
-    let mut watch: Option<Armed> = None;
-    let mut arm_due = true;
-    // The file as it was just before the last read; None until the thread's first read.
-    let mut seen: Option<Stamp> = None;
-    let mut deadline = Instant::now() + REREAD;
-    loop {
-        let mut due = false;
-        if watch.is_none() && arm_due {
-            arm_due = false;
-            watch = arm(&path, &events_tx);
-            // Whatever changed before the watch was armed.
-            due = watch.is_some();
-        }
-        if !due {
-            if let Some(ready) = ready.take() {
-                let _ = ready.send(());
-            }
-            let wait = deadline
-                .saturating_duration_since(Instant::now())
-                .min(CHECK);
-            match events_rx.recv_timeout(wait) {
-                Ok(()) => due = true,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-            if Instant::now() >= deadline {
-                deadline = Instant::now() + REREAD;
-                arm_due = true;
-                due = true;
-            }
-        }
-        if inner.strong_count() == 0 {
-            return;
-        }
-        // Taken before the read, so a change landing during the read is seen by the next check.
-        let now = stamp(&path);
-        due |= seen.as_ref() != Some(&now);
-        if !due {
-            continue;
-        }
-        seen = Some(now);
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
-        inner.reread();
-    }
+    file_watch::watch_loop(
+        inner,
+        &path,
+        REREAD,
+        &events_rx,
+        || arm(&path, &events_tx),
+        Inner::reread,
+        ready,
+    );
 }

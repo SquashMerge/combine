@@ -1,8 +1,9 @@
 #![cfg(feature = "test-support")]
 //! The panels over real folders: `FsFileStore` and its watcher, `FsScratchStore`, no client and
-//! no layout watch. FSEvents can be slow, so a change that the watcher must report gets the
-//! bound `fs_watcher.rs` uses and is repeated until it shows. AC6 to AC9 are proved here on disk
-//! as `daemon_panels.rs` proves them on the in-memory stores.
+//! no layout watch. The watcher's notify events are dropped, as when `fseventsd` holds them back
+//! on a busy host (#329), so a change made outside the daemon is reported only by the watcher's
+//! check of the disk every second, and is seen within `BOUND` without depending on FSEvents.
+//! AC6 to AC9 are proved here on disk as `daemon_panels.rs` proves them on the in-memory stores.
 
 mod common;
 mod daemon_support;
@@ -24,6 +25,8 @@ use combined::testing::{FakeBackend, FakeConfig, FakeDiagramCheck, FakeWallClock
 use daemon_support::{wait_until, work_dir, DaemonPaths, ShortTempDir};
 use panel_support::{launch, markdown, named, scratch, START_WALL_MS, TEST_TIMING};
 
+/// How soon the daemon must show a change made outside it: the watcher's 1 s check with slack
+/// for a loaded host.
 const BOUND: Duration = Duration::from_secs(10);
 
 struct FsRig {
@@ -47,7 +50,7 @@ impl FsRig {
         fs::create_dir_all(work.join(".git")).unwrap();
         let data = DaemonPaths::in_scratch(&dir, "p").data_dir;
         let (backend, _control) = FakeBackend::new(FakeConfig::default());
-        let served: Arc<dyn FileStore> = Arc::new(FsFileStore::new());
+        let served: Arc<dyn FileStore> = Arc::new(FsFileStore::without_events());
         let scratch: Arc<dyn ScratchStore> = Arc::new(FsScratchStore::new(data.join("scratch")));
         let wall = Arc::new(FakeWallClock::new(START_WALL_MS));
         let server = start(&dir, 1, &backend, &served, &scratch, &wall);
@@ -158,25 +161,12 @@ fn real_watcher_reports_an_outside_panel_edit_with_no_client() {
         .unwrap();
     let (before, _) = rig.validated("p");
 
-    let content = rig.panel_dir("p").join("content.md");
-    let started = Instant::now();
-    let mut n = 0;
-    let (after, source) = loop {
-        n += 1;
-        fs::write(&content, format!("outside {n}")).unwrap();
-        std::thread::sleep(Duration::from_millis(250));
-        if let Ok((view, source)) = rig.get("p") {
-            if source.starts_with("outside") && view.state == PanelState::Validated {
-                break (view, source);
-            }
-        }
-        assert!(
-            started.elapsed() < BOUND,
-            "the watcher never reported the edit"
-        );
-    };
+    fs::write(rig.panel_dir("p").join("content.md"), "outside").unwrap();
+    let (after, source) = rig.wait_for("p", "showed the outside edit", |view, source| {
+        source == "outside" && view.state == PanelState::Validated
+    });
     assert!(after.revision > before.revision);
-    assert!(source.starts_with("outside"));
+    assert_eq!(source, "outside");
     assert_eq!(rig.server.stats().connections(), 0);
 }
 
@@ -300,21 +290,10 @@ fn an_invalid_panel_json_on_disk_is_never_rewritten() {
         .unwrap();
     rig.validated("p");
     let file = rig.panel_dir("p").join("panel.json");
-    let started = Instant::now();
-    loop {
-        fs::write(&file, "{not json").unwrap();
-        std::thread::sleep(Duration::from_millis(250));
-        if rig
-            .get("p")
-            .is_ok_and(|(view, _)| view.file_error.is_some())
-        {
-            break;
-        }
-        assert!(
-            started.elapsed() < BOUND,
-            "the watcher never reported the invalid file"
-        );
-    }
+    fs::write(&file, "{not json").unwrap();
+    rig.wait_for("p", "reported the invalid file", |view, _| {
+        view.file_error.is_some()
+    });
 
     rig.panels
         .update(

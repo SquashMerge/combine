@@ -17,7 +17,6 @@ use combined::ports::{HostTrust, TrustState, TrustWriteError};
 use combined::testing::{wait_until, ShortTempDir};
 use serde_json::json;
 
-const BOUND: Duration = Duration::from_secs(30);
 const LOADER: &str = "export default async () => [];";
 
 type Lines = Arc<Mutex<Vec<String>>>;
@@ -383,15 +382,23 @@ fn an_invalid_trust_file_keeps_the_last_good() {
         .any(|line| line.contains("is gone")));
 }
 
+// #329: under heavy file activity elsewhere on the host, `fseventsd` delivers the watch's events
+// minutes late, so a change to trust.json went unseen until the 30 s re-read. The watch here
+// never reports anything; only the check of the file's identity every second can see the
+// changes within `CHECKED`.
+
+/// How soon a change the watch never reports must be read: the 1 s identity check with slack for
+/// a loaded host, well short of the 30 s re-read.
+const CHECKED: Duration = Duration::from_secs(10);
+
+fn watch_without_events(dir: &Path) -> Arc<FsHostTrust> {
+    FsHostTrust::start_without_events(dir, Arc::new(|_: &str| {}))
+}
+
 #[test]
 fn a_rename_over_trust_json_is_read() {
     let dir = ShortTempDir::new();
-    // The timed re-read is an hour away, so only the watch can show a change within the bound.
-    let trust = FsHostTrust::start_with_interval(
-        dir.path(),
-        Arc::new(|_: &str| {}),
-        Duration::from_secs(3600),
-    );
+    let trust = watch_without_events(dir.path());
     assert_eq!(trust.current().state, TrustState::Missing);
     let hash = store(dir.path(), &files("jira", "1.2.0"));
     let rename_over = |file: &TrustFile| {
@@ -402,20 +409,61 @@ fn a_rename_over_trust_json_is_read() {
     let first = TrustFile::empty()
         .with_install(install("jira", "1.2.0", &hash))
         .unwrap();
-    // This may land before the watch is armed, when the re-read after arming sees it. Once it
-    // is seen the watch is armed, so the second change can only come from an event.
     rename_over(&first);
     assert!(
-        wait_until(BOUND, || trust.current().state == TrustState::Loaded),
+        wait_until(CHECKED, || trust.current().state == TrustState::Loaded),
         "the first rename was never read"
     );
     let second = first.with_approval(approval(&"c".repeat(64), Origin::User));
     rename_over(&second);
     assert!(
-        wait_until(BOUND, || trust.current().file.manifests().len() == 1),
-        "the watch never saw the rename"
+        wait_until(CHECKED, || trust.current().file.manifests().len() == 1),
+        "the rename over trust.json was never read"
     );
     assert!(trust.current().plugins[0].approved.is_ok());
+}
+
+#[test]
+fn an_edit_in_place_of_the_same_size_is_read() {
+    let dir = ShortTempDir::new();
+    let (hash, file) = installed(dir.path(), "jira", "1.2.0");
+    let before = file.with_approval(approval(&"c".repeat(64), Origin::User));
+    let after = file.with_approval(approval(&"d".repeat(64), Origin::User));
+    assert_eq!(before.encode().len(), after.encode().len());
+    write_trust(dir.path(), &before);
+    let trust = watch_without_events(dir.path());
+    assert_eq!(trust.current().file.manifests()[0].hash, "c".repeat(64));
+    let woken = Arc::new(Mutex::new(0u32));
+    let count = woken.clone();
+    trust.on_change(Box::new(move || *count.lock().unwrap() += 1));
+
+    write_trust(dir.path(), &after);
+    assert!(
+        wait_until(CHECKED, || trust.current().file.manifests()[0].hash
+            == "d".repeat(64)),
+        "the edit in place was never read"
+    );
+    assert!(*woken.lock().unwrap() >= 1, "the change woke no one");
+    assert_eq!(
+        trust.current().plugins[0].approved.as_ref().unwrap().hash,
+        hash
+    );
+}
+
+#[test]
+fn a_removal_of_trust_json_empties_the_installs() {
+    let dir = ShortTempDir::new();
+    installed(dir.path(), "jira", "1.2.0");
+    let trust = watch_without_events(dir.path());
+    assert_eq!(trust.current().state, TrustState::Loaded);
+    assert_eq!(trust.current().plugins.len(), 1);
+
+    fs::remove_file(dir.path().join("trust.json")).unwrap();
+    assert!(
+        wait_until(CHECKED, || trust.current().state == TrustState::Missing),
+        "the removal was never read"
+    );
+    assert!(trust.current().plugins.is_empty());
 }
 
 #[test]

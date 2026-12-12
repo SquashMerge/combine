@@ -60,6 +60,9 @@ pub struct FsFileStore {
     read_hook: Mutex<Option<ReadHook>>,
     fallback: Option<PathBuf>,
     watcher: Mutex<Option<SpaceWatcher>>,
+    /// The watcher's notify events are dropped, so only its check of the disk reports a change.
+    #[cfg(feature = "test-support")]
+    without_events: bool,
     changes_tx: mpsc::UnboundedSender<FileChange>,
     changes_rx: Mutex<Option<UnboundedReceiver<FileChange>>>,
 }
@@ -73,6 +76,8 @@ impl Default for FsFileStore {
             read_hook: Mutex::new(None),
             fallback: None,
             watcher: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            without_events: false,
             changes_tx,
             changes_rx: Mutex::new(Some(changes_rx)),
         }
@@ -90,6 +95,16 @@ impl FsFileStore {
     pub fn with_fallback(root: impl Into<PathBuf>) -> Self {
         FsFileStore {
             fallback: Some(root.into()),
+            ..Self::default()
+        }
+    }
+
+    /// A store whose watcher never reports a notify event, as when `fseventsd` holds the events
+    /// back: only its check of the disk every second reports a change made outside it.
+    #[cfg(feature = "test-support")]
+    pub fn without_events() -> Self {
+        FsFileStore {
+            without_events: true,
             ..Self::default()
         }
     }
@@ -520,8 +535,15 @@ impl FileStore for FsFileStore {
     async fn watch(&self, space: &SpaceId) -> Result<(), StoreError> {
         let mut slot = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.is_none() {
-            let watcher = SpaceWatcher::new(self.changes_tx.clone())
-                .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+            #[cfg(feature = "test-support")]
+            let started = if self.without_events {
+                SpaceWatcher::without_events(self.changes_tx.clone())
+            } else {
+                SpaceWatcher::new(self.changes_tx.clone())
+            };
+            #[cfg(not(feature = "test-support"))]
+            let started = SpaceWatcher::new(self.changes_tx.clone());
+            let watcher = started.map_err(|error| StoreError::Unavailable(error.to_string()))?;
             *slot = Some(watcher);
         }
         match slot.as_ref() {

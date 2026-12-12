@@ -12,7 +12,15 @@
 //! events, so an event naming the folder, a rescan and a watcher error each make the re-arm
 //! thread compare the watch with the disk, and so does a periodic check. The watch remembers
 //! which folder (device and inode) it armed, so a replaced `.workspace/` is armed again.
+//!
+//! Nor does a change to a file rest on its event. On a busy host `fseventsd` delivers events
+//! minutes late (#320, #329), so the re-arm thread also checks every second what each space's
+//! `.workspace/` holds ([`poll`]): it stats, without reading, `.workspace/` itself, the three
+//! files at its top, `panels/`, each panel folder and its panel files, and reports what changed
+//! since the check before. A space costs at most 405 stats a check, and a listing of `panels/`
+//! only when `panels/` itself changed.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -23,6 +31,8 @@ use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::file_watch::{Stamp, CHECK};
+use crate::core::{valid_panel_folder, MAX_PANELS, PANEL_LIST_MAX};
 use crate::model::SpaceId;
 use crate::ports::FileChange;
 
@@ -48,6 +58,9 @@ struct WatchedSpace {
     armed: Option<FolderId>,
     /// Why the last attempt to watch an existing `.workspace/` failed, until one succeeds.
     arm_error: Option<String>,
+    /// What [`SpaceWatcher::watch`] found on disk when it added the space, until [`poll`] takes
+    /// it as the first state to compare with.
+    baseline: Option<Seen>,
 }
 
 /// A folder's device and inode, which tell a replaced `.workspace/` from the one that was armed.
@@ -99,12 +112,18 @@ impl WatchRoots {
 
     /// Adds a space. False when it was already there.
     pub fn add(&mut self, space: &SpaceId) -> bool {
-        self.add_spelled(space, workspace_spellings(space))
+        self.add_spelled(space, workspace_spellings(space), None)
     }
 
-    /// [`WatchRoots::add`] with the `.workspace/` spellings already resolved, so a caller that
-    /// holds the roots' lock does no filesystem work under it.
-    fn add_spelled(&mut self, space: &SpaceId, workspaces: Vec<PathBuf>) -> bool {
+    /// [`WatchRoots::add`] with the `.workspace/` spellings, and what is on disk when the poll
+    /// checks it, already found, so a caller that holds the roots' lock does no filesystem work
+    /// under it.
+    fn add_spelled(
+        &mut self,
+        space: &SpaceId,
+        workspaces: Vec<PathBuf>,
+        baseline: Option<Seen>,
+    ) -> bool {
         if self.spaces.iter().any(|watched| &watched.space == space) {
             return false;
         }
@@ -113,6 +132,7 @@ impl WatchRoots {
             workspaces,
             armed: None,
             arm_error: None,
+            baseline,
         });
         true
     }
@@ -239,6 +259,186 @@ fn all_changes(roots: &WatchRoots) -> Vec<FileChange> {
         .iter()
         .flat_map(|watched| space_changes(&watched.space))
         .collect()
+}
+
+/// The files at the top of `.workspace/` whose changes are reported, in [`Seen::files`] order.
+const TOP_FILES: [&str; 3] = [LAYOUT_FILE, SETTINGS_FILE, LOCKFILE];
+
+/// What one check found of a space's `.workspace/`. Each path is stamped with `lstat`, so a
+/// symlink put in place of a file or folder changes its stamp as any replacement does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    /// `.workspace/` itself, compared by identity only: its own times change with every entry
+    /// at its top, which `files` already tells apart.
+    workspace: Stamp,
+    /// `layout.json`, `settings.json` and `plugins.lock.json`.
+    files: [Stamp; 3],
+    /// `panels/` itself: its modification time changes when a folder in it is created, removed
+    /// or renamed, so the folders are listed again only then.
+    panels: Stamp,
+    /// The panel folders, by name.
+    folders: Vec<SeenFolder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeenFolder {
+    name: String,
+    /// The folder, compared by identity only: a write of a panel file renames a temp file into
+    /// it, which changes its times.
+    folder: Stamp,
+    /// `panel.json`, `diagram.mmd` and `content.md`, in [`PANEL_FILES`] order.
+    files: [Stamp; 3],
+}
+
+impl SeenFolder {
+    fn same_folder(&self, other: &SeenFolder) -> bool {
+        self.name == other.name && self.folder.identity() == other.folder.identity()
+    }
+}
+
+/// Stats what `space`'s `.workspace/` holds. `previous` is the check before: its folder list is
+/// kept while `panels/` is unchanged, so `panels/` is listed only when it changed. The listing
+/// reads at most [`PANEL_LIST_MAX`] + 1 entries and keeps the first [`MAX_PANELS`] panel folders
+/// by name, as the daemon's own listing does, so a check costs at most 5 + 4 x [`MAX_PANELS`]
+/// stats.
+fn look(space: &SpaceId, previous: Option<&Seen>) -> Seen {
+    let root = Path::new(&space.0).join(WORKSPACE);
+    let workspace = Stamp::lstat(&root);
+    if !matches!(workspace, Stamp::Found { .. }) {
+        return Seen {
+            files: [Stamp::Missing, Stamp::Missing, Stamp::Missing],
+            panels: Stamp::Missing,
+            folders: Vec::new(),
+            workspace,
+        };
+    }
+    let files = TOP_FILES.map(|name| Stamp::lstat(&root.join(name)));
+    let panels_dir = root.join(PANELS_DIR);
+    let panels = Stamp::lstat(&panels_dir);
+    let names: Vec<String> = match previous {
+        Some(previous)
+            if previous.panels == panels
+                && previous.workspace.identity() == workspace.identity() =>
+        {
+            previous
+                .folders
+                .iter()
+                .map(|folder| folder.name.clone())
+                .collect()
+        }
+        _ if matches!(panels, Stamp::Found { .. }) => panel_folders(&panels_dir),
+        _ => Vec::new(),
+    };
+    let folders = names
+        .into_iter()
+        .map(|name| {
+            let folder = panels_dir.join(&name);
+            SeenFolder {
+                folder: Stamp::lstat(&folder),
+                files: PANEL_FILES.map(|file| Stamp::lstat(&folder.join(file))),
+                name,
+            }
+        })
+        .collect();
+    Seen {
+        workspace,
+        files,
+        panels,
+        folders,
+    }
+}
+
+/// The panel folders of `panels`: folders and symlinks whose name is a valid panel folder, from
+/// at most [`PANEL_LIST_MAX`] + 1 entries, the first [`MAX_PANELS`] by name. A listing that
+/// fails gives none.
+fn panel_folders(panels: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(panels) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .take(PANEL_LIST_MAX + 1)
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() || kind.is_symlink())
+        })
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| valid_panel_folder(name))
+        .collect();
+    names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    names.truncate(MAX_PANELS);
+    names
+}
+
+/// The changes between two checks of `space`, as the watch would report them: another
+/// `.workspace/` reports everything, as a re-arm does; another `panels/`, or a panel folder
+/// created, removed or replaced, reports `panels`, which re-reads every panel folder, so the
+/// panel files' own changes aren't reported with it. A folder whose name starts with `.` is no
+/// panel folder, so creating, renaming or removing one reports nothing.
+fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
+    if before.workspace.identity() != now.workspace.identity() {
+        return space_changes(space).to_vec();
+    }
+    let mut changes: Vec<FileChange> = TOP_FILES
+        .iter()
+        .zip(before.files.iter().zip(&now.files))
+        .filter(|(_, (before, now))| before != now)
+        .map(|(name, _)| FileChange {
+            space: space.clone(),
+            path: (*name).to_string(),
+        })
+        .collect();
+    // `panels/`'s own times change with a temp or dot folder too, which isn't reported.
+    let same_folders = before.panels.identity() == now.panels.identity()
+        && before.folders.len() == now.folders.len()
+        && before
+            .folders
+            .iter()
+            .zip(&now.folders)
+            .all(|(before, now)| before.same_folder(now));
+    if !same_folders {
+        changes.push(panels_change(space));
+        return changes;
+    }
+    for (before, now) in before.folders.iter().zip(&now.folders) {
+        for (file, (was, is)) in PANEL_FILES.iter().zip(before.files.iter().zip(&now.files)) {
+            if was != is {
+                changes.push(FileChange {
+                    space: space.clone(),
+                    path: format!("{PANELS_DIR}/{}/{file}", now.name),
+                });
+            }
+        }
+    }
+    changes
+}
+
+/// Checks every watched space's `.workspace/` against the check before, and sends what changed.
+/// `seen` is the re-arm thread's own record of the last check of each space; a space seen for
+/// the first time is compared with what [`SpaceWatcher::watch`] found when it added it. The
+/// roots' lock is held only to read the spaces, never across a stat.
+fn poll(shared: &Shared, seen: &mut BTreeMap<SpaceId, Seen>) {
+    let spaces: Vec<(SpaceId, Option<Seen>)> = shared
+        .roots()
+        .spaces
+        .iter_mut()
+        .map(|watched| (watched.space.clone(), watched.baseline.take()))
+        .collect();
+    seen.retain(|space, _| spaces.iter().any(|(watched, _)| watched == space));
+    for (space, baseline) in spaces {
+        if let Some(baseline) = baseline {
+            seen.insert(space.clone(), baseline);
+        }
+        let before = seen.get(&space);
+        let now = look(&space, before);
+        if let Some(before) = before {
+            for change in differences(&space, before, &now) {
+                let _ = shared.changes.send(change);
+            }
+        }
+        seen.insert(space, now);
+    }
 }
 
 /// What a test is told of each registration.
@@ -479,18 +679,47 @@ fn settle(shared: &Shared, cell: &WatcherCell, space: &SpaceId) -> notify::Resul
 pub struct SpaceWatcher {
     shared: Arc<Shared>,
     watcher: Arc<WatcherCell>,
+    /// The re-arm thread checks the spaces' files ([`poll`]).
+    check: bool,
 }
 
 impl SpaceWatcher {
+    /// Reports what the notify watch reports, and what a check of the disk every [`CHECK`]
+    /// finds changed ([`poll`]).
     pub fn new(changes: UnboundedSender<FileChange>) -> notify::Result<SpaceWatcher> {
+        Self::start(changes, ARM_RETRY, Some(CHECK), true)
+    }
+
+    /// [`SpaceWatcher::new`] without the check every [`CHECK`]: only the notify watch reports a
+    /// change. For tests of the watch itself, which the check would hide.
+    pub fn events_only(changes: UnboundedSender<FileChange>) -> notify::Result<SpaceWatcher> {
         Self::with_arm_retry(changes, ARM_RETRY)
     }
 
-    /// [`SpaceWatcher::new`] with the interval of its check of the watches against the disk
-    /// (see [`ARM_RETRY`]) named, for tests.
+    /// [`SpaceWatcher::events_only`] with the interval of its check of the watches against the
+    /// disk (see [`ARM_RETRY`]) named, for tests.
     pub fn with_arm_retry(
         changes: UnboundedSender<FileChange>,
         arm_retry: Duration,
+    ) -> notify::Result<SpaceWatcher> {
+        Self::start(changes, arm_retry, None, true)
+    }
+
+    /// [`SpaceWatcher::new`] with a notify watch that is armed but never reports an event, as
+    /// when `fseventsd` holds the events back: only the check every [`CHECK`] reports a change.
+    #[cfg(feature = "test-support")]
+    pub fn without_events(changes: UnboundedSender<FileChange>) -> notify::Result<SpaceWatcher> {
+        Self::start(changes, ARM_RETRY, Some(CHECK), false)
+    }
+
+    /// A watcher whose watches are compared with the disk every `arm_retry`, whose files are
+    /// checked every `check` when it is given, and whose notify events are handled when
+    /// `events` is set.
+    fn start(
+        changes: UnboundedSender<FileChange>,
+        arm_retry: Duration,
+        check: Option<Duration>,
+        events: bool,
     ) -> notify::Result<SpaceWatcher> {
         let shared = Arc::new(Shared {
             roots: Mutex::new(WatchRoots::new()),
@@ -503,28 +732,36 @@ impl SpaceWatcher {
         });
         let (rearm, requests) = mpsc::channel();
         let handler_shared = Arc::clone(&shared);
-        let watcher =
-            notify::recommended_watcher(move |result| handle(&handler_shared, &rearm, result))?;
+        let watcher = notify::recommended_watcher(move |result| {
+            if events {
+                handle(&handler_shared, &rearm, result);
+            }
+        })?;
         let cell = Arc::new(Mutex::new(Some(watcher)));
         let thread_shared = Arc::clone(&shared);
         let thread_cell = Arc::downgrade(&cell);
         thread::Builder::new()
             .name("layout-rearm".to_string())
-            .spawn(move || rearm_loop(&thread_shared, &thread_cell, &requests, arm_retry))
+            .spawn(move || {
+                rearm_loop(&thread_shared, &thread_cell, &requests, arm_retry, check);
+            })
             .map_err(notify::Error::io)?;
         Ok(SpaceWatcher {
             shared,
             watcher: cell,
+            check: check.is_some(),
         })
     }
 
     /// Starts watching `space`'s folder and, when it exists, its `.workspace/`. When either
     /// can't be watched the space is left as if it had never been added, so a later call tries
     /// again, and the error is returned. A call for a space whose `.workspace/` failed to arm
-    /// after it appeared tries that arm again.
+    /// after it appeared tries that arm again. What is on disk when the space is added is what
+    /// the first check compares with, so a change made once this returns is reported.
     pub fn watch(&self, space: &SpaceId) -> notify::Result<()> {
         let spellings = workspace_spellings(space);
-        if !self.shared.roots().add_spelled(space, spellings) {
+        let baseline = self.check.then(|| look(space, None));
+        if !self.shared.roots().add_spelled(space, spellings, baseline) {
             if self.shared.arm_error(space).is_none() {
                 return Ok(());
             }
@@ -582,22 +819,27 @@ impl SpaceWatcher {
 /// Settles the spaces the handler asked about (see [`settle`]), and reports `layout.json`, `panels`,
 /// `settings.json` and `plugins.lock.json` for each one it arms, since the files may have been written before the watch
 /// began. Every `arm_retry` it also settles every space whose watch doesn't match the disk
-/// ([`check`]), on a deadline that requests don't move. A refusal is logged when it starts and
-/// when its text changes. Ends when the watcher that owns the handler's sender is dropped.
+/// ([`check`]), and every `files` when it is given checks the spaces' files ([`poll`]), each on
+/// a deadline that requests don't move. A refusal is logged when it starts and when its text
+/// changes. Ends when the watcher that owns the handler's sender is dropped.
 fn rearm_loop(
     shared: &Shared,
     cell: &Weak<WatcherCell>,
     requests: &mpsc::Receiver<SpaceId>,
     arm_retry: Duration,
+    files: Option<Duration>,
 ) {
     let mut next_check = Instant::now() + arm_retry;
+    let mut next_poll = files.map(|every| Instant::now() + every);
+    let mut seen = BTreeMap::new();
     loop {
-        let requested =
-            match requests.recv_timeout(next_check.saturating_duration_since(Instant::now())) {
-                Ok(space) => Some(space),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            };
+        let until = next_poll.map_or(next_check, |at| at.min(next_check));
+        let requested = match requests.recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            Ok(space) => Some(space),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
         let Some(cell) = cell.upgrade() else {
             return;
         };
@@ -607,6 +849,12 @@ fn rearm_loop(
         if Instant::now() >= next_check {
             next_check = Instant::now() + arm_retry;
             check(shared, &cell);
+        }
+        if let (Some(at), Some(every)) = (next_poll, files) {
+            if Instant::now() >= at {
+                next_poll = Some(Instant::now() + every);
+                poll(shared, &mut seen);
+            }
         }
     }
 }
@@ -941,6 +1189,125 @@ mod tests {
         std::fs::create_dir(&rig.workspace).unwrap();
         settle_and_report(&rig.shared, &rig.cell, &rig.space);
         assert!(armed(&rig));
+    }
+
+    /// Runs one check of the files and returns what it sent.
+    fn polled(rig: &mut Rig, seen: &mut BTreeMap<SpaceId, Seen>) -> Vec<String> {
+        poll(&rig.shared, seen);
+        sent(&mut rig.changes)
+    }
+
+    /// A space whose `.workspace/` holds `layout.json` and the panel `p`, checked once.
+    fn checked_rig() -> (Rig, BTreeMap<SpaceId, Seen>) {
+        let mut rig = rig();
+        let folder = rig.workspace.join("panels/p");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(rig.workspace.join("layout.json"), "{}").unwrap();
+        std::fs::write(folder.join("panel.json"), "{}").unwrap();
+        std::fs::write(folder.join("content.md"), "one").unwrap();
+        let mut seen = BTreeMap::new();
+        assert!(
+            polled(&mut rig, &mut seen).is_empty(),
+            "a first check sends nothing"
+        );
+        (rig, seen)
+    }
+
+    #[test]
+    fn the_check_reports_each_changed_file_with_no_event() {
+        let (mut rig, mut seen) = checked_rig();
+        assert!(polled(&mut rig, &mut seen).is_empty(), "nothing changed");
+
+        let content = rig.workspace.join("panels/p/content.md");
+        // Same size, in place: only the times tell it apart.
+        std::fs::write(&content, "two").unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels/p/content.md"]);
+
+        let next = rig.workspace.join(".layout.json.tmp");
+        std::fs::write(&next, "{ }").unwrap();
+        std::fs::rename(&next, rig.workspace.join("layout.json")).unwrap();
+        std::fs::write(rig.workspace.join("plugins.lock.json"), "{}").unwrap();
+        assert_eq!(
+            polled(&mut rig, &mut seen),
+            ["layout.json", "plugins.lock.json"]
+        );
+
+        std::fs::remove_file(rig.workspace.join("panels/p/panel.json")).unwrap();
+        std::fs::write(rig.workspace.join("panels/p/diagram.mmd"), "graph").unwrap();
+        assert_eq!(
+            polled(&mut rig, &mut seen),
+            ["panels/p/panel.json", "panels/p/diagram.mmd"]
+        );
+        // A file the watch doesn't report, and a temp file, change nothing reported.
+        std::fs::write(rig.workspace.join("panels/p/other.txt"), "x").unwrap();
+        std::fs::write(rig.workspace.join("panels/p/.panel.json.tmp"), "x").unwrap();
+        assert!(polled(&mut rig, &mut seen).is_empty());
+    }
+
+    #[test]
+    fn the_check_reports_a_panel_folder_replaced_by_rename_as_panels() {
+        let (mut rig, mut seen) = checked_rig();
+        let panels = rig.workspace.join("panels");
+        let fresh = panels.join(".new");
+        std::fs::create_dir(&fresh).unwrap();
+        std::fs::write(fresh.join("panel.json"), "{}").unwrap();
+        std::fs::write(fresh.join("content.md"), "new").unwrap();
+        assert!(
+            polled(&mut rig, &mut seen).is_empty(),
+            "a dot folder is not a panel"
+        );
+        std::fs::rename(panels.join("p"), panels.join(".old")).unwrap();
+        std::fs::rename(&fresh, panels.join("p")).unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
+        assert!(polled(&mut rig, &mut seen).is_empty());
+
+        std::fs::create_dir(panels.join("q")).unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
+        std::fs::write(panels.join("q/panel.json"), "{}").unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels/q/panel.json"]);
+        std::fs::remove_dir_all(panels.join("q")).unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), ["panels"]);
+    }
+
+    #[test]
+    fn the_check_reports_everything_for_another_workspace() {
+        let (mut rig, mut seen) = checked_rig();
+        let next = rig.workspace.with_file_name(".workspace-next");
+        std::fs::create_dir(&next).unwrap();
+        std::fs::remove_dir_all(&rig.workspace).unwrap();
+        std::fs::rename(&next, &rig.workspace).unwrap();
+        let everything = [
+            "layout.json",
+            "panels",
+            "settings.json",
+            "plugins.lock.json",
+        ];
+        assert_eq!(polled(&mut rig, &mut seen), everything);
+        std::fs::remove_dir(&rig.workspace).unwrap();
+        assert_eq!(polled(&mut rig, &mut seen), everything);
+        assert!(polled(&mut rig, &mut seen).is_empty());
+    }
+
+    #[test]
+    fn a_space_compares_its_first_check_with_what_was_found_when_it_was_added() {
+        let mut rig = rig();
+        std::fs::create_dir(&rig.workspace).unwrap();
+        let baseline = look(&rig.space, None);
+        roots_within(&rig.shared).remove(&rig.space);
+        assert!(roots_within(&rig.shared).add_spelled(
+            &rig.space,
+            vec![rig.workspace.clone()],
+            Some(baseline)
+        ));
+        // Written after the space was added and before its first check.
+        std::fs::write(rig.workspace.join("layout.json"), "{}").unwrap();
+        let mut seen = BTreeMap::new();
+        assert_eq!(polled(&mut rig, &mut seen), ["layout.json"]);
+
+        // A space no longer watched is forgotten.
+        roots_within(&rig.shared).remove(&rig.space);
+        assert!(polled(&mut rig, &mut seen).is_empty());
+        assert!(seen.is_empty());
     }
 
     /// A stand-in for [`folder_id`] that, while closed, blocks every lookup until opened, and

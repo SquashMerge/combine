@@ -74,7 +74,7 @@ fn child_watches_under_a_small_file_limit() {
         })
         .collect();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let watcher = SpaceWatcher::new(tx).unwrap();
+    let watcher = SpaceWatcher::events_only(tx).unwrap();
 
     let results: Vec<_> = spaces.iter().map(|space| watcher.watch(space)).collect();
     let failed: Vec<&SpaceId> = spaces
@@ -158,7 +158,7 @@ fn warm_up_fsevents(scratch: &ShortTempDir) {
     fs::create_dir_all(folder.join(".workspace")).unwrap();
     let space = SpaceId(folder.to_str().unwrap().to_string());
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let watcher = SpaceWatcher::new(tx).unwrap();
+    let watcher = SpaceWatcher::events_only(tx).unwrap();
     watcher.watch(&space).unwrap();
     let deadline = Instant::now() + BOUND;
     let mut round = 0;
