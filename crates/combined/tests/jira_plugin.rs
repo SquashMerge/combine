@@ -346,7 +346,11 @@ fn the_daemon_loads_the_installed_copy_from_its_store() {
     let trust_file = TrustFile::empty().with_install(install).unwrap();
     fs::write(config.path().join("trust.json"), trust_file.encode()).unwrap();
 
-    let trust = FsHostTrust::unwatched(config.path(), Arc::new(|_: &str| {}));
+    let trust = FsHostTrust::unwatched_checked(
+        config.path(),
+        Arc::new(|_: &str| {}),
+        combined::wiring::loader::build_view_check(),
+    );
     let snapshot = trust.current();
     let approved = snapshot.plugins[0]
         .approved

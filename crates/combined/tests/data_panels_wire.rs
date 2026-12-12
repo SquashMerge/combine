@@ -13,14 +13,16 @@ mod plugin_support;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
     read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, ClientMessage,
     ClosePanel, DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
     GetPanelResult, PanelLifetime, PanelState, ParamSource, PluginAvailability, RefreshKind,
-    Renderer, ReopenPanel, RequestId, ResultMark, TermId, UnwatchLayout, WatchLayout, WireMessage,
+    Renderer, ReopenPanel, RequestId, ResultMark, SaveSetting, TermId, UnwatchLayout, WatchLayout,
+    WireMessage,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::core::{
@@ -32,8 +34,12 @@ use combined::model::{
     parse_space_settings, plugin_hash, Lifetime, Millis, Origin, PanelBody, PluginInstall, Release,
     Scope, SpaceId, TrustFile,
 };
-use combined::ports::{DiagramFailure, DiagramVerdict, FailureCode, HostTrust, RecordSchema};
+use combined::ports::{
+    DiagramFailure, DiagramVerdict, FailureCode, HostTrust, RecordSchema, TrustState, ViewCheck,
+    ViewCheckError, ViewDiagnostic,
+};
 use combined::testing::{attach, HeldLoaderEngine, ShortTempDir, WireClient};
+use combined::wiring::loader::build_view_check;
 use panel_support::{markdown, named, WAIT};
 use plugin_support::{
     as_of_ms, entry, finished_ms, layout_names, log_result, row_result, settings_text, World,
@@ -746,6 +752,19 @@ fn install_fixture(
     name: &str,
     files: &[(&str, &str)],
 ) -> TrustFile {
+    let file = file
+        .with_install(store_fixture(config, name, Scope::Host, files))
+        .unwrap();
+    std::fs::write(config.join("trust.json"), file.encode()).unwrap();
+    file
+}
+
+fn store_fixture(
+    config: &std::path::Path,
+    name: &str,
+    scope: Scope,
+    files: &[(&str, &str)],
+) -> PluginInstall {
     let refs: Vec<_> = files
         .iter()
         .map(|(path, text)| (*path, text.as_bytes()))
@@ -756,17 +775,13 @@ fn install_fixture(
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::write(dest, text).unwrap();
     }
-    let file = file
-        .with_install(PluginInstall {
-            scope: Scope::Host,
-            name: name.to_owned(),
-            release: Release::parse("1.0.0").unwrap(),
-            hash,
-            at_ms: 1,
-        })
-        .unwrap();
-    std::fs::write(config.join("trust.json"), file.encode()).unwrap();
-    file
+    PluginInstall {
+        scope,
+        name: name.to_owned(),
+        release: Release::parse("1.0.0").unwrap(),
+        hash,
+        at_ms: 1,
+    }
 }
 
 fn message_until(client: &WireClient, select: impl Fn(&DaemonMessage) -> bool) -> DaemonMessage {
@@ -777,6 +792,585 @@ fn message_until(client: &WireClient, select: impl Fn(&DaemonMessage) -> bool) -
             return message;
         }
     }
+}
+
+fn panels_when(
+    client: &WireClient,
+    predicate: impl Fn(&combine_protocol::Panels) -> bool,
+) -> combine_protocol::Panels {
+    let DaemonMessage::Panels(panels) = message_until(
+        client,
+        |m| matches!(m, DaemonMessage::Panels(panels) if predicate(panels)),
+    ) else {
+        unreachable!()
+    };
+    panels
+}
+
+fn ask_manifest(
+    client: &mut WireClient,
+    space: &SpaceId,
+    panel: &str,
+    request: u64,
+) -> combine_protocol::ExecutionManifest {
+    client.send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+        request: RequestId(request),
+        space: space.0.clone(),
+        panel: panel.to_owned(),
+    }));
+    let DaemonMessage::ExecutionManifest(manifest) = message_until(client, |m| match m {
+        DaemonMessage::ExecutionManifest(m) => m.request == RequestId(request),
+        DaemonMessage::Error(e) if e.request == Some(RequestId(request)) => panic!("{e:?}"),
+        _ => false,
+    }) else {
+        unreachable!()
+    };
+    manifest
+}
+
+#[test]
+fn v2_installed_kind_reasons_follow_the_chosen_project_install_and_prior_approvals() {
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+
+    const OWNER: &str = r#"{"version":1,"name":"shapes","release":"1.0.0","kinds":["dot"],
+        "panels":{"own":{"title":"Own","kind":"shapes@1/dot","loader":"l.js"}}}"#;
+    const CONSUMER: &str = r#"{"version":1,"name":"drawing","release":"1.0.0","panels":{
+        "fill":{"title":"Fill","kind":"shapes@1/dot","loader":"l.js"},
+        "follow":{"title":"Follow","kind":"combine@1/placeholder-notes","reads":["shapes@1/dot"],"loader":"follow.js"}}}"#;
+    const WHY: &str = "the kind shapes/dot: the view at /node names no node the view language has";
+    let config = ShortTempDir::new();
+    let good = DOTS.replace(
+        r#""view":{}"#,
+        r#""selection":{"sets":"dot","value":"/x","schema":{"type":"integer"}},"view":{}"#,
+    );
+    let bad = good.replace(r#""view":{}"#, r#""view":{"node":"unknown"}"#);
+    let owner = |scope, definition: &str| {
+        store_fixture(
+            config.path(),
+            "shapes",
+            scope,
+            &[
+                ("plugin.json", OWNER),
+                ("kinds/dot.json", definition),
+                ("l.js", "export default () => [{x:42}];"),
+            ],
+        )
+    };
+    let host = owner(Scope::Host, &good);
+    let base = install_fixture(
+        config.path(),
+        &TrustFile::empty().with_install(host).unwrap(),
+        "drawing",
+        &[
+            ("plugin.json", CONSUMER),
+            ("l.js", plugin_support::LOADER),
+            (
+                "follow.js",
+                r#"export default (ctx) => ({
+                    type: "combine/placeholder-notes@1",
+                    records: [{key:"selection",text:String(ctx.state.dot)}],
+                    page: {next_cursor:null,truncated:false},
+                });"#,
+            ),
+        ],
+    );
+    let trust = FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), build_view_check());
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        ..panel_support::PanelServerConfig::default()
+    });
+    let project = Scope::Project(rig.space.0.clone());
+    let broken = owner(project.clone(), &bad);
+    let working = owner(project, &good);
+    let set_project = |install: &PluginInstall| {
+        let file = trust.current().file.with_install(install.clone()).unwrap();
+        std::fs::write(config.path().join("trust.json"), file.encode()).unwrap();
+        trust.reread();
+    };
+    assert_eq!(trust.current().file.plugins(), base.plugins());
+    set_project(&broken);
+    rig.spawn_terminal();
+    rig.wait_listed(std::path::Path::new(&rig.space.0));
+    for (id, panel) in [
+        ("own", "shapes@1/own"),
+        ("fill", "drawing@1/fill"),
+        ("follow", "drawing@1/follow"),
+    ] {
+        rig.store.write_outside(
+            &rig.space,
+            &plugin_support::panel_path(id),
+            plugin_support::panel_json(panel).into_bytes(),
+        );
+    }
+    let mut client = rig.client();
+    let codes = |panels: &combine_protocol::Panels, want_owner, want_other| {
+        [
+            ("own", want_owner),
+            ("fill", want_other),
+            ("follow", want_other),
+        ]
+        .into_iter()
+        .all(|(id, code)| {
+            panels
+                .panels
+                .iter()
+                .any(|p| p.id == id && p.error.as_ref().is_some_and(|e| e.code == code))
+        })
+    };
+    let refused = |p: &combine_protocol::Panels| codes(p, "plugin_unavailable", "kind_missing");
+    let (_, initial) = panel_support::watch_panels(&mut client, &rig.space, 1);
+    let bad_panels = if refused(&initial) {
+        initial
+    } else {
+        panels_when(&client, refused)
+    };
+    for (id, verb) in [
+        ("own", "can't be used"),
+        ("fill", "fills"),
+        ("follow", "follows"),
+    ] {
+        let error = entry(&bad_panels, id).error.as_ref().unwrap();
+        assert!(
+            error.message.contains(verb) && error.message.contains(WHY),
+            "{error:?}"
+        );
+    }
+
+    // A lock pin does not make an unavailable install usable or permit a host fallback.
+    let pin = |hash: &str| {
+        json!({"version": 1, "plugins": {
+            "shapes": {"release": "1.0.0", "hash": hash}
+        }})
+        .to_string()
+        .into_bytes()
+    };
+    rig.store
+        .write_outside(&rig.space, "plugins.lock.json", pin(&broken.hash));
+    set_project(&working);
+    let locked = panels_when(&client, |p| codes(p, "lockfile_mismatch", "kind_missing"));
+    for id in ["own", "fill", "follow"] {
+        assert!(entry(&locked, id)
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("plugins.lock.json pins shapes"));
+    }
+    rig.store.write_outside(
+        &rig.space,
+        "plugins.lock.json",
+        br#"{"version":1,"plugins":{}}"#.to_vec(),
+    );
+    panels_when(&client, |p| {
+        ["own", "fill", "follow"].iter().all(|id| {
+            p.panels
+                .iter()
+                .any(|panel| panel.id == *id && panel.state == PanelState::Untrusted)
+        })
+    });
+    let mut approvals = BTreeMap::new();
+    for (n, id) in [(10, "own"), (20, "fill"), (22, "follow")] {
+        let manifest = ask_manifest(&mut client, &rig.space, id, n);
+        assert!(!manifest.approved);
+        approvals.insert(id, manifest.manifest_hash.clone());
+        client.send(&ClientMessage::ApprovePanel(ApprovePanel {
+            request: RequestId(n + 1),
+            space: rig.space.0.clone(),
+            panel: id.to_owned(),
+            manifest_hash: manifest.manifest_hash,
+        }));
+        message_until(
+            &client,
+            |m| matches!(m, DaemonMessage::PanelApproved(reply) if reply.request == RequestId(n + 1)),
+        );
+    }
+    assert!(matches!(
+        set_selection(
+            &rig.space,
+            &mut client,
+            24,
+            "dot",
+            json!(42),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    let announcement = |p: &combine_protocol::PanelSummary| {
+        p.plugin
+            .as_ref()
+            .and_then(|plugin| plugin.announcement.clone())
+    };
+    let completed = panels_when(&client, |p| {
+        ["own", "fill", "follow"].iter().all(|id| {
+            p.panels
+                .iter()
+                .any(|panel| panel.id == *id && announcement(panel).is_some())
+        })
+    });
+    let last = announcement(entry(&completed, "fill")).unwrap().result_id;
+    let last_follow = announcement(entry(&completed, "follow")).unwrap().result_id;
+    let previous = panel_result_on(&rig.space, &mut client, 25, "follow", last_follow).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(previous.result.as_str()).unwrap()["records"],
+        json!([{"key":"selection","text":"42"}])
+    );
+
+    set_project(&broken);
+    let failed = panels_when(&client, refused);
+    assert!(announcement(entry(&failed, "own")).is_none());
+    let follow = entry(&failed, "follow");
+    assert!(follow.error.as_ref().unwrap().message.contains(WHY));
+    let fallback = announcement(follow).unwrap();
+    assert_eq!(
+        (fallback.result_id, fallback.mark),
+        (last_follow, ResultMark::Failed)
+    );
+    let still_drawn = panel_result_on(&rig.space, &mut client, 26, "follow", last_follow).unwrap();
+    assert_eq!(still_drawn.result, previous.result);
+    assert_eq!(still_drawn.kind_hash, previous.kind_hash);
+    let Outcome::Ignored { value } = set_selection(
+        &rig.space,
+        &mut client,
+        27,
+        "dot",
+        json!(null),
+        Reason::Cleared,
+        Some(json!(99)),
+    ) else {
+        panic!("a stale expectation must not clear the held selection during kind_missing");
+    };
+    assert_eq!(value.as_str(), "42");
+    let retained = announcement(entry(&failed, "fill")).unwrap();
+    assert_eq!(
+        (retained.result_id, retained.mark),
+        (last, ResultMark::Failed)
+    );
+    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request: RequestId(30),
+        space: rig.space.0.clone(),
+        panel: "fill".into(),
+        result_id: last,
+    }));
+    let DaemonMessage::PanelResult(retained) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::PanelResult(result) if result.request == RequestId(30)),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(
+        retained.kind_hash.as_deref(),
+        Some(dot_hash(&good).as_str())
+    );
+    assert_eq!(retained.result.as_str(), "[]");
+
+    // Returning to the exact install restores the approvals and runs the follower with
+    // the selection it was already showing, without a new gesture or approval.
+    set_project(&working);
+    let recovered = panels_when(&client, |p| {
+        p.panels
+            .iter()
+            .any(|panel| panel.id == "own" && announcement(panel).is_some())
+            && p.panels.iter().any(|panel| {
+                panel.id == "follow"
+                    && panel.error.is_none()
+                    && announcement(panel).is_some_and(|draw| draw.result_id != last_follow)
+            })
+    });
+    for (n, id) in [(31, "own"), (32, "fill"), (33, "follow")] {
+        let manifest = ask_manifest(&mut client, &rig.space, id, n);
+        assert!(manifest.approved);
+        assert_eq!(manifest.manifest_hash, approvals[id]);
+    }
+    let draw = announcement(entry(&recovered, "follow")).unwrap();
+    assert_eq!(draw.mark, ResultMark::Current);
+    let current = panel_result_on(&rig.space, &mut client, 34, "follow", draw.result_id).unwrap();
+    assert_eq!(current.result, previous.result);
+    assert_eq!(current.kind_hash, previous.kind_hash);
+}
+
+type ApprovalHold = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+struct ApprovalCheck {
+    real: Arc<dyn ViewCheck>,
+    gate: Mutex<Option<ApprovalHold>>,
+}
+
+impl ApprovalCheck {
+    fn hold(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, entering) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        assert!(self
+            .gate
+            .lock()
+            .unwrap()
+            .replace((entered, waiting))
+            .is_none());
+        (entering, release)
+    }
+}
+
+impl ViewCheck for ApprovalCheck {
+    fn check(
+        &self,
+        view: &str,
+        expired: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((entered, waiting)) = gate {
+            entered.send(()).unwrap();
+            waiting
+                .recv_timeout(WAIT)
+                .map_err(|_| ViewCheckError::Unavailable)?;
+        }
+        self.real.check(view, expired, stop)
+    }
+}
+
+#[test]
+fn v2_approval_rereads_run_off_the_rpc_loop_and_keep_their_write_results() {
+    let config = ShortTempDir::new();
+    let file = install_fixture(
+        config.path(),
+        &TrustFile::empty(),
+        "drawing",
+        &[
+            ("plugin.json", FILL_PLUGIN),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    let file = install_fixture(
+        config.path(),
+        &file,
+        "shapes",
+        &[("plugin.json", KIND_PLUGIN), ("kinds/dot.json", DOTS)],
+    );
+    let kind_path = config
+        .path()
+        .join("plugins")
+        .join(
+            &file
+                .plugins()
+                .iter()
+                .find(|p| p.name == "shapes")
+                .unwrap()
+                .hash,
+        )
+        .join("kinds/dot.json");
+    let trust_path = config.path().join("trust.json");
+    let check = Arc::new(ApprovalCheck {
+        real: build_view_check(),
+        gate: Mutex::default(),
+    });
+    // The barrier proves RPC ordering, not how much of a wall-clock second the machine uses.
+    let view_time = Instant::now();
+    let trust = FsHostTrust::unwatched_with_view_clock(
+        config.path(),
+        Arc::new(|_| {}),
+        check.clone(),
+        Arc::new(move || view_time),
+    );
+    let stall_reread = || {
+        let replacement = kind_path.with_extension("new");
+        std::fs::copy(&kind_path, &replacement).unwrap();
+        std::fs::rename(replacement, &kind_path).unwrap();
+        check.hold()
+    };
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        ..panel_support::PanelServerConfig::default()
+    });
+    let terminal = rig.spawn_terminal();
+    rig.wait_listed(std::path::Path::new(&rig.space.0));
+    rig.store.write_outside(
+        &rig.space,
+        &plugin_support::panel_path("dots"),
+        plugin_support::panel_json("drawing@1/dots").into_bytes(),
+    );
+    rig.store.write_outside(
+        &rig.space,
+        &plugin_support::panel_path("alternate"),
+        plugin_support::panel_json("drawing@1/alternate").into_bytes(),
+    );
+    let mut client = rig.client();
+    let (_, initial) = panel_support::watch_panels(&mut client, &rig.space, 1);
+    let ready = |p: &combine_protocol::Panels| {
+        ["dots", "alternate"].iter().all(|id| {
+            p.panels
+                .iter()
+                .any(|p| p.id == *id && p.state == PanelState::Untrusted)
+        })
+    };
+    if !ready(&initial) {
+        panels_when(&client, ready);
+    }
+    let manifest = ask_manifest(&mut client, &rig.space, "dots", 2);
+    let other = ask_manifest(&mut client, &rig.space, "alternate", 7);
+    assert!(!other.approved);
+    assert_ne!(other.manifest_hash, manifest.manifest_hash);
+    let before = trust.current();
+    let (entering, release) = stall_reread();
+    client.send(&ClientMessage::ApprovePanel(ApprovePanel {
+        request: RequestId(3),
+        space: rig.space.0.clone(),
+        panel: "dots".into(),
+        manifest_hash: manifest.manifest_hash.clone(),
+    }));
+    entering.recv_timeout(WAIT).unwrap();
+    let written = combined::model::parse_trust_file(&std::fs::read(&trust_path).unwrap()).unwrap();
+    assert!(written.approval(&manifest.manifest_hash).is_some());
+    assert_eq!(trust.current().generation, before.generation);
+    assert!(trust
+        .current()
+        .file
+        .approval(&manifest.manifest_hash)
+        .is_none());
+
+    // Terminal attach doesn't depend on the settings read or the trust snapshot.
+    let unrelated = |client: &mut WireClient, approval_request: u64, request: u64| {
+        client.send(&ClientMessage::Attach(Attach {
+            request: RequestId(request),
+            terminal: terminal.clone(),
+            options: AttachRequestOptions {
+                cols: 80,
+                rows: 24,
+                display: Display {
+                    foreground: "#d4d4d4".into(),
+                    background: "#1e1e1e".into(),
+                    cursor_color: "#ffffff".into(),
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                observe: true,
+                history: 0,
+            },
+            instance: None,
+        }));
+        message_until(client, |m| match m {
+            DaemonMessage::Attached(m) => m.request == RequestId(request),
+            DaemonMessage::PanelApproved(m) if m.request == RequestId(approval_request) => {
+                panic!("approval answered before reread")
+            }
+            DaemonMessage::SettingSaved(m) if m.request == RequestId(approval_request) => {
+                panic!("setting answered before reread")
+            }
+            DaemonMessage::Error(m)
+                if [Some(RequestId(request)), Some(RequestId(approval_request))]
+                    .contains(&m.request) =>
+            {
+                panic!("{m:?}")
+            }
+            _ => false,
+        });
+    };
+    unrelated(&mut client, 3, 4);
+    release.send(()).unwrap();
+    let DaemonMessage::PanelApproved(approved) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::PanelApproved(approved) if approved.request == RequestId(3)),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(approved.manifest_hash, manifest.manifest_hash);
+    assert_eq!(*trust.current().file, written);
+    assert!(trust.current().plugins.iter().all(|p| p.approved.is_ok()));
+
+    let save = |client: &mut WireClient, request, color, expected: Option<&str>| {
+        client.send(&ClientMessage::SaveSetting(SaveSetting {
+            request: RequestId(request),
+            space: rig.space.0.clone(),
+            key: "drawing.color".into(),
+            value: serde_json::from_value(json!(color)).unwrap(),
+            expected: expected.map(|value| serde_json::from_value(json!(value)).unwrap()),
+        }));
+    };
+    let value_saved = |client: &WireClient, request| {
+        let DaemonMessage::SettingSaved(saved) = message_until(
+            client,
+            |m| matches!(m, DaemonMessage::SettingSaved(saved) if saved.request == RequestId(request)),
+        ) else {
+            unreachable!()
+        };
+        saved
+    };
+    let before = trust.current();
+    let (entering, release) = stall_reread();
+    save(&mut client, 5, "blue", None);
+    entering.recv_timeout(WAIT).unwrap();
+    let persisted =
+        combined::model::parse_trust_file(&std::fs::read(&trust_path).unwrap()).unwrap();
+    assert_eq!(persisted.values().len(), 1);
+    let value = &persisted.values()[0];
+    assert_eq!(
+        (&*value.space, &*value.key, &value.value),
+        (&*rig.space.0, "drawing.color", &json!("blue"))
+    );
+    assert_eq!(trust.current().generation, before.generation);
+    assert!(trust.current().file.values().is_empty());
+    unrelated(&mut client, 5, 6);
+    release.send(()).unwrap();
+    assert!(value_saved(&client, 5).approved);
+    let after = trust.current();
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(*after.file, persisted);
+
+    // A new manifest write fails before it can edit trust.json. Its reread must nevertheless
+    // notice the invalid file and the changed kind fingerprint, even while the old approvals hold.
+    std::fs::write(&trust_path, "{ invalid").unwrap();
+    let before = trust.current();
+    let (entering, release) = stall_reread();
+    client.send(&ClientMessage::ApprovePanel(ApprovePanel {
+        request: RequestId(8),
+        space: rig.space.0.clone(),
+        panel: "alternate".into(),
+        manifest_hash: other.manifest_hash.clone(),
+    }));
+    entering.recv_timeout(WAIT).unwrap();
+    assert_eq!(trust.current().generation, before.generation);
+    assert_eq!(trust.current().state, TrustState::Loaded);
+    unrelated(&mut client, 8, 9);
+    release.send(()).unwrap();
+    let DaemonMessage::Error(error) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::Error(error) if error.request == Some(RequestId(8))),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(
+        error.message.ends_with("; nothing was approved"),
+        "{error:?}"
+    );
+    let after = trust.current();
+    assert!(matches!(after.state, TrustState::Invalid(_)));
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(*after.file, persisted);
+    assert!(after.file.approval(&other.manifest_hash).is_none());
+    assert!(after.plugins.iter().all(|p| p.approved.is_ok()));
+
+    // The failing value write also rereads; the settings write itself still lands.
+    std::fs::write(&trust_path, persisted.encode()).unwrap();
+    trust.reread();
+    std::fs::write(&trust_path, "{ invalid").unwrap();
+    let before = trust.current();
+    let (entering, release) = stall_reread();
+    save(&mut client, 10, "red", Some("blue"));
+    entering.recv_timeout(WAIT).unwrap();
+    assert_eq!(trust.current().generation, before.generation);
+    unrelated(&mut client, 10, 11);
+    release.send(()).unwrap();
+    assert!(!value_saved(&client, 10).approved);
+    assert_eq!(std::fs::read_to_string(trust_path).unwrap(), "{ invalid");
+    let after = trust.current();
+    assert!(matches!(after.state, TrustState::Invalid(_)));
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(*after.file, persisted);
+    let bytes = rig.store.bytes(&rig.space, SETTINGS).unwrap();
+    assert_eq!(
+        parse_space_settings(&bytes).unwrap().values["drawing.color"],
+        json!("red")
+    );
 }
 
 #[test]
@@ -797,7 +1391,11 @@ fn a_structurally_invalid_kind_on_daemon_load_keeps_the_dependents_exact_grey_re
         "shapes",
         &[("plugin.json", KIND_PLUGIN), ("kinds/dot.json", DOTS)],
     );
-    let trust = FsHostTrust::unwatched(config.path(), Arc::new(|_| {}));
+    let trust = FsHostTrust::unwatched_checked(
+        config.path(),
+        Arc::new(|_| {}),
+        combined::wiring::loader::build_view_check(),
+    );
     let engine = HeldLoaderEngine::new();
     let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
         host_trust: Some(trust.clone()),
@@ -1020,11 +1618,21 @@ fn selected_pull(
     request: u64,
     result_id: u64,
 ) -> Result<combine_protocol::PanelResult, ErrorMessage> {
+    panel_result_on(space, client, request, "detail", result_id)
+}
+
+fn panel_result_on(
+    space: &SpaceId,
+    client: &mut WireClient,
+    request: u64,
+    panel: &str,
+    result_id: u64,
+) -> Result<combine_protocol::PanelResult, ErrorMessage> {
     let request = RequestId(request);
     client.send(&ClientMessage::GetPanelResult(GetPanelResult {
         request,
         space: space.0.clone(),
-        panel: "detail".to_owned(),
+        panel: panel.to_owned(),
         result_id,
     }));
     match message_until(client, |message| match message {
@@ -3637,7 +4245,11 @@ fn an_approved_decimal_setting_survives_trust_json() {
         .unwrap();
     std::fs::write(config.path().join("trust.json"), installed.encode()).unwrap();
     let quiet: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_: &str| {});
-    let trust = FsHostTrust::unwatched(config.path(), quiet.clone());
+    let trust = FsHostTrust::unwatched_checked(
+        config.path(),
+        quiet.clone(),
+        combined::wiring::loader::build_view_check(),
+    );
 
     let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
         options: mcp_support::wire_options(),
@@ -3723,7 +4335,11 @@ fn an_approved_decimal_setting_survives_trust_json() {
 
     assert!(ratio_approved(&trust, &space, &read));
     assert!(!ratio_approved(&trust, &space, &neighbour));
-    let reopened = FsHostTrust::unwatched(config.path(), quiet);
+    let reopened = FsHostTrust::unwatched_checked(
+        config.path(),
+        quiet,
+        combined::wiring::loader::build_view_check(),
+    );
     assert!(ratio_approved(&reopened, &space, &read));
     assert!(!ratio_approved(&reopened, &space, &neighbour));
 }
