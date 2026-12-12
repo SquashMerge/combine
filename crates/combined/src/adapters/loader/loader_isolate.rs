@@ -14,7 +14,9 @@ use rquickjs::context::EvalOptions;
 use rquickjs::convert::Coerced;
 use rquickjs::function::Args;
 use rquickjs::promise::PromiseState;
-use rquickjs::{Context, Ctx, Error, FromJs, Function, Module, Object, Promise, Runtime, Value};
+use rquickjs::{
+    Array, Context, Ctx, Error, FromJs, Function, Module, Object, Promise, Runtime, Value,
+};
 
 use super::combine_loader::{COMBINE_LOADER_NAME, COMBINE_LOADER_SOURCE};
 use super::engine::{JS_STACK_LIMIT, OOM_MARGIN};
@@ -25,8 +27,173 @@ use crate::model::SpaceId;
 use crate::ports::{
     CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError,
     LoaderEvents, LoaderOutput, LoaderRequest, RunFence, StreamRefusal, StreamRequest, StreamSpec,
-    Trace, TraceEntry, TraceKind, TraceOutcome, RUN_MARGIN_MS,
+    Trace, TraceEntry, TraceKind, TraceOutcome, ViewCheck, ViewCheckError, ViewDiagnostic,
+    RUN_MARGIN_MS,
 };
+
+const BINDER_SOURCE: &str = include_str!("vendor/binder.js");
+
+/// Checks a View definition in a fresh context, with no loader installed.
+pub struct QuickJsViewCheck {
+    memory_limit: usize,
+}
+
+impl QuickJsViewCheck {
+    pub fn new(memory_limit: usize) -> Self {
+        Self { memory_limit }
+    }
+
+    fn with_context<T>(
+        &self,
+        expired: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop: Arc<AtomicBool>,
+        check: impl for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> rquickjs::Result<T>,
+    ) -> Result<T, ViewCheckError> {
+        let stopped = move || stop.load(Ordering::Relaxed) || expired();
+        if stopped() {
+            return Err(ViewCheckError::TimeLimit);
+        }
+        // QuickJS takes a zero heap limit to mean unlimited, not an unusable checker.
+        if self.memory_limit == 0 {
+            return Err(ViewCheckError::Unavailable);
+        }
+        let rt = match capped_runtime(self.memory_limit) {
+            Ok(rt) => rt,
+            Err(error) => {
+                return Err(if stopped() {
+                    ViewCheckError::TimeLimit
+                } else {
+                    checker_fault(None, error)
+                });
+            }
+        };
+        let interrupted = Arc::new(AtomicBool::new(false));
+        rt.set_interrupt_handler(Some(Box::new({
+            let interrupted = Arc::clone(&interrupted);
+            let stopped = stopped.clone();
+            move || {
+                let hit = stopped();
+                if hit {
+                    interrupted.store(true, Ordering::Relaxed);
+                }
+                hit
+            }
+        })));
+        let timed_out = || interrupted.load(Ordering::Relaxed) || stopped();
+        let result = with_view_checker(&rt, self.memory_limit, timed_out, check);
+        drop(rt);
+        if timed_out() {
+            Err(ViewCheckError::TimeLimit)
+        } else {
+            result
+        }
+    }
+}
+
+impl ViewCheck for QuickJsViewCheck {
+    fn check(
+        &self,
+        view_json: &str,
+        expired: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+        self.with_context(expired, stop, |ctx, binder| {
+            validate_view(ctx, binder, view_json)?
+                .iter::<Object>()
+                .map(|error| {
+                    let error = error?;
+                    if error.get::<_, String>("at")? != "view" {
+                        return Err(Error::new_from_js("diagnostic", "ViewDiagnostic"));
+                    }
+                    Ok(ViewDiagnostic {
+                        pointer: error.get("pointer")?,
+                        message: error.get("message")?,
+                    })
+                })
+                .collect()
+        })
+    }
+}
+
+fn validate_view<'js>(
+    ctx: &Ctx<'js>,
+    binder: &Object<'js>,
+    view_json: &str,
+) -> rquickjs::Result<Array<'js>> {
+    let validate: Function = binder.get("validateView")?;
+    validate.call((ctx.json_parse(view_json)?,))
+}
+
+/// Runs trusted checker code in a clean realm. The caller owns the runtime's deadline and
+/// interrupt handler. Only owned Rust data comes out; loader jobs are never run here.
+fn with_view_checker<T>(
+    rt: &Runtime,
+    memory_limit: usize,
+    stopped: impl Fn() -> bool,
+    check: impl for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> rquickjs::Result<T>,
+) -> Result<T, ViewCheckError> {
+    if stopped() {
+        return Err(ViewCheckError::TimeLimit);
+    }
+    if rt.is_job_pending() {
+        return Err(ViewCheckError::Unavailable);
+    }
+    let result = (|| {
+        let context = Context::full(rt).map_err(|error| checker_fault(None, error))?;
+        let result = context.with(|ctx| {
+            let checked = || {
+                let mut options = EvalOptions::default();
+                options.global = true;
+                options.strict = true;
+                ctx.eval_with_options::<(), _>(BINDER_SOURCE, options)?;
+                let binder = ctx.globals().get("CombineBinder")?;
+                check(&ctx, &binder)
+            };
+            checked().map_err(|error| checker_fault(Some(&ctx), error))
+        });
+        // Read occupancy while the realm still holds its allocations, and only on failure.
+        if matches!(result, Err(ViewCheckError::Unavailable))
+            && usize::try_from(rt.memory_usage().malloc_size)
+                .unwrap_or(0)
+                .saturating_add(OOM_MARGIN)
+                >= memory_limit
+        {
+            Err(ViewCheckError::MemoryLimit)
+        } else {
+            result
+        }
+    })();
+    let jobs_pending = rt.is_job_pending();
+    // Native parsing, transfer and teardown may return late without being interrupted.
+    if stopped() {
+        Err(ViewCheckError::TimeLimit)
+    } else if jobs_pending {
+        Err(ViewCheckError::Unavailable)
+    } else {
+        result
+    }
+}
+
+fn checker_fault(ctx: Option<&Ctx<'_>>, error: Error) -> ViewCheckError {
+    let oom = match error {
+        Error::Allocation => true,
+        Error::Exception => ctx.is_some_and(|ctx| {
+            let thrown = ctx.catch();
+            thrown.is_null()
+                || thrown
+                    .as_object()
+                    .and_then(|object| read::<String>(ctx, object, "message"))
+                    .as_deref()
+                    == Some("out of memory")
+        }),
+        _ => false,
+    };
+    if oom {
+        ViewCheckError::MemoryLimit
+    } else {
+        ViewCheckError::Unavailable
+    }
+}
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
 /// It gives `load` a `ctx` of a frozen copy of `params`, a frozen `cli`, whose `run` calls the
@@ -290,11 +457,16 @@ pub(super) fn work(
     }
 }
 
-fn build(limits: &LoaderLimits) -> Result<LoaderRuntime, String> {
-    let rt =
-        Runtime::new().map_err(|error| format!("cannot create the loader runtime: {error}"))?;
-    rt.set_memory_limit(limits.memory_limit);
+fn capped_runtime(memory_limit: usize) -> rquickjs::Result<Runtime> {
+    let rt = Runtime::new()?;
+    rt.set_memory_limit(memory_limit);
     rt.set_max_stack_size(JS_STACK_LIMIT);
+    Ok(rt)
+}
+
+fn build(limits: &LoaderLimits) -> Result<LoaderRuntime, String> {
+    let rt = capped_runtime(limits.memory_limit)
+        .map_err(|error| format!("cannot create the loader runtime: {error}"))?;
     let deadline = Arc::new(AtomicU64::new(0));
     let interrupted = Arc::new(AtomicBool::new(false));
     let origin = Instant::now();
@@ -974,9 +1146,15 @@ impl IsolateState {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use serde::Deserialize;
+    use serde_json::{json, value::RawValue, Value as Json};
+
     use super::super::serial;
+    use super::super::LOADER_MEMORY_LIMIT;
     use super::*;
     use crate::ports::{LoaderFailure, NoCliSources, RecordRefusal, RecordSchema, RunErrorCode};
 
@@ -1023,6 +1201,222 @@ mod tests {
             LoaderOutput::Returned(text) => text,
             other => panic!("expected a result, got {other:?}"),
         }
+    }
+
+    fn fixture_paths(directory: &str) -> Vec<PathBuf> {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/web/test/fixtures")
+            .join(directory);
+        let mut paths: Vec<_> = fs::read_dir(&directory)
+            .unwrap_or_else(|error| panic!("{}: {error}", directory.display()))
+            .map(|entry| entry.expect("fixture directory entry").path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .collect();
+        assert!(
+            !paths.is_empty(),
+            "{} has no JSON fixtures",
+            directory.display()
+        );
+        paths.sort();
+        paths
+    }
+
+    fn view_deadline() -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        Arc::new(move || Instant::now() >= deadline)
+    }
+
+    fn json_result<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Json> {
+        let text = ctx
+            .json_stringify(value)?
+            .expect("a JSON value")
+            .to_string()?;
+        Ok(serde_json::from_str(&text).expect("valid JSON from the checker"))
+    }
+
+    #[test]
+    fn quickjs_matches_every_view_check_fixture() {
+        #[derive(Deserialize)]
+        struct Fixture<'a> {
+            #[serde(borrow)]
+            view: &'a RawValue,
+            errors: Json,
+        }
+
+        let checker = QuickJsViewCheck::new(LOADER_MEMORY_LIMIT);
+        for path in fixture_paths("view-check") {
+            let text = fs::read_to_string(&path).expect("read the view-check fixture");
+            let fixture: Fixture<'_> =
+                serde_json::from_str(&text).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+            let actual = checker
+                .with_context(view_deadline(), Arc::default(), |ctx, binder| {
+                    let errors = validate_view(ctx, binder, fixture.view.get())?;
+                    json_result(ctx, errors.into_value())
+                })
+                .unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
+            assert_eq!(actual, fixture.errors, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn quickjs_matches_every_binder_fixture() {
+        #[derive(Deserialize)]
+        struct Fixture<'a> {
+            #[serde(borrow)]
+            view: &'a RawValue,
+            #[serde(borrow)]
+            records: &'a RawValue,
+            #[serde(borrow)]
+            inputs: &'a RawValue,
+            expected: Json,
+        }
+
+        let checker = QuickJsViewCheck::new(LOADER_MEMORY_LIMIT);
+        for path in fixture_paths("binder") {
+            let text = fs::read_to_string(&path).expect("read the binder fixture");
+            let Fixture {
+                view,
+                records,
+                inputs,
+                mut expected,
+            } = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+            expected["ok"] = json!(expected.get("tree").is_some());
+            let actual = checker
+                .with_context(view_deadline(), Arc::default(), |ctx, binder| {
+                    let bind: Function = binder.get("bindView")?;
+                    let reply = bind.call((
+                        ctx.json_parse(view.get())?,
+                        ctx.json_parse(records.get())?,
+                        ctx.json_parse(inputs.get())?,
+                    ))?;
+                    json_result(ctx, reply)
+                })
+                .unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
+            assert_eq!(actual, expected, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn the_checker_realm_is_clean_and_will_not_pump_loader_jobs() {
+        let rt = capped_runtime(LOADER_MEMORY_LIMIT).expect("a loader runtime");
+        let loader = Context::full(&rt).expect("a loader context");
+        loader.with(|ctx| {
+            ctx.eval::<(), _>("globalThis.__loader = true; Object.keys = () => ['poison'];")
+                .expect("set loader globals");
+        });
+        let answer = with_view_checker(
+            &rt,
+            LOADER_MEMORY_LIMIT,
+            || false,
+            |ctx, binder| {
+                for name in [
+                    "__loader", "ctx", "std", "os", "require", "fetch", "process",
+                ] {
+                    assert!(
+                        ctx.globals().get::<_, Value>(name)?.is_undefined(),
+                        "{name}"
+                    );
+                }
+                Ok(validate_view(ctx, binder, "{}")?.len())
+            },
+        );
+        assert_eq!(answer, Ok(0));
+
+        loader.with(|ctx| {
+            ctx.eval::<(), _>("Promise.resolve().then(() => { globalThis.ran = true; });")
+                .expect("queue a loader job");
+        });
+        let answer = with_view_checker::<()>(
+            &rt,
+            LOADER_MEMORY_LIMIT,
+            || false,
+            |_, _| panic!("the checker cannot enter with a pending job"),
+        );
+        assert_eq!(answer, Err(ViewCheckError::Unavailable));
+        assert!(rt.is_job_pending());
+    }
+
+    #[test]
+    fn view_check_distinguishes_operational_failures_from_authored_errors() {
+        let checker = QuickJsViewCheck::new(LOADER_MEMORY_LIMIT);
+        assert_eq!(
+            checker.check(
+                "({node: 'markdown', text: 'not JSON'})",
+                view_deadline(),
+                Arc::default()
+            ),
+            Err(ViewCheckError::Unavailable),
+        );
+        assert_eq!(
+            QuickJsViewCheck::new(1).check("{}", view_deadline(), Arc::default()),
+            Err(ViewCheckError::MemoryLimit),
+        );
+
+        let checker = QuickJsViewCheck::new(2 * 1024 * 1024);
+        assert_eq!(
+            checker.check("{}", view_deadline(), Arc::default()),
+            Ok(vec![])
+        );
+        let oversized = format!(
+            r#"{{"node":"text","value":"{}"}}"#,
+            "a".repeat(3 * 1024 * 1024)
+        );
+        assert_eq!(
+            checker.check(&oversized, view_deadline(), Arc::default()),
+            Err(ViewCheckError::MemoryLimit),
+        );
+    }
+
+    #[test]
+    fn view_check_uses_the_callers_deadline_and_rejects_late_native_returns() {
+        let checker = QuickJsViewCheck::new(LOADER_MEMORY_LIMIT);
+        let deadline = Instant::now();
+        assert_eq!(
+            checker.check(
+                "{}",
+                Arc::new(move || Instant::now() >= deadline),
+                Arc::default(),
+            ),
+            Err(ViewCheckError::TimeLimit),
+        );
+
+        // Advance the caller's clock during native verdict conversion, without any JS to poll it.
+        let expired = Arc::new(AtomicBool::new(false));
+        let clock = Arc::clone(&expired);
+        let answer = checker.with_context(
+            Arc::new(move || clock.load(Ordering::Relaxed)),
+            Arc::default(),
+            |ctx, binder| {
+                let verdict = validate_view(ctx, binder, "{}")?.len();
+                expired.store(true, Ordering::Relaxed);
+                Ok(verdict)
+            },
+        );
+        assert_eq!(answer, Err(ViewCheckError::TimeLimit));
+    }
+
+    #[test]
+    fn view_check_cooperatively_interrupts_js_when_stopped() {
+        let checker = QuickJsViewCheck::new(LOADER_MEMORY_LIMIT);
+        let stop = Arc::new(AtomicBool::new(true));
+        assert_eq!(
+            checker.check("{}", view_deadline(), Arc::clone(&stop)),
+            Err(ViewCheckError::TimeLimit),
+        );
+        stop.store(false, Ordering::Relaxed);
+        let answer = checker.with_context(Arc::new(|| false), Arc::clone(&stop), |ctx, _| {
+            stop.store(true, Ordering::Relaxed);
+            let result = ctx.eval::<(), _>("for (let i = 0; i < 100_000; ++i) {}");
+            assert!(
+                matches!(result, Err(Error::Exception)),
+                "JS was not interrupted"
+            );
+            result
+        });
+        assert_eq!(answer, Err(ViewCheckError::TimeLimit));
     }
 
     #[test]

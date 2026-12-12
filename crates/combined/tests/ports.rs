@@ -15,7 +15,8 @@ use combined::ports::{
     AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck, FileMark,
     FileStore, GitEntry, GitProbe, HostTrust, LoaderEngine, Monotonic, NoCliSources,
     RunningCommand, ScratchStore, SettingsState, SettingsWatch, SourceCatalog, SourceRunner,
-    StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink, TerminalBackend, WallClock,
+    StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink, TerminalBackend, ViewCheck,
+    WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -345,6 +346,7 @@ fn traits_are_object_safe() {
     fn _scratch(_: &dyn ScratchStore) {}
     fn _clock(_: &dyn WallClock) {}
     fn _diagram(_: &dyn DiagramCheck) {}
+    fn _view(_: &dyn ViewCheck) {}
     fn _loader(_: &dyn LoaderEngine) {}
     fn _sources(_: &dyn CliSources) {}
     fn _runner(_: &dyn SourceRunner) {}
@@ -738,6 +740,7 @@ fn the_layer_scans_cover_the_cli_source_files() {
         "ports/settings_watch.rs",
         "ports/monotonic.rs",
         "ports/loader_engine.rs",
+        "ports/view_check.rs",
     ] {
         assert!(
             files.iter().any(|file| file.ends_with(expected)),

@@ -1,9 +1,16 @@
-//! Builds the loader engine the daemon runs with (SPEC.md, Loaders).
+//! Builds the loader engine and the View definition checker (SPEC.md, Loaders).
 
 use std::sync::Arc;
 
-use crate::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
-use crate::ports::{CliSources, LoaderEngine, NoCliSources, WallClock};
+use crate::adapters::loader::{
+    EngineShape, LoaderLimits, QuickJsLoaderEngine, QuickJsViewCheck, LOADER_MEMORY_LIMIT,
+};
+use crate::ports::{CliSources, LoaderEngine, NoCliSources, ViewCheck, WallClock};
+
+/// Constructs a checker without starting a loader pool or taking a worker place.
+pub fn build_view_check() -> Arc<dyn ViewCheck> {
+    Arc::new(QuickJsViewCheck::new(LOADER_MEMORY_LIMIT))
+}
 
 /// Starts the loader engine on its own thread, with no CLI sources.
 pub fn build(limits: LoaderLimits, wall: Arc<dyn WallClock>) -> Arc<dyn LoaderEngine> {
@@ -42,8 +49,11 @@ pub fn build_lane(wall: Arc<dyn WallClock>) -> Arc<dyn LoaderEngine> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{LoaderEngineError, LoaderEvents, LoaderOutput, LoaderRequest};
+    use crate::ports::{
+        LoaderEngineError, LoaderEvents, LoaderOutput, LoaderRequest, ViewDiagnostic,
+    };
     use futures::executor::block_on;
+    use std::time::{Duration, Instant};
 
     struct Fixed;
 
@@ -88,5 +98,28 @@ mod tests {
         );
         let answer = block_on(engine.run(request("export default () => [];")));
         assert!(matches!(answer, Err(LoaderEngineError::Unavailable(_))));
+    }
+
+    #[test]
+    fn view_check_returns_authored_diagnostics_in_order() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let answer = build_view_check().check(
+            r#"{"node":"stack","bogus":1,"children":[{"node":"nope"}]}"#,
+            Arc::new(move || Instant::now() >= deadline),
+            Arc::default(),
+        );
+        assert_eq!(
+            answer,
+            Ok(vec![
+                ViewDiagnostic {
+                    pointer: "/bogus".into(),
+                    message: "isn't a member of a stack node".into(),
+                },
+                ViewDiagnostic {
+                    pointer: "/children/0/node".into(),
+                    message: "names no node the view language has".into(),
+                },
+            ]),
+        );
     }
 }
