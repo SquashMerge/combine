@@ -42,6 +42,7 @@ export const REOPEN_PANEL_COMMAND = 'reopen_panel';
 export const CREATE_AND_PLACE_COMMAND = 'create_and_place';
 export const SAVE_SETTING_COMMAND = 'save_setting';
 export const SET_SELECTION_COMMAND = 'set_selection';
+export const REQUEST_PAGE_COMMAND = 'request_page';
 export const TERMINAL_ACTIONS_EVENT = 'terminal-actions';
 export const END_TERMINAL_COMMAND = 'end_terminal';
 export const REMOVE_TERMINAL_COMMAND = 'remove_terminal';

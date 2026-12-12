@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
 import {
   EARLY_PANEL_REPLY_LIMIT,
+  PAGE_REQUEST_TIMEOUT_MS,
   PANEL_FETCH_TIMEOUT_MS,
   type ExecutionManifest,
   type PanelContent,
@@ -42,7 +43,42 @@ const done = (kind: 'closed' | 'pinned', request: number, hostId = 'h1'): Panels
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
+const pageReply = (request: number, extra: object = { outcome: 'superseded' }): PanelsChanged => ({
+  kind: 'page_requested', hostId: 'h1', nativeSession: '1' as DecimalU64, request: req(request), space: '/work', panel: 'issues',
+  ...extra,
+}) as PanelsChanged;
+
 describe('PanelReplies', () => {
+  it('resolves waitPage with the outcome and nothing else of the event', async () => {
+    const replies = new PanelReplies();
+    const wait = replies.waitPage('h1', req(5));
+    replies.onEvent(pageReply(5, { outcome: 'refused', code: 'busy', message: 'later' }));
+    await expect(wait).resolves.toEqual({ outcome: 'refused', code: 'busy', message: 'later' });
+    replies.onEvent(pageReply(6, { outcome: 'published', resultId: '9' }));
+    await expect(replies.waitPage('h1', req(6))).resolves.toEqual({ outcome: 'published', resultId: '9' });
+  });
+
+  it('rejects waitPage on an error reply and on a disconnect', async () => {
+    const replies = new PanelReplies();
+    const failed = replies.waitPage('h1', req(7));
+    replies.onEvent(failure(7));
+    await expect(failed).rejects.toMatchObject({ code: 'unknown_panel' });
+    const dropped = replies.waitPage('h1', req(8));
+    replies.onEvent({ kind: 'disconnected', hostId: 'h1', nativeSession: '1' as DecimalU64 });
+    await expect(dropped).rejects.toMatchObject({ message: 'The host disconnected.' });
+  });
+
+  it('gives a page request 120 s and a panel fetch 30 s', async () => {
+    const replies = new PanelReplies();
+    const page = replies.waitPage('h1', req(9));
+    const fetched = replies.wait('h1', req(10));
+    const rejections = Promise.allSettled([page, fetched]);
+    vi.advanceTimersByTime(PANEL_FETCH_TIMEOUT_MS);
+    await expect(fetched).rejects.toMatchObject({ message: 'No reply from the host within 30 s.' });
+    vi.advanceTimersByTime(PAGE_REQUEST_TIMEOUT_MS - PANEL_FETCH_TIMEOUT_MS);
+    await expect(page).rejects.toMatchObject({ message: 'No reply from the host within 120 s.' });
+    await rejections;
+  });
   it('resolves a wait with the reply that follows it', async () => {
     const replies = new PanelReplies();
     const wait = replies.wait('h1', req(1));
