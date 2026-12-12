@@ -4561,6 +4561,7 @@ impl Scheduler {
         self.arm_interval(&slot.key, at);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_validated(
         &mut self,
         slot: &RunSlot,
