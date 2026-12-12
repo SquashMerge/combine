@@ -572,6 +572,9 @@ struct Server {
     /// Spaces waiting for a watch setup, each at most once, in the order asked.
     setup_queue: VecDeque<SpaceId>,
     panel_io: PanelIo,
+    /// The workspace panels the file store was last told each space serves
+    /// ([`PanelIo::served_panels`]).
+    served_told: BTreeMap<SpaceId, Vec<String>>,
     /// The panel file effect running on a blocking thread, if any.
     panel_running: Option<BoxFuture<'static, Result<LaneOutcome, JoinError>>>,
     /// Effects taken from the panel store and not started yet.
@@ -805,6 +808,7 @@ pub async fn serve_watched(
         setup_space: None,
         setup_queue: VecDeque::new(),
         panel_io: PanelIo::new(Arc::clone(&file_store_for_lane), scratch),
+        served_told: BTreeMap::new(),
         panel_running: None,
         panel_queue: VecDeque::new(),
         panel_deferred: VecDeque::new(),
@@ -3990,10 +3994,12 @@ impl Server {
         }
     }
 
-    /// Marks the watchers of every space whose panels changed, so each is sent the new list.
+    /// Marks the watchers of every space whose panels changed, so each is sent the new list, and
+    /// tells the file store the workspace panels each such space now serves.
     fn consume_panel_events(&mut self) {
         let (events, notes) = self.panels.take_events_and_notes();
         self.publish(notes);
+        let mut changed = BTreeSet::new();
         for event in events {
             let space = match event {
                 PanelEvent::Changed {
@@ -4026,6 +4032,20 @@ impl Server {
             };
             self.scheduler_dirty.insert(space.clone());
             self.mark_panel_watchers(&space);
+            changed.insert(space);
+        }
+        for space in changed {
+            self.tell_served_panels(space);
+        }
+    }
+
+    /// Tells the file store which workspace panels `space` serves, when that changed since it
+    /// was last told, so its check of the disk keeps covering them (SPEC.md, Watching).
+    fn tell_served_panels(&mut self, space: SpaceId) {
+        let ids = self.panels.workspace_panels(&space);
+        if self.served_told.get(&space) != Some(&ids) {
+            self.panel_io.served_panels(&space, &ids);
+            self.served_told.insert(space, ids);
         }
     }
 
