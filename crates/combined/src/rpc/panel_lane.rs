@@ -52,6 +52,12 @@ impl PanelIo {
         PanelIo { store, scratch }
     }
 
+    /// Tells the store which panel folders of `space` the daemon serves
+    /// ([`FileStore::served_panels`]). It does no file work, so it runs on the server loop.
+    pub(super) fn served_panels(&self, space: &SpaceId, ids: &[String]) {
+        self.store.served_panels(space, ids);
+    }
+
     /// Starts `effect` on a blocking thread, which drives the store's futures to the end. For
     /// `Watch`, `ListWorkspace`, `ListScratch`, `Read`, `Save` and `Delete` only: the server
     /// runs `Check` and `Log` itself.
