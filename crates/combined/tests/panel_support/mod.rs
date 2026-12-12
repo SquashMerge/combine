@@ -663,21 +663,31 @@ pub fn settled_read_count(store: &MemoryFileStore, space: &SpaceId, path: &str, 
 }
 
 /// Sends `watch_layout` for `space` and returns the `layout` that answers it and the `panels`
-/// that follows it at once. Anything between the two fails the test.
+/// that follows it at once. Anything between the two fails the test. A client that already
+/// watches the space may have pushes from that watch (`layout` and `panels` with no request,
+/// `space_plugins`) queued ahead of the answer; they are skipped, since SPEC orders only the
+/// answer's own pair (Version 5 messages, `panels`).
 pub fn watch_panels(client: &mut WireClient, space: &SpaceId, request: u64) -> (Layout, Panels) {
     let deadline = Instant::now() + WAIT;
-    let layout = loop {
+    let send = |client: &mut WireClient| {
         client.send(&ClientMessage::WatchLayout(WatchLayout {
             request: RequestId(request),
             space: space.0.clone(),
-        }));
+        }))
+    };
+    send(client);
+    let layout = loop {
         match client.recv() {
-            DaemonMessage::Layout(layout) => break layout,
+            DaemonMessage::Layout(layout) if layout.request.is_some() => break layout,
+            DaemonMessage::Layout(Layout { request: None, .. })
+            | DaemonMessage::Panels(Panels { request: None, .. })
+            | DaemonMessage::SpacePlugins(_) => {}
             // The terminal that made the project a space may not have been seen yet.
             DaemonMessage::Error(error)
                 if error.code == ErrorCode::UnknownSpace && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(20));
+                send(client);
             }
             other => panic!("expected the layout, got {other:?}"),
         }

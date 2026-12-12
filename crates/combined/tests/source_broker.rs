@@ -1459,13 +1459,15 @@ fn a_revoke_the_watch_never_reports_refuses_a_cached_entry_within_seconds() {
     for cycle in 0..5 {
         let fetched = run_one(&rig, call("plain", None, 60_000), ok("fetched"));
         assert_eq!(text_of(&fetched), "fetched");
-        let cached = rig.broker.run(call("plain", None, 60_000));
+        // The probes have no budget: one that missed the cache would be refused at once, not
+        // start a fetch that blocks outside `wait_until`.
+        let cached = rig.broker.run(call("plain", None, 0));
         assert_eq!(outcome_of(&cached), "cached", "cycle {cycle}");
         let starts = rig.runner.starts();
 
         replace_file(&path, &revoked_text);
         assert!(
-            wait_until(SEEN_WITHIN, || rig.broker.run(call("plain", None, 60_000))
+            wait_until(SEEN_WITHIN, || rig.broker.run(call("plain", None, 0))
                 == CliAnswer::denied()),
             "cycle {cycle}: the revoke wasn't seen within {SEEN_WITHIN:?}"
         );
