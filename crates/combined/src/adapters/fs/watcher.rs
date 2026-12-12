@@ -325,6 +325,9 @@ struct Listing {
     folders: Vec<String>,
     /// Symlinks, which the daemon lists as skipped and never follows.
     links: Vec<String>,
+    /// Whether `panels/` held more entries than the listing read. The daemon refuses new panels
+    /// while it does, so a change either way is reported.
+    truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -444,8 +447,12 @@ fn cover(served: &[String], listing: &Listing) -> Vec<String> {
 /// Lists `panels` as the daemon's own listing does ([`read_listing`]), so both read the same
 /// entries. A listing that fails, or an entry it can't read, is an error, never a shorter list.
 fn list_panels(panels: &Path) -> Result<Listing, StoreError> {
-    let mut listing = Listing::default();
-    for entry in read_listing(panels, PANEL_LIST_MAX)?.entries {
+    let read = read_listing(panels, PANEL_LIST_MAX)?;
+    let mut listing = Listing {
+        truncated: read.truncated,
+        ..Listing::default()
+    };
+    for entry in read.entries {
         if !valid_panel_folder(&entry.name) {
             continue;
         }
@@ -478,8 +485,8 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
         .collect();
     // `panels/`'s own times change with a temp or dot folder too, which isn't reported. A panel
     // folder or symlink the listing finds created or removed is, as the daemon lists it, and so
-    // is a folder checked both times that was removed or replaced. A folder checked only one of
-    // the times, as one the daemon started or stopped serving, is compared with nothing.
+    // are a listing that read all of `panels/` after one that didn't, or the other way, and a
+    // folder checked both times that was removed or replaced.
     let both = || {
         now.folders.iter().filter_map(|now| {
             before
@@ -496,7 +503,21 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
         changes.push(panels_change(space));
         return changes;
     }
-    for (before, now) in both() {
+    for now in &now.folders {
+        let at = before
+            .folders
+            .binary_search_by(|before| before.name.as_bytes().cmp(now.name.as_bytes()));
+        let Ok(at) = at else {
+            // Checked for the first time, as a panel the daemon has just started serving: what
+            // the check found is its first stamp, so an edit made since the daemon read it would
+            // go unseen. One change has the daemon read the folder again.
+            changes.push(FileChange {
+                space: space.clone(),
+                path: format!("{PANELS_DIR}/{}/{}", now.name, PANEL_FILES[0]),
+            });
+            continue;
+        };
+        let before = &before.folders[at];
         for (file, (was, is)) in PANEL_FILES.iter().zip(before.files.iter().zip(&now.files)) {
             if was != is {
                 changes.push(FileChange {
@@ -1543,6 +1564,7 @@ mod tests {
             Ok(Listing {
                 folders: vec!["a".to_string()],
                 links: Vec::new(),
+                truncated: true,
             })
         };
         let served = ["z".to_string()];
@@ -1572,6 +1594,68 @@ mod tests {
         assert!(polled(&mut rig, &mut seen).is_empty());
         std::fs::write(panels.join("z/content.md"), "six").unwrap();
         assert_eq!(polled(&mut rig, &mut seen), ["panels/z/content.md"]);
+    }
+
+    /// A folder the daemon starts serving that no listing shows is read again once: its first
+    /// stamp would hide an edit made after the daemon read it.
+    #[test]
+    fn a_folder_first_checked_because_it_is_served_is_read_again_once() {
+        let rig = rig();
+        let panels = rig.workspace.join("panels");
+        for name in ["a", "z"] {
+            std::fs::create_dir_all(panels.join(name)).unwrap();
+            std::fs::write(panels.join(name).join("content.md"), "one").unwrap();
+        }
+        let only_a = |_: &Path| -> Result<Listing, StoreError> {
+            Ok(Listing {
+                folders: vec!["a".to_string()],
+                links: Vec::new(),
+                truncated: true,
+            })
+        };
+        let paths = |before: &Seen, now: &Seen| -> Vec<String> {
+            differences(&rig.space, before, now)
+                .into_iter()
+                .map(|change| change.path)
+                .collect()
+        };
+        let unserved = look_with(&rig.space, None, &[], &only_a);
+        // Edited after the daemon read it and before a check covered it.
+        std::fs::write(panels.join("z/content.md"), "two").unwrap();
+        let served = ["z".to_string()];
+        let covered = look_with(&rig.space, Some(&unserved), &served, &only_a);
+        assert_eq!(paths(&unserved, &covered), ["panels/z/panel.json"]);
+        let again = look_with(&rig.space, Some(&covered), &served, &only_a);
+        assert!(paths(&covered, &again).is_empty(), "only once");
+    }
+
+    /// The daemon refuses new panels while `panels/` holds more entries than its listing reads,
+    /// so a listing that reads them all again is reported, though it finds the same folders.
+    #[test]
+    fn a_listing_that_reads_everything_again_is_reported() {
+        let rig = rig();
+        std::fs::create_dir_all(rig.workspace.join("panels/a")).unwrap();
+        let listing = |truncated: bool| {
+            move |_: &Path| -> Result<Listing, StoreError> {
+                Ok(Listing {
+                    folders: vec!["a".to_string()],
+                    links: Vec::new(),
+                    truncated,
+                })
+            }
+        };
+        let paths = |before: &Seen, now: &Seen| -> Vec<String> {
+            differences(&rig.space, before, now)
+                .into_iter()
+                .map(|change| change.path)
+                .collect()
+        };
+        let cut = look_with(&rig.space, None, &[], &listing(true));
+        let whole = look_with(&rig.space, None, &[], &listing(false));
+        assert_eq!(paths(&cut, &whole), ["panels"]);
+        assert_eq!(paths(&whole, &cut), ["panels"]);
+        let same = look_with(&rig.space, None, &[], &listing(false));
+        assert!(paths(&whole, &same).is_empty());
     }
 
     #[test]

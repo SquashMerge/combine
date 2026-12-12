@@ -307,6 +307,16 @@ fn a_served_panel_past_a_cut_listing_shows_an_outside_edit() {
         !first_257().iter().any(|name| name == "z"),
         "this file system lists `z` among the first 257 entries of {files} files"
     );
+    wait_cut(&rig);
+
+    fs::write(rig.panel_dir("z").join("content.md"), "outside").unwrap();
+    rig.wait_for("z", "showed the outside edit", |view, source| {
+        source == "outside" && view.state == PanelState::Validated
+    });
+}
+
+/// Waits until the daemon's panel list says `panels/` holds more entries than it read.
+fn wait_cut(rig: &FsRig) {
     let cut = wait_until(BOUND, || {
         rig.panels.list(&rig.space).is_ok_and(|list| {
             list.error
@@ -314,11 +324,78 @@ fn a_served_panel_past_a_cut_listing_shows_an_outside_edit() {
         })
     });
     assert!(cut, "the daemon never listed the folder past 256 entries");
+}
 
+/// A panel the daemon starts serving where its listing doesn't reach, here a scratch panel
+/// pinned into a `panels/` of 2,000 files, is read again once the check first covers it, so an
+/// edit made between the pin and that check shows (#329).
+#[test]
+fn a_panel_pinned_past_a_cut_listing_shows_an_edit_made_at_once() {
+    let rig = FsRig::new();
+    rig.panels
+        .create(&rig.space, named("z", scratch(markdown("one"))))
+        .unwrap();
+    rig.validated("z");
+    let panels = rig.work.join(".workspace/panels");
+    fs::create_dir_all(&panels).unwrap();
+    for n in 0..2_000 {
+        fs::write(panels.join(format!("f{n:04}")), "").unwrap();
+    }
+    wait_cut(&rig);
+
+    rig.panels.pin(&rig.space, "z").unwrap();
+    let pinned = wait_until(BOUND, || rig.panel_dir("z").join("panel.json").exists());
+    assert!(pinned, "the pin never wrote z");
     fs::write(rig.panel_dir("z").join("content.md"), "outside").unwrap();
+
+    // Which entries a listing reads first is the file system's order: the test proves
+    // something only when `z` isn't among them.
+    let first_257: Vec<String> = fs::read_dir(&panels)
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .take(257)
+        .collect();
+    assert!(
+        !first_257.iter().any(|name| name == "z"),
+        "this file system lists `z` among the first 257 entries"
+    );
     rig.wait_for("z", "showed the outside edit", |view, source| {
-        source == "outside" && view.state == PanelState::Validated
+        source == "outside" && view.lifetime == Lifetime::Persistent
     });
+}
+
+/// The daemon refuses new panels while `panels/` holds more entries than it reads, so a
+/// listing that reads them all again, though it finds the same folders, lets it create again
+/// (#329).
+#[test]
+fn a_panels_folder_back_under_the_listing_limit_takes_panels_again() {
+    let rig = FsRig::new();
+    rig.panels
+        .create(&rig.space, named("a", markdown("one")))
+        .unwrap();
+    rig.validated("a");
+    // With `a`, 257 entries: one more than the listing reads. `a` sorts first, so the listing
+    // finds the same folders either way and only its being cut short changes.
+    let panels = rig.work.join(".workspace/panels");
+    for n in 0..256 {
+        fs::write(panels.join(format!("f{n:03}")), "").unwrap();
+    }
+    wait_cut(&rig);
+    assert!(matches!(
+        rig.panels.create(&rig.space, named("p", markdown("x"))),
+        Err(PanelApiError::PanelLimit { .. })
+    ));
+
+    fs::remove_file(panels.join("f000")).unwrap();
+    let whole = wait_until(BOUND, || {
+        rig.panels
+            .list(&rig.space)
+            .is_ok_and(|list| list.error.is_none())
+    });
+    assert!(whole, "the daemon never listed the folder again");
+    rig.panels
+        .create(&rig.space, named("p", markdown("x")))
+        .unwrap();
 }
 
 #[test]
