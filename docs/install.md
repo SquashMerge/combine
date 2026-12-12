@@ -23,49 +23,52 @@ On Linux the app has no dock badge and no image paste: Ctrl+V in a terminal alwa
 
 ## Requirements
 
-- **herdr-core 0.1** (`hc`) on every agent host. Combine talks to it through its socket and never starts it.
+- **herdr-core 0.1** (`herdr-core`, also called `hc`) on every agent host. Combine talks to it through its socket and never starts it.
 - **OpenSSH.** The app runs `/usr/bin/ssh`; each remote agent host runs an SSH server you can log in to with a key (macOS: System Settings, General, Sharing, Remote Login).
 - **Linux app:** WebKitGTK 4.1. The `.deb` depends on it; the AppImage carries what it needs.
 
 ## 1. Install herdr-core
 
-On every agent host, install `hc` with herdr-core's own installer:
+On every agent host, install herdr-core with its own installer:
 
 ```sh
 curl -fsSL https://releases.herdr.dev/core/install.sh | sh
 ```
 
-It puts `herdr-core` in `~/.local/bin`, with `hc` beside it, for macOS and Linux on x86_64 and arm64. `HC_VERSION=0.1.23` picks a version; `hc update` updates it later. Then start the core and check it:
+It installs `~/.local/bin/herdr-core` (on macOS, a link to the binary inside `Herdr Core.app`), for macOS and Linux on x86_64 and arm64. It adds the short name `hc` beside it only when no `hc` exists already, since some systems ship another program by that name; this page uses the full path, which is always there. `HC_VERSION=0.1.23` picks a version; `herdr-core update` updates it later. Then start the core and check it:
 
 ```sh
-~/.local/bin/hc server start
-~/.local/bin/hc server status
+~/.local/bin/herdr-core server start
+~/.local/bin/herdr-core server status
 ```
 
-On Linux, `hc` runs the core as a systemd user service and turns on lingering, so it keeps running after you log out.
+On Linux, herdr-core runs the core as a systemd user service and turns on lingering, so it keeps running after you log out.
 
 ## 2. Install `combined` and `combine`
 
-Download the tarball for the host's platform and its checksum list, check it and unpack it:
+Pick the release and the host's platform, then download the tarball and the checksum list, check the tarball against its line in `SHA256SUMS`, and only then unpack it and install both binaries. This page installs them into `~/.local/bin`, beside herdr-core. The commands in parentheses run in a subshell with `set -e`, so a failed download, a missing checksum line or a mismatch stops everything after it and nothing is installed:
 
 ```sh
 version=0.1.0
 target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 base=https://github.com/SquashMerge/combine/releases/download/v$version
-curl -fLO "$base/combined-$version-$target.tar.gz"
-curl -fLO "$base/SHA256SUMS"
-shasum -a 256 -c SHA256SUMS --ignore-missing   # Linux: sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf "combined-$version-$target.tar.gz"
+(
+  set -eu
+  file=combined-$version-$target.tar.gz
+  curl -fLO "$base/$file"
+  curl -fLO "$base/SHA256SUMS"
+  awk -v f="$file" '$2 == f' SHA256SUMS >"$file.sha256"
+  test -s "$file.sha256"
+  if command -v sha256sum >/dev/null; then sha256sum -c "$file.sha256"; else shasum -a 256 -c "$file.sha256"; fi
+  tar -xzf "$file"
+  mkdir -p ~/.local/bin
+  install -m 0755 "combined-$version-$target/combined" "combined-$version-$target/combine" ~/.local/bin/
+  ~/.local/bin/combined --version
+  ~/.local/bin/combine --version
+)
 ```
 
-Install both binaries into one directory. This page uses `~/.local/bin`, where `hc` already is:
-
-```sh
-mkdir -p ~/.local/bin
-install -m 0755 "combined-$version-$target/combined" "combined-$version-$target/combine" ~/.local/bin/
-~/.local/bin/combined --version
-~/.local/bin/combine --version
-```
+Keep the subshell on its own: put it to the left of `&&` or `||`, or in an `if`, and the shell ignores `set -e` inside it, so the steps after a failure run anyway.
 
 On macOS, a binary downloaded with a browser is quarantined; `curl` doesn't set the flag. If macOS refuses to run one, clear it: `xattr -d com.apple.quarantine ~/.local/bin/combined ~/.local/bin/combine`.
 
@@ -84,7 +87,7 @@ The tarball also holds the service file for the platform: `com.squashmerge.combi
 
 | Field | Meaning | Default |
 | --- | --- | --- |
-| `herdr_core_socket` | herdr-core's socket | `HC_SOCKET`, else `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`, else `~/.local/state/herdr-core/<session>/<session>.sock`, with `<session>` from `HC_SESSION` or `default` |
+| `herdr_core_socket` | herdr-core's socket | `HC_SOCKET`, else `$XDG_RUNTIME_DIR/herdr-core/<session>.sock` when `XDG_RUNTIME_DIR` is set, else `${XDG_STATE_HOME:-$HOME/.local/state}/herdr-core/<session>/<session>.sock`, with `<session>` from `HC_SESSION` or `default`; an empty variable counts as unset |
 | `data_dir` | the daemon's data directory | `~/Library/Application Support/com.squashmerge.combined` (on Linux too, for now) |
 | `socket` | the daemon's socket, at most 103 bytes | `<data_dir>/combined.sock` |
 
@@ -103,8 +106,8 @@ mkdir -p ~/Library/LaunchAgents ~/Library/Logs
 sed -e "s#__HOME__#$HOME#g" -e "s#/opt/homebrew/bin/combined#$HOME/.local/bin/combined#" \
   "combined-$version-$target/com.squashmerge.combined.plist" \
   > ~/Library/LaunchAgents/com.squashmerge.combined.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.squashmerge.combined.plist
-launchctl print gui/$(id -u)/com.squashmerge.combined | head -20
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.squashmerge.combined.plist
+launchctl print "gui/$(id -u)/com.squashmerge.combined" | head -20
 tail ~/Library/Logs/combined.log
 ```
 
@@ -123,26 +126,61 @@ systemctl --user status combined.service
 journalctl --user -u combined.service -n 20
 ```
 
-A user service gets `XDG_RUNTIME_DIR`, so it finds the default core's socket the way `hc` does. For the daemon to keep running after you log out, as herdr-core does, lingering must be on (`hc` turns it on; check with `loginctl show-user "$USER" -p Linger`). To restart it after an upgrade: `systemctl --user restart combined.service`. To remove it: `systemctl --user disable --now combined.service`, then delete the unit.
+A user service gets `XDG_RUNTIME_DIR`, so it finds the default core's socket the way herdr-core does. For the daemon to keep running after you log out, as herdr-core does, lingering must be on (herdr-core turns it on; check with `loginctl show-user "$USER" -p Linger`). To restart it after an upgrade: `systemctl --user restart combined.service`. To remove it: `systemctl --user disable --now combined.service`, then delete the unit.
 
 ## 5. Install the app
 
 ### macOS
 
-Download the zip for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel), unzip it and move `Combine.app` to `/Applications` or `~/Applications`.
-
-The app isn't signed or notarized, so Gatekeeper blocks the first launch of a downloaded copy. Clear the quarantine flag once:
+Download the zip for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel), check it against `SHA256SUMS`, and only then unpack `Combine.app` into `/Applications` (or `~/Applications`). As above, the subshell stops at the first failure:
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/Combine.app
+version=0.1.0
+arch=aarch64   # or x86_64
+base=https://github.com/SquashMerge/combine/releases/download/v$version
+(
+  set -eu
+  file=Combine-$version-$arch-apple-darwin.app.zip
+  curl -fLO "$base/$file"
+  curl -fLO "$base/SHA256SUMS"
+  awk -v f="$file" '$2 == f' SHA256SUMS >"$file.sha256"
+  test -s "$file.sha256"
+  shasum -a 256 -c "$file.sha256"
+  rm -rf /Applications/Combine.app
+  ditto -x -k "$file" /Applications/
+  xattr -dr com.apple.quarantine /Applications/Combine.app
+)
 ```
 
-Check the zip against `SHA256SUMS` first. Without this step, macOS on Apple silicon is likely to say the app "is damaged and can't be opened" and offer no way past it; that means the app has no signature, not that the download is broken. On an Intel Mac, Open Anyway in System Settings, Privacy & Security, should also work.
+The app isn't signed or notarized, so Gatekeeper blocks the first launch of a copy that carries the quarantine flag, which a browser download does. The last command clears it; run `xattr -dr com.apple.quarantine /Applications/Combine.app` yourself if you downloaded the zip another way, after checking it. Without this step, macOS on Apple silicon is likely to say the app "is damaged and can't be opened" and offer no way past it; that means the app has no signature, not that the download is broken. On an Intel Mac, Open Anyway in System Settings, Privacy & Security, should also work.
 
 ### Linux
 
-- **AppImage:** `chmod +x Combine-<version>-<target>.AppImage` and run it. It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without it, run it with `--appimage-extract-and-run`.
-- **Debian or Ubuntu:** `sudo apt install ./Combine-<version>-<target>.deb`, which pulls in WebKitGTK. The app's command is `combine-app`.
+Pick the AppImage or the Debian package, check it against `SHA256SUMS`, and only then install it:
+
+```sh
+version=0.1.0
+target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu
+kind=deb                           # or AppImage
+base=https://github.com/SquashMerge/combine/releases/download/v$version
+(
+  set -eu
+  file=Combine-$version-$target.$kind
+  curl -fLO "$base/$file"
+  curl -fLO "$base/SHA256SUMS"
+  awk -v f="$file" '$2 == f' SHA256SUMS >"$file.sha256"
+  test -s "$file.sha256"
+  sha256sum -c "$file.sha256"
+  if [ "$kind" = deb ]; then
+    sudo apt install "./$file"
+  else
+    install -m 0755 "$file" ~/.local/bin/Combine.AppImage
+  fi
+)
+```
+
+- **Debian or Ubuntu:** `apt` pulls in WebKitGTK. The app's command is `combine-app`.
+- **AppImage:** run `~/.local/bin/Combine.AppImage`. It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without it, run it with `--appimage-extract-and-run`.
 
 ## 6. Add hosts
 
@@ -188,7 +226,7 @@ The app records each host's ID in `hosts.json` on first contact and refuses that
 On each agent host:
 
 ```sh
-~/.local/bin/hc server status                 # herdr-core is running
+~/.local/bin/herdr-core server status         # herdr-core is running
 ~/.local/bin/combined --version               # combined 0.1.0 ...
 ls -l "$HOME/Library/Application Support/com.squashmerge.combined/combined.sock"
 ```
@@ -202,7 +240,7 @@ printf '\000\000\000\047\001{"type":"hello","protocol_version":20}' \
   | ssh -T -o BatchMode=yes homebox /home/me/.local/bin/combined connect | xxd | head
 ```
 
-Then start some agents in herdr-core on the host (`hc run --bg claude`, for example), open the app, and the host's spaces and terminals appear in the rail. A host that can't be reached shows why under its name, with a Retry button.
+Then start some agents in herdr-core on the host (`~/.local/bin/herdr-core run --bg claude`, for example), open the app, and the host's spaces and terminals appear in the rail. A host that can't be reached shows why under its name, with a Retry button.
 
 To let agents build panels, register the MCP shim per project, never user-global: in the project's `.mcp.json`, an entry whose `command` is `combine` (or its absolute path, if `~/.local/bin` isn't on the agents' `PATH`) and whose `args` is `["mcp"]`; or `claude mcp add --scope project combine -- combine mcp`. SPEC.md, "Agent integration", describes the tools it serves.
 

@@ -374,7 +374,7 @@ How to read it:
 
 10. > "**Remote binary:** non-interactive SSH often lacks Homebrew's `PATH`, so each host entry stores the absolute path to `combined`"
 
-    Confirmed, and it bit as expected. The non-interactive ssh PATH here is `/Users/jcarreira/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`, so a bare `m0d` gives `command not found` (rc 127) and absolute paths work. `hc` is in `~/.local/bin`, which isn't on that PATH either. So SPEC's "Remote: `hc connect` speaks the API over stdio (`ssh box hc connect`)" also needs an absolute path to `hc`.
+    Confirmed, and it bit as expected. The non-interactive ssh PATH here is `/Users/me/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`, so a bare `m0d` gives `command not found` (rc 127) and absolute paths work. `hc` is in `~/.local/bin`, which isn't on that PATH either. So SPEC's "Remote: `hc connect` speaks the API over stdio (`ssh box hc connect`)" also needs an absolute path to `hc`.
 
 11. > "Latency budget: keystroke echo should stay under about 30 ms on a local network; M0 measures it."
 
@@ -415,7 +415,7 @@ How to read it:
 ```sh
 ssh -T -o BatchMode=yes localhost env -u HC_TERMINAL_ID -u HC_TERMINAL_SOCKET -u HC_SCOPE \
   HC_SESSION=m0 XDG_STATE_HOME=/tmp/cm0/state XDG_CONFIG_HOME=/tmp/cm0/config XDG_RUNTIME_DIR=/tmp/cm0/run \
-  /Users/jcarreira/projects/squashmerge/combine-targets/m0-spike/release/m0d connect --listen /tmp/cm0/m0d.sock
+  /Users/me/projects/squashmerge/combine-targets/m0-spike/release/m0d connect --listen /tmp/cm0/m0d.sock
 ```
 
 A version mismatch over ssh returns `{"op":"error","error":"protocol version mismatch: client 9 daemon 1"}`.
@@ -435,13 +435,13 @@ $CARGO_TARGET_DIR/release/m0d serve --listen /tmp/cm0/m0d.sock --core $M0_SOCK -
 **2. On the MacBook, check the bridge.** This should print a length-prefixed JSON hello with the host ID:
 ```sh
 printf '\x00\x00\x00\x1b\x01{"op":"hello","version":1}' | \
-  ssh -T -o BatchMode=yes mini /Users/jcarreira/projects/squashmerge/combine-targets/m0-spike/release/m0d connect --listen /tmp/cm0/m0d.sock | xxd | head
+  ssh -T -o BatchMode=yes mini /Users/me/projects/squashmerge/combine-targets/m0-spike/release/m0d connect --listen /tmp/cm0/m0d.sock | xxd | head
 ```
 
 **3. Measure LAN keystroke latency.** This needs the spike checked out and `npm ci` in `spike/m0/client`. Run it through heavy.sh if the MacBook has the lock; otherwise on an idle machine:
 ```sh
 cd spike/m0/client
-M0_BRIDGE='ssh -T -o BatchMode=yes mini /Users/jcarreira/projects/squashmerge/combine-targets/m0-spike/release/m0d connect --listen /tmp/cm0/m0d.sock' \
+M0_BRIDGE='ssh -T -o BatchMode=yes mini /Users/me/projects/squashmerge/combine-targets/m0-spike/release/m0d connect --listen /tmp/cm0/m0d.sock' \
   node tests/measure.mjs latency-remote lat 500
 ```
 

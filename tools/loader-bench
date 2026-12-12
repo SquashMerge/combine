@@ -12,7 +12,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-heavy=${COMBINE_HEAVY_LARGE_SH:-/Users/jcarreira/projects/squashmerge/trellis-evidence/heavy-lock/heavy.sh}
+heavy=${COMBINE_HEAVY_LARGE_SH:-$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy.sh}
 if [ -z "${COMBINE_LOADER_BENCH_LEASED:-}" ]; then
   if [ -n "${MIMIR_HEAVY_LOCK_HELD:-}" ]; then
     echo "loader-bench: started inside another heavy-run lease; if it is the medium tier, the numbers may be skewed" >&2

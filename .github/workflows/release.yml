@@ -2,8 +2,9 @@
 #
 # A push of a tag `v<version>` builds every artifact with tools/release/build and creates a DRAFT
 # GitHub Release holding them and SHA256SUMS; someone publishes the draft by hand. The tag must
-# match the workspace version in Cargo.toml. A manual run (workflow_dispatch) is a dry run: it
-# builds the same artifacts and keeps them as workflow artifacts, and creates no release.
+# match the workspace version in Cargo.toml and name a commit on main. A manual run
+# (workflow_dispatch) is a dry run, on a branch or a tag alike: it builds the same artifacts and
+# keeps them as workflow artifacts, and creates no release.
 #
 # Everything is unsigned: no Apple or Tauri signing secret is used or needed.
 name: release
@@ -33,9 +34,11 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      # Full history, so a tag's commit can be checked against main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       # The workspace version is the release's; a tag must name it exactly.
       - name: Read the version
@@ -58,6 +61,18 @@ jobs:
             exit 1
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
+
+      # A release is cut from main: a tag must name a commit main already holds.
+      - name: Check the tag is on main
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $REF_NAME ($GITHUB_SHA) is not on main"
+            exit 1
+          fi
 
   macos:
     needs: version
@@ -129,9 +144,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Only a tag push gets here; a manual run stops with the artifacts above.
+  # Only a tag push gets here; a manual run, even on a tag, stops with the artifacts above.
   release:
-    if: ${{ github.ref_type == 'tag' }}
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
     needs: [version, macos, linux]
     runs-on: ubuntu-24.04
     permissions:
