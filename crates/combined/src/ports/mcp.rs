@@ -177,7 +177,20 @@ fn canonical_value(value: Value, depth: usize) -> Result<Value, McpFailure> {
 
 pub struct McpResult {
     pub value: Value,
-    pub compact_bytes: usize,
+    pub(crate) compact: Arc<str>,
+}
+
+impl McpResult {
+    pub fn new(value: Value) -> Result<Self, McpFailure> {
+        let compact = serde_json::to_string(&value).map_err(|_| McpFailure::Failed)?;
+        if compact.len() > MCP_VALUE_MAX_BYTES {
+            return Err(McpFailure::Failed);
+        }
+        Ok(Self {
+            value,
+            compact: Arc::from(compact),
+        })
+    }
 }
 
 pub struct McpCall {
@@ -215,7 +228,7 @@ pub struct McpCancelSender(watch::Sender<CancelState>);
 enum CancelState {
     Open,
     Until(Instant),
-    Cancelled,
+    Cancelled(Instant),
 }
 
 impl CancelState {
@@ -223,14 +236,23 @@ impl CancelState {
         match self {
             Self::Open => false,
             Self::Until(deadline) => Instant::now() >= deadline,
-            Self::Cancelled => true,
+            Self::Cancelled(_) => true,
         }
     }
 }
 
 impl McpCancelSender {
     pub fn cancel(&self) {
-        self.0.send_replace(CancelState::Cancelled);
+        self.0.send_if_modified(|state| {
+            let now = Instant::now();
+            let at = match *state {
+                CancelState::Cancelled(_) => return false,
+                CancelState::Open => now,
+                CancelState::Until(deadline) => deadline.min(now),
+            };
+            *state = CancelState::Cancelled(at);
+            true
+        });
     }
 
     /// Bound a fetch by its last live waiter's deadline. An elapsed fetch cannot
@@ -263,12 +285,19 @@ impl McpCancel {
         self.0.borrow().elapsed() || self.0.has_changed().is_err()
     }
 
+    pub(crate) fn cancelled_by(&self, deadline: Instant) -> bool {
+        match *self.0.borrow() {
+            CancelState::Until(at) | CancelState::Cancelled(at) => at <= deadline,
+            CancelState::Open => false,
+        }
+    }
+
     pub async fn cancelled(&self) {
         let mut rx = self.0.clone();
         loop {
             let state = *rx.borrow_and_update();
             match state {
-                CancelState::Cancelled => return,
+                CancelState::Cancelled(_) => return,
                 CancelState::Open => {
                     if rx.changed().await.is_err() {
                         return;
@@ -300,20 +329,33 @@ pub struct McpExecution {
     pub entered_at: Instant,
     pub deadline: Instant,
     pub cancel: McpCancel,
+    /// Present for a broker execution that owns both a source permit and a stdio reservation.
+    pub stdio: Option<McpStdioExecution>,
+}
+
+pub struct McpStdioExecution {
+    pub(crate) reservation: u64,
+    pub(crate) on_timeout: Box<dyn Fn() + Send + Sync>,
 }
 
 /// Keeps a stdio label available to the admitted call until its runner returns.
-pub struct McpStdioReservation(Option<Box<dyn FnOnce() + Send>>);
+pub struct McpStdioReservation {
+    pub(crate) id: u64,
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
 
 impl McpStdioReservation {
-    pub(crate) fn new(release: impl FnOnce() + Send + 'static) -> Self {
-        Self(Some(Box::new(release)))
+    pub(crate) fn new(id: u64, release: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            id,
+            release: Some(Box::new(release)),
+        }
     }
 }
 
 impl Drop for McpStdioReservation {
     fn drop(&mut self) {
-        if let Some(release) = self.0.take() {
+        if let Some(release) = self.release.take() {
             release();
         }
     }
@@ -332,7 +374,10 @@ pub trait McpRunner: Send + Sync {
 
     /// Try once, without awaiting I/O or taking the grant publication lock.
     fn reserve_stdio(&self, _server: &McpServer) -> Option<McpStdioReservation> {
-        Some(McpStdioReservation(None))
+        Some(McpStdioReservation {
+            id: 0,
+            release: None,
+        })
     }
 
     /// Resolve only after all started cleanup has joined.

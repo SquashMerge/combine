@@ -13,7 +13,7 @@ use super::{mcp_http, mcp_stdio};
 use crate::model::{McpLaunch, McpServer};
 use crate::ports::{
     ApprovedMcp, McpCancel, McpCancelSender, McpExecution, McpFailure, McpProcessSpawner,
-    McpResult, McpRunner, McpStdioReservation, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
+    McpResult, McpRunner, McpStdioReservation, MCP_VALUE_MAX_DEPTH,
 };
 
 pub(super) const MESSAGE_MAX: usize = 1_048_576;
@@ -45,6 +45,16 @@ impl ManagedMcpRunner {
     #[cfg(feature = "test-support")]
     pub fn observe_stdio_queue(&self) -> watch::Receiver<u64> {
         self.stdio.observe_queue()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn hold_stdio_promotion(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.stdio.hold_promotion()
     }
 }
 
@@ -82,10 +92,10 @@ impl McpRunner for ManagedMcpRunner {
                 stop,
                 abandoned,
             };
-            call.check()?;
             match &call.execution.approved.server().launch {
                 McpLaunch::Stdio { .. } => stdio.execute(call).await,
                 McpLaunch::Http { .. } => {
+                    call.check()?;
                     mcp_http::execute(
                         call,
                         #[cfg(feature = "test-support")]
@@ -174,6 +184,13 @@ impl Call {
     pub fn check(&self) -> Result<(), McpFailure> {
         if !self.execution.approved.grant().is_current() {
             Err(McpFailure::NotApproved)
+        } else if self.execution.stdio.is_some()
+            && Instant::now() >= self.execution.deadline
+            && !self.execution.cancel.cancelled_by(self.execution.deadline)
+            && !self.stop.cancelled_by(self.execution.deadline)
+            && !self.abandoned.cancelled_by(self.execution.deadline)
+        {
+            Err(McpFailure::Timeout)
         } else if self.cancelled() {
             Err(McpFailure::Cancelled)
         } else if Instant::now() >= self.execution.deadline {
@@ -190,13 +207,18 @@ impl Call {
     }
 
     pub async fn interrupted(&self) -> McpFailure {
-        tokio::select! {
+        let reason = tokio::select! {
             biased;
             _ = self.execution.approved.grant().revoked() => McpFailure::NotApproved,
             _ = self.stop.cancelled() => McpFailure::Cancelled,
             _ = self.abandoned.cancelled() => McpFailure::Cancelled,
             _ = self.execution.cancel.cancelled() => McpFailure::Cancelled,
             _ = tokio::time::sleep_until(self.execution.deadline.into()) => McpFailure::Timeout,
+        };
+        if self.execution.stdio.is_some() {
+            self.check().err().unwrap_or(reason)
+        } else {
+            reason
         }
     }
 
@@ -217,16 +239,7 @@ pub(super) fn project(result: CallToolResult) -> Result<McpResult, McpFailure> {
     if !within_depth(&value, 1) {
         return Err(McpFailure::Failed);
     }
-    let compact_bytes = serde_json::to_vec(&value)
-        .map_err(|_| McpFailure::Failed)?
-        .len();
-    if compact_bytes > MCP_VALUE_MAX_BYTES {
-        return Err(McpFailure::Failed);
-    }
-    Ok(McpResult {
-        value,
-        compact_bytes,
-    })
+    McpResult::new(value)
 }
 
 fn within_depth(value: &Value, depth: usize) -> bool {

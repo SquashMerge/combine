@@ -50,8 +50,8 @@ pub use loader_engine::{
 pub use mcp::{
     ApprovedMcp, McpAnswer, McpArguments, McpCall, McpCancel, McpCancelSender, McpExecution,
     McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult,
-    McpRunner, McpSources, McpSpawnFailure, McpStdioReservation, McpTool, MCP_VALUE_MAX_BYTES,
-    MCP_VALUE_MAX_DEPTH,
+    McpRunner, McpSources, McpSpawnFailure, McpStdioExecution, McpStdioReservation, McpTool,
+    MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
 };
 pub use monotonic::Monotonic;
 pub use project_dirs::{DirRefusal, ProjectDirs};

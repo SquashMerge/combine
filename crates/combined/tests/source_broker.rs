@@ -1615,14 +1615,7 @@ impl McpRunner for HeldMcp {
 
 impl StartedMcp {
     fn succeed(self, value: Value) {
-        let bytes = value.to_string().len();
-        assert!(self
-            .reply
-            .send(Ok(McpResult {
-                value,
-                compact_bytes: bytes
-            }))
-            .is_ok());
+        assert!(self.reply.send(McpResult::new(value)).is_ok());
         let _ = self.joined.send(());
     }
 
@@ -2091,12 +2084,7 @@ async fn mcp_revocation_fences_a_result_already_waiting_on_cleanup() {
         joined,
         ..
     } = probe.next().await;
-    assert!(reply
-        .send(Ok(McpResult {
-            value: json!({"stale":true}),
-            compact_bytes: 14
-        }))
-        .is_ok());
+    assert!(reply.send(McpResult::new(json!({"stale":true}))).is_ok());
     assert_eq!(mcp_bound(closing).await.unwrap(), None);
     rig.settings
         .set_text(&mcp_settings(&definition, &[OTHER_TOOL]))
@@ -2342,6 +2330,25 @@ struct ExitingStdio {
     reaped: Arc<AtomicUsize>,
     exited: Arc<AtomicBool>,
     first_cleanup: Mutex<Option<HeldReap>>,
+    calls: watch::Sender<usize>,
+}
+
+impl ExitingStdio {
+    fn hold_first_reap() -> (Arc<Self>, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, cleanup) = oneshot::channel();
+        let (reap, release) = oneshot::channel();
+        (
+            Arc::new(Self {
+                starts: AtomicUsize::new(0),
+                reaped: Arc::new(AtomicUsize::new(0)),
+                exited: Arc::new(AtomicBool::new(false)),
+                first_cleanup: Mutex::new(Some(HeldReap { reached, release })),
+                calls: watch::Sender::new(0),
+            }),
+            cleanup,
+            reap,
+        )
+    }
 }
 
 struct HeldReap {
@@ -2388,6 +2395,7 @@ impl McpProcessSpawner for ExitingStdio {
         let (stdout, peer_out) = std::io::pipe().unwrap();
         let peer_in = Receiver::from_owned_fd(peer_in.into()).unwrap();
         let mut peer_out = Sender::from_owned_fd(peer_out.into()).unwrap();
+        let calls = self.calls.clone();
         let peer = tokio::spawn(async move {
             let mut lines = BufReader::new(peer_in).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -2400,6 +2408,10 @@ impl McpProcessSpawner for ExitingStdio {
                     }),
                     Some("notifications/initialized") => continue,
                     Some("tools/call") => {
+                        calls.send_modify(|n| *n += 1);
+                        if request["params"]["arguments"]["hold"] == true {
+                            std::future::pending::<()>().await;
+                        }
                         json!({"content":[],"structuredContent":{"process":index}})
                     }
                     _ => panic!("unexpected fixture method"),
@@ -2429,14 +2441,7 @@ impl McpProcessSpawner for ExitingStdio {
 
 #[tokio::test]
 async fn mcp_stdio_exit_retirement_waits_without_spending_a_shared_permit() {
-    let (reached, cleanup) = oneshot::channel();
-    let (reap, release) = oneshot::channel();
-    let spawner = Arc::new(ExitingStdio {
-        starts: AtomicUsize::new(0),
-        reaped: Arc::new(AtomicUsize::new(0)),
-        exited: Arc::new(AtomicBool::new(false)),
-        first_cleanup: Mutex::new(Some(HeldReap { reached, release })),
-    });
+    let (spawner, cleanup, reap) = ExitingStdio::hold_first_reap();
     let runner = Arc::new(ManagedMcpRunner::new(None, spawner.clone()));
     let rig = mcp_rig(
         &mcp_stdio(8_000, 0),
@@ -2488,6 +2493,185 @@ async fn mcp_stdio_exit_retirement_waits_without_spending_a_shared_permit() {
     }
     runner.shutdown().await;
     assert_eq!(spawner.reaped.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn mcp_stdio_timeout_fences_old_cohort_before_reap() {
+    let (spawner, cleanup, reap) = ExitingStdio::hold_first_reap();
+    let runner = Arc::new(ManagedMcpRunner::new(None, spawner.clone()));
+    let rig = mcp_rig(&mcp_stdio(950, 0), runner.clone(), SourceLimits::default());
+    let mut calls = spawner.calls.subscribe();
+    let active_key = json!({"hold":true});
+    let active = mcp_start(&rig, TOOL, active_key.clone(), MCP_WAIT);
+    mcp_bound(calls.wait_for(|n| *n == 1)).await.unwrap();
+    let mut waits = rig.broker.observe_mcp_waits();
+    let after = *waits.borrow_and_update();
+    let same_old = mcp_start(&rig, TOOL, active_key.clone(), MCP_WAIT);
+    mcp_waiting(&mut waits, after).await;
+    let after = *waits.borrow_and_update();
+    let old_key = json!({"old":"queue"});
+    let old = mcp_start(&rig, OTHER_TOOL, old_key.clone(), MCP_WAIT);
+    mcp_waiting(&mut waits, after).await;
+
+    mcp_bound(cleanup).await.unwrap();
+    let same_new = mcp_call(&rig.broker, "/work", TOOL, active_key, MCP_WAIT);
+    assert_eq!(
+        mcp_bound(rig.broker.call(same_new)).await.unwrap_err(),
+        McpFailure::RateLimited,
+        "a new same-key caller must see backoff during reap"
+    );
+    for waiter in [active, same_old, old] {
+        assert_eq!(
+            mcp_bound(waiter).await.unwrap().unwrap_err(),
+            McpFailure::Timeout
+        );
+    }
+    let after = *waits.borrow_and_update();
+    // Even the identical key of an old different-key waiter joins no old cohort.
+    let different_new = mcp_start(&rig, OTHER_TOOL, old_key, MCP_WAIT);
+    mcp_waiting(&mut waits, after).await;
+    assert!(!different_new.is_finished());
+    assert_eq!(spawner.starts.load(Ordering::SeqCst), 1);
+    reap.send(()).unwrap();
+    let answer = mcp_bound(different_new).await.unwrap().unwrap();
+    assert_eq!(answer.value["structuredContent"]["process"], 1);
+    assert_eq!(answer.outcome, TraceOutcome::Ok);
+    assert_eq!(
+        *calls.borrow(),
+        2,
+        "one old write, one new write, no replay"
+    );
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_committed_timeout_before_promotion_reaps_the_warm_group() {
+    let (spawner, cleanup, reap) = ExitingStdio::hold_first_reap();
+    let runner = Arc::new(ManagedMcpRunner::new(None, spawner.clone()));
+    let rig = mcp_rig(&mcp_stdio(950, 0), runner.clone(), SourceLimits::default());
+    let _release = Release(&rig);
+    let warm = mcp_start(&rig, TOOL, json!({}), MCP_WAIT);
+    assert_eq!(
+        mcp_bound(warm).await.unwrap().unwrap().value["structuredContent"]["process"],
+        0
+    );
+    let cli = hold_cli(&rig, 7).await;
+    let (promoting, _held) = runner.hold_stdio_promotion();
+    let active = mcp_start(&rig, TOOL, json!({"would":"write"}), MCP_WAIT);
+    mcp_bound(promoting).await.unwrap();
+    assert_eq!(
+        mcp_bound(active).await.unwrap().unwrap_err(),
+        McpFailure::Timeout
+    );
+
+    let contender = cli_start(&rig, 7);
+    cli_waiting(&rig, 8).await;
+    assert_eq!(
+        rig.runner.starts(),
+        7,
+        "committed timeout released the permit before warm-group reap"
+    );
+    mcp_bound(cleanup).await.unwrap();
+    assert_eq!(
+        *spawner.calls.borrow(),
+        1,
+        "only the warm-up request was written"
+    );
+    assert_eq!(spawner.reaped.load(Ordering::SeqCst), 0);
+    reap.send(()).unwrap();
+    cli_started(&rig, 8).await;
+    rig.runner.finish(7, ok("contender after reap"));
+    assert!(mcp_bound(contender).await.unwrap().result.is_ok());
+
+    let next = mcp_start(&rig, TOOL, json!({"fresh":true}), MCP_WAIT);
+    assert_eq!(
+        mcp_bound(next).await.unwrap().unwrap().value["structuredContent"]["process"],
+        1
+    );
+    assert_eq!(*spawner.calls.borrow(), 2);
+    for (index, pending) in cli.into_iter().enumerate() {
+        rig.runner.finish(index, ok("original holder"));
+        assert!(mcp_bound(pending).await.unwrap().result.is_ok());
+    }
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_result_heavy_mixed_cache_retains_only_charged_bytes() {
+    let (mcp, mut probe) = HeldMcp::new();
+    let rig = mcp_rig(
+        &mcp_stdio(8_000, 10_000),
+        mcp,
+        SourceLimits {
+            cache_bytes: 95_000,
+            ..SourceLimits::default()
+        },
+    );
+    let cli = run_one(&rig, call("plain", None, 5_000), ok(&"c".repeat(15_000)));
+    assert_eq!(outcome_of(&cli), "ok");
+    let dense = json!({"dense":vec![0; 32_768]});
+    let first = mcp_start(&rig, TOOL, json!({"key":1}), MCP_WAIT);
+    probe.next().await.succeed(dense.clone());
+    let first = mcp_bound(first).await.unwrap().unwrap();
+    let decoded = Arc::downgrade(&first.value);
+    drop(first);
+    assert!(
+        decoded.upgrade().is_none(),
+        "the cache must not retain a decoded result at its compact charge"
+    );
+    assert_eq!(
+        outcome_of(&rig.broker.run(call("plain", None, 0))),
+        "cached"
+    );
+    let cached = rig
+        .broker
+        .call(mcp_call(
+            &rig.broker,
+            "/work",
+            TOOL,
+            json!({"key":1}),
+            Duration::ZERO,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cached.outcome, TraceOutcome::Cached);
+    assert_eq!(cached.value.as_ref(), &dense);
+    assert_eq!(cached.fetched_unix_ms, WALL_START);
+
+    let second = mcp_start(&rig, TOOL, json!({"key":2}), MCP_WAIT);
+    probe.next().await.succeed(dense);
+    assert!(mcp_bound(second).await.unwrap().is_ok());
+    assert_eq!(
+        error_of(&rig.broker.run(call("plain", None, 0))).code,
+        CliErrorCode::SourceTimeout
+    );
+    assert_eq!(
+        rig.broker
+            .call(mcp_call(
+                &rig.broker,
+                "/work",
+                TOOL,
+                json!({"key":1}),
+                Duration::ZERO
+            ))
+            .await
+            .unwrap_err(),
+        McpFailure::Timeout
+    );
+    assert_eq!(
+        rig.broker
+            .call(mcp_call(
+                &rig.broker,
+                "/work",
+                TOOL,
+                json!({"key":2}),
+                Duration::ZERO
+            ))
+            .await
+            .unwrap()
+            .outcome,
+        TraceOutcome::Cached
+    );
 }
 
 #[tokio::test]

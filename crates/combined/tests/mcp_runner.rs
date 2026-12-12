@@ -112,6 +112,7 @@ fn execution(
             entered_at,
             deadline: entered_at + duration,
             cancel: cancelled,
+            stdio: None,
         },
     )
 }
