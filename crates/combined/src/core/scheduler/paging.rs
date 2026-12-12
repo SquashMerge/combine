@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::{
     checked_id, effective_input, Audience, LastGood, LastRun, LaunchKind, Millis, PagingMode,
-    Priority, RefreshRefusal, Refreshed, ResultPage, RetainedOutcome, RetainedResult,
+    Priority, RefreshRefusal, Refreshed, ResultPage, RetainedOutcome, RetainedResult, RunOutcome,
     ScheduledResult, Scheduler, SelectionReadRefusal, SpaceId, TargetKey, TargetState,
 };
 use crate::core::records::paging_of;
@@ -31,6 +31,8 @@ pub(super) struct PendingPage {
 pub(super) struct KeptEntry {
     pub(super) cursor: Arc<str>,
     pub(super) result_id: u64,
+    /// The generation of the run that produced the page. It never reaches a frame.
+    pub(super) generation: u64,
 }
 
 /// What a target holds beyond its first page. The results live in the scheduler's page cache.
@@ -95,8 +97,13 @@ impl TargetPages {
         self.pending = Some(page);
     }
 
-    pub(super) fn cancel_pending(&mut self) {
-        self.pending = None;
+    /// Drops the pending page. Returns whether there was one.
+    pub(super) fn cancel_pending(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// The pending page, while the target is still where it was when the page was admitted.
@@ -113,13 +120,18 @@ impl TargetPages {
         mode: PagingMode,
         cursor: Arc<str>,
         result_id: u64,
+        generation: u64,
         page: Option<&ResultPage>,
     ) -> Vec<u64> {
         let replaced = match mode {
             PagingMode::Append => Vec::new(),
             PagingMode::Snapshot => self.drain(),
         };
-        self.kept.push(KeptEntry { cursor, result_id });
+        self.kept.push(KeptEntry {
+            cursor,
+            result_id,
+            generation,
+        });
         self.offer = page.and_then(ResultPage::offer).cloned();
         replaced
     }
@@ -149,6 +161,19 @@ impl TargetPages {
     pub(super) fn last(&self) -> Option<&LastRun> {
         self.last.as_ref()
     }
+}
+
+/// Where a page run that a client asked for stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageRunState {
+    /// The run is still queued or running.
+    Pending,
+    /// The run published the page with this result ID.
+    Published(u64),
+    /// The run failed, with the code and message of its record.
+    Failed { code: String, message: String },
+    /// The target moved on before the run finished, or the run was dropped.
+    Superseded,
 }
 
 /// Why a request for a later page was refused.
@@ -319,6 +344,7 @@ impl Scheduler {
             return false;
         };
         let id = good.result_id;
+        let generation = good.generation;
         let finished_at = good.finished_at;
         let retained_bytes = good.retained_bytes();
         let mode = paging_of(&slot.descriptor).map_or(PagingMode::Append, |paging| paging.mode);
@@ -356,7 +382,11 @@ impl Scheduler {
         self.next_result_id = next;
         let replaced = self
             .target_mut(&slot.key)
-            .map(|target| target.pages.later_page(mode, Arc::clone(cursor), id, page))
+            .map(|target| {
+                target
+                    .pages
+                    .later_page(mode, Arc::clone(cursor), id, generation, page)
+            })
             .unwrap_or_default();
         self.selection.pages.remove(space, panel, &replaced);
         true
@@ -378,15 +408,25 @@ impl Scheduler {
             .remove(&key.panel.0, &key.panel.1, &ids);
     }
 
-    /// Forgets a target's pages, kept and pending; a missing target changes nothing.
+    /// Forgets a target's pages, kept and pending; a missing target changes nothing. A dropped
+    /// pending page is a page end, and dropped kept pages change what the target announces.
     pub(super) fn drop_pages(&mut self, key: &TargetKey) {
-        let ids = self
+        let (ids, pending) = self
             .target_mut(key)
-            .map(|target| target.pages.clear())
+            .map(|target| {
+                let pending = target.pages.has_pending();
+                (target.pages.clear(), pending)
+            })
             .unwrap_or_default();
         self.selection
             .pages
             .remove(&key.panel.0, &key.panel.1, &ids);
+        if pending {
+            self.page_ends.insert(key.panel.0.clone());
+        }
+        if pending || !ids.is_empty() {
+            self.note_target(key);
+        }
     }
 
     /// The target a read of `audience` means: an independent panel's is its shared one.
@@ -437,6 +477,68 @@ impl Scheduler {
                     .map(|hit| &hit.value),
             })
             .collect()
+    }
+
+    /// The kept page with this result ID, if the page cache still holds it.
+    pub fn kept_page(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        audience: Audience,
+        result_id: u64,
+    ) -> Option<&LastGood> {
+        self.kept_pages(space, panel, audience)
+            .into_iter()
+            .find(|page| page.result_id == result_id)
+            .and_then(|page| page.result)
+    }
+
+    /// Where the page run admitted with `generation` stands, for the target `audience` reads.
+    /// The order matters: a kept entry with the generation reads `Published` before the target's
+    /// last page run is checked, so a page this ask published still reads so after another
+    /// connection's run on the same shared target has ended.
+    pub fn page_run(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        audience: Audience,
+        generation: u64,
+    ) -> PageRunState {
+        let Some(target) = self.paged_target(space, panel, audience) else {
+            return PageRunState::Superseded;
+        };
+        if let Some(pending) = target
+            .pages
+            .pending
+            .as_ref()
+            .filter(|pending| pending.generation == generation)
+        {
+            let live = target
+                .live_page()
+                .is_some_and(|live| live.generation == pending.generation);
+            return if live {
+                PageRunState::Pending
+            } else {
+                PageRunState::Superseded
+            };
+        }
+        if let Some(entry) = target
+            .pages
+            .kept(target.effective_input.as_ref())
+            .iter()
+            .find(|entry| entry.generation == generation)
+        {
+            return PageRunState::Published(entry.result_id);
+        }
+        match target.pages.last() {
+            Some(last) if last.generation == generation && last.outcome == RunOutcome::Failed => {
+                PageRunState::Failed {
+                    code: last.code.clone().unwrap_or_else(|| "failed".to_owned()),
+                    message: last.message.clone().unwrap_or_default(),
+                }
+            }
+            _ => PageRunState::Superseded,
+        }
     }
 
     /// How the target's last later-page run ended.

@@ -17,12 +17,13 @@
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
     ErrorCode, ExecutionManifest, GetExecutionManifest, GetKind, GetPanel, GetPanelResult, HostId,
-    ManifestParam, Panel, PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelResult,
-    PanelResultAppend, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType,
-    PinPanel, PluginAvailability, PluginEntry, PluginPanel, PluginScope, RecordsJson, RefreshKind,
-    RenderStatus, Renderer, ReopenPanel, ReportRender, ResultAnnouncement, ResultDescriptor,
-    ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
-    SkippedPlugin, SpacePlugins, StringFormat,
+    ManifestParam, PageRefusalCode, PageRequestedOutcome, Panel, PanelError, PanelKind,
+    PanelLifetime, PanelRefresh, PanelResult, PanelResultAppend, PanelState, PanelSummary,
+    PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability, PluginEntry,
+    PluginPanel, PluginScope, RecordsJson, RefreshKind, RenderStatus, Renderer, ReopenPanel,
+    ReportRender, RequestPage, ResultAnnouncement, ResultDescriptor, ResultJson, ResultMark,
+    SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel, SkippedPlugin,
+    SpacePlugins, StringFormat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -120,6 +121,9 @@ pub struct IpcResultAnnouncement {
     pub mark: ResultMark,
     #[serde(skip_serializing_if = "is_false")]
     pub fresh_publication: bool,
+    /// The IDs of the kept later pages, oldest first; absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub later_pages: Vec<DecimalU64>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -142,6 +146,11 @@ impl From<ResultAnnouncement> for IpcResultAnnouncement {
             finished_ms: announcement.finished_ms,
             mark: announcement.mark,
             fresh_publication: announcement.fresh_publication,
+            later_pages: announcement
+                .later_pages
+                .into_iter()
+                .map(DecimalU64)
+                .collect(),
         }
     }
 }
@@ -645,6 +654,56 @@ pub enum IpcPanelsEvent {
         key: String,
         reason: combine_protocol::SelectionClearReason,
     },
+    PageRequested {
+        host_id: String,
+        native_session: DecimalU64,
+        request: DecimalU64,
+        space: String,
+        panel: String,
+        #[serde(flatten)]
+        outcome: IpcPageOutcome,
+    },
+}
+
+/// How a `request_page` ended, tagged by `outcome`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcPageOutcome {
+    Published {
+        result_id: DecimalU64,
+    },
+    Failed {
+        code: String,
+        message: String,
+    },
+    Superseded,
+    Refused {
+        code: PageRefusalCode,
+        message: String,
+    },
+}
+
+impl From<PageRequestedOutcome> for IpcPageOutcome {
+    fn from(outcome: PageRequestedOutcome) -> Self {
+        match outcome {
+            PageRequestedOutcome::Published { result_id } => IpcPageOutcome::Published {
+                result_id: DecimalU64(result_id),
+            },
+            PageRequestedOutcome::Failed { code, message } => IpcPageOutcome::Failed {
+                code,
+                message: display_text(&message),
+            },
+            PageRequestedOutcome::Superseded => IpcPageOutcome::Superseded,
+            PageRequestedOutcome::Refused { code, message } => IpcPageOutcome::Refused {
+                code,
+                message: display_text(&message),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -845,6 +904,14 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
             space: saved.space,
             key: saved.key,
             approved: saved.approved,
+        },
+        PanelReply::PageRequested(page) => IpcPanelsEvent::PageRequested {
+            host_id,
+            native_session: DecimalU64(native_session),
+            request: page.request.into(),
+            space: page.space,
+            panel: page.panel,
+            outcome: page.outcome.into(),
         },
         PanelReply::Error {
             request,
@@ -1167,6 +1234,31 @@ pub fn get_panel_result(
     get_result(&service.outbound(), host_id, space, panel, result_id)
 }
 
+/// Asks a host for the page after the one the webview last drew, by that page's `next_cursor`.
+/// The answer arrives as a `page_requested` `panels-changed` event; the return value is the
+/// request ID it carries.
+#[tauri::command]
+pub fn request_page(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    cursor: String,
+) -> Result<DecimalU64, String> {
+    service
+        .outbound()
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::RequestPage(RequestPage {
+                request,
+                space,
+                panel,
+                cursor,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
 /// Asks a host for the exact definition of `hash`. The reply arrives as a `panels-changed`
 /// event; the return value is the request ID it carries.
 #[tauri::command]
@@ -1428,6 +1520,7 @@ mod tests {
                             finished_ms: 1_767_225_601_500,
                             mark: ResultMark::Current,
                             fresh_publication: true,
+                            later_pages: Vec::new(),
                         }),
                         selection_empty: false,
                     },
@@ -1587,6 +1680,94 @@ mod tests {
             contract["commands"]["setSelection"],
             stringify!(set_selection)
         );
+        assert_eq!(
+            contract["commands"]["requestPage"],
+            stringify!(request_page)
+        );
+    }
+
+    fn paged_list() -> Panels {
+        let mut list = plugin_list();
+        list.panels.truncate(1);
+        let panel = &mut list.panels[0];
+        panel.id = "issues".to_string();
+        let announcement = panel
+            .plugin
+            .as_mut()
+            .and_then(|plugin| plugin.announcement.as_mut())
+            .expect("the first panel announces a result");
+        announcement.later_pages = vec![9_007_199_254_740_993, 9_007_199_254_740_995];
+        list
+    }
+
+    #[test]
+    fn paging_event_shapes_match_fixture() {
+        let fixture = fixture("paging-event.json");
+        let host = HostId("host-1".to_string());
+        let answer = |outcome| {
+            reply_event(
+                &host,
+                1,
+                PanelReply::PageRequested(combine_protocol::PageRequested {
+                    request: RequestId(31),
+                    space: "/work".to_string(),
+                    panel: "issues".to_string(),
+                    outcome,
+                }),
+            )
+        };
+        let events = [
+            (
+                "pageRequestedPublished",
+                answer(PageRequestedOutcome::Published {
+                    result_id: 9_007_199_254_740_993,
+                }),
+            ),
+            (
+                "pageRequestedFailed",
+                answer(PageRequestedOutcome::Failed {
+                    code: "loader_failed".to_string(),
+                    message: "the loader exited with status 1".to_string(),
+                }),
+            ),
+            ("pageRequestedSuperseded", answer(PageRequestedOutcome::Superseded)),
+            (
+                "pageRequestedRefused",
+                answer(PageRequestedOutcome::Refused {
+                    code: PageRefusalCode::NotOffered,
+                    message: "the cursor isn't the panel's next page; the list has changed since it was shown"
+                        .to_string(),
+                }),
+            ),
+            ("pagedList", list_event(&host, 1, paged_list())),
+        ];
+        for (name, event) in events {
+            assert_eq!(
+                serde_json::to_value(event).expect("json"),
+                fixture[name],
+                "{name}"
+            );
+        }
+        let mut names: Vec<&String> = fixture.as_object().expect("object").keys().collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "pageRequestedFailed",
+                "pageRequestedPublished",
+                "pageRequestedRefused",
+                "pageRequestedSuperseded",
+                "pagedList"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_announcement_without_later_pages_omits_the_field() {
+        let event = list_event(&HostId("host-1".to_string()), 1, plugin_list());
+        let event = serde_json::to_value(event).expect("the event is JSON");
+        let announcement = &event["list"]["panels"][0]["plugin"]["announcement"];
+        assert!(announcement.get("laterPages").is_none());
     }
 
     fn space_plugins() -> SpacePlugins {

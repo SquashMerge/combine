@@ -375,6 +375,45 @@ pub(crate) fn validate_selection_key(key: &str) -> Result<(), &'static str> {
     }
 }
 
+/// Asks for the page after the one the client last drew, by the `next_cursor` of that page.
+/// The daemon answers `page_requested` or `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestPage {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub cursor: String,
+}
+
+impl RequestPage {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            request: RequestId,
+            space: String,
+            panel: String,
+            cursor: String,
+        }
+
+        let Frame {
+            _type: _,
+            request,
+            space,
+            panel,
+            cursor,
+        } = parse(text)?;
+        Ok(Self {
+            request,
+            space,
+            panel,
+            cursor,
+        })
+    }
+}
+
 /// The source of a selection change proposed by the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -641,6 +680,7 @@ pub enum ClientMessage {
     CreateAndPlace(CreateAndPlace),
     SaveSetting(SaveSetting),
     SetSelection(SetSelection),
+    RequestPage(RequestPage),
     ReportRender(ReportRender),
     ClosePanel(ClosePanel),
     PinPanel(PinPanel),
@@ -689,6 +729,7 @@ impl ClientMessage {
             Self::CreateAndPlace(_) => "create_and_place",
             Self::SaveSetting(_) => "save_setting",
             Self::SetSelection(_) => "set_selection",
+            Self::RequestPage(_) => "request_page",
             Self::ReportRender(_) => "report_render",
             Self::ClosePanel(_) => "close_panel",
             Self::PinPanel(_) => "pin_panel",
