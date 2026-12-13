@@ -3,15 +3,17 @@
 
 use combined::core::{
     check_result, empty_with_errors_summary, finish_run, finish_scheduled_run, format_rfc3339_ms,
-    kind_descriptor, parse_kind, ColumnSpec, Descriptor, DescriptorSpec, InvalidOutput, Paging,
-    PagingMode, RecordType, RecordTypeRegistry, ResultOutcome, RunReport, ValidResult,
-    FIRST_ERROR_CHARS_MAX, PANEL_ERROR_TEXT_MAX, RECORD_MAX_BYTES, RESULT_MAX_BYTES,
+    kind_descriptor, parse_kind, ColumnSpec, Descriptor, DescriptorSpec, InvalidOutput,
+    KindRegistry, Paging, PagingMode, RecordType, RecordTypeRegistry, ResultOutcome, RunDescriptor,
+    RunReport, ValidResult, FIRST_ERROR_CHARS_MAX, PANEL_ERROR_TEXT_MAX, RECORD_MAX_BYTES,
+    RESULT_MAX_BYTES,
 };
 use combined::model::KindId;
 use combined::ports::{
     LoaderFailure, LoaderOutput, LoaderRun, RunErrorCode, Trace, TraceEntry, TraceKind,
     TraceOutcome, NOT_APPROVED,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 const NOW: u64 = 1_700_000_000_000;
@@ -346,6 +348,127 @@ fn a_valid_record_of_each_type_passes() {
         );
     }
     assert!(records(&plain("combine/diff@1"), vec![diff("src/lib.rs")]).is_ok());
+}
+
+#[test]
+fn k4_starter_records_fit_registry_and_paging() {
+    #[derive(Deserialize)]
+    struct Corpus {
+        cases: Vec<Case>,
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        kind: String,
+        records: Vec<Value>,
+        page: Option<Value>,
+        #[serde(default)]
+        view_only: bool,
+    }
+
+    let corpus: Corpus = serde_json::from_str(include_str!(
+        "../../../app/web/test/fixtures/starter-kinds.json"
+    ))
+    .expect("read the shared starter-kind corpus");
+    let kinds = KindRegistry::with_built_ins().expect("the shipped kinds load");
+    let mut admitted = 0;
+    for case in corpus.cases.into_iter().filter(|case| !case.view_only) {
+        let name = &case.name;
+        assert!(!case.records.is_empty(), "{name}: no records to admit");
+        let id = KindId::parse(&case.kind).unwrap_or_else(|| panic!("{name}: invalid kind ID"));
+        let kind = kinds
+            .resolve(&id)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let RunDescriptor::Registry(descriptor) = kind_descriptor("producer", &kind) else {
+            panic!("{name}: expected a registry descriptor");
+        };
+        let mut envelope = json!({"type": kind.record_type_name(), "records": case.records});
+        if let Some(page) = &case.page {
+            envelope["page"] = page.clone();
+        }
+        let check = |envelope: &Value| {
+            check_result(
+                registry(),
+                &descriptor,
+                &envelope.to_string(),
+                1_767_326_400_000,
+            )
+        };
+        let valid = check(&envelope).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(valid.records, case.records, "{name}");
+        assert_eq!(valid.page, case.page, "{name}");
+        admitted += 1;
+
+        let assert_refused = |envelope: &Value, index, pointer, summary| {
+            let error = check(envelope).expect_err(name);
+            assert_eq!(
+                (error.index, error.pointer.as_str(), error.summary.as_str()),
+                (index, pointer, summary),
+                "{name}"
+            );
+        };
+        if case.page.is_some() {
+            let mut missing_page = envelope.clone();
+            missing_page.as_object_mut().unwrap().remove("page");
+            assert_refused(
+                &missing_page,
+                None,
+                "/page",
+                "the value at the pointer is required: the panel type declares paging",
+            );
+        }
+        match case.kind.as_str() {
+            "combine/issue-list" | "combine/pr-list" => {
+                let mut duplicate = envelope.clone();
+                let records = duplicate["records"].as_array_mut().unwrap();
+                if records.len() == 1 {
+                    records.push(records[0].clone());
+                }
+                records[1]["ref"] = records[0]["ref"].clone();
+                assert_refused(
+                    &duplicate,
+                    Some(1),
+                    "/ref",
+                    "record 1: the value at the pointer repeats the ref of an earlier record",
+                );
+            }
+            "combine/diff" => {
+                let mut duplicate = envelope.clone();
+                duplicate["records"][1]["path"] = envelope["records"][0]["path"].clone();
+                assert_refused(
+                    &duplicate,
+                    Some(1),
+                    "/path",
+                    "record 1: the value at the pointer repeats the key of an earlier record",
+                );
+            }
+            _ => {}
+        }
+
+        let time = match case.kind.as_str() {
+            "combine/issue-list" => Some(("/records/0", "/updated_at")),
+            "combine/issue-detail" => Some(("/records/0/issue", "/issue/updated_at")),
+            _ => None,
+        };
+        if let Some((record, pointer)) = time {
+            let mut missing_time = envelope.clone();
+            assert!(missing_time
+                .pointer_mut(record)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("updated_at")
+                .is_some());
+            assert_refused(
+                &missing_time,
+                Some(0),
+                pointer,
+                "record 0: the value at the pointer is required",
+            );
+        }
+    }
+    assert_eq!(admitted, 7, "admitted shared envelopes");
 }
 
 fn diff(path: &str) -> Value {
