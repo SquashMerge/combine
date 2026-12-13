@@ -2,22 +2,51 @@
 //! read and watched (SPEC.md, Plugins).
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 
 use crate::adapters::fs::host_trust::FsHostTrust;
-use crate::ports::{HostTrust, NoHostTrust};
+use crate::ports::{HostTrust, NoHostTrust, ViewCheck};
 
-/// Starts the trust watch on `config_dir`, if there is one. With no config folder nothing is
-/// installed and no panel is approved, and that is logged once.
-pub fn build(config_dir: Option<PathBuf>) -> Arc<dyn HostTrust> {
-    match config_dir {
-        Some(dir) => FsHostTrust::start(dir),
+/// Reads the initial snapshot without starting a watcher.
+pub(super) fn prepare(
+    config_dir: Option<PathBuf>,
+    checker: Arc<dyn ViewCheck>,
+    stop: &Arc<AtomicBool>,
+) -> Option<Arc<FsHostTrust>> {
+    config_dir.map(|dir| {
+        FsHostTrust::prepare(
+            dir,
+            Arc::new(|line: &str| eprintln!("combined: {line}")),
+            checker,
+            stop,
+        )
+    })
+}
+
+/// Starts watching only after startup preparation has completed.
+pub(super) fn watch(prepared: Option<Arc<FsHostTrust>>) -> Arc<dyn HostTrust> {
+    match prepared {
+        Some(trust) => {
+            trust.watch();
+            trust
+        }
         None => {
             eprintln!(
                 "combined: HOME is not set and no --config was given, so there is no trust.json: no plugin is installed and no panel is approved"
             );
             Arc::new(NoHostTrust)
         }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl FsHostTrust {
+    /// Builds a checked store without a watcher for the CLI integration tests.
+    pub fn unwatched(
+        config_dir: impl Into<PathBuf>,
+        log: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> Arc<Self> {
+        Self::unwatched_checked(config_dir, log, super::loader::build_view_check())
     }
 }
 
@@ -30,6 +59,7 @@ mod tests {
     use crate::model::{ManifestApproval, Origin, TrustFile};
     use crate::ports::TrustState;
     use crate::wiring::config::{config_dir, DaemonEnv};
+    use crate::wiring::loader::build_view_check;
     use std::collections::BTreeMap;
 
     fn scratch(name: &str) -> PathBuf {
@@ -66,7 +96,12 @@ mod tests {
         };
         let file = TrustFile::empty().with_approval(approval.clone());
         fs::write(dir.join("trust.json"), file.encode()).expect("a trust file");
-        let trust = build(config_dir(Some(&dir.join("daemon.json")), &env));
+        let trust = prepare(
+            config_dir(Some(&dir.join("daemon.json")), &env),
+            build_view_check(),
+            &Arc::default(),
+        )
+        .unwrap();
         let snapshot = trust.current();
         assert_eq!(snapshot.state, TrustState::Loaded);
         assert!(snapshot.file.approval(&approval.hash).is_some());
@@ -75,7 +110,7 @@ mod tests {
 
     #[test]
     fn no_config_dir_installs_nothing() {
-        let trust = build(None);
+        let trust = watch(None);
         let snapshot = trust.current();
         assert_eq!(snapshot.state, TrustState::Missing);
         assert!(snapshot.plugins.is_empty());

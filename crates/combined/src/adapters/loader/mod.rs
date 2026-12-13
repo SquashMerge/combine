@@ -1,8 +1,9 @@
 //! The loader adapter: Pele, run headlessly behind [`DiagramCheck`](crate::ports::DiagramCheck),
 //! and the loader engine behind [`LoaderEngine`](crate::ports::LoaderEngine) (SPEC.md, Feedback
 //! and Loaders). The diagram check runs on a thread and runtime of its own; the loader engine
-//! runs on a pool of worker threads, each with its own runtime. Only `engine.rs` and
-//! `loader_isolate.rs` name the JS engine.
+//! runs on a pool of worker threads, each with its own runtime. The View definition check runs
+//! on its calling thread, independently of the pool. Only `engine.rs` and `loader_isolate.rs`
+//! name the JS engine.
 
 mod combine_loader;
 mod diagram_check;
@@ -19,6 +20,7 @@ pub use diagram_check::{
 pub use loader_engine::{
     EngineShape, LoaderLimits, QuickJsLoaderEngine, LOADER_MEMORY_LIMIT, LOADER_QUEUE,
 };
+pub use loader_isolate::QuickJsViewCheck;
 pub use pele::{
     MAX_MESSAGE_BYTES, MAX_SNIPPET_BYTES, PELE_GLOBAL_SHA256, PELE_INTEGRITY, PELE_LICENSE_SHA256,
     PELE_MAX_EDGES, PELE_OUTPUT_LIMIT, PELE_VERSION,

@@ -11,11 +11,12 @@ use combined::core::{
     render, select, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ConnectionId,
     DependentCacheLimits, EventBus, EventLimits, IdSource, LastGoodMark, ManifestRefusal,
     NonNullSelectionValue, PanelFolder, PanelRead, PanelStore, PanelTiming, PluginPanelStatus,
-    ProblemCode, ProjectOrder, RecordTypeRegistry, RefreshRefusal, ResultRefusal, RunDescriptor,
-    RunOrder, RunOutcome, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
-    SchedulerSettings, SchedulerTiming, SelectionOperation, SelectionStore, TriggerEvent,
-    UserApproval, EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES,
-    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    ProblemCode, ProjectOrder, RecordTypeRegistry, RefreshRefusal, ResultRefusal, ResultShape,
+    RunDescriptor, RunOrder, RunOutcome, RunTicket, ScheduledPreparation, ScheduledResult,
+    Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming,
+    SelectionOperation, SelectionStore, TriggerEvent, UserApproval, ValidatedScheduledCompletion,
+    APPROVAL_OVERLAY_MAX, EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX,
+    RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 use combined::model::{
     ContentHash, EventCursor, EventSource, Millis, Origin, PluginPanelFile, PluginRef, Provenance,
@@ -23,7 +24,7 @@ use combined::model::{
 };
 use combined::ports::{
     DirListing, EntryKind, HostTrust, HostTrustSnapshot, ListedEntry, LoaderOutput, LoaderRun,
-    StoreError, StoreRevision, StoredFile, Trace, ENGINE_CONCURRENCY, LOADER_WORKERS,
+    StoreError, StoreRevision, StoredFile, Trace, ENGINE_CONCURRENCY, LOADER_WORKERS, NOT_APPROVED,
 };
 use combined::testing::FixedHostTrust;
 use serde_json::{json, Value};
@@ -1741,7 +1742,20 @@ fn s2_own_schema_and_definition_are_sealed_with_the_dependent_run() {
         matches!(first.record_schema(), Some(combined::ports::RecordSchema::Kind { record_type, .. })
         if record_type == "focus/detail@1")
     );
-    s.finish(&first, r#"[{"x":"no"}]"#);
+    s.finish(
+        &first,
+        r#"{"type":"focus/detail@1","records":[{"x":"no"}],"as_of":"1970-01-01T02:00:00Z"}"#,
+    );
+    let view = s
+        .rig
+        .sched
+        .client_view(&space, "detail", A, Millis(s.rig.now));
+    let last = view.status().unwrap().last.as_ref().unwrap();
+    assert_eq!(last.code.as_deref(), Some("invalid_output"));
+    assert_eq!(
+        last.message.as_deref(),
+        Some("record 0: the value at the pointer must be an integer")
+    );
     assert_eq!(s.result_id(&space, "detail", A), None);
 
     let good = s.refresh_client(&space, "detail", A);
@@ -2211,6 +2225,142 @@ fn missing_kind_reader() -> (SelectionRig, SpaceId, HostTrustSnapshot, RunOrder,
     (s, space, repair, late, id)
 }
 
+#[test]
+fn v2_overlay_eviction_withdraws_the_shared_draw_while_its_kind_stays_missing() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let focus = install_focus_manifest(
+        &s.rig.trust,
+        &SELECTION_PLUGIN.replace(
+            r#""plain":{"#,
+            r#""fill":{"title":"Fill","kind":"catalog@1/tag","loader":"l.js"},"plain":{"#,
+        ),
+        LOADER,
+        DETAIL,
+    );
+    s.rig.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", CATALOG),
+            ("l.js", LOADER),
+            ("kinds/tag.json", TAG),
+        ],
+    );
+    let churn = s.rig.trust.install(Scope::Host, &[
+        ("plugin.json", r#"{"version":1,"name":"churn","release":"1.0.0","panels":{"log":{
+            "title":"Log","produces":"combine/log@1","loader":"l.js","params":{
+            "type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer"}}}}}}"#),
+        ("l.js", LOADER),
+    ]);
+    s.rig.sync_trust();
+    let space = s.load(
+        "/work/missing",
+        &[("selector", "prs"), ("detail", "external-detail")],
+    );
+    let elsewhere = s.rig.open("/work/churn");
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    s.listing(
+        &space,
+        &[
+            ("selector", EntryKind::Directory),
+            ("detail", EntryKind::Directory),
+            ("fill", EntryKind::Directory),
+        ],
+    );
+    s.read(&space, "fill", "fill");
+    s.rig.sched.set_panels(
+        &space,
+        s.panels.plugin_panels(&space),
+        Millis(s.rig.now),
+        s.rig.wall,
+    );
+    let revision = s.rig.status(&space, "fill").revision;
+    s.rig.sched.mark_agent_created(
+        &space,
+        "fill",
+        revision,
+        &focus,
+        Millis(s.rig.now),
+        s.rig.wall,
+    );
+    s.rig.step();
+    let shared = s.only_run();
+    assert_eq!(shared.panel, "fill");
+    assert!(s
+        .rig
+        .trust
+        .current()
+        .file
+        .approval(&shared.manifest_hash)
+        .is_none());
+    s.finish(&shared, "[]");
+    let id = s.rig.sched.last_good_id(&space, "fill").unwrap();
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let detail = s.only_run();
+    s.finish(&detail, "[]");
+    let follower = s.result_id(&space, "detail", A).unwrap();
+    s.rig.trust.uninstall(&Scope::Host, "catalog");
+    s.rig.sync_trust();
+    assert!(s.turn(&space, vec![]).is_empty());
+    let grey = &s.rig.sched.announcements(&space)["fill"];
+    let reason = grey.error.clone().unwrap();
+    assert_eq!(reason.0, "kind_missing");
+    assert_eq!(grey.result.as_ref().unwrap().result_id, id);
+    assert!(s.rig.sched.current_result(&space, "fill", id).is_ok());
+    s.rig.sched.take_wire_changes();
+
+    // Each create earns a different, newer, unpersisted approval in another space. Nothing
+    // replays the missing panel's inputs between the keep decision and the eviction.
+    for n in 1..=APPROVAL_OVERLAY_MAX {
+        s.rig.wall += 1;
+        s.rig
+            .panels(&elsewhere, &[("log", "churn@1/log", &[("n", json!(n))])]);
+        let revision = s.rig.status(&elsewhere, "log").revision;
+        s.rig.sched.mark_agent_created(
+            &elsewhere,
+            "log",
+            revision,
+            &churn,
+            Millis(s.rig.now),
+            s.rig.wall,
+        );
+        s.rig.step();
+        let run = s.only_run();
+        assert_eq!(run.space, elsewhere);
+        s.finish(&run, "[]");
+        s.rig.other.clear();
+        if n == APPROVAL_OVERLAY_MAX - 1 {
+            assert!(s.rig.sched.current_result(&space, "fill", id).is_ok());
+        }
+    }
+    let refused = &s.rig.sched.announcements(&space)["fill"];
+    assert_eq!(refused.error.as_ref(), Some(&reason));
+    assert!(
+        refused.result.is_none(),
+        "overlay eviction must withdraw the shared announcement"
+    );
+    assert_eq!(
+        s.rig.sched.current_result(&space, "fill", id),
+        Err(ResultRefusal::Gone)
+    );
+    assert!(s.rig.sched.take_wire_changes().contains(&space));
+    assert!(matches!(
+        s.rig.refresh(&space, "fill"),
+        Err(RefreshRefusal::PluginUnavailable(_))
+    ));
+    assert_eq!(s.result_id(&space, "detail", A), Some(follower));
+    assert!(s.turn(&space, vec![]).is_empty());
+    let turn = s
+        .selections
+        .scheduling_turn(&space, &s.panels, &mut s.rig.sched)
+        .unwrap();
+    assert_eq!(
+        turn.held_value(A, "picked_pr").unwrap().json(),
+        &picked_pr(123)
+    );
+    assert!(s.rig.runs.is_empty());
+}
+
 fn trust_without_values(file: &TrustFile, keep: impl Fn(&str) -> bool) -> TrustFile {
     let installs = file
         .plugins()
@@ -2618,6 +2768,130 @@ fn assert_refused_input_switch(counter: &str, seed: impl FnOnce(&mut Scheduler, 
                 .unwrap(),
             &retained
         );
+    }
+}
+
+#[test]
+fn scheduled_preflight_seals_exact_partial_output_and_refresh_metadata() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("issues", "list")]);
+    let order = s.only_run();
+    let refs = [record_ref("9"), record_ref("2")];
+    let records = refs.clone().map(issue_record);
+    let text = format!(
+        " {{ \"type\": \"combine/issue@1\", \"records\": {}, \"errors\": {} }}\n",
+        serde_json::to_string(&records)
+            .unwrap()
+            .replace("\"Issue\"", r#""\u0049ssue""#),
+        json!([{"source":"example","code":"source_failed","message":"unavailable"}]),
+    );
+    let mut trace = Trace::new();
+    trace.note_fetch(2_200);
+    trace.note_fetch(1_100);
+    let run = LoaderRun {
+        output: LoaderOutput::Returned(text.clone()),
+        trace,
+        finished_ms: 4_200,
+        stream: None,
+    };
+    let ScheduledPreparation::Admitted(prepared) = order.s2.validation.prepare(s.registry, &run)
+    else {
+        panic!("the partial result should pass Rust admission");
+    };
+    assert_eq!(prepared.shape(), ResultShape::EnvelopeRecords);
+    drop(run);
+
+    s.rig.apply_completion(&order, prepared.seal());
+    let last = s.rig.status(&space, "issues").run.unwrap().last.unwrap();
+    assert_eq!(last.outcome, RunOutcome::Partial);
+    assert_eq!(last.finished_unix_ms, 4_200);
+    assert_eq!((last.records, last.errors), (Some(2), Some(1)));
+    let kept = s.rig.sched.last_good(&space, "issues").unwrap();
+    assert_eq!(kept.text.as_ref(), text);
+    assert_eq!(kept.as_of_unix_ms, 1_100);
+    let head = s.rig.bus.head(&space).unwrap();
+    let event = s.rig.bus.event(&space, head.seq).unwrap();
+    assert_eq!(event.topic, "issue.refreshed");
+    assert_eq!(
+        serde_json::from_str::<Value>(&event.payload).unwrap(),
+        json!({"panel":"issues","count":2,"refs":refs,"as_of":"1970-01-01T00:00:01.100Z","truncated":false})
+    );
+}
+
+#[test]
+fn scheduled_preflight_distinguishes_empty_results_from_refusals() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("issues", "list")]);
+    let order = s.only_run();
+    let text = " \n[\t]\n";
+    let finished_ms = 6_100;
+    let mut trace = Trace::new();
+    trace.note_fetch(9_000);
+    let run = LoaderRun {
+        output: LoaderOutput::Returned(text.to_owned()),
+        trace,
+        finished_ms,
+        stream: None,
+    };
+    let ScheduledPreparation::Admitted(prepared) = order.s2.validation.prepare(s.registry, &run)
+    else {
+        panic!("an empty bare array should pass Rust admission");
+    };
+    assert_eq!(prepared.shape(), ResultShape::BareArray);
+    s.rig.apply_completion(&order, prepared.seal());
+    let last = s.rig.status(&space, "issues").run.unwrap().last.unwrap();
+    assert_eq!(last.outcome, RunOutcome::Ok);
+    assert_eq!((last.records, last.errors), (Some(0), Some(0)));
+    let kept = s.rig.sched.last_good(&space, "issues").unwrap().clone();
+    assert_eq!(kept.text.as_ref(), text);
+    assert_eq!(kept.as_of_unix_ms, finished_ms);
+    let head = s.rig.bus.head(&space).unwrap();
+
+    let mut envelope = json!({
+        "type": "combine/issue@1",
+        "records": [],
+        "errors": [{"source":"example","code":"source_failed","message":"loader-chosen text"}],
+    });
+    let empty_with_errors = envelope.to_string();
+    envelope["as_of"] = json!("1970-01-01T00:00:06.100001Z");
+    for (text, code, message) in [
+        (
+            empty_with_errors,
+            "empty_with_errors",
+            format!("the loader returned no records and 1 error; the first is source_failed: {NOT_APPROVED}"),
+        ),
+        (
+            envelope.to_string(),
+            "invalid_output",
+            "the value at the pointer is later than the run finished".to_owned(),
+        ),
+    ] {
+        s.rig.refresh(&space, "issues").unwrap();
+        let order = s.only_run();
+        let mut trace = Trace::new();
+        trace.note_refused_not_approved();
+        let run = LoaderRun {
+            output: LoaderOutput::Returned(text),
+            trace,
+            finished_ms,
+            stream: None,
+        };
+        let ScheduledPreparation::Refused(completion) =
+            order.s2.validation.prepare(s.registry, &run)
+        else {
+            panic!("{code} must not reach the next check");
+        };
+        s.rig.apply_completion(&order, completion);
+        let status = s.rig.status(&space, "issues").run.unwrap();
+        let last = status.last.unwrap();
+        assert_eq!(last.outcome, RunOutcome::Failed);
+        assert_eq!(last.finished_unix_ms, finished_ms);
+        assert_eq!(last.code.as_deref(), Some(code));
+        assert_eq!(last.message.as_deref(), Some(message.as_str()));
+        assert_eq!((last.records, last.errors), (None, None));
+        assert_eq!(status.last_good.unwrap().mark, LastGoodMark::Failed);
+        assert_eq!(s.rig.sched.last_good(&space, "issues"), Some(&kept));
+        assert_eq!(s.rig.bus.head(&space), Some(head));
     }
 }
 
@@ -3326,6 +3600,10 @@ impl Rig {
                 stream: None,
             },
         );
+        self.apply_completion(order, completion);
+    }
+
+    fn apply_completion(&mut self, order: &RunOrder, completion: ValidatedScheduledCompletion) {
         self.sched.apply_run_with_events(
             order.ticket,
             completion,

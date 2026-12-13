@@ -3,8 +3,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { resolvePointer } from '../../../src/renderers/view/binder';
-import type { ViewError } from '../../../src/renderers/view/binder';
-import { validateView } from '../../../src/renderers/view/validate';
+import type { BoundNode, ViewError } from '../../../src/renderers/view/binder';
+import { validateBoundInputs, validateView } from '../../../src/renderers/view/validate';
 
 const checkDir = resolve(import.meta.dirname, '../../fixtures/view-check');
 const binderDir = resolve(import.meta.dirname, '../../fixtures/binder');
@@ -42,6 +42,54 @@ const LEAF = { node: 'text', value: '/t' };
 function messages(view: unknown): string[] {
   return validateView(view).map((e) => e.message);
 }
+
+describe('bound renderer inputs', () => {
+  const tooLarge = 'Markdown: The source is larger than 204,800 bytes.';
+
+  it('accepts Markdown at exactly 204,800 UTF-8 bytes', () => {
+    expect(validateBoundInputs({ node: 'markdown', text: 'é'.repeat(102_400) })).toBeNull();
+  });
+
+  it.each([
+    ['ASCII', '', 0],
+    ['three-byte character', '界', 3],
+    ['surrogate pair', '😀', 4],
+    ['lone high surrogate', '\ud800', 3],
+    ['lone low surrogate', '\udc00', 3],
+  ])('checks the cap and one byte over with %s', (_name, suffix, bytes) => {
+    const text = 'x'.repeat(204_800 - bytes) + suffix;
+    expect(validateBoundInputs({ node: 'markdown', text })).toBeNull();
+    expect(validateBoundInputs({ node: 'markdown', text: 'x' + text })).toEqual({
+      pointer: '/text', message: tooLarge,
+    });
+  });
+
+  it('stops at the first failing bound item and points to its text, not the source record', () => {
+    const oversized: BoundNode = { node: 'markdown', text: 'x'.repeat(204_801) };
+    const tree: BoundNode = {
+      node: 'list',
+      paging: 'button',
+      items: [
+        { at: '/0/notes~1drafts/0', item: { node: 'markdown', text: '' } },
+        { at: '/0/notes~1drafts/1', item: oversized },
+        { at: '/0/notes~1drafts/2', item: oversized },
+      ],
+    };
+    const error = validateBoundInputs(tree);
+    expect(error).toEqual({ pointer: '/items/1/item/text', message: tooLarge });
+    expect(resolvePointer(tree, error!.pointer)).toBe(oversized.text);
+  });
+
+  it('passes null and ignores large inputs that are not Markdown source', () => {
+    const text = 'x'.repeat(204_801);
+    expect(validateBoundInputs(null)).toBeNull();
+    expect(validateBoundInputs({ node: 'stack', children: [
+      { node: 'text', text, tone: 'neutral' },
+      { node: 'diff', patch: text },
+      { node: 'markdown', text: '', tooltip: text },
+    ] })).toBeNull();
+  });
+});
 
 describe('view-check fixtures', () => {
   it('has the inventory', () => {
