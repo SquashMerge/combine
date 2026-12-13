@@ -845,6 +845,7 @@ struct Evaluation {
     /// Current resolved parameters for rechecking a missing-kind fallback. Present only if
     /// everything we could resolve still matches the last approved dependent manifest.
     fallback_params: Option<Vec<ResolvedParam>>,
+    shared_fallback_approved: bool,
     unapproved: Vec<String>,
     problem: Option<Problem>,
     launch: Option<Launch>,
@@ -878,6 +879,7 @@ impl Evaluation {
             fill: None,
             approved: None,
             fallback_params: None,
+            shared_fallback_approved: false,
             unapproved: Vec::new(),
             problem: None,
             launch: None,
@@ -897,6 +899,7 @@ impl Evaluation {
             fill: None,
             approved: None,
             fallback_params: None,
+            shared_fallback_approved: false,
             unapproved: Vec::new(),
             problem: Some(problem),
             launch: None,
@@ -904,12 +907,12 @@ impl Evaluation {
     }
 }
 
-struct PriorDependentManifest {
+struct PriorManifest {
     manifest: ExecutionManifest,
     hash: String,
 }
 
-impl PriorDependentManifest {
+impl PriorManifest {
     /// Reconstruct the manifest using current facts wherever they can be resolved. Unavailable
     /// kinds are the only facts carried over, and this check never makes the loader runnable.
     fn fallback_params(
@@ -964,12 +967,14 @@ struct PanelSched {
     /// Once K2 identifies a reader, only an agreeing S1 turn can make it shared again.
     dependent: bool,
     /// The last approved manifest, also across a temporary kind resolution failure.
-    approved_manifest: Option<PriorDependentManifest>,
+    approved_manifest: Option<PriorManifest>,
     selection_priority: Priority,
     explicit_incarnation: Option<SelectionIncarnation>,
     clients: BTreeMap<ConnectionId, TargetState>,
     explicit: Option<TargetState>,
     last_good: Option<LastGood>,
+    /// Approval inputs for the retained shared result, not the latest evaluation.
+    last_good_manifest: Option<PriorManifest>,
     prev_runnable_input: Option<String>,
     /// Admission of matching events: the last event run's start and the drops since.
     gate: EventGate,
@@ -1356,6 +1361,10 @@ fn evaluate(
     let policy = Some(resolved.panel_type.refresh.clone());
     let settings = settings_input(&sp.settings);
     let (fill, reads) = resolved.panel_kinds(&space.0, &trust.plugins, &lock, kinds);
+    let view = TrustView {
+        file: &trust.file,
+        overlay,
+    };
     let panel_kinds = match reads {
         Ok(reads) => PanelKinds {
             filled: fill.clone(),
@@ -1365,8 +1374,33 @@ fn evaluate(
             let fallback_params = entry.approved_manifest.as_ref().and_then(|prior| {
                 prior.fallback_params(file, &resolved, settings, &trust.plugins, &lock, kinds)
             });
+            let shared_fallback_approved = fill.is_none()
+                && resolved.panel_type.kind.as_ref().is_some_and(|reference| {
+                    reference.plugin != resolved.plugin.manifest.name
+                        || reference.major != resolved.plugin.manifest.release.major
+                })
+                && entry.last_good_manifest.as_ref().is_some_and(|prior| {
+                    entry
+                        .last_good
+                        .as_ref()
+                        .is_some_and(|good| good.manifest_hash == prior.hash)
+                        && prior
+                            .fallback_params(
+                                file,
+                                &resolved,
+                                settings,
+                                &trust.plugins,
+                                &lock,
+                                kinds,
+                            )
+                            .is_some_and(|params| {
+                                approval_of(&view, &prior.manifest, &prior.hash, panel, &params)
+                                    .is_some()
+                            })
+                });
             let mut stopped = Evaluation::stopped(resolved.facts, policy, problem);
             stopped.fallback_params = fallback_params;
+            stopped.shared_fallback_approved = shared_fallback_approved;
             stopped.fill = fill;
             return stopped;
         }
@@ -1440,10 +1474,6 @@ fn evaluate(
             ManifestRead::Default { key } | ManifestRead::Reference { key, .. } => key.clone(),
         })
         .collect();
-    let view = TrustView {
-        file: &trust.file,
-        overlay,
-    };
     let approved = approval_of(&view, &execution, &hash, panel, &resolution.params);
     let problem = approved.is_none().then(|| Problem::untrusted(&hash));
     Evaluation {
@@ -1459,6 +1489,7 @@ fn evaluate(
         fill,
         approved,
         fallback_params: None,
+        shared_fallback_approved: false,
         problem,
         launch: Some(Launch {
             descriptor,
@@ -1548,6 +1579,7 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
         fill: None,
         approved: None,
         fallback_params: None,
+        shared_fallback_approved: false,
         unapproved: Vec::new(),
         problem: None,
         launch: Some(Launch {
@@ -3106,6 +3138,7 @@ impl Scheduler {
                                 clients: BTreeMap::new(),
                                 explicit: None,
                                 last_good: None,
+                                last_good_manifest: None,
                                 prev_runnable_input: None,
                                 gate: EventGate::default(),
                                 projection: ProjectionState::default(),
@@ -3820,7 +3853,7 @@ impl Scheduler {
     fn apply_evaluation(&mut self, key: &Key, eval: Evaluation) {
         let runnable = eval.runnable();
         let hash = eval.hash.clone();
-        let kind_missing = is_kind_missing(&eval);
+        let keep_shared = is_kind_missing(&eval) && eval.shared_fallback_approved;
         let created = self
             .spaces
             .get(&key.0)
@@ -3892,6 +3925,7 @@ impl Scheduler {
             panel.projection = ProjectionState::default();
             panel.gate = EventGate::default();
             panel.last_good = None;
+            panel.last_good_manifest = None;
             panel.prev_runnable_input = None;
         }
         if invalid {
@@ -3907,7 +3941,7 @@ impl Scheduler {
                 .manifest
                 .clone()
                 .zip(hash.clone())
-                .map(|(manifest, hash)| PriorDependentManifest { manifest, hash });
+                .map(|(manifest, hash)| PriorManifest { manifest, hash });
         }
         panel.dependent = dependent;
         panel.eval = Some(eval);
@@ -3922,8 +3956,9 @@ impl Scheduler {
                 panel.shared.running = None;
             }
             panel.shared.due = None;
-            if !kind_missing {
+            if !keep_shared {
                 panel.last_good = None;
+                panel.last_good_manifest = None;
             }
             panel.prev_runnable_input = None;
             panel.shared.trigger = None;
@@ -3938,6 +3973,7 @@ impl Scheduler {
             .is_some_and(|good| Some(&good.manifest_hash) != hash.as_ref())
         {
             panel.last_good = None;
+            panel.last_good_manifest = None;
         }
         let admit = if !panel.shared.ever_admitted {
             Some(if created {
@@ -4870,11 +4906,23 @@ impl Scheduler {
 
     fn keep_shared_result(&mut self, key: &Key, good: LastGood, evict: Vec<Key>) {
         if let Some(panel) = self.panel_mut(key) {
+            panel.last_good_manifest = panel.eval.as_ref().and_then(|eval| {
+                let kind = good.kind.as_ref()?;
+                let fill = eval.fill.as_ref()?;
+                if kind.hash != fill.kind_hash() || eval.hash.as_ref()? != &good.manifest_hash {
+                    return None;
+                }
+                Some(PriorManifest {
+                    manifest: eval.manifest.clone()?,
+                    hash: good.manifest_hash.clone(),
+                })
+            });
             panel.last_good = Some(good);
         }
         for key in evict {
             if let Some(panel) = self.panel_mut(&key) {
                 panel.last_good = None;
+                panel.last_good_manifest = None;
             }
             self.note_space(&key.0);
         }

@@ -13,32 +13,33 @@ mod plugin_support;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
     read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, ClientMessage,
     ClosePanel, DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
-    GetPanelResult, PanelLifetime, PanelState, ParamSource, PluginAvailability, RefreshKind,
-    Renderer, ReopenPanel, RequestId, ResultMark, SaveSetting, TermId, UnwatchLayout, WatchLayout,
-    WireMessage,
+    GetPanelResult, PageRequestedOutcome, PanelLifetime, PanelState, ParamSource,
+    PluginAvailability, RefreshKind, Renderer, ReopenPanel, RequestId, RequestPage, ResultMark,
+    SaveSetting, TermId, UnwatchLayout, WatchLayout, WireMessage,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::core::{
     descriptor_hash, panel_result, records_file, ColumnSpec, Descriptor, DescriptorSpec, LastGood,
-    PanelCreate, RecordTypeRegistry, ResultKind, RunDescriptor, TrustView, RESULT_MAX_BYTES,
-    TRIMMED_REASON,
+    PanelCreate, PluginPanelStatus, RecordTypeRegistry, ResultKind, RunDescriptor, TrustView,
+    RESULT_MAX_BYTES, TRIMMED_REASON,
 };
 use combined::model::{
-    parse_space_settings, plugin_hash, Lifetime, Millis, Origin, PanelBody, PluginInstall, Release,
-    Scope, SpaceId, TrustFile,
+    parse_space_settings, plugin_hash, Lifetime, ManifestApproval, Millis, Origin, PanelBody,
+    PluginInstall, Release, Scope, SpaceId, TrustFile,
 };
 use combined::ports::{
-    DiagramFailure, DiagramVerdict, FailureCode, HostTrust, RecordSchema, TrustState, ViewCheck,
-    ViewCheckError, ViewDiagnostic,
+    CliAnswer, CliCall, CliSources, CliValue, DiagramFailure, DiagramVerdict, FailureCode,
+    HostTrust, RecordSchema, SourceCatalog, StreamRefusal, StreamSpec, TraceOutcome, TrustState,
+    ViewCheck, ViewCheckError, ViewDiagnostic,
 };
-use combined::testing::{attach, HeldLoaderEngine, ShortTempDir, WireClient};
+use combined::testing::{attach, wait_until, HeldLoaderEngine, ShortTempDir, WireClient};
 use combined::wiring::loader::build_view_check;
 use panel_support::{markdown, named, WAIT};
 use plugin_support::{
@@ -131,7 +132,7 @@ fn a_listed_fill_and_a_retained_result_can_name_different_definitions() {
         Some(first_hash.as_str())
     );
 
-    let changed = DOTS.replace("Dots", "New dots");
+    let changed = DOTS.replace(r#""view":{}"#, r#""view":{"node":"diff","patch":"/patch"}"#);
     let new_hash = dot_hash(&changed);
     install_dot_kind(&world, &changed);
     let new = world
@@ -156,9 +157,36 @@ fn a_listed_fill_and_a_retained_result_can_name_different_definitions() {
     assert_eq!(world.kind(&first_hash).unwrap().definition.as_str(), wide);
 
     assert!(world.engine.wait_for_runs(2));
-    world.finish(1, r#"[{"x":2}]"#);
-    let next = announced(&world, "dots").result_id;
-    assert_ne!(next, first);
+    world.finish(1, r#"[{"x":2,"patch":17}]"#);
+    let failed = world.entry_until("dots", |p| p.error.is_some());
+    assert_eq!(
+        failed.error.unwrap().message,
+        "step 2: the result at /0/patch must be a string or null"
+    );
+    let kept = failed.plugin.unwrap().announcement.unwrap();
+    assert_eq!((kept.result_id, kept.mark), (first, ResultMark::Failed));
+    assert_eq!(
+        world.result("dots", first).unwrap().result.as_str(),
+        old.result.as_str()
+    );
+    assert_eq!(world.kind(&first_hash).unwrap().definition.as_str(), wide);
+
+    world.refresh("dots");
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, r#"[{"x":2,"patch":"+changed"}]"#);
+    let next = world
+        .entry_until("dots", |panel| {
+            panel
+                .plugin
+                .as_ref()
+                .and_then(|p| p.announcement.as_ref())
+                .is_some_and(|draw| draw.result_id != first)
+        })
+        .plugin
+        .unwrap()
+        .announcement
+        .unwrap()
+        .result_id;
     assert_eq!(
         world.result("dots", next).unwrap().kind_hash.as_deref(),
         Some(new_hash.as_str())
@@ -828,14 +856,812 @@ fn ask_manifest(
     manifest
 }
 
+fn scheduled_status(
+    rig: &panel_support::PanelRig,
+    id: &str,
+    ready: impl Fn(&PluginPanelStatus) -> bool,
+) -> PluginPanelStatus {
+    let mut last = None;
+    assert!(
+        wait_until(WAIT, || {
+            last = rig
+                .panels
+                .plugin_panels(&rig.space)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.panel == id);
+            last.as_ref().is_some_and(&ready)
+        }),
+        "{id} never reached the expected scheduled status: {last:?}"
+    );
+    last.unwrap()
+}
+
+fn approve_before_watch(
+    rig: &panel_support::PanelRig,
+    trust: &FsHostTrust,
+    id: &str,
+    panel_type: &str,
+) {
+    rig.store.write_outside(
+        &rig.space,
+        &plugin_support::panel_path(id),
+        plugin_support::panel_json(panel_type).into_bytes(),
+    );
+    let status = scheduled_status(rig, id, |p| p.trust.is_some());
+    trust
+        .record(ManifestApproval {
+            hash: status.trust.unwrap().manifest_hash,
+            space: rig.space.0.clone(),
+            panel: id.into(),
+            origin: Origin::User,
+            at_ms: 1,
+            settings: BTreeMap::new(),
+        })
+        .unwrap();
+}
+
+const STEP_3_ROOT: &str =
+    "step 3: the bound view at /text: Markdown: The source is larger than 204,800 bytes.";
+
+#[test]
+fn v2_first_dispatch_checks_the_markdown_byte_boundary_and_error_order_headlessly() {
+    let markdown = |copies| json!({"node":"markdown","value":"{/body}".repeat(copies)});
+    let body = r#"{extra:{},body:"a".repeat(4096)}"#;
+    let cases = [
+        ("inclusive", markdown(50), format!("[{body}]")),
+        ("too-wide", markdown(51), format!("[{body}]")),
+        (
+            "binding",
+            json!({"node":"stack","children":[
+                markdown(51), {"node":"text","value":"{/extra}"}
+            ]}),
+            format!("[{body}]"),
+        ),
+        ("schema", markdown(51), r#"[{body:17}]"#.into()),
+        (
+            "preflight",
+            markdown(51),
+            format!(
+                r#"({{type:"shapes/preflight@1",records:[{body}],as_of:"2099-01-01T00:00:00Z"}})"#
+            ),
+        ),
+    ];
+    let mut manifest = json!({
+        "version":1,"name":"shapes","release":"1.0.0","panels":{},
+        "kinds":cases.iter().map(|(id, _, _)| id).collect::<Vec<_>>(),
+    });
+    let mut files = Vec::new();
+    for (id, view, output) in &cases {
+        let loader = format!("{id}.js");
+        manifest["panels"][id] =
+            json!({"title":id,"kind":format!("shapes@1/{id}"),"loader":loader});
+        files.push((loader, format!("export default () => {output};")));
+        files.push((
+            format!("kinds/{id}.json"),
+            json!({
+                "version":1, "title":id, "view":view,
+                "record":{"type":"object","required":["body"],"properties":{
+                    "body":{"type":"string","maxLength":4096},"extra":{"type":"object"}
+                }},
+            })
+            .to_string(),
+        ));
+    }
+    files.push(("plugin.json".into(), manifest.to_string()));
+    let refs: Vec<_> = files
+        .iter()
+        .map(|(p, text)| (p.as_str(), text.as_str()))
+        .collect();
+    let config = ShortTempDir::new();
+    install_fixture(config.path(), &TrustFile::empty(), "shapes", &refs);
+    let trust = FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), build_view_check());
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    for (id, _, _) in &cases {
+        approve_before_watch(&rig, &trust, id, &format!("shapes@1/{id}"));
+    }
+    let run = |id| {
+        scheduled_status(&rig, id, |p| {
+            p.run.as_ref().is_some_and(|run| run.last.is_some())
+        })
+        .run
+        .unwrap()
+    };
+    let passed = run("inclusive");
+    assert_eq!(
+        passed.last.as_ref().unwrap().outcome,
+        combined::core::RunOutcome::Ok
+    );
+    let good = passed.last_good.unwrap();
+    assert_eq!(good.records, Some(1));
+    for (id, detail) in [
+        ("too-wide", STEP_3_ROOT),
+        (
+            "binding",
+            "step 2: the result at /0/extra must be a string, number, boolean or null",
+        ),
+        (
+            "schema",
+            "record 0: the value at the pointer must be a string",
+        ),
+        (
+            "preflight",
+            "the value at the pointer is later than the run finished",
+        ),
+    ] {
+        let refused = run(id);
+        assert!(
+            refused.last_good.is_none(),
+            "{id} must fail without a client"
+        );
+        let last = refused.last.unwrap();
+        assert_eq!(last.code.as_deref(), Some("invalid_output"));
+        let message = last.message.unwrap();
+        assert_eq!(message, detail);
+    }
+    let mut client = rig.client();
+    let panels = selection_snapshot(&rig.space, &mut client, 1);
+    assert_eq!(
+        entry(&panels, "too-wide").error.as_ref().unwrap().message,
+        STEP_3_ROOT
+    );
+    let result = panel_result_on(&rig.space, &mut client, 2, "inclusive", good.result_id).unwrap();
+    assert_eq!(
+        result.result.as_str(),
+        format!(r#"[{{"extra":{{}},"body":"{}"}}]"#, "a".repeat(4096))
+    );
+    let draw = entry(&panels, "inclusive")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (draw.as_of_ms, draw.finished_ms),
+        (panel_support::START_WALL_MS, panel_support::START_WALL_MS)
+    );
+}
+
+struct LoadPhase {
+    phase: AtomicU64,
+    stream: Option<StreamSpec>,
+}
+
+impl LoadPhase {
+    fn set(&self, phase: u64) {
+        self.phase.store(phase, Ordering::SeqCst);
+    }
+}
+
+impl CliSources for LoadPhase {
+    fn run(&self, call: CliCall) -> CliAnswer {
+        assert_eq!(call.label, "phase");
+        CliAnswer::value(
+            &call.label,
+            CliValue::Json(self.phase.load(Ordering::SeqCst).to_string().into()),
+            panel_support::START_WALL_MS,
+            TraceOutcome::Ok,
+        )
+    }
+
+    fn list_sources(&self) -> SourceCatalog {
+        SourceCatalog::default()
+    }
+
+    fn check_stream(&self, label: &str, _: &str) -> Result<StreamSpec, StreamRefusal> {
+        self.stream
+            .clone()
+            .filter(|spec| spec.label == label)
+            .ok_or(StreamRefusal::NotApproved)
+    }
+}
+
+fn ask_page(
+    client: &mut WireClient,
+    space: &SpaceId,
+    request: u64,
+    panel: &str,
+    cursor: &str,
+) -> PageRequestedOutcome {
+    let request = RequestId(request);
+    client.send(&ClientMessage::RequestPage(RequestPage {
+        request,
+        space: space.0.clone(),
+        panel: panel.into(),
+        cursor: cursor.into(),
+    }));
+    let DaemonMessage::PageRequested(reply) = message_until(client, |m| match m {
+        DaemonMessage::PageRequested(m) => m.request == request,
+        DaemonMessage::Error(e) if e.request == Some(request) => panic!("{e:?}"),
+        _ => false,
+    }) else {
+        unreachable!()
+    };
+    reply.outcome
+}
+
+#[test]
+fn v2_page_gate_checks_each_page_and_only_a_passing_refresh_replaces_it() {
+    for mode in ["append", "snapshot"] {
+        let config = ShortTempDir::new();
+        let definition = json!({
+            "version":1,"title":"Paged issues","record":"combine/issue@1",
+            "paging":{"mode":mode,"key":"/ref"},"view":{"node":"diff","patch":"/ext/pager/patch"}
+        })
+        .to_string();
+        install_fixture(
+            config.path(),
+            &TrustFile::empty(),
+            "pager",
+            &[
+                (
+                    "plugin.json",
+                    r#"{"version":1,"name":"pager","release":"1.0.0",
+                "capabilities":{"cli":["phase"]},"kinds":["issues"],
+                "panels":{"issues":{"title":"Paged issues","kind":"pager@1/issues","loader":"l.js"}}}"#,
+                ),
+                ("kinds/issues.json", &definition),
+                (
+                    "l.js",
+                    r#"export default async ctx => {
+                const phase = await ctx.cli.run("phase");
+                const id = ctx.page.cursor ?? "first";
+                const patch = (id === "third" && phase === 0) || (id === "first" && phase === 2)
+                    ? { malformed: true } : "+hello";
+                const next_cursor = {first:"second",second:"third",third:null}[id];
+                return {type:"combine/issue@1", records:[{
+                    ref:{backend:"pager",site:"example.test",scope:"demo/project",id},
+                    title:"Issue",state:"Open",native_state:"open",url:"https://example.test/issue",
+                    assignees:[],labels:[],updated_at:"1970-01-01T00:00:00Z",ext:{pager:{patch}}
+                }], page:{next_cursor,truncated:false}};
+            }"#,
+                ),
+            ],
+        );
+        let phase = Arc::new(LoadPhase {
+            phase: AtomicU64::new(0),
+            stream: None,
+        });
+        let trust =
+            FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), build_view_check());
+        let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            sources: Some(phase.clone()),
+            ..Default::default()
+        });
+        rig.spawn_terminal();
+        approve_before_watch(&rig, &trust, "pages", "pager@1/issues");
+        let first = scheduled_status(&rig, "pages", |p| {
+            p.run.as_ref().unwrap().last_good.is_some()
+        })
+        .run
+        .unwrap()
+        .last_good
+        .unwrap();
+        let mut client = rig.client();
+        selection_snapshot(&rig.space, &mut client, 1);
+        let base = panel_result_on(&rig.space, &mut client, 2, "pages", first.result_id).unwrap();
+        let PageRequestedOutcome::Published { result_id: second } =
+            ask_page(&mut client, &rig.space, 3, "pages", "second")
+        else {
+            panic!("a valid second page must publish")
+        };
+        let kept = panel_result_on(&rig.space, &mut client, 4, "pages", second).unwrap();
+        let why = "step 2: the result at /0/ext/pager/patch must be a string or null";
+        assert_eq!(
+            ask_page(&mut client, &rig.space, 5, "pages", "third"),
+            PageRequestedOutcome::Failed {
+                code: "invalid_output".into(),
+                message: why.into()
+            }
+        );
+        phase.set(1);
+        let PageRequestedOutcome::Published { result_id: third } =
+            ask_page(&mut client, &rig.space, 6, "pages", "third")
+        else {
+            panic!("a refused page must leave its offer intact")
+        };
+        let page = panel_result_on(&rig.space, &mut client, 7, "pages", third).unwrap();
+        assert_eq!(page.kind_hash, base.kind_hash);
+        assert_eq!(kept.kind_hash, base.kind_hash);
+        assert_eq!(
+            rig.events(&rig.space, None)
+                .events
+                .iter()
+                .filter(|e| e.topic == "issue.refreshed")
+                .count(),
+            1
+        );
+
+        phase.set(2);
+        rig.panels.refresh(&rig.space, "pages").unwrap();
+        let failed = panels_when(&client, |p| entry(p, "pages").error.is_some());
+        let panel = entry(&failed, "pages");
+        assert_eq!(panel.error.as_ref().unwrap().message, why);
+        let draw = panel
+            .plugin
+            .as_ref()
+            .unwrap()
+            .announcement
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            (draw.result_id, draw.mark),
+            (first.result_id, ResultMark::Failed)
+        );
+        let retained =
+            panel_result_on(&rig.space, &mut client, 8, "pages", first.result_id).unwrap();
+        assert_eq!(retained.result, base.result);
+        assert_eq!(
+            panel_result_on(&rig.space, &mut client, 9, "pages", third)
+                .unwrap()
+                .result,
+            page.result
+        );
+        assert_eq!(
+            rig.events(&rig.space, None)
+                .events
+                .iter()
+                .filter(|e| e.topic == "issue.refreshed")
+                .count(),
+            1
+        );
+
+        phase.set(3);
+        rig.panels.refresh(&rig.space, "pages").unwrap();
+        scheduled_status(&rig, "pages", |p| {
+            p.run
+                .as_ref()
+                .and_then(|r| r.last_good.as_ref())
+                .is_some_and(|draw| draw.result_id > third)
+        });
+        expect_error(
+            panel_result_on(&rig.space, &mut client, 10, "pages", third),
+            ErrorCode::ResultGone,
+        );
+        assert_eq!(
+            rig.events(&rig.space, None)
+                .events
+                .iter()
+                .filter(|e| e.topic == "issue.refreshed")
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn v2_last_good_gate_leaves_the_live_stream_on_its_checked_base() {
+    use combined::ports::{SettingsWatch, StreamLine};
+    use combined::testing::{approve_all, FakeStreamRunner, FixedSettings};
+
+    let config = ShortTempDir::new();
+    let definition = json!({
+        "version":1,"title":"Messages","record":"combine/log@1",
+        "view":{"node":"markdown","value":"{/text}".repeat(51),"tooltip":"{/ext/logs/hint}"}
+    })
+    .to_string();
+    install_fixture(
+        config.path(),
+        &TrustFile::empty(),
+        "logs",
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"logs","release":"1.0.0","kinds":["messages"],
+            "capabilities":{"cli":["phase","tail"]},
+            "panels":{"log":{"title":"Messages","kind":"logs@1/messages","loader":"l.js"}}}"#,
+            ),
+            ("kinds/messages.json", &definition),
+            (
+                "l.js",
+                r#"export default async ctx => {
+            const phase = await ctx.cli.run("phase");
+            ctx.cli.stream("tail", {});
+            return [{at:"2023-11-14T22:13:20.000Z",text:phase === 1 ? "seed" : "a".repeat(4096),
+                ext:{logs:{hint:phase === 3 ? {} : "ready"}}}];
+        }"#,
+            ),
+        ],
+    );
+    let settings = Arc::new(FixedSettings::loaded(&approve_all(
+        r#"{"version":1,"cli":[{"label":"tail","program":"/usr/bin/tail","mode":"stream"}]}"#,
+    )));
+    let snapshot = settings.current();
+    let entry_spec = snapshot.settings.entry("tail").unwrap();
+    let phase = Arc::new(LoadPhase {
+        phase: AtomicU64::new(0),
+        stream: Some(StreamSpec {
+            label: "tail".into(),
+            definition_hash: entry_spec.definition_hash.clone(),
+            program: entry_spec.program.clone(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        }),
+    });
+    let runner = Arc::new(FakeStreamRunner::new());
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        options: mcp_support::wire_options(),
+        host_trust: Some(FsHostTrust::unwatched_checked(
+            config.path(),
+            Arc::new(|_| {}),
+            build_view_check(),
+        )),
+        sources: Some(phase.clone()),
+        settings: Some(settings),
+        stream_runner: Some(runner.clone()),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    let mut mcp =
+        mcp_support::McpWire::open(&rig, mcp_support::cwd_caller(&rig), mcp_era::Era::Legacy);
+    mcp.wait_loaded();
+    let made = mcp.tool(
+        "create_panel",
+        json!({"plugin":"logs@1/log","title":"Messages"}),
+    );
+    assert!(!made.is_error, "{made:?}");
+    let panel = made.body["panel"].as_str().unwrap();
+    let mut client = rig.client();
+    let (_, initial) = panel_support::watch_panels(&mut client, &rig.space, 1);
+    let failed = |p: &combine_protocol::Panels| entry(p, panel).error.is_some();
+    let first = if initial
+        .panels
+        .iter()
+        .any(|p| p.id == panel && p.error.is_some())
+    {
+        initial
+    } else {
+        panels_when(&client, |p| {
+            p.panels.iter().any(|p| p.id == panel && p.error.is_some())
+        })
+    };
+    assert_eq!(
+        entry(&first, panel).error.as_ref().unwrap().message,
+        STEP_3_ROOT
+    );
+    assert!(entry(&first, panel)
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .is_none());
+    assert!(
+        runner.starts().is_empty(),
+        "a refused load's stream is still provisional"
+    );
+
+    phase.set(1);
+    rig.panels.refresh(&rig.space, panel).unwrap();
+    let current = scheduled_status(&rig, panel, |p| p.run.as_ref().unwrap().last_good.is_some());
+    let id = current.run.unwrap().last_good.unwrap().result_id;
+    assert!(runner.wait_for_starts(1));
+    assert!(runner.admits(0));
+    runner.spawned(0);
+    let base = panel_result_on(&rig.space, &mut client, 2, panel, id).unwrap();
+    for (phase_value, why) in [
+        (2, STEP_3_ROOT),
+        (
+            3,
+            "step 2: the result at /0/ext/logs/hint must be a string, number, boolean or null",
+        ),
+    ] {
+        phase.set(phase_value);
+        let refresh = rig.panels.refresh(&rig.space, panel).unwrap();
+        let refused = scheduled_status(&rig, panel, |p| {
+            p.run
+                .as_ref()
+                .and_then(|r| r.last.as_ref())
+                .is_some_and(|last| last.generation == refresh.generation)
+        });
+        assert_eq!(
+            refused.run.unwrap().last.unwrap().message.as_deref(),
+            Some(why)
+        );
+        let status = mcp.tool("panel_status", json!({"panel":panel}));
+        assert!(!status.is_error, "{status:?}");
+        assert_eq!(status.body["run"]["last"]["message"], why);
+        let good = &status.body["run"]["last_good"];
+        assert_eq!(good["result_id"], id.to_string());
+        assert_eq!(good["records"], 1);
+        assert_eq!(good["mark"], "failed");
+        let listed = mcp.tool("list_panels", json!({}));
+        assert!(!listed.is_error, "{listed:?}");
+        assert_eq!(listed.body["panels"][0]["run"]["last_good"], *good);
+        let retained =
+            panel_result_on(&rig.space, &mut client, phase_value + 1, panel, id).unwrap();
+        assert_eq!(retained.result, base.result);
+        assert_eq!(retained.kind_hash, base.kind_hash);
+    }
+    let snapshot = selection_snapshot(&rig.space, &mut client, 5);
+    assert!(failed(&snapshot));
+    let draw = entry(&snapshot, panel)
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .as_ref()
+        .unwrap();
+    assert_eq!((draw.result_id, draw.mark), (id, ResultMark::Failed));
+    assert_eq!(
+        runner.starts().len(),
+        1,
+        "refused loads must not install or rebase a stream"
+    );
+    assert_eq!(runner.cancels(), 0);
+    runner.feed(
+        0,
+        StreamLine {
+            bytes: b"after failed refreshes".to_vec(),
+            cut: false,
+        },
+    );
+    let DaemonMessage::PanelResultAppend(append) = message_until(&client, |m| {
+        matches!(m, DaemonMessage::PanelResultAppend(_))
+    }) else {
+        unreachable!()
+    };
+    assert_eq!((append.result_id, append.from_seq), (id, 0));
+    let retained = panel_result_on(&rig.space, &mut client, 6, panel, id).unwrap();
+    assert_eq!(retained.appended, 1);
+    assert!(retained.result.as_str().contains("after failed refreshes"));
+    assert_eq!(retained.kind_hash, base.kind_hash);
+}
+
+#[test]
+fn v2_terminal_fences_reject_an_unchecked_return_for_an_empty_view() {
+    let mut world = World::selection();
+    let first = scheduled_status(&world.rig, "issues", |p| {
+        p.run.as_ref().unwrap().last_good.is_some()
+    })
+    .run
+    .unwrap()
+    .last_good
+    .unwrap();
+    let events = world.rig.events(&world.space, None).events;
+    let refreshed = || {
+        world
+            .rig
+            .events(&world.space, None)
+            .events
+            .into_iter()
+            .filter(|event| event.topic == "issue.refreshed")
+            .count()
+    };
+    assert_eq!(refreshed(), 1);
+    world.refresh("issues");
+    assert!(world.engine.wait_for_runs(3));
+    world
+        .engine
+        .finish_unchecked(2, HeldLoaderEngine::returned("[]", finished_ms()));
+    let failed = world.entry_until("issues", |panel| {
+        panel
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == "loader_unavailable")
+    });
+    let retained = failed.plugin.unwrap().announcement.unwrap();
+    assert_eq!(
+        (retained.result_id, retained.mark),
+        (first.result_id, ResultMark::Failed)
+    );
+    assert_eq!(
+        world
+            .result("issues", first.result_id)
+            .unwrap()
+            .result
+            .as_str(),
+        "[]"
+    );
+    assert_eq!(world.rig.events(&world.space, None).events, events);
+
+    // The same unwitnessed reply is valid for a scheduled load without a kind.
+    world.panel("plain", "jira@1/log");
+    world.entry_until("plain", |p| p.state == PanelState::Untrusted);
+    world.approve_directly("plain");
+    assert!(world.engine.wait_for_runs(4));
+    let text = log_result(1);
+    world
+        .engine
+        .finish_unchecked(3, HeldLoaderEngine::returned(&text, finished_ms()));
+    let plain = announced(&world, "plain");
+    let result = world.result("plain", plain.result_id).unwrap();
+    assert!(result.kind_hash.is_none());
+    assert_eq!(result.result.as_str(), text);
+}
+
+#[test]
+fn v2_event_interval_and_selected_dispatches_use_the_same_view_gate() {
+    use combine_protocol::{SelectionReason, SelectionSetOutcome};
+    use combined::core::StatusSelector;
+    use combined::model::SelectionContext;
+
+    const WHY: &str = "step 2: the result at /0/x must be a string, number, boolean or null";
+    let config = ShortTempDir::new();
+    let choice = DOTS.replace(
+        r#""view":{}"#,
+        r#""selection":{"sets":"dot","value":"/x","schema":{"type":"integer"}},"view":{}"#,
+    );
+    install_fixture(
+        config.path(),
+        &TrustFile::empty(),
+        "shapes",
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"shapes","release":"1.0.0","kinds":["dot","text"],
+            "capabilities":{"cli":["phase"]},"panels":{
+                "choice":{"title":"Choice","kind":"shapes@1/dot","loader":"choice.js"},
+                "follow":{"title":"Follow","kind":"shapes@1/text","loader":"follow.js","reads":["shapes@1/dot"]},
+                "event":{"title":"Event","kind":"shapes@1/text","loader":"event.js",
+                    "refresh":{"on_event":[{"topic":"agent/update","schema":{"type":"object"}}]}},
+                "interval":{"title":"Interval","kind":"shapes@1/text","loader":"interval.js","refresh":{"interval_secs":10}}
+            }}"#,
+            ),
+            ("kinds/dot.json", &choice),
+            (
+                "kinds/text.json",
+                r#"{"version":1,"title":"Text","record":{"type":"object"},"view":{"node":"text","value":"{/x}"}}"#,
+            ),
+            ("choice.js", "export default () => [{x:42}];"),
+            (
+                "follow.js",
+                r#"export default ctx => [{x:ctx.state.dot === 42 ? {} : "other selection"}];"#,
+            ),
+            (
+                "event.js",
+                r#"export default ctx => [{x:ctx.event?.topic === "agent/update" ? {} : "initial"}];"#,
+            ),
+            (
+                "interval.js",
+                r#"export default async ctx => [{x:await ctx.cli.run("phase") === 1 ? {} : "initial"}];"#,
+            ),
+        ],
+    );
+    let phase = Arc::new(LoadPhase {
+        phase: AtomicU64::new(0),
+        stream: None,
+    });
+    let trust = FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), build_view_check());
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        sources: Some(phase.clone()),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    for id in ["choice", "follow", "event", "interval"] {
+        approve_before_watch(&rig, &trust, id, &format!("shapes@1/{id}"));
+    }
+    let initial = |id| {
+        scheduled_status(&rig, id, |p| p.run.as_ref().unwrap().last_good.is_some())
+            .run
+            .unwrap()
+            .last_good
+            .unwrap()
+    };
+    let timed = initial("interval").result_id;
+    let before = initial("event").result_id;
+    phase.set(1);
+    let event = rig
+        .panels
+        .emit(&rig.space, "agent/update", "{}", None)
+        .unwrap()
+        .unwrap();
+    let event_run = scheduled_status(&rig, "event", |p| {
+        p.run
+            .as_ref()
+            .and_then(|r| r.last.as_ref())
+            .is_some_and(|last| last.event == Some(event))
+    })
+    .run
+    .unwrap();
+    assert_eq!(event_run.last.unwrap().message.as_deref(), Some(WHY));
+    assert_eq!(event_run.last_good.unwrap().result_id, before);
+
+    let input = SelectionContext {
+        state: BTreeMap::from([("dot".into(), json!(42))]),
+        last: Some("dot".into()),
+    };
+    let mut dispatched = None;
+    assert!(wait_until(WAIT, || {
+        dispatched = rig
+            .panels
+            .refresh_selected(&rig.space, "follow", Some(input.clone()))
+            .ok();
+        dispatched.is_some()
+    }));
+    let generation = dispatched.unwrap().generation;
+    assert!(
+        wait_until(WAIT, || {
+            let reply = rig
+                .panels
+                .selected_status(
+                    &rig.space,
+                    "follow",
+                    None,
+                    StatusSelector::Input(input.clone()),
+                )
+                .unwrap();
+            let run = reply.scheduled.unwrap().run.unwrap();
+            if let Some(last) = run.last.filter(|last| last.generation == generation) {
+                assert_eq!(last.message.as_deref(), Some(WHY));
+                assert!(run.last_good.is_none());
+                true
+            } else {
+                false
+            }
+        }),
+        "the explicit no-client load never finished"
+    );
+
+    let mut client = rig.client();
+    selection_snapshot(&rig.space, &mut client, 1);
+    assert!(matches!(
+        set_selection(
+            &rig.space,
+            &mut client,
+            2,
+            "dot",
+            json!(42),
+            SelectionReason::Gesture,
+            None
+        ),
+        SelectionSetOutcome::Applied { .. }
+    ));
+    let declared = panels_when(&client, |p| entry(p, "follow").error.is_some());
+    let followed = entry(&declared, "follow");
+    assert_eq!(followed.error.as_ref().unwrap().message, WHY);
+    assert!(followed.plugin.as_ref().unwrap().announcement.is_none());
+
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let run = rig
+                .panels
+                .plugin_panels(&rig.space)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.panel == "interval")
+                .unwrap()
+                .run
+                .unwrap();
+            let last = run.last.unwrap();
+            if last.outcome != combined::core::RunOutcome::Failed {
+                return false;
+            }
+            assert_eq!(last.message.as_deref(), Some(WHY));
+            assert_eq!(run.last_good.unwrap().result_id, timed);
+            true
+        }),
+        "the interval never ran the admitted View again"
+    );
+}
+
 #[test]
 fn v2_installed_kind_reasons_follow_the_chosen_project_install_and_prior_approvals() {
+    v2_shared_kind_fallback(false);
+}
+
+#[test]
+fn v2_shared_kind_fallback_requires_the_prior_value_approval() {
+    v2_shared_kind_fallback(true);
+}
+
+fn v2_shared_kind_fallback(value_derived: bool) {
     use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    use combined::core::RefreshRefusal;
+    use combined::model::ValueApproval;
 
     const OWNER: &str = r#"{"version":1,"name":"shapes","release":"1.0.0","kinds":["dot"],
         "panels":{"own":{"title":"Own","kind":"shapes@1/dot","loader":"l.js"}}}"#;
     const CONSUMER: &str = r#"{"version":1,"name":"drawing","release":"1.0.0","panels":{
-        "fill":{"title":"Fill","kind":"shapes@1/dot","loader":"l.js"},
+        "fill":{"title":"Fill","kind":"shapes@1/dot","loader":"l.js","params":{
+            "type":"object","additionalProperties":false,"required":["project"],"properties":{
+                "project":{"type":"string","x-combine-setting":"jira.project"}}}},
         "follow":{"title":"Follow","kind":"combine@1/placeholder-notes","reads":["shapes@1/dot"],"loader":"follow.js"}}}"#;
     const WHY: &str = "the kind shapes/dot: the view at /node names no node the view language has";
     let config = ShortTempDir::new();
@@ -891,6 +1717,8 @@ fn v2_installed_kind_reasons_follow_the_chosen_project_install_and_prior_approva
     set_project(&broken);
     rig.spawn_terminal();
     rig.wait_listed(std::path::Path::new(&rig.space.0));
+    rig.store
+        .write_outside(&rig.space, SETTINGS, settings_text("ORIGINAL").into_bytes());
     for (id, panel) in [
         ("own", "shapes@1/own"),
         ("fill", "drawing@1/fill"),
@@ -1001,14 +1829,40 @@ fn v2_installed_kind_reasons_follow_the_chosen_project_install_and_prior_approva
             .as_ref()
             .and_then(|plugin| plugin.announcement.clone())
     };
-    let completed = panels_when(&client, |p| {
+    let mut completed = panels_when(&client, |p| {
         ["own", "fill", "follow"].iter().all(|id| {
             p.panels
                 .iter()
                 .any(|panel| panel.id == *id && announcement(panel).is_some())
         })
     });
+    if value_derived {
+        trust
+            .record_value(ValueApproval {
+                space: rig.space.0.clone(),
+                key: "jira.project".into(),
+                value: json!("NEXT"),
+                at_ms: 1,
+            })
+            .unwrap();
+        let earlier = announcement(entry(&completed, "fill")).unwrap().result_id;
+        rig.store
+            .write_outside(&rig.space, SETTINGS, settings_text("NEXT").into_bytes());
+        completed = panels_when(&client, |p| {
+            announcement(entry(p, "fill")).is_some_and(|draw| draw.result_id != earlier)
+        });
+        let manifest = ask_manifest(&mut client, &rig.space, "fill", 29);
+        assert!(manifest.approved);
+        assert_ne!(manifest.manifest_hash, approvals["fill"]);
+        assert!(trust
+            .current()
+            .file
+            .approval(&manifest.manifest_hash)
+            .is_none());
+        approvals.insert("fill", manifest.manifest_hash);
+    }
     let last = announcement(entry(&completed, "fill")).unwrap().result_id;
+    let prior_fill = panel_result_on(&rig.space, &mut client, 23, "fill", last).unwrap();
     let last_follow = announcement(entry(&completed, "follow")).unwrap().result_id;
     let previous = panel_result_on(&rig.space, &mut client, 25, "follow", last_follow).unwrap();
     assert_eq!(
@@ -1062,7 +1916,19 @@ fn v2_installed_kind_reasons_follow_the_chosen_project_install_and_prior_approva
         retained.kind_hash.as_deref(),
         Some(dot_hash(&good).as_str())
     );
-    assert_eq!(retained.result.as_str(), "[]");
+    assert_eq!(retained.result, prior_fill.result);
+    let hash = retained.kind_hash.unwrap();
+    client.send(&ClientMessage::GetKind(GetKind {
+        request: RequestId(28),
+        hash: hash.into(),
+    }));
+    let DaemonMessage::Kind(kind) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::Kind(k) if k.request == RequestId(28)),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(kind.definition.as_str(), good);
 
     // Returning to the exact install restores the approvals and runs the follower with
     // the selection it was already showing, without a new gesture or approval.
@@ -1076,6 +1942,11 @@ fn v2_installed_kind_reasons_follow_the_chosen_project_install_and_prior_approva
                     && panel.error.is_none()
                     && announcement(panel).is_some_and(|draw| draw.result_id != last_follow)
             })
+            && p.panels.iter().any(|panel| {
+                panel.id == "fill"
+                    && panel.error.is_none()
+                    && announcement(panel).is_some_and(|draw| draw.result_id != last)
+            })
     });
     for (n, id) in [(31, "own"), (32, "fill"), (33, "follow")] {
         let manifest = ask_manifest(&mut client, &rig.space, id, n);
@@ -1087,6 +1958,71 @@ fn v2_installed_kind_reasons_follow_the_chosen_project_install_and_prior_approva
     let current = panel_result_on(&rig.space, &mut client, 34, "follow", draw.result_id).unwrap();
     assert_eq!(current.result, previous.result);
     assert_eq!(current.kind_hash, previous.kind_hash);
+
+    // handoff-1: same View refusal, but this time the prior authority for the shared fill
+    // is absent. The follower's independent approval and the held selection still apply.
+    let fill_id = announcement(entry(&recovered, "fill")).unwrap().result_id;
+    let changed = trust.current().file.with_install(broken).unwrap();
+    let mut withdrawn = TrustFile::empty();
+    for install in changed.plugins() {
+        withdrawn = withdrawn.with_install(install.clone()).unwrap();
+    }
+    for approval in changed
+        .manifests()
+        .iter()
+        .filter(|a| value_derived || a.panel != "fill")
+    {
+        withdrawn = withdrawn.with_approval(approval.clone());
+    }
+    for approval in changed
+        .values()
+        .iter()
+        .filter(|a| !value_derived || a.value != json!("NEXT"))
+    {
+        withdrawn = withdrawn.with_value(approval.clone());
+    }
+    std::fs::write(config.path().join("trust.json"), withdrawn.encode()).unwrap();
+    trust.reread();
+    let refused_again = panels_when(&client, refused);
+    let fill = entry(&refused_again, "fill");
+    assert_eq!(
+        fill.error.as_ref().unwrap().message,
+        entry(&failed, "fill").error.as_ref().unwrap().message
+    );
+    assert!(
+        announcement(fill).is_none(),
+        "withdrawn approval must clear the shared announcement"
+    );
+    expect_error(
+        panel_result_on(&rig.space, &mut client, 35, "fill", fill_id),
+        ErrorCode::ResultGone,
+    );
+    assert!(matches!(
+        rig.panels.refresh(&rig.space, "fill"),
+        Err(RefreshRefusal::PluginUnavailable(reason)) if reason.contains(WHY)
+    ));
+    let stopped = scheduled_status(&rig, "fill", |p| p.problem.is_some())
+        .run
+        .unwrap();
+    assert!(!stopped.running && !stopped.queued && !stopped.deferred);
+    assert_eq!(
+        announcement(entry(&refused_again, "follow"))
+            .unwrap()
+            .result_id,
+        draw.result_id
+    );
+    let Outcome::Ignored { value } = set_selection(
+        &rig.space,
+        &mut client,
+        36,
+        "dot",
+        json!(null),
+        Reason::Cleared,
+        Some(json!(99)),
+    ) else {
+        panic!("withdrawal must not change the existing selection rules");
+    };
+    assert_eq!(value.as_str(), "42");
 }
 
 type ApprovalHold = (mpsc::Sender<()>, mpsc::Receiver<()>);
