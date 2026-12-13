@@ -21,6 +21,32 @@ use tokio::net::unix::pipe::{Receiver, Sender};
 use tokio::sync::watch;
 
 const WAIT: Duration = Duration::from_secs(4);
+const FIXTURE_ENV: &str = "COMBINE_TEST_RUNNER_BEARER";
+const FIXTURE_BEARER: &str = "combine-runner-fixture";
+
+// The test binary owns both ends of the connection in the child. No test changes
+// its process environment, and the other transport tests may run concurrently.
+async fn with_fixture_bearer(name: &'static str) -> bool {
+    if std::env::var(FIXTURE_ENV).as_deref() == Ok(FIXTURE_BEARER) {
+        return true;
+    }
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(FIXTURE_ENV, FIXTURE_BEARER)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name} fixture subprocess failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
 
 struct NeverSpawn;
 
@@ -57,12 +83,13 @@ fn approve(grants: &mut McpGrants, settings: &HostSettings, label: &str) -> Appr
     )
 }
 
-fn http_settings(server: &HttpsServer, bearer: Option<&str>) -> HostSettings {
-    let mut definition = json!({"label":"remote","transport":"http","url":server.uri});
-    if let Some(bearer) = bearer {
-        definition["bearer_env"] = json!(bearer);
-    }
-    settings(vec![definition], &["issues.Read"])
+fn http_settings(server: &HttpsServer) -> HostSettings {
+    settings(
+        vec![
+            json!({"label":"remote","transport":"http","url":server.uri,"bearer_env":FIXTURE_ENV}),
+        ],
+        &["issues.Read"],
+    )
 }
 
 fn http_runner(server: &HttpsServer) -> ManagedMcpRunner {
@@ -85,12 +112,16 @@ fn execution(
             entered_at,
             deadline: entered_at + duration,
             cancel: cancelled,
+            stdio: None,
         },
     )
 }
 
 #[tokio::test]
 async fn https_status_uses_headers_without_replay() {
+    if !with_fixture_bearer("https_status_uses_headers_without_replay").await {
+        return;
+    }
     for method in ["POST", "GET"] {
         for (status, expected) in [
             ("401 Unauthorized", McpFailure::AuthRequired),
@@ -163,7 +194,7 @@ fn tool_posts(ledger: &[Request]) -> usize {
 async fn fetch(server: &HttpsServer) -> Result<Value, McpFailure> {
     let runner = http_runner(server);
     let mut grants = McpGrants::default();
-    let approved = approve(&mut grants, &http_settings(server, None), "remote");
+    let approved = approve(&mut grants, &http_settings(server), "remote");
     let (_cancel, call) = execution(approved, json!({}), WAIT);
     let result = runner.execute(call).await.map(|result| result.value);
     runner.shutdown().await;
@@ -172,6 +203,10 @@ async fn fetch(server: &HttpsServer) -> Result<Value, McpFailure> {
 
 #[tokio::test]
 async fn https_joins_after_initialize_error_without_sending_initialized() {
+    if !with_fixture_bearer("https_joins_after_initialize_error_without_sending_initialized").await
+    {
+        return;
+    }
     let server = HttpsServer::start(|request| async move {
         Reply::json(json!({
             "jsonrpc":"2.0", "id":request.body["id"],
@@ -191,6 +226,9 @@ async fn https_joins_after_initialize_error_without_sending_initialized() {
 
 #[tokio::test]
 async fn one_tool_send_and_joined_startup_cancel() {
+    if !with_fixture_bearer("one_tool_send_and_joined_startup_cancel").await {
+        return;
+    }
     for reply in [
         json!({"resultType":"input_required","requestState":"keep-private"}),
         json!({
@@ -231,7 +269,7 @@ async fn one_tool_send_and_joined_startup_cancel() {
     let runner =
         Arc::new(ManagedMcpRunner::new(None, Arc::new(NeverSpawn)).with_https_fixture(fixture));
     let mut grants = McpGrants::default();
-    let approved = approve(&mut grants, &http_settings(&server, None), "remote");
+    let approved = approve(&mut grants, &http_settings(&server), "remote");
     let (cancel, call) = execution(approved, json!({}), WAIT);
     let task = tokio::spawn({
         let runner = Arc::clone(&runner);
@@ -272,6 +310,11 @@ async fn one_tool_send_and_joined_startup_cancel() {
 
 #[tokio::test]
 async fn https_expired_session_404_never_replays_and_next_fetch_initializes() {
+    if !with_fixture_bearer("https_expired_session_404_never_replays_and_next_fetch_initializes")
+        .await
+    {
+        return;
+    }
     let tools = Arc::new(AtomicUsize::new(0));
     let server = HttpsServer::start(move |request| {
         let tools = Arc::clone(&tools);
@@ -291,7 +334,7 @@ async fn https_expired_session_404_never_replays_and_next_fetch_initializes() {
     .await;
     let runner = http_runner(&server);
     let mut grants = McpGrants::default();
-    let approved = approve(&mut grants, &http_settings(&server, None), "remote");
+    let approved = approve(&mut grants, &http_settings(&server), "remote");
     let (_cancel, call) = execution(approved.clone(), json!({}), WAIT);
     assert_eq!(runner.execute(call).await.err(), Some(McpFailure::Failed));
     let ledger = server.requests();
@@ -345,6 +388,9 @@ fn pad_sse(mut reply: Reply, size: usize) -> Reply {
 
 #[tokio::test]
 async fn https_caps_and_get_reply_scope() {
+    if !with_fixture_bearer("https_caps_and_get_reply_scope").await {
+        return;
+    }
     for (path, expected) in [
         (
             ReplyPath::Json {
@@ -465,6 +511,9 @@ async fn matching_reply(get: &mut watch::Receiver<Option<Value>>) -> Value {
 
 #[tokio::test]
 async fn https_common_get_cannot_win_before_post_owns_the_reply() {
+    if !with_fixture_bearer("https_common_get_cannot_win_before_post_owns_the_reply").await {
+        return;
+    }
     for (associated, oversized) in [(false, false), (false, true), (true, false), (true, true)] {
         let (tool, get) = watch::channel(None);
         let (release, hold_post) = watch::channel(false);
@@ -534,6 +583,9 @@ async fn https_common_get_cannot_win_before_post_owns_the_reply() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn https_typed_headers_win_over_a_generic_service_completion() {
+    if !with_fixture_bearer("https_typed_headers_win_over_a_generic_service_completion").await {
+        return;
+    }
     let (release_headers, hold_headers) = watch::channel(false);
     let (_release_body, hold_body) = watch::channel(false);
     let server = HttpsServer::start(move |request| {
@@ -583,6 +635,11 @@ async fn https_typed_headers_win_over_a_generic_service_completion() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn https_cancellation_joins_with_a_full_service_proxy_and_sse_flood() {
+    if !with_fixture_bearer("https_cancellation_joins_with_a_full_service_proxy_and_sse_flood")
+        .await
+    {
+        return;
+    }
     let (tool, get) = watch::channel(None);
     let server = HttpsServer::start(move |request| {
         let tool = tool.clone();
@@ -654,13 +711,16 @@ fn start_http(
     let runner =
         Arc::new(ManagedMcpRunner::new(None, Arc::new(NeverSpawn)).with_https_fixture(fixture));
     let mut grants = McpGrants::default();
-    let approved = approve(&mut grants, &http_settings(server, None), "remote");
+    let approved = approve(&mut grants, &http_settings(server), "remote");
     let (cancel, call) = execution(approved, json!({}), WAIT + WAIT);
     (grants, cancel, start_call(&runner, call))
 }
 
 #[tokio::test]
 async fn https_decoded_result_caps_are_independent_of_the_message_cap() {
+    if !with_fixture_bearer("https_decoded_result_caps_are_independent_of_the_message_cap").await {
+        return;
+    }
     let limit = 983_040;
     let overhead = json!({"content":[],"structuredContent":{"value":""}})
         .to_string()
@@ -711,6 +771,9 @@ async fn https_decoded_result_caps_are_independent_of_the_message_cap() {
 
 #[tokio::test]
 async fn https_redirect_is_not_followed() {
+    if !with_fixture_bearer("https_redirect_is_not_followed").await {
+        return;
+    }
     let server = HttpsServer::start(|request| async move {
         let mut response = Reply::status("307 Temporary Redirect");
         response.headers.push(("Location", b"/redirected".to_vec()));
@@ -722,6 +785,35 @@ async fn https_redirect_is_not_followed() {
     let ledger = server.requests();
     assert_eq!(ledger.len(), 1);
     assert_eq!(ledger[0].path, "/mcp");
+}
+
+#[tokio::test]
+async fn https_without_bearer_name_refuses_before_any_request() {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let uri = format!("https://{}/mcp", listener.local_addr().unwrap());
+    let settings = settings(
+        vec![json!({"label":"remote","transport":"http","url":uri})],
+        &["issues.Read"],
+    );
+    let mut grants = McpGrants::default();
+    let approved = approve(&mut grants, &settings, "remote");
+    let runner = ManagedMcpRunner::new(None, Arc::new(NeverSpawn))
+        .with_https_fixture(HttpsFixture::new(&uri, CA_PEM).unwrap());
+    assert_eq!(runner.eligible(&approved), Err(McpFailure::AuthRequired));
+    let (_cancel, call) = execution(approved, json!({}), WAIT);
+    assert_eq!(
+        runner.execute(call).await.err(),
+        Some(McpFailure::AuthRequired)
+    );
+    runner.shutdown().await;
+    let socket = listener.into_std().unwrap();
+    assert_eq!(
+        socket.accept().err().map(|error| error.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "a definition without a bearer name must not open a connection"
+    );
 }
 
 const CHILD_URL: &str = "COMBINE_MCP_RUNNER_TEST_URL";

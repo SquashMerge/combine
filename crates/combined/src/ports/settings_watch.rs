@@ -1,13 +1,14 @@
 //! The host's settings.json, as the daemon last read it.
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
 use super::McpTool;
-use crate::model::{HostSettings, McpServer, SettingsError};
+use crate::model::{EntryState, HostSettings, McpServer, SettingsError};
 
 /// What the last read of settings.json found.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -69,8 +70,54 @@ struct Grant {
     generation: u64,
     gate: Arc<Mutex<()>>,
     current: watch::Sender<bool>,
-    server: Arc<McpServer>,
+    definition: McpDefinition,
     tool: McpTool,
+}
+
+/// Lifetime of one continuously approved server definition, independent of its tool grants.
+#[derive(Clone)]
+pub struct McpDefinition(Arc<Definition>);
+
+struct Definition {
+    server: McpServer,
+    current: watch::Sender<bool>,
+}
+
+impl McpDefinition {
+    pub fn server(&self) -> &McpServer {
+        &self.0.server
+    }
+
+    pub fn same_lifetime(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn is_current(&self) -> bool {
+        *self.0.current.borrow()
+    }
+
+    pub async fn revoked(&self) {
+        let _ = self
+            .0
+            .current
+            .subscribe()
+            .wait_for(|current| !*current)
+            .await;
+    }
+}
+
+impl PartialEq for McpGrant {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation() == other.generation()
+    }
+}
+
+impl Eq for McpGrant {}
+
+impl Hash for McpGrant {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.generation().hash(state);
+    }
 }
 
 impl McpGrant {
@@ -79,7 +126,11 @@ impl McpGrant {
     }
 
     pub fn server(&self) -> &McpServer {
-        &self.0.server
+        self.definition().server()
+    }
+
+    pub fn definition(&self) -> &McpDefinition {
+        &self.0.definition
     }
 
     pub fn tool(&self) -> &McpTool {
@@ -116,6 +167,7 @@ impl McpGrant {
 #[derive(Default)]
 pub struct McpGrants {
     gate: Arc<Mutex<()>>,
+    definitions: BTreeMap<(String, String), McpDefinition>,
     handles: BTreeMap<(String, String, String), McpGrant>,
 }
 
@@ -132,9 +184,20 @@ impl McpGrants {
 
         let _gate = self.gate.lock().unwrap();
         let mut next = BTreeMap::new();
-        for server in settings.mcp().servers() {
-            let server = Arc::new(server.clone());
-            for name in settings.mcp().effective_tools(&server) {
+        let mut definitions = BTreeMap::new();
+        let mcp = settings.mcp();
+        for server in mcp.servers() {
+            if mcp.state(server) != EntryState::Approved {
+                continue;
+            }
+            let identity = (server.label.clone(), server.definition_hash.clone());
+            let definition = self.definitions.remove(&identity).unwrap_or_else(|| {
+                McpDefinition(Arc::new(Definition {
+                    server: server.clone(),
+                    current: watch::Sender::new(true),
+                }))
+            });
+            for name in mcp.effective_tools(server) {
                 let Ok(tool) = McpTool::new(&server.label, name) else {
                     continue;
                 };
@@ -148,17 +211,22 @@ impl McpGrants {
                         generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
                         gate: Arc::clone(&self.gate),
                         current: watch::Sender::new(true),
-                        server: Arc::clone(&server),
+                        definition: definition.clone(),
                         tool,
                     }))
                 });
                 next.insert(key, grant);
             }
+            definitions.insert(identity, definition);
         }
         for removed in self.handles.values() {
             removed.0.current.send_replace(false);
         }
+        for removed in self.definitions.values() {
+            removed.0.current.send_replace(false);
+        }
         self.handles = next;
+        self.definitions = definitions;
         replace_snapshot();
     }
 }
@@ -168,6 +236,9 @@ impl Drop for McpGrants {
         let _gate = self.gate.lock().unwrap();
         for grant in self.handles.values() {
             grant.0.current.send_replace(false);
+        }
+        for definition in self.definitions.values() {
+            definition.0.current.send_replace(false);
         }
     }
 }
@@ -233,7 +304,27 @@ mod tests {
             read_first.generation()
         );
         assert!(!read_first.is_current());
-        assert!(grants.get(&read).unwrap().is_current());
+        let read_renewed = grants.get(&read).unwrap();
+        assert!(read_renewed.is_current());
+        assert!(read_first
+            .definition()
+            .same_lifetime(read_renewed.definition()));
+
+        grants.publish(&HostSettings::empty(), || {});
+        grants.publish(&both, || {});
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_renewed.definition().revoked(),
+        )
+        .await
+        .unwrap();
+        let next = grants.get(&read).unwrap();
+        assert_eq!(
+            read_renewed.server().definition_hash,
+            next.server().definition_hash
+        );
+        assert!(!read_renewed.definition().same_lifetime(next.definition()));
+        assert!(next.definition().is_current());
     }
 
     #[test]

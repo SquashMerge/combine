@@ -9,7 +9,8 @@ use crate::adapters::fs::settings::FsSettingsWatch;
 use crate::adapters::sources::{CliRunner, ManagedMcpRunner, StreamCliRunner};
 use crate::core::{SourceBroker, SourceParts};
 use crate::ports::{
-    CliSources, McpProcessSpawner, McpRunner, NoSettings, SettingsWatch, StreamRunner, WallClock,
+    CliSources, McpProcessSpawner, McpRunner, McpSources, NoSettings, SettingsWatch, StreamRunner,
+    WallClock,
 };
 
 pub struct SourceWiring {
@@ -17,6 +18,7 @@ pub struct SourceWiring {
     pub settings: Arc<dyn SettingsWatch>,
     pub streams: Arc<dyn StreamRunner>,
     pub mcp: Arc<dyn McpRunner>,
+    pub mcp_sources: Arc<dyn McpSources>,
 }
 
 /// Starts the settings watch, if configured, and builds the source runners without starting
@@ -37,15 +39,17 @@ pub fn build(
         }
     };
     let streams = Arc::new(StreamCliRunner::new(home.clone(), Arc::new(FsProjectDirs)));
-    let mcp = Arc::new(ManagedMcpRunner::new(home.clone(), mcp_spawner));
+    let mcp: Arc<dyn McpRunner> = Arc::new(ManagedMcpRunner::new(home.clone(), mcp_spawner));
     let sources = Arc::new(SourceBroker::new(SourceParts {
         settings: Arc::clone(&settings),
         runner: Arc::new(CliRunner::new(home)),
+        mcp_runner: Arc::clone(&mcp),
         dirs: Arc::new(FsProjectDirs),
         clock: Arc::new(MonotonicClock::new()),
         wall,
     }));
     SourceWiring {
+        mcp_sources: sources.clone(),
         sources,
         settings,
         streams,
@@ -57,10 +61,11 @@ pub fn build(
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::time::Instant;
 
     use super::*;
-    use crate::model::EntryState;
-    use crate::ports::SettingsState;
+    use crate::model::{parse_host_settings, EntryState, SpaceId};
+    use crate::ports::{McpArguments, McpCall, McpFailure, McpTool, SettingsState};
     use crate::wiring::config::{settings_path, DaemonEnv};
 
     struct Fixed;
@@ -141,5 +146,39 @@ mod tests {
         let wiring = build(None, None, Arc::new(Fixed), Arc::new(NeverSpawn));
         wiring.mcp.shutdown().await;
         wiring.mcp.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_broker_reads_the_same_watched_approvals_as_the_catalog() {
+        let dir = scratch("mcp");
+        let path = dir.join("settings.json");
+        let mut settings = serde_json::json!({"version":1,"mcp":{"servers":[
+            {"label":"remote","transport":"http","url":"https://127.0.0.1:1/mcp"}
+        ]}});
+        let definition = parse_host_settings(&settings.to_string()).unwrap();
+        settings["mcp"]["approvals"]["remote"] = serde_json::json!({
+            "hash":definition.mcp().servers()[0].definition_hash, "tools":["Read"]
+        });
+        fs::write(&path, settings.to_string()).unwrap();
+        let wiring = build(Some(path), None, Arc::new(Fixed), Arc::new(NeverSpawn));
+        assert_eq!(wiring.sources.list_sources().mcp_sources[0].tools, ["Read"]);
+        let approved = wiring
+            .mcp_sources
+            .approve(&McpTool::new("remote", "Read").unwrap())
+            .ok()
+            .expect("the same tool is approved");
+        let now = Instant::now();
+        let result = wiring
+            .mcp_sources
+            .call(McpCall {
+                space: SpaceId(dir.to_string_lossy().into_owned()),
+                approved,
+                arguments: McpArguments::new(serde_json::json!({})).unwrap(),
+                entered_at: now,
+                loader_deadline: now,
+            })
+            .await;
+        assert_eq!(result.unwrap_err(), McpFailure::AuthRequired);
+        let _ = fs::remove_dir_all(dir);
     }
 }
