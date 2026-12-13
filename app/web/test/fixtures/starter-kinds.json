@@ -1,0 +1,932 @@
+{
+  "inputs": { "now_ms": 1767326400000, "zone": 0 },
+  "cases": [
+    {
+      "name": "checks-admitted",
+      "kind": "combine/checks",
+      "records": [
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "50" },
+          "name": "CI",
+          "state": "Passed",
+          "native_state": "success",
+          "url": "https://github.com/acme/widget/actions/runs/50",
+          "subject": {
+            "type": "pull_request",
+            "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "42" }
+          },
+          "finished_at": "2026-01-02T03:04:00Z"
+        },
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "51" },
+          "name": "CI",
+          "state": "Passed",
+          "native_state": "success",
+          "url": "https://github.com/acme/widget/actions/runs/51"
+        }
+      ],
+      "expected": {
+        "node": "table",
+        "paging": "button",
+        "columns": [
+          { "label": "Name", "filter": false, "sort": "/name" },
+          { "label": "State", "filter": false, "sort": "/state" },
+          { "label": "Subject", "filter": false, "sort": "/subject/ref/id" },
+          { "label": "Finished", "filter": false, "sort": "/finished_at" }
+        ],
+        "rows": [
+          {
+            "at": "/0",
+            "cells": [
+              { "node": "text", "text": "CI", "tone": "neutral" },
+              { "node": "text", "text": "Passed", "tone": "neutral" },
+              { "node": "text", "text": "42", "tone": "neutral", "tooltip": "pull_request" },
+              { "node": "time", "format": "datetime", "text": "2026-01-02 03:04" }
+            ]
+          },
+          {
+            "at": "/1",
+            "cells": [
+              { "node": "text", "text": "CI", "tone": "neutral" },
+              { "node": "text", "text": "Passed", "tone": "neutral" },
+              { "node": "text", "text": "", "tone": "neutral" },
+              { "node": "time", "format": "datetime", "text": "" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "checks-empty",
+      "kind": "combine/checks",
+      "view_only": true,
+      "records": [],
+      "expected": { "node": "empty", "text": "No checks." }
+    },
+    {
+      "name": "diff-admitted",
+      "kind": "combine/diff",
+      "records": [
+        {
+          "path": "src/edit.ts",
+          "status": "Modified",
+          "binary": false,
+          "additions": 1,
+          "deletions": 1,
+          "patch": "@@ -1 +1 @@\n-old\n+new\n",
+          "truncated": true
+        },
+        {
+          "path": "logo.png",
+          "status": "Added",
+          "binary": true,
+          "additions": 0,
+          "deletions": 0,
+          "patch": "",
+          "truncated": false
+        }
+      ],
+      "page": { "next_cursor": null, "truncated": true },
+      "expected": {
+        "node": "list",
+        "paging": "button",
+        "items": [
+          {
+            "at": "/0",
+            "item": {
+              "node": "section",
+              "title": "src/edit.ts",
+              "collapsible": false,
+              "children": [{ "node": "diff", "patch": "@@ -1 +1 @@\n-old\n+new\n", "truncated": true }]
+            }
+          },
+          {
+            "at": "/1",
+            "item": {
+              "node": "section",
+              "title": "logo.png",
+              "collapsible": false,
+              "children": [{ "node": "diff", "patch": "" }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "diff-empty",
+      "kind": "combine/diff",
+      "view_only": true,
+      "records": [],
+      "expected": { "node": "empty", "text": "No changed files." }
+    },
+    {
+      "name": "issue-detail-partial",
+      "kind": "combine/issue-detail",
+      "records": [
+        {
+          "issue": {
+            "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "17" },
+            "title": "Save draft",
+            "state": "Open",
+            "native_state": "open",
+            "url": "https://github.com/acme/widget/issues/17",
+            "assignees": ["ada", "lin"],
+            "labels": ["editor"],
+            "updated_at": "2026-01-02T03:04:00Z",
+            "links": [
+              { "label": "Record URL", "rel": "implements", "url": "https://example.com/related" },
+              {
+                "label": "Record Ref {ticket}",
+                "rel": "implements",
+                "type": "issue",
+                "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-8" },
+                "state": "Open"
+              },
+              {
+                "label": "Record both",
+                "rel": "implements",
+                "url": "https://example.com/both",
+                "type": "issue",
+                "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-9" }
+              }
+            ]
+          },
+          "body_markdown": "Issue **body**",
+          "comments": [{ "author": "lin", "created_at": "2026-01-02T02:03:00Z", "body_markdown": "**Works**" }],
+          "comments_total": 3,
+          "links": [
+            { "label": "Detail URL", "rel": "implements", "url": "https://example.com/related" },
+            {
+              "label": "Detail Ref {ticket}",
+              "rel": "implements",
+              "type": "issue",
+              "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-8" },
+              "state": "Open"
+            },
+            {
+              "label": "Detail both",
+              "rel": "implements",
+              "url": "https://example.com/both",
+              "type": "issue",
+              "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-9" }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "node": "stack",
+        "children": [
+          {
+            "node": "fields",
+            "fields": [
+              { "label": "ID", "value": { "node": "text", "text": "17", "tone": "neutral" } },
+              { "label": "Title", "value": { "node": "text", "text": "Save draft", "tone": "neutral" } },
+              { "label": "State", "value": { "node": "text", "text": "Open", "tone": "neutral" } },
+              { "label": "Assignees", "value": { "node": "chips", "texts": ["ada", "lin"] } },
+              { "label": "Labels", "value": { "node": "chips", "texts": ["editor"] } },
+              { "label": "Updated", "value": { "node": "time", "format": "datetime", "text": "2026-01-02 03:04" } },
+              {
+                "label": "URL",
+                "value": {
+                  "node": "link",
+                  "label": "https://github.com/acme/widget/issues/17",
+                  "url": "https://github.com/acme/widget/issues/17"
+                }
+              }
+            ]
+          },
+          {
+            "node": "section",
+            "title": "Body",
+            "collapsible": false,
+            "children": [{ "node": "markdown", "text": "Issue **body**" }]
+          },
+          {
+            "node": "section",
+            "title": "Comments",
+            "collapsible": false,
+            "children": [
+              {
+                "node": "fields",
+                "fields": [{ "label": "Comment coverage", "value": { "node": "badge", "text": "3", "tone": "warning" } }]
+              },
+              { "node": "text", "text": "A number means partial and gives the source total.", "tone": "neutral" },
+              {
+                "node": "list",
+                "paging": "button",
+                "items": [
+                  {
+                    "at": "/0/comments/0",
+                    "item": {
+                      "node": "stack",
+                      "children": [
+                        {
+                          "node": "fields",
+                          "fields": [
+                            { "label": "Author", "value": { "node": "text", "text": "lin", "tone": "neutral" } },
+                            { "label": "Created", "value": { "node": "time", "format": "datetime", "text": "2026-01-02 02:03" } }
+                          ]
+                        },
+                        { "node": "markdown", "text": "**Works**" }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "node": "section",
+            "title": "Detail links",
+            "collapsible": false,
+            "children": [
+              {
+                "node": "list",
+                "paging": "button",
+                "items": [
+                  {
+                    "at": "/0/links/0",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Detail URL", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "https://example.com/related", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "", "tone": "neutral" } }
+                      ]
+                    }
+                  },
+                  {
+                    "at": "/0/links/1",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Detail Ref {ticket}", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "issue", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "jira", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "acme.atlassian.net", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "PROJ", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "PROJ-8", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "Open", "tone": "neutral" } }
+                      ]
+                    }
+                  },
+                  {
+                    "at": "/0/links/2",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Detail both", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "https://example.com/both", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "issue", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "jira", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "acme.atlassian.net", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "PROJ", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "PROJ-9", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "", "tone": "neutral" } }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "node": "section",
+            "title": "Record links",
+            "collapsible": false,
+            "children": [
+              {
+                "node": "list",
+                "paging": "button",
+                "items": [
+                  {
+                    "at": "/0/issue/links/0",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Record URL", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "https://example.com/related", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "", "tone": "neutral" } }
+                      ]
+                    }
+                  },
+                  {
+                    "at": "/0/issue/links/1",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Record Ref {ticket}", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "issue", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "jira", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "acme.atlassian.net", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "PROJ", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "PROJ-8", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "Open", "tone": "neutral" } }
+                      ]
+                    }
+                  },
+                  {
+                    "at": "/0/issue/links/2",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Record both", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "https://example.com/both", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "issue", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "jira", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "acme.atlassian.net", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "PROJ", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "PROJ-9", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "", "tone": "neutral" } }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "issue-detail-complete",
+      "kind": "combine/issue-detail",
+      "records": [
+        {
+          "issue": {
+            "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "17" },
+            "title": "Save draft",
+            "state": "Open",
+            "native_state": "open",
+            "url": "https://github.com/acme/widget/issues/17",
+            "assignees": ["ada", "lin"],
+            "labels": ["editor"],
+            "updated_at": "2026-01-02T03:04:00Z"
+          },
+          "body_markdown": "Issue **body**",
+          "comments": []
+        }
+      ],
+      "expected": {
+        "node": "stack",
+        "children": [
+          {
+            "node": "fields",
+            "fields": [
+              { "label": "ID", "value": { "node": "text", "text": "17", "tone": "neutral" } },
+              { "label": "Title", "value": { "node": "text", "text": "Save draft", "tone": "neutral" } },
+              { "label": "State", "value": { "node": "text", "text": "Open", "tone": "neutral" } },
+              { "label": "Assignees", "value": { "node": "chips", "texts": ["ada", "lin"] } },
+              { "label": "Labels", "value": { "node": "chips", "texts": ["editor"] } },
+              { "label": "Updated", "value": { "node": "time", "format": "datetime", "text": "2026-01-02 03:04" } },
+              {
+                "label": "URL",
+                "value": {
+                  "node": "link",
+                  "label": "https://github.com/acme/widget/issues/17",
+                  "url": "https://github.com/acme/widget/issues/17"
+                }
+              }
+            ]
+          },
+          {
+            "node": "section",
+            "title": "Body",
+            "collapsible": false,
+            "children": [{ "node": "markdown", "text": "Issue **body**" }]
+          },
+          {
+            "node": "section",
+            "title": "Comments",
+            "collapsible": false,
+            "children": [
+              {
+                "node": "fields",
+                "fields": [
+                  { "label": "Comment coverage", "value": { "node": "badge", "text": "All comments shown", "tone": "neutral" } }
+                ]
+              },
+              { "node": "text", "text": "A number means partial and gives the source total.", "tone": "neutral" },
+              { "node": "empty", "text": "No comments." }
+            ]
+          },
+          {
+            "node": "section",
+            "title": "Detail links",
+            "collapsible": false,
+            "children": [{ "node": "empty", "text": "No links." }]
+          },
+          {
+            "node": "section",
+            "title": "Record links",
+            "collapsible": false,
+            "children": [{ "node": "empty", "text": "No links." }]
+          }
+        ]
+      }
+    },
+    {
+      "name": "issue-detail-empty",
+      "kind": "combine/issue-detail",
+      "view_only": true,
+      "records": [],
+      "expected": { "node": "empty", "text": "No issue selected." }
+    },
+    {
+      "name": "issue-list-admitted",
+      "kind": "combine/issue-list",
+      "records": [
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "17" },
+          "title": "Save draft",
+          "state": "Open",
+          "native_state": "open",
+          "url": "https://github.com/acme/widget/issues/17",
+          "assignees": ["ada", "lin"],
+          "labels": ["editor"],
+          "updated_at": "2026-01-02T03:04:00Z"
+        }
+      ],
+      "page": { "next_cursor": "more", "truncated": false },
+      "expected": {
+        "node": "table",
+        "paging": "button",
+        "columns": [
+          { "label": "ID", "filter": false, "sort": "/ref/id" },
+          { "label": "Title", "filter": false, "sort": "/title" },
+          { "label": "State", "filter": false, "sort": "/state" },
+          { "label": "Assignees", "filter": false },
+          { "label": "Updated", "filter": false, "sort": "/updated_at" }
+        ],
+        "rows": [
+          {
+            "at": "/0",
+            "cells": [
+              { "node": "text", "text": "17", "tone": "neutral" },
+              { "node": "text", "text": "Save draft", "tone": "neutral" },
+              { "node": "text", "text": "Open", "tone": "neutral" },
+              { "node": "chips", "texts": ["ada", "lin"] },
+              { "node": "time", "format": "datetime", "text": "2026-01-02 03:04" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/0/ref" }] }
+          }
+        ]
+      }
+    },
+    {
+      "name": "issue-list-missing-updated-at",
+      "kind": "combine/issue-list",
+      "view_only": true,
+      "records": [
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "18" },
+          "title": "Restore draft",
+          "state": "Open",
+          "native_state": "open",
+          "url": "https://github.com/acme/widget/issues/18",
+          "assignees": [],
+          "labels": ["editor"]
+        },
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "17" },
+          "title": "Save draft",
+          "state": "Open",
+          "native_state": "open",
+          "url": "https://github.com/acme/widget/issues/17",
+          "assignees": ["ada", "lin"],
+          "labels": ["editor"],
+          "updated_at": "2026-01-02T03:04:00Z"
+        },
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "19" },
+          "title": "Rename draft",
+          "state": "Open",
+          "native_state": "open",
+          "url": "https://github.com/acme/widget/issues/19",
+          "assignees": [],
+          "labels": ["editor"]
+        },
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "20" },
+          "title": "Delete draft",
+          "state": "Open",
+          "native_state": "open",
+          "url": "https://github.com/acme/widget/issues/20",
+          "assignees": ["lin"],
+          "labels": ["editor"],
+          "updated_at": "2026-01-02T03:05:00Z"
+        }
+      ],
+      "expected": {
+        "node": "table",
+        "paging": "button",
+        "columns": [
+          { "label": "ID", "filter": false, "sort": "/ref/id" },
+          { "label": "Title", "filter": false, "sort": "/title" },
+          { "label": "State", "filter": false, "sort": "/state" },
+          { "label": "Assignees", "filter": false },
+          { "label": "Updated", "filter": false, "sort": "/updated_at" }
+        ],
+        "rows": [
+          {
+            "at": "/0",
+            "cells": [
+              { "node": "text", "text": "18", "tone": "neutral" },
+              { "node": "text", "text": "Restore draft", "tone": "neutral" },
+              { "node": "text", "text": "Open", "tone": "neutral" },
+              { "node": "chips", "texts": [] },
+              { "node": "time", "format": "datetime", "text": "" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/0/ref" }] }
+          },
+          {
+            "at": "/1",
+            "cells": [
+              { "node": "text", "text": "17", "tone": "neutral" },
+              { "node": "text", "text": "Save draft", "tone": "neutral" },
+              { "node": "text", "text": "Open", "tone": "neutral" },
+              { "node": "chips", "texts": ["ada", "lin"] },
+              { "node": "time", "format": "datetime", "text": "2026-01-02 03:04" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/1/ref" }] }
+          },
+          {
+            "at": "/2",
+            "cells": [
+              { "node": "text", "text": "19", "tone": "neutral" },
+              { "node": "text", "text": "Rename draft", "tone": "neutral" },
+              { "node": "text", "text": "Open", "tone": "neutral" },
+              { "node": "chips", "texts": [] },
+              { "node": "time", "format": "datetime", "text": "" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/2/ref" }] }
+          },
+          {
+            "at": "/3",
+            "cells": [
+              { "node": "text", "text": "20", "tone": "neutral" },
+              { "node": "text", "text": "Delete draft", "tone": "neutral" },
+              { "node": "text", "text": "Open", "tone": "neutral" },
+              { "node": "chips", "texts": ["lin"] },
+              { "node": "time", "format": "datetime", "text": "2026-01-02 03:05" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/3/ref" }] }
+          }
+        ]
+      }
+    },
+    {
+      "name": "issue-list-empty",
+      "kind": "combine/issue-list",
+      "view_only": true,
+      "records": [],
+      "expected": { "node": "empty", "text": "No issues." }
+    },
+    {
+      "name": "pr-detail-admitted",
+      "kind": "combine/pr-detail",
+      "records": [
+        {
+          "pull_request": {
+            "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "42" },
+            "title": "Fix editor",
+            "state": "Open",
+            "author": "ada",
+            "url": "https://github.com/acme/widget/pull/42",
+            "head": "fix-editor",
+            "base": "main",
+            "updated_at": "2026-01-02T03:04:00Z",
+            "checks": { "state": "Passing", "total": 2, "failed": 0 },
+            "review": { "state": "Approved" },
+            "links": [
+              { "label": "Record URL", "rel": "implements", "url": "https://example.com/related" },
+              {
+                "label": "Record Ref {ticket}",
+                "rel": "implements",
+                "type": "issue",
+                "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-8" },
+                "state": "Open"
+              },
+              {
+                "label": "Record both",
+                "rel": "implements",
+                "url": "https://example.com/both",
+                "type": "issue",
+                "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-9" }
+              }
+            ]
+          },
+          "body_markdown": "PR **body**",
+          "comments": [{ "author": "lin", "created_at": "2026-01-02T02:03:00Z", "body_markdown": "**Works**" }],
+          "links": [
+            { "label": "Detail URL", "rel": "implements", "url": "https://example.com/related" },
+            {
+              "label": "Detail Ref {ticket}",
+              "rel": "implements",
+              "type": "issue",
+              "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-8" },
+              "state": "Open"
+            },
+            {
+              "label": "Detail both",
+              "rel": "implements",
+              "url": "https://example.com/both",
+              "type": "issue",
+              "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-9" }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "node": "stack",
+        "children": [
+          {
+            "node": "fields",
+            "fields": [
+              { "label": "ID", "value": { "node": "text", "text": "42", "tone": "neutral" } },
+              { "label": "Title", "value": { "node": "text", "text": "Fix editor", "tone": "neutral" } },
+              { "label": "State", "value": { "node": "text", "text": "Open", "tone": "neutral" } },
+              { "label": "Author", "value": { "node": "text", "text": "ada", "tone": "neutral" } },
+              { "label": "Head", "value": { "node": "text", "text": "fix-editor", "tone": "neutral" } },
+              { "label": "Base", "value": { "node": "text", "text": "main", "tone": "neutral" } },
+              { "label": "Updated", "value": { "node": "time", "format": "datetime", "text": "2026-01-02 03:04" } },
+              {
+                "label": "URL",
+                "value": {
+                  "node": "link",
+                  "label": "https://github.com/acme/widget/pull/42",
+                  "url": "https://github.com/acme/widget/pull/42"
+                }
+              }
+            ]
+          },
+          {
+            "node": "section",
+            "title": "Body",
+            "collapsible": false,
+            "children": [{ "node": "markdown", "text": "PR **body**" }]
+          },
+          {
+            "node": "section",
+            "title": "Comments",
+            "collapsible": false,
+            "children": [
+              {
+                "node": "list",
+                "paging": "button",
+                "items": [
+                  {
+                    "at": "/0/comments/0",
+                    "item": {
+                      "node": "stack",
+                      "children": [
+                        {
+                          "node": "fields",
+                          "fields": [
+                            { "label": "Author", "value": { "node": "text", "text": "lin", "tone": "neutral" } },
+                            { "label": "Created", "value": { "node": "time", "format": "datetime", "text": "2026-01-02 02:03" } }
+                          ]
+                        },
+                        { "node": "markdown", "text": "**Works**" }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "node": "section",
+            "title": "Detail links",
+            "collapsible": false,
+            "children": [
+              {
+                "node": "list",
+                "paging": "button",
+                "items": [
+                  {
+                    "at": "/0/links/0",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Detail URL", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "https://example.com/related", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "", "tone": "neutral" } }
+                      ]
+                    }
+                  },
+                  {
+                    "at": "/0/links/1",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Detail Ref {ticket}", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "issue", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "jira", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "acme.atlassian.net", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "PROJ", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "PROJ-8", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "Open", "tone": "neutral" } }
+                      ]
+                    }
+                  },
+                  {
+                    "at": "/0/links/2",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Detail both", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "https://example.com/both", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "issue", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "jira", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "acme.atlassian.net", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "PROJ", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "PROJ-9", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "", "tone": "neutral" } }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "node": "section",
+            "title": "Record links",
+            "collapsible": false,
+            "children": [
+              {
+                "node": "list",
+                "paging": "button",
+                "items": [
+                  {
+                    "at": "/0/pull_request/links/0",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Record URL", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "https://example.com/related", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "", "tone": "neutral" } }
+                      ]
+                    }
+                  },
+                  {
+                    "at": "/0/pull_request/links/1",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Record Ref {ticket}", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "issue", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "jira", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "acme.atlassian.net", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "PROJ", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "PROJ-8", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "Open", "tone": "neutral" } }
+                      ]
+                    }
+                  },
+                  {
+                    "at": "/0/pull_request/links/2",
+                    "item": {
+                      "node": "fields",
+                      "fields": [
+                        { "label": "Label", "value": { "node": "text", "text": "Record both", "tone": "neutral" } },
+                        { "label": "Relation", "value": { "node": "text", "text": "implements", "tone": "neutral" } },
+                        { "label": "URL", "value": { "node": "text", "text": "https://example.com/both", "tone": "neutral" } },
+                        { "label": "Type", "value": { "node": "text", "text": "issue", "tone": "neutral" } },
+                        { "label": "Backend", "value": { "node": "text", "text": "jira", "tone": "neutral" } },
+                        { "label": "Site", "value": { "node": "text", "text": "acme.atlassian.net", "tone": "neutral" } },
+                        { "label": "Scope", "value": { "node": "text", "text": "PROJ", "tone": "neutral" } },
+                        { "label": "ID", "value": { "node": "text", "text": "PROJ-9", "tone": "neutral" } },
+                        { "label": "State", "value": { "node": "text", "text": "", "tone": "neutral" } }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "pr-detail-empty",
+      "kind": "combine/pr-detail",
+      "view_only": true,
+      "records": [],
+      "expected": { "node": "empty", "text": "No pull request selected." }
+    },
+    {
+      "name": "pr-list-admitted",
+      "kind": "combine/pr-list",
+      "records": [
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "42" },
+          "title": "Fix editor",
+          "state": "Open",
+          "author": "ada",
+          "url": "https://github.com/acme/widget/pull/42",
+          "head": "fix-editor",
+          "base": "main",
+          "updated_at": "2026-01-02T03:04:00Z",
+          "checks": { "state": "Passing", "total": 2, "failed": 0 },
+          "review": { "state": "Approved" }
+        },
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "43" },
+          "title": "Add shortcut",
+          "state": "Draft",
+          "author": "lin",
+          "url": "https://github.com/acme/widget/pull/43",
+          "head": "add-shortcut",
+          "base": "main",
+          "updated_at": "2026-01-02T03:05:00Z"
+        }
+      ],
+      "page": { "next_cursor": "more", "truncated": false },
+      "expected": {
+        "node": "table",
+        "paging": "button",
+        "columns": [
+          { "label": "ID", "filter": false, "sort": "/ref/id" },
+          { "label": "Title", "filter": false, "sort": "/title" },
+          { "label": "State", "filter": false, "sort": "/state" },
+          { "label": "Author", "filter": false, "sort": "/author" },
+          { "label": "Checks", "filter": false, "sort": "/checks/state" },
+          { "label": "Review", "filter": false, "sort": "/review/state" },
+          { "label": "Updated", "filter": false, "sort": "/updated_at" }
+        ],
+        "rows": [
+          {
+            "at": "/0",
+            "cells": [
+              { "node": "text", "text": "42", "tone": "neutral" },
+              { "node": "text", "text": "Fix editor", "tone": "neutral" },
+              { "node": "text", "text": "Open", "tone": "neutral" },
+              { "node": "text", "text": "ada", "tone": "neutral" },
+              { "node": "text", "text": "Passing", "tone": "neutral" },
+              { "node": "text", "text": "Approved", "tone": "neutral" },
+              { "node": "time", "format": "datetime", "text": "2026-01-02 03:04" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/0/ref" }] }
+          },
+          {
+            "at": "/1",
+            "cells": [
+              { "node": "text", "text": "43", "tone": "neutral" },
+              { "node": "text", "text": "Add shortcut", "tone": "neutral" },
+              { "node": "text", "text": "Draft", "tone": "neutral" },
+              { "node": "text", "text": "lin", "tone": "neutral" },
+              { "node": "text", "text": "", "tone": "neutral" },
+              { "node": "text", "text": "", "tone": "neutral" },
+              { "node": "time", "format": "datetime", "text": "2026-01-02 03:05" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/1/ref" }] }
+          }
+        ]
+      }
+    },
+    {
+      "name": "pr-list-empty",
+      "kind": "combine/pr-list",
+      "view_only": true,
+      "records": [],
+      "expected": { "node": "empty", "text": "No pull requests." }
+    }
+  ]
+}
