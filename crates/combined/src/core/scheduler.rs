@@ -1303,9 +1303,9 @@ pub struct Scheduler {
     announced: BTreeMap<SpaceId, BTreeMap<String, PanelAnnouncement>>,
     /// The spaces whose announcements changed since `take_wire_changes`.
     wire_changed: BTreeSet<SpaceId>,
-    /// What each space's dependent panels showed each selection client in the last push
-    /// `take_wire_changes` marked for the space.
-    client_announced: BTreeMap<SpaceId, ClientAnnouncements>,
+    /// What the last `panels` sent to each connection offered of its space's dependent panels
+    /// (see [`Scheduler::note_offered`]).
+    client_announced: BTreeMap<ConnectionId, (SpaceId, BTreeMap<String, PanelAnnouncement>)>,
     /// The spaces where what the dependent panels show a selection client may have changed
     /// since it was last compared: a selection turn was released or closed, or a client target
     /// changed. `take_wire_changes` compares them.
@@ -1324,12 +1324,6 @@ pub struct Scheduler {
 
 /// What a space with no plugin panels announces.
 static NO_ANNOUNCEMENTS: BTreeMap<String, PanelAnnouncement> = BTreeMap::new();
-
-/// What a space's dependent panels show each selection client, by connection and panel ID.
-type ClientAnnouncements = BTreeMap<ConnectionId, BTreeMap<String, PanelAnnouncement>>;
-
-/// What a space with no dependent panels shows its selection clients.
-static NO_CLIENT_ANNOUNCEMENTS: ClientAnnouncements = BTreeMap::new();
 
 fn not_absolute(space: &SpaceId) -> String {
     format!("the space {} is not an absolute folder", space.0)
@@ -1715,6 +1709,7 @@ impl Scheduler {
     }
 
     pub(super) fn disconnect_selection(&mut self, id: ConnectionId) {
+        self.client_announced.remove(&id);
         self.selection.pending.remove(&id);
         if !self.selection.connected.remove(&id) {
             return;
@@ -3763,42 +3758,68 @@ impl Scheduler {
         self.wire_changed.insert(space.clone());
     }
 
-    /// Compares what the space's dependent panels show each selection client with what the last
-    /// push marked for the space showed; the space is marked changed when they differ. A space
-    /// already marked for another reason takes what they show now as that push's. During a
-    /// selection turn nothing is compared: the space is checked again once the turn ends.
+    /// The `panels` just sent to `connection` for `space` carried `announcements`: what its
+    /// dependent panels show there is compared with them until the next one.
+    pub fn note_offered(
+        &mut self,
+        connection: ConnectionId,
+        space: &SpaceId,
+        announcements: &BTreeMap<String, PanelAnnouncement>,
+    ) {
+        let offered = self.dependent_only(space, announcements.clone());
+        self.client_announced
+            .insert(connection, (space.clone(), offered));
+    }
+
+    /// The connection watches no space now, or is about to be answered for another one.
+    pub fn forget_offered(&mut self, connection: ConnectionId) {
+        self.client_announced.remove(&connection);
+    }
+
+    fn dependent_only(
+        &self,
+        space: &SpaceId,
+        mut announcements: BTreeMap<String, PanelAnnouncement>,
+    ) -> BTreeMap<String, PanelAnnouncement> {
+        let panels = self.spaces.get(space).map(|sp| &sp.panels);
+        announcements.retain(|id, _| {
+            panels
+                .and_then(|panels| panels.get(id))
+                .is_some_and(|panel| panel.dependent)
+        });
+        announcements
+    }
+
+    /// Compares what the space's dependent panels show each connection with what its last
+    /// `panels` offered; the space is marked changed when any differs. A space already marked
+    /// is offered anew by that push. During a selection turn nothing is compared: the space is
+    /// checked again once the turn ends, so a view that passes unsent is never pushed.
     fn note_clients(&mut self, space: &SpaceId) {
         let Some(sp) = self.spaces.get(space) else {
-            self.client_announced.remove(space);
             return;
         };
-        let marked = self.wire_changed.contains(space);
-        if !marked && sp.selection_turning() {
+        if self.wire_changed.contains(space) {
+            return;
+        }
+        if sp.selection_turning() {
             self.client_checks.insert(space.clone());
             return;
         }
-        let mut now = ClientAnnouncements::new();
-        if sp.panels.values().any(|panel| panel.dependent) {
-            for &connection in &self.selection.connected {
-                // What a client is shown never depends on the clock, so any instant will do.
-                let mut shown = self.client_announcements(space, connection, Millis(0));
-                shown.retain(|id, _| sp.panels.get(id).is_some_and(|panel| panel.dependent));
-                now.insert(connection, shown);
-            }
-        }
-        let before = self
+        let changed = self
             .client_announced
-            .get(space)
-            .unwrap_or(&NO_CLIENT_ANNOUNCEMENTS);
-        if &now == before {
-            return;
+            .iter()
+            .filter(|(_, (offered_space, _))| offered_space == space)
+            .any(|(&connection, (_, offered))| {
+                // What a client is shown never depends on the clock, so any instant will do.
+                let shown = self.dependent_only(
+                    space,
+                    self.client_announcements(space, connection, Millis(0)),
+                );
+                &shown != offered
+            });
+        if changed {
+            self.wire_changed.insert(space.clone());
         }
-        if now.is_empty() {
-            self.client_announced.remove(space);
-        } else {
-            self.client_announced.insert(space.clone(), now);
-        }
-        self.wire_changed.insert(space.clone());
     }
 
     fn reevaluate(&mut self, key: &Key, wall: u64) {

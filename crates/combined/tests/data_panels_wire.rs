@@ -1265,6 +1265,97 @@ fn a_settled_dependent_panel_pushes_panels_only_when_what_it_shows_changes() {
 }
 
 #[test]
+fn a_panels_push_during_a_settings_read_is_replaced_once_the_read_lands() {
+    // #332 review: a push the daemon sends for an unrelated change while a settings read is in
+    // flight shows the selected result as not ready. Once the read lands the result is current
+    // again, and the watcher must be pushed it, not left with the interim view.
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+
+    let (base, store) = World::stalling();
+    let mut world = World::selection_in(base);
+    let mut observer = world.rig.client();
+    selection_snapshot(&world.space, &mut observer, 860);
+
+    // These plugins read no settings, so they still run with an unusable settings file, and
+    // reading it again changes nothing the space itself announces.
+    world.write(SETTINGS, "{");
+    world.entry_until("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.kind.is_none())
+    });
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            861,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    let result_id = |panels: &combine_protocol::Panels| {
+        entry(panels, "detail")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .announcement
+            .as_ref()
+            .map(|result| result.result_id)
+    };
+    let stable = world.panels_until(|panels| result_id(panels).is_some());
+    let expected = result_id(&stable);
+
+    let pending = store.stall(&world.space, SETTINGS);
+    world.write(SETTINGS, "{ ");
+    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    let created = world.mcp.tool(
+        "create_panel",
+        json!({"id":"side","renderer":"markdown","content":"unrelated change"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    let passing = world.panels_until(|panels| {
+        panels.request.is_none() && panels.panels.iter().any(|panel| panel.id == "side")
+    });
+    assert_eq!(
+        result_id(&passing),
+        None,
+        "the read hides the result meanwhile"
+    );
+    pending.release();
+
+    // An execution manifest is answered only once the read has landed.
+    let mut request = 862;
+    assert!(daemon_support::wait_until(WAIT, || {
+        request += 1;
+        let request = RequestId(request);
+        observer.send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+            request,
+            space: world.space.0.clone(),
+            panel: "detail".to_owned(),
+        }));
+        matches!(
+            message_until(&observer, |message| match message {
+                DaemonMessage::ExecutionManifest(manifest) => manifest.request == request,
+                DaemonMessage::Error(error) => error.request == Some(request),
+                _ => false,
+            }),
+            DaemonMessage::ExecutionManifest(_)
+        )
+    }));
+    let restored = world.next(&world.client, QUIET, |message| match message {
+        DaemonMessage::Panels(panels) if result_id(panels) == expected => Some(()),
+        _ => None,
+    });
+    assert!(restored.is_some(), "the watcher never got its result back");
+}
+
+#[test]
 fn successful_layout_watches_activate_observed_transports_in_either_order() {
     use combine_protocol::{
         SelectionJson, SelectionReason, SelectionSetOutcome, SetSelection, WatchLayout,

@@ -49,16 +49,17 @@ use crate::core::{
     BuiltIn, BuiltInNote, ClearReason, ClientRender, ConnectionId, CreateLanding, DeleteFailure,
     DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal, EventBus, EventDelivery,
     EventStreams, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
-    ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState, PanelApiError,
-    PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends,
-    PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry,
-    RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome, RunDescriptor,
-    RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler,
-    SchedulerEffect, SelectedEvent, SelectionOperation, SelectionOutcome, SelectionReadRefusal,
-    SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
-    StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
-    TerminalActions, TerminalList, TopicList, UserApproval, ValidatedScheduledCompletion,
-    WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
+    ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
+    PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
+    PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
+    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
+    RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket, ScheduledResult,
+    Scheduler, SchedulerEffect, SelectedEvent, SelectionOperation, SelectionOutcome,
+    SelectionReadRefusal, SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect,
+    SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed,
+    TerminalAction, TerminalActions, TerminalList, TopicList, UserApproval,
+    ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING,
+    PAGES_MAX, PANELS_DIR,
 };
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
@@ -1766,6 +1767,7 @@ impl Server {
                     ClientMessage::UnwatchLayout(_) => {
                         let was_watching = self.layouts.watched(conn).is_some();
                         self.layouts.unwatch(conn, now);
+                        self.scheduler.forget_offered(conn);
                         if let Some(state) = self.conns.get_mut(&conn) {
                             if was_watching {
                                 state.watch_generation = state.watch_generation.wrapping_add(1);
@@ -2103,6 +2105,8 @@ impl Server {
     }
 
     fn watch_layout(&mut self, conn: ConnectionId, request: RequestId, space: String, now: Millis) {
+        // The answer's `panels` is what the connection is offered next.
+        self.scheduler.forget_offered(conn);
         let space = SpaceId(space);
         let same_space = self.layouts.watched(conn) == Some(&space);
         let known = self
@@ -4317,7 +4321,10 @@ impl Server {
         };
         let conns: Vec<ConnectionId> = self.conns.keys().copied().collect();
         // Cache each connection's selected overlay for this pass, independently of its request.
-        let mut bodies: BTreeMap<(SpaceId, ConnectionId), (Panels, bool)> = BTreeMap::new();
+        let mut bodies: BTreeMap<(SpaceId, ConnectionId), PanelsBody> = BTreeMap::new();
+        // What each `panels` sent in this pass offered: the scheduler's per-client baseline.
+        let mut offered: Vec<(ConnectionId, SpaceId, BTreeMap<String, PanelAnnouncement>)> =
+            Vec::new();
         // Each space's plugin listing is built once per pass too.
         let mut listings: BTreeMap<SpaceId, SpaceListing> = BTreeMap::new();
         for conn in conns {
@@ -4372,6 +4379,7 @@ impl Server {
                                 batch.push(DaemonMessage::Panels(panels_for(
                                     panel_world,
                                     &mut bodies,
+                                    &mut offered,
                                     conn,
                                     state,
                                     &space,
@@ -4410,6 +4418,7 @@ impl Server {
                     batch.push(DaemonMessage::Panels(panels_for(
                         panel_world,
                         &mut bodies,
+                        &mut offered,
                         conn,
                         state,
                         space,
@@ -4564,6 +4573,9 @@ impl Server {
             if state.writer.try_send(command).is_err() {
                 let _ = state.socket.shutdown(Shutdown::Both);
             }
+        }
+        for (conn, space, announcements) in offered {
+            self.scheduler.note_offered(conn, &space, &announcements);
         }
     }
 }
@@ -4980,11 +4992,16 @@ fn same_listing(a: Option<&SpacePlugins>, b: Option<&SpacePlugins>) -> bool {
     }
 }
 
+/// A connection's `panels` for a space in one flush pass: the message, whether it is the
+/// loading form, and the plugin panels' announcements it carries.
+type PanelsBody = (Panels, bool, BTreeMap<String, PanelAnnouncement>);
+
 /// The `panels` message for `space` with `request`, and whether it is the loading form, which
-/// the connection is then owed a replacement for.
+/// the connection is then owed a replacement for. What it announces is added to `offered`.
 fn panels_for(
     world: PanelReadWorld<'_>,
-    bodies: &mut BTreeMap<(SpaceId, ConnectionId), (Panels, bool)>,
+    bodies: &mut BTreeMap<(SpaceId, ConnectionId), PanelsBody>,
+    offered: &mut Vec<(ConnectionId, SpaceId, BTreeMap<String, PanelAnnouncement>)>,
     conn: ConnectionId,
     state: &mut ConnState,
     space: &SpaceId,
@@ -4995,9 +5012,10 @@ fn panels_for(
         scheduler,
         now,
     } = world;
-    let (body, loading) = bodies
+    let (body, loading, announced) = bodies
         .entry((space.clone(), conn))
         .or_insert_with(|| panels_body(panels, scheduler, space, conn, now));
+    offered.push((conn, space.clone(), announced.clone()));
     state.panels_loading_sent = *loading;
     state.result_offers = body
         .panels
@@ -5027,20 +5045,21 @@ fn panels_body(
     space: &SpaceId,
     conn: ConnectionId,
     now: Millis,
-) -> (Panels, bool) {
+) -> PanelsBody {
     match panels.list(space) {
-        Ok(_) if !scheduler.selection_loaded(space) => (panels_loading(None, space), true),
-        Ok(list) => (
-            panels_message(
-                None,
-                space,
-                list,
-                &scheduler.client_announcements(space, conn, now),
-            ),
-            false,
-        ),
+        Ok(_) if !scheduler.selection_loaded(space) => {
+            (panels_loading(None, space), true, BTreeMap::new())
+        }
+        Ok(list) => {
+            let announced = scheduler.client_announcements(space, conn, now);
+            (
+                panels_message(None, space, list, &announced),
+                false,
+                announced,
+            )
+        }
         Err(PanelApiError::SpaceLoading | PanelApiError::UnknownSpace) => {
-            (panels_loading(None, space), true)
+            (panels_loading(None, space), true, BTreeMap::new())
         }
         Err(error) => (
             Panels {
@@ -5052,6 +5071,7 @@ fn panels_body(
                 error: Some(error.to_string()),
             },
             false,
+            BTreeMap::new(),
         ),
     }
 }
@@ -5542,7 +5562,7 @@ mod tests {
                 conn: ConnectionId,
                 now: Millis,
             ) -> combine_protocol::ResultAnnouncement {
-                let (panels, loading) = panels_body(
+                let (panels, loading, _) = panels_body(
                     &self.server.panels,
                     &self.server.scheduler,
                     &self.space,
