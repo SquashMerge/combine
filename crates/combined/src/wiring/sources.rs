@@ -29,6 +29,23 @@ pub fn build(
     wall: Arc<dyn WallClock>,
     mcp_spawner: Arc<dyn McpProcessSpawner>,
 ) -> SourceWiring {
+    build_with_mcp(
+        settings,
+        home,
+        wall,
+        mcp_spawner,
+        #[cfg(feature = "test-support")]
+        None,
+    )
+}
+
+pub(super) fn build_with_mcp(
+    settings: Option<PathBuf>,
+    home: Option<PathBuf>,
+    wall: Arc<dyn WallClock>,
+    mcp_spawner: Arc<dyn McpProcessSpawner>,
+    #[cfg(feature = "test-support")] https_fixture: Option<crate::adapters::sources::HttpsFixture>,
+) -> SourceWiring {
     let settings: Arc<dyn SettingsWatch> = match settings {
         Some(path) => Arc::new(FsSettingsWatch::start(path)),
         None => {
@@ -39,7 +56,13 @@ pub fn build(
         }
     };
     let streams = Arc::new(StreamCliRunner::new(home.clone(), Arc::new(FsProjectDirs)));
-    let mcp: Arc<dyn McpRunner> = Arc::new(ManagedMcpRunner::new(home.clone(), mcp_spawner));
+    let mcp = ManagedMcpRunner::new(home.clone(), mcp_spawner);
+    #[cfg(feature = "test-support")]
+    let mcp = match https_fixture {
+        Some(fixture) => mcp.with_https_fixture(fixture),
+        None => mcp,
+    };
+    let mcp: Arc<dyn McpRunner> = Arc::new(mcp);
     let sources = Arc::new(SourceBroker::new(SourceParts {
         settings: Arc::clone(&settings),
         runner: Arc::new(CliRunner::new(home)),
