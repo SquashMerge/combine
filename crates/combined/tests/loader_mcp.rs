@@ -11,16 +11,18 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, CreateAndPlace, CreateParams, DaemonMessage, RequestId, ScalarValue,
+    ClientMessage, CreateAndPlace, CreateParams, DaemonMessage, PluginAvailability, PluginScope,
+    RequestId, ScalarValue, SettingsState, SpacePlugins,
 };
 use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
 use combined::core::{SourceBroker, SourceParts};
 use combined::model::{parse_host_settings, McpLaunch, Scope, SpaceId};
 use combined::ports::{
-    ApprovedMcp, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
-    McpExecution, McpFailure, McpResult, McpRunner, RunErrorCode, RunFence, ScheduledLoaderRequest,
-    ScheduledLoaderRun, TraceEntry, TraceKind, TraceOutcome, TRACE_MAX_ENTRIES,
+    ApprovedMcp, HostTrust, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest,
+    LoaderRun, McpExecution, McpFailure, McpResult, McpRunner, RunErrorCode, RunFence,
+    ScheduledLoaderRequest, ScheduledLoaderRun, TraceEntry, TraceKind, TraceOutcome,
+    TRACE_MAX_ENTRIES,
 };
 use combined::testing::{
     FakeMonotonic, FakeSourceRunner, FakeWallClock, FixedHostTrust, FixedSettings, WireClient,
@@ -33,6 +35,7 @@ use tokio::sync::{watch, Notify};
 
 const FETCHED: u64 = 1_700_000_010_000;
 const TOOL: &str = "tracker/Issue.Read";
+const PANEL_TYPE: &str = "tracker@1/log";
 const SOURCE: &str = r#"export default async function load(ctx) {
   const reply = await ctx.mcp.call("tracker", "Issue.Read", { key: "ABC-1" });
   return [{ at: "2023-11-14T22:00:00Z", text: reply.content[0].text }];
@@ -233,6 +236,18 @@ impl Rig {
         )
     }
 
+    fn install_and_wait(&self, scope: Scope, tools: &[&str], source: &str) -> String {
+        let expected = match &scope {
+            Scope::Host => PluginScope::Host,
+            Scope::Project(_) => PluginScope::Project,
+        };
+        let hash = self.install(scope, tools, source);
+        let space = &self.panel.space.0;
+        wait_for_plugin_listing(space, expected, |left| self.client.space_plugins(left))
+            .unwrap_or_else(|| panic!("no available {expected:?} {PANEL_TYPE} listed for {space}"));
+        hash
+    }
+
     fn place(&mut self) -> String {
         self.place_variant(0)
     }
@@ -244,7 +259,7 @@ impl Rig {
             .send(&ClientMessage::CreateAndPlace(CreateAndPlace {
                 request,
                 space: self.panel.space.0.clone(),
-                plugin: "tracker@1/log".to_owned(),
+                plugin: PANEL_TYPE.to_owned(),
                 params: CreateParams(
                     [(
                         "variant".to_owned(),
@@ -275,6 +290,29 @@ impl Rig {
 
     fn run(&self) -> LoaderRun {
         self.done.recv_timeout(WAIT).expect("a scheduled run")
+    }
+
+    fn recorded_approval(&self, panel: &str, hash: &str) -> bool {
+        self.trust.recorded().iter().any(|approval| {
+            approval.hash == hash && approval.panel == panel && approval.space == self.panel.space.0
+        })
+    }
+
+    fn wait_for_recorded_approval(&self, panel: &str, hash: &str) {
+        let (wake, changed) = mpsc::sync_channel(1);
+        // Register before checking so a write racing the first read cannot be missed.
+        self.trust.on_change(Box::new(move || {
+            let _ = wake.try_send(());
+        }));
+        let deadline = Instant::now() + WAIT;
+        while !self.recorded_approval(panel, hash) {
+            let now = Instant::now();
+            assert!(
+                now < deadline && changed.recv_timeout(deadline - now).is_ok(),
+                "no recorded approval for {} panel {panel} manifest {hash}",
+                self.panel.space.0
+            );
+        }
     }
 
     fn status(&mut self, id: &str) -> Value {
@@ -309,6 +347,62 @@ impl Rig {
     }
 }
 
+fn wait_for_plugin_listing(
+    space: &str,
+    scope: PluginScope,
+    mut next: impl FnMut(Duration) -> Option<SpacePlugins>,
+) -> Option<SpacePlugins> {
+    let deadline = Instant::now() + WAIT;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let listing = next(left)?;
+        if listing.space == space
+            && listing.settings.state != SettingsState::Loading
+            && listing.plugins.iter().any(|plugin| {
+                plugin.scope == scope
+                    && plugin.availability == PluginAvailability::Available
+                    && plugin
+                        .types
+                        .iter()
+                        .any(|panel| panel.reference == PANEL_TYPE)
+            })
+        {
+            return Some(listing);
+        }
+    }
+    None
+}
+
+#[test]
+fn plugin_listing_gate_ignores_stale_or_wrong_scope_listings() {
+    let space = "/fixture/project";
+    let project: SpacePlugins = serde_json::from_value(json!({
+        "request": null, "space": space, "skipped": [],
+        "settings": {"state": "missing", "values": {}, "reason": null},
+        "plugins": [{
+            "name": "tracker", "major": 1, "release": "1.0.0", "scope": "project",
+            "availability": "available", "description": null, "message": null,
+            "types": [{
+                "reference": PANEL_TYPE, "panel_type": "log", "title": "Log",
+                "produces": "combine/log@1", "params": []
+            }]
+        }]
+    }))
+    .unwrap();
+    let mut empty = project.clone();
+    empty.plugins.clear();
+    let mut host = project.clone();
+    host.plugins[0].scope = PluginScope::Host;
+    let mut other_space = project.clone();
+    other_space.space = "/fixture/other".to_owned();
+    let mut unavailable = project.clone();
+    unavailable.plugins[0].availability = PluginAvailability::LockfileMismatch;
+    let mut listings = [empty, host, other_space, unavailable, project.clone()].into_iter();
+    assert_eq!(
+        wait_for_plugin_listing(space, PluginScope::Project, |_| listings.next()),
+        Some(project)
+    );
+}
+
 fn mcp_trace(label: &str, outcome: TraceOutcome) -> TraceEntry {
     TraceEntry {
         kind: TraceKind::Mcp,
@@ -333,7 +427,7 @@ fn log_text(run: &LoaderRun) -> Value {
 fn scheduled_mcp_uses_the_selected_plugins_approved_declaration() {
     let mut rig = Rig::start(&["Issue.Read"]);
     rig.install(Scope::Host, &[], SOURCE);
-    let selected = rig.install(Scope::Project(rig.panel.space.0.clone()), &[TOOL], SOURCE);
+    let selected = rig.install_and_wait(Scope::Project(rig.panel.space.0.clone()), &[TOOL], SOURCE);
     let panel = rig.place();
     let run = rig.run();
     assert_eq!(run.trace.entries(), [mcp_trace(TOOL, TraceOutcome::Ok)]);
@@ -344,15 +438,14 @@ fn scheduled_mcp_uses_the_selected_plugins_approved_declaration() {
     assert_eq!(status["plugin"]["hash"], selected);
     assert_eq!(status["trust"]["state"], "approved");
     let hash = status["trust"]["manifest_hash"].as_str().unwrap();
-    assert!(rig.trust.recorded().iter().any(|approval| {
-        approval.hash == hash && approval.panel == panel && approval.space == rig.panel.space.0
-    }));
+    rig.wait_for_recorded_approval(&panel, hash);
+    assert!(rig.recorded_approval(&panel, hash));
 }
 
 #[test]
 fn a_changed_mcp_declaration_needs_new_scoped_approval() {
     let mut rig = Rig::start(&["Issue.Read", "Other"]);
-    rig.install(Scope::Host, &[TOOL], SOURCE);
+    rig.install_and_wait(Scope::Host, &[TOOL], SOURCE);
     let panel = rig.place();
     assert_eq!(
         rig.run().trace.entries(),
@@ -362,6 +455,7 @@ fn a_changed_mcp_declaration_needs_new_scoped_approval() {
         .as_str()
         .unwrap()
         .to_owned();
+    rig.wait_for_recorded_approval(&panel, &old);
     rig.install(Scope::Host, &["tracker/Other"], SOURCE);
     let status = rig.wait_status(&panel, |s| s["trust"]["manifest_hash"] != old);
     assert_eq!(status["trust"]["state"], "untrusted");
@@ -394,7 +488,7 @@ fn a_changed_mcp_declaration_needs_new_scoped_approval() {
 #[test]
 fn scheduled_mcp_checks_declaration_and_exact_grant_before_args() {
     let mut rig = Rig::start(&["Issue.Read", "issue.read", "HostOnly"]);
-    rig.install(Scope::Host, &[TOOL, "tracker/Issue.read", "tracker/DeclaredOnly"], r#"
+    rig.install_and_wait(Scope::Host, &[TOOL, "tracker/Issue.read", "tracker/DeclaredOnly"], r#"
         export default async function load(ctx) {
             let inspected = 0;
             const args = new Proxy({}, {ownKeys() { inspected++; throw new Error("private args"); }});
@@ -435,7 +529,7 @@ fn scheduled_mcp_checks_declaration_and_exact_grant_before_args() {
 #[test]
 fn scheduled_mcp_rejects_non_json_arguments_without_sending() {
     let mut rig = Rig::start(&["Issue.Read"]);
-    rig.install(
+    rig.install_and_wait(
         Scope::Host,
         &[TOOL],
         r#"
@@ -484,7 +578,7 @@ fn scheduled_mcp_rejects_non_json_arguments_without_sending() {
 #[test]
 fn scheduled_mcp_genuine_denial_survives_a_full_trace_but_a_lookalike_does_not() {
     let mut rig = Rig::start(&["Issue.Read"]);
-    rig.install(Scope::Host, &[TOOL], r#"
+    rig.install_and_wait(Scope::Host, &[TOOL], r#"
         export default async function load(ctx) {
             for (let i = 0; i < 64; i++) {
                 try { await ctx.mcp.call("tracker", "Issue.Read", null); } catch (_) {}
@@ -537,7 +631,7 @@ fn scheduled_mcp_trace_and_refusal_exclude_private_values() {
         4_000,
         LoaderLimits::default(),
     );
-    rig.install(
+    rig.install_and_wait(
         Scope::Host,
         &[TOOL],
         r#"
@@ -609,7 +703,7 @@ fn scheduled_mcp_reports_typed_auth_refusal_and_cancellation() {
     ] {
         let mut rig =
             Rig::with_transport(&["Issue.Read"], transport, 4_000, LoaderLimits::default());
-        rig.install(Scope::Host, &[TOOL], r#"
+        rig.install_and_wait(Scope::Host, &[TOOL], r#"
             export default async function load(ctx) {
                 try { await ctx.mcp.call("tracker", "Issue.Read", {}); }
                 catch(e) { return [{at:"2023-11-14T22:00:00Z",text:JSON.stringify([e.name,e.code,e.message])}]; }
@@ -636,7 +730,7 @@ fn shared_and_cached_mcp_calls_keep_the_original_fetch_time() {
         4_000,
         LoaderLimits::default(),
     );
-    rig.install(
+    rig.install_and_wait(
         Scope::Host,
         &[TOOL],
         r#"
@@ -712,7 +806,7 @@ fn scheduled_mcp_argument_work_spends_the_original_caller_budget() {
         100,
         LoaderLimits::default(),
     );
-    rig.install(Scope::Host, &[TOOL], r#"
+    rig.install_and_wait(Scope::Host, &[TOOL], r#"
         export default async function load(ctx) {
             const args = new Proxy({key:"late miss"}, {
                 ownKeys(target) {
@@ -750,7 +844,7 @@ fn scheduled_mcp_deadline_leaves_the_loader_margin() {
             ..LoaderLimits::default()
         },
     );
-    rig.install(Scope::Host, &[TOOL], r#"
+    rig.install_and_wait(Scope::Host, &[TOOL], r#"
         export default async function load(ctx) {
             try { await ctx.mcp.call("tracker", "Issue.Read", {}); }
             catch(e) { return [{at:"2023-11-14T22:00:00Z",text:JSON.stringify([e.code,e.message])}]; }
