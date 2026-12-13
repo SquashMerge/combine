@@ -6,7 +6,8 @@
 # (workflow_dispatch) is a dry run, on a branch or a tag alike: it builds the same artifacts and
 # keeps them as workflow artifacts, and creates no release.
 #
-# Everything is unsigned: no Apple or Tauri signing secret is used or needed.
+# Nothing is signed with a key: no Apple or Tauri signing secret is used or needed. The macOS app
+# is signed ad hoc (tauri.conf.json's signingIdentity "-"), which needs none.
 name: release
 
 on:
@@ -97,6 +98,32 @@ jobs:
       - name: Build
         run: CARGO_TARGET_DIR="$RUNNER_TEMP/combine-target" sh tools/release/build "$RUNNER_TEMP/dist"
 
+      # Unpack each app zip as a user would and check its sealed ad-hoc signature and identifier.
+      # The linker's signature on a bare executable also says Signature=adhoc, so require a sealed
+      # bundle too. Each match is on a whole line of codesign's output.
+      - name: Check the app signatures
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in aarch64 x86_64; do
+            zip="$RUNNER_TEMP/dist/Combine-$VERSION-$arch-apple-darwin.app.zip"
+            dir="$RUNNER_TEMP/sigcheck-$arch"
+            mkdir "$dir"
+            ditto -x -k "$zip" "$dir"
+            codesign --verify --deep --strict --verbose=2 "$dir/Combine.app"
+            info=$(codesign -dv "$dir/Combine.app" 2>&1)
+            echo "$info"
+            grep -qxF 'Signature=adhoc' <<<"$info"
+            grep -qxF 'Identifier=com.squashmerge.combine' <<<"$info"
+            grep -q '^Sealed Resources version=2 ' <<<"$info"
+            if grep -q -e '^Info.plist=not bound$' -e 'linker-signed' <<<"$info"; then
+              echo "$arch: only the linker's signature" >&2
+              exit 1
+            fi
+          done
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: combine-${{ needs.version.outputs.version }}-macos
@@ -178,8 +205,9 @@ jobs:
           cat >"$RUNNER_TEMP/notes.md" <<EOF
           Combine $VERSION. Install: https://github.com/$GH_REPO/blob/$TAG/docs/install.md
 
-          The apps are not signed or notarized. On macOS, clear the quarantine flag after unzipping
-          (\`xattr -dr com.apple.quarantine Combine.app\`); docs/install.md has the details.
+          The macOS app is signed ad hoc and not notarized: the first launch of a browser download
+          asks you to allow it once (System Settings, Privacy & Security, Open Anyway); docs/install.md
+          has the details.
           Check downloads against SHA256SUMS (\`shasum -a 256 -c SHA256SUMS --ignore-missing\`).
           EOF
           gh release create "$TAG" --draft --verify-tag --title "Combine $VERSION" \

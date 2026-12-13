@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds Combine's release artifacts into an output directory (SPEC.md, "Releases and supported
-# platforms"). It builds and packages only: it installs nothing, signs nothing and uploads
-# nothing.
+# platforms"). It builds and packages only: it installs nothing and uploads nothing, and the only
+# signature is the macOS app's ad-hoc one, which needs no key.
 #
 #   tools/release/build <output dir>
 #
@@ -10,7 +10,7 @@
 # space-separated list, overrides that. For each target it writes:
 #
 #   combined-<version>-<target>.tar.gz         combined and combine, LICENSE and the service sample
-#   Combine-<version>-<target>.app.zip         macOS: the unsigned Combine.app
+#   Combine-<version>-<target>.app.zip         macOS: Combine.app, signed ad hoc
 #   Combine-<version>-<target>.AppImage        Linux: the app as an AppImage
 #   Combine-<version>-<target>.deb             Linux: the app as a Debian package
 #
@@ -31,8 +31,9 @@ cd "$root"
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
 
-# The release is unsigned (SPEC.md, "Releases and supported platforms"). Clear anything that would
-# make Tauri sign or notarize with a key from the environment.
+# The macOS app is signed ad hoc (tauri.conf.json's signingIdentity "-") and nothing is signed with
+# a key (SPEC.md, "Releases and supported platforms"). Clear anything that would make Tauri sign or
+# notarize with a key from the environment.
 unset APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD \
   APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER \
   TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
@@ -65,6 +66,8 @@ print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] =
 echo "build: Combine $version for $targets into $out"
 
 host=$(rustc -vV | sed -n 's/^host: //p')
+bundle_id=$(python3 -I -c 'import json, sys
+print(json.load(open(sys.argv[1]))["identifier"])' app/src-tauri/tauri.conf.json)
 
 # lipo's name for a target's architecture.
 darwin_arch() {
@@ -72,6 +75,23 @@ darwin_arch() {
     aarch64-*) echo arm64 ;;
     *) echo "${1%%-*}" ;;
   esac
+}
+
+# Checks that a macOS app carries a sealed ad-hoc signature over the whole bundle, made for this
+# app's identifier. The linker's own ad-hoc signature on the executable also reports
+# Signature=adhoc, so require a verified seal, a bound Info.plist and the exact identifier as well.
+# Each match is on a whole line of codesign's output.
+check_adhoc() {
+  /usr/bin/codesign --verify --deep --strict --verbose=2 "$1"
+  info=$(/usr/bin/codesign -dv "$1" 2>&1)
+  if ! printf '%s\n' "$info" | grep -qxF Signature=adhoc ||
+    ! printf '%s\n' "$info" | grep -qxF "Identifier=$bundle_id" ||
+    ! printf '%s\n' "$info" | grep -q '^Sealed Resources version=2 ' ||
+    printf '%s\n' "$info" | grep -q -e '^Info.plist=not bound$' -e 'linker-signed'; then
+    echo "build: $1 is not sealed ad hoc as $bundle_id:" >&2
+    echo "$info" >&2
+    exit 1
+  fi
 }
 
 sha256() {
@@ -124,8 +144,16 @@ for target in $targets; do
         exit 1
       fi
       shipped=$exe
-      rm -f "$out/Combine-$version-$target.app.zip"
-      /usr/bin/ditto -c -k --keepParent "$app" "$out/Combine-$version-$target.app.zip"
+      check_adhoc "$app"
+      zip="$out/Combine-$version-$target.app.zip"
+      rm -f "$zip"
+      /usr/bin/ditto -c -k --keepParent "$app" "$zip"
+      # The signature must survive the zip: check the copy a user unpacks.
+      unpacked="$out/.stage/app-$target"
+      rm -rf "$unpacked"
+      mkdir -p "$unpacked"
+      /usr/bin/ditto -x -k "$zip" "$unpacked"
+      check_adhoc "$unpacked/Combine.app"
       ;;
     *-linux-*)
       (cd app/src-tauri && ../web/node_modules/.bin/tauri build --target "$target" --bundles deb,appimage </dev/null)
