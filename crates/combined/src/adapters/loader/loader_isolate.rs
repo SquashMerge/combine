@@ -1381,6 +1381,8 @@ mod tests {
     use super::super::serial;
     use super::super::LOADER_MEMORY_LIMIT;
     use super::*;
+    use crate::core::KindRegistry;
+    use crate::model::KindId;
     use crate::ports::{LoaderFailure, NoCliSources, RecordRefusal, RecordSchema};
 
     const GOOD: &str = "export default async function load(ctx) { return []; }";
@@ -2060,6 +2062,100 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
             assert_eq!(actual, expected, "{path:?}");
         }
+    }
+
+    #[test]
+    fn k4_compiled_starter_kinds_bind_shared_fixtures() {
+        #[derive(Deserialize)]
+        struct Corpus {
+            inputs: Json,
+            cases: Vec<Case>,
+        }
+
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            kind: String,
+            records: Vec<Json>,
+            expected: Json,
+            page: Option<Json>,
+            #[serde(default)]
+            view_only: bool,
+        }
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/web/test/fixtures/starter-kinds.json");
+        let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+        let corpus: Corpus =
+            serde_json::from_str(&text).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+        assert_eq!(
+            corpus.inputs,
+            json!({"now_ms": 1_767_326_400_000_u64, "zone": 0})
+        );
+        let ids = BTreeSet::from([
+            "combine/checks",
+            "combine/diff",
+            "combine/issue-detail",
+            "combine/issue-list",
+            "combine/pr-detail",
+            "combine/pr-list",
+        ]);
+        let kinds = KindRegistry::with_built_ins().expect("the shipped kinds load");
+        let checker = QuickJsViewCheck::new(LOADER_MEMORY_LIMIT);
+        let inputs = corpus.inputs.to_string();
+        let mut names = BTreeSet::new();
+        let mut admitted = BTreeSet::new();
+        let mut empty = BTreeSet::new();
+        let mut nonempty_view_only = Vec::new();
+        for case in &corpus.cases {
+            let name = case.name.as_str();
+            let kind_id = case.kind.as_str();
+            assert!(names.insert(name), "repeated fixture name: {name}");
+            if case.view_only {
+                assert!(
+                    case.page.is_none(),
+                    "{name}: View-only fixtures have no page"
+                );
+                if case.records.is_empty() {
+                    assert_eq!(case.expected["node"], "empty", "{name}");
+                    assert!(empty.insert(kind_id), "repeated empty case for {kind_id}");
+                } else {
+                    nonempty_view_only.push((name, kind_id));
+                }
+            } else {
+                assert!(!case.records.is_empty(), "{name}: no records to admit");
+                admitted.insert(kind_id);
+            }
+
+            let id = KindId::parse(kind_id).unwrap_or_else(|| panic!("{name}: invalid {kind_id}"));
+            let kind = kinds
+                .resolve(&id)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let view = kind
+                .view()
+                .unwrap_or_else(|| panic!("{name}: no compiled View"))
+                .to_string();
+            let records = serde_json::to_string(&case.records).unwrap();
+            let actual = checker
+                .with_context(view_deadline(), Arc::default(), |ctx, binder| {
+                    let bind: Function = binder.get("bindView")?;
+                    let reply = bind.call((
+                        ctx.json_parse(view.as_str())?,
+                        ctx.json_parse(records.as_str())?,
+                        ctx.json_parse(inputs.as_str())?,
+                    ))?;
+                    json_result(ctx, reply)
+                })
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(actual, json!({"ok": true, "tree": case.expected}), "{name}");
+        }
+        assert_eq!(admitted, ids);
+        assert_eq!(empty, ids);
+        assert_eq!(
+            nonempty_view_only,
+            [("issue-list-missing-updated-at", "combine/issue-list")]
+        );
+        assert_eq!(names.len(), 14);
     }
 
     #[test]
