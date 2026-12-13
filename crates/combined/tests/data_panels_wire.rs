@@ -2351,11 +2351,26 @@ fn v2_shared_kind_fallback(value_derived: bool) {
 
     const OWNER: &str = r#"{"version":1,"name":"shapes","release":"1.0.0","kinds":["dot"],
         "panels":{"own":{"title":"Own","kind":"shapes@1/dot","loader":"l.js"}}}"#;
-    const CONSUMER: &str = r#"{"version":1,"name":"drawing","release":"1.0.0","panels":{
+    const CONSUMER: &str = r#"{"version":1,"name":"drawing","release":"1.0.0","kinds":["retained-note"],"panels":{
         "fill":{"title":"Fill","kind":"shapes@1/dot","loader":"l.js","params":{
             "type":"object","additionalProperties":false,"required":["project"],"properties":{
                 "project":{"type":"string","x-combine-setting":"jira.project"}}}},
-        "follow":{"title":"Follow","kind":"combine@1/placeholder-notes","reads":["shapes@1/dot"],"loader":"follow.js"}}}"#;
+        "follow":{"title":"Follow","kind":"drawing@1/retained-note","reads":["shapes@1/dot"],"loader":"follow.js"}}}"#;
+    const RETAINED_NOTE: &str = r#"{
+        "version": 1, "title": "Retained note",
+        "record": {
+            "type": "object",
+            "properties": {
+                "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "text": { "type": "string", "maxLength": 4096 }
+            },
+            "required": ["key", "text"],
+            "additionalProperties": false
+        },
+        "selection": { "reads": "selected_issue" },
+        "paging": { "mode": "append", "key": "/key" },
+        "view": {}
+    }"#;
     const WHY: &str = "the kind shapes/dot: the view at /node names no node the view language has";
     let config = ShortTempDir::new();
     let good = DOTS.replace(
@@ -2382,11 +2397,12 @@ fn v2_shared_kind_fallback(value_derived: bool) {
         "drawing",
         &[
             ("plugin.json", CONSUMER),
+            ("kinds/retained-note.json", RETAINED_NOTE),
             ("l.js", plugin_support::LOADER),
             (
                 "follow.js",
                 r#"export default (ctx) => ({
-                    type: "combine/placeholder-notes@1",
+                    type: "drawing/retained-note@1",
                     records: [{key:"selection",text:String(ctx.state.dot)}],
                     page: {next_cursor:null,truncated:false},
                 });"#,
@@ -2546,9 +2562,20 @@ fn v2_shared_kind_fallback(value_derived: bool) {
     let prior_fill = panel_result_on(&rig.space, &mut client, 23, "fill", last).unwrap();
     let last_follow = announcement(entry(&completed, "follow")).unwrap().result_id;
     let previous = panel_result_on(&rig.space, &mut client, 25, "follow", last_follow).unwrap();
+    let note = combined::core::parse_kind(
+        combined::model::KindId::parse("drawing/retained-note").unwrap(),
+        1,
+        RETAINED_NOTE.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(previous.kind_hash.as_deref(), Some(note.kind_hash()));
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(previous.result.as_str()).unwrap()["records"],
-        json!([{"key":"selection","text":"42"}])
+        serde_json::from_str::<serde_json::Value>(previous.result.as_str()).unwrap(),
+        json!({
+            "type": "drawing/retained-note@1",
+            "records": [{"key": "selection", "text": "42"}],
+            "page": {"next_cursor": null, "truncated": false},
+        })
     );
 
     set_project(&broken);
@@ -2704,6 +2731,280 @@ fn v2_shared_kind_fallback(value_derived: bool) {
         panic!("withdrawal must not change the existing selection rules");
     };
     assert_eq!(value.as_str(), "42");
+}
+
+struct ScheduledLoaderCalls {
+    engine: Arc<dyn LoaderEngine>,
+    calls: Mutex<Vec<(SpaceId, String)>>,
+}
+
+#[async_trait::async_trait]
+impl LoaderEngine for ScheduledLoaderCalls {
+    async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        self.engine.run(request).await
+    }
+
+    async fn run_scheduled(
+        &self,
+        space: SpaceId,
+        request: ScheduledLoaderRequest,
+        fence: RunFence,
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((space.clone(), request.loader.source.clone()));
+        self.engine.run_scheduled(space, request, fence).await
+    }
+
+    async fn run_lines(
+        &self,
+        request: LoaderRequest,
+        lines: String,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.engine.run_lines(request, lines).await
+    }
+}
+
+#[test]
+fn k4_stored_panels_keep_missing_fill_and_follow() {
+    use combine_protocol::{SelectionReason, SelectionSetOutcome};
+    use combined::core::{KindRegistry, ProblemCode};
+    use combined::model::KindId;
+    use combined::testing::FakeWallClock;
+    use combined::wiring::loader::build;
+    use serde_json::Value;
+
+    const PLUGIN: &str = r#"{"version":1,"name":"tickets","release":"1.0.0","panels":{
+        "old-issues":{"title":"Old issues","kind":"combine@1/placeholder-issues","loader":"old-issues.js"},
+        "old-notes":{"title":"Old notes","kind":"combine@1/placeholder-notes","loader":"old-notes.js"},
+        "old-follow":{"title":"Old follow","kind":"combine@1/issue-detail","reads":["combine@1/placeholder-issues"],"loader":"old-follow.js"},
+        "live-issues":{"title":"Live issues","kind":"combine@1/issue-list","loader":"live-issues.js"}
+    }}"#;
+    const RETIRED: [(&str, &str, &str); 3] = [
+        ("old-issues", "fills", "placeholder-issues"),
+        ("old-notes", "fills", "placeholder-notes"),
+        ("old-follow", "follows", "placeholder-issues"),
+    ];
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../app/web/test/fixtures/starter-kinds.json"
+    ))
+    .unwrap();
+    let issue_list = fixtures["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "issue-list-admitted")
+        .unwrap();
+    assert_eq!(issue_list["kind"], "combine/issue-list");
+    let envelope = json!({
+        "type": "combine/issue@1",
+        "records": issue_list["records"],
+        "page": issue_list["page"],
+    });
+    let live_source = format!("export default () => ({envelope});");
+    let old_follow_source = format!(
+        r#"export default ctx => {{
+            const issue = {};
+            issue.ref = ctx.state.selected_issue;
+            return {{type:"combine/issue_detail@1",records:[{{issue,body_markdown:"",comments:[]}}]}};
+        }};"#,
+        issue_list["records"][0]
+    );
+    let config = ShortTempDir::new();
+    install_fixture(
+        config.path(),
+        &TrustFile::empty(),
+        "tickets",
+        &[
+            ("plugin.json", PLUGIN),
+            ("old-issues.js", "export default () => [];"),
+            (
+                "old-notes.js",
+                r#"export default () => [{key:"note",text:"Old note"}];"#,
+            ),
+            ("old-follow.js", &old_follow_source),
+            ("live-issues.js", &live_source),
+        ],
+    );
+    let trust = FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), build_view_check());
+    let now = fixtures["inputs"]["now_ms"].as_u64().unwrap();
+    let loader = Arc::new(ScheduledLoaderCalls {
+        engine: build(Default::default(), Arc::new(FakeWallClock::new(now))),
+        calls: Mutex::new(Vec::new()),
+    });
+    let mut rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust),
+        loader_engine: Some(loader.clone()),
+        ..Default::default()
+    });
+    rig.wall.set(now);
+    let saved = ["old-issues", "old-notes", "old-follow", "live-issues"].map(|id| {
+        let path = plugin_support::panel_path(id);
+        let bytes = plugin_support::panel_json(&format!("tickets@1/{id}")).into_bytes();
+        rig.store.write_quiet(&rig.space, &path, bytes);
+        let bytes = rig.store.bytes(&rig.space, &path).unwrap();
+        let writes = rig.store.write_count(&rig.space, &path);
+        (path, bytes, writes)
+    });
+    rig.restart();
+    rig.spawn_terminal();
+    rig.wait_listed(std::path::Path::new(&rig.space.0));
+    let mut client = rig.client();
+
+    let kinds = KindRegistry::with_built_ins().unwrap();
+    let kind = kinds
+        .resolve(&KindId::parse("combine/issue-list").unwrap())
+        .unwrap();
+    let detail = kinds
+        .resolve(&KindId::parse("combine/issue-detail").unwrap())
+        .unwrap();
+    assert_eq!(detail.selection().unwrap().reads(), Some("selected_issue"));
+    let detail_fill = combine_protocol::PanelKind {
+        id: detail.id().to_string(),
+        hash: detail.kind_hash().to_owned(),
+    };
+    let settled = |panels: &combine_protocol::Panels| {
+        panels.space == rig.space.0
+            && panels.error.is_none()
+            && panels.panels.len() == saved.len()
+            && panels
+                .panels
+                .iter()
+                .all(|p| p.state != PanelState::Validating)
+    };
+    let assert_retired = |panels: &combine_protocol::Panels| {
+        assert!(settled(panels), "{panels:?}");
+        for (id, verb, old_kind) in RETIRED {
+            let panel = entry(panels, id);
+            assert_eq!(panel.state, PanelState::Failed, "{id}");
+            let error = panel.error.as_ref().unwrap();
+            assert_eq!(error.code, "kind_missing", "{id}");
+            assert_eq!(
+                error.message,
+                format!("This panel {verb} combine@1/{old_kind}, which isn't installed on this host: Combine has no built-in kind combine/{old_kind}"),
+                "{id}"
+            );
+            let plugin = panel.plugin.as_ref().unwrap();
+            assert_eq!(plugin.reference, format!("tickets@1/{id}"));
+            assert_eq!(
+                plugin.kind.as_ref(),
+                (id == "old-follow").then_some(&detail_fill),
+                "{id}"
+            );
+            assert!(
+                plugin.manifest_hash.is_none(),
+                "{id} has an execution manifest"
+            );
+            assert!(plugin.announcement.is_none(), "{id} has a result");
+            assert!(
+                !plugin.selection_empty,
+                "{id} fell back to a selection reader"
+            );
+        }
+    };
+    let (_, first) = panel_support::watch_panels(&mut client, &rig.space, 1);
+    let first = if settled(&first) {
+        first
+    } else {
+        panels_when(&client, settled)
+    };
+    assert_retired(&first);
+    assert_eq!(entry(&first, "live-issues").state, PanelState::Untrusted);
+
+    let manifest = ask_manifest(&mut client, &rig.space, "live-issues", 2);
+    assert!(!manifest.approved);
+    client.send(&ClientMessage::ApprovePanel(ApprovePanel {
+        request: RequestId(3),
+        space: rig.space.0.clone(),
+        panel: "live-issues".into(),
+        manifest_hash: manifest.manifest_hash.clone(),
+    }));
+    let mut approved = false;
+    let mut draw = None;
+    message_until(&client, |message| {
+        match message {
+            DaemonMessage::PanelApproved(reply) if reply.request == RequestId(3) => {
+                assert_eq!(reply.space, rig.space.0);
+                assert_eq!(reply.panel, "live-issues");
+                assert_eq!(reply.manifest_hash, manifest.manifest_hash);
+                approved = true;
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(3)) => {
+                panic!("{error:?}")
+            }
+            DaemonMessage::Panels(panels) if settled(panels) => {
+                assert_retired(panels);
+                let live = entry(panels, "live-issues");
+                assert_ne!(live.state, PanelState::Failed, "{:?}", live.error);
+                draw = live.plugin.as_ref().unwrap().announcement.clone();
+            }
+            _ => {}
+        }
+        approved && draw.is_some()
+    });
+    let draw = draw.unwrap();
+    assert_eq!(draw.mark, ResultMark::Current);
+    let result =
+        panel_result_on(&rig.space, &mut client, 4, "live-issues", draw.result_id).unwrap();
+    assert_eq!(result.kind_hash.as_deref(), Some(kind.kind_hash()));
+    let published: Value = serde_json::from_str(result.result.as_str()).unwrap();
+    assert_eq!(published, envelope);
+    client.send(&ClientMessage::GetKind(GetKind {
+        request: RequestId(5),
+        hash: result.kind_hash.unwrap().into(),
+    }));
+    let DaemonMessage::Kind(reply) = message_until(&client, |message| match message {
+        DaemonMessage::Kind(reply) => reply.request == RequestId(5),
+        DaemonMessage::Error(error) if error.request == Some(RequestId(5)) => panic!("{error:?}"),
+        _ => false,
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(reply.hash, kind.kind_hash());
+    assert_eq!(reply.definition.as_str(), kind.raw_definition().as_str());
+    let only_live_dispatch = [(rig.space.clone(), live_source)];
+    assert_eq!(*loader.calls.lock().unwrap(), only_live_dispatch);
+
+    // The live setter supplies a value the detail kind would read by default, but the
+    // explicit missing read must still win.
+    let selected = published.pointer("/records/0/ref").unwrap();
+    let outcome = set_selection(
+        &rig.space,
+        &mut client,
+        6,
+        "selected_issue",
+        selected.clone(),
+        SelectionReason::Gesture,
+        None,
+    );
+    let SelectionSetOutcome::Applied { value } = outcome else {
+        panic!("the published issue Ref must be selectable: {outcome:?}");
+    };
+    assert_eq!(
+        &serde_json::from_str::<Value>(value.as_str()).unwrap(),
+        selected
+    );
+    let (_, after_gesture) = panel_support::rewatch_panels(&mut client, &rig.space, 7);
+    assert_retired(&after_gesture);
+
+    let statuses = rig.panels.plugin_panels(&rig.space).unwrap();
+    for (id, _, _) in RETIRED {
+        let status = statuses.iter().find(|p| p.panel == id).unwrap();
+        assert_eq!(
+            status.problem.as_ref().unwrap().code,
+            ProblemCode::KindMissing,
+            "{id}"
+        );
+        let run = status.run.as_ref().unwrap();
+        assert!(!run.running && !run.queued && !run.deferred, "{status:?}");
+        assert!(run.last.is_none() && run.last_good.is_none(), "{status:?}");
+    }
+    assert_eq!(*loader.calls.lock().unwrap(), only_live_dispatch);
+    for (path, bytes, writes) in saved {
+        assert_eq!(rig.store.bytes(&rig.space, &path), Some(bytes), "{path}");
+        assert_eq!(rig.store.write_count(&rig.space, &path), writes, "{path}");
+    }
 }
 
 type ApprovalHold = (mpsc::Sender<()>, mpsc::Receiver<()>);

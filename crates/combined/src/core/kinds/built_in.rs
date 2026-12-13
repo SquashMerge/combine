@@ -10,12 +10,13 @@ use crate::model::KindId;
 pub const BUILT_IN_KIND_MAJOR: u32 = 1;
 
 /// Each built-in kind's file name, without `.json`, and its text.
-pub const BUILT_IN_KINDS: [(&str, &str); 2] = [
-    (
-        "placeholder-issues",
-        include_str!("placeholder-issues.json"),
-    ),
-    ("placeholder-notes", include_str!("placeholder-notes.json")),
+pub const BUILT_IN_KINDS: [(&str, &str); 6] = [
+    ("checks", include_str!("checks.json")),
+    ("diff", include_str!("diff.json")),
+    ("issue-detail", include_str!("issue-detail.json")),
+    ("issue-list", include_str!("issue-list.json")),
+    ("pr-detail", include_str!("pr-detail.json")),
+    ("pr-list", include_str!("pr-list.json")),
 ];
 
 static BUILT_IN: OnceLock<Result<Vec<Arc<Kind>>, KindError>> = OnceLock::new();

@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "title": "Pull requests",
+  "record": "combine/pull_request@1",
+  "selection": {
+    "sets": "selected_pr",
+    "value": "/ref",
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend", "site", "scope", "id"],
+      "properties": {
+        "backend": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[a-z0-9][a-z0-9_.-]*$" },
+        "site": { "type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$" },
+        "scope": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    }
+  },
+  "paging": { "mode": "snapshot", "key": "/ref" },
+  "view": {
+    "node": "table",
+    "paging": "button",
+    "columns": [
+      { "label": "ID", "cell": { "node": "text", "value": "/ref/id" }, "sort": "/ref/id" },
+      { "label": "Title", "cell": { "node": "text", "value": "/title" }, "sort": "/title" },
+      { "label": "State", "cell": { "node": "text", "value": "/state" }, "sort": "/state" },
+      { "label": "Author", "cell": { "node": "text", "value": "/author" }, "sort": "/author" },
+      {
+        "label": "Checks",
+        "cell": { "node": "text", "value": "/checks/state" },
+        "sort": "/checks/state"
+      },
+      {
+        "label": "Review",
+        "cell": { "node": "text", "value": "/review/state" },
+        "sort": "/review/state"
+      },
+      {
+        "label": "Updated",
+        "cell": { "node": "time", "value": "/updated_at", "format": "datetime" },
+        "sort": "/updated_at"
+      }
+    ],
+    "on": { "click": [{ "type": "select", "value": "/ref" }] },
+    "empty": { "node": "empty", "text": "No pull requests." }
+  }
+}

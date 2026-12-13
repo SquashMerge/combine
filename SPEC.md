@@ -1,10 +1,16 @@
-# Combine — Spec (rev 117)
+# Combine — Spec (rev 119)
 
-Updated 2026-12-12
+Updated 2026-12-13
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 117 (#234: the first-party starter kinds):**
+
+- **Starter kinds.** Six major-1 JSON definitions replace the two K1 placeholders. They use the registry record types and existing View, selection and paging contracts. The wire protocol stays at 20, unchanged.
+- **Stored panels.** A fill or explicit read of a retired kind reports the existing `kind_missing`. There is no alias, migration or rewrite.
+- **Conformance.** The six definitions go through the K1 parser and the real V2 startup View check. Vitest and Cargo check the shipped Views against the same bound-tree fixtures, including the V6 `diff` node (Starter kinds).
 
 **Changes from rev 116 (#218: the binder and View check in the isolate):**
 
@@ -2218,10 +2224,10 @@ Starting values (M3-L1), revisited after real use.
 
 **Panel kinds**
 
-A panel kind is a data contract that several services can fill. The kind fixes the record schema, the selection a row sets, and how the client draws it. The service only decides where the data comes from. An issue list from GitHub, Jira or Linear is the same `issue-list` panel, with the same columns, keyboard handling and click-through, fed by a different plugin's loader.
+A panel kind is a data contract that several services can fill. The kind fixes the record schema, the selection a row sets, and how the client draws it. The service only decides where the data comes from. An issue list from GitHub, Jira or Linear is the same `issue-list` panel, with the same columns, keyboard handling and selection, fed by a different plugin's loader.
 
 **Kinds are data, not code.**
-- Built-in `combine/` kinds are JSON data compiled into the daemon (K1 #215, K4 #234), at `crates/combined/src/core/kinds/<kind>.json`, listed by file name in `BUILT_IN_KINDS` (`crates/combined/src/core/kinds/built_in.rs`); K1 ships placeholders, and K4's starter kinds replace them. A plugin declares its kinds as `kinds/<kind>.json` files inside the plugin (K2 #216). There is no host kind library and no `<daemon config>/kinds/`, and the daemon watches none.
+- Built-in `combine/` kinds are JSON data compiled into the daemon (K1 #215, K4 #234), at `crates/combined/src/core/kinds/<kind>.json`, listed by file name in `BUILT_IN_KINDS` (`crates/combined/src/core/kinds/built_in.rs`). K1 shipped two placeholders; K4 replaces them with the six starter kinds below. A plugin declares its kinds as `kinds/<kind>.json` files inside the plugin (K2 #216). There is no host kind library and no `<daemon config>/kinds/`, and the daemon watches none.
 - A kind file is `{ "version": 1, "title", "description"?, "record", "selection"?, "paging"?, "view" }`, at most 65,536 bytes and 32 levels, and a repeated key is refused. A member outside this shape, or outside `selection`'s or `paging`'s, is refused; `selection.value` and `paging.key` are JSON pointers (RFC 6901). It holds:
   - `version`;
   - `title` and an optional `description`;
@@ -2324,18 +2330,23 @@ A panel kind is a data contract that several services can fill. The kind fixes t
   - Any edit to a plugin kind, its view included, is a reinstall: a new plugin hash, so that plugin's own panels need approval again. A built-in kind changes only with a daemon release.
   - The manifest of a panel that fills a kind holds the kind's contract (`record`, `selection` and `paging`) and the keys its panel type follows, not its view, so a contract change suspends that panel until re-approved, in any plugin (Security model).
 
-**Starter kinds** (built in, compiled into the daemon; K4 #234, replacing K1 #215's placeholders):
+**Starter kinds** (K4 #234). The daemon compiles in these six version 1 definitions; a panel type refers to them as `combine@1/<kind>`. They add no registry types, View primitives or wire changes.
 
-| Kind | Record | View | Selection |
-| --- | --- | --- | --- |
-| `combine/issue-list` | `combine/issue@1` | Table: ID, title, state, assignees, updated; paged (snapshot, `/ref`) | Sets `selected_issue` = `/ref` |
-| `combine/issue-detail` | `combine/issue_detail@1` | Fields, body as Markdown, comments (marked partial when `comments_total` is larger), links | Reads `selected_issue` |
-| `combine/pr-list` | `combine/pull_request@1` | Table; paged (snapshot, `/ref`) | Sets `selected_pr` = `/ref` |
-| `combine/pr-detail` | `combine/pull_request_detail@1` | Fields, body, comments, links | Reads `selected_pr` |
-| `combine/checks` | `combine/check@1` | Table | Reads `selected_pr` |
-| `combine/diff` | `combine/diff@1` | Diff, one section per file; paged (append, `/path`) | Reads `selected_pr` |
+| Kind | Record | View | Selection | Paging |
+| --- | --- | --- | --- | --- |
+| `combine/issue-list` | `combine/issue@1` | Table: ID, Title, State, Assignees, Updated | Sets `selected_issue` from `/ref` | Snapshot, `/ref` |
+| `combine/issue-detail` | `combine/issue_detail@1` | Issue fields, Markdown body, comments with coverage, detail and record links | Reads `selected_issue` | None |
+| `combine/pr-list` | `combine/pull_request@1` | Table: ID, Title, State, Author, Checks, Review, Updated | Sets `selected_pr` from `/ref` | Snapshot, `/ref` |
+| `combine/pr-detail` | `combine/pull_request_detail@1` | Pull request fields, Markdown body, comments, detail and record links | Reads `selected_pr` | None |
+| `combine/checks` | `combine/check@1` | Table: Name, State, Subject, Finished | Reads `selected_pr` | None |
+| `combine/diff` | `combine/diff@1` | One V6 `diff` per file, in a section headed by its path | Reads `selected_pr` | Append, `/path` |
 
-The two list kinds' `selection.schema` is the record type registry's `Ref` schema, the one `combine/issue@1` and `combine/pull_request@1` give `ref`, so `selected_issue` and `selected_pr` hold a `Ref`, or `null` when cleared. A kind's read in the Selection column is the default key for a panel type that declares no `reads` of its own (Selection contract).
+- **Selection and paging.** Clicking a row or pressing Enter on it in either list table selects the whole `/ref` object. Each setter's `selection.schema` matches its record type's registry `Ref` schema. A read in the table is a default: explicit panel type `reads` replace it, and `refresh.on_event` suppresses it (Selection contract). Both list tables and the diff list use Load more. A diff's per-file `truncated` marker is independent of the result page's `truncated` flag.
+- **Comment coverage.** Issue detail labels the badge "Comment coverage". Its binding `{/comments_total:number|All comments shown}` shows the source total in a warning badge when present and "All comments shown" in a neutral badge otherwise. The accompanying text is "A number means partial and gives the source total." R1 requires a present total to exceed the returned count; the View does not count or compare comments. Pull request detail shows the comments without this badge.
+- **Links in the two details.** The primary `/issue/url` and `/pull_request/url` are clickable. "Detail links" and "Record links" show the outer and embedded `links` arrays separately. URL-only, `Ref`-only and combined entries are inert literal text, not Markdown or actions. They show the label, relation, URL, type, four scalar `Ref` components and state as available, with missing fields blank. Clickable related links and `Ref` navigation are tracked in [#347](https://github.com/SquashMerge/combine/issues/347); neither is part of K4.
+- **Missing issue time.** The issue-list View shows a blank Updated cell for a missing `/updated_at`. Sorting by Updated in either direction puts missing times last, in their original load order. Until J1 #239 this is View-only: the registry still requires `updated_at` on an issue row and on the issue embedded in an issue detail. The authored table compares the present timestamp strings, not their chronological order across arbitrary offsets.
+- **Retired placeholders.** K1 #215 shipped `combine/placeholder-issues` and `combine/placeholder-notes`. A stored panel whose type fills either retired name or explicitly follows one reports `kind_missing`, naming the old `combine@1/…` reference with "fills" or "follows". The panel's loader doesn't run. An unresolved read keeps an otherwise valid fill's identity and does not fall back to the fill's default read. There is no alias or rewrite of saved files or references. The live authorized grey-draw rule still applies where there is a retained result (Kinds across plugins); a cold start does not restore one.
+- **Conformance.** The inventory test checks the parsed K1 contracts, and the startup test checks all six compiled Views with the real V2 checker before listening, with or without host trust. Vitest binds the source definitions and Cargo binds the compiled definitions through the daemon's shipped QuickJS binder. Both compare against the literal expected trees in `app/web/test/fixtures/starter-kinds.json`, including exact V6 patch text and the per-file truncation marker. The registry and paging check uses the same non-View-only cases with the compiled kinds' descriptors; the root-empty and missing-time fixtures prove binding, not result admission. A cold wire test checks both retired fills and an explicit retired read, then sets `selected_issue` with a `Ref` from an approved issue list's published result. The retired panels still do not run and their saved files are unchanged.
 
 **Issue records.** These are the normative shapes. The JSON Schema of `combine/issue@1`, `Ref` included, is compiled into the daemon's record type registry (see Loader output), and a kind names it as its `record`. The issue detail is the registry type `combine/issue_detail@1` (R1 #219), compiled in the same way; no kind file carries a registry type's schema.
 - `Ref { backend, site, scope, id }` is the identity of a record, made general from `IssueRef` and given a site:
@@ -2437,7 +2448,7 @@ A member's value is one of these:
   A template's text is its parts in order. A bound string is never read again as a template, an action or markup.
 - **Markdown is the view renderer's, not the binder's.** The binder gives every bound text as a literal string, a `markdown` node's `text` included: it parses no markup and runs no action. The view renderer (V3 #225) reads only a `markdown` node's `text` as Markdown, the source of the existing Markdown renderer with its sanitizing (Renderer contract); every other bound text is drawn as literal text. A bound URL or other action argument is text too, and stays subject to the host's gesture rule and `open_url`'s URL checks when it is dispatched (The action dispatcher).
 - **Formatters.** A value of a type a formatter doesn't take is a binder error.
-  - `time`: an RFC 3339 time (`T`, `t` or a space between date and time; a date that exists, hours `00` to `23`, minutes and seconds `00` to `59`; an optional fraction of one or more digits, cut to its first three, so to a whole millisecond without rounding (`.9999` is 999 ms); `Z`, `z` or `±hh:mm`, `hh` `00` to `23` and `mm` `00` to `59`) or epoch milliseconds (a number within ±8.64 × 10¹⁵, rounded down to a whole millisecond: `0.9` is `0` and `-0.5` is `-1`), shown in the zone as `YYYY-MM-DD HH:MM`; `time(date)` shows `YYYY-MM-DD`.
+  - `time`: an RFC 3339 time (`T`, `t` or a space between date and time; a date that exists, hours `00` to `23`, minutes and seconds `00` to `59`, and second `60` only where the record checks admit a leap second, at 23:59:60 UTC on the last day of a month (Loader output, "The schema subset"), taken, whatever its fraction, as the last millisecond of that minute, as the record checks order it, so it never rolls over to the next day and no relative age runs backwards; an optional fraction of one or more digits, cut to its first three, so to a whole millisecond without rounding (`.9999` is 999 ms); `Z`, `z` or `±hh:mm`, `hh` `00` to `23` and `mm` `00` to `59`) or epoch milliseconds (a number within ±8.64 × 10¹⁵, rounded down to a whole millisecond: `0.9` is `0` and `-0.5` is `-1`), shown in the zone as `YYYY-MM-DD HH:MM`; `time(date)` shows `YYYY-MM-DD`.
   - `relative`: the same values, as the records table's age text: `just now` under a minute, a future time included; `N min ago` under an hour; `N h ago` under 48 hours; else `N d ago`; N rounded down. The age is `now_ms` less the instant after its rounding, so at `now_ms` 60000 the number `0.9` is `1 min ago`.
   - `number`: a number, rounded half away from zero on its exact value (as ECMAScript's `toFixed`) to at most three decimals with trailing zeros dropped, its integer part grouped by `,` in threes (`1,234,567.891`); `number(N)`, N a digit from 0 to 6, shows exactly N decimals. A result whose digits are all zeros has no sign; a magnitude of 10²¹ or more is shown as `String(n)`.
   - `bytes`: a number, 0 or more: under 1,024 as a whole number of `B` (`512 B`), else with one decimal in `KiB`, `MiB`, `GiB`, `TiB`, `PiB` or `EiB`, a trailing `.0` dropped (`1.5 KiB`, `2 MiB`); a value that rounds to 1,024 of a unit is shown in the next (`1048575` is `1 MiB`).
@@ -2545,7 +2556,7 @@ Views stay outside the execution manifest, because these rules bound what any vi
 - A view can't set arbitrary colours or fonts.
 
 *Checking a view* (`validateView`, V1 #217)
-- **The empty view.** A view that is exactly `{}` is no view: the check passes it, the binder gives no tree, and the client draws the panel with its record type's default renderer. K1 #215's placeholder kinds ship it. Any other object without `node`, at the root or below, is an error.
+- **The empty view.** A view that is exactly `{}` is no view: the check passes it, the binder gives no tree, and the client draws the panel with its record type's default renderer. K1 #215's placeholder kinds used it before K4 replaced them. Any other object without `node`, at the root or below, is an error.
 - **Strict.** Nodes, members, triggers, key names, actions and formatters outside the sets above are errors. Names are looked up as own entries only, so `constructor` or `__proto__` is never a node, an action, a formatter or a tone.
 - **Errors.** The check returns every error it finds, each `{ "at": "view", "pointer": <an RFC 6901 pointer into the view>, "message" }`, shown as `the view at <pointer> <message>`, or `the view <message>` at the root. The daemon prefixes `the kind <id>: ` (V2 #218).
 
