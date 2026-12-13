@@ -1165,6 +1165,105 @@ fn distinct_clients_get_only_their_own_checked_detail_and_offers() {
     assert_eq!(reused.mark, ResultMark::Stale);
 }
 
+/// The `panels` pushes (no `request`) `client` gets until a message `until` picks arrives.
+fn pushes_until(client: &WireClient, until: impl Fn(&DaemonMessage) -> bool) -> usize {
+    let deadline = Instant::now() + WAIT;
+    let mut pushes = 0;
+    loop {
+        let message = client.recv_waiting(deadline.saturating_duration_since(Instant::now()));
+        if until(&message) {
+            return pushes;
+        }
+        if matches!(&message, DaemonMessage::Panels(panels) if panels.request.is_none()) {
+            pushes += 1;
+        }
+    }
+}
+
+#[test]
+fn a_settled_dependent_panel_pushes_panels_only_when_what_it_shows_changes() {
+    // #332: every selection turn pushed a space with a dependent panel its panels, changed or
+    // not, so a daemon whose passes kept re-dirtying the selection pushed them forever.
+    use combine_protocol::{PinPanel, SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    let mut world = World::selection();
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            801,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    let first = selection_offer(&world.space, &mut world.client, 802);
+    let settled = Instant::now() + WAIT;
+    while world.quiet_panels().is_some() {
+        assert!(
+            Instant::now() < settled,
+            "the settled panels kept being pushed"
+        );
+    }
+
+    // A refused pin runs a selection turn that changes nothing the client is shown.
+    for request in 803..806 {
+        let request = RequestId(request);
+        world.client.send(&ClientMessage::PinPanel(PinPanel {
+            request,
+            space: world.space.0.clone(),
+            panel: "detail".to_owned(),
+        }));
+        let pushes = pushes_until(&world.client, |message| match message {
+            DaemonMessage::Error(error) => error.request == Some(request),
+            DaemonMessage::PanelPinned(pinned) => pinned.request == request,
+            _ => false,
+        });
+        assert_eq!(pushes, 0, "an unchanged dependent panel was pushed again");
+    }
+    assert_eq!(world.quiet_panels(), None);
+
+    // A real change is still pushed: the result of a new pick.
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            806,
+            "selected_issue",
+            selection_ref("8"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(4));
+    world.finish(3, &log_result(2));
+    let DaemonMessage::Panels(pushed) = message_until(&world.client, |message| match message {
+        DaemonMessage::Panels(panels) => {
+            panels.request.is_none()
+                && entry(panels, "detail")
+                    .plugin
+                    .as_ref()
+                    .and_then(|plugin| plugin.announcement.as_ref())
+                    .is_some_and(|announced| announced.result_id != first.result_id)
+        }
+        _ => false,
+    }) else {
+        unreachable!()
+    };
+    let announced = entry(&pushed, "detail")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .clone()
+        .unwrap();
+    assert_eq!(announced.records, 2);
+}
+
 #[test]
 fn successful_layout_watches_activate_observed_transports_in_either_order() {
     use combine_protocol::{
@@ -1486,8 +1585,13 @@ fn a_checked_dependent_reply_waits_through_a_superseded_lock_read() {
     let detail = entry(&pending, "detail").plugin.as_ref().unwrap();
     assert!(!detail.selection_empty);
     assert!(detail.announcement.is_none());
+    // The rewrite changes nothing a client is shown, so no `panels` push says the daemon saw
+    // it (#332): it has once it has taken the change.
+    let taken = store.changes_taken("plugins.lock.json");
     world.write("plugins.lock.json", "{ \"version\":1,\"plugins\":{} }\n");
-    world.panels_until(|panels| panels.request.is_none());
+    assert!(daemon_support::wait_until(WAIT, || {
+        store.changes_taken("plugins.lock.json") > taken
+    }));
     let winning = store.stall(&world.space, "plugins.lock.json");
     first.release();
     assert!(daemon_support::wait_until(WAIT, || store.entered()));

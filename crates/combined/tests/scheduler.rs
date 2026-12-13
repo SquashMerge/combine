@@ -461,6 +461,49 @@ fn accepted_turns_fence_held_replies_before_release_even_when_input_recovers() {
 }
 
 #[test]
+fn a_selection_turn_that_changes_nothing_a_client_is_shown_marks_no_wire_change() {
+    // #332: every accepted turn marked a space with a dependent panel changed, so each pass
+    // that re-dirtied the selection pushed the same `panels` again.
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    s.rig.sched.connect_selection(A);
+    let space = s.load("/work/quiet", &[("prs", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(1)))]);
+    let run = s.only_run();
+    s.finish(&run, "[]");
+    assert!(s.result_id(&space, "detail", A).is_some());
+    assert_eq!(
+        s.rig.sched.take_wire_changes(),
+        std::slice::from_ref(&space)
+    );
+
+    for _ in 0..3 {
+        s.rig.sched.invalidate_selection(&space);
+        s.turn(&space, vec![]);
+        assert!(
+            s.rig.sched.take_wire_changes().is_empty(),
+            "a turn that changed nothing a client is shown pushed panels"
+        );
+    }
+
+    // A real change still pushes: a new pick marks the drawn result as running again, and the
+    // run's result is announced.
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(2)))]);
+    assert_eq!(
+        s.rig.sched.take_wire_changes(),
+        std::slice::from_ref(&space)
+    );
+    let run = s.only_run();
+    s.finish(&run, "[]");
+    assert_eq!(
+        s.rig.sched.take_wire_changes(),
+        std::slice::from_ref(&space)
+    );
+    s.turn(&space, vec![]);
+    assert!(s.rig.sched.take_wire_changes().is_empty());
+}
+
+#[test]
 fn s2_background_independent() {
     let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
     let space = s.load("/work/a", &[("list", "list"), ("listener", "listen")]);
