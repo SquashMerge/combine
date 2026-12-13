@@ -15,8 +15,8 @@ use combined::core::{
     RunDescriptor, RunOrder, RunOutcome, RunTicket, ScheduledPreparation, ScheduledResult,
     Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming,
     SelectionOperation, SelectionStore, TriggerEvent, UserApproval, ValidatedScheduledCompletion,
-    EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
-    SPEC_SPACE_RUNS,
+    APPROVAL_OVERLAY_MAX, EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX,
+    RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 use combined::model::{
     ContentHash, EventCursor, EventSource, Millis, Origin, PluginPanelFile, PluginRef, Provenance,
@@ -2008,6 +2008,142 @@ fn missing_kind_reader() -> (SelectionRig, SpaceId, HostTrustSnapshot, RunOrder,
         .current_client_result(&space, "detail", A, id)
         .is_ok());
     (s, space, repair, late, id)
+}
+
+#[test]
+fn v2_overlay_eviction_withdraws_the_shared_draw_while_its_kind_stays_missing() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let focus = install_focus_manifest(
+        &s.rig.trust,
+        &SELECTION_PLUGIN.replace(
+            r#""plain":{"#,
+            r#""fill":{"title":"Fill","kind":"catalog@1/tag","loader":"l.js"},"plain":{"#,
+        ),
+        LOADER,
+        DETAIL,
+    );
+    s.rig.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", CATALOG),
+            ("l.js", LOADER),
+            ("kinds/tag.json", TAG),
+        ],
+    );
+    let churn = s.rig.trust.install(Scope::Host, &[
+        ("plugin.json", r#"{"version":1,"name":"churn","release":"1.0.0","panels":{"log":{
+            "title":"Log","produces":"combine/log@1","loader":"l.js","params":{
+            "type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer"}}}}}}"#),
+        ("l.js", LOADER),
+    ]);
+    s.rig.sync_trust();
+    let space = s.load(
+        "/work/missing",
+        &[("selector", "prs"), ("detail", "external-detail")],
+    );
+    let elsewhere = s.rig.open("/work/churn");
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    s.listing(
+        &space,
+        &[
+            ("selector", EntryKind::Directory),
+            ("detail", EntryKind::Directory),
+            ("fill", EntryKind::Directory),
+        ],
+    );
+    s.read(&space, "fill", "fill");
+    s.rig.sched.set_panels(
+        &space,
+        s.panels.plugin_panels(&space),
+        Millis(s.rig.now),
+        s.rig.wall,
+    );
+    let revision = s.rig.status(&space, "fill").revision;
+    s.rig.sched.mark_agent_created(
+        &space,
+        "fill",
+        revision,
+        &focus,
+        Millis(s.rig.now),
+        s.rig.wall,
+    );
+    s.rig.step();
+    let shared = s.only_run();
+    assert_eq!(shared.panel, "fill");
+    assert!(s
+        .rig
+        .trust
+        .current()
+        .file
+        .approval(&shared.manifest_hash)
+        .is_none());
+    s.finish(&shared, "[]");
+    let id = s.rig.sched.last_good_id(&space, "fill").unwrap();
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let detail = s.only_run();
+    s.finish(&detail, "[]");
+    let follower = s.result_id(&space, "detail", A).unwrap();
+    s.rig.trust.uninstall(&Scope::Host, "catalog");
+    s.rig.sync_trust();
+    assert!(s.turn(&space, vec![]).is_empty());
+    let grey = &s.rig.sched.announcements(&space)["fill"];
+    let reason = grey.error.clone().unwrap();
+    assert_eq!(reason.0, "kind_missing");
+    assert_eq!(grey.result.as_ref().unwrap().result_id, id);
+    assert!(s.rig.sched.current_result(&space, "fill", id).is_ok());
+    s.rig.sched.take_wire_changes();
+
+    // Each create earns a different, newer, unpersisted approval in another space. Nothing
+    // replays the missing panel's inputs between the keep decision and the eviction.
+    for n in 1..=APPROVAL_OVERLAY_MAX {
+        s.rig.wall += 1;
+        s.rig
+            .panels(&elsewhere, &[("log", "churn@1/log", &[("n", json!(n))])]);
+        let revision = s.rig.status(&elsewhere, "log").revision;
+        s.rig.sched.mark_agent_created(
+            &elsewhere,
+            "log",
+            revision,
+            &churn,
+            Millis(s.rig.now),
+            s.rig.wall,
+        );
+        s.rig.step();
+        let run = s.only_run();
+        assert_eq!(run.space, elsewhere);
+        s.finish(&run, "[]");
+        s.rig.other.clear();
+        if n == APPROVAL_OVERLAY_MAX - 1 {
+            assert!(s.rig.sched.current_result(&space, "fill", id).is_ok());
+        }
+    }
+    let refused = &s.rig.sched.announcements(&space)["fill"];
+    assert_eq!(refused.error.as_ref(), Some(&reason));
+    assert!(
+        refused.result.is_none(),
+        "overlay eviction must withdraw the shared announcement"
+    );
+    assert_eq!(
+        s.rig.sched.current_result(&space, "fill", id),
+        Err(ResultRefusal::Gone)
+    );
+    assert!(s.rig.sched.take_wire_changes().contains(&space));
+    assert!(matches!(
+        s.rig.refresh(&space, "fill"),
+        Err(RefreshRefusal::PluginUnavailable(_))
+    ));
+    assert_eq!(s.result_id(&space, "detail", A), Some(follower));
+    assert!(s.turn(&space, vec![]).is_empty());
+    let turn = s
+        .selections
+        .scheduling_turn(&space, &s.panels, &mut s.rig.sched)
+        .unwrap();
+    assert_eq!(
+        turn.held_value(A, "picked_pr").unwrap().json(),
+        &picked_pr(123)
+    );
+    assert!(s.rig.runs.is_empty());
 }
 
 fn trust_without_values(file: &TrustFile, keep: impl Fn(&str) -> bool) -> TrustFile {
