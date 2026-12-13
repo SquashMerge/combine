@@ -4,9 +4,10 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, expect, it, vi } from 'vitest';
 import type { RenderOutcome } from '../../../src/model/render';
 import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
-import { errorText } from '../../../src/renderers/view/binder';
+import { bindView, errorText } from '../../../src/renderers/view/binder';
 import type { BoundNode, ViewError } from '../../../src/renderers/view/binder';
 import { useMarkdown } from '../../../src/renderers/view/markdown';
+import { validateBoundInputs } from '../../../src/renderers/view/validate';
 import { View } from '../../../src/renderers/view/View';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 
@@ -682,20 +683,86 @@ it('D6a: a fresh diff-only candidate is ready without asset requests', () => {
 
 const markdown = { node: 'markdown', value: '/source' };
 const failed = (message: string): RenderOutcome => ({ ok: false, error: { message, line: 2, column: 4 } });
+const MARKDOWN_TOO_LARGE = 'Markdown: The source is larger than 204,800 bytes.';
 
-it('reports a real oversized Markdown input outside the mounted list window at its bound-tree pointer', async () => {
+function boundInputError(view: unknown, records: readonly unknown[]) {
+  const bound = bindView(view, records, { now_ms: 0, zone: 0 });
+  if (!bound.ok) throw new Error(bound.errors.map(errorText).join('\n'));
+  return validateBoundInputs(bound.tree);
+}
+
+it('prepares an exact {} without a bound tree or Markdown assets', () => {
+  const view = {};
+  const records: unknown[] = [];
+  expect(bindView(view, records, { now_ms: 0, zone: 0 })).toEqual({ ok: true, tree: null });
+  expect(boundInputError(view, records)).toBeNull();
+  const ready = vi.fn();
+  const { container } = render(
+    <View view={view} records={records} nowMs={0} zone={0} preparing onReadiness={ready} />,
+  );
+  expect(ready.mock.calls).toEqual([[{ status: 'ready', empty: true, hasTable: false }]]);
+  expect(container.childElementCount).toBe(0);
+  expect(renderSource).not.toHaveBeenCalled();
+});
+
+// The suffix adds 12 UTF-8 bytes, including three for each unpaired surrogate.
+const unicodeAtCap = '😀'.repeat((204_800 - 12) / 4) + 'é界\udc00x\ud800';
+
+it.each([
+  ['empty Markdown', '', 0],
+  ['ASCII at the cap', 'x'.repeat(204_800), 204_800],
+  ['ASCII one byte over', 'x'.repeat(204_801), 204_801],
+  ['Unicode at the cap', unicodeAtCap, 204_800],
+  ['Unicode one byte over', unicodeAtCap + 'x', 204_801],
+])('agrees with real Markdown preparation on %s', async (_name, source, bytes) => {
+  expect(new TextEncoder().encode(source).byteLength).toBe(bytes);
+  const diagnostic = bytes > 204_800 ? { pointer: '/text', message: MARKDOWN_TOO_LARGE } : null;
+  const records = [{ source }];
+  expect(boundInputError(markdown, records)).toEqual(diagnostic);
+
+  const ready = vi.fn();
+  const { container } = render(
+    <View view={markdown} records={records} nowMs={0} zone={0} preparing onReadiness={ready} />,
+  );
+  expect(ready.mock.calls).toEqual([[{ status: 'pending' }]]);
+  await waitFor(() => expect(ready.mock.lastCall).toEqual([
+    diagnostic === null ? { status: 'ready', empty: false, hasTable: false }
+      : { status: 'failed', step: 3, errors: [diagnostic] },
+  ]));
+  expect(renderSource).toHaveBeenCalledExactlyOnceWith('markdown', source);
+  expect(container.childElementCount).toBe(0);
+});
+
+it('agrees on the first oversized Markdown input outside the mounted list window', async () => {
   const view = { node: 'stack', children: [
     { node: 'text', value: 'Other content' },
-    { node: 'list', items: '/items', item: markdown },
+    { node: 'section', title: 'Items', children: [
+      { node: 'row', children: [{ node: 'list', items: '/source~1items~0', item: markdown }] },
+    ] },
+    markdown,
   ] };
-  const items = Array.from({ length: 41 }, (_, index) => ({ source: index === 40 ? 'x'.repeat(204_801) : 'small' }));
-  render(show(view, [{ items }]));
+  const oversized = '界'.repeat(68_267);
+  const items = Array.from({ length: 42 }, (_, index) => ({ source: index >= 40 ? oversized : 'small' }));
+  const records = [{ 'source/items~': items, source: oversized }];
+  const diagnostic = {
+    pointer: '/children/1/children/0/children/0/items/40/item/text',
+    message: MARKDOWN_TOO_LARGE,
+  };
+  expect(boundInputError(view, records)).toEqual(diagnostic);
+  render(show(view, records));
   expect(screen.getAllByRole('listitem')).toHaveLength(40);
   const alert = await screen.findByRole('alert');
-  expect(alert.textContent).toBe('Step 3/children/1/items/40/item/text: Markdown: The source is larger than 204,800 bytes.');
+  expect(alert.textContent).toBe(`Step 3${diagnostic.pointer}: ${diagnostic.message}`);
   expect(screen.queryByText('Other content')).toBeNull();
   expect(screen.queryByText('small')).toBeNull();
   expect(screen.queryByText('Default renderer')).toBeNull();
+});
+
+it('reports a later binding error before preparing an earlier oversized Markdown input', () => {
+  const view = { node: 'stack', children: [markdown, { node: 'text', value: '/object' }] };
+  render(show(view, [{ source: 'x'.repeat(204_801), object: {} }]));
+  expectStep2([{ at: 'result', pointer: '/0/object', message: 'must be a string, number, boolean or null' }]);
+  expect(renderSource).not.toHaveBeenCalled();
 });
 
 it('waits for the whole Markdown batch and reports its first failure in tree order', async () => {

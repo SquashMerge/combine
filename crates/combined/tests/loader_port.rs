@@ -1,9 +1,12 @@
 //! The loader engine port: its run error codes, the trace and its caps (SPEC.md, Loader
 //! output).
 
+use async_trait::async_trait;
+use combined::model::SpaceId;
 use combined::ports::{
-    LoaderEngine, RunErrorCode, Trace, TraceEntry, TraceKind, TraceOutcome, TRACE_MAX_BYTES,
-    TRACE_MAX_ENTRIES,
+    LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, LoaderView, McpAccess,
+    RunErrorCode, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome, Trace, TraceEntry,
+    TraceKind, TraceOutcome, TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
 };
 use serde_json::Value;
 
@@ -26,6 +29,52 @@ fn entries_text(trace: &Trace) -> String {
 #[test]
 fn loader_engine_is_object_safe() {
     fn _loader(_: &dyn LoaderEngine) {}
+}
+
+#[tokio::test]
+async fn the_default_scheduled_reply_has_no_view_receipt() {
+    struct OrdinaryEngine;
+
+    #[async_trait]
+    impl LoaderEngine for OrdinaryEngine {
+        async fn run(&self, _: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+            Ok(LoaderRun {
+                output: LoaderOutput::Returned("[]".into()),
+                trace: Trace::new(),
+                finished_ms: 42,
+                stream: None,
+            })
+        }
+    }
+
+    let (view, _) = LoaderView::new("{}".into(), 1, |_| {
+        panic!("ordinary engines do not preflight")
+    });
+    let reply = OrdinaryEngine
+        .run_scheduled(
+            SpaceId("/work".into()),
+            ScheduledLoaderRequest {
+                loader: LoaderRequest {
+                    source: String::new(),
+                    params: "{}".into(),
+                    selection: None,
+                    page: None,
+                    allowed_cli: None,
+                    mcp_access: McpAccess::Denied,
+                    events: Default::default(),
+                    may_stream: false,
+                    record_schema: None,
+                },
+                view: Some(view),
+            },
+            RunFence::new(),
+        )
+        .await
+        .unwrap();
+    let (run, outcome) = reply.into_parts();
+    assert_eq!(run.output, LoaderOutput::Returned("[]".into()));
+    assert_eq!(run.finished_ms, 42);
+    assert_eq!(outcome, ScheduledViewOutcome::Unchecked);
 }
 
 #[test]

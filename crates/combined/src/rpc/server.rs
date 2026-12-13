@@ -11,7 +11,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use combine_protocol::{
@@ -53,13 +53,13 @@ use crate::core::{
     PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
     PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
     RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
-    RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket, ScheduledResult,
-    Scheduler, SchedulerEffect, SelectedEvent, SelectionOperation, SelectionOutcome,
-    SelectionReadRefusal, SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect,
-    SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed,
-    TerminalAction, TerminalActions, TerminalList, TopicList, UserApproval,
-    ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING,
-    PAGES_MAX, PANELS_DIR,
+    ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
+    ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
+    SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefusal, SelectionStore,
+    SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush, StreamKey,
+    SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList,
+    TopicList, UserApproval, ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS,
+    LAYOUT_FILE, MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
 };
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
@@ -69,8 +69,9 @@ use crate::model::{
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
     FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
-    LoaderRequest, LoaderRun, PromptOutcome, RunFence, StoreError, TerminalBackend, Trace,
-    TrustWriteError, WallClock,
+    LoaderPreflight, LoaderRequest, LoaderRun, LoaderView, LoaderViewKey, LoaderViewReceipt,
+    LoaderViewVerdict, PromptOutcome, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome,
+    StoreError, TerminalBackend, Trace, TrustWriteError, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -961,12 +962,54 @@ fn fence_for(fences: &mut BTreeMap<RunTicket, RunFence>, ticket: RunTicket) -> R
     fences.entry(ticket).or_default().clone()
 }
 
+struct ViewAdmission {
+    key: LoaderViewKey,
+    preparation: Arc<Mutex<Option<ScheduledPreparation>>>,
+}
+
+impl ViewAdmission {
+    fn new(
+        view: &serde_json::Value,
+        now_ms: u64,
+        prepare: impl FnOnce(&LoaderRun) -> ScheduledPreparation + Send + 'static,
+    ) -> (Self, LoaderView) {
+        let preparation = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&preparation);
+        let (view, key) = LoaderView::new(view.to_string().into(), now_ms, move |run| {
+            let prepared = prepare(run);
+            let shape = match &prepared {
+                ScheduledPreparation::Refused(_) => LoaderPreflight::Refused,
+                ScheduledPreparation::Admitted(prepared) => match prepared.shape() {
+                    ResultShape::BareArray => LoaderPreflight::BareArray,
+                    ResultShape::EnvelopeRecords => LoaderPreflight::EnvelopeRecords,
+                },
+            };
+            *slot.lock().unwrap() = Some(prepared);
+            shape
+        });
+        (Self { key, preparation }, view)
+    }
+
+    fn take(
+        self,
+        receipt: &LoaderViewReceipt,
+    ) -> Option<(LoaderViewVerdict, ScheduledPreparation)> {
+        let verdict = receipt.verdict_for(&self.key)?;
+        self.preparation
+            .lock()
+            .unwrap()
+            .take()
+            .map(|prepared| (verdict, prepared))
+    }
+}
+
 /// Runs one scheduled loader and reports how it ended. A run the engine has no place for goes
 /// back as busy, so the scheduler tries it again; one withdrawn through `fence` before it
 /// started goes back as skipped.
 async fn run_order(
     engine: &dyn LoaderEngine,
     wall: &dyn WallClock,
+    dispatched_ms: u64,
     order: RunOrder,
     events: LoaderEvents,
     fence: RunFence,
@@ -982,6 +1025,7 @@ async fn run_order(
         allowed_cli,
         mcp_access,
         descriptor,
+        kind,
         s2,
         page,
         ..
@@ -1009,20 +1053,82 @@ async fn run_order(
         may_stream,
         record_schema,
     };
+    let (admission, view) =
+        match kind {
+            Some(kind) => {
+                let view = kind.view().expect("an admitted kind has a View");
+                let validation = s2.validation.clone();
+                let (admission, view) = ViewAdmission::new(view, dispatched_ms, move |run| {
+                    match RecordTypeRegistry::shipped() {
+                        Ok(registry) => validation.prepare(registry, run),
+                        Err(_) => {
+                            ScheduledPreparation::Refused(validation.unavailable(run.finished_ms))
+                        }
+                    }
+                });
+                (Some(admission), Some(view))
+            }
+            None => (None, None),
+        };
+    let request = ScheduledLoaderRequest {
+        loader: request,
+        view,
+    };
     match engine.run_scheduled(space.clone(), request, fence).await {
-        Ok(run) => RunDone::Finished {
-            ticket,
-            result: Box::new(match RecordTypeRegistry::shipped() {
+        Ok(reply) => {
+            let (run, view) = reply.into_parts();
+            let unavailable = || s2.validation.unavailable(run.finished_ms);
+            let finish = || match RecordTypeRegistry::shipped() {
                 Ok(registry) => s2.validation.validate(registry, &run),
-                Err(_) => s2.validation.unavailable(run.finished_ms),
-            }),
-            shared,
-            space,
-            panel,
-            generation,
-            stream: run.stream.clone().map(Box::new),
-            inputs,
-        },
+                Err(_) => unavailable(),
+            };
+            let (result, may_stream) = match (admission, view) {
+                (None, _) => (finish(), true),
+                (Some(_), ScheduledViewOutcome::Unchecked)
+                    if !matches!(run.output, LoaderOutput::Returned(_)) =>
+                {
+                    // Includes a watchdog reply: never consult the slot without a receipt.
+                    (finish(), false)
+                }
+                (Some(admission), ScheduledViewOutcome::Checked(receipt)) => {
+                    match (admission.take(&receipt), &run.output) {
+                        (
+                            Some((
+                                LoaderViewVerdict::PreflightRefused,
+                                ScheduledPreparation::Refused(completion),
+                            )),
+                            LoaderOutput::Returned(_),
+                        ) => (completion, false),
+                        (
+                            Some((
+                                LoaderViewVerdict::Passed,
+                                ScheduledPreparation::Admitted(prepared),
+                            )),
+                            LoaderOutput::Returned(_),
+                        ) => (prepared.seal(), true),
+                        (
+                            Some((
+                                LoaderViewVerdict::ViewRefused,
+                                ScheduledPreparation::Admitted(_),
+                            )),
+                            LoaderOutput::Failed(_),
+                        ) => (finish(), false),
+                        _ => (unavailable(), false),
+                    }
+                }
+                _ => (unavailable(), false),
+            };
+            RunDone::Finished {
+                ticket,
+                result: Box::new(result),
+                shared,
+                space,
+                panel,
+                generation,
+                stream: run.stream.filter(|_| may_stream).map(Box::new),
+                inputs,
+            }
+        }
         Err(LoaderEngineError::Busy { .. }) => RunDone::Busy { ticket },
         Err(LoaderEngineError::Cancelled) => RunDone::Skipped { ticket },
         Err(LoaderEngineError::Unavailable(_)) => RunDone::Finished {
@@ -3341,6 +3447,7 @@ impl Server {
                 SchedulerEffect::Run(order) => {
                     let engine = Arc::clone(&self.loader_engine);
                     let wall = Arc::clone(&self.wall);
+                    let dispatched_ms = wall.now_unix_ms();
                     let done = self.runs_tx.clone();
                     let fence = fence_for(&mut self.run_fences, order.ticket);
                     let events = loader_events(
@@ -3351,7 +3458,9 @@ impl Server {
                         order.trigger.as_deref(),
                     );
                     tokio::spawn(async move {
-                        let _ = done.send(run_order(&*engine, &*wall, order, events, fence).await);
+                        let _ = done.send(
+                            run_order(&*engine, &*wall, dispatched_ms, order, events, fence).await,
+                        );
                     });
                 }
                 SchedulerEffect::Project(order) => {
@@ -7400,6 +7509,7 @@ mod tests {
         let mut running = Box::pin(run_order(
             &engine,
             &wall,
+            wall.now_unix_ms(),
             order(1),
             LoaderEvents::default(),
             RunFence::new(),
@@ -7415,6 +7525,35 @@ mod tests {
             RunDone::Skipped {
                 ticket: RunTicket(1)
             }
+        ));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn v2_prepared_state_requires_its_own_worker_receipt() {
+        use crate::testing::HeldLoaderEngine;
+
+        let order = order(1);
+        let register = || {
+            let validation = order.s2.validation.clone();
+            ViewAdmission::new(&serde_json::json!({}), 100, move |run| {
+                validation.prepare(RecordTypeRegistry::shipped().unwrap(), run)
+            })
+        };
+        let run = HeldLoaderEngine::returned("[]", 200);
+        let (first, first_view) = register();
+        let (second, second_view) = register();
+        let (shape, key) = first_view.prepare(&run);
+        assert_eq!(shape, LoaderPreflight::BareArray);
+        let receipt = LoaderViewReceipt::new(key, LoaderViewVerdict::Passed);
+        assert_eq!(second_view.prepare(&run).0, LoaderPreflight::BareArray);
+        assert!(
+            second.take(&receipt).is_none(),
+            "a different run prepared this slot"
+        );
+        assert!(matches!(
+            first.take(&receipt),
+            Some((LoaderViewVerdict::Passed, ScheduledPreparation::Admitted(_)))
         ));
     }
 

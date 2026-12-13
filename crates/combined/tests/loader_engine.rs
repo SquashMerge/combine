@@ -244,10 +244,10 @@ return {
     let mut request = request(&source, "{}");
     request.selection = Some(selection.clone());
     let run = engine()
-        .run_scheduled(space(), request, RunFence::new())
+        .run_scheduled(space(), request.into(), RunFence::new())
         .await
         .expect("a scheduled run");
-    let result: Value = serde_json::from_str(&text(run.output)).expect("JSON");
+    let result: Value = serde_json::from_str(&text(run.into_run().output)).expect("JSON");
     assert_eq!(
         result,
         json!({
@@ -1121,7 +1121,7 @@ return { state: ctx.state, selection: ctx.selection };"#,
         "{}",
     );
     request.selection = Some(selection.clone());
-    let mut running = Box::pin(engine.run_scheduled(space(), request, RunFence::new()));
+    let mut running = Box::pin(engine.run_scheduled(space(), request.into(), RunFence::new()));
     tokio::select! {
         _ = gate.entered_within(1) => {}
         result = &mut running => panic!("the run ended before release: {result:?}"),
@@ -1130,7 +1130,7 @@ return { state: ctx.state, selection: ctx.selection };"#,
     selection.last = None;
     gate.open();
     let run = running.await.expect("the held run finishes");
-    let seen: Value = serde_json::from_str(&text(run.output)).expect("JSON");
+    let seen: Value = serde_json::from_str(&text(run.into_run().output)).expect("JSON");
     assert_eq!(
         seen,
         json!({"state": expected.state, "selection": {"last": expected.last}})
@@ -1147,13 +1147,13 @@ async fn scheduled_runs_have_their_own_admission_and_run_loader_keeps_its_busy_r
     let engine = gated(&gate);
     // The scheduler's places: one run on each worker.
     let mut scheduled: Vec<_> = (0..ENGINE_CONCURRENCY)
-        .map(|_| Box::pin(engine.run_scheduled(space(), calling("s"), RunFence::new())))
+        .map(|_| Box::pin(engine.run_scheduled(space(), calling("s").into(), RunFence::new())))
         .collect();
     for run in &mut scheduled {
         assert!(run.now_or_never().is_none());
     }
-    let next =
-        Box::pin(engine.run_scheduled(space(), calling("s"), RunFence::new())).now_or_never();
+    let next = Box::pin(engine.run_scheduled(space(), calling("s").into(), RunFence::new()))
+        .now_or_never();
     assert!(
         matches!(next, Some(Err(LoaderEngineError::Busy { .. }))),
         "a scheduled run past the scheduler's places is busy: {next:?}"
@@ -1194,7 +1194,7 @@ async fn scheduled_runs_have_their_own_admission_and_run_loader_keeps_its_busy_r
         run.await.expect("a run_loader run finishes");
     }
     let again = engine
-        .run_scheduled(space(), calling("again"), RunFence::new())
+        .run_scheduled(space(), calling("again").into(), RunFence::new())
         .await;
     assert!(again.is_ok(), "the tickets freed the scheduled places");
 }
@@ -1223,8 +1223,9 @@ async fn run_loader_and_scheduled_runs_both_progress_when_both_are_saturated() {
                     in_engine.fetch_add(1, Ordering::SeqCst);
                     let run = if label == "s" {
                         engine
-                            .run_scheduled(space(), calling(label), RunFence::new())
+                            .run_scheduled(space(), calling(label).into(), RunFence::new())
                             .await
+                            .map(|reply| reply.into_run())
                     } else {
                         engine.run_in(space(), calling(label)).await
                     };
@@ -1295,7 +1296,7 @@ async fn a_withdrawn_scheduled_run_is_skipped_before_a_worker_starts_it() {
         .iter()
         .zip(&fences)
         .map(|(label, fence)| {
-            Box::pin(engine.run_scheduled(space(), calling(label), fence.clone()))
+            Box::pin(engine.run_scheduled(space(), calling(label).into(), fence.clone()))
         })
         .collect();
     for run in &mut waiting {
@@ -1322,7 +1323,7 @@ async fn a_withdrawn_scheduled_run_is_skipped_before_a_worker_starts_it() {
     let order = gate.order();
     assert_eq!(order[LOADER_WORKERS..], ["b"]);
     let again: Vec<_> = (0..ENGINE_CONCURRENCY)
-        .map(|_| engine.run_scheduled(space(), calling("again"), RunFence::new()))
+        .map(|_| engine.run_scheduled(space(), calling("again").into(), RunFence::new()))
         .collect();
     for run in futures::future::join_all(again).await {
         assert!(run.is_ok(), "{run:?}");
@@ -1334,7 +1335,7 @@ async fn a_scheduled_run_withdrawn_after_it_started_finishes() {
     let gate = Arc::new(Gate::default());
     let engine = gated(&gate);
     let fence = RunFence::new();
-    let mut run = Box::pin(engine.run_scheduled(space(), calling("a"), fence.clone()));
+    let mut run = Box::pin(engine.run_scheduled(space(), calling("a").into(), fence.clone()));
     tokio::select! {
         _ = &mut run => panic!("the run ended while held"),
         () = gate.entered_within(1) => {}
@@ -1358,7 +1359,7 @@ async fn scheduled_and_run_loader_runs_share_one_fifo() {
     }
     let mut first = Box::pin(engine.run_in(space(), calling("a")));
     assert!((&mut first).now_or_never().is_none());
-    let mut second = Box::pin(engine.run_scheduled(space(), calling("b"), RunFence::new()));
+    let mut second = Box::pin(engine.run_scheduled(space(), calling("b").into(), RunFence::new()));
     assert!((&mut second).now_or_never().is_none());
     let mut third = Box::pin(engine.run_in(space(), calling("c")));
     assert!((&mut third).now_or_never().is_none());

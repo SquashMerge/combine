@@ -19,8 +19,8 @@ use combined::core::{SourceBroker, SourceParts};
 use combined::model::{parse_host_settings, McpLaunch, Scope, SpaceId};
 use combined::ports::{
     ApprovedMcp, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
-    McpExecution, McpFailure, McpResult, McpRunner, RunErrorCode, RunFence, TraceEntry, TraceKind,
-    TraceOutcome, TRACE_MAX_ENTRIES,
+    McpExecution, McpFailure, McpResult, McpRunner, RunErrorCode, RunFence, ScheduledLoaderRequest,
+    ScheduledLoaderRun, TraceEntry, TraceKind, TraceOutcome, TRACE_MAX_ENTRIES,
 };
 use combined::testing::{
     FakeMonotonic, FakeSourceRunner, FakeWallClock, FixedHostTrust, FixedSettings, WireClient,
@@ -129,11 +129,11 @@ impl LoaderEngine for ObservedEngine {
     async fn run_scheduled(
         &self,
         space: SpaceId,
-        request: LoaderRequest,
+        request: ScheduledLoaderRequest,
         fence: RunFence,
-    ) -> Result<LoaderRun, LoaderEngineError> {
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
         let run = self.engine.run_scheduled(space, request, fence).await?;
-        let _ = self.done.send(run.clone());
+        let _ = self.done.send(run.clone().into_run());
         Ok(run)
     }
 }
