@@ -845,7 +845,9 @@ struct Evaluation {
     /// Current resolved parameters for rechecking a missing-kind fallback. Present only if
     /// everything we could resolve still matches the last approved dependent manifest.
     fallback_params: Option<Vec<ResolvedParam>>,
-    shared_fallback_approved: bool,
+    /// Resolved parameters of a missing external fill's retained result, if its other
+    /// execution inputs still match. Authorization is checked against current trust.
+    shared_fallback_params: Option<Vec<ResolvedParam>>,
     unapproved: Vec<String>,
     problem: Option<Problem>,
     launch: Option<Launch>,
@@ -879,7 +881,7 @@ impl Evaluation {
             fill: None,
             approved: None,
             fallback_params: None,
-            shared_fallback_approved: false,
+            shared_fallback_params: None,
             unapproved: Vec::new(),
             problem: None,
             launch: None,
@@ -899,7 +901,7 @@ impl Evaluation {
             fill: None,
             approved: None,
             fallback_params: None,
-            shared_fallback_approved: false,
+            shared_fallback_params: None,
             unapproved: Vec::new(),
             problem: Some(problem),
             launch: None,
@@ -1374,33 +1376,21 @@ fn evaluate(
             let fallback_params = entry.approved_manifest.as_ref().and_then(|prior| {
                 prior.fallback_params(file, &resolved, settings, &trust.plugins, &lock, kinds)
             });
-            let shared_fallback_approved = fill.is_none()
+            let external_fill_missing = fill.is_none()
                 && resolved.panel_type.kind.as_ref().is_some_and(|reference| {
                     reference.plugin != resolved.plugin.manifest.name
                         || reference.major != resolved.plugin.manifest.release.major
-                })
-                && entry.last_good_manifest.as_ref().is_some_and(|prior| {
-                    entry
-                        .last_good
-                        .as_ref()
-                        .is_some_and(|good| good.manifest_hash == prior.hash)
-                        && prior
-                            .fallback_params(
-                                file,
-                                &resolved,
-                                settings,
-                                &trust.plugins,
-                                &lock,
-                                kinds,
-                            )
-                            .is_some_and(|params| {
-                                approval_of(&view, &prior.manifest, &prior.hash, panel, &params)
-                                    .is_some()
-                            })
+                });
+            let shared_fallback_params = entry
+                .last_good_manifest
+                .as_ref()
+                .filter(|_| external_fill_missing)
+                .and_then(|prior| {
+                    prior.fallback_params(file, &resolved, settings, &trust.plugins, &lock, kinds)
                 });
             let mut stopped = Evaluation::stopped(resolved.facts, policy, problem);
             stopped.fallback_params = fallback_params;
-            stopped.shared_fallback_approved = shared_fallback_approved;
+            stopped.shared_fallback_params = shared_fallback_params;
             stopped.fill = fill;
             return stopped;
         }
@@ -1489,7 +1479,7 @@ fn evaluate(
         fill,
         approved,
         fallback_params: None,
-        shared_fallback_approved: false,
+        shared_fallback_params: None,
         problem,
         launch: Some(Launch {
             descriptor,
@@ -1513,6 +1503,25 @@ fn approval_of(
 ) -> Option<Origin> {
     view.approval(hash)
         .or_else(|| view.value_derived_approval(manifest, panel, params))
+}
+
+fn shared_kind_fallback_approved(
+    view: &TrustView<'_>,
+    panel: &PanelSched,
+    id: &str,
+    eval: &Evaluation,
+) -> bool {
+    let Some(((prior, good), params)) = panel
+        .last_good_manifest
+        .as_ref()
+        .zip(panel.last_good.as_ref())
+        .zip(eval.shared_fallback_params.as_ref())
+    else {
+        return false;
+    };
+    is_kind_missing(eval)
+        && good.manifest_hash == prior.hash
+        && approval_of(view, &prior.manifest, &prior.hash, id, params).is_some()
 }
 
 /// The built-in Events panel: runnable as soon as its params are valid, with no plugin, no
@@ -1579,7 +1588,7 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
         fill: None,
         approved: None,
         fallback_params: None,
-        shared_fallback_approved: false,
+        shared_fallback_params: None,
         unapproved: Vec::new(),
         problem: None,
         launch: Some(Launch {
@@ -3835,6 +3844,7 @@ impl Scheduler {
             self.effects
                 .push(SchedulerEffect::RecordApproval(approval.clone()));
             self.overlay.insert(approval.hash.clone(), approval);
+            let evicts = self.overlay.len() > APPROVAL_OVERLAY_MAX;
             while self.overlay.len() > APPROVAL_OVERLAY_MAX {
                 let oldest = self
                     .overlay
@@ -3846,14 +3856,52 @@ impl Scheduler {
                     None => break,
                 };
             }
+            // Inserting a newer candidate can also displace a value-derived approval within
+            // this space's bounded search, even if no overlay entry was evicted.
+            self.recheck_shared_kind_fallbacks((!evicts).then_some(space));
         }
         self.apply_evaluation(key, eval);
+    }
+
+    /// Invalidate just the retained draw when overlay changes withdraw its authority.
+    /// There is no new input, run or selection turn.
+    fn recheck_shared_kind_fallbacks(&mut self, only_space: Option<&SpaceId>) {
+        let view = TrustView {
+            file: &self.trust.file,
+            overlay: &self.overlay,
+        };
+        let mut changed = Vec::new();
+        for (space, state) in self
+            .spaces
+            .iter_mut()
+            .filter(|(space, _)| only_space.is_none_or(|only| only == *space))
+        {
+            let mut cleared = false;
+            for (id, panel) in &mut state.panels {
+                if !panel.dependent
+                    && panel.last_good.is_some()
+                    && panel.eval.as_ref().is_some_and(|eval| {
+                        is_kind_missing(eval)
+                            && !shared_kind_fallback_approved(&view, panel, id, eval)
+                    })
+                {
+                    panel.last_good = None;
+                    panel.last_good_manifest = None;
+                    cleared = true;
+                }
+            }
+            if cleared {
+                changed.push(space.clone());
+            }
+        }
+        for space in changed {
+            self.note_space(&space);
+        }
     }
 
     fn apply_evaluation(&mut self, key: &Key, eval: Evaluation) {
         let runnable = eval.runnable();
         let hash = eval.hash.clone();
-        let keep_shared = is_kind_missing(&eval) && eval.shared_fallback_approved;
         let created = self
             .spaces
             .get(&key.0)
@@ -3862,6 +3910,11 @@ impl Scheduler {
             return;
         };
         let dependent = panel.dependent || !eval.reads.is_empty();
+        let view = TrustView {
+            file: &self.trust.file,
+            overlay: &self.overlay,
+        };
+        let keep_shared = shared_kind_fallback_approved(&view, panel, &key.1, &eval);
         let switched = panel.dependent != dependent;
         let invalid = panel.approved_manifest.as_ref().is_some_and(|approved| {
             !eval.pending
