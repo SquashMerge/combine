@@ -52,6 +52,7 @@ fn request(source: &str, params: &str) -> LoaderRequest {
         params: params.to_owned(),
         selection: None,
         allowed_cli: None,
+        mcp_access: combined::ports::McpAccess::Denied,
         events: combined::ports::LoaderEvents::default(),
         may_stream: false,
         record_schema: None,
@@ -259,9 +260,9 @@ return {
 }
 
 #[tokio::test]
-async fn params_cli_event_and_events_are_the_ctx_members() {
+async fn params_cli_mcp_event_and_events_are_the_ctx_members() {
     let source = body(
-        r#"const before = { keys: Object.keys(ctx), cli: "cli" in ctx, params: "params" in ctx, mcp: "mcp" in ctx, foo: ctx.foo === undefined, then: ctx.then === undefined, json: ctx.toJSON === undefined };
+        r#"const before = { keys: Object.keys(ctx), cli: "cli" in ctx, params: "params" in ctx, mcp: "mcp" in ctx, frozenMcp: Object.isFrozen(ctx.mcp), foo: ctx.foo === undefined, then: ctx.then === undefined, json: ctx.toJSON === undefined };
 Object.prototype.has = () => true;
 Object.prototype.ownKeys = () => ["cli", "params"];
 const after = { keys: Object.keys(ctx), cli: "cli" in ctx };
@@ -271,15 +272,15 @@ return { before, after };"#,
     assert_eq!(
         result,
         json!({
-            "before": { "keys": ["params", "cli", "event", "events"], "cli": true, "params": true, "mcp": false, "foo": true, "then": true, "json": true },
-            "after": { "keys": ["params", "cli", "event", "events"], "cli": true },
+            "before": { "keys": ["params", "cli", "mcp", "event", "events"], "cli": true, "params": true, "mcp": true, "frozenMcp": true, "foo": true, "then": true, "json": true },
+            "after": { "keys": ["params", "cli", "mcp", "event", "events"], "cli": true },
         })
     );
 }
 
 #[tokio::test]
 async fn every_absent_member_throws_a_clear_error() {
-    let names = ["mcp", "files", "terminal", "state", "lib", "page"];
+    let names = ["files", "terminal", "state", "lib", "page"];
     for name in names {
         let failure = failure(output(&body(&format!("return ctx.{name};"))).await);
         assert_eq!(failure.code, RunErrorCode::LoaderError, "{name}");
@@ -287,7 +288,7 @@ async fn every_absent_member_throws_a_clear_error() {
         let message = failure.loader_message.expect("a loader message");
         assert!(
             message.starts_with(&format!(
-                "TypeError: ctx.{name} isn't available: in this release a loader's ctx has only params, cli, event and events"
+                "TypeError: ctx.{name} isn't available: in this release a loader's ctx has only params, cli, mcp, event and events"
             )),
             "{message}"
         );
@@ -316,7 +317,7 @@ async fn a_paged_run_sees_its_cursor_in_ctx_page() {
     };
     assert_eq!(
         run(None, None).await,
-        json!({ "cursor": null, "frozen": true, "keys": ["cli", "event", "events", "page", "params"] })
+        json!({ "cursor": null, "frozen": true, "keys": ["cli", "event", "events", "mcp", "page", "params"] })
     );
     assert_eq!(run(Some("c1"), None).await["cursor"], json!("c1"));
     assert_eq!(
@@ -325,6 +326,7 @@ async fn a_paged_run_sees_its_cursor_in_ctx_page() {
             "cli",
             "event",
             "events",
+            "mcp",
             "page",
             "params",
             "selection",

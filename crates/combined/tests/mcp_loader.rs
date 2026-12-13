@@ -427,6 +427,7 @@ fn a_valid_run_answers_ok_with_counts_and_a_sample(era: Era) {
             params: r#"{"a":1}"#.to_owned(),
             selection: None,
             allowed_cli: None,
+            mcp_access: combined::ports::McpAccess::Denied,
             events: combined::ports::LoaderEvents::default(),
             may_stream: false,
             record_schema: Some(RecordSchema::Registry("combine/log@1".into())),

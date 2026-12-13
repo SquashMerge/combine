@@ -2592,6 +2592,7 @@ fn hold_workers(
                         params: "{}".to_owned(),
                         selection: None,
                         allowed_cli: None,
+                        mcp_access: combined::ports::McpAccess::Denied,
                         events: combined::ports::LoaderEvents::default(),
                         may_stream: false,
                         record_schema: None,

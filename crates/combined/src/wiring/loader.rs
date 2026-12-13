@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
-use crate::ports::{CliSources, LoaderEngine, NoCliSources, WallClock};
+use crate::ports::{CliSources, LoaderEngine, McpSources, NoCliSources, WallClock};
 
 /// Starts the loader engine on its own thread, with no CLI sources.
 pub fn build(limits: LoaderLimits, wall: Arc<dyn WallClock>) -> Arc<dyn LoaderEngine> {
@@ -19,6 +19,25 @@ pub fn build_with_sources(
     sources: Arc<dyn CliSources>,
 ) -> Arc<dyn LoaderEngine> {
     let engine = QuickJsLoaderEngine::start_with_sources(limits, wall, sources);
+    report_engine(engine)
+}
+
+pub fn build_with_mcp(
+    limits: LoaderLimits,
+    wall: Arc<dyn WallClock>,
+    sources: Arc<dyn CliSources>,
+    mcp: Arc<dyn McpSources>,
+) -> Arc<dyn LoaderEngine> {
+    report_engine(QuickJsLoaderEngine::start_with_mcp(
+        EngineShape::loaders_with(limits),
+        wall,
+        sources,
+        mcp,
+        tokio::runtime::Handle::current(),
+    ))
+}
+
+fn report_engine(engine: QuickJsLoaderEngine) -> Arc<dyn LoaderEngine> {
     if let Some(reason) = engine.refused() {
         eprintln!("combined: the loader engine can't start: {reason}");
     }
@@ -42,7 +61,7 @@ pub fn build_lane(wall: Arc<dyn WallClock>) -> Arc<dyn LoaderEngine> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{LoaderEngineError, LoaderEvents, LoaderOutput, LoaderRequest};
+    use crate::ports::{LoaderEngineError, LoaderEvents, LoaderOutput, LoaderRequest, McpAccess};
     use futures::executor::block_on;
 
     struct Fixed;
@@ -60,6 +79,7 @@ mod tests {
             params: "{}".to_owned(),
             selection: None,
             allowed_cli: None,
+            mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
             record_schema: None,
