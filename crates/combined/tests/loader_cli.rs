@@ -98,6 +98,7 @@ fn request(body: &str) -> LoaderRequest {
         params: "{}".to_owned(),
         selection: None,
         allowed_cli: None,
+        mcp_access: combined::ports::McpAccess::Denied,
         events: combined::ports::LoaderEvents::default(),
         may_stream: false,
         record_schema: None,
@@ -307,19 +308,19 @@ async fn cli_is_frozen_and_present() {
 try { ctx.cli.run = () => 1; } catch (e) { assigned = e.name; }
 let replaced = "no error";
 try { ctx.cli = {}; } catch (e) { replaced = e.name; }
-return { present: "cli" in ctx, keys: Object.keys(ctx), frozen: Object.isFrozen(ctx.cli), kind: typeof ctx.cli.run, assigned, replaced, mcp: "mcp" in ctx };"#,
+return { present: "cli" in ctx, keys: Object.keys(ctx), frozen: Object.isFrozen(ctx.cli), kind: typeof ctx.cli.run, assigned, replaced, mcp: typeof ctx.mcp.call };"#,
     )
     .await;
     assert_eq!(
         value(run.output),
         json!({
             "present": true,
-            "keys": ["params", "cli", "event", "events"],
+            "keys": ["params", "cli", "mcp", "event", "events"],
             "frozen": true,
             "kind": "function",
             "assigned": "TypeError",
             "replaced": "TypeError",
-            "mcp": false,
+            "mcp": "function",
         })
     );
 }
@@ -461,6 +462,7 @@ fn request_allowing(body: &str, labels: &[&str]) -> LoaderRequest {
     LoaderRequest {
         page: None,
         allowed_cli: Some(labels.iter().map(|label| (*label).to_owned()).collect()),
+        mcp_access: combined::ports::McpAccess::Denied,
         events: combined::ports::LoaderEvents::default(),
         may_stream: false,
         record_schema: None,

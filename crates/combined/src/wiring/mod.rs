@@ -408,10 +408,11 @@ fn run_serve(
                     wall_clock: Arc::clone(&wall),
                     scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
                     timing: PanelTiming::default(),
-                    loader: loader::build_with_sources(
+                    loader: loader::build_with_mcp(
                         LoaderLimits::default(),
                         Arc::clone(&wall),
                         wiring.sources,
+                        wiring.mcp_sources,
                     ),
                 },
             )?;

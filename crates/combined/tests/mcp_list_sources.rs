@@ -227,6 +227,8 @@ fn list_sources_is_described(era: Era) {
         "null for a stream source",
         "Stored MCP servers follow in settings order",
         "effective approved tool names",
+        "ctx.mcp.call(server, tool, args) if it declares the exact server/tool",
+        "Listing sources does not contact any server.",
         "No discovery proposals",
     ] {
         assert!(description.contains(needle), "{needle}");
@@ -237,6 +239,8 @@ fn list_sources_is_described(era: Era) {
     let run_loader = run_loader["description"].as_str().unwrap();
     for needle in [
         "ctx.cli.run(label, args)",
+        "ctx.mcp.call(server, tool, args)",
+        "It always answers not_approved in run_loader, even with plugin attribution, and in onLines.",
         "not_approved",
         "SourceError",
         "list_sources",

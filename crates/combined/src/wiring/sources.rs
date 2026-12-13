@@ -165,7 +165,6 @@ mod tests {
         let approved = wiring
             .mcp_sources
             .approve(&McpTool::new("remote", "Read").unwrap())
-            .ok()
             .expect("the same tool is approved");
         let now = Instant::now();
         let result = wiring
