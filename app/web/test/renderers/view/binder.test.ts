@@ -472,11 +472,27 @@ describe('formatters', () => {
     expect(boundText(bindOne(text('{/t:time}'), { t: -62167219200000 - 86400000 }))).toBe('-0001-12-31 00:00');
   });
 
+  it('takes a leap second where the record checks admit one, as second 59 of its minute', () => {
+    for (const [leap, shown] of [
+      ['2016-12-31T23:59:60Z', '2016-12-31 23:59'],
+      ['2015-06-30T23:59:60.5Z', '2015-06-30 23:59'],
+      ['2017-01-01T00:59:60+01:00', '2016-12-31 23:59'],
+      ['2016-12-31T18:59:60-05:00', '2016-12-31 23:59'],
+      ['2028-02-29T23:59:60Z', '2028-02-29 23:59'],
+    ]) {
+      expect({ leap, text: boundText(bindOne(text('{/t:time}'), { t: leap })) }).toEqual({ leap, text: shown });
+    }
+    expect(boundText(bindOne(text('{/t:time}'), { t: '2016-12-31T23:59:60.999Z' })))
+      .toBe('2016-12-31 23:59');
+  });
+
   it('refuses times that do not exist', () => {
     for (const bad of [
       '2023-02-29T00:00:00Z', '2026-13-01T00:00:00Z', '2026-12-32T00:00:00Z', '2026-12-06T24:00:00Z',
       '2026-12-06T12:60:00Z', '2026-12-06T12:00:60Z', '2026-12-06T12:00:00', '2026-12-06T12:00:00+24:00',
       '2026-12-06T12:00:00+01:60', '12/06/2026', 'yesterday', true,
+      '2016-12-30T23:59:60Z', '2016-12-31T23:58:60Z', '2016-12-31T23:59:61Z',
+      '2016-12-31T23:59:60+01:00', '2028-02-28T23:59:60Z', '2017-01-01T00:00:60Z',
     ]) {
       expect({ bad, result: bindOne(text('{/t:time}'), { t: bad }) }).toMatchObject({
         result: { ok: false, errors: [{ message: 'must be an RFC 3339 time or epoch milliseconds' }] },

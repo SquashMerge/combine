@@ -428,7 +428,7 @@ function parseInstant(value: unknown): number | null {
   const minute = Number(m[5]);
   const second = Number(m[6]);
   if (month < 1 || month > 12 || day < 1 || day > monthLength(year, month)) return null;
-  if (hour > 23 || minute > 59 || second > 59) return null;
+  if (hour > 23 || minute > 59 || second > 60) return null;
   const fraction = ((m[7] ?? '').slice(1) + '000').slice(0, 3);
   const zoneText = m[8] ?? 'Z';
   let offsetMinutes = 0;
@@ -438,8 +438,17 @@ function parseInstant(value: unknown): number | null {
     if (offsetHour > 23 || offsetMinute > 59) return null;
     offsetMinutes = (zoneText.charAt(0) === '-' ? -1 : 1) * (offsetHour * 60 + offsetMinute);
   }
-  const seconds = daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
-  return seconds * 1000 + Number(fraction) - offsetMinutes * MINUTE_MS;
+  const minuteStart =
+    (daysFromCivil(year, month, day) * 1440 + hour * 60 + minute - offsetMinutes) * MINUTE_MS;
+  if (second === 60) {
+    // A leap second, admitted where the record checks admit one: in UTC the minute is 23:59 on
+    // the last day of its month. It is taken as second 59 of that minute, so it never rolls over.
+    const utcDay = Math.floor(minuteStart / DAY_MS);
+    const [utcYear, utcMonth, utcDate] = civilFromDays(utcDay);
+    if (minuteStart - utcDay * DAY_MS !== DAY_MS - MINUTE_MS) return null;
+    if (utcDate !== monthLength(utcYear, utcMonth)) return null;
+  }
+  return minuteStart + Math.min(second, 59) * 1000 + Number(fraction);
 }
 
 function zoneOffset(zone: Zone, ms: number): number {

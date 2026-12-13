@@ -492,6 +492,47 @@
       }
     },
     {
+      "name": "issue-list-leap-second",
+      "kind": "combine/issue-list",
+      "records": [
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "17" },
+          "title": "Save draft",
+          "state": "Open",
+          "native_state": "open",
+          "url": "https://github.com/acme/widget/issues/17",
+          "assignees": ["ada", "lin"],
+          "labels": ["editor"],
+          "updated_at": "2016-12-31T23:59:60Z"
+        }
+      ],
+      "page": { "next_cursor": "more", "truncated": false },
+      "expected": {
+        "node": "table",
+        "paging": "button",
+        "columns": [
+          { "label": "ID", "filter": false, "sort": "/ref/id" },
+          { "label": "Title", "filter": false, "sort": "/title" },
+          { "label": "State", "filter": false, "sort": "/state" },
+          { "label": "Assignees", "filter": false },
+          { "label": "Updated", "filter": false, "sort": "/updated_at" }
+        ],
+        "rows": [
+          {
+            "at": "/0",
+            "cells": [
+              { "node": "text", "text": "17", "tone": "neutral" },
+              { "node": "text", "text": "Save draft", "tone": "neutral" },
+              { "node": "text", "text": "Open", "tone": "neutral" },
+              { "node": "chips", "texts": ["ada", "lin"] },
+              { "node": "time", "format": "datetime", "text": "2016-12-31 23:59" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/0/ref" }] }
+          }
+        ]
+      }
+    },
+    {
       "name": "issue-list-missing-updated-at",
       "kind": "combine/issue-list",
       "view_only": true,
