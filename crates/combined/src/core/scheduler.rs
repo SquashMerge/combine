@@ -1303,11 +1303,13 @@ pub struct Scheduler {
     announced: BTreeMap<SpaceId, BTreeMap<String, PanelAnnouncement>>,
     /// The spaces whose announcements changed since `take_wire_changes`.
     wire_changed: BTreeSet<SpaceId>,
-    /// What each space's dependent panels showed each selection client when last computed.
+    /// What each space's dependent panels showed each selection client in the last push
+    /// `take_wire_changes` marked for the space.
     client_announced: BTreeMap<SpaceId, ClientAnnouncements>,
-    /// The spaces with a selection turn released since `take_wire_changes`: what their
-    /// dependent panels show may have changed.
-    selection_released: BTreeSet<SpaceId>,
+    /// The spaces where what the dependent panels show a selection client may have changed
+    /// since it was last compared: a selection turn was released or closed, or a client target
+    /// changed. `take_wire_changes` compares them.
+    client_checks: BTreeSet<SpaceId>,
     /// The spaces where a page run ended, or a pending page was dropped, since the last call to
     /// [`Scheduler::take_page_ends`].
     page_ends: BTreeSet<SpaceId>,
@@ -1646,7 +1648,7 @@ impl Scheduler {
             announced: BTreeMap::new(),
             wire_changed: BTreeSet::new(),
             client_announced: BTreeMap::new(),
-            selection_released: BTreeSet::new(),
+            client_checks: BTreeSet::new(),
             page_ends: BTreeSet::new(),
             listing_changed: BTreeSet::new(),
             inactive: BTreeSet::new(),
@@ -1763,6 +1765,7 @@ impl Scheduler {
         if let Some(sp) = self.spaces.get_mut(space) {
             sp.selection = SelectionReadiness::Closed;
         }
+        self.client_checks.insert(space.clone());
         for panel in self.keys_of(space) {
             self.remove_dependent_targets(&panel);
         }
@@ -2227,7 +2230,7 @@ impl Scheduler {
             }
             None => SelectionReadiness::NotLoaded,
         };
-        self.selection_released.insert(token.space.clone());
+        self.client_checks.insert(token.space.clone());
         true
     }
 
@@ -3626,14 +3629,8 @@ impl Scheduler {
     /// The spaces whose announcements changed since the last call: what the space announces,
     /// or what its dependent panels show a selection client (see [`Scheduler::note_clients`]).
     pub fn take_wire_changes(&mut self) -> Vec<SpaceId> {
-        let mut spaces = std::mem::take(&mut self.selection_released);
+        let mut spaces = std::mem::take(&mut self.client_checks);
         spaces.extend(self.wire_changed.iter().cloned());
-        spaces.extend(
-            self.spaces
-                .iter()
-                .filter(|(_, sp)| sp.selection_turning())
-                .map(|(space, _)| space.clone()),
-        );
         for space in &spaces {
             self.note_clients(space);
         }
@@ -3766,15 +3763,20 @@ impl Scheduler {
         self.wire_changed.insert(space.clone());
     }
 
-    /// Computes what the space's dependent panels show each selection client again; the space is
-    /// marked changed when that differs from the last one computed. During a selection turn
-    /// what they show is only kept: a push in the meantime shows it, and the turn's release
-    /// then pushes the space again if it ends somewhere else.
+    /// Compares what the space's dependent panels show each selection client with what the last
+    /// push marked for the space showed; the space is marked changed when they differ. A space
+    /// already marked for another reason takes what they show now as that push's. During a
+    /// selection turn nothing is compared: the space is checked again once the turn ends.
     fn note_clients(&mut self, space: &SpaceId) {
         let Some(sp) = self.spaces.get(space) else {
             self.client_announced.remove(space);
             return;
         };
+        let marked = self.wire_changed.contains(space);
+        if !marked && sp.selection_turning() {
+            self.client_checks.insert(space.clone());
+            return;
+        }
         let mut now = ClientAnnouncements::new();
         if sp.panels.values().any(|panel| panel.dependent) {
             for &connection in &self.selection.connected {
@@ -3791,15 +3793,12 @@ impl Scheduler {
         if &now == before {
             return;
         }
-        let turning = sp.selection_turning();
         if now.is_empty() {
             self.client_announced.remove(space);
         } else {
             self.client_announced.insert(space.clone(), now);
         }
-        if !turning {
-            self.wire_changed.insert(space.clone());
-        }
+        self.wire_changed.insert(space.clone());
     }
 
     fn reevaluate(&mut self, key: &Key, wall: u64) {
@@ -4944,11 +4943,13 @@ impl Scheduler {
         }
     }
 
+    /// A target changed. A client or explicit target changes only what its dependent panel shows
+    /// a client, so its space is compared, not marked (#332).
     fn note_target(&mut self, key: &TargetKey) {
         if key.audience == Audience::Shared {
             self.note_space(&key.panel.0);
         } else {
-            self.wire_changed.insert(key.panel.0.clone());
+            self.client_checks.insert(key.panel.0.clone());
         }
     }
 

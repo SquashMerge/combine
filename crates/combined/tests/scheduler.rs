@@ -235,6 +235,20 @@ impl SelectionRig {
         self.rig.ids.0 = epoch;
     }
 
+    fn fail(&mut self, order: &RunOrder, summary: &str) {
+        let output = LoaderOutput::Failed(combined::ports::LoaderFailure {
+            code: combined::ports::RunErrorCode::LoaderError,
+            summary: summary.to_owned(),
+            loader_message: None,
+        });
+        let mut epoch = self.rig.ids.0;
+        self.finish_with_epoch(order, output, &mut || {
+            epoch += 1;
+            Some(epoch)
+        });
+        self.rig.ids.0 = epoch;
+    }
+
     fn finish_with_epoch(
         &mut self,
         order: &RunOrder,
@@ -500,6 +514,122 @@ fn a_selection_turn_that_changes_nothing_a_client_is_shown_marks_no_wire_change(
         std::slice::from_ref(&space)
     );
     s.turn(&space, vec![]);
+    assert!(s.rig.sched.take_wire_changes().is_empty());
+}
+
+#[test]
+fn an_interval_reader_failing_the_same_way_again_marks_no_wire_change() {
+    // #332: each interval retry of a dependent reader marked its space when the run was
+    // admitted and again when it failed, though the client is shown neither.
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    s.rig.sched.connect_selection(A);
+    let space = s.load("/work/failing", &[("prs", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(1)))]);
+    s.rig.sched.take_wire_changes();
+    let run = s.only_run();
+    s.fail(&run, "the source is down");
+    assert_eq!(
+        s.rig.sched.take_wire_changes(),
+        std::slice::from_ref(&space),
+        "the first failure is announced"
+    );
+
+    for _ in 0..3 {
+        let at = s.rig.now + 10_000;
+        s.rig.tick(at);
+        let run = s.only_run();
+        assert!(
+            s.rig.sched.take_wire_changes().is_empty(),
+            "an admitted retry is not shown"
+        );
+        s.fail(&run, "the source is down");
+        assert!(
+            s.rig.sched.take_wire_changes().is_empty(),
+            "the same failure again is not a change"
+        );
+    }
+
+    let at = s.rig.now + 10_000;
+    s.rig.tick(at);
+    let run = s.only_run();
+    s.fail(&run, "the source is still down");
+    assert_eq!(
+        s.rig.sched.take_wire_changes(),
+        std::slice::from_ref(&space),
+        "a different failure is announced"
+    );
+    let at = s.rig.now + 10_000;
+    s.rig.tick(at);
+    let run = s.only_run();
+    s.finish(&run, "[]");
+    assert_eq!(
+        s.rig.sched.take_wire_changes(),
+        std::slice::from_ref(&space),
+        "a result is announced"
+    );
+}
+
+#[test]
+fn a_view_passing_unannounced_during_a_turn_is_not_a_change_when_it_returns() {
+    // What the dependent panels showed while the turn was open was never marked for a push,
+    // so the release that restores the announced view pushes nothing.
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    s.rig.sched.connect_selection(A);
+    let space = s.load("/work/passing", &[("prs", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    s.turn(&space, vec![]);
+    assert!(
+        s.rig
+            .sched
+            .client_announcements(&space, A, Millis(s.rig.now))["detail"]
+            .selection_empty
+    );
+    assert!(s.rig.sched.take_wire_changes().contains(&space));
+
+    s.rig.sched.invalidate_selection(&space);
+    assert!(matches!(
+        s.rig
+            .sched
+            .client_view(&space, "detail", A, Millis(s.rig.now)),
+        combined::core::ClientView::NotReady
+    ));
+    assert!(s.rig.sched.take_wire_changes().is_empty());
+    s.turn(&space, vec![]);
+    assert!(
+        s.rig.sched.take_wire_changes().is_empty(),
+        "the release restored the announced view"
+    );
+}
+
+#[test]
+fn closing_a_spaces_selection_announces_the_dependent_results_it_removes() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    s.rig.sched.connect_selection(A);
+    let space = s.load("/work/closing", &[("prs", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(1)))]);
+    let run = s.only_run();
+    s.finish(&run, "[]");
+    assert!(s
+        .rig
+        .sched
+        .client_announcements(&space, A, Millis(s.rig.now))["detail"]
+        .result
+        .is_some());
+    s.rig.sched.take_wire_changes();
+
+    s.rig.sched.close_selection(&space);
+    assert!(s
+        .rig
+        .sched
+        .client_announcements(&space, A, Millis(s.rig.now))["detail"]
+        .result
+        .is_none());
+    assert_eq!(
+        s.rig.sched.take_wire_changes(),
+        std::slice::from_ref(&space)
+    );
     assert!(s.rig.sched.take_wire_changes().is_empty());
 }
 
