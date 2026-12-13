@@ -2351,11 +2351,26 @@ fn v2_shared_kind_fallback(value_derived: bool) {
 
     const OWNER: &str = r#"{"version":1,"name":"shapes","release":"1.0.0","kinds":["dot"],
         "panels":{"own":{"title":"Own","kind":"shapes@1/dot","loader":"l.js"}}}"#;
-    const CONSUMER: &str = r#"{"version":1,"name":"drawing","release":"1.0.0","panels":{
+    const CONSUMER: &str = r#"{"version":1,"name":"drawing","release":"1.0.0","kinds":["retained-note"],"panels":{
         "fill":{"title":"Fill","kind":"shapes@1/dot","loader":"l.js","params":{
             "type":"object","additionalProperties":false,"required":["project"],"properties":{
                 "project":{"type":"string","x-combine-setting":"jira.project"}}}},
-        "follow":{"title":"Follow","kind":"combine@1/placeholder-notes","reads":["shapes@1/dot"],"loader":"follow.js"}}}"#;
+        "follow":{"title":"Follow","kind":"drawing@1/retained-note","reads":["shapes@1/dot"],"loader":"follow.js"}}}"#;
+    const RETAINED_NOTE: &str = r#"{
+        "version": 1, "title": "Retained note",
+        "record": {
+            "type": "object",
+            "properties": {
+                "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "text": { "type": "string", "maxLength": 4096 }
+            },
+            "required": ["key", "text"],
+            "additionalProperties": false
+        },
+        "selection": { "reads": "selected_issue" },
+        "paging": { "mode": "append", "key": "/key" },
+        "view": {}
+    }"#;
     const WHY: &str = "the kind shapes/dot: the view at /node names no node the view language has";
     let config = ShortTempDir::new();
     let good = DOTS.replace(
@@ -2382,11 +2397,12 @@ fn v2_shared_kind_fallback(value_derived: bool) {
         "drawing",
         &[
             ("plugin.json", CONSUMER),
+            ("kinds/retained-note.json", RETAINED_NOTE),
             ("l.js", plugin_support::LOADER),
             (
                 "follow.js",
                 r#"export default (ctx) => ({
-                    type: "combine/placeholder-notes@1",
+                    type: "drawing/retained-note@1",
                     records: [{key:"selection",text:String(ctx.state.dot)}],
                     page: {next_cursor:null,truncated:false},
                 });"#,
@@ -2546,9 +2562,20 @@ fn v2_shared_kind_fallback(value_derived: bool) {
     let prior_fill = panel_result_on(&rig.space, &mut client, 23, "fill", last).unwrap();
     let last_follow = announcement(entry(&completed, "follow")).unwrap().result_id;
     let previous = panel_result_on(&rig.space, &mut client, 25, "follow", last_follow).unwrap();
+    let note = combined::core::parse_kind(
+        combined::model::KindId::parse("drawing/retained-note").unwrap(),
+        1,
+        RETAINED_NOTE.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(previous.kind_hash.as_deref(), Some(note.kind_hash()));
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(previous.result.as_str()).unwrap()["records"],
-        json!([{"key":"selection","text":"42"}])
+        serde_json::from_str::<serde_json::Value>(previous.result.as_str()).unwrap(),
+        json!({
+            "type": "drawing/retained-note@1",
+            "records": [{"key": "selection", "text": "42"}],
+            "page": {"next_cursor": null, "truncated": false},
+        })
     );
 
     set_project(&broken);
