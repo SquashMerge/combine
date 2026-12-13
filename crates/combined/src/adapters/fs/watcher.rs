@@ -665,6 +665,16 @@ impl Shared {
             .collect()
     }
 
+    /// Every space whose `.workspace/` is armed, with that folder's path.
+    fn armed(&self) -> Vec<(SpaceId, PathBuf)> {
+        self.roots()
+            .spaces
+            .iter()
+            .filter(|watched| watched.armed.is_some())
+            .map(|watched| (watched.space.clone(), watched.workspace()))
+            .collect()
+    }
+
     fn arm_error(&self, space: &SpaceId) -> Option<String> {
         self.roots()
             .spaces
@@ -801,15 +811,22 @@ fn settle(shared: &Shared, cell: &WatcherCell, space: &SpaceId) -> notify::Resul
 /// Whether the notify watcher still watches `workspace`. The folder's identity alone can't
 /// tell: a folder made where the armed one was removed can take its inode number, as ext4
 /// gives a freed one out again at once, and inotify's watch ended with the removed folder, so
-/// notify dropped it. True when there is no watcher, or it can't list its watches.
+/// notify dropped it. True when [`watched_paths`] can't tell.
 fn still_watched(cell: &WatcherCell, workspace: &Path) -> bool {
+    watched_paths(cell).is_none_or(|paths| paths.iter().any(|path| path == workspace))
+}
+
+/// The paths notify watches, or `None` when that list can't tell whether a `.workspace/` is
+/// still watched: there is no watcher, it can't list its watches, or it isn't inotify. Only
+/// inotify's watch ends with the folder it was added on; FSEvents watches paths, and lists two
+/// spellings of one folder under one of them, so its list says nothing about a given spelling.
+fn watched_paths(cell: &WatcherCell) -> Option<Vec<PathBuf>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(watcher) = guard.as_ref() else {
-        return true;
-    };
-    watcher.watched_paths().map_or(true, |paths| {
-        paths.iter().any(|watched| watched.path == workspace)
-    })
+    let paths = guard.as_ref()?.watched_paths().ok()?;
+    Some(paths.into_iter().map(|watched| watched.path).collect())
 }
 
 /// One notify watcher for every watched space. Dropping it stops the watching.
@@ -1025,12 +1042,24 @@ fn rearm_loop(
 /// Settles every space whose watch doesn't match the disk. A `.workspace/` armed here that no
 /// event reported, and that was never refused, is logged: its creation event was lost.
 fn check(shared: &Shared, cell: &WatcherCell) {
+    let mut settled = Vec::new();
     for (space, missed) in shared.unsettled() {
         if settle_and_report(shared, cell, &space) && missed {
             eprintln!(
                 "combined: watching {}/{WORKSPACE}, whose creation was not reported",
                 space.0
             );
+        }
+        settled.push(space);
+    }
+    // A `.workspace/` that kept the armed folder's identity but whose watch ended with the
+    // folder it was added on ([`still_watched`]): no identity on disk shows it.
+    let Some(watched) = watched_paths(cell) else {
+        return;
+    };
+    for (space, workspace) in shared.armed() {
+        if !settled.contains(&space) && !watched.contains(&workspace) {
+            settle_and_report(shared, cell, &space);
         }
     }
 }
@@ -1279,6 +1308,7 @@ mod tests {
         assert_eq!(rig.shared.registered().len(), 1, "registered twice");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_workspace_made_again_with_the_same_inode_is_armed_again() {
         // ext4 gives the inode number of a removed folder to the next one made, so the folder
@@ -1304,7 +1334,8 @@ mod tests {
         assert!(!watched(&rig));
         assert!(rig.shared.unsettled().is_empty(), "the disk shows nothing");
 
-        assert!(settle_and_report(&rig.shared, &rig.cell, &rig.space));
+        // The periodic check finds it with no event.
+        check(&rig.shared, &rig.cell);
         assert!(watched(&rig));
         assert_eq!(rig.shared.arms.load(Ordering::SeqCst), 2);
         assert_eq!(
@@ -1316,9 +1347,37 @@ mod tests {
                 "plugins.lock.json"
             ]
         );
+
+        // So does a settle an event asks for.
+        let _ = rig
+            .cell
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .unwatch(&rig.workspace);
+        assert!(!watched(&rig));
+        assert!(settle_and_report(&rig.shared, &rig.cell, &rig.space));
+        assert!(watched(&rig));
+        assert_eq!(rig.shared.arms.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            sent(&mut rig.changes),
+            [
+                "layout.json",
+                "panels",
+                "settings.json",
+                "plugins.lock.json"
+            ]
+        );
         assert_eq!(rig.shared.registered().len(), 1, "registered twice");
         assert!(!settle_and_report(&rig.shared, &rig.cell, &rig.space));
-        assert_eq!(rig.shared.arms.load(Ordering::SeqCst), 2, "armed twice");
+        assert_eq!(rig.shared.arms.load(Ordering::SeqCst), 3, "armed again");
+        check(&rig.shared, &rig.cell);
+        assert_eq!(
+            rig.shared.arms.load(Ordering::SeqCst),
+            3,
+            "a live watch armed again"
+        );
     }
 
     #[test]
