@@ -9,11 +9,17 @@ use crate::adapters::fs::settings::FsSettingsWatch;
 use crate::adapters::sources::{CliRunner, ManagedMcpRunner, StreamCliRunner};
 use crate::core::{SourceBroker, SourceParts};
 use crate::ports::{
-    CliSources, McpProcessSpawner, McpRunner, McpSources, NoSettings, SettingsWatch, StreamRunner,
-    WallClock,
+    ApprovedMcp, CliSources, McpExecution, McpFailure, McpProcessSpawner, McpResult, McpRunner,
+    McpSources, NoSettings, SettingsWatch, StreamRunner, WallClock,
 };
 
 pub struct SourceWiring {
+    pub sources: Arc<dyn CliSources>,
+    pub settings: Arc<dyn SettingsWatch>,
+    pub streams: Arc<dyn StreamRunner>,
+}
+
+pub(super) struct ManagedSourceWiring {
     pub sources: Arc<dyn CliSources>,
     pub settings: Arc<dyn SettingsWatch>,
     pub streams: Arc<dyn StreamRunner>,
@@ -21,22 +27,23 @@ pub struct SourceWiring {
     pub mcp_sources: Arc<dyn McpSources>,
 }
 
-/// Starts the settings watch, if configured, and builds the source runners without starting
-/// any source execution. Child processes use `home` as their default HOME.
+/// Starts the settings watch, if configured, and builds the CLI broker and stream runner.
+/// Child processes use `home` as their default HOME. This entry point stays CLI-only so
+/// callers such as the CLI shim harness can use CLI sources without acquiring authority
+/// to launch MCP servers or make MCP network requests.
 pub fn build(
     settings: Option<PathBuf>,
     home: Option<PathBuf>,
     wall: Arc<dyn WallClock>,
-    mcp_spawner: Arc<dyn McpProcessSpawner>,
 ) -> SourceWiring {
-    build_with_mcp(
+    let settings = watch_settings(settings);
+    let streams = Arc::new(StreamCliRunner::new(home.clone(), Arc::new(FsProjectDirs)));
+    let sources = build_broker(&settings, home, wall, Arc::new(DisabledMcpRunner));
+    SourceWiring {
+        sources,
         settings,
-        home,
-        wall,
-        mcp_spawner,
-        #[cfg(feature = "test-support")]
-        None,
-    )
+        streams,
+    }
 }
 
 pub(super) fn build_with_mcp(
@@ -45,16 +52,8 @@ pub(super) fn build_with_mcp(
     wall: Arc<dyn WallClock>,
     mcp_spawner: Arc<dyn McpProcessSpawner>,
     #[cfg(feature = "test-support")] https_fixture: Option<crate::adapters::sources::HttpsFixture>,
-) -> SourceWiring {
-    let settings: Arc<dyn SettingsWatch> = match settings {
-        Some(path) => Arc::new(FsSettingsWatch::start(path)),
-        None => {
-            eprintln!(
-                "combined: HOME is not set and no --config was given, so there is no settings.json: no CLI source runs"
-            );
-            Arc::new(NoSettings)
-        }
-    };
+) -> ManagedSourceWiring {
+    let settings = watch_settings(settings);
     let streams = Arc::new(StreamCliRunner::new(home.clone(), Arc::new(FsProjectDirs)));
     let mcp = ManagedMcpRunner::new(home.clone(), mcp_spawner);
     #[cfg(feature = "test-support")]
@@ -63,21 +62,59 @@ pub(super) fn build_with_mcp(
         None => mcp,
     };
     let mcp: Arc<dyn McpRunner> = Arc::new(mcp);
-    let sources = Arc::new(SourceBroker::new(SourceParts {
-        settings: Arc::clone(&settings),
-        runner: Arc::new(CliRunner::new(home)),
-        mcp_runner: Arc::clone(&mcp),
-        dirs: Arc::new(FsProjectDirs),
-        clock: Arc::new(MonotonicClock::new()),
-        wall,
-    }));
-    SourceWiring {
+    let sources = build_broker(&settings, home, wall, Arc::clone(&mcp));
+    ManagedSourceWiring {
         mcp_sources: sources.clone(),
         sources,
         settings,
         streams,
         mcp,
     }
+}
+
+fn watch_settings(path: Option<PathBuf>) -> Arc<dyn SettingsWatch> {
+    match path {
+        Some(path) => Arc::new(FsSettingsWatch::start(path)),
+        None => {
+            eprintln!(
+                "combined: HOME is not set and no --config was given, so there is no settings.json: no CLI source runs"
+            );
+            Arc::new(NoSettings)
+        }
+    }
+}
+
+fn build_broker(
+    settings: &Arc<dyn SettingsWatch>,
+    home: Option<PathBuf>,
+    wall: Arc<dyn WallClock>,
+    mcp_runner: Arc<dyn McpRunner>,
+) -> Arc<SourceBroker> {
+    Arc::new(SourceBroker::new(SourceParts {
+        settings: Arc::clone(settings),
+        runner: Arc::new(CliRunner::new(home)),
+        mcp_runner,
+        dirs: Arc::new(FsProjectDirs),
+        clock: Arc::new(MonotonicClock::new()),
+        wall,
+    }))
+}
+
+struct DisabledMcpRunner;
+
+#[async_trait::async_trait]
+impl McpRunner for DisabledMcpRunner {
+    fn eligible(&self, _: &ApprovedMcp) -> Result<(), McpFailure> {
+        Err(McpFailure::NotApproved)
+    }
+
+    async fn execute(&self, _: McpExecution) -> Result<McpResult, McpFailure> {
+        Err(McpFailure::NotApproved)
+    }
+
+    async fn retire(&self, _: &str, _: &str) {}
+
+    async fn shutdown(&self) {}
 }
 
 #[cfg(test)]
@@ -88,7 +125,7 @@ mod tests {
 
     use super::*;
     use crate::model::{parse_host_settings, EntryState, SpaceId};
-    use crate::ports::{McpArguments, McpCall, McpFailure, McpTool, SettingsState};
+    use crate::ports::{McpArguments, McpCall, McpTool, SettingsState};
     use crate::wiring::config::{settings_path, DaemonEnv};
 
     struct Fixed;
@@ -140,7 +177,7 @@ mod tests {
 
     #[test]
     fn no_settings_path_lists_no_sources() {
-        let sources = build(None, None, Arc::new(Fixed), Arc::new(NeverSpawn)).sources;
+        let sources = build(None, None, Arc::new(Fixed)).sources;
         let catalog = sources.list_sources();
         assert!(catalog.sources.is_empty());
         assert_eq!(catalog.settings, SettingsState::Missing);
@@ -155,7 +192,7 @@ mod tests {
             r#"{"version":1,"cli":[{"label":"pwd","program":"/bin/pwd"}]}"#,
         )
         .expect("a settings file");
-        let sources = build(Some(path), None, Arc::new(Fixed), Arc::new(NeverSpawn)).sources;
+        let sources = build(Some(path), None, Arc::new(Fixed)).sources;
         let catalog = sources.list_sources();
         assert_eq!(catalog.settings, SettingsState::Loaded);
         assert_eq!(catalog.sources.len(), 1);
@@ -166,7 +203,14 @@ mod tests {
 
     #[tokio::test]
     async fn idle_mcp_transport_has_no_startup_work_to_join() {
-        let wiring = build(None, None, Arc::new(Fixed), Arc::new(NeverSpawn));
+        let wiring = build_with_mcp(
+            None,
+            None,
+            Arc::new(Fixed),
+            Arc::new(NeverSpawn),
+            #[cfg(feature = "test-support")]
+            None,
+        );
         wiring.mcp.shutdown().await;
         wiring.mcp.shutdown().await;
     }
@@ -183,7 +227,14 @@ mod tests {
             "hash":definition.mcp().servers()[0].definition_hash, "tools":["Read"]
         });
         fs::write(&path, settings.to_string()).unwrap();
-        let wiring = build(Some(path), None, Arc::new(Fixed), Arc::new(NeverSpawn));
+        let wiring = build_with_mcp(
+            Some(path),
+            None,
+            Arc::new(Fixed),
+            Arc::new(NeverSpawn),
+            #[cfg(feature = "test-support")]
+            None,
+        );
         assert_eq!(wiring.sources.list_sources().mcp_sources[0].tools, ["Read"]);
         let approved = wiring
             .mcp_sources
