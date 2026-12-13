@@ -146,6 +146,51 @@ describe('conformance fixtures', () => {
   });
 });
 
+describe('shipped starter kinds', () => {
+  const kindsDir = resolve(import.meta.dirname, '../../../../../crates/combined/src/core/kinds');
+  const kindIds = [
+    'combine/checks',
+    'combine/diff',
+    'combine/issue-detail',
+    'combine/issue-list',
+    'combine/pr-detail',
+    'combine/pr-list',
+  ];
+  const { inputs, cases } = JSON.parse(readFileSync(
+    resolve(import.meta.dirname, '../../fixtures/starter-kinds.json'), 'utf8',
+  )) as {
+    inputs: BindInputs;
+    cases: {
+      name: string;
+      kind: string;
+      records: unknown[];
+      expected: BoundNode;
+      view_only?: true;
+      page?: { next_cursor: string | null; truncated: boolean };
+    }[];
+  };
+
+  it('covers exactly the six starter kinds with result records and one View-only empty case each', () => {
+    expect([...new Set(cases.map(({ kind }) => kind))].sort()).toEqual(kindIds);
+    expect(new Set(cases.map(({ name }) => name)).size).toBe(cases.length);
+    for (const kind of kindIds) {
+      const fixtures = cases.filter((fixture) => fixture.kind === kind);
+      expect(fixtures.some(({ records, view_only }) => records.length > 0 && !view_only), kind).toBe(true);
+      const empty = fixtures.filter(({ records }) => records.length === 0);
+      expect(empty, kind).toHaveLength(1);
+      expect(empty[0], kind).toHaveProperty('view_only', true);
+      expect(empty[0], kind).not.toHaveProperty('page');
+    }
+  });
+
+  it.each(cases)('$name binds the shipped $kind View', ({ kind, records, expected }) => {
+    expect(kindIds).toContain(kind);
+    const file = `${kind.slice('combine/'.length)}.json`;
+    const { view } = JSON.parse(readFileSync(join(kindsDir, file), 'utf8')) as { view: unknown };
+    expect(bindView(view, records, inputs)).toStrictEqual({ ok: true, tree: expected });
+  });
+});
+
 describe('opt-in relative clock observation', () => {
   type ClockFixture = { name: string; view: unknown; records: unknown[] } &
     ({ relativeUntilMs: number | null } | { errorPointer: string });
