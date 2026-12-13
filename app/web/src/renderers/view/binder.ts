@@ -442,13 +442,16 @@ function parseInstant(value: unknown): number | null {
     (daysFromCivil(year, month, day) * 1440 + hour * 60 + minute - offsetMinutes) * MINUTE_MS;
   if (second === 60) {
     // A leap second, admitted where the record checks admit one: in UTC the minute is 23:59 on
-    // the last day of its month. It is taken as second 59 of that minute, so it never rolls over.
+    // the last day of its month. Whatever its fraction, it is the last millisecond of that
+    // minute, as the record checks order it: it never rolls over to the next day, and no leap
+    // instant is earlier than a :59 one, so a relative age never runs backwards.
     const utcDay = Math.floor(minuteStart / DAY_MS);
     const [utcYear, utcMonth, utcDate] = civilFromDays(utcDay);
     if (minuteStart - utcDay * DAY_MS !== DAY_MS - MINUTE_MS) return null;
     if (utcDate !== monthLength(utcYear, utcMonth)) return null;
+    return minuteStart + MINUTE_MS - 1;
   }
-  return minuteStart + Math.min(second, 59) * 1000 + Number(fraction);
+  return minuteStart + second * 1000 + Number(fraction);
 }
 
 function zoneOffset(zone: Zone, ms: number): number {

@@ -472,7 +472,20 @@ describe('formatters', () => {
     expect(boundText(bindOne(text('{/t:time}'), { t: -62167219200000 - 86400000 }))).toBe('-0001-12-31 00:00');
   });
 
-  it('takes a leap second where the record checks admit one, as second 59 of its minute', () => {
+  it('takes a leap second, whatever its fraction, as the last millisecond of its minute', () => {
+    const last = Date.parse('2016-12-31T23:59:59.999Z');
+    const age = (t: string, now: number): string =>
+      boundText(bindView(text('{/t:relative}'), [{ t }], { now_ms: now, zone: 0 }));
+    const instants = ['2016-12-31T23:59:59.999Z', '2016-12-31T23:59:60Z', '2016-12-31T23:59:60.5Z',
+      '2016-12-31T23:59:60.999Z', '2017-01-01T00:59:60+01:00'];
+    for (const t of instants) {
+      expect({ t, age: age(t, last + 59999) }).toEqual({ t, age: 'just now' });
+      expect({ t, age: age(t, last + 60000) }).toEqual({ t, age: '1 min ago' });
+    }
+    expect(age('2016-12-31T23:59:59.000Z', last + 59999)).toBe('1 min ago');
+  });
+
+  it('takes a leap second where the record checks admit one, shown in its own minute', () => {
     for (const [leap, shown] of [
       ['2016-12-31T23:59:60Z', '2016-12-31 23:59'],
       ['2015-06-30T23:59:60.5Z', '2015-06-30 23:59'],
