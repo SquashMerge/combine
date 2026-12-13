@@ -2105,8 +2105,6 @@ impl Server {
     }
 
     fn watch_layout(&mut self, conn: ConnectionId, request: RequestId, space: String, now: Millis) {
-        // The answer's `panels` is what the connection is offered next.
-        self.scheduler.forget_offered(conn);
         let space = SpaceId(space);
         let same_space = self.layouts.watched(conn) == Some(&space);
         let known = self
@@ -2115,6 +2113,13 @@ impl Server {
             .spaces
             .iter()
             .any(|listed| listed.id == space.0);
+        if !known {
+            // A refused watch leaves the connection's current watch as it was: its offer, and an
+            // answer it still waits for (#332).
+            return self.refuse_unknown_space(conn, request);
+        }
+        // The answer's `panels` is what the connection is offered next.
+        self.scheduler.forget_offered(conn);
         if let Some(state) = self.conns.get_mut(&conn) {
             state.watch_unanswered = Some(request);
             state.stream_appends.clear();
@@ -2142,14 +2147,18 @@ impl Server {
                 if let Some(state) = self.conns.get_mut(&conn) {
                     state.watch_unanswered = None;
                 }
-                self.layout_error(
-                    conn,
-                    ErrorCode::UnknownSpace,
-                    "the host lists no such space".to_string(),
-                    request,
-                )
+                self.refuse_unknown_space(conn, request)
             }
         }
+    }
+
+    fn refuse_unknown_space(&mut self, conn: ConnectionId, request: RequestId) {
+        self.layout_error(
+            conn,
+            ErrorCode::UnknownSpace,
+            "the host lists no such space".to_string(),
+            request,
+        )
     }
 
     fn mutate_layout(

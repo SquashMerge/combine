@@ -1264,6 +1264,92 @@ fn a_settled_dependent_panel_pushes_panels_only_when_what_it_shows_changes() {
     assert_eq!(announced.records, 2);
 }
 
+/// Asks `client` to watch a space the host doesn't list, and waits for the refusal.
+fn refused_watch(client: &mut WireClient, request: u64) {
+    let request = RequestId(request);
+    client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request,
+        space: "/not/a/listed/space".to_owned(),
+    }));
+    let DaemonMessage::Error(error) = message_until(
+        client,
+        |message| matches!(message, DaemonMessage::Error(error) if error.request == Some(request)),
+    ) else {
+        unreachable!();
+    };
+    assert_eq!(error.code, ErrorCode::UnknownSpace);
+}
+
+#[test]
+fn a_refused_watch_keeps_the_existing_watch_offered_its_dependent_results() {
+    // #332 review: a refused watch forgot what the connection's current watch was offered, so a
+    // dependent result landing afterwards was never pushed to it.
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    let mut world = World::selection();
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            850,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    assert_eq!(world.quiet_panels(), None);
+    refused_watch(&mut world.client, 851);
+    world.finish(2, &log_result(1));
+    let offered = world.next(&world.client, QUIET, |message| match message {
+        DaemonMessage::Panels(panels)
+            if panels.request.is_none()
+                && entry(panels, "detail")
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.announcement.is_some()) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(
+        offered.is_some(),
+        "the old watch never got its selected result"
+    );
+}
+
+#[test]
+fn a_refused_watch_does_not_release_panels_ahead_of_the_first_layout() {
+    // A refused watch cleared the gate an earlier watch still waiting for its first layout
+    // holds, so a `panels` push could precede the layout that answers that watch.
+    let (mut world, store) = World::stalling();
+    let stalled = store.stall(&world.space, combined::core::LAYOUT_FILE);
+    world.client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request: RequestId(853),
+        space: world.space.0.clone(),
+    }));
+    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    refused_watch(&mut world.client, 854);
+    let created = world.mcp.tool(
+        "create_panel",
+        json!({"id":"gated","renderer":"markdown","content":"hello"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    let premature = world.next(&world.client, QUIET, |message| match message {
+        DaemonMessage::Panels(panels) if panels.panels.iter().any(|panel| panel.id == "gated") => {
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(
+        premature.is_none(),
+        "panels preceded the first layout answer"
+    );
+    stalled.release();
+}
+
 #[test]
 fn a_panels_push_during_a_settings_read_is_replaced_once_the_read_lands() {
     // #332 review: a push the daemon sends for an unrelated change while a settings read is in
