@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "title": "Checks",
+  "record": "combine/check@1",
+  "selection": { "reads": "selected_pr" },
+  "view": {
+    "node": "table",
+    "columns": [
+      { "label": "Name", "cell": { "node": "text", "value": "/name" }, "sort": "/name" },
+      { "label": "State", "cell": { "node": "text", "value": "/state" }, "sort": "/state" },
+      {
+        "label": "Subject",
+        "cell": { "node": "text", "value": "/subject/ref/id", "tooltip": "/subject/type" },
+        "sort": "/subject/ref/id"
+      },
+      {
+        "label": "Finished",
+        "cell": { "node": "time", "value": "/finished_at", "format": "datetime" },
+        "sort": "/finished_at"
+      }
+    ],
+    "empty": { "node": "empty", "text": "No checks." }
+  }
+}

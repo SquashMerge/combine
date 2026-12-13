@@ -250,8 +250,8 @@ fn the_index_holds_the_built_in_kinds_and_each_loaded_plugins_kinds() {
     let list = setter("selected_issue", r#"{"type":"object"}"#);
     let plugin = acme('a', &list);
     let index = indexed(std::slice::from_ref(&plugin));
-    assert!(index.built_in(1, "placeholder-issues").is_some());
-    assert!(index.built_in(2, "placeholder-issues").is_none());
+    assert!(index.built_in(1, "issue-list").is_some());
+    assert!(index.built_in(2, "issue-list").is_none());
     assert!(index.built_in(1, "nothing").is_none());
     let kind = index.plugin_kind(&"a".repeat(64), "list").unwrap();
     assert_eq!(kind.id().to_string(), "acme/list");
@@ -335,14 +335,11 @@ fn a_kind_with_no_default_read_reads_nothing_and_so_does_on_event() {
 #[test]
 fn a_panel_type_fills_a_built_in_kind_and_another_plugins_kind() {
     let built_in = [jira(
-        r#"{"title":"P","kind":"combine@1/placeholder-issues","loader":"l.js"}"#,
+        r#"{"title":"P","kind":"combine@1/issue-list","loader":"l.js"}"#,
         &[],
     )];
     let kinds = resolved_kinds(&built_in, &indexed(&built_in)).unwrap();
-    assert_eq!(
-        kinds.filled.unwrap().id().to_string(),
-        "combine/placeholder-issues"
-    );
+    assert_eq!(kinds.filled.unwrap().id().to_string(), "combine/issue-list");
     let list = setter("selected_issue", r#"{"type":"object"}"#);
     let mut plugins = vec![jira(FILLS_ACME, &[]), acme('a', &list)];
     let kinds = resolved_kinds(&plugins, &indexed(&plugins)).unwrap();
@@ -472,10 +469,10 @@ fn r6_and_r7_the_built_in_kinds() {
         missing(panel, &[], vec![]),
         "This panel fills combine@1/nothing, which isn't installed on this host: Combine has no built-in kind combine/nothing"
     );
-    let panel = r#"{"title":"P","kind":"combine@2/placeholder-issues","loader":"l.js"}"#;
+    let panel = r#"{"title":"P","kind":"combine@2/issue-list","loader":"l.js"}"#;
     assert_eq!(
         missing(panel, &[], vec![]),
-        "This panel fills combine@2/placeholder-issues, which isn't installed on this host: Combine's built-in kinds are at major 1"
+        "This panel fills combine@2/issue-list, which isn't installed on this host: Combine's built-in kinds are at major 1"
     );
 }
 

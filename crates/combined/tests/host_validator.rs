@@ -60,11 +60,26 @@ fn refusal(output: LoaderOutput) -> RecordRefusal {
 }
 
 fn notes_schema() -> RecordSchema {
-    let id = KindId::parse("combine/placeholder-notes").expect("a valid kind id");
+    let id = KindId::parse("acme/note").expect("a valid kind id");
     KindRegistry::with_built_ins()
         .expect("the built-in kinds load")
-        .resolve(&id)
-        .expect("the placeholder kind is built in")
+        .register_plugin_kind(
+            id,
+            1,
+            br#"{
+                "version": 1, "title": "Note", "view": {},
+                "record": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "text": { "type": "string", "maxLength": 4096 }
+                    },
+                    "required": ["key", "text"],
+                    "additionalProperties": false
+                }
+            }"#,
+        )
+        .expect("the note kind registers")
         .record_schema()
 }
 
@@ -149,11 +164,30 @@ async fn a_kind_from_the_registry_runs_with_its_own_record_schema() {
         (Some(0), "/text")
     );
     let extra = refusal(
-        run(&loader(r#"[{ key: "k", text: "t", x: 1 }]"#), Some(schema))
-            .await
-            .output,
+        run(
+            &loader(r#"[{ key: "k", text: "t", x: 1 }]"#),
+            Some(schema.clone()),
+        )
+        .await
+        .output,
     );
     assert_eq!((extra.index, extra.pointer.as_str()), (Some(0), "/x"));
+    let long_text = refusal(
+        run(
+            &loader(r#"[{ key: "k", text: "t".repeat(4097) }]"#),
+            Some(schema),
+        )
+        .await
+        .output,
+    );
+    assert_eq!(
+        (long_text.index, long_text.pointer.as_str()),
+        (Some(0), "/text")
+    );
+    assert_eq!(
+        long_text.summary,
+        "record 0: the value at the pointer is 4097 bytes of JSON text; the limit is 4096"
+    );
 }
 
 #[tokio::test]

@@ -553,8 +553,10 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
 mod v2_startup {
     use super::*;
     use crate::adapters::fs::data_dir::DataDirError;
+    use crate::core::KindRegistry;
     use crate::model::{
-        plugin_hash, PluginInstall, Release, Scope, SpawnSpec, TermEvent, TermInfo, TrustFile,
+        plugin_hash, KindId, PluginInstall, Release, Scope, SpawnSpec, TermEvent, TermInfo,
+        TrustFile,
     };
     use crate::ports::{
         AttachOptions, Attachment, BackendResult, Capabilities, LoaderEngineError, LoaderEvents,
@@ -563,6 +565,7 @@ mod v2_startup {
     use crate::testing::{FakeBackend, FakeConfig, ShortTempDir, WireClient};
     use combine_protocol::TermId;
     use futures::stream::BoxStream;
+    use serde_json::Value;
     use std::fs;
     use std::sync::atomic::AtomicU64;
     use std::sync::{mpsc, Mutex};
@@ -633,7 +636,7 @@ mod v2_startup {
     struct Observe {
         real: Arc<dyn ViewCheck>,
         socket: PathBuf,
-        seen: Mutex<Vec<String>>,
+        seen: Mutex<Vec<Value>>,
     }
 
     impl ViewCheck for Observe {
@@ -647,13 +650,31 @@ mod v2_startup {
                 !self.socket.exists(),
                 "checking after the daemon bound its socket"
             );
-            self.seen.lock().unwrap().push(view.to_owned());
+            self.seen
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(view).unwrap());
             self.real.check(view, expired, stop)
         }
     }
 
+    fn shipped_view(registry: &KindRegistry, name: &str) -> Value {
+        let id = KindId::new("combine", name).unwrap();
+        registry.resolve(&id).unwrap().view().unwrap().clone()
+    }
+
     #[tokio::test]
     async fn shipped_kinds_are_checked_before_serving_with_or_without_host_trust() {
+        let registry = KindRegistry::with_built_ins().unwrap();
+        let shipped = [
+            "checks",
+            "diff",
+            "issue-detail",
+            "issue-list",
+            "pr-detail",
+            "pr-list",
+        ]
+        .map(|name| shipped_view(&registry, name));
         for configured in [true, false] {
             let dir = ShortTempDir::new();
             if configured {
@@ -720,11 +741,10 @@ mod v2_startup {
                 timeout(WAIT, task).await.unwrap().unwrap().unwrap(),
                 Served::Stopped
             );
-            let expected = if configured {
-                vec!["{}", "{}", VIEW]
-            } else {
-                vec!["{}", "{}"]
-            };
+            let mut expected = shipped.to_vec();
+            if configured {
+                expected.push(serde_json::from_str(VIEW).unwrap());
+            }
             // The watcher may reread, but it must not recheck an unchanged authored refusal.
             assert_eq!(*check.seen.lock().unwrap(), expected);
         }
@@ -783,7 +803,7 @@ mod v2_startup {
             assert!(matches!(error, StartError::Runtime(_)));
             assert_eq!(
                 error.to_string(),
-                format!("the kind combine/placeholder-issues: {reason}")
+                format!("the kind combine/checks: {reason}")
             );
             assert_no_listener(&dir);
         }
@@ -840,7 +860,11 @@ mod v2_startup {
 
     #[test]
     fn shipped_kinds_share_the_remainder_and_reject_a_late_pass() {
-        struct Advance(Arc<AtomicU64>);
+        struct Advance {
+            ms: Arc<AtomicU64>,
+            checks: Value,
+            diff: Value,
+        }
         impl ViewCheck for Advance {
             fn check(
                 &self,
@@ -848,15 +872,17 @@ mod v2_startup {
                 expired: Expired,
                 _: Arc<AtomicBool>,
             ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
-                assert_eq!(view, "{}");
+                let view: Value = serde_json::from_str(view).unwrap();
                 assert!(!expired());
-                if self.0.load(Ordering::Relaxed) == 0 {
-                    self.0.store(700, Ordering::Relaxed);
+                if self.ms.load(Ordering::Relaxed) == 0 {
+                    assert_eq!(view, self.checks);
+                    self.ms.store(700, Ordering::Relaxed);
                     assert!(!expired());
                 } else {
-                    self.0.store(999, Ordering::Relaxed);
+                    assert_eq!(view, self.diff);
+                    self.ms.store(999, Ordering::Relaxed);
                     assert!(!expired());
-                    self.0.store(1000, Ordering::Relaxed);
+                    self.ms.store(1000, Ordering::Relaxed);
                     assert!(expired(), "the second kind must not get a fresh second");
                 }
                 Ok(Vec::new())
@@ -865,13 +891,18 @@ mod v2_startup {
 
         let base = Instant::now();
         let ms = Arc::new(AtomicU64::new(0));
-        let checker = Advance(ms.clone());
+        let registry = KindRegistry::with_built_ins().unwrap();
+        let checker = Advance {
+            ms: ms.clone(),
+            checks: shipped_view(&registry, "checks"),
+            diff: shipped_view(&registry, "diff"),
+        };
         let result = panels::check_shipped(&checker, &Arc::default(), move || {
             base + Duration::from_millis(ms.load(Ordering::Relaxed))
         });
         assert_eq!(
             result.unwrap_err().to_string(),
-            "the kind combine/placeholder-notes: the view check could not finish (time limit)"
+            "the kind combine/diff: the view check could not finish (time limit)"
         );
     }
 

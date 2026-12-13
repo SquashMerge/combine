@@ -696,20 +696,124 @@ fn every_built_in_kind_passes_the_metamodel() {
 }
 
 #[test]
+fn starter_kinds_keep_their_record_selection_and_paging_contracts() {
+    enum Selection {
+        Reads(&'static str),
+        Sets(&'static str),
+    }
+    let cases = [
+        (
+            "checks",
+            RecordType::Check,
+            Selection::Reads("selected_pr"),
+            None,
+        ),
+        (
+            "diff",
+            RecordType::Diff,
+            Selection::Reads("selected_pr"),
+            Some((PagingMode::Append, "/path")),
+        ),
+        (
+            "issue-detail",
+            RecordType::IssueDetail,
+            Selection::Reads("selected_issue"),
+            None,
+        ),
+        (
+            "issue-list",
+            RecordType::Issue,
+            Selection::Sets("selected_issue"),
+            Some((PagingMode::Snapshot, "/ref")),
+        ),
+        (
+            "pr-detail",
+            RecordType::PullRequestDetail,
+            Selection::Reads("selected_pr"),
+            None,
+        ),
+        (
+            "pr-list",
+            RecordType::PullRequest,
+            Selection::Sets("selected_pr"),
+            Some((PagingMode::Snapshot, "/ref")),
+        ),
+    ];
+    assert_eq!(
+        BUILT_IN_KINDS.map(|(name, _)| name),
+        cases.each_ref().map(|(name, ..)| *name)
+    );
+
+    let registry = registry();
+    for (name, record, selection, paging) in cases {
+        let id = id(&format!("combine/{name}"));
+        let kind = registry.resolve(&id).expect("starter kind is built in");
+        assert_eq!(kind.id(), &id);
+        assert_eq!(kind.major(), 1, "{name}");
+        assert_eq!(kind.description(), None, "{name}");
+        assert_eq!(kind.record_schema(), record.record_schema(), "{name}");
+        assert_eq!(
+            kind.paging()
+                .map(|paging| (paging.mode, paging.key.as_str())),
+            paging,
+            "{name}"
+        );
+
+        let actual = kind.selection().expect("a starter kind selection contract");
+        match selection {
+            Selection::Reads(key) => {
+                assert_eq!(actual.reads(), Some(key), "{name}");
+                assert_eq!((actual.sets(), actual.value()), (None, None), "{name}");
+                assert!(actual.schema().is_none(), "{name}");
+            }
+            Selection::Sets(key) => {
+                assert_eq!(
+                    (actual.sets(), actual.value()),
+                    (Some(key), Some("/ref")),
+                    "{name}"
+                );
+                assert_eq!(actual.reads(), None, "{name}");
+                let schema: Value = serde_json::from_str(record.schema_text()).unwrap();
+                let expected = schema
+                    .pointer("/properties/ref")
+                    .expect("registry Ref schema");
+                assert_eq!(
+                    canonical_json(actual.schema().expect("selection schema").json()),
+                    canonical_json(expected),
+                    "{name}"
+                );
+            }
+        }
+    }
+    for retired in ["combine/placeholder-issues", "combine/placeholder-notes"] {
+        assert!(registry.resolve(&id(retired)).is_err(), "{retired}");
+    }
+}
+
+#[test]
 fn a_kind_gives_its_record_schema() {
     assert_eq!(
-        built_in("placeholder-issues").record_schema(),
+        built_in("issue-list").record_schema(),
         RecordSchema::Registry("combine/issue@1".to_owned())
     );
-    let notes = built_in("placeholder-notes");
-    let KindRecord::Own(schema) = notes.record() else {
-        panic!("placeholder-notes has its own schema");
+    let own = parse(&with(
+        "record",
+        json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"],
+            "additionalProperties": false
+        }),
+    ))
+    .expect("a kind with its own schema");
+    let KindRecord::Own(schema) = own.record() else {
+        panic!("acme/sprint has its own schema");
     };
     let text = canonical_json(schema.json());
     assert_eq!(
-        notes.record_schema(),
+        own.record_schema(),
         RecordSchema::Kind {
-            record_type: "combine/placeholder-notes@1".to_owned(),
+            record_type: "acme/sprint@1".to_owned(),
             schema: text.as_str().into(),
         }
     );
