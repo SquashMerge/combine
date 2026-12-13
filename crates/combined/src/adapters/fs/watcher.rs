@@ -11,7 +11,9 @@
 //! report a replaced folder as only a creation, without its removal, and can drop or hold back
 //! events, so an event naming the folder, a rescan and a watcher error each make the re-arm
 //! thread compare the watch with the disk, and so does a periodic check. The watch remembers
-//! which folder (device and inode) it armed, so a replaced `.workspace/` is armed again.
+//! which folder (device and inode) it armed, so a replaced `.workspace/` is armed again, and
+//! asks notify whether it still watches the folder, since a new one can take the inode number
+//! of one that was removed.
 //!
 //! Nor does a change to a file rest on its event. On a busy host `fseventsd` delivers events
 //! minutes late (#320, #329), so the re-arm thread also checks every second what each space's
@@ -753,8 +755,9 @@ const ARM_TRIES: usize = 2;
 const SETTLE_TRIES: usize = 3;
 
 /// Brings `space`'s watch in line with its `.workspace/` on disk: one that is watched but gone
-/// is marked as not watched, one that was replaced since it was armed is armed again, and
-/// [`arm`] watches one that exists and isn't watched. True when this call began watching it.
+/// is marked as not watched, one that was replaced since it was armed, or whose watch notify
+/// dropped ([`still_watched`]), is armed again, and [`arm`] watches one that exists and isn't
+/// watched. True when this call began watching it.
 ///
 /// The folder is looked up without `roots` held. If the space changed meanwhile (armed,
 /// disarmed or no longer watched), the lookup is stale: it is dropped and the space read again.
@@ -767,6 +770,7 @@ fn settle(shared: &Shared, cell: &WatcherCell, space: &SpaceId) -> notify::Resul
             return arm(shared, cell, space);
         };
         let found = (shared.identify)(&workspace);
+        let alive = found == Some(armed) && still_watched(cell, &workspace);
         let mut roots = shared.roots();
         let Some(watched) = roots
             .spaces
@@ -779,7 +783,7 @@ fn settle(shared: &Shared, cell: &WatcherCell, space: &SpaceId) -> notify::Resul
             continue;
         }
         match found {
-            Some(found) if found == armed => return Ok(false),
+            Some(_) if alive => return Ok(false),
             Some(_) => {
                 watched.armed = None;
                 drop(roots);
@@ -792,6 +796,20 @@ fn settle(shared: &Shared, cell: &WatcherCell, space: &SpaceId) -> notify::Resul
         }
     }
     Ok(false)
+}
+
+/// Whether the notify watcher still watches `workspace`. The folder's identity alone can't
+/// tell: a folder made where the armed one was removed can take its inode number, as ext4
+/// gives a freed one out again at once, and inotify's watch ended with the removed folder, so
+/// notify dropped it. True when there is no watcher, or it can't list its watches.
+fn still_watched(cell: &WatcherCell, workspace: &Path) -> bool {
+    let guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(watcher) = guard.as_ref() else {
+        return true;
+    };
+    watcher.watched_paths().map_or(true, |paths| {
+        paths.iter().any(|watched| watched.path == workspace)
+    })
 }
 
 /// One notify watcher for every watched space. Dropping it stops the watching.
@@ -1259,6 +1277,48 @@ mod tests {
         );
         assert!(rig.shared.unsettled().is_empty());
         assert_eq!(rig.shared.registered().len(), 1, "registered twice");
+    }
+
+    #[test]
+    fn a_workspace_made_again_with_the_same_inode_is_armed_again() {
+        // ext4 gives the inode number of a removed folder to the next one made, so the folder
+        // made again looks like the one that was armed.
+        let mut rig = rig_with(Box::new(|path| path.is_dir().then_some((1, 1))));
+        std::fs::create_dir(&rig.workspace).unwrap();
+        assert!(arm(&rig.shared, &rig.cell, &rig.space).unwrap());
+        std::fs::remove_dir(&rig.workspace).unwrap();
+        std::fs::create_dir(&rig.workspace).unwrap();
+        // inotify's watch ended with the removed folder, and notify dropped it.
+        let watched = |rig: &Rig| {
+            let cell = rig.cell.lock().unwrap();
+            let paths = cell.as_ref().unwrap().watched_paths().unwrap();
+            paths.iter().any(|watched| watched.path == rig.workspace)
+        };
+        let _ = rig
+            .cell
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .unwatch(&rig.workspace);
+        assert!(!watched(&rig));
+        assert!(rig.shared.unsettled().is_empty(), "the disk shows nothing");
+
+        assert!(settle_and_report(&rig.shared, &rig.cell, &rig.space));
+        assert!(watched(&rig));
+        assert_eq!(rig.shared.arms.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            sent(&mut rig.changes),
+            [
+                "layout.json",
+                "panels",
+                "settings.json",
+                "plugins.lock.json"
+            ]
+        );
+        assert_eq!(rig.shared.registered().len(), 1, "registered twice");
+        assert!(!settle_and_report(&rig.shared, &rig.cell, &rig.space));
+        assert_eq!(rig.shared.arms.load(Ordering::SeqCst), 2, "armed twice");
     }
 
     #[test]
