@@ -2,11 +2,15 @@
 
 Combine is one desktop window over the [herdr-core](https://github.com/herdrdev/herdr-core) agent terminals on each of your machines, plus the panels your agents build next to them: diagrams, tables, logs and views of the tools they use. It is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
-A small daemon on each agent host owns the terminals, the agents' MCP server and the panel loaders. The macOS app is a client that reaches each daemon over SSH, or over a Unix socket on the same machine. The daemon opens no network port.
+A small daemon on each agent host owns the terminals, the agents' MCP server and the panel loaders. The desktop app is a client that reaches each daemon over SSH, or over a Unix socket on the same machine. The daemon opens no network port.
+
+## Install
+
+Combine runs on macOS (Apple silicon and Intel) and Linux (x86_64 and arm64). Releases are on the [releases page](https://github.com/SquashMerge/combine/releases); [docs/install.md](docs/install.md) covers herdr-core, the daemon and CLI, running the daemon as a service, the app and adding hosts.
 
 ## Status
 
-Early. The design is in [SPEC.md](SPEC.md). The M0 terminal-fidelity spike is done ([findings](spike/m0/FINDINGS.md)), and M1 (daemon, streaming terminals, hosts) is next ([plan](docs/m1-plan.md)). Nothing is usable yet.
+Early: 0.1.0 is the first release. The design and the milestones are in [SPEC.md](SPEC.md).
 
 ## Working on it
 

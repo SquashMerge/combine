@@ -1,5 +1,6 @@
-import sys, time, struct, json, re
-sys.path.insert(0, '/Users/jcarreira/projects/squashmerge/combine/spike/m0/tools')
+import os, sys, time, struct, json, re
+M0 = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(M0, 'tools'))
 from hcframe import *
 mode = sys.argv[1]  # "viewer" or "noviewer"
 out = "/tmp/cm0/q_%s.json" % mode
@@ -7,7 +8,7 @@ c0 = Conn()
 name = "q" + mode
 try: c0.call("terminal.kill", {"terminal": name}); c0.call("terminal.rm", {"terminal": name})
 except Exception: pass
-c0.call("terminal.run", {"argv": ["python3", "/Users/jcarreira/projects/squashmerge/combine/spike/m0/fixtures/queries.py", out], "name": name, "no_parent": True, "size": {"cols": 80, "rows": 24}})
+c0.call("terminal.run", {"argv": ["python3", os.path.join(M0, 'fixtures/queries.py'), out], "name": name, "no_parent": True, "size": {"cols": 80, "rows": 24}})
 time.sleep(0.4)
 disp = {"fg":"#ddeeff","bg":"#112233","cursor":"#aabbcc","cell":[9,18]}
 A = Conn(); ra = A.attach(name, 80, 24, display=disp if mode=="viewer" else {}, observe=(mode!="viewer")); ch = ra["channel"]

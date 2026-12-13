@@ -45,7 +45,7 @@
     "line 30 fn main() { let x = \"str\"; // comment }",
     "line 31 lorem ipsum dolor sit amet lorem ipsum dolor sit amet",
     "line 32 lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem ipsum dolor sit amet",
-    "/Users/jcarreira/projects/squashmerge/combine/spike/m0/fixtures/sample.txt"
+    "/Users/developer/projects/squashmerge/combine/spike/m0/fixtures/sample.txt"
    ],
    "reference": [
     "line 15 fn main() { let x = \"str\"; // comment }",
@@ -71,7 +71,7 @@
     "line 31 lorem ipsum dolor sit amet lorem ipsum dolor sit amet",
     "line 32 lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem ipsum dolor",
     "sit amet",
-    "/Users/jcarreira/projects/squashmerge/combine/spike/m0/fixtures/sample.txt"
+    "/Users/developer/projects/squashmerge/combine/spike/m0/fixtures/sample.txt"
    ]
   },
   "b_resume_reply": {
@@ -155,7 +155,7 @@
     "line 30 fn main() { let x = \"str\"; // comment }",
     "line 31 lorem ipsum dolor sit amet lorem ipsum dolor sit amet",
     "line 32 lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem ipsum dolor sit amet",
-    "/Users/jcarreira/projects/squashmerge/combine/spike/m0/fixtures/sample.txt"
+    "/Users/developer/projects/squashmerge/combine/spike/m0/fixtures/sample.txt"
    ],
    "reference": [
     "line 15 fn main() { let x = \"str\"; // comment }",
@@ -181,7 +181,7 @@
     "line 31 lorem ipsum dolor sit amet lorem ipsum dolor sit amet",
     "line 32 lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem ipsum dolor",
     "sit amet",
-    "/Users/jcarreira/projects/squashmerge/combine/spike/m0/fixtures/sample.txt"
+    "/Users/developer/projects/squashmerge/combine/spike/m0/fixtures/sample.txt"
    ]
   },
   "live_less_quit_restores_main_screen": {

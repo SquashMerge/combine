@@ -3,7 +3,7 @@
  * sha256 35b9afc8544b23f12ff80ccd382b0a8cb510019ab532ded12811c941ba359fec app/web/src/renderers/view/schema.ts
  * sha256 2206cef049531b1d3ea1645f997038b124c5b3eb2e9281095f9ba640fd59a960 app/web/src/renderers/view/validate.ts
  * sha256 626feed4c0987c7cefb9fb144f5457bf1107a6a4ce5ec8a8093530aa7b9d713d tools/build-binder
- * sha256 9adf8a0b0174ecab4629a382bdb0658d8501e47e6a0b69bbd922503f441eb5f3 app/web/package-lock.json
+ * sha256 9add23855ebf679ac9cc0ffcd69d5d3ffb11802ea456f0c50a393d43794d72b4 app/web/package-lock.json
  * sha256 dab940286ac47a2f32337d584543a6064e6775cb66f44fe2dbd9b4062a466d92 body
  */
 var CombineBinder = (function(exports) {

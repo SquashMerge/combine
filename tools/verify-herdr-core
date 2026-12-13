@@ -39,7 +39,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-heavy=${COMBINE_HEAVY_SH:-/Users/jcarreira/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh}
+heavy=${COMBINE_HEAVY_SH:-$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh}
 if [ -z "${MIMIR_HEAVY_LOCK_HELD:-}" ] && [ -x "$heavy" ]; then
   exec "$heavy" sh "$root/tools/verify-herdr-core" "$@"
 fi

@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import { newTerm, write } from './state.mjs';
 
 const T_JSON = 1, T_DATA = 2, T_INPUT = 3;
-export const M0D = process.env.M0D || '/Users/jcarreira/projects/squashmerge/combine-targets/m0-spike/release/m0d';
+export const M0D = process.env.M0D || `${process.env.HOME}/projects/squashmerge/combine-targets/m0-spike/release/m0d`;
 export const DAEMON_SOCK = process.env.M0D_SOCK || '/tmp/cm0/m0d.sock';
 
 export function sshBridge(sock = DAEMON_SOCK, host = process.env.M0_SSH_HOST || 'localhost') {
