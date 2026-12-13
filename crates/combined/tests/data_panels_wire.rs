@@ -1165,6 +1165,282 @@ fn distinct_clients_get_only_their_own_checked_detail_and_offers() {
     assert_eq!(reused.mark, ResultMark::Stale);
 }
 
+/// The `panels` pushes (no `request`) `client` gets until a message `until` picks arrives.
+fn pushes_until(client: &WireClient, until: impl Fn(&DaemonMessage) -> bool) -> usize {
+    let deadline = Instant::now() + WAIT;
+    let mut pushes = 0;
+    loop {
+        let message = client.recv_waiting(deadline.saturating_duration_since(Instant::now()));
+        if until(&message) {
+            return pushes;
+        }
+        if matches!(&message, DaemonMessage::Panels(panels) if panels.request.is_none()) {
+            pushes += 1;
+        }
+    }
+}
+
+#[test]
+fn a_settled_dependent_panel_pushes_panels_only_when_what_it_shows_changes() {
+    // #332: every selection turn pushed a space with a dependent panel its panels, changed or
+    // not, so a daemon whose passes kept re-dirtying the selection pushed them forever.
+    use combine_protocol::{PinPanel, SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    let mut world = World::selection();
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            801,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    let first = selection_offer(&world.space, &mut world.client, 802);
+    let settled = Instant::now() + WAIT;
+    while world.quiet_panels().is_some() {
+        assert!(
+            Instant::now() < settled,
+            "the settled panels kept being pushed"
+        );
+    }
+
+    // A refused pin runs a selection turn that changes nothing the client is shown.
+    for request in 803..806 {
+        let request = RequestId(request);
+        world.client.send(&ClientMessage::PinPanel(PinPanel {
+            request,
+            space: world.space.0.clone(),
+            panel: "detail".to_owned(),
+        }));
+        let pushes = pushes_until(&world.client, |message| match message {
+            DaemonMessage::Error(error) => error.request == Some(request),
+            DaemonMessage::PanelPinned(pinned) => pinned.request == request,
+            _ => false,
+        });
+        assert_eq!(pushes, 0, "an unchanged dependent panel was pushed again");
+    }
+    assert_eq!(world.quiet_panels(), None);
+
+    // A real change is still pushed: the result of a new pick.
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            806,
+            "selected_issue",
+            selection_ref("8"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(4));
+    world.finish(3, &log_result(2));
+    let DaemonMessage::Panels(pushed) = message_until(&world.client, |message| match message {
+        DaemonMessage::Panels(panels) => {
+            panels.request.is_none()
+                && entry(panels, "detail")
+                    .plugin
+                    .as_ref()
+                    .and_then(|plugin| plugin.announcement.as_ref())
+                    .is_some_and(|announced| announced.result_id != first.result_id)
+        }
+        _ => false,
+    }) else {
+        unreachable!()
+    };
+    let announced = entry(&pushed, "detail")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .clone()
+        .unwrap();
+    assert_eq!(announced.records, 2);
+}
+
+/// Asks `client` to watch a space the host doesn't list, and waits for the refusal.
+fn refused_watch(client: &mut WireClient, request: u64) {
+    let request = RequestId(request);
+    client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request,
+        space: "/not/a/listed/space".to_owned(),
+    }));
+    let DaemonMessage::Error(error) = message_until(
+        client,
+        |message| matches!(message, DaemonMessage::Error(error) if error.request == Some(request)),
+    ) else {
+        unreachable!();
+    };
+    assert_eq!(error.code, ErrorCode::UnknownSpace);
+}
+
+#[test]
+fn a_refused_watch_keeps_the_existing_watch_offered_its_dependent_results() {
+    // #332 review: a refused watch forgot what the connection's current watch was offered, so a
+    // dependent result landing afterwards was never pushed to it.
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    let mut world = World::selection();
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            850,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    assert_eq!(world.quiet_panels(), None);
+    refused_watch(&mut world.client, 851);
+    world.finish(2, &log_result(1));
+    let offered = world.next(&world.client, QUIET, |message| match message {
+        DaemonMessage::Panels(panels)
+            if panels.request.is_none()
+                && entry(panels, "detail")
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.announcement.is_some()) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(
+        offered.is_some(),
+        "the old watch never got its selected result"
+    );
+}
+
+#[test]
+fn a_refused_watch_does_not_release_panels_ahead_of_the_first_layout() {
+    // A refused watch cleared the gate an earlier watch still waiting for its first layout
+    // holds, so a `panels` push could precede the layout that answers that watch.
+    let (mut world, store) = World::stalling();
+    let stalled = store.stall(&world.space, combined::core::LAYOUT_FILE);
+    world.client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request: RequestId(853),
+        space: world.space.0.clone(),
+    }));
+    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    refused_watch(&mut world.client, 854);
+    let created = world.mcp.tool(
+        "create_panel",
+        json!({"id":"gated","renderer":"markdown","content":"hello"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    let premature = world.next(&world.client, QUIET, |message| match message {
+        DaemonMessage::Panels(panels) if panels.panels.iter().any(|panel| panel.id == "gated") => {
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(
+        premature.is_none(),
+        "panels preceded the first layout answer"
+    );
+    stalled.release();
+}
+
+#[test]
+fn a_panels_push_during_a_settings_read_is_replaced_once_the_read_lands() {
+    // #332 review: a push the daemon sends for an unrelated change while a settings read is in
+    // flight shows the selected result as not ready. Once the read lands the result is current
+    // again, and the watcher must be pushed it, not left with the interim view.
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+
+    let (base, store) = World::stalling();
+    let mut world = World::selection_in(base);
+    let mut observer = world.rig.client();
+    selection_snapshot(&world.space, &mut observer, 860);
+
+    // These plugins read no settings, so they still run with an unusable settings file, and
+    // reading it again changes nothing the space itself announces.
+    world.write(SETTINGS, "{");
+    world.entry_until("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.kind.is_none())
+    });
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            861,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    let result_id = |panels: &combine_protocol::Panels| {
+        entry(panels, "detail")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .announcement
+            .as_ref()
+            .map(|result| result.result_id)
+    };
+    let stable = world.panels_until(|panels| result_id(panels).is_some());
+    let expected = result_id(&stable);
+
+    let pending = store.stall(&world.space, SETTINGS);
+    world.write(SETTINGS, "{ ");
+    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    let created = world.mcp.tool(
+        "create_panel",
+        json!({"id":"side","renderer":"markdown","content":"unrelated change"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    let passing = world.panels_until(|panels| {
+        panels.request.is_none() && panels.panels.iter().any(|panel| panel.id == "side")
+    });
+    assert_eq!(
+        result_id(&passing),
+        None,
+        "the read hides the result meanwhile"
+    );
+    pending.release();
+
+    // An execution manifest is answered only once the read has landed.
+    let mut request = 862;
+    assert!(daemon_support::wait_until(WAIT, || {
+        request += 1;
+        let request = RequestId(request);
+        observer.send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+            request,
+            space: world.space.0.clone(),
+            panel: "detail".to_owned(),
+        }));
+        matches!(
+            message_until(&observer, |message| match message {
+                DaemonMessage::ExecutionManifest(manifest) => manifest.request == request,
+                DaemonMessage::Error(error) => error.request == Some(request),
+                _ => false,
+            }),
+            DaemonMessage::ExecutionManifest(_)
+        )
+    }));
+    let restored = world.next(&world.client, QUIET, |message| match message {
+        DaemonMessage::Panels(panels) if result_id(panels) == expected => Some(()),
+        _ => None,
+    });
+    assert!(restored.is_some(), "the watcher never got its result back");
+}
+
 #[test]
 fn successful_layout_watches_activate_observed_transports_in_either_order() {
     use combine_protocol::{
@@ -1486,8 +1762,13 @@ fn a_checked_dependent_reply_waits_through_a_superseded_lock_read() {
     let detail = entry(&pending, "detail").plugin.as_ref().unwrap();
     assert!(!detail.selection_empty);
     assert!(detail.announcement.is_none());
+    // The rewrite changes nothing a client is shown, so no `panels` push says the daemon saw
+    // it (#332): it has once it has taken the change.
+    let taken = store.changes_taken("plugins.lock.json");
     world.write("plugins.lock.json", "{ \"version\":1,\"plugins\":{} }\n");
-    world.panels_until(|panels| panels.request.is_none());
+    assert!(daemon_support::wait_until(WAIT, || {
+        store.changes_taken("plugins.lock.json") > taken
+    }));
     let winning = store.stall(&world.space, "plugins.lock.json");
     first.release();
     assert!(daemon_support::wait_until(WAIT, || store.entered()));

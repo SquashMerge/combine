@@ -235,6 +235,7 @@ pub struct StallingStore {
     entered: AtomicBool,
     log: Mutex<Vec<StoreOp>>,
     muted: Arc<AtomicBool>,
+    delivered: Arc<Mutex<Vec<String>>>,
 }
 
 impl StallingStore {
@@ -245,6 +246,7 @@ impl StallingStore {
             entered: AtomicBool::new(false),
             log: Mutex::new(Vec::new()),
             muted: Arc::new(AtomicBool::new(false)),
+            delivered: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -297,6 +299,17 @@ impl StallingStore {
         Stall {
             release: Some(release),
         }
+    }
+
+    /// How many changes of `path` the daemon has taken from the store. The daemon handles a
+    /// change in the pass that takes it, before anything it wakes for later.
+    pub fn changes_taken(&self, path: &str) -> usize {
+        self.delivered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|taken| taken.as_str() == path)
+            .count()
     }
 
     /// Whether a stalled call has started.
@@ -402,9 +415,19 @@ impl FileStore for StallingStore {
 
     fn changes(&self) -> BoxStream<'static, FileChange> {
         let muted = Arc::clone(&self.muted);
+        let delivered = Arc::clone(&self.delivered);
         self.inner
             .changes()
-            .filter(move |_| std::future::ready(!muted.load(Ordering::SeqCst)))
+            .filter(move |change| {
+                let deliver = !muted.load(Ordering::SeqCst);
+                if deliver {
+                    delivered
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(change.path.clone());
+                }
+                std::future::ready(deliver)
+            })
             .boxed()
     }
 }
