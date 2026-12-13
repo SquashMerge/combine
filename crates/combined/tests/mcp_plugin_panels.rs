@@ -2391,8 +2391,10 @@ fn the_refresh_audit_line_holds_no_params(era: Era) {
         lines[1]
     );
     for line in &lines {
-        assert!(!line.contains("400") && !line.contains("PROJ"), "{line}");
-        assert!(!line.contains("limit"), "{line}");
+        // The space path ends in a random hex suffix that can itself contain "400".
+        let rest = line.replace(world.space.0.as_str(), "");
+        assert!(!rest.contains("400") && !rest.contains("PROJ"), "{line}");
+        assert!(!rest.contains("limit"), "{line}");
     }
     let created = world.wire.tool(
         "create_panel",
