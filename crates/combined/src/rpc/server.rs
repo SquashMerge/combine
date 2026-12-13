@@ -68,8 +68,8 @@ use crate::model::{
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
     FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
-    LoaderRequest, LoaderRun, PromptOutcome, RunFence, StoreError, TerminalBackend, Trace,
-    TrustWriteError, WallClock,
+    LoaderRequest, LoaderRun, PromptOutcome, RunFence, ScheduledLoaderRequest, StoreError,
+    TerminalBackend, Trace, TrustWriteError, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -1006,7 +1006,15 @@ async fn run_order(
         may_stream,
         record_schema,
     };
-    match engine.run_scheduled(space.clone(), request, fence).await {
+    let request = ScheduledLoaderRequest {
+        loader: request,
+        view: None,
+    };
+    match engine
+        .run_scheduled(space.clone(), request, fence)
+        .await
+        .map(|reply| reply.into_run())
+    {
         Ok(run) => RunDone::Finished {
             ticket,
             result: Box::new(match RecordTypeRegistry::shipped() {

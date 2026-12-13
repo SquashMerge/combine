@@ -40,10 +40,12 @@ pub use host_trust::{
     HostTrust, HostTrustSnapshot, LoadedPlugin, NoHostTrust, TrustState, TrustWriteError,
 };
 pub use loader_engine::{
-    LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput, LoaderRequest,
-    LoaderRun, PageContext, RecentEvent, RecordRefusal, RecordSchema, RunErrorCode, RunFence,
-    StreamRequest, Trace, TraceEntry, TraceKind, TraceOutcome, TriggerContext, ENGINE_CONCURRENCY,
-    LINES_PLACES, LINES_RECORDS_MAX, LINES_TIME_LIMIT_MS, LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES,
+    LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput, LoaderPreflight,
+    LoaderRequest, LoaderRun, LoaderView, LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict,
+    PageContext, RecentEvent, RecordRefusal, RecordSchema, RunErrorCode, RunFence,
+    ScheduledLoaderRequest, ScheduledLoaderRun, ScheduledViewOutcome, StreamRequest, Trace,
+    TraceEntry, TraceKind, TraceOutcome, TriggerContext, ENGINE_CONCURRENCY, LINES_PLACES,
+    LINES_RECORDS_MAX, LINES_TIME_LIMIT_MS, LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES,
     LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES, LOADER_WORKERS, TRACE_MAX_BYTES,
     TRACE_MAX_ENTRIES,
 };

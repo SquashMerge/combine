@@ -10,7 +10,8 @@ use tokio::sync::oneshot;
 
 use crate::model::SpaceId;
 use crate::ports::{
-    LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, RunFence, Trace,
+    LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, RunFence,
+    ScheduledLoaderRequest, ScheduledLoaderRun, Trace,
 };
 
 /// How long [`HeldLoaderEngine::wait_for_runs`] waits.
@@ -171,10 +172,12 @@ impl LoaderEngine for HeldLoaderEngine {
     async fn run_scheduled(
         &self,
         space: SpaceId,
-        request: LoaderRequest,
+        request: ScheduledLoaderRequest,
         fence: RunFence,
-    ) -> Result<LoaderRun, LoaderEngineError> {
-        self.hold(Some(space), request, Some(fence)).await
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
+        self.hold(Some(space), request.loader, Some(fence))
+            .await
+            .map(ScheduledLoaderRun::ordinary)
     }
 }
 
@@ -239,9 +242,9 @@ impl LoaderEngine for ScriptedLinesEngine {
     async fn run_scheduled(
         &self,
         _space: SpaceId,
-        _request: LoaderRequest,
+        _request: ScheduledLoaderRequest,
         _fence: RunFence,
-    ) -> Result<LoaderRun, LoaderEngineError> {
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
         Err(LoaderEngineError::Unavailable("a lines-only engine".into()))
     }
 

@@ -49,10 +49,14 @@ pub fn build_lane(wall: Arc<dyn WallClock>) -> Arc<dyn LoaderEngine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SpaceId;
     use crate::ports::{
-        LoaderEngineError, LoaderEvents, LoaderOutput, LoaderRequest, ViewDiagnostic,
+        LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderView,
+        LoaderViewVerdict, RecordSchema, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome,
+        ViewDiagnostic,
     };
     use futures::executor::block_on;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     struct Fixed;
@@ -85,6 +89,40 @@ mod tests {
         .expect("the engine runs");
         assert_eq!(run.output, LoaderOutput::Returned("[]".to_owned()));
         assert_eq!(run.finished_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn v2_scheduled_reply_keeps_the_terminal_clock_sample() {
+        struct MovingWall(AtomicU64);
+
+        impl WallClock for MovingWall {
+            fn now_unix_ms(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        let wall = Arc::new(MovingWall(AtomicU64::new(1_000)));
+        let engine = build(LoaderLimits::default(), wall.clone());
+        let (view, key) = LoaderView::new("{}".into(), 900, move |run| {
+            assert_eq!(run.finished_ms, 1_000);
+            wall.0.store(1_500, Ordering::Relaxed);
+            LoaderPreflight::BareArray
+        });
+        let request = ScheduledLoaderRequest {
+            loader: LoaderRequest {
+                record_schema: Some(RecordSchema::Registry("combine/log@1".into())),
+                ..request("export default () => [];")
+            },
+            view: Some(view),
+        };
+        let reply =
+            block_on(engine.run_scheduled(SpaceId("/work".into()), request, RunFence::new()))
+                .expect("a worker reply");
+        let (run, ScheduledViewOutcome::Checked(receipt)) = reply.into_parts() else {
+            panic!("the worker did not return a receipt");
+        };
+        assert_eq!(receipt.verdict_for(&key), Some(LoaderViewVerdict::Passed));
+        assert_eq!(run.finished_ms, 1_000);
     }
 
     #[test]
