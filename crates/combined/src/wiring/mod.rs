@@ -332,6 +332,71 @@ fn serve_options() -> ServeOptions {
     ServeOptions::default()
 }
 
+#[cfg(feature = "test-support")]
+fn select_mcp_https_fixture(
+    backend: &backend::BackendChoice,
+    ca_file: Option<OsString>,
+    url: Option<OsString>,
+    read_ca: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<Option<crate::adapters::sources::HttpsFixture>, StartError> {
+    use crate::adapters::sources::HttpsFixture;
+
+    if ca_file.is_none() && url.is_none() {
+        return Ok(None);
+    }
+    if !matches!(backend, backend::BackendChoice::Fake) {
+        return Err(StartError::Config(
+            "MCP HTTPS fixture requires the fake backend".to_owned(),
+        ));
+    }
+    let (Some(ca_file), Some(url)) = (ca_file, url) else {
+        return Err(StartError::Config(
+            "MCP HTTPS fixture requires both a CA file and an exact loopback URL".to_owned(),
+        ));
+    };
+    let url = url
+        .to_str()
+        .filter(|url| HttpsFixture::accepts(url))
+        .ok_or_else(|| StartError::Config("invalid MCP HTTPS fixture URL".to_owned()))?;
+    let ca = read_ca(Path::new(&ca_file))
+        .map_err(|_| StartError::Config("cannot read the MCP HTTPS fixture CA".to_owned()))?;
+    HttpsFixture::new(url, &ca)
+        .map(Some)
+        .map_err(|_| StartError::Config("invalid MCP HTTPS fixture CA".to_owned()))
+}
+
+/// A fresh Fake has no terminals, hence no space a client can watch or place a panel in.
+#[cfg(feature = "test-support")]
+async fn seed_fake_project(
+    choice: &backend::BackendChoice,
+    backend: &dyn TerminalBackend,
+) -> Result<(), StartError> {
+    if !matches!(choice, backend::BackendChoice::Fake) {
+        return Ok(());
+    }
+    let Some(cwd) = std::env::var_os("COMBINE_TEST_FAKE_PROJECT") else {
+        return Ok(());
+    };
+    let cwd = cwd
+        .into_string()
+        .ok()
+        .filter(|cwd| Path::new(cwd).is_absolute())
+        .ok_or_else(|| StartError::Config("the Fake project needs an absolute path".to_owned()))?;
+    backend
+        .spawn(crate::model::SpawnSpec {
+            argv: vec!["sh".to_owned()],
+            cwd,
+            env: Default::default(),
+            labels: Default::default(),
+            cols: 80,
+            rows: 24,
+            group: None,
+        })
+        .await
+        .map_err(|error| StartError::Backend(format!("cannot seed the Fake project: {error}")))?;
+    Ok(())
+}
+
 /// Runs the daemon until it fails or gets SIGTERM or SIGINT, which write every pending layout
 /// before it returns.
 fn run_serve(
@@ -342,6 +407,13 @@ fn run_serve(
     let env = DaemonEnv::from_process();
     let file = load_config(config_flag, &env)?;
     let resolved = config::resolve(file, &env)?;
+    #[cfg(feature = "test-support")]
+    let mcp_https_fixture = select_mcp_https_fixture(
+        &resolved.backend,
+        std::env::var_os("COMBINE_TEST_MCP_CA_FILE"),
+        std::env::var_os("COMBINE_TEST_MCP_HTTPS_URL"),
+        |path| std::fs::read(path),
+    )?;
     eprintln!("combined: {}", fd_limit::raise(limits));
     eprintln!(
         "combined: data dir {}, socket {}, backend {}",
@@ -387,7 +459,14 @@ fn run_serve(
         // Pele's warm runtime builds now, beside the backend, and lives as long as the daemon.
         let diagram_check = diagram::build(DiagramLimits::default());
         let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
-        let wiring = sources::build(settings, env.home.clone(), Arc::clone(&wall), mcp_spawner);
+        let wiring = sources::build_with_mcp(
+            settings,
+            env.home.clone(),
+            Arc::clone(&wall),
+            mcp_spawner,
+            #[cfg(feature = "test-support")]
+            mcp_https_fixture,
+        );
         let mcp = Arc::clone(&wiring.mcp);
         let served = async {
             let host_trust = plugins::build(config::config_dir(config_flag, &env));
@@ -396,8 +475,11 @@ fn run_serve(
             else {
                 return Ok(Served::Cancelled);
             };
+            let backend = backend?;
+            #[cfg(feature = "test-support")]
+            seed_fake_project(&resolved.backend, &*backend).await?;
             let mut parts = server_parts_with_panels(
-                backend?,
+                backend,
                 id_base,
                 host_id,
                 ids,
@@ -442,4 +524,33 @@ fn run_serve(
         eprintln!("combined: stopped by a signal during start-up");
     }
     served.map(|_| ())
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_fixture_ca_is_rejected_before_read_for_non_fake() {
+        let backend = backend::BackendChoice::HerdrCore {
+            socket: "/unused-fixture.sock".into(),
+            source: config::HerdrCoreSource::ConfigFile,
+        };
+        let read = std::cell::Cell::new(false);
+        let result = select_mcp_https_fixture(
+            &backend,
+            Some("fixture-ca.pem".into()),
+            Some("https://127.0.0.1:1234/mcp".into()),
+            |_| {
+                read.set(true);
+                Ok(Vec::new())
+            },
+        );
+        assert!(
+            !read.get(),
+            "a non-Fake backend must never read the CA file"
+        );
+        assert!(matches!(result, Err(StartError::Config(message))
+            if message == "MCP HTTPS fixture requires the fake backend"));
+    }
 }
