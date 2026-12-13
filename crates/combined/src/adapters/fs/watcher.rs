@@ -1471,7 +1471,10 @@ mod tests {
         // ...but a write behind it is no panel edit.
         std::fs::write(outside.join("content.md"), "two").unwrap();
         assert!(polled(&mut rig, &mut seen).is_empty());
-        // Replacing the symlink with a folder is seen.
+        // Replacing the symlink with a folder is seen. It leaves `panels/`'s inode and size as
+        // they were, so only its times tell; Linux takes those from a coarse clock, and a change
+        // within the tick of the last one keeps them too. Wait out the tick.
+        std::thread::sleep(Duration::from_millis(20));
         std::fs::remove_file(panels.join("link")).unwrap();
         std::fs::create_dir(panels.join("link")).unwrap();
         assert_eq!(polled(&mut rig, &mut seen), ["panels"]);

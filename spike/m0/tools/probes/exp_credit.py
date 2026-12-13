@@ -1,8 +1,9 @@
-import sys, time, struct
-sys.path.insert(0, '/Users/jcarreira/projects/squashmerge/combine/spike/m0/tools')
+import os, sys, time, struct
+M0 = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(M0, 'tools'))
 from hcframe import *
 c = Conn()
-r = c.call("terminal.run", {"argv": ["python3", "/Users/jcarreira/projects/squashmerge/combine/spike/m0/fixtures/flood.py", "8"], "name": "flood1", "no_parent": True, "size": {"cols": 80, "rows": 24}})
+r = c.call("terminal.run", {"argv": ["python3", os.path.join(M0, 'fixtures/flood.py'), "8"], "name": "flood1", "no_parent": True, "size": {"cols": 80, "rows": 24}})
 print("run", r.get("address"), r.get("terminal", {}).get("address") if isinstance(r.get("terminal"), dict) else "")
 time.sleep(0.5)
 a = c.attach("flood1", 80, 24)

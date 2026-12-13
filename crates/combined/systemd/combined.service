@@ -1,0 +1,24 @@
+# The Combine daemon as a systemd user service (docs/install.md). Install it by hand:
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp combined.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now combined.service
+#
+# It runs ~/.local/bin/combined; change ExecStart if you put the binary elsewhere. Logs go to the
+# journal: journalctl --user -u combined.
+[Unit]
+Description=Combine daemon
+Documentation=https://github.com/SquashMerge/combine/blob/main/docs/install.md
+# The daemon exits 3 while herdr-core isn't running and is started again every 10 s, as launchd's
+# KeepAlive and ThrottleInterval do on macOS, so never stop retrying.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/combined serve
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

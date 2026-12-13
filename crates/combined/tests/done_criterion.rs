@@ -25,6 +25,7 @@ use combined::adapters::sources::CliRunner;
 use combined::core::{SourceBroker, SourceParts};
 use combined::model::Scope;
 use combined::ports::{CliSources, SettingsWatch};
+use combined::rpc::ServeOptions;
 use combined::testing::{
     approve_all, FakeWallClock, FixedHostTrust, FixedSettings, HeldLoaderEngine, ShortTempDir,
     WireClient,
@@ -103,6 +104,7 @@ fn create_request(rig: &PanelRig, request: u64, plugin: &str, values: Value) -> 
 }
 
 /// The first message `pick` takes within `WAIT`; the others are dropped.
+#[track_caller]
 fn next<T>(client: &WireClient, mut pick: impl FnMut(&DaemonMessage) -> Option<T>) -> T {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -131,6 +133,7 @@ fn announced_in(panels: &Panels, id: &str) -> Option<PanelSummary> {
 }
 
 /// The summary of `id` once it has validated and announced its result.
+#[track_caller]
 fn announced(client: &WireClient, id: &str) -> PanelSummary {
     next(client, |message| match message {
         DaemonMessage::Panels(panels) => announced_in(panels, id),
@@ -138,16 +141,58 @@ fn announced(client: &WireClient, id: &str) -> PanelSummary {
     })
 }
 
+/// Sends `create_and_place` (request 3) for the fixture's panel and returns the panel's ID and
+/// its summary once it has validated and announced its result.
+///
+/// The `panels` push that shows the announcement may come before `panel_created`: the run starts
+/// once the create's write has landed and can end before the flush that carries the reply, and a
+/// flush writes a connection's `panels` push, built from the state at that moment, ahead of its
+/// replies (SPEC.md, `create_and_place`: the pushes go out no later than the reply). So the last
+/// `panels` seen is kept while the reply is awaited, and checked once the ID is known.
+#[track_caller]
+fn create_announced(client: &mut WireClient, rig: &PanelRig) -> (String, PanelSummary) {
+    client.send(&create_request(rig, 3, "pr-issues@1/linked", json!({})));
+    let deadline = Instant::now() + WAIT;
+    let mut id: Option<String> = None;
+    let mut last: Option<Panels> = None;
+    loop {
+        if let (Some(id), Some(panels)) = (&id, &last) {
+            if let Some(summary) = announced_in(panels, id) {
+                return (id.clone(), summary);
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Some(message) = client.recv_within(left) else {
+            panic!("the panel never announced its result: created {id:?}, last panels {last:?}");
+        };
+        match message {
+            DaemonMessage::PanelCreated(created) if created.request == RequestId(3) => {
+                id = Some(created.panel);
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(3)) => {
+                panic!("the create was refused: {error:?}")
+            }
+            DaemonMessage::Panels(panels) => last = Some(panels),
+            _ => {}
+        }
+    }
+}
+
 /// The records `get_panel_result` returns for the announced result.
+#[track_caller]
 fn pulled_records(client: &mut WireClient, rig: &PanelRig, id: &str, result_id: u64) -> Value {
+    let request = RequestId(900 + result_id);
     client.send(&ClientMessage::GetPanelResult(GetPanelResult {
-        request: RequestId(900 + result_id),
+        request,
         space: rig.space.0.clone(),
         panel: id.to_owned(),
         result_id,
     }));
     let result = next(client, |message| match message {
         DaemonMessage::PanelResult(result) => Some(result.clone()),
+        DaemonMessage::Error(error) if error.request == Some(request) => {
+            panic!("the pull was refused: {error:?}")
+        }
         _ => None,
     });
     assert_eq!(result.result_id, result_id);
@@ -166,6 +211,21 @@ fn joined_rows() -> Value {
 
 #[test]
 fn a_plugin_joining_two_approved_cli_sources_shows_live_and_again_after_a_restart() {
+    joins_two_sources_live_and_after_a_restart(wire_options());
+}
+
+/// The same, in a daemon that flushes at most every 500 ms, as a loaded host's late flush: the
+/// run ends before the flush that carries `panel_created`, so that flush's `panels` push, ahead
+/// of the reply, already shows the announcement.
+#[test]
+fn the_done_criterion_holds_when_the_announcement_comes_before_the_create_is_answered() {
+    joins_two_sources_live_and_after_a_restart(ServeOptions {
+        flush_interval: Duration::from_millis(500),
+        ..wire_options()
+    });
+}
+
+fn joins_two_sources_live_and_after_a_restart(options: ServeOptions) {
     let scripts = ShortTempDir::new();
     let trust = Arc::new(FixedHostTrust::new());
     trust.install(
@@ -173,7 +233,7 @@ fn a_plugin_joining_two_approved_cli_sources_shows_live_and_again_after_a_restar
         &[("plugin.json", PLUGIN), ("loader.js", LOADER)],
     );
     let mut rig = PanelRig::with_config(PanelServerConfig {
-        options: wire_options(),
+        options,
         host_trust: Some(trust),
         sources: Some(sources(&scripts)),
         loader_engine: None,
@@ -203,19 +263,14 @@ fn a_plugin_joining_two_approved_cli_sources_shows_live_and_again_after_a_restar
     }));
     let saved = next(&client, |message| match message {
         DaemonMessage::SettingSaved(saved) if saved.request == RequestId(2) => Some(saved.clone()),
+        DaemonMessage::Error(error) if error.request == Some(RequestId(2)) => {
+            panic!("the save was refused: {error:?}")
+        }
         _ => None,
     });
     assert!(saved.approved, "{saved:?}");
 
-    client.send(&create_request(&rig, 3, "pr-issues@1/linked", json!({})));
-    let id = next(&client, |message| match message {
-        DaemonMessage::PanelCreated(created) if created.request == RequestId(3) => {
-            Some(created.panel.clone())
-        }
-        _ => None,
-    });
-
-    let live = announced(&client, &id);
+    let (id, live) = create_announced(&mut client, &rig);
     let announcement = live.plugin.unwrap().announcement.unwrap();
     assert_eq!(announcement.record_type, "combine/row@1");
     assert_eq!(announcement.records, 2);

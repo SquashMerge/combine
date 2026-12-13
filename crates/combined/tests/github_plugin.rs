@@ -204,7 +204,7 @@ fn check_assignee_param(name: &str, assignee: &combined::model::ParamProperty) {
         "@me",
         "none",
         "octocat",
-        "jason-squashmerge",
+        "example-user",
         "a",
         "0",
         "A-1",

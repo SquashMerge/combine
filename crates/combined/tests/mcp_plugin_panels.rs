@@ -1224,8 +1224,13 @@ fn prospective_selection_create_waits_for_the_winning_lock_then_lands_once(era: 
     assert_eq!(world.rig.list_ids(), before);
     assert_eq!(world.trust.recorded().len(), approvals);
     world.rewatch();
+    // The rewrite changes nothing a client is shown, so no `panels` push says the daemon saw
+    // it (#332): it has once it has taken the change.
+    let taken = store.changes_taken(LOCK);
     world.write(LOCK, "{ \"version\":1,\"plugins\":{} }\n");
-    world.panels_until(|panels| panels.request.is_none());
+    poll("the rewritten lock", || {
+        (store.changes_taken(LOCK) > taken).then_some(())
+    });
     let winning = store.stall(&world.space, LOCK);
     first.release();
     poll("the winning lock", || store.entered().then_some(()));
