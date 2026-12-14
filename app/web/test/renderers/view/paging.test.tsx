@@ -1,25 +1,28 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { recordCollection } from '../../../src/renderers/view/LoadMore';
+import type { ViewPaging } from '../../../src/renderers/view/LoadMore';
 import { View } from '../../../src/renderers/view/View';
+import { installIntersectionObserver } from '../../support/fakeIntersectionObserver';
+import { FakeResizeObserver } from '../../support/terminalDom';
 
 const text = { node: 'text', value: '/title' };
 const list = (extra: object = {}) => ({ node: 'list', item: text, ...extra });
 const table = (extra: object = {}) => ({ node: 'table', columns: [{ label: 'T', cell: text }], ...extra });
 const records = [{ title: 'one' }];
 
-function draw(view: unknown, paging?: { state: 'more' | 'loading'; onLoadMore(): void }, rows: unknown[] = records) {
+function draw(view: unknown, paging?: ViewPaging, rows: unknown[] = records) {
   return render(<View view={view} records={rows} nowMs={0} zone={0} paging={paging} />);
 }
 
 describe('recordCollection', () => {
   it.each([
-    ['a root list', list(), { node: 'list', paging: 'button' }],
-    ['a root table', table(), { node: 'table', paging: 'button' }],
-    ['an infinite list', list({ paging: 'infinite' }), { node: 'list', paging: 'infinite' }],
-    ['a list in a stack and a section', { node: 'stack', children: [{ node: 'section', title: 's', children: [list()] }] }, { node: 'list', paging: 'button' }],
-    ['the first of two collections', { node: 'row', children: [table(), list()] }, { node: 'table', paging: 'button' }],
-    ['one after a list with items', { node: 'stack', children: [list({ items: '/rows' }), table()] }, { node: 'table', paging: 'button' }],
+    ['a root list', list(), { node: 'list', paging: 'button', path: '' }],
+    ['a root table', table(), { node: 'table', paging: 'button', path: '' }],
+    ['an infinite list', list({ paging: 'infinite' }), { node: 'list', paging: 'infinite', path: '' }],
+    ['a list in a stack and a section', { node: 'stack', children: [{ node: 'section', title: 's', children: [list()] }] }, { node: 'list', paging: 'button', path: '/children/0/children/0' }],
+    ['the first of two collections', { node: 'row', children: [table(), list()] }, { node: 'table', paging: 'button', path: '/children/0' }],
+    ['one after a list with items', { node: 'stack', children: [list({ items: '/rows' }), table()] }, { node: 'table', paging: 'button', path: '/children/1' }],
   ])('finds %s', (_name, view, expected) => {
     expect(recordCollection(view)).toEqual(expected);
   });
@@ -31,6 +34,91 @@ describe('recordCollection', () => {
     ['a collection inside a list item', list({ items: '/rows', item: { node: 'stack', children: [table()] } })],
   ])('finds none in %s', (_name, view) => {
     expect(recordCollection(view)).toBeNull();
+  });
+});
+
+describe('infinite page marker', () => {
+  const infinite = { paging: 'infinite' } as const;
+  const paging = () => ({ state: 'more', onLoadMore: vi.fn(), sentinel: { onAppear: vi.fn() } } as const);
+  const marker = () => screen.queryByTestId('view-page-sentinel');
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('marks only the first eligible authored root, not an earlier items list or another root', async () => {
+    const io = installIntersectionObserver();
+    const control = paging();
+    draw({
+      node: 'stack', children: [
+        list({ ...infinite, items: '/rows', item: list({ ...infinite, items: '/children' }) }),
+        { node: 'section', title: 'Root', children: [list(infinite), list(infinite)] },
+      ],
+    }, control, [{ title: 'first root row', rows: [{ children: [{ title: 'nested row' }] }] }]);
+    await act(async () => {});
+    const [, , firstRoot] = screen.getAllByTestId('view-list');
+    const end = screen.getByTestId('view-page-sentinel');
+    expect(end.parentElement).toBe(firstRoot);
+    expect(end.previousElementSibling?.tagName).toBe('UL');
+    expect(end.getAttribute('aria-hidden')).toBe('true');
+    expect(end.hasAttribute('tabindex')).toBe(false);
+    expect(end.tabIndex).toBe(-1);
+    expect(io.isObserved(end)).toBe(true);
+    expect(io.observers.find(({ targets }) => targets.has(end))?.root).toBeNull();
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeTruthy();
+  });
+
+  it.each([{ rows: [] }, { rows: records }])('keeps the marker after the grid for empty and zero-filtered tables ($rows)', async ({ rows }) => {
+    const io = installIntersectionObserver();
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(640);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(140);
+    const control = paging();
+    draw(table(infinite), control, rows);
+    const end = await screen.findByTestId('view-page-sentinel');
+    const grid = screen.getByRole('grid');
+    expect(grid.parentElement?.classList.contains('records-scroller')).toBe(true);
+    expect(grid.nextElementSibling).toBe(end);
+    if (rows.length > 0) {
+      fireEvent.input(screen.getByRole('searchbox', { name: 'Filter rows' }), { target: { value: 'no match' } });
+      expect(screen.getByText('No matching rows')).toBeTruthy();
+    }
+    expect(grid.getAttribute('aria-rowcount')).toBe('1');
+    expect(grid.nextElementSibling).toBe(end);
+    io.sample(end, 1);
+    await act(async () => io.frame());
+    expect(control.sentinel.onAppear).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the button when authored empty replaces the first collection', async () => {
+    const io = installIntersectionObserver();
+    draw({ node: 'stack', children: [
+      list({ ...infinite, empty: { node: 'empty', text: 'Nothing yet' } }), list(infinite),
+    ] }, paging(), []);
+    await act(async () => {});
+    expect(screen.getByText('Nothing yet')).toBeTruthy();
+    expect(screen.getAllByTestId('view-list')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeTruthy();
+    expect(marker()).toBeNull();
+    expect(io.observers).toHaveLength(0);
+  });
+
+  it('uses only the button if the first collection is in button mode', () => {
+    const io = installIntersectionObserver();
+    draw({ node: 'row', children: [list(), list(infinite)] }, paging());
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeTruthy();
+    expect(marker()).toBeNull();
+    expect(io.observers).toHaveLength(0);
+  });
+
+  it('keeps Load more usable without intersection observer support', () => {
+    vi.stubGlobal('IntersectionObserver', undefined);
+    const control = paging();
+    draw(list(infinite), control);
+    expect(marker()).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    expect(control.onLoadMore).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -1,12 +1,39 @@
 import { describe, expect, it } from 'vitest';
-import type { DecimalU64 } from '../../src/model/ids';
+import { parseDecimalU64, type DecimalU64 } from '../../src/model/ids';
 import { parseResult } from '../../src/model/records';
-import { canonicalKey, initialLaterPages, kindPaging, laterPagesOf, mergePages } from '../../src/panels/laterPages';
+import { canonicalKey, createPageAttempts, initialLaterPages, kindPaging, laterPagesOf, mergePages } from '../../src/panels/laterPages';
 import { PAGED_LIST_KIND, PAGED_TABLE_KIND, drawnFirstPage, issue, pageContent, pagedAnnouncement } from '../fixtures/paging';
 
 const append = { mode: 'append', key: '/id' } as const;
 const snapshot = { mode: 'snapshot', key: '/id' } as const;
 const page = (...records: object[]) => parseResult({ records })!;
+
+describe('page attempts', () => {
+  const offer = (base: string, tail: string, cursor: string) => ({
+    base: parseDecimalU64(base), tail: parseDecimalU64(tail), cursor,
+  });
+
+  it('compares base first, in numeric rather than string or floating-point order', () => {
+    const attempts = createPageAttempts(() => true, () => true);
+    attempts.record(offer('99', '18446744073709551615', 'first'));
+    expect(attempts.canAuto(offer('100', '100', 'first'))).toBe(true);
+    attempts.record(offer('9007199254740993', '9007199254740993', 'newer'));
+    expect(attempts.canAuto(offer('9007199254740992', '9007199254740994', 'new-tail'))).toBe(false);
+    attempts.record(offer('9007199254740992', '9007199254740994', 'retry'));
+    expect(attempts.canAuto(offer('9007199254740993', '9007199254740993', 'newer'))).toBe(false);
+  });
+
+  it('rejects a lower or equal tail and keeps the cursor of the highest attempt on retry', () => {
+    const attempts = createPageAttempts(() => true, () => true);
+    attempts.record(offer('10', '9007199254740993', 'A'));
+    expect(attempts.canAuto(offer('10', '9007199254740992', 'B'))).toBe(false);
+    expect(attempts.canAuto(offer('10', '9007199254740993', 'B'))).toBe(false);
+    attempts.record(offer('10', '9007199254740993', 'B'));
+    attempts.record(offer('10', '9007199254740992', 'B'));
+    expect(attempts.canAuto(offer('10', '9007199254740994', 'A'))).toBe(false);
+    expect(attempts.canAuto(offer('10', '9007199254740994', 'B'))).toBe(true);
+  });
+});
 
 describe('kindPaging', () => {
   it('reads the mode and a pointer key', () => {
@@ -94,7 +121,7 @@ describe('laterPagesOf', () => {
   });
 
   it('offers Load more on the first page when it has a next cursor', () => {
-    expect(view({})).toMatchObject({ offer: 'c2', control: 'more', more: true, loaded: 2, missing: false, waiting: false });
+    expect(view({})).toMatchObject({ offer: 'c2', tail: '10', control: 'more', more: true, loaded: 2, missing: false, waiting: false });
   });
 
   it('offers nothing on the last page and shows no control', () => {
@@ -112,12 +139,12 @@ describe('laterPagesOf', () => {
     expect(view({
       announced: ['11' as DecimalU64],
       held: [{ resultId: '11' as DecimalU64, result: later.result }],
-    })).toMatchObject({ offer: 'c3', loaded: 3, control: 'more' });
+    })).toMatchObject({ offer: 'c3', tail: '11', loaded: 3, control: 'more' });
   });
 
   it('stops the prefix at an unpulled page and says loading', () => {
     const result = view({ announced: ['11', '12'] as DecimalU64[], held: [held('12', issue(9))] });
-    expect(result).toMatchObject({ waiting: true, control: 'loading', loaded: 2, more: true });
+    expect(result).toMatchObject({ tail: '10', waiting: true, control: 'loading', loaded: 2, more: true });
   });
 
   it('stops the prefix at a gone page, with no control past it', () => {
@@ -131,7 +158,7 @@ describe('laterPagesOf', () => {
   });
 
   it('is loading while a request or a published page is awaited', () => {
-    expect(view({ request: { token: 1, cursor: 'c2', base: '10' as DecimalU64 } })?.control).toBe('loading');
+    expect(view({ request: { token: 1, cursor: 'c2', base: '10' as DecimalU64, tail: '10' as DecimalU64 } })?.control).toBe('loading');
     expect(view({ awaiting: '11' as DecimalU64 })).toMatchObject({ control: 'loading', more: true });
   });
 

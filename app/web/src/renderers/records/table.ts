@@ -120,6 +120,7 @@ interface TableInvalidations {
 /** A drawn table, which a newer result can update in place. */
 export interface LiveTable extends TableHandle {
   readonly root: HTMLElement;
+  readonly scroller: HTMLElement;
   /** Hooked tables can retire state lost between draws before laying out the new result. */
   update(draw: TableDraw, invalidations?: TableInvalidations): void;
   /** Repaint using the current layout and controls, including after attachment. */
@@ -1202,6 +1203,7 @@ export function drawTable(
 
   const live: LiveTable = {
     root,
+    scroller,
     get attached() {
       return root.isConnected;
     },

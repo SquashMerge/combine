@@ -1,4 +1,6 @@
-import { useContext, useLayoutEffect, useMemo, useRef } from 'react';
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import type { Column, TableRow } from '../../model/records';
 import type { TableDraw } from '../../model/tableSession';
 import type { RecordsTableFactory } from '../lazy';
@@ -141,15 +143,17 @@ function enclosingDisclosures(host: HTMLElement): HTMLDetailsElement[] {
   return disclosures;
 }
 
-export function ViewTable({ node, records, factory }: {
+export function ViewTable({ node, records, factory, pageEnd }: {
   node: TableNode;
   records: readonly unknown[];
   factory: RecordsTableFactory | null;
+  pageEnd?: ReactNode;
 }) {
   const interaction = useContext(ViewInteractionContext);
   const visibility = useContext(ViewVisibilityContext);
   const hooked = interaction !== undefined;
   const hostRef = useRef<HTMLDivElement>(null);
+  const [scroller, setScroller] = useState<HTMLElement | null>(null);
   useViewTooltipOn(hostRef, () => node.tooltip ?? '');
   const projection = useMemo(() => project(node, records), [node, records]);
   const snapshot = useMemo(
@@ -339,6 +343,7 @@ export function ViewTable({ node, records, factory }: {
         const { columns, rows, keys, nowMs } = next.draw;
         table = factory(columns, rows, { keys, nowMs, presentation, onOpen: () => {} });
         host.append(table.root);
+        setScroller(table.live.scroller);
         table.live.setView();
       } else if (invalidations !== undefined || displayed?.key !== next.key) {
         const retired = invalidations;
@@ -373,6 +378,7 @@ export function ViewTable({ node, records, factory }: {
       table?.live.dispose();
       table?.root.remove();
       table = null;
+      setScroller(null);
       retireDropped(true);
     };
   }, [factory, hooked]);
@@ -380,6 +386,7 @@ export function ViewTable({ node, records, factory }: {
   return (
     <div className="combine-view__table" data-testid="view-table" ref={hostRef}>
       {factory === null && <p role="status">Loading table…</p>}
+      {pageEnd != null && scroller !== null && createPortal(pageEnd, scroller)}
     </div>
   );
 }

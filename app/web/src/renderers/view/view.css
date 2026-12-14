@@ -233,3 +233,10 @@
   align-self: flex-start;
   margin-block-start: 0.5rem;
 }
+
+.combine-view__page-sentinel {
+  block-size: 1px;
+  position: sticky;
+  inset-inline-start: 0;
+  pointer-events: none;
+}

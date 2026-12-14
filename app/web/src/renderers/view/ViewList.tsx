@@ -178,11 +178,12 @@ function ListRow({ item, record, index, count, active, selected, top, children }
   );
 }
 
-export function ViewList({ items, records, tooltip, drawItem }: {
+export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
   items: readonly BoundItem[];
   records: readonly unknown[];
   tooltip?: string | undefined;
   drawItem(item: BoundNode, index: number): ReactNode;
+  pageEnd?: ReactNode;
 }) {
   const interaction = useContext(ViewInteractionContext);
   const selection = interaction?.selection;
@@ -362,7 +363,8 @@ export function ViewList({ items, records, tooltip, drawItem }: {
       // while they settle, unless the viewport has since moved away from our own scroll.
       nextTop = reveal(offsets, destination, nextTop, geometry.height);
     }
-    nextTop = Math.max(0, Math.min(nextTop, total - geometry.height));
+    const scrollHeight = pageEnd == null ? total : Math.max(total, host.scrollHeight);
+    nextTop = Math.max(0, Math.min(nextTop, scrollHeight - geometry.height));
     if (nextTop !== scrollTop) host.scrollTop = nextTop;
     if (keyboardReveal.current !== null) keyboardReveal.current.top = host.scrollTop;
     previous.current = { offsets, items, height: geometry.height, selected, selection, records };
@@ -423,6 +425,7 @@ export function ViewList({ items, records, tooltip, drawItem }: {
           );
         })}
       </ul>
+      {pageEnd}
     </div>
   );
 }

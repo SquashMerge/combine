@@ -12,6 +12,7 @@ import {
   isLoadingList,
 } from '../model/panels';
 import { type SpaceKey, spaceKeyId } from '../model/space';
+import { createPageAttempts, type PageAttempts } from '../panels/laterPages';
 
 const NOT_CONNECTED = 'not connected';
 
@@ -27,6 +28,8 @@ export interface SpaceLayoutView {
   error: string | null;
   /** The selected space's panels; null without a panel port. */
   panels: SpacePanelsView | null;
+  /** Attempt history for the eligible panels of the selected space's accepted watch. */
+  pageAttempts: ReadonlyMap<string, PageAttempts> | null;
   readOnlySpaces: ReadonlySet<string>;
   /**
    * Goes up each time the layout watch loses its connection: a `disconnected` event, or the watch
@@ -92,6 +95,7 @@ interface PanelsHeld {
    */
   authoritative: boolean;
   nativeSession?: DecimalU64;
+  pageAttempts?: ReadonlyMap<string, PageAttempts> | undefined;
 }
 
 interface PluginsHeld {
@@ -99,6 +103,17 @@ interface PluginsHeld {
   space: string;
   listing: SpacePlugins | null;
   connected: boolean;
+}
+
+interface PanelWatch {
+  request: DecimalU64 | null;
+  nativeSession: DecimalU64 | null;
+  early: Extract<PanelsEvent, { kind: 'list' }>[];
+  pageAttempts: ReadonlyMap<string, PageAttempts>;
+}
+
+function newPanelWatch(): PanelWatch {
+  return { request: null, nativeSession: null, early: [], pageAttempts: new Map() };
 }
 
 function errorText(cause: unknown): string {
@@ -124,11 +139,7 @@ export function useSpaceLayout(
 ): SpaceLayoutView {
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
-  const panelWatch = useRef<{
-    request: DecimalU64 | null;
-    nativeSession: DecimalU64 | null;
-    early: Extract<PanelsEvent, { kind: 'list' }>[];
-  }>({ request: null, nativeSession: null, early: [] });
+  const panelWatch = useRef<PanelWatch>(newPanelWatch());
   const routeLists = useRef<(events: readonly Extract<PanelsEvent, { kind: 'list' }>[]) => void>(() => undefined);
   const nativeSessions = useRef(new Map<string, DecimalU64>());
   const retiredSessions = useRef(new Map<string, DecimalU64>());
@@ -199,7 +210,7 @@ export function useSpaceLayout(
     if (next !== null && (prev === null || prev.hostId !== next.hostId || prev.path !== next.path || watchedReconnect.current !== reconnect)) {
       watchedReconnect.current = reconnect;
       selectionRef.current?.onWatch(next);
-      panelWatch.current = { request: null, nativeSession: null, early: [] };
+      panelWatch.current = newPanelWatch();
       queue.current?.onDisconnected();
       updatePanelsHeld((current) =>
         current !== null && current.hostId === next.hostId && current.space === next.path
@@ -246,7 +257,7 @@ export function useSpaceLayout(
     }
     if (next === null) {
       selectionRef.current?.onWatch(null);
-      panelWatch.current = { request: null, nativeSession: null, early: [] };
+      panelWatch.current = newPanelWatch();
       watchGeneration.current += 1;
       if (prev !== null) endLayoutSession();
       queue.current?.onDisconnected();
@@ -265,6 +276,7 @@ export function useSpaceLayout(
     () => () => {
       const prev = watched.current;
       watched.current = null;
+      panelWatch.current = newPanelWatch();
       selectionRef.current?.onWatch(null);
       watchGeneration.current += 1;
       if (prev !== null) port.unwatchLayout(prev.hostId).catch(() => undefined);
@@ -350,7 +362,7 @@ export function useSpaceLayout(
       const target = watched.current;
       if (target === null || event.hostId !== target.hostId) return;
       if (event.kind === 'disconnected') {
-        panelWatch.current = { request: null, nativeSession: null, early: [] };
+        panelWatch.current = newPanelWatch();
         selectionRef.current?.onAuthority(target, event.nativeSession, null);
         setReconnect((value) => value + 1);
         panelsSessionRef.current += 1;
@@ -397,18 +409,45 @@ export function useSpaceLayout(
         if (event.list.space !== target.path) continue;
         const watch = panelWatch.current;
         if (event.request !== null && event.request !== watch.request) continue;
-        if (event.request === watch.request) watch.nativeSession = event.nativeSession;
-        const correlated = watch.nativeSession === event.nativeSession;
+        const { nativeSession } = event;
+        if (event.request === watch.request && watch.nativeSession !== nativeSession) {
+          watch.nativeSession = nativeSession;
+          watch.pageAttempts = new Map();
+        }
+        const correlated = watch.nativeSession === nativeSession;
         const loading = isLoadingList(event.list);
         const list = loading ? null : event.list;
-        latest = { nativeSession: event.nativeSession, list: correlated && list?.error === null ? list : null };
+        const authoritative = correlated && list?.error === null;
+        if (authoritative) {
+          const attempts = new Map<string, PageAttempts>();
+          const session = panelsSessionRef.current;
+          for (const { id, renderer, state, plugin } of list.panels) {
+            if (renderer !== 'records' || state === 'removed' || plugin == null) continue;
+            const slot: PageAttempts = watch.pageAttempts.get(id) ?? createPageAttempts(
+              () => active && panelWatch.current === watch && watch.nativeSession === nativeSession
+                && nativeSessions.current.get(target.hostId) === nativeSession && panelsSessionRef.current === session
+                && watch.pageAttempts.get(id) === slot,
+              (offer) => {
+                const held = panelsHeldRef.current;
+                if (!held?.connected || !held.authoritative) return false;
+                const summary = held.list?.panels.find((panel) => panel.id === id);
+                const announcement = summary?.plugin?.announcement;
+                return summary?.state !== 'untrusted' && announcement?.resultId === offer.base
+                  && (announcement.laterPages?.at(-1) ?? announcement.resultId) === offer.tail;
+              },
+            );
+            attempts.set(id, slot);
+          }
+          watch.pageAttempts = attempts;
+        }
+        latest = { nativeSession, list: authoritative ? list : null };
         // A listing error also marks a partial list: a failed scratch or project listing, or panels
         // trimmed to fit one frame.
         updatePanelsHeld((current) =>
           loading && current !== null && current.hostId === target.hostId && current.space === target.path && current.list !== null
             ? { ...current, authoritative: false }
-            : { hostId: target.hostId, space: target.path, list, nativeSession: event.nativeSession,
-                connected: true, authoritative: correlated && list !== null && list.error === null },
+            : { hostId: target.hostId, space: target.path, list, nativeSession, connected: true, authoritative,
+                pageAttempts: correlated ? watch.pageAttempts : undefined },
         );
       }
       // Settle the entire received backlog before a send (or its synchronous reply) can drain
@@ -520,6 +559,9 @@ export function useSpaceLayout(
     };
   }, [panelPort, selected, panelsHeld, panelsSession]);
 
+  const pageAttempts = selected !== null && panelsHeld?.connected && panelsHeld.hostId === selected.hostId
+    && panelsHeld.space === selected.path ? panelsHeld.pageAttempts ?? null : null;
+
   const plugins = useMemo<SpacePlugins | null>(() => {
     if (panelPort === undefined || selected === null) return null;
     return pluginsHeld !== null &&
@@ -536,6 +578,7 @@ export function useSpaceLayout(
       notice,
       error,
       panels,
+      pageAttempts,
       plugins,
       readOnlySpaces: readOnly,
       layoutSession,
@@ -558,6 +601,7 @@ export function useSpaceLayout(
       notice,
       error,
       panels,
+      pageAttempts,
       plugins,
       readOnly,
       layoutSession,
