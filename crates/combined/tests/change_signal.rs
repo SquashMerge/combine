@@ -15,14 +15,17 @@ use combined::ports::ChangeSignal;
 /// Long enough that only a deadlock misses it.
 const BOUND: Duration = Duration::from_secs(10);
 
-/// A waker that notifies `signal` when its last reference is dropped.
+/// A waker that counts its wakes and notifies `signal` when its last reference is dropped.
 struct NotifyOnDrop {
     signal: ChangeSignal,
+    woken: Arc<AtomicUsize>,
     dropped: Arc<AtomicUsize>,
 }
 
 impl Wake for NotifyOnDrop {
-    fn wake(self: Arc<Self>) {}
+    fn wake(self: Arc<Self>) {
+        self.woken.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for NotifyOnDrop {
@@ -35,6 +38,7 @@ impl Drop for NotifyOnDrop {
 fn notifying_waker(signal: &ChangeSignal, dropped: &Arc<AtomicUsize>) -> Waker {
     Waker::from(Arc::new(NotifyOnDrop {
         signal: signal.clone(),
+        woken: Arc::new(AtomicUsize::new(0)),
         dropped: Arc::clone(dropped),
     }))
 }
