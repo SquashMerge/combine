@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -18,7 +20,7 @@ import type {
   PluginPanel,
   ResultAnnouncement,
 } from '../../src/model/panels';
-import { parseDescriptor, parseResult } from '../../src/model/records';
+import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import type { RenderOutcome } from '../../src/model/render';
 import * as lazy from '../../src/renderers/lazy';
 
@@ -463,6 +465,80 @@ describe('DataPanel', () => {
       expect(open.urls).toEqual([url, url, url, url, url]);
       fireEvent.keyDown(link, { key: 'Enter' });
       expect(open.urls).toEqual([url, url, url, url, url, url]);
+    });
+
+    it('opens the shipped issue detail links and replaces the draw with a fresh empty result', async () => {
+      const kind = JSON.parse(readFileSync(
+        resolve(import.meta.dirname, '../../../../crates/combined/src/core/kinds/issue-detail.json'), 'utf8',
+      )) as JsonObject;
+      const recordType = 'combine/issue_detail@1';
+      const issueUrl = 'https://github.com/acme/widgets/issues/42';
+      const bodyUrl = 'https://docs.example.test/widgets/setup';
+      const commentUrl = 'https://docs.example.test/widgets/workaround';
+      const title = 'Widget setup fails';
+      const at = new Date(NOW - 5_000).toISOString();
+      const records = [{
+        issue: {
+          ref: { backend: 'github', site: 'github.com', scope: 'acme/widgets', id: '42' },
+          title,
+          state: 'Open',
+          native_state: 'OPEN',
+          url: issueUrl,
+          assignees: [],
+          labels: [],
+          updated_at: at,
+        },
+        body_markdown: `[Setup guide](${bodyUrl})`,
+        comments: [{ author: 'octocat', created_at: at, body_markdown: `[Workaround](${commentUrl})` }],
+        comments_total: 3,
+      }];
+      const entry = (resultId: string, generation: DecimalU64, count: number) => pluginEntry(resultId, {
+        plugin: {
+          reference: 'github@2/issue-detail',
+          kind: { id: 'combine/issue-detail', hash: KIND_HASH },
+          selectionEmpty: false,
+        },
+        announce: {
+          recordType, generation, targetGeneration: generation, records: count, freshPublication: true,
+        },
+      });
+      const content = (resultId: string, rows: typeof records): PanelResultContent => ({
+        ...resultContent(resultId, rows.length, [], recordType),
+        kindHash: KIND_HASH,
+        result: parseResult({ type: recordType, records: rows, errors: [], as_of: at })!,
+      });
+      const open = new MemoryOpenUrlPort();
+      const { port, rerender, section } = mount(entry('5', '1' as DecimalU64, 1), { openUrlPort: open });
+      await act(async () => port.resultSends[0]?.resolve(content('5', records)));
+      expect(port.kindSends[0]).toMatchObject({ hostId: HOST, hash: KIND_HASH });
+      await act(async () => port.kindSends[0]?.resolve(kind));
+
+      const primary = await screen.findByRole('link', { name: issueUrl });
+      const body = screen.getByRole('link', { name: 'Setup guide' });
+      const comment = screen.getByRole('link', { name: 'Workaround' });
+      expect(screen.getByText(title)).toBeTruthy();
+      expect(screen.getByText('Comment coverage')).toBeTruthy();
+      expect(screen.getByText('3').matches('.combine-view__badge.combine-view__warning')).toBe(true);
+      expect(body.getAttribute('data-combine-open-url')).toBe(bodyUrl);
+      expect(comment.getAttribute('data-combine-open-url')).toBe(commentUrl);
+      for (const link of [primary, body, comment]) fireEvent.click(link);
+      expect(open.urls).toEqual([issueUrl, bodyUrl, commentUrl]);
+
+      rerender(entry('6', '2' as DecimalU64, 0));
+      await waitFor(() => expect(port.resultSends[1]).toMatchObject({ hostId: HOST, space: '/work', panel: 'p', resultId: '6' }));
+      expect(screen.getByRole('link', { name: issueUrl })).toBe(primary);
+      expect(screen.queryByText('No issue selected.')).toBeNull();
+      await act(async () => port.resultSends[1]?.resolve(content('6', [])));
+
+      const empty = await screen.findByText('No issue selected.');
+      const draw = screen.getByTestId('kind-result-view');
+      expect(draw.contains(empty)).toBe(true);
+      expect(draw.dataset.viewPhase).toBe('drawn');
+      expect(empty.closest('[hidden], [inert]')).toBeNull();
+      expect(state(section())).toBe('current');
+      expect(screen.queryByText(title)).toBeNull();
+      expect(screen.queryByText('Comment coverage')).toBeNull();
+      expect(screen.queryAllByRole('link', { hidden: true })).toEqual([]);
     });
 
     it('forwards exact gestures and shown data while only the validating owner publishes selection', async () => {
