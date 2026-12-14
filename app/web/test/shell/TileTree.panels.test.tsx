@@ -1,9 +1,10 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { useLayoutEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTauriPanelPort } from '../../src/ipc/panels';
 import { parseDecimalU64, type DecimalU64, type HostId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import type { PanelList, PanelState, PanelSummary, ResultAnnouncement, SpacePanelsView } from '../../src/model/panels';
+import { PANELS_LOADING, type PanelList, type PanelState, type PanelSummary, type ResultAnnouncement, type SpacePanelsView } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { createPageAttempts, type PageAttempts } from '../../src/panels/laterPages';
 import * as lazy from '../../src/renderers/lazy';
@@ -128,12 +129,17 @@ function holdRefreshListener(): () => void {
   return ready;
 }
 
-async function watchIssues(port: MemoryPanelPort, initial = issuesList()) {
+async function watchIssues(
+  port: MemoryPanelPort,
+  initial = issuesList(),
+  onSlots?: (slots: ReadonlyMap<string, PageAttempts> | null) => void,
+) {
   const layoutPort = new MemoryLayoutPort();
   const hosts = snapshot([host('mac', HOST, { kind: 'connected' }, [space(HOST, SPACE.path)])]);
   const inputs = tileInputs(port);
   function WatchedTile() {
     const watched = useSpaceLayout(layoutPort, hosts, SPACE, undefined, port);
+    useLayoutEffect(() => { onSlots?.(watched.pageAttempts); }, [watched.pageAttempts]);
     if (watched.snapshot === null) return null;
     return <TileTree {...inputs} layout={watched.snapshot} panels={watched.panels} pageAttempts={watched.pageAttempts} />;
   }
@@ -168,7 +174,47 @@ const sharedRequest = {
 };
 
 describe('TileTree authored refresh', () => {
-  it('refreshes the same draw after its initially partial watch confirms the first page', async () => {
+  it('retires dormant slots when changed partial lists replace the painted panel', async () => {
+    const port = new MemoryPanelPort();
+    const reported = vi.fn<(slots: ReadonlyMap<string, PageAttempts> | null) => void>();
+    const publish = await watchIssues(port, partialIssues(), reported);
+    const slot = (id: string) => reported.mock.lastCall?.[0]?.get(id);
+    const first = slot('issues');
+    expect(first?.isLive()).toBe(true);
+    await act(async () => port.resultSends[0]?.resolve(result()));
+    await act(async () => port.kindSends[0]?.resolve({ record: 'combine/row@1', view: refreshView }));
+    const shown = screen.getByText('Shown issue');
+
+    const changed = (id: string): PanelList => {
+      const partial = partialIssues();
+      return { ...partial, panels: partial.panels.map((panel) => ({ ...panel, id })) };
+    };
+    await act(async () => {
+      publish(changed('other'));
+      expect(shown.isConnected).toBe(true);
+      expect(first?.isLive()).toBe(true);
+      fireEvent.keyDown(shown, { key: 'Enter' });
+      expect(port.refreshRequests).toEqual([]);
+    });
+    expect(shown.isConnected).toBe(false);
+    expect(first?.isLive()).toBe(false);
+    const other = slot('other');
+    expect(other?.isLive()).toBe(true);
+
+    act(() => publish(changed('third')));
+    expect(other?.isLive()).toBe(false);
+    expect(slot('third')?.isLive()).toBe(true);
+
+    act(() => publish(partialIssues()));
+    expect(slot('issues')?.isLive()).toBe(true);
+    expect(slot('issues')?.currentFirstPage).not.toBe(first?.currentFirstPage);
+    expect(first?.isLive()).toBe(false);
+  });
+
+  it.each([
+    ['directly', false],
+    ['through a loading marker and an unpainted omission', true],
+  ] as const)('refreshes the same draw after its initially partial watch confirms the first page %s', async (_how, burst) => {
     const ready = holdRefreshListener();
     const native = createTauriPanelPort();
     const port = new MemoryPanelPort();
@@ -181,7 +227,16 @@ describe('TileTree authored refresh', () => {
     fireEvent.keyDown(shown, { key: 'Enter' });
     expect(refresh).not.toHaveBeenCalled();
 
-    act(() => publish(issuesList()));
+    if (burst) {
+      act(() => publish({ ...partialIssues(), panels: [], error: PANELS_LOADING }));
+      expect(screen.getByText('Shown issue')).toBe(shown);
+      fireEvent.keyDown(shown, { key: 'Enter' });
+      expect(refresh).not.toHaveBeenCalled();
+    }
+    act(() => {
+      if (burst) publish({ ...partialIssues(), panels: [] });
+      publish(issuesList());
+    });
     expect(screen.getByTestId('kind-result-view')).toBe(draw);
     expect(screen.getByText('Shown issue')).toBe(shown);
     expect(port.resultSends).toHaveLength(1);

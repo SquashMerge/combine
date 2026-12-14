@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { LayoutPort, PanelPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
@@ -151,6 +151,7 @@ export function useSpaceLayout(
   // click handler sees what has been received even before React renders it.
   const heldRef = useRef<Held | null>(null);
   const panelsHeldRef = useRef<PanelsHeld | null>(null);
+  const committedPanelSlots = useRef<ReadonlyMap<string, PageAttempts> | undefined>(undefined);
   const pluginsHeldRef = useRef<PluginsHeld | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -165,10 +166,24 @@ export function useSpaceLayout(
     heldRef.current = change(heldRef.current);
     setHeld(heldRef.current);
   }, []);
+  const prunePartialSlots = useCallback(() => {
+    const received = panelsHeldRef.current?.pageAttempts;
+    const painted = committedPanelSlots.current;
+    const slots = panelWatch.current.partialSlots;
+    for (const [id, { readOnly }] of slots) {
+      if (received?.get(id) !== readOnly && painted?.get(id) !== readOnly) slots.delete(id);
+    }
+  }, []);
+  useLayoutEffect(() => {
+    // A partial omission can arrive and be superseded before React retires the old draw.
+    committedPanelSlots.current = panelsHeld?.pageAttempts;
+    prunePartialSlots();
+  }, [panelsHeld, prunePartialSlots]);
   const updatePanelsHeld = useCallback((change: (current: PanelsHeld | null) => PanelsHeld | null) => {
     panelsHeldRef.current = change(panelsHeldRef.current);
+    prunePartialSlots();
     setPanelsHeld(panelsHeldRef.current);
-  }, []);
+  }, [prunePartialSlots]);
   const updatePluginsHeld = useCallback((change: (current: PluginsHeld | null) => PluginsHeld | null) => {
     pluginsHeldRef.current = change(pluginsHeldRef.current);
     setPluginsHeld(pluginsHeldRef.current);
