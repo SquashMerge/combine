@@ -1,7 +1,7 @@
 """Compare exact Apple ICNS slot round-trips; probe branch only."""
 from __future__ import annotations
 
-import shutil
+import struct
 import sys
 from pathlib import Path
 
@@ -31,24 +31,44 @@ def check(expected: Path, actual: Path) -> set[str]:
     return failures
 
 
-def prepare(expected: Path, inputs: Path) -> None:
-    shutil.copytree(expected, inputs)
-    for name in sorted(BASE_SLOTS):
-        with Image.open(expected / name) as source:
-            rgba = source.convert('RGBA')
-            # The two Apple legacy ARGB payloads are decoded as premultiplied.
-            # Supply those byte values in the iconutil source PNG; do not change
-            # the display reference or touch any modern/Retina PNG payload.
-            r, g, b, a = rgba.convert('RGBa').split()
-            Image.merge('RGBA', (r, g, b, a)).save(inputs / name)
-    assert {name for name in SLOTS if (expected / name).read_bytes() != (inputs / name).read_bytes()} == BASE_SLOTS
+def repair(expected: Path, template: Path, out: Path) -> None:
+    base = {b'ic04': 'icon_16x16.png', b'ic05': 'icon_32x32.png'}
+    src = template.read_bytes()
+    assert struct.unpack_from('>4sI', src) == (b'icns', len(src))
+    pos = 8
+    body = bytearray()
+    seen = set()
+    while pos < len(src):
+        tag, length = struct.unpack_from('>4sI', src, pos)
+        assert 8 < length <= len(src) - pos and tag not in seen
+        seen.add(tag)
+        if tag in base:
+            assert src[pos + 8:pos + 12] == b'ARGB'
+            with Image.open(expected / base[tag]) as ref:
+                assert ref.size == SLOTS[base[tag]]
+                r, g, b, a = ref.convert('RGBa').split()
+                # Legacy ICNS uses planar ARGB. Literal runs of up to 128
+                # bytes avoid re-quantizing the approved premultiplied colors.
+                payload = bytearray(b'ARGB')
+                for channel in (a, r, g, b):
+                    raw = channel.tobytes()
+                    for start in range(0, len(raw), 128):
+                        block = raw[start:start + 128]
+                        payload.extend(bytes([len(block) - 1]) + block)
+            body.extend(struct.pack('>4sI', tag, 8 + len(payload)) + payload)
+        else:
+            body.extend(src[pos:pos + length])
+        pos += length
+    assert seen == {*base, b'ic11', b'ic12', b'ic07', b'ic08', b'ic09', b'ic10', b'ic13', b'ic14', b'info'}
+    out.write_bytes(struct.pack('>4sI', b'icns', len(body) + 8) + body)
 
 
 if __name__ == '__main__':
-    mode, left, right = sys.argv[1:]
-    if mode == 'prepare':
-        prepare(Path(left), Path(right))
+    mode, *paths = sys.argv[1:]
+    if mode == 'repair':
+        repair(*map(Path, paths))
     elif mode in {'check', 'assert-known-failure'}:
+        left, right = paths
         bad = check(Path(left), Path(right))
         assert bad == (BASE_SLOTS if mode == 'assert-known-failure' else set()), sorted(bad)
     else:

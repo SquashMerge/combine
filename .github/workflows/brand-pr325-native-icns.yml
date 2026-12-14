@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 5
       - name: Extract original raster inputs without resampling
         shell: bash
         run: |
@@ -66,8 +66,7 @@ jobs:
             /usr/bin/iconutil -c icns "$expected" -o "$result/control.icns"
             /usr/bin/iconutil -c iconset "$result/control.icns" -o "$result/control.iconset"
             "$py" "$verifier" assert-known-failure "$expected" "$result/control.iconset"
-            "$py" "$verifier" prepare "$expected" "$RUNNER_TEMP/alpha-input.iconset"
-            /usr/bin/iconutil -c icns "$RUNNER_TEMP/alpha-input.iconset" -o "$result/icon.icns"
+            "$py" "$verifier" repair "$expected" "$result/control.icns" "$result/icon.icns"
             /usr/bin/iconutil -c iconset "$result/icon.icns" -o "$result/native.iconset"
             "$py" "$verifier" check "$expected" "$result/native.iconset"
             shasum -a 256 "$result/icon.icns"
@@ -75,7 +74,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
-          name: combine-pr325-native-alpha-icon
+          name: combine-pr325-native-exact-icon
           path: ${{ runner.temp }}/results/
           if-no-files-found: error
           retention-days: 5
