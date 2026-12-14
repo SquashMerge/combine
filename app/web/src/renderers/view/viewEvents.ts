@@ -1,9 +1,12 @@
-import { createContext, useCallback, useLayoutEffect, useRef } from 'react';
+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef } from 'react';
 import type { BoundOn } from './binder';
 import { normalizeViewKey } from './viewInteraction';
 import type { ViewGesture, ViewInteraction } from './viewInteraction';
+import type { ViewVisibility, VisibilitySite } from './viewVisibility';
 
 export const ViewInteractionContext = createContext<ViewInteraction | undefined>(undefined);
+export const ViewVisibilityContext = createContext<ViewVisibility | undefined>(undefined);
+export const ViewBindingContext = createContext<unknown>(undefined);
 
 export type ViewEvent = MouseEvent | KeyboardEvent;
 export type ViewKeyIntent = 'activate' | 'clear' | 'authored';
@@ -139,12 +142,49 @@ export function viewKeyTabIndex(on: BoundOn | undefined, interaction: ViewIntera
   return interaction !== undefined && on?.key !== undefined && Object.keys(on.key).length > 0 ? 0 : undefined;
 }
 
+/** Renderer-only seam: a committed target can use the same sampling rules without authored actions. */
+export function useVisibilitySite() {
+  const visibility = useContext(ViewVisibilityContext);
+  const site = useMemo(() => visibility?.site(), [visibility]);
+  useLayoutEffect(() => () => site?.dispose(), [site]);
+  return site;
+}
+
+export function updateViewVisibility(
+  site: VisibilitySite | undefined, target: Element | null, on: BoundOn | undefined,
+  interaction: ViewInteraction | undefined, binding: unknown,
+) {
+  const visibility = interaction?.visibility;
+  site?.update(target, visibility === undefined ? undefined : on, (kind) => {
+    const actions = on?.[kind]?.do;
+    if (actions !== undefined && visibility?.enabled() === true) visibility.send({ kind }, actions);
+  }, binding);
+}
+
+export function useViewVisibility(
+  target: () => Element | null, on: BoundOn | undefined, interaction: ViewInteraction | undefined,
+) {
+  const site = useVisibilitySite();
+  const binding = useContext(ViewBindingContext);
+  useLayoutEffect(() => { updateViewVisibility(site, target(), on, interaction, binding); });
+}
+
 export function useViewActions<T extends HTMLElement>(
   on: BoundOn | undefined, interaction: ViewInteraction | undefined, blocked = false,
 ) {
   const mode = blocked ? 'block' : on === undefined || interaction === undefined ? 'none' : 'listen';
+  const events = useViewEvents<T>((event) => { dispatchViewEvent(interaction, on, event); }, mode);
+  const target = useRef<T | null>(null);
+  useViewVisibility(() => blocked ? null : target.current, on, interaction);
   return {
-    ref: useViewEvents<T>((event) => { dispatchViewEvent(interaction, on, event); }, mode),
+    ref: useCallback((element: T | null) => {
+      target.current = element;
+      const retire = events(element);
+      return () => {
+        target.current = null;
+        retire?.();
+      };
+    }, [events]),
     tabIndex: blocked ? undefined : viewKeyTabIndex(on, interaction),
   };
 }

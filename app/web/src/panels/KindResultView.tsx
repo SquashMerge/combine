@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { OpenUrlPort } from '../ipc/port';
 import type { ViewPaging } from '../renderers/view/LoadMore';
 import { View, type ViewReadiness } from '../renderers/view/View';
-import type { ViewInteraction } from '../renderers/view/viewInteraction';
+import type { ViewInteraction, ViewVisibilityActions } from '../renderers/view/viewInteraction';
 import type { KindDraw, PreparedView } from './dataPanelMachine';
 import { attachRenderedLinks } from './renderedLinks';
 import { createViewActionDispatcher } from './viewActionDispatcher';
@@ -62,14 +62,27 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
       ...actions?.readSession(),
     };
   }), [enabled]);
+  const token = draw.token;
+  const visibility = useMemo((): ViewVisibilityActions => {
+    const live = () => enabled() && committed.current.draw.token === token
+      && committed.current.actions?.readSession() != null;
+    return {
+      enabled: live,
+      send(trigger, actions) {
+        if (live()) dispatcher.dispatch(trigger, actions);
+      },
+    };
+  }, [dispatcher, enabled, token]);
+  const activeVisibility = visible && !preparing && actions !== undefined ? visibility : undefined;
   const interaction = useMemo((): ViewInteraction => ({
     enabled,
     selection: actions?.selection,
+    visibility: activeVisibility,
     send(request) {
       if (request.kind === 'actions') dispatcher.dispatch(request.trigger, request.actions);
       else dispatcher.clearSelection(request.trigger);
     },
-  }), [enabled, dispatcher, actions?.selection]);
+  }), [enabled, dispatcher, actions?.selection, activeVisibility]);
 
   const ready = useCallback((readiness: ViewReadiness) => {
     if (readiness.status === 'pending') return;

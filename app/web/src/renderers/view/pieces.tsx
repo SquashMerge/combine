@@ -2,7 +2,7 @@ import { useContext, useLayoutEffect, useRef } from 'react';
 import type { BoundNode, Tone } from './binder';
 import {
   claimViewEvent, dispatchViewEvent, listenToViewEvents, plainViewKey,
-  registerViewLink, viewKeyTabIndex, viewPointerTrigger, ViewInteractionContext,
+  registerViewLink, useViewVisibility, viewKeyTabIndex, viewPointerTrigger, ViewInteractionContext,
 } from './viewEvents';
 import { refreshViewTooltip, registerViewTooltip } from './tooltip';
 import type { ViewEvent } from './viewEvents';
@@ -118,6 +118,7 @@ export function drawPiece(
   owner: Document, piece: PieceNode, adapter?: PieceInteraction, tooltip?: PieceTooltip,
 ): DrawnPiece {
   const element = drawVisualPiece(owner, piece);
+  if (piece.node !== 'link') element.dataset.testid = `view-piece-${piece.node}`;
   const latest = () => tooltip?.latest() ?? piece;
   const retire = tooltip?.cell === true
     ? registerViewTooltip(element, () => {
@@ -182,6 +183,7 @@ export function Piece({ piece }: { piece: PieceNode }) {
       refreshViewTooltip(drawn.node);
     }
   }, [current, key, piece]);
+  useViewVisibility(() => element.current?.node ?? null, piece.node === 'link' ? undefined : piece.on, interaction);
   useLayoutEffect(() => () => {
     element.current?.retire();
     element.current = null;
