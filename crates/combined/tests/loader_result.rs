@@ -446,29 +446,40 @@ fn k4_starter_records_fit_registry_and_paging() {
             _ => {}
         }
 
-        let time = match case.kind.as_str() {
-            "combine/issue-list" => Some(("/records/0", "/updated_at")),
-            "combine/issue-detail" => Some(("/records/0/issue", "/issue/updated_at")),
-            _ => None,
-        };
-        if let Some((record, pointer)) = time {
-            let mut missing_time = envelope.clone();
-            assert!(missing_time
-                .pointer_mut(record)
-                .unwrap()
-                .as_object_mut()
-                .unwrap()
-                .remove("updated_at")
-                .is_some());
-            assert_refused(
-                &missing_time,
-                Some(0),
-                pointer,
-                "record 0: the value at the pointer is required",
-            );
+        match case.kind.as_str() {
+            "combine/issue-list" => {
+                let mut without_time = envelope.clone();
+                for record in without_time["records"].as_array_mut().unwrap() {
+                    record.as_object_mut().unwrap().remove("updated_at");
+                }
+                let valid =
+                    check(&without_time).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+                assert_eq!(
+                    valid.records,
+                    without_time["records"].as_array().unwrap().as_slice(),
+                    "{name}"
+                );
+            }
+            "combine/issue-detail" => {
+                let mut missing_time = envelope.clone();
+                assert!(missing_time
+                    .pointer_mut("/records/0/issue")
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("updated_at")
+                    .is_some());
+                assert_refused(
+                    &missing_time,
+                    Some(0),
+                    "/issue/updated_at",
+                    "record 0: the value at the pointer is required",
+                );
+            }
+            _ => {}
         }
     }
-    assert_eq!(admitted, 9, "admitted shared envelopes");
+    assert_eq!(admitted, 11, "admitted shared envelopes");
 }
 
 fn diff(path: &str) -> Value {
