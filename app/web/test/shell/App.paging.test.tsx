@@ -166,8 +166,64 @@ describe('App paging and the selection', () => {
   });
 });
 
+async function mountInfinitePaging() {
+  const io = installIntersectionObserver();
+  const { panels, layouts, authority } = await mount(true);
+  const drawPage = async (id: string, issue: number, cursor: string, mode: 'infinite' | 'button' = 'infinite') => {
+    const send = panels.resultSends.at(-1)!;
+    expect(send.resultId).toBe(id);
+    const kinds = panels.kindSends.length;
+    const hash = mode === 'infinite' ? HASH : 'cd'.repeat(32);
+    await act(async () => send.resolve({ ...page('a', id, [row(issue)], cursor), kindHash: hash }));
+    if (panels.kindSends.length > kinds) {
+      expect(panels.kindSends.at(-1)?.hash).toBe(hash);
+      await act(async () => panels.kindSends.at(-1)!.resolve({
+        ...definition, view: { node: 'list', paging: mode, item: { node: 'text', value: '/title' } },
+      }));
+    }
+    expect(screen.getByText(`Issue ${issue}`)).toBeTruthy();
+  };
+  const showEnd = async () => {
+    for (const target of screen.queryAllByTestId('view-page-sentinel')) io.sample(target, 1);
+    await act(async () => io.frame());
+  };
+  const select = (name: string) => fireEvent.click(screen.getByRole('tab', { name }));
+  const hide = () => {
+    const old = screen.getByTestId('kind-result-view');
+    select('Notes');
+    expect(old.isConnected).toBe(false);
+  };
+  const offers = () => panels.pageRequests.map(({ cursor }) => cursor);
+  const retry = () => fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  const superseded = () => act(async () => panels.pageRequests.at(-1)!.resolve({ outcome: 'superseded' }));
+  return { panels, layouts, authority, drawPage, showEnd, select, hide, offers, retry, superseded };
+}
+
 describe('App infinite paging', () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it('does not count a newer button-only request against an unattempted cached infinite base', async () => {
+    const { layouts, authority, drawPage, showEnd, select, hide, offers, retry, superseded } = await mountInfinitePaging();
+    authority([summary('10')]);
+    await drawPage('10', 1, 'infinite');
+    expect(screen.getByTestId('view-page-sentinel')).toBeTruthy();
+    expect(offers()).toEqual([]);
+
+    authority([summary('20')], false);
+    await drawPage('20', 2, 'button', 'button');
+    expect(screen.queryByTestId('view-page-sentinel')).toBeNull();
+    retry();
+    expect(offers()).toEqual(['button']);
+    await superseded();
+
+    hide();
+    authority([summary('10')], false);
+    select('a');
+    await drawPage('10', 1, 'infinite');
+    await showEnd();
+    expect(offers()).toEqual(['button', 'infinite']);
+    expect(layouts.calls.filter(({ kind }) => kind === 'watch')).toHaveLength(1);
+  });
 
   it.each(['failed', 'timed out'] as const)(
     'older_cached_base_never_rearms_after_newer_base_attempt (A %s)',
@@ -176,34 +232,7 @@ describe('App infinite paging', () => {
       const A = '9007199254740992';
       const B = '9007199254740993';
       const tailOfA = '9007199254740994';
-      const io = installIntersectionObserver();
-      const { panels, layouts, authority } = await mount(true);
-      const drawPage = async (id: string, issue: number, cursor: string) => {
-        const send = panels.resultSends.at(-1)!;
-        expect(send.resultId).toBe(id);
-        const kinds = panels.kindSends.length;
-        await act(async () => send.resolve(page('a', id, [row(issue)], cursor)));
-        if (panels.kindSends.length > kinds) {
-          await act(async () => panels.kindSends.at(-1)!.resolve({
-            ...definition, view: { node: 'list', paging: 'infinite', item: { node: 'text', value: '/title' } },
-          }));
-        }
-        expect(screen.getByText(`Issue ${issue}`)).toBeTruthy();
-      };
-      const showEnd = async () => {
-        for (const target of screen.queryAllByTestId('view-page-sentinel')) io.sample(target, 1);
-        await act(async () => io.frame());
-      };
-      const select = (name: string) => fireEvent.click(screen.getByRole('tab', { name }));
-      const hide = () => {
-        const old = screen.getByTestId('kind-result-view');
-        select('Notes');
-        expect(old.isConnected).toBe(false);
-      };
-      const offers = () => panels.pageRequests.map(({ cursor }) => cursor);
-      const retry = () => fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
-      const superseded = () => act(async () => panels.pageRequests.at(-1)!.resolve({ outcome: 'superseded' }));
-
+      const { panels, layouts, authority, drawPage, showEnd, select, hide, offers, retry, superseded } = await mountInfinitePaging();
       authority([summary(A)]);
       await drawPage(A, 1, 'old');
       await showEnd();

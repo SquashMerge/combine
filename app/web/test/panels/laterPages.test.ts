@@ -158,7 +158,9 @@ describe('laterPagesOf', () => {
   });
 
   it('is loading while a request or a published page is awaited', () => {
-    expect(view({ request: { token: 1, cursor: 'c2', base: '10' as DecimalU64, tail: '10' as DecimalU64 } })?.control).toBe('loading');
+    expect(view({ request: {
+      token: 1, cursor: 'c2', base: '10' as DecimalU64, tail: '10' as DecimalU64, session: 1, announcement: pagedAnnouncement('10'),
+    } })?.control).toBe('loading');
     expect(view({ awaiting: '11' as DecimalU64 })).toMatchObject({ control: 'loading', more: true });
   });
 

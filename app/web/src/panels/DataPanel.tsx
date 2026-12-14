@@ -8,7 +8,7 @@ import type { RenderOutcome } from '../model/render';
 import { TABLE_VIEW_SAVE_MS, TableSession } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
-import type { PageSentinelBinding } from '../renderers/view/LoadMore';
+import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
 import { STATE_KEY } from '../renderers/view/schema';
 import type { SelectionValue, ViewTrigger } from '../renderers/view/viewInteraction';
 import { KindResultView, type KindViewActions } from './KindResultView';
@@ -317,7 +317,11 @@ function DataPanelInstance({
         case 'requestPage': {
           const registration = nativeRef.current;
           const request = decision.state.plugin.pages?.request;
-          if (request?.token === effect.token) pageAttemptsRef.current?.record(request);
+          const view = decision.state.plugin.drawn?.view;
+          if (request?.token === effect.token && pageAttemptsRef.current !== undefined
+            && recordCollection(view?.kind.definition.view)?.paging === 'infinite') {
+            pageAttemptsRef.current.record(request);
+          }
           port.requestPage(hostId, space, panelId, effect.cursor).then(
             (outcome) => {
               if (nativeRef.current === registration) dispatch({ kind: 'pageRequested', token: effect.token, outcome });

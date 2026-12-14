@@ -118,8 +118,8 @@ export interface LaterPages {
   /** Listed pages the daemon no longer holds. */
   gone: DecimalU64[];
   pulling: { token: number; resultId: DecimalU64 } | null;
-  /** The `request_page` awaiting its answer, made for the first page `base`. */
-  request: (PageOffer & { token: number }) | null;
+  /** The `request_page` awaiting its answer and the accepted first-page announcement it used. */
+  request: (PageOffer & { token: number; session: number; announcement: ResultAnnouncement }) | null;
   /** A page the daemon published that its announcement doesn't list yet. */
   awaiting: DecimalU64 | null;
   /** Why the last Load more didn't load; the view says it. */

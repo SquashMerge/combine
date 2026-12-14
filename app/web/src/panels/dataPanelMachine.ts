@@ -793,19 +793,23 @@ function pageFetchFailed(state: DataState, token: number, code: string | null): 
 function loadMore(state: DataState, expected: PageOffer | undefined): Decision {
   const { drawn } = state.plugin;
   const pages = pagesOf(state.plugin);
+  const announcement = listedAnnouncement(state);
   const view = laterPagesOf({
-    drawn, announcement: listedAnnouncement(state), pages, session: state.session, connected: state.connected,
+    drawn, announcement, pages, session: state.session, connected: state.connected,
   });
-  if (drawn === null || view === null || view.control !== 'more' || view.offer === null) return { state, effects: [] };
+  if (drawn === null || announcement === null || view === null || view.control !== 'more' || view.offer === null) {
+    return { state, effects: [] };
+  }
   const offer: PageOffer = { base: drawn.resultId, tail: view.tail, cursor: view.offer };
   if (expected !== undefined
     && (expected.base !== offer.base || expected.tail !== offer.tail || expected.cursor !== offer.cursor)) {
     return { state, effects: [] };
   }
   const token = state.nextToken;
+  const request = { token, ...offer, session: state.session, announcement };
   return {
     state: {
-      ...withPages(state, { ...pages, problem: null, request: { token, ...offer } }),
+      ...withPages(state, { ...pages, problem: null, request }),
       nextToken: token + 1,
     },
     effects: [{ kind: 'requestPage', token, cursor: offer.cursor }],
@@ -819,7 +823,10 @@ function pageRequested(state: DataState, token: number, outcome: PageOutcome): D
   const answered = { ...pages, request: null };
   switch (outcome.outcome) {
     case 'published': {
-      const fresh = request.base === pages.base?.resultId && !reachedPage(pages.announced, outcome.resultId);
+      const announcement = listedAnnouncement(state);
+      const offered = { resultId: request.base, session: request.session, announcement: request.announcement };
+      const fresh = request.base === pages.base?.resultId && announcement !== null
+        && matchesResultOffer(offered, announcement, state.session) && !reachedPage(pages.announced, outcome.resultId);
       return { state: withPages(state, { ...answered, awaiting: fresh ? outcome.resultId : pages.awaiting }), effects: [] };
     }
     case 'failed':

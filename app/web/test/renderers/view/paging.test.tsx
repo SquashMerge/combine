@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { recordCollection } from '../../../src/renderers/view/LoadMore';
 import type { ViewPaging } from '../../../src/renderers/view/LoadMore';
 import { View } from '../../../src/renderers/view/View';
+import { read, srcRoot } from '../../support/css';
 import { installIntersectionObserver } from '../../support/fakeIntersectionObserver';
 import { FakeResizeObserver } from '../../support/terminalDom';
 
@@ -89,6 +90,44 @@ describe('infinite page marker', () => {
     io.sample(end, 1);
     await act(async () => io.frame());
     expect(control.sentinel.onAppear).toHaveBeenCalledTimes(1);
+  });
+
+  it('spans the visible slice at the bottom-right of a wide table in a narrow tile', async () => {
+    installIntersectionObserver();
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(224);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(140);
+    const columns = Array.from({ length: 8 }, (_, i) => ({ label: `Column ${i}`, cell: text }));
+    draw(table({ ...infinite, columns }), paging(), Array.from({ length: 60 }, (_, i) => ({ title: `Row ${i}` })));
+    const end = await screen.findByTestId('view-page-sentinel');
+    const grid = screen.getByRole('grid');
+    const scroller = grid.parentElement!;
+    expect([...scroller.children]).toEqual([grid, end]);
+
+    const css = document.createElement('style');
+    css.textContent = read(`${srcRoot}/renderers/view/view.css`) + read(`${srcRoot}/renderers/records/records.css`);
+    document.head.append(css);
+    try {
+      const layout = getComputedStyle(scroller);
+      expect(getComputedStyle(grid).minWidth).toBe('max-content');
+      expect(getComputedStyle(end).blockSize).toBe('1px');
+      expect(layout.overflow).toBe('auto');
+      expect(layout.alignContent).toBe('start');
+
+      // jsdom has no grid layout. Compute clipping from the rendered column minima (at 16px/rem)
+      // and the marker's shared track with the grid, not from a positive fake observer sample.
+      const template = grid.closest<HTMLElement>('.records-table')!.style.getPropertyValue('--records-template');
+      const minima = [...template.matchAll(/minmax\((\d+)rem, 1fr\)/g)].map((match) => Number(match[1]) * 16);
+      expect(minima).toHaveLength(columns.length);
+      const gridWidth = Math.max(scroller.clientWidth, minima.reduce((sum, size) => sum + size, 0));
+      const scrollRight = gridWidth - scroller.clientWidth;
+      expect(scrollRight).toBeGreaterThan(scroller.clientWidth);
+      const sharedTrack = layout.display === 'grid' && layout.gridTemplateColumns === 'minmax(max-content, 1fr)';
+      const markerWidth = sharedTrack ? gridWidth : scroller.clientWidth;
+      expect(Math.max(0, Math.min(markerWidth - scrollRight, scroller.clientWidth))).toBe(scroller.clientWidth);
+    } finally {
+      css.remove();
+    }
   });
 
   it('keeps the button when authored empty replaces the first collection', async () => {

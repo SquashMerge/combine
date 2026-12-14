@@ -19,7 +19,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function mount(mode: 'append' | 'snapshot' = 'append', records: JsonObject[] = [issue(1)]) {
+async function mount(mode: 'append' | 'snapshot' = 'append', records: JsonObject[] = [issue(1)], view = infiniteList) {
   const io = installIntersectionObserver();
   const port = new MemoryPanelPort();
   const pageAttempts = createPageAttempts(() => true, () => true);
@@ -39,7 +39,7 @@ async function mount(mode: 'append' | 'snapshot' = 'append', records: JsonObject
     outcome: 'published', resultId: parseDecimalU64(id),
   }));
   await pull('10', records, 'A');
-  await act(async () => port.kindSends[0]!.resolve({ ...PAGED_LIST_KIND(mode), view: infiniteList }));
+  await act(async () => port.kindSends[0]!.resolve({ ...PAGED_LIST_KIND(mode), view }));
   const frame = () => act(async () => io.frame());
   const appear = async () => {
     io.sample(marker(), 1);
@@ -49,7 +49,7 @@ async function mount(mode: 'append' | 'snapshot' = 'append', records: JsonObject
     for (const target of screen.queryAllByTestId('view-page-sentinel')) io.sample(target, 1);
     await frame();
   };
-  return { io, port, frame, appear, showEnd, announce, pull, ack, rerender, panel };
+  return { io, port, frame, appear, showEnd, announce, pull, ack, rerender, panel, pageAttempts };
 }
 
 it('does not retry a refused offer on reappearance, but keeps the focused button usable', async () => {
@@ -71,6 +71,20 @@ it('does not retry a refused offer on reappearance, but keeps the focused button
   expect(port.pageRequests.map(({ cursor }) => cursor)).toEqual(['A']);
   fireEvent.click(load);
   expect(port.pageRequests.map(({ cursor }) => cursor)).toEqual(['A', 'A']);
+});
+
+it('records the infinite fallback button even when the authored empty replaces its list', async () => {
+  const view = { ...infiniteList, empty: { node: 'empty', text: 'Nothing yet' } };
+  const { port, pageAttempts } = await mount('append', [], view);
+  expect(screen.getByText('Nothing yet')).toBeTruthy();
+  expect(screen.queryByTestId('view-list')).toBeNull();
+  expect(screen.queryByTestId('view-page-sentinel')).toBeNull();
+  const base = parseDecimalU64('10');
+  const offer = { base, tail: base, cursor: 'A' };
+  expect(pageAttempts.canAuto(offer)).toBe(true);
+  fireEvent.click(button());
+  expect(port.pageRequests.map(({ cursor }) => cursor)).toEqual(['A']);
+  expect(pageAttempts.canAuto(offer)).toBe(false);
 });
 
 it('requires positive intersection and a fresh sample after 100 ms of list-scroll quiet', async () => {

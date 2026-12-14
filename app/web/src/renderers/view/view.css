@@ -236,7 +236,17 @@
 
 .combine-view__page-sentinel {
   block-size: 1px;
+  pointer-events: none;
+}
+
+.combine-view__list-scroll > .combine-view__page-sentinel {
   position: sticky;
   inset-inline-start: 0;
-  pointer-events: none;
+}
+
+/* The table and its marker share the full scrollable width, even when the columns overflow. */
+.combine-view__table .records-scroller:has(> .combine-view__page-sentinel) {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr);
+  align-content: start;
 }
