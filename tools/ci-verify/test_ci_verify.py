@@ -139,6 +139,46 @@ class CiVerify(unittest.TestCase):
         self.assertEqual(len(self.runs()), 1, "the second run did not run verify")
         self.assert_cleaned_up(result)
 
+    def test_an_empty_pass_record_is_not_reused(self):
+        self.records.mkdir()
+        self.pass_record.write_text("")
+        result = self.verify(STANDIN_STATUS="1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("reused", result.stderr)
+        self.assertEqual(len(self.runs()), 1)
+        self.assert_cleaned_up(result)
+
+    def test_a_pass_record_naming_another_commit_is_not_reused(self):
+        self.records.mkdir()
+        self.pass_record.write_text("0" * 40 + "\n")
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("reused", result.stderr)
+        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual(self.pass_record.read_text().splitlines()[0], self.sha)
+
+    def test_a_linked_pass_record_is_not_reused_or_written_through(self):
+        self.records.mkdir()
+        target = self.dir / "elsewhere"
+        target.write_text(f"{self.sha}\n")
+        self.pass_record.symlink_to(target)
+        result = self.verify()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("cannot write record", result.stderr)
+        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual(target.read_text(), f"{self.sha}\n")
+        self.assert_cleaned_up(result)
+
+    def test_a_pass_record_that_is_a_directory_gives_75(self):
+        self.pass_record.mkdir(parents=True)
+        result = self.verify()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("cannot write record", result.stderr)
+        self.assertNotIn("passed:", result.stderr)
+        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual(list(self.pass_record.iterdir()), [])
+        self.assert_cleaned_up(result)
+
     # -- failures
 
     def test_a_failure_exits_1_without_a_pass_record(self):
@@ -166,6 +206,16 @@ class CiVerify(unittest.TestCase):
         self.git("add", "README")
         result = self.verify()
         self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.runs(), [])
+
+    def test_a_staged_change_undone_on_disk_is_dirty_too(self):
+        (self.repo / "README").write_text("changed\n")
+        self.git("add", "README")
+        (self.repo / "README").write_text("scratch\n")
+        self.assertEqual(self.git("status", "--porcelain").strip(), "MM README")
+        result = self.verify()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("tracked tree has changes", result.stderr)
         self.assertEqual(self.runs(), [])
 
     def test_an_untracked_file_is_not_dirty(self):
@@ -216,7 +266,8 @@ class CiVerify(unittest.TestCase):
         self.assertEqual(self.runs(), [])
         self.assertFalse((self.repo / "relative").exists())
 
-    def test_term_stops_verify_cleans_up_and_exits_75(self):
+    def start_waiting_run(self):
+        """Starts a run whose stand-in verify waits for TERM; returns once verify is running."""
         proc = subprocess.Popen(
             ["sh", str(SCRIPT)],
             cwd=self.repo,
@@ -225,23 +276,46 @@ class CiVerify(unittest.TestCase):
             stderr=subprocess.PIPE,
             text=True,
         )
-        try:
-            ready = Path(f"{self.calls}.ready")
-            deadline = time.monotonic() + 30
-            while not ready.exists():
-                self.assertIsNone(proc.poll(), "the script ended before verify started")
-                self.assertLess(time.monotonic(), deadline, "verify never started")
-                time.sleep(0.05)
-            proc.send_signal(signal.SIGTERM)
-            _, stderr = proc.communicate(timeout=30)
-        finally:
+
+        def stop():
             if proc.poll() is None:
                 proc.kill()
-                proc.wait()
+                proc.communicate()
+
+        self.addCleanup(stop)
+        ready = Path(f"{self.calls}.ready")
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            self.assertIsNone(proc.poll(), "the script ended before verify started")
+            self.assertLess(time.monotonic(), deadline, "verify never started")
+            time.sleep(0.05)
+        return proc
+
+    def test_term_stops_verify_cleans_up_and_exits_75(self):
+        proc = self.start_waiting_run()
+        self.assertEqual((self.work / "owner").read_text(), f"{proc.pid}\n")
+        verify_pid = int((self.work / "verify").read_text())
+        os.kill(verify_pid, 0)  # the recorded verify is the live one
+        proc.send_signal(signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=30)
         self.assertEqual(proc.returncode, 75, stderr)
         self.assertEqual(Path(f"{self.calls}.term").read_text(), "stopped\n", "verify got TERM")
         self.assertFalse(self.pass_record.exists())
         self.assertTrue((self.records / f"{self.sha}.log").is_file())
+        self.assert_cleaned_up(subprocess.CompletedProcess([], 75, "", stderr))
+
+    def test_an_overlapping_run_on_the_same_commit_gives_75_and_leaves_the_first_alone(self):
+        first = self.start_waiting_run()
+        checkout = self.work / "checkout"
+        self.assertTrue(checkout.is_dir())
+        second = self.verify()
+        self.assertEqual(second.returncode, 75, second.stderr)
+        self.assertIn("another run", second.stderr)
+        self.assertTrue(checkout.is_dir(), "the second run left the first run's checkout")
+        self.assertEqual(len(self.runs()), 1)
+        first.send_signal(signal.SIGTERM)
+        _, stderr = first.communicate(timeout=30)
+        self.assertEqual(first.returncode, 75, stderr)
         self.assert_cleaned_up(subprocess.CompletedProcess([], 75, "", stderr))
 
     # -- leftovers
@@ -250,10 +324,80 @@ class CiVerify(unittest.TestCase):
         stale = self.work / "target"
         stale.mkdir(parents=True)
         (self.work / "owner").write_text("999999999\n")
+        (self.work / "verify").write_text("999999998\n")
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("clearing", result.stderr)
+        self.assertEqual(len(self.runs()), 1)
+        self.assert_cleaned_up(result)
+
+    def test_a_dead_runs_leftover_checkout_is_removed_and_made_again(self):
+        self.work.mkdir(parents=True)
+        self.git("worktree", "add", "--quiet", "--detach", str(self.work / "checkout"), "HEAD")
+        (self.work / "checkout" / "untracked").write_text("left\n")
+        (self.work / "owner").write_text("999999999\n")
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("clearing", result.stderr)
         self.assert_cleaned_up(result)
+
+    def test_a_claim_with_no_owner_gives_75_and_is_left_alone(self):
+        (self.work / "target").mkdir(parents=True)
+        result = self.verify()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("starting", result.stderr)
+        self.assertTrue((self.work / "target").is_dir())
+        self.assertEqual(self.runs(), [])
+
+    def test_a_dead_owner_with_a_live_verify_gives_75_and_is_left_alone(self):
+        (self.work / "target").mkdir(parents=True)
+        (self.work / "owner").write_text("999999999\n")
+        (self.work / "verify").write_text(f"{os.getpid()}\n")
+        result = self.verify()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("still running", result.stderr)
+        self.assertTrue((self.work / "target").is_dir())
+        self.assertEqual(self.runs(), [])
+
+    def test_a_linked_claim_gives_75_and_deletes_nothing(self):
+        outside = self.dir / "outside"
+        outside.mkdir()
+        self.git("worktree", "add", "--quiet", "--detach", str(outside / "checkout"), "HEAD")
+        sentinel = outside / "checkout" / "sentinel"
+        sentinel.write_text("keep\n")
+        (outside / "owner").write_text("999999999\n")
+        self.root.mkdir()
+        self.work.symlink_to(outside)
+        result = self.verify()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("not a real directory", result.stderr)
+        self.assertEqual(sentinel.read_text(), "keep\n")
+        self.assertTrue(self.work.is_symlink())
+        self.assertIn(f"worktree {outside / 'checkout'}", self.git("worktree", "list", "--porcelain"))
+        self.assertEqual(self.runs(), [])
+
+    def test_a_linked_checkout_in_a_dead_claim_gives_75_and_deletes_nothing(self):
+        outside = self.dir / "outside"
+        self.git("worktree", "add", "--quiet", "--detach", str(outside), "HEAD")
+        sentinel = outside / "sentinel"
+        sentinel.write_text("keep\n")
+        self.work.mkdir(parents=True)
+        (self.work / "owner").write_text("999999999\n")
+        (self.work / "checkout").symlink_to(outside)
+        result = self.verify()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("is a link", result.stderr)
+        self.assertEqual(sentinel.read_text(), "keep\n")
+        self.assertIn(f"worktree {outside}", self.git("worktree", "list", "--porcelain"))
+
+    def test_a_linked_root_gives_75(self):
+        real = self.dir / "real-root"
+        real.mkdir()
+        self.root.symlink_to(real)
+        result = self.verify()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertEqual(self.runs(), [])
+        self.assertEqual(list(real.iterdir()), [])
 
     def test_a_live_run_on_the_same_commit_gives_75_and_is_left_alone(self):
         self.work.mkdir(parents=True)

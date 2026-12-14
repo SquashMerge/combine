@@ -10,16 +10,21 @@
 # CARGO_TARGET_DIR beside it, and runs ./tools/verify there. ./tools/verify takes the shared
 # heavy-run lease itself (medium tier), so don't wrap this script in a heavy-run wrapper. The
 # output goes to <records>/<sha>.log; its last 40 lines are printed at the end. A pass writes
-# <records>/<sha>.pass, and a later run on the same commit reuses it without running again. The
-# worktree and its build directory are removed on every exit; the log and pass records stay.
+# <records>/<sha>.pass naming the sha, and a later run on the same commit reuses it without
+# running again. The worktree and its build directory are removed on every exit; the log and pass
+# records stay.
+#
+# Each run claims <root>/<first 12 of sha> with one mkdir and writes its pid to `owner` in it, and
+# the ./tools/verify pid to `verify`. A claim is cleared only when both are dead (a run killed
+# outright); one with no owner yet, a link, or anything that isn't a real directory is left alone.
 #
 # Exit status:
 #   0   ./tools/verify passed, now or in a recorded earlier run
-#   1   ./tools/verify failed, the tracked tree is dirty, or HEAD is not a commit
-#   75  no answer (.factory.json verify_unavailable_exit): the records or checkout couldn't be
-#       made, another run is verifying the same commit, the heavy-run lease wasn't had (see
-#       below), or this script got INT, TERM or HUP (it sends TERM to ./tools/verify, which
-#       releases the lease, and cleans up first).
+#   1   ./tools/verify failed, the tracked tree or index has changes, or HEAD is not a commit
+#   75  no answer (.factory.json verify_unavailable_exit): the records, the claim or the checkout
+#       couldn't be made, another run holds the claim, the pass record couldn't be written, the
+#       heavy-run lease wasn't had (see below), or this script got INT, TERM or HUP (it sends TERM
+#       to ./tools/verify, which releases the lease, and cleans up first).
 # The factory pauses on 75 and picks the run up again later.
 #
 # The lease wrapper's statuses read as "no lease" rather than a failure: heavy-medium.sh runs the
@@ -56,7 +61,8 @@ case $sha in
 esac
 short=$(printf '%s' "$sha" | cut -c1-12)
 [ "${#short}" -eq 12 ] || failed "HEAD is not a full commit id"
-if ! git diff --quiet HEAD -- 2>/dev/null; then
+# The worktree against HEAD, and the index on its own: a staged change undone on disk still counts.
+if ! git diff --quiet HEAD -- 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then
   failed "the tracked tree has changes; this verifies HEAD's commit, so run it on a clean tree"
 fi
 
@@ -64,7 +70,8 @@ records=${COMBINE_FACTORY_VERIFY_DIR:-$HOME/.local/state/combine/factory-verify}
 mkdir -p "$records" 2>/dev/null || unavailable "cannot make the records directory $records"
 log="$records/$sha.log"
 pass="$records/$sha.pass"
-if [ -f "$pass" ]; then
+# Only a regular file whose first line is this commit's sha counts as a pass.
+if [ -f "$pass" ] && [ ! -L "$pass" ] && [ "$(sed -n 1p "$pass" 2>/dev/null)" = "$sha" ]; then
   say "reused: $sha passed before ($pass)"
   exit 0
 fi
@@ -81,6 +88,7 @@ esac
 work="$root/$short"
 checkout="$work/checkout"
 owner="$work/owner"
+verify_pid="$work/verify"
 
 # Removes the run's directory, and only that: a literal path under the root, never the root.
 remove_work() {
@@ -92,6 +100,30 @@ remove_work() {
   rm -rf "$work"
 }
 
+# True when the checkout is the real directory this run's claim holds, not a link elsewhere.
+checkout_is_ours() {
+  [ ! -L "$work" ] && [ ! -L "$checkout" ] && [ -d "$checkout" ] || return 1
+  physical=$(cd -P "$checkout" 2>/dev/null && pwd -P) || return 1
+  [ "$physical" = "$root_physical/$short/checkout" ]
+}
+
+# Removes the checkout's worktree and the run's directory. The worktree is removed through git only
+# when it is ours; the directory goes either way. A registration left behind is reused by
+# `worktree add --force` below, so there is no repository-wide prune.
+clear_work() {
+  if checkout_is_ours; then
+    git worktree remove --force "$checkout" >/dev/null 2>&1
+  fi
+  remove_work
+}
+
+alive() {
+  case $1 in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$1" 2>/dev/null
+}
+
 created=0
 pid=''
 # shellcheck disable=SC2329 # run by the EXIT trap
@@ -99,11 +131,7 @@ cleanup() {
   status=$?
   trap - EXIT HUP INT TERM
   if [ "$created" = 1 ]; then
-    if ! git worktree remove --force "$checkout" >/dev/null 2>&1; then
-      remove_work
-      git worktree prune >/dev/null 2>&1
-    fi
-    remove_work
+    clear_work
   fi
   exit "$status"
 }
@@ -122,24 +150,47 @@ trap cleanup EXIT
 trap on_signal HUP INT TERM
 
 mkdir -p "$root" 2>/dev/null || unavailable "cannot make $root"
-# The run's directory is its claim: a live owner means another run is verifying this commit; a dead
-# one left it behind (killed outright), so it is cleared first.
-if [ -e "$work" ]; then
-  other=$(cat "$owner" 2>/dev/null)
-  case $other in
-    '' | *[!0-9]*) ;;
-    *) if kill -0 "$other" 2>/dev/null; then unavailable "another run (pid $other) is verifying $sha"; fi ;;
-  esac
-  say "clearing what an earlier run left in $work"
-  git worktree remove --force "$checkout" >/dev/null 2>&1 || :
-  remove_work || unavailable "cannot clear $work"
-  git worktree prune >/dev/null 2>&1
+if [ -L "$root" ] || [ ! -d "$root" ]; then
+  unavailable "$root is not a real directory"
 fi
-mkdir "$work" 2>/dev/null || unavailable "cannot make $work"
-created=1
-printf '%s\n' "$$" >"$owner"
+root_physical=$(cd -P "$root" 2>/dev/null && pwd -P) || unavailable "cannot read $root"
 
-git worktree add --quiet --detach "$checkout" "$sha" >/dev/null 2>&1 ||
+# The run's directory is its claim, taken by one mkdir; the owner file names the run that made it.
+# A claim with no owner yet is a run still starting, and is never cleared. One whose owner and
+# ./tools/verify are both dead was left by a run killed outright: it is cleared and taken again.
+refuse_odd_work() {
+  if [ -L "$work" ] || { [ -e "$work" ] && [ ! -d "$work" ]; }; then
+    unavailable "$work is not a real directory; remove it by hand"
+  fi
+  if [ -L "$checkout" ]; then
+    unavailable "$checkout is a link; remove it by hand"
+  fi
+}
+claim() {
+  mkdir "$work" 2>/dev/null || return 1
+  created=1
+  printf '%s\n' "$$" >"$owner"
+}
+refuse_odd_work
+if ! claim; then
+  refuse_odd_work
+  [ -d "$work" ] || unavailable "cannot make $work"
+  other=$(cat "$owner" 2>/dev/null)
+  [ -n "$other" ] || unavailable "another run is starting on $sha ($work has no owner yet)"
+  if alive "$other"; then unavailable "another run (pid $other) is verifying $sha"; fi
+  case $other in
+    *[!0-9]*) unavailable "$owner is unreadable; remove $work by hand" ;;
+  esac
+  left=$(cat "$verify_pid" 2>/dev/null)
+  if alive "$left"; then
+    unavailable "./tools/verify (pid $left) from an earlier run is still running in $work"
+  fi
+  say "clearing what an earlier run left in $work"
+  clear_work || unavailable "cannot clear $work"
+  claim || unavailable "cannot claim $work"
+fi
+
+git worktree add --quiet --force --detach "$checkout" "$sha" >/dev/null 2>&1 ||
   unavailable "cannot add a worktree of $sha at $checkout"
 
 CARGO_TARGET_DIR="$work/target"
@@ -158,6 +209,7 @@ fi
 say "verifying $sha in $checkout; log: $log"
 (cd "$checkout" && exec ./tools/verify) >>"$log" 2>&1 </dev/null &
 pid=$!
+printf '%s\n' "$pid" >"$verify_pid"
 wait "$pid"
 rc=$?
 pid=''
@@ -168,8 +220,9 @@ tail -n 40 "$log" >&2
 
 case $rc in
   0)
-    if ! { printf '%s\n%s\n' "$sha" "$(utc)" >"$pass.tmp" && mv -f "$pass.tmp" "$pass"; }; then
-      unavailable "passed, but cannot write $pass"
+    if [ -L "$pass" ] || [ -d "$pass" ] || [ -L "$pass.tmp" ] || [ -d "$pass.tmp" ] ||
+      ! { printf '%s\n%s\n' "$sha" "$(utc)" >"$pass.tmp" && mv -f "$pass.tmp" "$pass"; }; then
+      unavailable "passed, but cannot write record $pass"
     fi
     say "passed: $sha"
     exit 0
