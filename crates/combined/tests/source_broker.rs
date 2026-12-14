@@ -25,9 +25,9 @@ use combined::ports::{
     ApprovedMcp, CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, CommandEnd,
     CommandFailure, DirRefusal, McpAnswer, McpArguments, McpCall, McpCancelHandle, McpCancelSignal,
     McpExecution, McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner,
-    McpResult, McpRunner, McpSources, McpSpawnFailure, McpStdioReservation, McpTool, Monotonic,
-    ProjectDirs, SettingsSnapshot, SettingsState, SettingsWatch, StreamRefusal, StreamSpec,
-    TraceOutcome, NOT_APPROVED, RUN_MARGIN_MS,
+    McpResult, McpRunner, McpSources, McpSpawnFailure, McpStdioReservation, McpTime, McpTool,
+    Monotonic, ProjectDirs, SettingsSnapshot, SettingsState, SettingsWatch, StreamRefusal,
+    StreamSpec, TraceOutcome, CLI_KILL_GRACE_MS, NOT_APPROVED, RUN_MARGIN_MS,
 };
 use combined::testing::{
     approve_all, wait_until, FakeMonotonic, FakeSourceRunner, FakeWallClock, FixedSettings,
@@ -1936,6 +1936,64 @@ async fn mcp_a_one_millisecond_timeout_reaches_the_runner_with_its_exact_deadlin
         matches!(&answer, Ok(_) | Err(McpFailure::Timeout)),
         "{answer:?}"
     );
+}
+
+#[tokio::test]
+async fn mcp_a_cold_timeline_still_spends_the_callers_elapsed_budget() {
+    // The MCP timeline's origin is set lazily, so the first call can reach the broker at or
+    // near zero. Time the call spent before then must still count against it.
+    let (mcp, mut probe) = HeldMcp::new();
+    let rig = mcp_rig(&mcp_stdio(100, 0), mcp, SourceLimits::default());
+    let grace = Duration::from_millis(CLI_KILL_GRACE_MS);
+    let call = |spent_ms: u64, loader_left_ms: u64| McpCall {
+        spent_ms,
+        loader_left_ms,
+        ..mcp_call(&rig.mcp, "/work", TOOL, json!({}), MCP_WAIT)
+    };
+    let zero = McpTime::default();
+    let near = McpTime(Duration::from_millis(1));
+    let spent = Duration::from_millis(200);
+    let left = Duration::from_millis(100) + grace - spent;
+    assert_eq!(
+        rig.broker
+            .mcp_pending(&call(200, 60_000), zero)
+            .unwrap()
+            .deadline(),
+        McpTime(left)
+    );
+    assert_eq!(
+        rig.broker
+            .mcp_pending(&call(200, 60_000), near)
+            .unwrap()
+            .deadline(),
+        near.saturating_add(left)
+    );
+    // The loader's own deadline, less its margin, still caps it.
+    assert_eq!(
+        rig.broker
+            .mcp_pending(&call(0, RUN_MARGIN_MS + 50), zero)
+            .unwrap()
+            .deadline(),
+        McpTime(Duration::from_millis(50))
+    );
+    assert_eq!(
+        rig.broker
+            .mcp_pending(&call(0, 300), near)
+            .unwrap()
+            .deadline(),
+        near
+    );
+    // A call that spent its whole timeout and grace before receipt is already past its
+    // deadline at receipt, and admission starts nothing.
+    let mut late = rig.broker.mcp_pending(&call(750, 60_000), zero).unwrap();
+    assert_eq!(late.deadline(), zero);
+    let (sender, _cancel) = McpCancel::channel();
+    assert_eq!(
+        late.admit(&|| zero, Box::new(sender)).err(),
+        Some(McpFailure::Timeout)
+    );
+    drop(late);
+    assert!(probe.started.try_recv().is_err());
 }
 
 #[tokio::test]

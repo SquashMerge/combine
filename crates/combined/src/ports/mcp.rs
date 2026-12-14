@@ -273,10 +273,6 @@ impl McpTime {
     pub fn saturating_sub(self, duration: Duration) -> McpTime {
         McpTime(self.0.saturating_sub(duration))
     }
-
-    pub fn checked_sub(self, duration: Duration) -> Option<McpTime> {
-        self.0.checked_sub(duration).map(McpTime)
-    }
 }
 
 pub struct McpStdioExecution {

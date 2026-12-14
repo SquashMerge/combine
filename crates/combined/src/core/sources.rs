@@ -1231,17 +1231,15 @@ impl Shared {
         if self.parts.settings.mcp_grant(grant.tool()).as_ref() != Some(&grant) {
             return Err(McpFailure::NotApproved);
         }
-        let timeout = Duration::from_millis(grant.server().timeout_ms);
-        let entered = now.saturating_sub(Duration::from_millis(call.spent_ms));
-        let loader_deadline = now.saturating_add(Duration::from_millis(call.loader_left_ms));
-        let deadline = entered
-            .saturating_add(timeout)
+        // What is left after `now` of each budget, then added to `now`: nothing is subtracted
+        // from `now`, which may sit near the timeline's origin. A budget already spent leaves
+        // `now` itself, a deadline that has passed.
+        let timeout = Duration::from_millis(grant.server().timeout_ms)
             .saturating_add(Duration::from_millis(CLI_KILL_GRACE_MS))
-            .min(
-                loader_deadline
-                    .checked_sub(Duration::from_millis(RUN_MARGIN_MS))
-                    .unwrap_or(entered),
-            );
+            .saturating_sub(Duration::from_millis(call.spent_ms));
+        let loader = Duration::from_millis(call.loader_left_ms)
+            .saturating_sub(Duration::from_millis(RUN_MARGIN_MS));
+        let deadline = now.saturating_add(timeout.min(loader));
         let stdio = call.approved.transport() == McpTransport::Stdio;
         Ok(McpPending {
             shared: Arc::clone(self),
