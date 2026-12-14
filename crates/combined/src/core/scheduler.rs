@@ -2953,6 +2953,22 @@ impl Scheduler {
             return Ok(None);
         }
         let (audience, target) = if entry.dependent {
+            // A settled clear can retire a draw before the connection is sent a new offer.
+            // Other callers still need a nonempty current_client_target.
+            if target_generation == Some(offered_generation)
+                && entry.clients.get(&connection).is_some_and(|target| {
+                    target.eligible
+                        && target.ever_admitted
+                        && target.drawn.is_none()
+                        && target.generation >= offered_generation
+                        && target
+                            .selection
+                            .as_ref()
+                            .is_some_and(|context| context.state.is_empty())
+                })
+            {
+                return Ok(None);
+            }
             let target = self
                 .current_client_target(space, panel, connection)
                 .map_err(Input)?;

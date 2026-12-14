@@ -787,6 +787,91 @@ fn view_intervals_run_only_the_due_client_with_its_own_input() {
 }
 
 #[test]
+fn settled_selection_clear_ignores_the_pre_clear_view_offer() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    assert!(s.rig.sched.connect_selection(B));
+    let space = s.load(
+        "/work/cleared-view",
+        &[("prs", "prs"), ("detail", "primary")],
+    );
+    s.finish_setters();
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(1)))]);
+    let first = s.only_run();
+    s.finish(&first, "[]");
+    let former = s.view_offer(&space, "detail", A);
+    s.offer(&space);
+
+    // The clear has settled, but the connection hasn't received the replacement offer yet.
+    s.turn(&space, vec![(A, "picked_pr", gesture(Value::Null))]);
+    let now = Millis(s.rig.now);
+    let empty = s.rig.sched.client_view(&space, "detail", A, now);
+    assert!(empty.is_empty());
+    assert_ne!(empty.generation(), Some(former.1));
+    let announcements = s.rig.sched.client_announcements(&space, A, now);
+    assert!(announcements["detail"].result.is_none());
+    let deadline = s.rig.sched.next_deadline();
+    let head = s.rig.head(&space);
+    s.rig.sched.take_wire_changes();
+    s.rig.sched.take_page_ends();
+
+    for provenance in [Provenance::Automatic, Provenance::Gesture] {
+        assert_eq!(
+            s.rig.sched.refresh_from_view(
+                &space,
+                "detail",
+                A,
+                (former.2, Some(former.1), provenance),
+                Some(former),
+                now,
+            ),
+            Ok(None)
+        );
+    }
+    // An empty client that never had work and a nonmember aren't cleared draws.
+    for connection in [B, C] {
+        assert_eq!(
+            s.rig.sched.refresh_from_view(
+                &space,
+                "detail",
+                connection,
+                (former.2, Some(former.1), Provenance::Gesture),
+                Some(former),
+                now,
+            ),
+            Err(SelectionRefreshRefusal::Input(SelectionReadRefusal::Gone))
+        );
+    }
+    assert_eq!(s.rig.sched.client_view(&space, "detail", A, now), empty);
+    assert_eq!(
+        s.rig.sched.client_announcements(&space, A, now),
+        announcements
+    );
+    assert_eq!(s.rig.sched.next_deadline(), deadline);
+    assert_eq!(s.rig.head(&space), head);
+    assert!(s.rig.sched.take_wire_changes().is_empty());
+    assert!(s.rig.sched.take_page_ends().is_empty());
+    assert!(s.rig.sched.drain_effects().is_empty());
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.queue_consistency().unwrap();
+
+    s.rig.sched.invalidate_selection(&space);
+    assert_eq!(
+        s.rig.sched.refresh_from_view(
+            &space,
+            "detail",
+            A,
+            (former.2, Some(former.1), Provenance::Gesture),
+            Some(former),
+            now,
+        ),
+        Err(SelectionRefreshRefusal::Input(
+            SelectionReadRefusal::NotReady
+        ))
+    );
+}
+
+#[test]
 fn unchanged_input_failure_allows_fresh_retained_gesture() {
     let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
     assert!(s.rig.sched.connect_selection(A));
@@ -895,16 +980,91 @@ fn view_refresh_rejects_a_draw_reoffered_after_a_shared_revision_change() {
 }
 
 #[test]
-fn automatic_view_refresh_does_not_replace_an_interval_targets_waiting_gesture() {
-    let mut s = SelectionRig::new(limits(1, 1, 1), DependentCacheLimits::default());
+fn view_refresh_ignores_the_former_offer_after_approval_of_a_new_manifest() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    let space = s.load("/work/new-manifest", &[("issues", "list")]);
+    s.finish_issue_loads();
+    s.turn(&space, vec![]);
+    let former = s.view_offer(&space, "issues", A);
+    let prior_hash = s.rig.status(&space, "issues").trust.unwrap().manifest_hash;
+
+    install_focus(
+        &s.rig.trust,
+        "export default function load() { return []; }",
+    );
+    s.rig.sync_trust();
+    s.turn(&space, vec![]);
+    let now = Millis(s.rig.now);
+    assert_eq!(
+        s.rig.sched.refresh_from_view(
+            &space,
+            "issues",
+            A,
+            (former.2, None, Provenance::Gesture),
+            Some(former),
+            now,
+        ),
+        Err(SelectionRefreshRefusal::Evaluation(
+            RefreshRefusal::Untrusted
+        ))
+    );
+    s.rig.approve_all();
+    s.turn(&space, vec![]);
+    let replacement = s.only_run();
+    let approved = s.rig.status(&space, "issues").trust.unwrap();
+    assert!(approved.approved);
+    assert_ne!(prior_hash, approved.manifest_hash);
+    assert_eq!(replacement.manifest_hash, approved.manifest_hash);
+    s.finish(&replacement, "[]");
+    let current = s.view_offer(&space, "issues", A);
+    assert_eq!(former.0, current.0, "the panel file was not edited");
+    assert_ne!(former.2, current.2);
+
+    let due = s.rig.sched.next_deadline().unwrap();
+    s.rig.now = due.0;
+    let status = s.rig.status(&space, "issues");
+    let head = s.rig.head(&space);
+    s.rig.sched.take_wire_changes();
+    for provenance in [Provenance::Gesture, Provenance::Automatic] {
+        assert_eq!(
+            s.rig.sched.refresh_from_view(
+                &space,
+                "issues",
+                A,
+                (former.2, None, provenance),
+                Some(former),
+                due,
+            ),
+            Ok(None)
+        );
+    }
+    assert_eq!(s.rig.status(&space, "issues"), status);
+    assert_eq!(s.view_offer(&space, "issues", A), current);
+    assert_eq!(s.rig.sched.next_deadline(), Some(due));
+    assert_eq!(s.rig.head(&space), head);
+    assert!(s.rig.sched.take_wire_changes().is_empty());
+    assert!(s.rig.sched.drain_effects().is_empty());
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.queue_consistency().unwrap();
+
+    let admitted = s
+        .request_view_refresh(&space, "issues", A, Provenance::Gesture)
+        .unwrap()
+        .unwrap();
+    s.rig.step();
+    let refresh = s.only_run();
+    assert_eq!(refresh.generation, admitted.generation);
+    assert_eq!(refresh.manifest_hash, approved.manifest_hash);
+}
+
+#[test]
+fn automatic_view_refresh_requires_ready_interval_policy() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
     assert!(s.rig.sched.connect_selection(A));
     let space = s.load(
-        "/work/held",
-        &[
-            ("interval", "list"),
-            ("manual", "plain"),
-            ("other", "plain"),
-        ],
+        "/work/view-policy",
+        &[("interval", "list"), ("manual", "plain")],
     );
     s.finish_issue_loads();
     s.turn(&space, vec![]);
@@ -939,37 +1099,105 @@ fn automatic_view_refresh_does_not_replace_an_interval_targets_waiting_gesture()
     s.turn(&space, vec![]);
     assert_eq!(s.view_offer(&space, "interval", A), base);
     s.rig.now = due.0;
+    let manual = s.rig.status(&space, "manual");
+    let offer = s.view_offer(&space, "manual", A);
+    let head = s.rig.head(&space);
+    s.rig.sched.take_wire_changes();
     assert_eq!(
         s.request_view_refresh(&space, "manual", A, Provenance::Automatic),
         Ok(None)
     );
-    s.request_view_refresh(&space, "manual", A, Provenance::Gesture)
+    assert_eq!(s.rig.status(&space, "manual"), manual);
+    assert_eq!(s.view_offer(&space, "manual", A), offer);
+    assert_eq!(s.rig.sched.next_deadline(), Some(due));
+    assert_eq!(s.rig.head(&space), head);
+    assert!(s.rig.sched.take_wire_changes().is_empty());
+    assert!(s.rig.sched.drain_effects().is_empty());
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.queue_consistency().unwrap();
+    let gesture = s
+        .request_view_refresh(&space, "manual", A, Provenance::Gesture)
         .unwrap()
         .unwrap();
+    s.rig.step();
+    let run = s.only_run();
+    assert_eq!(
+        (run.panel.as_str(), run.generation),
+        ("manual", gesture.generation)
+    );
+}
+
+#[test]
+fn automatic_view_refresh_does_not_replace_an_interval_targets_waiting_gesture() {
+    for queue_max in [1, 2] {
+        let mut s = SelectionRig::new(limits(1, 1, queue_max), DependentCacheLimits::default());
+        assert!(s.rig.sched.connect_selection(A));
+        let space = s.load(
+            "/work/held",
+            &[("interval", "list"), ("hold", "plain"), ("other", "plain")],
+        );
+        s.finish_issue_loads();
+        s.turn(&space, vec![]);
+        s.rig.now = s.rig.sched.next_deadline().unwrap().0;
+        s.rig.refresh(&space, "hold").unwrap();
+        let held = s.only_run();
+        let gesture = s
+            .request_view_refresh(&space, "interval", A, Provenance::Gesture)
+            .unwrap()
+            .unwrap();
+        let other_generation = s.rig.refresh(&space, "other").unwrap();
+        let waiting = s.rig.status(&space, "interval").run.unwrap();
+        assert_eq!(
+            (waiting.queued, waiting.deferred),
+            (queue_max == 2, queue_max == 1)
+        );
+
+        assert_eq!(
+            s.request_view_refresh(&space, "interval", A, Provenance::Automatic),
+            Ok(None)
+        );
+        assert_eq!(s.rig.status(&space, "interval").run.unwrap(), waiting);
+        assert!(s.rig.sched.drain_effects().is_empty());
+        s.rig.sched.queue_consistency().unwrap();
+
+        // Explicit work keeps its order in an inactive space; a relabelled run would wait.
+        s.rig.use_only(&[]);
+        assert!(s.rig.cancels().is_empty());
+        s.finish(&held, "[]");
+        let dispatched = s.only_run();
+        assert_eq!(
+            (dispatched.panel.as_str(), dispatched.generation),
+            ("interval", gesture.generation)
+        );
+        assert!(dispatched.trigger.is_none());
+        s.finish(&dispatched, "[]");
+        let following = s.only_run();
+        assert_eq!(
+            (following.panel.as_str(), following.generation),
+            ("other", other_generation)
+        );
+    }
+}
+
+#[test]
+fn a_view_gesture_merging_with_a_deferred_jump_keeps_its_queue_stamp() {
+    let mut s = SelectionRig::new(limits(1, 1, 1), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    let space = s.load(
+        "/work/stamp",
+        &[("interval", "list"), ("hold", "plain"), ("other", "plain")],
+    );
+    s.finish_issue_loads();
+    s.turn(&space, vec![]);
+    s.rig.refresh(&space, "hold").unwrap();
     s.rig.step();
     let held = s.only_run();
     let jump = s
         .request_view_refresh(&space, "interval", A, Provenance::Gesture)
         .unwrap()
         .unwrap();
-    let queued = s.rig.status(&space, "interval").run.unwrap();
-    assert!(queued.queued);
-    assert_eq!(
-        s.request_view_refresh(&space, "interval", A, Provenance::Automatic),
-        Ok(None)
-    );
-    assert_eq!(s.rig.status(&space, "interval").run.unwrap(), queued);
     s.rig.refresh(&space, "other").unwrap();
-    let deferred = s.rig.status(&space, "interval").run.unwrap();
-    assert!(deferred.deferred);
-    assert_eq!(
-        s.request_view_refresh(&space, "interval", A, Provenance::Automatic),
-        Ok(None)
-    );
-    assert_eq!(s.rig.status(&space, "interval").run.unwrap(), deferred);
-    assert!(s.rig.sched.drain_effects().is_empty());
-    s.rig.sched.queue_consistency().unwrap();
-    // A jump merging with the deferred jump needs no new stamp and keeps its place.
+    assert!(s.rig.status(&space, "interval").run.unwrap().deferred);
     s.rig.sched.seed_run_counters(0, u64::MAX, 0, 0);
     let merged = s
         .request_view_refresh(&space, "interval", A, Provenance::Gesture)
