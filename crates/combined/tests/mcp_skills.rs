@@ -810,6 +810,20 @@ fn skills_cover_their_workflows() {
         for mention in mentions {
             assert!(code.contains(mention), "{name}: {mention}");
         }
+        let detail_policy = match name {
+            "panels" => Some("A static detail result cannot contain errors without a record."),
+            "loaders" => {
+                Some("Zero records with source errors fails the run with `empty_with_errors`.")
+            }
+            _ => None,
+        };
+        if let Some(policy) = detail_policy {
+            assert!(
+                text.contains("holds at most one record; zero records without errors is valid"),
+                "{name}"
+            );
+            assert!(text.contains(policy), "{name}: {policy}");
+        }
         if name == "loaders" {
             for rt in RecordType::ALL {
                 assert!(code.contains(rt.name()), "{name}: {}", rt.name());
