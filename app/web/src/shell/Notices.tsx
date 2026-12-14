@@ -1,4 +1,5 @@
-import { type AgentNotice } from '../model/agent';
+import { useEffect, useState } from 'react';
+import { type AgentNotice, NOTICES_SHOWN } from '../model/agent';
 import { folderName } from '../model/space';
 import { StateGlyph } from '../panels/StateGlyph';
 
@@ -8,11 +9,22 @@ interface NoticesProps {
   onDismiss: (key: string) => void;
 }
 
-/** In-app notices for terminals that turned blocked or error, newest first. */
+/**
+ * In-app notices for terminals that turned blocked or error, newest first. Up to
+ * [`NOTICES_SHOWN`] all show. Past that, the newest `NOTICES_SHOWN - 1` show and `+N more` takes
+ * the last place, standing for the rest; it expands the stack. As notices go, waiting ones move up.
+ */
 export function Notices({ notices, onOpen, onDismiss }: NoticesProps) {
+  const [expanded, setExpanded] = useState(false);
+  const hidden = notices.length > NOTICES_SHOWN ? notices.length - (NOTICES_SHOWN - 1) : 0;
+  // With nothing left to fold, the next overflow starts folded again.
+  useEffect(() => {
+    if (hidden === 0) setExpanded(false);
+  }, [hidden]);
+  const shown = expanded ? notices : notices.slice(0, notices.length - hidden);
   return (
     <div className="agent-notices" role="status" aria-label="Notices">
-      {notices.map((notice) => {
+      {shown.map((notice) => {
         const title = `${notice.state === 'blocked' ? 'Blocked' : 'Error'}: ${notice.name}`;
         const detail = `${notice.hostName} ${folderName(notice.space.path)}${notice.kind === null ? '' : ` ${notice.kind}`}`;
         return (
@@ -35,6 +47,16 @@ export function Notices({ notices, onOpen, onDismiss }: NoticesProps) {
           </div>
         );
       })}
+      {hidden > 0 && (
+        <button
+          type="button"
+          className="agent-notices-more"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((open) => !open)}
+        >
+          {expanded ? 'Show fewer' : `+${hidden} more`}
+        </button>
+      )}
     </div>
   );
 }
