@@ -2155,7 +2155,7 @@ mod tests {
             nonempty_view_only,
             [("issue-list-missing-updated-at", "combine/issue-list")]
         );
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
     }
 
     #[test]

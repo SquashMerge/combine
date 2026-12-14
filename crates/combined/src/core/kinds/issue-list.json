@@ -26,6 +26,7 @@
       { "label": "Title", "cell": { "node": "text", "value": "/title" }, "sort": "/title" },
       { "label": "State", "cell": { "node": "text", "value": "/state" }, "sort": "/state" },
       { "label": "Assignees", "cell": { "node": "chips", "value": "/assignees" } },
+      { "label": "Labels", "cell": { "node": "chips", "value": "/labels" } },
       {
         "label": "Updated",
         "cell": { "node": "time", "value": "/updated_at", "format": "datetime" },
