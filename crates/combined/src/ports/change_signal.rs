@@ -78,13 +78,18 @@ impl Future for Changed<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
+        // A waker's clone and its destructor may run any code, even code that notifies this
+        // signal: clone the incoming one before locking, and drop the one it replaces only
+        // after unlocking.
+        let incoming = cx.waker().clone();
         let signal = this.listener.signal.clone();
         let mut inner = signal.lock();
         if inner.version != this.listener.seen {
             this.listener.seen = inner.version;
-            if let Some(key) = this.key.take() {
-                inner.wakers.remove(&key);
-            }
+            let old = this.key.take().and_then(|key| inner.wakers.remove(&key));
+            drop(inner);
+            drop(old);
+            drop(incoming);
             return Poll::Ready(());
         }
         let key = match this.key {
@@ -96,13 +101,12 @@ impl Future for Changed<'_> {
                 key
             }
         };
-        match inner.wakers.get_mut(&key) {
-            Some(waker) if waker.will_wake(cx.waker()) => {}
-            Some(waker) => waker.clone_from(cx.waker()),
-            None => {
-                inner.wakers.insert(key, cx.waker().clone());
-            }
-        }
+        let unused = match inner.wakers.get(&key) {
+            Some(waker) if waker.will_wake(&incoming) => Some(incoming),
+            _ => inner.wakers.insert(key, incoming),
+        };
+        drop(inner);
+        drop(unused);
         Poll::Pending
     }
 }
@@ -110,7 +114,8 @@ impl Future for Changed<'_> {
 impl Drop for Changed<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key {
-            self.listener.signal.lock().wakers.remove(&key);
+            let old = self.listener.signal.lock().wakers.remove(&key);
+            drop(old);
         }
     }
 }
