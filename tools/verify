@@ -94,8 +94,9 @@ else
   exit 1
 fi
 
-# The factory's verify on CI (.factory.json); its tests replay GitHub with stand-ins, offline.
-step "tools: ci_verify.sh"
+# The factory's verify, a local ./tools/verify on a fresh checkout (.factory.json); its tests run
+# it against a scratch repository with a stand-in verify, offline.
+step "tools: ci_verify.sh (factory verify)"
 python3 -I -B tools/ci-verify/test_ci_verify.py
 
 # The sequential runner the factory's evidence entries use: a regression that exits 0 after a
