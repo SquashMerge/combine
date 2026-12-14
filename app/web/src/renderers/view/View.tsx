@@ -11,8 +11,11 @@ import type { ViewPaging } from './LoadMore';
 import { isPiece, Piece } from './pieces';
 import { validateView } from './validate';
 import { useViewTooltip, useViewTooltipLayer, useViewTooltipOn } from './tooltip';
-import { useViewActions, useViewBoundary, ViewInteractionContext } from './viewEvents';
+import {
+  useViewActions, useViewBoundary, viewElementIsLive, ViewBindingContext, ViewInteractionContext, ViewVisibilityContext,
+} from './viewEvents';
 import type { ViewInteraction } from './viewInteraction';
+import { createViewVisibility } from './viewVisibility';
 import { ViewDiff } from './ViewDiff';
 import { ViewList } from './ViewList';
 import { ViewTable } from './ViewTable';
@@ -106,17 +109,17 @@ function DrawNode({ node, path, drawing }: {
   }
   switch (node.node) {
     case 'stack':
-      return <div className="combine-view__stack" ref={ref} tabIndex={site.tabIndex}>{children(node.children)}</div>;
+      return <div className="combine-view__stack" data-testid="view-stack" ref={ref} tabIndex={site.tabIndex}>{children(node.children)}</div>;
     case 'row':
-      return <div className="combine-view__row" ref={ref} tabIndex={site.tabIndex}>{children(node.children)}</div>;
+      return <div className="combine-view__row" data-testid="view-row" ref={ref} tabIndex={site.tabIndex}>{children(node.children)}</div>;
     case 'section':
       return node.collapsible ? (
-        <details className="combine-view__section" open ref={ref} tabIndex={site.tabIndex}>
+        <details className="combine-view__section" data-testid="view-section" open ref={ref} tabIndex={site.tabIndex}>
           <summary className="combine-view__title">{node.title}</summary>
           <div className="combine-view__stack">{children(node.children)}</div>
         </details>
       ) : (
-        <section className="combine-view__section" ref={ref} tabIndex={site.tabIndex}>
+        <section className="combine-view__section" data-testid="view-section" ref={ref} tabIndex={site.tabIndex}>
           <h2 className="combine-view__title">{node.title}</h2>
           <div className="combine-view__stack">{children(node.children)}</div>
         </section>
@@ -131,7 +134,7 @@ function DrawNode({ node, path, drawing }: {
       );
     case 'fields':
       return (
-        <dl className="combine-view__fields" ref={ref} tabIndex={site.tabIndex}>
+        <dl className="combine-view__fields" data-testid="view-fields" ref={ref} tabIndex={site.tabIndex}>
           {node.fields.map(({ label, value }, i) => (
             <Fragment key={i}>
               <dt>{label}</dt>
@@ -239,9 +242,16 @@ export function View({
     if (!preparing) onRelativeBoundary?.(relativeUntilMs);
   }, [onRelativeBoundary, preparing, relativeUntilMs]);
 
-  if (preparing) return null;
   // A live clock batch can fail independently of siblings that have already drawn.
   const liveMarkdownFailure = onRelativeBoundary !== undefined && markdown?.ok === false && table?.ok !== false;
+  const drawsTree = !preparing && tree !== null && (readiness.status !== 'failed' || liveMarkdownFailure);
+  const visibilityActions = drawsTree ? interaction?.visibility : undefined;
+  const visibility = useMemo(() => visibilityActions === undefined ? undefined
+    : createViewVisibility(document, visibilityActions.enabled, viewElementIsLive), [view, visibilityActions]);
+  useLayoutEffect(() => visibility?.mount(), [visibility]);
+  useLayoutEffect(() => { visibility?.recheck(); });
+
+  if (preparing) return null;
   if (readiness.status === 'failed' && !liveMarkdownFailure) return <Alert {...readiness} />;
   const loadMore = paging !== undefined && recordCollection(view) !== null ? <LoadMore paging={paging} /> : null;
   if (tree === null) {
@@ -257,9 +267,13 @@ export function View({
   };
   return (
     <ViewInteractionContext.Provider value={interaction}>
-      <DrawNode node={tree} path="" drawing={drawing} />
-      {loadMore}
-      {readiness.status === 'failed' && <Alert {...readiness} />}
+      <ViewVisibilityContext.Provider value={visibility}>
+        <ViewBindingContext.Provider value={records[0]}>
+          <DrawNode node={tree} path="" drawing={drawing} />
+        </ViewBindingContext.Provider>
+        {loadMore}
+        {readiness.status === 'failed' && <Alert {...readiness} />}
+      </ViewVisibilityContext.Provider>
     </ViewInteractionContext.Provider>
   );
 }

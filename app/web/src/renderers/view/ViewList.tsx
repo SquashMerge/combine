@@ -4,10 +4,10 @@ import { resolvePointer } from './binder';
 import type { BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { isPiece, pieceKey } from './pieces';
-import { useViewTooltip, useViewTooltipOn } from './tooltip';
+import { useViewTooltipOn } from './tooltip';
 import {
-  claimViewEvent, dispatchViewEvent, plainViewKey, useViewBoundary, useViewEvents,
-  viewElementIsLive, viewPointerTrigger, ViewInteractionContext,
+  claimViewEvent, dispatchViewEvent, plainViewKey, updateViewVisibility, useViewBoundary, useViewEvents,
+  useVisibilitySite, viewElementIsLive, viewPointerTrigger, ViewBindingContext, ViewInteractionContext,
 } from './viewEvents';
 
 const ESTIMATE = 28;
@@ -144,6 +144,40 @@ function reveal(offsets: readonly number[], index: number, top: number, height: 
   return Math.max(Math.min(start, end), Math.min(top, Math.max(start, end)));
 }
 
+function ListRow({ item, record, index, count, active, selected, top, children }: {
+  item: BoundItem;
+  record: unknown;
+  index: number;
+  count: number;
+  active: boolean;
+  selected: boolean;
+  top: number;
+  children: ReactNode;
+}) {
+  const interaction = useContext(ViewInteractionContext);
+  const row = useRef<HTMLLIElement>(null);
+  const visibility = useVisibilitySite();
+  useViewTooltipOn(row, () => item.item.tooltip ?? '');
+  useLayoutEffect(() => { updateViewVisibility(visibility, row.current, item.on, interaction, record); });
+  return (
+    <li
+      ref={row}
+      role="listitem"
+      aria-posinset={index + 1}
+      aria-setsize={count}
+      className="combine-view__list-item"
+      data-testid="view-list-row"
+      data-view-index={index}
+      data-view-at={item.at}
+      aria-current={selected ? 'true' : undefined}
+      tabIndex={active ? 0 : -1}
+      style={{ top }}
+    >
+      <ViewBindingContext.Provider value={record}>{children}</ViewBindingContext.Provider>
+    </li>
+  );
+}
+
 export function ViewList({ items, records, tooltip, drawItem }: {
   items: readonly BoundItem[];
   records: readonly unknown[];
@@ -156,10 +190,6 @@ export function ViewList({ items, records, tooltip, drawItem }: {
   useViewTooltipOn(viewport, () => tooltip ?? '');
   const keys = useMemo(() => new Map(items.map(({ at, item }) => [at, JSON.stringify(shows(item))])), [items]);
   const positions = useMemo(() => new Map(items.map(({ at }, index) => [at, index])), [items]);
-  const rowTooltip = useViewTooltip<HTMLLIElement>((li) => {
-    const index = positions.get(li.dataset.viewAt ?? '');
-    return (index === undefined ? undefined : items[index]?.item.tooltip) ?? '';
-  });
   const { geometry, measureAttached, readViewport } = useGeometry(viewport, keys);
   const offsets = useMemo(() => {
     const next = [0];
@@ -376,23 +406,20 @@ export function ViewList({ items, records, tooltip, drawItem }: {
         }}
       >
         {mounted.map((index) => {
-          const { at, item } = items[index]!;
+          const item = items[index]!;
           return (
-            <li
-              key={at}
-              ref={rowTooltip}
-              role="listitem"
-              aria-posinset={index + 1}
-              aria-setsize={items.length}
-              className="combine-view__list-item"
-              data-view-index={index}
-              data-view-at={at}
-              aria-current={index === selected ? 'true' : undefined}
-              tabIndex={index === activeIndex ? 0 : -1}
-              style={{ top: offsets[index] }}
+            <ListRow
+              key={item.at}
+              item={item}
+              record={resolvePointer(records, item.at)}
+              index={index}
+              count={items.length}
+              selected={index === selected}
+              active={index === activeIndex}
+              top={offsets[index]!}
             >
-              {drawItem(item, index)}
-            </li>
+              {drawItem(item.item, index)}
+            </ListRow>
           );
         })}
       </ul>

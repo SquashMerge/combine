@@ -8,7 +8,10 @@ import { createTypeAhead, matchesViewSelection, sameSelectionValue } from './col
 import { drawPiece, isPiece, pieceKey, pieceText, syncPieceInteraction } from './pieces';
 import type { PieceInteraction, PieceNode } from './pieces';
 import { refreshViewTooltip, useViewTooltipOn } from './tooltip';
-import { dispatchViewEvent, viewElementIsLive, ViewInteractionContext } from './viewEvents';
+import {
+  dispatchViewEvent, updateViewVisibility, viewElementIsLive, ViewInteractionContext, ViewVisibilityContext,
+} from './viewEvents';
+import type { ViewVisibility, VisibilitySite } from './viewVisibility';
 
 type TableNode = Extract<BoundNode, { node: 'table' }>;
 type Presentation = Parameters<RecordsTableFactory>[2]['presentation'];
@@ -144,11 +147,14 @@ export function ViewTable({ node, records, factory }: {
   factory: RecordsTableFactory | null;
 }) {
   const interaction = useContext(ViewInteractionContext);
+  const visibility = useContext(ViewVisibilityContext);
   const hooked = interaction !== undefined;
   const hostRef = useRef<HTMLDivElement>(null);
   useViewTooltipOn(hostRef, () => node.tooltip ?? '');
   const projection = useMemo(() => project(node, records), [node, records]);
-  const snapshot = useMemo(() => ({ projection, records, interaction }), [projection, records, interaction]);
+  const snapshot = useMemo(
+    () => ({ projection, records, interaction, visibility }), [projection, records, interaction, visibility],
+  );
   const pending = useRef(snapshot);
   const sync = useRef<((repaint: boolean) => void) | null>(null);
 
@@ -203,6 +209,48 @@ export function ViewTable({ node, records, factory }: {
       }, 0);
     };
     host.addEventListener('scroll', onScroll, { capture: true, passive: true });
+
+    const visibleRows = new Map<string, { row: VisibilitySite; cells: Map<number, VisibilitySite> }>();
+    let visibility: ViewVisibility | undefined;
+    function retireRow(id: string) {
+      const sites = visibleRows.get(id);
+      if (sites === undefined) return;
+      sites.row.dispose();
+      for (const cell of sites.cells.values()) cell.dispose();
+      visibleRows.delete(id);
+    }
+    function bindRow(id: string, element: HTMLElement, shownAt: readonly number[]) {
+      if (committed === null || visibility === undefined) return;
+      const row = committed.projection.rows.get(id);
+      if (row === undefined) return;
+      const binding = resolvePointer(committed.records, id);
+      let sites = visibleRows.get(id);
+      if (sites === undefined) {
+        sites = { row: visibility.site(), cells: new Map() };
+        visibleRows.set(id, sites);
+      }
+      updateViewVisibility(sites.row, element, row.on, committed.interaction, binding);
+      for (const [column, site] of sites.cells) {
+        if (!shownAt.includes(column)) {
+          site.dispose();
+          sites.cells.delete(column);
+        }
+      }
+      for (const [i, column] of shownAt.entries()) {
+        const piece = row.pieces[column]?.piece;
+        const target = element.children[i]?.firstElementChild ?? null;
+        const on = piece !== undefined && piece.node !== 'link' ? piece.on : undefined;
+        let site = sites.cells.get(column);
+        if (on?.appear !== undefined || on?.disappear !== undefined) {
+          if (site === undefined) {
+            site = visibility.site();
+            sites.cells.set(column, site);
+          }
+        }
+        updateViewVisibility(site, target, on, committed.interaction, binding);
+      }
+    }
+
     const presentation: Presentation = {
       cell: ({ rowId, columnIndex }) => {
         const cell = displayed?.rows.get(rowId)?.pieces[columnIndex];
@@ -240,6 +288,8 @@ export function ViewTable({ node, records, factory }: {
         matchesSelection: ({ rowId }) => committed !== null &&
           matchesViewSelection(committed.records, committed.interaction?.selection, rowId),
         typeAhead,
+        rowPainted: bindRow,
+        rowRetired: retireRow,
       } : undefined,
     };
 
@@ -247,6 +297,10 @@ export function ViewTable({ node, records, factory }: {
       if (disposed) return;
       const snapshot = pending.current;
       const next = snapshot.projection;
+      if (visibility !== snapshot.visibility) {
+        for (const id of visibleRows.keys()) retireRow(id);
+        visibility = snapshot.visibility;
+      }
       const hidden = hooked && !viewElementIsLive(host);
       if (hidden && visibilityObserver === null) {
         // A reveal can leave the host's box unchanged. Watch only its visibility inputs
