@@ -1,4 +1,4 @@
-//! Protocol 20: a View refresh and its at-admission reply.
+//! Protocol 21: a View refresh and its at-admission reply.
 
 mod common;
 
