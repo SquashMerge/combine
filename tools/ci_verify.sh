@@ -18,7 +18,9 @@
 # the ./tools/verify pid to `verify`. A claim is cleared only when both are dead (a run killed
 # outright), by one run at a time (<root>/.reclaim.<12>), which moves it aside before deleting it;
 # one with no owner yet, a link, or anything that isn't a real directory is left alone. A worktree
-# git won't remove (a locked one) is never deleted around git: it is left and reported.
+# git won't remove (a locked one), or a checkout with git metadata that this clone's registry
+# doesn't list (another clone sharing the root may own it), is never deleted: it is left and
+# reported.
 # ./tools/verify runs with COMBINE_VERIFY_COLD_TRELLIS=1, since trellis starts cold in a new
 # checkout.
 #
@@ -112,21 +114,23 @@ remove_dir() {
   rm -rf "$1"
 }
 
-registered() {
-  git worktree list --porcelain 2>/dev/null | grep -F -x -q -e "worktree $1" -e "worktree $2"
-}
-
-# Removes the claim's checkout through git, when it is a real directory at its own place and a
-# registered worktree. Fails when it is a link, elsewhere, or git refuses (a locked worktree): its
-# files are then left alone, never deleted around git. A checkout git doesn't know (a run killed
-# while adding it) is plain files, removed with the claim.
+# Removes the claim's checkout through git, when it is a real directory at its own place and this
+# clone's registry lists it there. Returns 0 when it is gone or was never a worktree (no checkout,
+# or one without git metadata: removed with the claim); 1 when it is a link, elsewhere, or git
+# refuses (a locked worktree); 2 when it has git metadata but this clone's registry doesn't confirm
+# it, or can't be read: another clone sharing the root may own it. On 1 or 2 its files are left
+# alone, never deleted around git.
 remove_checkout() {
   [ ! -L "$work" ] && [ ! -L "$checkout" ] || return 1
   [ -d "$checkout" ] || return 0
   physical=$(cd -P "$checkout" 2>/dev/null && pwd -P) || return 1
   [ "$physical" = "$root_physical/$short/checkout" ] || return 1
-  registered "$checkout" "$physical" || return 0
-  git worktree remove --force "$checkout" >/dev/null 2>&1
+  if [ ! -e "$checkout/.git" ] && [ ! -L "$checkout/.git" ]; then
+    return 0
+  fi
+  registry=$(git worktree list --porcelain 2>/dev/null) || return 2
+  printf '%s\n' "$registry" | grep -F -x -q -e "worktree $checkout" -e "worktree $physical" || return 2
+  git worktree remove --force "$checkout" >/dev/null 2>&1 || return 1
 }
 
 # This run's own claim, on exit. A checkout git won't remove is left, with the claim, and reported
@@ -134,13 +138,17 @@ remove_checkout() {
 # reused by `worktree add --force` below, so there is no repository-wide prune.
 # shellcheck disable=SC2329 # run by cleanup
 clear_work() {
-  if remove_checkout; then
-    remove_dir "$work"
-  else
-    note="could not remove the worktree $checkout (locked?); left it and $work; remove them by hand"
-    say "$note"
-    if [ -f "$log" ]; then printf 'ci-verify: %s\n' "$note" >>"$log"; fi
-  fi
+  remove_checkout
+  case $? in
+    0)
+      remove_dir "$work"
+      return
+      ;;
+    2) note="cannot confirm who owns $checkout; left it and $work; remove them by hand" ;;
+    *) note="could not remove the worktree $checkout (locked?); left it and $work; remove them by hand" ;;
+  esac
+  say "$note"
+  if [ -f "$log" ]; then printf 'ci-verify: %s\n' "$note" >>"$log"; fi
 }
 
 alive() {
@@ -228,7 +236,12 @@ if ! claim; then
   if ! claim; then
     refuse_live_claim
     say "clearing what an earlier run left in $work"
-    remove_checkout || unavailable "cannot remove $checkout; remove by hand"
+    remove_checkout
+    case $? in
+      0) ;;
+      2) unavailable "cannot confirm who owns $checkout; remove by hand" ;;
+      *) unavailable "cannot remove $checkout; remove by hand" ;;
+    esac
     mv "$work" "$stale" 2>/dev/null || unavailable "cannot move $work aside"
     remove_dir "$stale" || unavailable "cannot remove $stale; remove by hand"
     claim || unavailable "cannot claim $work"

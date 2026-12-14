@@ -11,6 +11,7 @@ directories, and HOME points into the scratch too, so nothing outside it is touc
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -55,6 +56,17 @@ for arg in "$@"; do
   esac
 done
 exec "/bin/${0##*/}" "$@"
+"""
+
+# Put first on PATH as `git`: `git worktree list` fails as an unreadable registry would; every
+# other call goes to the real git.
+BROKEN_REGISTRY_GIT = """\
+#!/bin/sh
+if [ "$1" = worktree ] && [ "$2" = list ]; then
+  echo "fatal: cannot read the worktree registry" >&2
+  exit 128
+fi
+exec "$REAL_GIT" "$@"
 """
 
 GIT_ID = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
@@ -104,9 +116,14 @@ class CiVerify(unittest.TestCase):
             ["git", *args], cwd=self.repo, env=self.env(), check=True, capture_output=True, text=True
         ).stdout
 
-    def verify(self, **extra):
+    def verify(self, cwd=None, **extra):
         return subprocess.run(
-            ["sh", str(SCRIPT)], cwd=self.repo, env=self.env(**extra), capture_output=True, text=True, timeout=60
+            ["sh", str(SCRIPT)],
+            cwd=cwd or self.repo,
+            env=self.env(**extra),
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
 
     def runs(self):
@@ -447,6 +464,50 @@ class CiVerify(unittest.TestCase):
         self.assertIn(f"could not remove the worktree {checkout}", self.assert_log_names_the_sha())
         self.assertTrue((checkout / "tools" / "verify").is_file(), "the locked checkout was deleted")
         self.assertIn(f"worktree {checkout}", self.git("worktree", "list", "--porcelain"))
+
+    def test_another_clones_locked_checkout_is_never_removed(self):
+        # The first clone's run passes but leaves its checkout locked, so its claim stays.
+        first = self.verify(STANDIN_MODE="lock")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        checkout = self.work / "checkout"
+        notes = checkout / "notes"
+        notes.write_text("keep\n")
+        self.pass_record.unlink()
+        second_clone = self.dir / "clone2"
+        subprocess.run(
+            ["git", "clone", "-q", str(self.repo), str(second_clone)], env=self.env(), check=True, capture_output=True
+        )
+        result = self.verify(cwd=second_clone)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn(f"cannot confirm who owns {checkout}; remove by hand", result.stderr)
+        self.assertEqual(notes.read_text(), "keep\n")
+        self.assertIn(f"worktree {checkout}", self.git("worktree", "list", "--porcelain"))
+        self.assertEqual(sorted(os.listdir(self.root)), [self.sha[:12]], "no lock or moved claim left")
+        self.assertEqual(len(self.runs()), 1, "the second clone ran no verify")
+
+    def test_an_unreadable_registry_never_removes_a_checkout(self):
+        self.dead_claim()
+        notes = self.work / "checkout" / "notes"
+        notes.write_text("keep\n")
+        stubs = self.dir / "stub-git"
+        stubs.mkdir()
+        (stubs / "git").write_text(BROKEN_REGISTRY_GIT)
+        (stubs / "git").chmod(0o755)
+        result = self.verify(PATH=f"{stubs}{os.pathsep}{os.environ['PATH']}", REAL_GIT=shutil.which("git"))
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn(f"cannot confirm who owns {self.work / 'checkout'}; remove by hand", result.stderr)
+        self.assertEqual(notes.read_text(), "keep\n")
+        self.assertIn(f"worktree {self.work / 'checkout'}", self.git("worktree", "list", "--porcelain"))
+        self.assertEqual(self.runs(), [])
+
+    def test_a_dead_claims_checkout_without_git_metadata_is_cleared(self):
+        (self.work / "checkout").mkdir(parents=True)
+        (self.work / "checkout" / "partial").write_text("left\n")
+        (self.work / "owner").write_text("999999999\n")
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("clearing", result.stderr)
+        self.assert_cleaned_up(result)
 
     def test_a_claim_with_no_owner_gives_75_and_is_left_alone(self):
         (self.work / "target").mkdir(parents=True)
