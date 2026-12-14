@@ -8,10 +8,9 @@ The Combine mark is two branching stems side by side: warm on the left, cool on 
 | `combine-mark-ink.svg` | The same mark in one dark ink (`#0B0C10`), for light backgrounds or where colour can't be used. |
 | `combine-mark-white.svg` | The same mark in white (`#F7F7FB`), for dark backgrounds. |
 | `combine-icon.svg` | The same four-ring geometry as the master, for general icon placement. |
-| `combine-icon-small.svg` | The optically adjusted four-ring mark for the in-app rail and the 28–32 px website slots. Keep the rail copy byte-identical. |
-| `combine-icon-micro.svg` | The 16–24 px standalone icon: four solid terminals in flat amber and lavender. |
+| `combine-icon-small.svg` | The optically adjusted four-ring mark for 16–32 px placements, including the in-app rail and website slots. Keep the rail copy byte-identical. |
 | `combine-app-icon.svg` | The macOS app icon, 1024 × 1024: the compact mark on a dark rounded tile (`#1D1E2A`), inset to Apple's icon grid. |
-| `combine-app-icon-small.svg` | `combine-app-icon.svg` with the small-size mark. |
+| `combine-app-icon-small.svg` | The four-ring optical mark fitted to the same macOS tile and aligned for 16 and 32 px raster slots. |
 | `combine-social-preview.png` | The approved 1280 × 640 repository link graphic for GitHub Settings → Social preview. This is separate from the org avatar. |
 
 ## Colours
@@ -25,7 +24,7 @@ Both gradients run top to bottom.
 
 ## Small sizes
 
-Use the optical-small SVG where the mark itself occupies 28–32 px; its four holes remain open. At 16–24 px use the micro SVG. The macOS tile adds padding around the mark, so use `combine-app-icon-small.svg` for its slots at 32 physical pixels or less and `combine-app-icon.svg` from 64 physical pixels up.
+Use the optical-small SVG for 16–32 px standalone placements. Both gradients and all four hollow nodes are retained. The macOS tile uses `combine-app-icon-small.svg` for the 16 and 32 physical pixel slots and `combine-app-icon.svg` from 64 physical pixels up.
 
 ## Gradient IDs
 
