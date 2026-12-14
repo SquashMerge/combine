@@ -1,13 +1,19 @@
-import { act, render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DecimalU64, HostId } from '../../src/model/ids';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseDecimalU64, type DecimalU64, type HostId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import type { PanelList, PanelState, PanelSummary, SpacePanelsView } from '../../src/model/panels';
+import type { PanelList, PanelState, PanelSummary, ResultAnnouncement, SpacePanelsView } from '../../src/model/panels';
+import { parseDescriptor, parseResult } from '../../src/model/records';
+import { createPageAttempts, type PageAttempts } from '../../src/panels/laterPages';
+import * as lazy from '../../src/renderers/lazy';
 import { TileTree } from '../../src/shell/TileTree';
+import { installIntersectionObserver } from '../support/fakeIntersectionObserver';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_ID, MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { installTerminalDom } from '../support/terminalDom';
+
+vi.mock(import('../../src/renderers/lazy'), { spy: true });
 
 const HOST = HOST_ID as HostId;
 const SPACE = { hostId: HOST, path: '/work' };
@@ -40,7 +46,7 @@ function view(panels: PanelSummary[], skipped: PanelList['skipped'] = [], listEr
 function mount(
   panelIds: string[],
   panels: SpacePanelsView | null,
-  options: { active?: string | null; focused?: string; } = {},
+  options: { active?: string | null; focused?: string; pageAttempts?: ReadonlyMap<string, PageAttempts> } = {},
 ) {
   const port = new MemoryPanelPort();
   const element = (next: SpacePanelsView | null) => (
@@ -58,6 +64,7 @@ function mount(
       createAdapter={fakeXtermFactory().factory}
       space={SPACE}
       panels={next}
+      pageAttempts={options.pageAttempts}
       panelPort={port}
     />
   );
@@ -70,6 +77,189 @@ const body = (tile = 't1') => document.querySelector(`[data-tile-id="${tile}"] .
 const section = (tile = 't1') => body(tile).querySelector('section.view-panel') as HTMLElement;
 
 beforeEach(() => installTerminalDom());
+afterEach(() => {
+  vi.mocked(lazy.renderSource).mockReset();
+  vi.unstubAllGlobals();
+});
+
+const registration = parseDecimalU64('9007199254740993');
+const base = parseDecimalU64('9007199254740995');
+const generation = parseDecimalU64('9007199254740997');
+const nextGeneration = parseDecimalU64('9007199254740998');
+const kindHash = 'ab'.repeat(32);
+const descriptorHash = 'cd'.repeat(32);
+
+function sharedIssues(announce: Partial<ResultAnnouncement> = {}): SpacePanelsView {
+  return {
+    ...view([{
+      ...summary('issues', 'Issues', 'validated'),
+      renderer: 'records',
+      plugin: {
+        reference: 'gh@1/issues', kind: { id: 'combine/issue-list', hash: kindHash },
+        refresh: { policy: 'manual', intervalSecs: null }, manifestHash: 'ef'.repeat(32),
+        announcement: {
+          resultId: base, generation, targetGeneration: generation, descriptorHash,
+          recordType: 'combine/row@1', bytes: 1024, records: 1, errors: 0, recordsCapped: false,
+          asOfMs: 0, finishedMs: 0, mark: 'current', ...announce,
+        },
+      },
+    }]),
+    nativeSession: registration,
+  };
+}
+
+const refreshView = {
+  node: 'text', value: 'Shown issue',
+  on: { appear: { do: [{ type: 'refresh' }] }, key: { Enter: [{ type: 'refresh' }] } },
+};
+
+function result(resultId = base) {
+  return {
+    space: SPACE.path, panel: 'issues', resultId, kindHash, descriptorHash,
+    descriptor: parseDescriptor({ record_type: 'combine/row@1', columns: [{ id: 'title', label: 'Title', type: 'text' }] })!,
+    result: parseResult([{ title: 'Issue' }])!, appended: parseDecimalU64('0'), linesDropped: parseDecimalU64('0'),
+  };
+}
+
+const sharedRequest = {
+  hostId: HOST, space: SPACE.path, panel: 'issues', nativeSession: registration, resultId: base, targetGeneration: generation,
+};
+
+describe('TileTree authored refresh', () => {
+  it('forwards a shared draw’s announced generation for visibility and gestures, but never retags an automatic callback', async () => {
+    const io = installIntersectionObserver();
+    const actual = await vi.importActual<typeof lazy>('../../src/renderers/lazy');
+    let prepared!: () => void;
+    const preparing = new Promise<void>((resolve) => { prepared = resolve; });
+    vi.mocked(lazy.renderSource).mockImplementationOnce(async (...args) => {
+      await preparing;
+      return actual.renderSource(...args);
+    });
+    const pageAttempts = new Map([['issues', createPageAttempts(() => true, () => false)]]);
+    const tile = mount(['issues'], sharedIssues(), { pageAttempts });
+    const { port } = tile;
+    const definition = {
+      record: 'combine/row@1',
+      view: { node: 'stack', children: [
+        { node: 'markdown', value: '**Details**', on: refreshView.on },
+        refreshView,
+        { ...refreshView, value: 'Another issue' },
+        { node: 'text', value: 'Local only', on: { appear: { do: [{ type: 'set_state', key: 'seen', value: 'yes' }] } } },
+      ] },
+    };
+    await act(async () => port.resultSends[0]?.resolve(result()));
+    await act(async () => port.kindSends[0]?.resolve(definition));
+    const stage = screen.getByTestId('kind-result-view');
+    expect(stage.dataset.viewPhase).toBe('preparing');
+    expect(stage.hasAttribute('inert')).toBe(true);
+    fireEvent.keyDown(stage, { key: 'Enter' });
+    await act(async () => io.frame());
+    expect(io.observers.flatMap((observer) => observer.observed)).toEqual([]);
+    expect(port.refreshRequests).toEqual([]);
+
+    await act(async () => { prepared(); await vi.mocked(lazy.renderSource).mock.results[0]?.value; });
+    await screen.findByText('Details');
+    expect(screen.getByTestId('kind-result-view')).toBe(stage);
+    expect(stage.dataset.viewPhase).toBe('drawn');
+    const shown = screen.getByText('Shown issue');
+    const peer = screen.getByText('Another issue');
+    const local = screen.getByText('Local only');
+    expect(io.isObserved(local)).toBe(true);
+    io.sample(local, 1);
+    await act(async () => io.frame());
+    expect(port.refreshRequests).toEqual([]);
+
+    expect(io.isObserved(shown)).toBe(true);
+    expect(io.isObserved(peer)).toBe(true);
+    io.sample(shown, 1);
+    io.sample(peer, 1);
+    await act(async () => io.frame());
+    expect(port.refreshRequests).toMatchObject([{ ...sharedRequest, provenance: 'automatic' }]);
+    fireEvent.keyDown(shown, { key: 'Enter' });
+    expect(port.refreshRequests).toMatchObject([
+      { ...sharedRequest, provenance: 'automatic' },
+      { ...sharedRequest, provenance: 'gesture' },
+    ]);
+    // Refusal changes no drawn data and does not replay the action.
+    await act(async () => port.refreshRequests[0]?.resolve({ outcome: 'ignored' }));
+    expect(screen.getByText('Shown issue')).toBe(shown);
+    expect(port.resultSends).toHaveLength(1);
+
+    // Queue a second appearance under the old draw, then change only the accepted target.
+    io.sample(shown, 0);
+    await act(async () => io.frame());
+    io.sample(shown, 1);
+    for (const observer of io.observers) observer.queueFrame();
+    tile.rerender(sharedIssues({ targetGeneration: nextGeneration, mark: 'failed' }));
+    await act(async () => io.frame());
+    expect(screen.getByText('Shown issue')).toBe(shown);
+    expect(port.refreshRequests).toHaveLength(2);
+    expect(port.refreshRequests[1]?.signal.aborted).toBe(true);
+
+    fireEvent.keyDown(shown, { key: 'Enter' });
+    expect(port.refreshRequests[2]).toMatchObject({
+      ...sharedRequest, targetGeneration: nextGeneration, provenance: 'gesture',
+    });
+    expect(port.resultSends).toHaveLength(1);
+    expect(port.pageRequests).toEqual([]);
+    expect(port.manifestSends).toEqual([]);
+
+    act(() => port.emit({ kind: 'disconnected', hostId: HOST, nativeSession: registration }));
+    expect(port.refreshRequests[2]?.signal.aborted).toBe(true);
+    fireEvent.keyDown(shown, { key: 'Enter' });
+    io.sample(peer, 0);
+    await act(async () => io.frame());
+    io.sample(peer, 1);
+    await act(async () => io.frame());
+    expect(port.refreshRequests).toHaveLength(3);
+  });
+
+  it.each(['missing registration', 'missing watch', 'retired watch', 'changed registration', 'changed session', 'replaced draw'])(
+    'cannot refresh without the exact live draw scope (%s)', async (reason) => {
+      let live = true;
+      const pageAttempts = reason === 'missing watch' ? undefined
+        : new Map([['issues', createPageAttempts(() => live, () => false)]]);
+      const first = sharedIssues();
+      const tile = mount(['issues'], reason === 'missing registration' ? { ...first, nativeSession: undefined } : first,
+        { pageAttempts });
+      const { port } = tile;
+      await act(async () => port.resultSends[0]?.resolve(result()));
+      await act(async () => port.kindSends[0]?.resolve({ record: 'combine/row@1', view: refreshView }));
+      const shown = screen.getByText('Shown issue');
+      if (reason === 'missing registration' || reason === 'missing watch') {
+        fireEvent.keyDown(shown, { key: 'Enter' });
+        expect(port.refreshRequests).toEqual([]);
+        return;
+      }
+      fireEvent.keyDown(shown, { key: 'Enter' });
+      expect(port.refreshRequests).toMatchObject([{ ...sharedRequest, provenance: 'gesture' }]);
+      const signal = port.refreshRequests[0]?.signal;
+      expect(signal?.aborted).toBe(false);
+
+      if (reason === 'retired watch') {
+        live = false;
+        // The shell retires the slot before React receives the updated list.
+        fireEvent.keyDown(shown, { key: 'Enter' });
+        expect(port.refreshRequests).toHaveLength(1);
+        expect(signal?.aborted).toBe(true);
+        tile.rerender({ ...first, connected: false });
+      } else if (reason === 'replaced draw') {
+        const replacement = parseDecimalU64('9007199254740999');
+        tile.rerender(sharedIssues({ resultId: replacement }));
+        expect(signal?.aborted).toBe(false);
+        await act(async () => port.resultSends[1]?.resolve(result(replacement)));
+        expect(shown.isConnected).toBe(false);
+      } else {
+        tile.rerender(reason === 'changed registration'
+          ? { ...first, nativeSession: parseDecimalU64('9007199254740994') }
+          : { ...first, session: first.session + 1 });
+      }
+      expect(signal?.aborted).toBe(true);
+      fireEvent.keyDown(shown, { key: 'Enter' });
+      expect(port.refreshRequests).toHaveLength(1);
+    },
+  );
+});
 
 describe('TileTree panel tabs', () => {
   it('tabs_show_titles', () => {

@@ -7,6 +7,8 @@ import {
   type ExecutionManifest,
   type PageOutcome,
   type PanelContent,
+  type PanelRefreshOutcome,
+  type PanelRefreshRequest,
   PanelRequestError,
   PanelFetchQueue,
   type PanelResultContent,
@@ -45,6 +47,12 @@ export interface PageRequestSend {
   panel: string;
   cursor: string;
   resolve: (outcome: PageOutcome) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
+export interface PanelRefreshSend extends PanelRefreshRequest {
+  signal: AbortSignal;
+  resolve: (outcome: PanelRefreshOutcome) => void;
   reject: (error: PanelRequestError) => void;
 }
 
@@ -123,6 +131,7 @@ export class MemoryPanelPort implements PanelPort {
   readonly resultSends: ResultSend[] = [];
   readonly kindSends: KindSend[] = [];
   readonly pageRequests: PageRequestSend[] = [];
+  readonly refreshRequests: PanelRefreshSend[] = [];
   readonly manifestSends: ManifestSend[] = [];
   readonly actions: PanelAction[] = [];
   readonly creates: CreateSend[] = [];
@@ -189,6 +198,28 @@ export class MemoryPanelPort implements PanelPort {
   requestPage(hostId: HostId, space: string, panel: string, cursor: string): Promise<PageOutcome> {
     return new Promise<PageOutcome>((resolve, reject) => {
       this.pageRequests.push({ hostId, space, panel, cursor, resolve, reject });
+    });
+  }
+
+  requestPanelRefresh(
+    request: PanelRefreshRequest, signal: AbortSignal, isLive?: () => boolean,
+  ): Promise<PanelRefreshOutcome> {
+    return new Promise<PanelRefreshOutcome>((resolve, reject) => {
+      const abort = () => reject(new PanelRequestError(null, 'The panel refresh was cancelled.'));
+      if (signal.aborted || isLive?.() === false) return abort();
+      signal.addEventListener('abort', abort, { once: true });
+      this.refreshRequests.push({
+        ...request,
+        signal,
+        resolve(outcome) {
+          signal.removeEventListener('abort', abort);
+          resolve(outcome);
+        },
+        reject(error) {
+          signal.removeEventListener('abort', abort);
+          reject(error);
+        },
+      });
     });
   }
 
@@ -272,6 +303,11 @@ export class MemoryPanelPort implements PanelPort {
       }
       for (const send of this.pageRequests.filter((s) => s.hostId === event.hostId)) {
         send.reject(new PanelRequestError(null, 'The host disconnected.'));
+      }
+      for (const send of this.refreshRequests) {
+        if (send.hostId === event.hostId && send.nativeSession === event.nativeSession) {
+          send.reject(new PanelRequestError(null, 'The host disconnected.'));
+        }
       }
       for (const send of this.kindSends.filter((s) => s.hostId === event.hostId)) {
         send.reject(new PanelRequestError(null, 'The host disconnected.'));

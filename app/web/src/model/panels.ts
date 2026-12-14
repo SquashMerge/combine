@@ -295,6 +295,55 @@ export type PageRequested = {
   panel: string;
 } & PageOutcome;
 
+export interface PanelRefreshRequest {
+  hostId: HostId;
+  nativeSession: DecimalU64;
+  space: string;
+  panel: string;
+  resultId: DecimalU64;
+  targetGeneration?: DecimalU64;
+  provenance: 'automatic' | 'gesture';
+}
+
+/** Admission, not completion of a loader run. */
+export type PanelRefreshOutcome = { outcome: 'admitted' | 'ignored' };
+
+export type PanelRefreshReply = {
+  hostId: string;
+  nativeSession: DecimalU64;
+  request: DecimalU64;
+  space: string;
+  panel: string;
+  token: string;
+} & (
+  | ({ kind: 'panel_refresh_requested' } & PanelRefreshOutcome)
+  | { kind: 'panel_refresh_error'; code: string; message: string }
+);
+
+/** Refresh replies use an IPC token, not the request-ID inbox used by other panel commands. */
+export function parsePanelRefreshReply(r: Record<string, unknown>): PanelRefreshReply | null {
+  const kind = r['kind'];
+  if (kind !== 'panel_refresh_requested' && kind !== 'panel_refresh_error') return null;
+  const token = r['token'];
+  if (typeof token !== 'string' || !/^[0-9a-f]{32}$/.test(token)) {
+    throw new ModelError('invalid panel refresh reply token');
+  }
+  const base = {
+    hostId: str(r['hostId'], 'panel refresh reply.hostId'),
+    nativeSession: parseDecimalU64(r['nativeSession']),
+    request: parseDecimalU64(r['request']),
+    space: str(r['space'], 'panel refresh reply.space'),
+    panel: str(r['panel'], 'panel refresh reply.panel'),
+    token,
+  };
+  if (kind === 'panel_refresh_error') {
+    return { ...base, kind, code: str(r['code'], 'panel refresh reply.code'), message: str(r['message'], 'panel refresh reply.message') };
+  }
+  const outcome = r['outcome'];
+  if (outcome !== 'admitted' && outcome !== 'ignored') throw new ModelError('invalid panel refresh reply outcome');
+  return { ...base, kind, outcome };
+}
+
 export type SelectionReply = {
   kind: 'selection_reply';
   hostId: string;

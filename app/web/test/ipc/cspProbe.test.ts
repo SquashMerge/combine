@@ -7,7 +7,7 @@ import {
 } from '../../src/ipc/cspProbe';
 import type { PanelPort } from '../../src/ipc/port';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { RenderReport, SelectionMutation } from '../../src/model/panels';
+import type { PanelRefreshRequest, RenderReport, SelectionMutation } from '../../src/model/panels';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -67,6 +67,24 @@ describe('withCspProbe', () => {
     expect(inner.pageRequests).toMatchObject([{ hostId: host, space: '/work', panel: 'issues', cursor: 'c2' }]);
     inner.pageRequests[0]?.resolve({ outcome: 'superseded' });
     await expect(asked).resolves.toEqual({ outcome: 'superseded' });
+    expect(inner.reports).toEqual([]);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+  it('forwards the exact refresh request and cancellation without adding render evidence', async () => {
+    const inner = new MemoryPanelPort();
+    const forward = vi.spyOn(inner, 'requestPanelRefresh');
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const request: PanelRefreshRequest = {
+      hostId: host, nativeSession: '1' as DecimalU64, space: '/work', panel: 'issues',
+      resultId: '9007199254740993' as DecimalU64, targetGeneration: '9007199254740995' as DecimalU64,
+      provenance: 'automatic',
+    };
+    const abort = new AbortController();
+    const live = () => true;
+    const asked = port.requestPanelRefresh(request, abort.signal, live);
+    expect(forward).toHaveBeenCalledExactlyOnceWith(request, abort.signal, live);
+    abort.abort();
+    await expect(asked).rejects.toMatchObject({ message: 'The panel refresh was cancelled.' });
     expect(inner.reports).toEqual([]);
     expect(invoke).not.toHaveBeenCalled();
   });
