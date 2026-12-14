@@ -2588,11 +2588,21 @@ impl Server {
                     "the space's panel or selection inputs aren't settled".to_owned(),
                 ));
             }
-            let offer = state
+            let mut offer = state
                 .result_offers
                 .get(&panel)
                 .filter(|offer| offer.revision == revision)
                 .map(ResultOffer::first_page);
+            let target_generation = if self.scheduler.is_dependent(&space, &panel) {
+                target_generation
+            } else {
+                // A shared draw can also announce a generation. A mismatch is a missing
+                // offer, so the scheduler still performs its usual operational checks.
+                if let Some(generation) = target_generation {
+                    offer = offer.filter(|&(_, offered, _)| offered == generation);
+                }
+                None
+            };
             let provenance = match provenance {
                 PanelRefreshProvenance::Automatic => Provenance::Automatic,
                 PanelRefreshProvenance::Gesture => Provenance::Gesture,

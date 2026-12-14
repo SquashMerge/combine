@@ -85,8 +85,12 @@ impl LivePhase {
 
 /// Writes queued messages until `Stop` or a write error. A batch's messages go out back to back,
 /// and the batch, with any image budget it holds, is dropped once they are written and flushed.
-/// Whatever is still queued when the loop returns is dropped with `rx`.
-fn writer_loop(writer: &mut (dyn Write + Send), rx: Receiver<Outgoing>) {
+/// A failed write can leave the reader alive, so discard the unsent refresh owners here.
+fn writer_loop(
+    writer: &mut (dyn Write + Send),
+    rx: Receiver<Outgoing>,
+    registration: &Registration,
+) {
     while let Ok(outgoing) = rx.recv() {
         let written = match &outgoing {
             Outgoing::Message(message) => write_message(&mut *writer, message).is_ok(),
@@ -97,6 +101,7 @@ fn writer_loop(writer: &mut (dyn Write + Send), rx: Receiver<Outgoing>) {
             Outgoing::Stop => return,
         };
         if !written || writer.flush().is_err() {
+            registration.discard_failed_writes(outgoing, rx);
             return;
         }
     }
@@ -135,7 +140,8 @@ impl SessionPhase for LivePhase {
             })
         };
         thread::scope(|scope| {
-            let writer_thread = scope.spawn(move || writer_loop(writer, rx));
+            let writer_registration = &registration;
+            let writer_thread = scope.spawn(move || writer_loop(writer, rx, writer_registration));
             let end = if watch.is_err() {
                 SessionEnd::Io("the writer stopped".to_string())
             } else {
@@ -493,6 +499,16 @@ mod tests {
         attachments: Arc<Attachments>,
         terminals: Arc<RecordingTerminalSink>,
     ) -> Rig {
+        start_on_with_writer(events, outbound, attachments, terminals, |socket| socket)
+    }
+
+    fn start_on_with_writer<W: Write + Send>(
+        events: Arc<dyn HostEvents>,
+        outbound: Arc<Outbound>,
+        attachments: Arc<Attachments>,
+        terminals: Arc<RecordingTerminalSink>,
+        wrap_writer: impl FnOnce(UnixStream) -> W + Send + 'static,
+    ) -> Rig {
         let (client, daemon) = UnixStream::pair().expect("socket pair");
         daemon.set_read_timeout(Some(WAIT)).expect("read timeout");
         let (done, ended) = mpsc::channel();
@@ -503,7 +519,7 @@ mod tests {
             // shutdown on macOS and sleep on (#82, #142).
             let mut reader = client.try_clone().and_then(ticking_reader).expect("clone");
             let write_half = client.try_clone().expect("clone");
-            let mut writer = client;
+            let mut writer = wrap_writer(client);
             let end = phase.run(SessionIo {
                 host_id: &id,
                 reader: &mut reader,
@@ -936,6 +952,225 @@ mod tests {
             rx.try_recv().is_err(),
             "duplicate replies and errors don't escape"
         );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum WriteFault {
+        Write,
+        Flush,
+    }
+
+    struct FaultedWriter {
+        socket: UnixStream,
+        fault: WriteFault,
+        flushed: usize,
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl FaultedWriter {
+        fn fail(&self) -> std::io::Error {
+            self.entered.send(()).unwrap();
+            self.release.recv_timeout(WAIT).unwrap();
+            std::io::ErrorKind::BrokenPipe.into()
+        }
+    }
+
+    impl Write for FaultedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.flushed == 2 && matches!(self.fault, WriteFault::Write) {
+                return Err(self.fail());
+            }
+            self.socket.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.flushed == 2 && matches!(self.fault, WriteFault::Flush) {
+                return Err(self.fail());
+            }
+            self.socket.flush()?;
+            self.flushed += 1;
+            Ok(())
+        }
+    }
+
+    /// Lets the watch and one refresh through, then holds the next write/flush until the test
+    /// can arrange what else is queued or replace the registration.
+    fn start_faulted(
+        events: Arc<dyn HostEvents>,
+        fault: WriteFault,
+    ) -> (Rig, Receiver<()>, Sender<()>) {
+        let (entered, attempted) = mpsc::channel();
+        let (fail, release) = mpsc::channel();
+        let terminals = RecordingTerminalSink::new();
+        let attachments = Arc::new(Attachments::new(terminals.clone()));
+        let rig = start_on_with_writer(
+            events,
+            Arc::new(Outbound::default()),
+            attachments,
+            terminals,
+            move |socket| FaultedWriter {
+                socket,
+                fault,
+                flushed: 0,
+                entered,
+                release,
+            },
+        );
+        (rig, attempted, fail)
+    }
+
+    fn queue_owned_refresh(
+        rig: &Rig,
+        session: u64,
+        token: u8,
+        before_enqueue: impl FnOnce(),
+    ) -> RequestId {
+        let mut queued = None;
+        rig.outbound
+            .send_refresh(
+                &host_id(HOST_A),
+                session,
+                format!("{token:032x}"),
+                |request| {
+                    before_enqueue();
+                    queued = Some(request);
+                    combine_protocol::RequestPanelRefresh {
+                        request,
+                        space: "/work".to_owned(),
+                        panel: "issues".to_owned(),
+                        result_id: 17,
+                        target_generation: None,
+                        provenance: combine_protocol::PanelRefreshProvenance::Gesture,
+                    }
+                },
+            )
+            .unwrap();
+        queued.unwrap()
+    }
+
+    fn admitted_refresh(request: RequestId) -> DaemonMessage {
+        DaemonMessage::PanelRefreshRequested(combine_protocol::PanelRefreshRequested {
+            request,
+            space: "/work".to_owned(),
+            panel: "issues".to_owned(),
+            outcome: combine_protocol::PanelRefreshRequestedOutcome::Admitted,
+        })
+    }
+
+    #[test]
+    fn v5_refresh_writer_failure_releases_unsent_owners_while_the_reader_is_live() {
+        for fault in [WriteFault::Write, WriteFault::Flush] {
+            let (tx, rx) = mpsc::channel();
+            let (mut rig, attempted, fail) = start_faulted(Arc::new(ScopedEvents(tx)), fault);
+            read_client(&mut rig.daemon);
+            let written = queue_owned_refresh(&rig, 1, 1, || {});
+            assert!(matches!(read_client(&mut rig.daemon),
+                ClientMessage::RequestPanelRefresh(refresh) if refresh.request == written));
+            let failed = queue_owned_refresh(&rig, 1, 2, || {});
+            attempted
+                .recv_timeout(WAIT)
+                .expect("the writer reached the fault");
+            let host = host_id(HOST_A);
+            let page = rig
+                .outbound
+                .send(&host, RequestKind::Panel, |request| {
+                    ClientMessage::RequestPage(combine_protocol::RequestPage {
+                        request,
+                        space: "/work".to_owned(),
+                        panel: "issues".to_owned(),
+                        cursor: "c2".to_owned(),
+                    })
+                })
+                .unwrap();
+            // Release the fault while the enqueue lock is held. The refresh accepted during
+            // writer shutdown must be in the failed writer's drain.
+            let discarded = queue_owned_refresh(&rig, 1, 3, || fail.send(()).unwrap());
+            let deadline = Instant::now() + WAIT;
+            while rig
+                .outbound
+                .send_untracked(
+                    &host,
+                    ClientMessage::UnwatchLayout(combine_protocol::UnwatchLayout {}),
+                )
+                .is_ok()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "{fault:?}: the writer never closed"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(rig.outbound.kind_of(&host, page), Some(RequestKind::Panel));
+
+            for request in [failed, discarded] {
+                write_message(&mut rig.daemon, &admitted_refresh(request)).unwrap();
+                write_message(
+                    &mut rig.daemon,
+                    &error_for(request, ErrorCode::Internal, "late"),
+                )
+                .unwrap();
+            }
+            write_message(&mut rig.daemon, &admitted_refresh(written)).unwrap();
+            write_message(
+                &mut rig.daemon,
+                &error_for(page, ErrorCode::InvalidRequest, "paging"),
+            )
+            .unwrap();
+            let (_, session, event) = rx.recv_timeout(WAIT).unwrap();
+            assert_eq!(session, 1);
+            assert!(
+                matches!(event, SessionPanels::Reply(PanelReply::Refresh {
+                pending, outcome: RefreshOutcome::Semantic(_)
+            }) if pending.request == written),
+                "{fault:?}: only the written owner may reply"
+            );
+            assert!(matches!(rx.recv_timeout(WAIT).unwrap().2,
+                SessionPanels::Reply(PanelReply::Error { request, .. }) if request == page));
+            assert_eq!(end_session(rig), SessionEnd::Closed);
+            assert!(matches!(
+                rx.try_recv().unwrap().2,
+                SessionPanels::Reply(PanelReply::Disconnected)
+            ));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn v5_refresh_writer_failure_does_not_touch_the_replacement_registration() {
+        let (tx, rx) = mpsc::channel();
+        let events: Arc<dyn HostEvents> = Arc::new(ScopedEvents(tx));
+        let (mut old, attempted, fail) = start_faulted(Arc::clone(&events), WriteFault::Write);
+        read_client(&mut old.daemon);
+        queue_owned_refresh(&old, 1, 1, || {});
+        read_client(&mut old.daemon);
+        queue_owned_refresh(&old, 1, 2, || {});
+        attempted.recv_timeout(WAIT).unwrap();
+
+        let mut current = start_on(
+            events,
+            Arc::clone(&old.outbound),
+            Arc::clone(&old.attachments),
+            Arc::clone(&old.terminals),
+        );
+        read_client(&mut current.daemon);
+        let owned = queue_owned_refresh(&current, 2, 2, || {});
+        read_client(&mut current.daemon);
+        fail.send(()).unwrap();
+        assert_eq!(
+            end_session(old),
+            SessionEnd::Closed,
+            "old writer has joined"
+        );
+
+        write_message(&mut current.daemon, &admitted_refresh(owned)).unwrap();
+        let (_, session, event) = rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(session, 2);
+        assert!(
+            matches!(event, SessionPanels::Reply(PanelReply::Refresh { pending, .. })
+            if pending.request == owned)
+        );
+        assert_eq!(end_session(current), SessionEnd::Closed);
     }
 
     #[test]
@@ -2164,7 +2399,7 @@ mod tests {
         let outbound = Arc::new(Outbound::default());
         let host = host_id(HOST_A);
         let (tx, rx) = mpsc::channel();
-        let _registration = outbound.register(&host, tx.clone());
+        let registration = outbound.register(&host, tx.clone());
         let before = outbound
             .send(&host, RequestKind::Terminals, |request| {
                 ClientMessage::WatchTerminals(WatchTerminals { request })
@@ -2193,7 +2428,7 @@ mod tests {
         // The writer runs with the queue still open, so only its writing can free the budget.
         let writer = thread::spawn(move || {
             let mut written = Vec::new();
-            writer_loop(&mut written, rx);
+            writer_loop(&mut written, rx, &registration);
             written
         });
         let deadline = Instant::now() + WAIT;

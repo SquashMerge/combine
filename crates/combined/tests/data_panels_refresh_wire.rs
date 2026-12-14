@@ -72,21 +72,22 @@ fn ask(
     client: &mut WireClient,
     refresh: RequestPanelRefresh,
 ) -> Result<PanelRefreshRequestedOutcome, ErrorCode> {
-    let RequestPanelRefresh {
-        request,
-        ref space,
-        ref panel,
-        ..
-    } = refresh;
-    let (space, panel) = (space.clone(), panel.clone());
-    client.send(&ClientMessage::RequestPanelRefresh(refresh));
+    client.send(&ClientMessage::RequestPanelRefresh(refresh.clone()));
+    answer(world, client, &refresh)
+}
+
+fn answer(
+    world: &World,
+    client: &WireClient,
+    refresh: &RequestPanelRefresh,
+) -> Result<PanelRefreshRequestedOutcome, ErrorCode> {
     match world
-        .next(client, WAIT, |message| response(message, request))
+        .next(client, WAIT, |message| response(message, refresh.request))
         .expect("correlated reply")
     {
         Ok(answer) => {
-            assert_eq!(answer.space, space);
-            assert_eq!(answer.panel, panel);
+            assert_eq!(answer.space, refresh.space);
+            assert_eq!(answer.panel, refresh.panel);
             Ok(answer.outcome)
         }
         Err(error) => {
@@ -96,19 +97,19 @@ fn ask(
     }
 }
 
-#[test]
-fn manual_automatic_is_ignored_but_a_gesture_answers_while_the_loader_is_held() {
-    let mut world = World::selection();
-    let draw = plugin_support::entry(&world.rewatch().1, "issues")
+fn rewatch_offer(world: &mut World, panel: &str) -> Option<ResultAnnouncement> {
+    plugin_support::entry(&world.rewatch().1, panel)
         .plugin
         .as_ref()
         .unwrap()
         .announcement
         .clone()
-        .unwrap_or_else(|| drawn(&world, "issues", None));
-    // The existing announcement carries the generation even for a shared target. The
-    // refresh request omits it because this panel doesn't follow a selection.
-    assert!(draw.target_generation.is_some());
+}
+
+#[test]
+fn manual_automatic_is_ignored_but_a_gesture_answers_while_the_loader_is_held() {
+    let mut world = World::selection();
+    let draw = rewatch_offer(&mut world, "issues").unwrap_or_else(|| drawn(&world, "issues", None));
     let mut observer = world.rig.client();
     watch_panels(&mut observer, &world.space, 801);
     let automatic = RequestPanelRefresh {
@@ -176,6 +177,48 @@ fn manual_automatic_is_ignored_but_a_gesture_answers_while_the_loader_is_held() 
 }
 
 #[test]
+fn a_shared_gesture_checks_the_announced_generation_before_admission() {
+    let mut world = World::selection();
+    let draw = rewatch_offer(&mut world, "issues").unwrap_or_else(|| drawn(&world, "issues", None));
+    let generation = draw
+        .target_generation
+        .expect("shared announcement generation");
+    let exact = refresh(&world, 809, "issues", &draw, Gesture);
+    let stale = RequestPanelRefresh {
+        request: RequestId(808),
+        target_generation: Some(generation - 1),
+        ..exact.clone()
+    };
+    world
+        .client
+        .send(&ClientMessage::RequestPanelRefresh(stale.clone()));
+    assert_eq!(
+        answer(&world, &world.client, &stale),
+        Ok(Ignored),
+        "a stale generation cannot refresh even the current shared base"
+    );
+    assert_eq!(world.engine.runs(), 2);
+    assert_eq!(rewatch_offer(&mut world, "issues"), Some(draw));
+
+    world
+        .client
+        .send(&ClientMessage::RequestPanelRefresh(exact.clone()));
+    assert_eq!(answer(&world, &world.client, &exact), Ok(Admitted));
+    assert!(world.engine.wait_for_runs(3));
+    assert_eq!(world.engine.runs(), 3);
+    world.finish(2, "[]");
+    assert!(
+        world
+            .next(&world.client, QUIET, |message| response(
+                message,
+                exact.request
+            ))
+            .is_none(),
+        "loader completion must not send a second reply"
+    );
+}
+
+#[test]
 fn a_followed_refresh_uses_only_the_requesters_offered_base_and_generation() {
     let mut world = World::selection();
     world
@@ -214,26 +257,30 @@ fn a_followed_refresh_uses_only_the_requesters_offered_base_and_generation() {
         "an unrelated base cannot refresh a shared panel"
     );
 
-    let mut gesture = refresh(&world, 814, "detail", &draw, Gesture);
-    gesture.target_generation = Some(generation - 1);
+    let gesture = refresh(&world, 816, "detail", &draw, Gesture);
+    for (request, target_generation) in [(814, None), (815, Some(generation - 1))] {
+        let stale = RequestPanelRefresh {
+            request: RequestId(request),
+            target_generation,
+            ..gesture.clone()
+        };
+        world
+            .client
+            .send(&ClientMessage::RequestPanelRefresh(stale.clone()));
+        assert_eq!(
+            answer(&world, &world.client, &stale),
+            Ok(Ignored),
+            "a client draw requires its exact generation, got {target_generation:?}"
+        );
+        assert_eq!(world.engine.runs(), 3);
+        assert_eq!(rewatch_offer(&mut world, "detail").as_ref(), Some(&draw));
+    }
     world
         .client
         .send(&ClientMessage::RequestPanelRefresh(gesture.clone()));
-    assert!(matches!(
-        world.next(&world.client, WAIT, |message| response(message, gesture.request)),
-        Some(Ok(answer)) if answer.outcome == Ignored
-    ));
-    assert_eq!(world.engine.runs(), 3);
-    gesture.request = RequestId(815);
-    gesture.target_generation = Some(generation);
-    world
-        .client
-        .send(&ClientMessage::RequestPanelRefresh(gesture.clone()));
-    assert!(matches!(
-        world.next(&world.client, WAIT, |message| response(message, gesture.request)),
-        Some(Ok(answer)) if answer.outcome == Admitted
-    ));
+    assert_eq!(answer(&world, &world.client, &gesture), Ok(Admitted));
     assert!(world.engine.wait_for_runs(4));
+    assert_eq!(world.engine.runs(), 4);
     assert_eq!(
         world.engine.run(3).request.selection,
         world.engine.run(2).request.selection
@@ -241,6 +288,15 @@ fn a_followed_refresh_uses_only_the_requesters_offered_base_and_generation() {
     world.finish(3, "[]");
     let next = drawn(&world, "detail", Some(draw.result_id));
     assert_ne!(next.result_id, draw.result_id);
+    assert!(
+        world
+            .next(&world.client, QUIET, |message| response(
+                message,
+                gesture.request
+            ))
+            .is_none(),
+        "loader completion must not send a second reply"
+    );
 }
 
 #[test]

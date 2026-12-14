@@ -435,8 +435,10 @@ impl<'de> Deserialize<'de> for PanelRefreshProvenance {
     }
 }
 
-/// Asks to refresh the first page currently drawn by the client. Shared targets omit
-/// `target_generation`. The daemon answers at admission, not when the loader finishes.
+/// Asks to refresh the first page currently drawn by the client. Forward the draw's
+/// `target_generation` when announced. The daemon chooses the target: a client target
+/// requires its exact current generation, while a shared target also accepts omission.
+/// The daemon answers at admission, not when the loader finishes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestPanelRefresh {
     pub request: RequestId,

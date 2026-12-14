@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -519,6 +519,26 @@ impl Registration {
         }
         emit(owner.remove().pending);
         true
+    }
+
+    /// Discards the failed item and everything behind it. Close the queue under the enqueue
+    /// lock: a refresh sent during the failed write is either in this drain or refused by
+    /// `send_refresh`. A reply for an earlier, successfully written request can still arrive.
+    pub(super) fn discard_failed_writes(&self, failed: Outgoing, queue: Receiver<Outgoing>) {
+        let mut state = self.outbound.state();
+        let Some(slot) = state
+            .slots
+            .get_mut(&self.host_id.0)
+            .filter(|slot| slot.generation == self.generation)
+        else {
+            return;
+        };
+        for item in std::iter::once(failed).chain(queue.try_iter()) {
+            if let Outgoing::Message(ClientMessage::RequestPanelRefresh(refresh)) = item {
+                slot.refreshes.remove(&refresh.request.0);
+            }
+        }
+        drop(queue);
     }
 
     fn is_current(&self, state: &State) -> bool {
