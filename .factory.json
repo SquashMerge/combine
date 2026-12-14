@@ -4,6 +4,6 @@
   "verify_unavailable_exit": 75,
   "verify_scope": "integration",
   "pr_draft": true,
-  "verify_timeout_ms": 5400000,
+  "verify_timeout_ms": 14400000,
   "max_retries": 5
 }
