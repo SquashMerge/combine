@@ -18,9 +18,9 @@ use crate::ports::{
     ApprovedMcp, CacheState, CatalogEntry, ChangeListener, ChangeSignal, CliAnswer, CliCall,
     CliCommand, CliErrorCode, CliSources, CliValue, CommandEnd, CommandFailure, McpCall,
     McpCancelHandle, McpDefinition, McpFailure, McpGrant, McpResult, McpRunner,
-    McpStdioReservation, McpTool, Monotonic, ProjectDirs, RunningCommand, SettingsSnapshot,
-    SettingsWatch, SourceCatalog, SourceRunner, StreamRefusal, StreamSpec, TraceOutcome, WallClock,
-    CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES, RUN_MARGIN_MS,
+    McpStdioReservation, McpTime, McpTool, Monotonic, ProjectDirs, RunningCommand,
+    SettingsSnapshot, SettingsWatch, SourceCatalog, SourceRunner, StreamRefusal, StreamSpec,
+    TraceOutcome, WallClock, CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES, RUN_MARGIN_MS,
 };
 
 /// How many commands run at once. The loader engine's own admission is separate.
@@ -212,7 +212,7 @@ impl SourceBroker {
     }
 
     /// Checks `call`, which reached the broker at `now`, and fixes its deadline.
-    pub fn mcp_pending(&self, call: &McpCall, now: Duration) -> Result<McpPending, McpFailure> {
+    pub fn mcp_pending(&self, call: &McpCall, now: McpTime) -> Result<McpPending, McpFailure> {
         self.shared.pending_mcp(call, now)
     }
 
@@ -244,7 +244,7 @@ impl WeakSourceBroker {
 
 impl McpPending {
     /// The call's deadline, on the caller's timeline.
-    pub fn deadline(&self) -> Duration {
+    pub fn deadline(&self) -> McpTime {
         self.deadline
     }
 
@@ -394,10 +394,10 @@ struct Fetch {
     running: Option<Box<dyn RunningCommand>>,
 }
 
-/// The caller's monotonic clock, as a [`Duration`] since its own origin. Core reads the time
-/// through it at each decision that needs the time as it is then (admission, a waiter's
-/// liveness, a commit), as it reads [`Monotonic`] for CLI calls, and never reads a clock itself.
-pub type McpClock<'a> = &'a (dyn Fn() -> Duration + Sync);
+/// The caller's clock on the MCP timeline ([`McpTime`]). Core reads the time through it at each
+/// decision that needs the time as it is then (admission, a waiter's liveness, a commit), as it
+/// reads [`Monotonic`] for CLI calls, and never reads a clock itself.
+pub type McpClock<'a> = &'a (dyn Fn() -> McpTime + Sync);
 
 /// What one MCP fetch gave its waiters: the value and its fetch time, or why it gave none.
 pub type McpOutcome = Result<(Arc<Value>, u64), McpFailure>;
@@ -445,16 +445,16 @@ impl McpSlot {
 struct McpFetch {
     cancel: Box<dyn McpCancelHandle>,
     /// Each live waiter's deadline, on the caller's timeline.
-    waiters: HashMap<u64, Duration>,
+    waiters: HashMap<u64, McpTime>,
     slot: Arc<McpSlot>,
 }
 
 impl McpFetch {
-    fn last_deadline(&self) -> Option<Duration> {
+    fn last_deadline(&self) -> Option<McpTime> {
         self.waiters.values().copied().max()
     }
 
-    fn has_waiter(&self, now: Duration) -> bool {
+    fn has_waiter(&self, now: McpTime) -> bool {
         self.last_deadline().is_some_and(|deadline| now < deadline)
     }
 }
@@ -493,8 +493,8 @@ impl McpWaiter {
 
     /// Stops waiting. The fetch is bounded by its remaining waiters, or cancelled when none is
     /// left.
-    pub fn leave(self, now: McpClock<'_>) {
-        self.shared.leave_mcp(&self.key, self.fetch, self.id, now);
+    pub fn leave(self) {
+        self.shared.leave_mcp(&self.key, self.fetch, self.id);
     }
 }
 
@@ -505,7 +505,7 @@ struct StdioSlot {
 
 enum StdioPhase {
     Idle,
-    Running { fetch: u64, deadline: Duration },
+    Running { fetch: u64, deadline: McpTime },
     TimingOut,
     Retiring,
 }
@@ -518,14 +518,14 @@ struct StdioWait {
 
 /// One MCP call from its checks until it is answered or gives up: its key, its deadline and
 /// its place in its label's stdio queue. The sources adapter's async loop drives it
-/// (adapters/sources/mcp_broker.rs). Times are [`Duration`]s on the caller's monotonic
-/// timeline; core reads no clock but [`Monotonic`] for the cache, as for CLI calls.
+/// (adapters/sources/mcp_broker.rs). Times are points on the MCP timeline ([`McpTime`]); core
+/// reads no clock but [`Monotonic`] for the cache, as for CLI calls.
 pub struct McpPending {
     shared: Arc<Shared>,
     approved: ApprovedMcp,
     key: Arc<McpKey>,
     stdio: bool,
-    deadline: Duration,
+    deadline: McpTime,
     queue: Option<u64>,
 }
 
@@ -566,19 +566,19 @@ pub struct McpStart {
     fetch: u64,
     reservation: Option<McpStdioReservation>,
     monitor: Option<McpDefinition>,
-    admitted_at: Duration,
-    deadline: Duration,
+    admitted_at: McpTime,
+    deadline: McpTime,
 }
 
 impl McpStart {
     /// When the fetch was admitted, on the caller's timeline: its execution timeout starts here.
-    pub fn admitted_at(&self) -> Duration {
+    pub fn admitted_at(&self) -> McpTime {
         self.admitted_at
     }
 
     /// When its execution timeout ends, on the caller's timeline. Core fences the label's
     /// queued stdio callers against this same deadline; the runner gets what is left of it.
-    pub fn execution_deadline(&self) -> Duration {
+    pub fn execution_deadline(&self) -> McpTime {
         self.deadline
     }
 
@@ -1225,7 +1225,7 @@ impl Shared {
     fn pending_mcp(
         self: &Arc<Self>,
         call: &McpCall,
-        now: Duration,
+        now: McpTime,
     ) -> Result<McpPending, McpFailure> {
         let grant = call.approved.grant().clone();
         if self.parts.settings.mcp_grant(grant.tool()).as_ref() != Some(&grant) {
@@ -1265,7 +1265,7 @@ impl Shared {
         stdio: bool,
         clock: Millis,
         now: McpClock<'_>,
-        deadline: Duration,
+        deadline: McpTime,
         queue: &mut Option<u64>,
         cancel: Box<dyn McpCancelHandle>,
     ) -> Result<McpAdmission, McpFailure> {
@@ -1332,7 +1332,7 @@ impl Shared {
                     return Err(McpFailure::Timeout);
                 }
                 // A fresh fetch's cancellation is open, so its first waiter's bound holds.
-                if !cancel.set_deadline(deadline.saturating_sub(started)) {
+                if !cancel.set_deadline(deadline) {
                     return Err(McpFailure::Timeout);
                 }
                 state.free_permits -= 1;
@@ -1403,7 +1403,7 @@ impl Shared {
         mcp: &Arc<McpKey>,
         clock: Millis,
         now: McpClock<'_>,
-        deadline: Duration,
+        deadline: McpTime,
         queue: Option<u64>,
     ) -> Result<Option<McpAdmission>, McpFailure> {
         let label = mcp.grant.tool().server();
@@ -1448,7 +1448,7 @@ impl Shared {
             }) {
                 return Ok(None);
             }
-            if let Some(waiter) = self.join_mcp(state, mcp, id, deadline, now) {
+            if let Some(waiter) = self.join_mcp(state, mcp, id, deadline) {
                 return Ok(Some(McpAdmission::Joined(waiter)));
             }
             if let Some(fetch) = state.mcp_fetches.get(&id) {
@@ -1464,8 +1464,7 @@ impl Shared {
         state: &mut State,
         mcp: &Arc<McpKey>,
         id: u64,
-        deadline: Duration,
-        now: Duration,
+        deadline: McpTime,
     ) -> Option<McpWaiter> {
         let waiter = state.next_waiter;
         state.next_waiter += 1;
@@ -1473,7 +1472,7 @@ impl Shared {
         let bound = fetch
             .last_deadline()
             .map_or(deadline, |last| last.max(deadline));
-        if !fetch.cancel.set_deadline(bound.saturating_sub(now)) {
+        if !fetch.cancel.set_deadline(bound) {
             return None;
         }
         fetch.waiters.insert(waiter, deadline);
@@ -1486,14 +1485,13 @@ impl Shared {
         })
     }
 
-    fn leave_mcp(&self, mcp: &Arc<McpKey>, id: u64, waiter: u64, now: McpClock<'_>) {
+    fn leave_mcp(&self, mcp: &Arc<McpKey>, id: u64, waiter: u64) {
         let mut state = self.lock();
-        let now = now();
         if let Some(fetch) = state.mcp_fetches.get_mut(&id) {
             fetch.waiters.remove(&waiter);
             if !fetch
                 .last_deadline()
-                .is_some_and(|deadline| fetch.cancel.set_deadline(deadline.saturating_sub(now)))
+                .is_some_and(|deadline| fetch.cancel.set_deadline(deadline))
             {
                 fetch.cancel.cancel();
                 let key = Key::Mcp(Arc::clone(mcp));

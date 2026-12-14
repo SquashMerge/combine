@@ -10,11 +10,12 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use super::mcp_cancel::{McpCancel, McpCancelSender};
+use super::mcp_time::mcp_instant;
 use super::{mcp_http, mcp_stdio};
 use crate::model::{McpLaunch, McpServer};
 use crate::ports::{
-    ApprovedMcp, ChangeListener, McpBudget, McpExecution, McpFailure, McpProcessSpawner, McpResult,
-    McpRunner, McpStdioReservation, MCP_VALUE_MAX_DEPTH,
+    ApprovedMcp, ChangeListener, McpExecution, McpFailure, McpProcessSpawner, McpResult, McpRunner,
+    McpStdioReservation, MCP_VALUE_MAX_DEPTH,
 };
 
 pub(super) const MESSAGE_MAX: usize = 1_048_576;
@@ -81,11 +82,8 @@ impl McpRunner for ManagedMcpRunner {
 
     async fn execute(&self, execution: McpExecution) -> Result<McpResult, McpFailure> {
         // The execution's time counts from here, as a CLI command's counts from its start.
-        let now = Instant::now();
-        let deadline = match execution.budget {
-            McpBudget::Left(left) => now + left,
-            McpBudget::Overdue(by) => now.checked_sub(by).unwrap_or(now),
-        };
+        // The execution's deadline is the one core admitted, on the timeline the broker shares.
+        let deadline = mcp_instant(execution.deadline);
         let cancel = McpCancel::from_signal(Arc::clone(&execution.cancel));
         let active = self.tasks.start().ok_or(McpFailure::Cancelled)?;
         let stop = self.tasks.stop.clone();

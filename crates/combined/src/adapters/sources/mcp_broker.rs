@@ -6,26 +6,26 @@
 use std::sync::Arc;
 #[cfg(feature = "test-support")]
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_trait::async_trait;
 #[cfg(feature = "test-support")]
 use tokio::sync::{oneshot, watch};
 
 use super::mcp_cancel::McpCancel;
+use super::mcp_time::{mcp_instant, mcp_now};
 use crate::core::{
     McpAdmission, McpOutcome, McpRetire, McpStart, McpWaiter, SourceBroker, WeakSourceBroker,
 };
 use crate::ports::{
-    ApprovedMcp, McpAnswer, McpArguments, McpBudget, McpCall, McpDefinition, McpExecution,
-    McpFailure, McpSources, McpStdioExecution, McpTool, TraceOutcome,
+    ApprovedMcp, McpAnswer, McpArguments, McpCall, McpDefinition, McpExecution, McpFailure,
+    McpSources, McpStdioExecution, McpTool, TraceOutcome,
 };
 
 /// [`McpSources`] over a core [`SourceBroker`]. Clones share the broker.
 #[derive(Clone)]
 pub struct McpBroker {
     broker: SourceBroker,
-    clock: Clock,
     #[cfg(feature = "test-support")]
     waits: Arc<watch::Sender<u64>>,
     #[cfg(feature = "test-support")]
@@ -46,22 +46,26 @@ pub struct McpAdmitted {
 #[derive(Default)]
 struct Hooks {
     admitted: Mutex<Vec<McpAdmitted>>,
-    dispatch: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    dispatch: Mutex<Option<Hold>>,
+    handoff: Mutex<Option<Hold>>,
 }
 
-/// The timeline core's MCP admission works on: time since this broker was made.
-#[derive(Clone, Copy)]
-struct Clock {
-    origin: Instant,
+#[cfg(feature = "test-support")]
+type Hold = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[cfg(feature = "test-support")]
+fn hold(slot: &Mutex<Option<Hold>>) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (reached, held) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((reached, released));
+    (held, release)
 }
 
-impl Clock {
-    fn now(self) -> Duration {
-        self.origin.elapsed()
-    }
-
-    fn at(self, time: Duration) -> Instant {
-        self.origin + time
+#[cfg(feature = "test-support")]
+async fn wait_at(hold: Option<Hold>) {
+    if let Some((reached, release)) = hold {
+        let _ = reached.send(());
+        let _ = release.await;
     }
 }
 
@@ -69,9 +73,6 @@ impl McpBroker {
     pub fn new(broker: &SourceBroker) -> McpBroker {
         McpBroker {
             broker: broker.clone(),
-            clock: Clock {
-                origin: Instant::now(),
-            },
             #[cfg(feature = "test-support")]
             waits: Arc::new(watch::Sender::new(0)),
             #[cfg(feature = "test-support")]
@@ -89,19 +90,18 @@ impl McpBroker {
             .clone()
     }
 
-    /// Holds the next started fetch after its admission, before its dispatch to the runner:
-    /// the first receiver resolves once it is held, and dropping or sending on the sender lets
-    /// it go on.
+    /// Holds the next started fetch after its admission, before the dispatch checks: the first
+    /// receiver resolves once it is held, and dropping or sending on the sender lets it go on.
     #[cfg(feature = "test-support")]
     pub fn hold_dispatch(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (reached, held) = oneshot::channel();
-        let (release, released) = oneshot::channel();
-        *self
-            .hooks
-            .dispatch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((reached, released));
-        (held, release)
+        hold(&self.hooks.dispatch)
+    }
+
+    /// Holds the next fetch the dispatch checks send to the runner, after those checks and
+    /// before the runner receives it, as [`McpBroker::hold_dispatch`] does.
+    #[cfg(feature = "test-support")]
+    pub fn hold_handoff(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        hold(&self.hooks.handoff)
     }
 
     /// Counts the MCP calls that have reached a queue or joined-fetch wait.
@@ -130,68 +130,73 @@ impl McpBroker {
                 definition,
             ));
         }
-        let clock = self.clock;
-        // The execution timeout started at admission; core fences the label's queued stdio
-        // callers against this same deadline.
-        let deadline = clock.at(start.execution_deadline());
+        // The execution timeout started at admission. Core fences the label's queued stdio
+        // callers against this deadline, and the runner gets the same point on the shared MCP
+        // timeline, unchanged.
+        let execution_deadline = start.execution_deadline();
+        let deadline = mcp_instant(execution_deadline);
         #[cfg(feature = "test-support")]
         self.hooks
             .admitted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(McpAdmitted {
-                at: clock.at(start.admitted_at()),
+                at: mcp_instant(start.admitted_at()),
                 deadline,
             });
         #[cfg(feature = "test-support")]
-        let hold = self
-            .hooks
-            .dispatch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let (dispatch_hold, handoff_hold) = (
+            self.hooks
+                .dispatch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+            self.hooks
+                .handoff
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
         let stdio = start.reservation_id().map(|reservation| {
             let notice = start.timeout_notice();
             McpStdioExecution {
                 reservation,
-                on_timeout: Box::new(move || notice.notify(&move || clock.now())),
+                on_timeout: Box::new(move || notice.notify(&mcp_now)),
             }
         });
         let cancel: Arc<McpCancel> = Arc::new(cancel);
         let runner = self.broker.mcp_runner();
         tokio::spawn(async move {
             #[cfg(feature = "test-support")]
-            if let Some((reached, release)) = hold {
-                let _ = reached.send(());
-                let _ = release.await;
-            }
-            // The runner gets exactly what is left of the execution timeout, so its expiry and
-            // core's stdio deadline are the same instant. The order below is the runner's own
-            // (mcp_runner.rs, `Call::check`): a stdio execution whose timeout ran out before any
-            // cancellation is a committed timeout, which goes to the runner overdue so it
-            // retires the group the call reserved without writing the call; otherwise a
-            // cancellation wins, and an expired execution is a timeout that sends nothing.
-            let budget = execution_budget(deadline, Instant::now());
+            wait_at(dispatch_hold).await;
+            // The order below is the runner's own (mcp_runner.rs, `Call::check`), against the
+            // same deadline: a stdio execution whose deadline passed before any cancellation is
+            // a committed timeout, which goes to the runner so it retires the group the call
+            // reserved without writing the call; otherwise a cancellation wins, and an expired
+            // execution is a timeout that sends nothing.
+            let expired = Instant::now() >= deadline;
             let dispatch = if !approved.grant().is_current() {
                 Err(McpFailure::NotApproved)
-            } else if budget.is_expired() && stdio.is_some() && !cancel.cancelled_by(deadline) {
-                Ok(budget)
+            } else if expired && stdio.is_some() && !cancel.cancelled_by(deadline) {
+                Ok(())
             } else if cancel.is_cancelled() {
                 Err(McpFailure::Cancelled)
-            } else if budget.is_expired() {
+            } else if expired {
                 Err(McpFailure::Timeout)
             } else {
-                Ok(budget)
+                Ok(())
             };
             let result = match dispatch {
                 // Never race this future against caller cancellation. The runner receives the
                 // signal, but only its return says the worker/group has joined.
-                Ok(budget) => {
+                Ok(()) => {
+                    #[cfg(feature = "test-support")]
+                    wait_at(handoff_hold).await;
                     runner
                         .execute(McpExecution {
                             approved,
                             arguments,
-                            budget,
+                            deadline: execution_deadline,
                             cancel,
                             stdio,
                         })
@@ -199,31 +204,20 @@ impl McpBroker {
                 }
                 Err(error) => Err(error),
             };
-            start.finish(result, &move || clock.now());
+            start.finish(result, &mcp_now);
         });
-    }
-}
-
-/// An execution timeout that ends at `deadline`, as `now` finds it, to the nanosecond: what is
-/// left of it, or how long ago it ran out. It has run out at `deadline` itself.
-pub fn execution_budget(deadline: Instant, now: Instant) -> McpBudget {
-    match deadline.checked_duration_since(now) {
-        Some(left) if !left.is_zero() => McpBudget::Left(left),
-        _ => McpBudget::Overdue(now.saturating_duration_since(deadline)),
     }
 }
 
 /// A waiter that leaves its fetch when the call stops waiting, however it stops.
 struct Leaving {
     waiter: Option<McpWaiter>,
-    clock: Clock,
 }
 
 impl Leaving {
-    fn new(waiter: McpWaiter, clock: Clock) -> Leaving {
+    fn new(waiter: McpWaiter) -> Leaving {
         Leaving {
             waiter: Some(waiter),
-            clock,
         }
     }
 
@@ -245,8 +239,7 @@ impl Leaving {
 impl Drop for Leaving {
     fn drop(&mut self) {
         if let Some(waiter) = self.waiter.take() {
-            let clock = self.clock;
-            waiter.leave(&move || clock.now());
+            waiter.leave();
         }
     }
 }
@@ -258,14 +251,14 @@ impl McpSources for McpBroker {
     }
 
     async fn call(&self, call: McpCall) -> Result<McpAnswer, McpFailure> {
-        let mut pending = self.broker.mcp_pending(&call, self.clock.now())?;
+        let mut pending = self.broker.mcp_pending(&call, mcp_now())?;
         let McpCall {
             approved,
             arguments,
             ..
         } = call;
         let grant = approved.grant().clone();
-        let deadline = self.clock.at(pending.deadline());
+        let deadline = mcp_instant(pending.deadline());
         // Subscribe before checking readiness. A release between checking and polling the
         // wait must be visible both to a queued stdio call and to an HTTP call.
         let mut changed = self.broker.mcp_changes();
@@ -276,8 +269,7 @@ impl McpSources for McpBroker {
         };
         let (waiter, outcome) = loop {
             let (sender, cancel) = McpCancel::channel();
-            let clock = self.clock;
-            match pending.admit(&move || clock.now(), Box::new(sender))? {
+            match pending.admit(&mcp_now, Box::new(sender))? {
                 McpAdmission::Cached {
                     compact,
                     fetched_unix_ms,
@@ -291,11 +283,9 @@ impl McpSources for McpBroker {
                         })
                         .ok_or(McpFailure::NotApproved);
                 }
-                McpAdmission::Joined(waiter) => {
-                    break (Leaving::new(waiter, self.clock), TraceOutcome::Shared)
-                }
+                McpAdmission::Joined(waiter) => break (Leaving::new(waiter), TraceOutcome::Shared),
                 McpAdmission::Start(waiter, start) => {
-                    let waiter = Leaving::new(waiter, self.clock);
+                    let waiter = Leaving::new(waiter);
                     self.start(start, approved, arguments, cancel);
                     break (waiter, TraceOutcome::Ok);
                 }

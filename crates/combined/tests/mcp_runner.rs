@@ -7,11 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use combined::adapters::sources::{HttpsFixture, ManagedMcpRunner, McpCancel, McpCancelSender};
+use combined::adapters::sources::{
+    mcp_time, HttpsFixture, ManagedMcpRunner, McpCancel, McpCancelSender,
+};
 use combined::model::{parse_host_settings, HostSettings};
 use combined::ports::{
-    ApprovedMcp, McpArguments, McpBudget, McpExecution, McpFailure, McpGrants, McpProcess,
-    McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpRunner, McpSpawnFailure, McpTool,
+    ApprovedMcp, McpArguments, McpExecution, McpFailure, McpGrants, McpProcess, McpProcessGroup,
+    McpProcessLaunch, McpProcessSpawner, McpRunner, McpSpawnFailure, McpTool,
 };
 use mcp_https::{HttpsServer, Reply, Request, CA_PEM};
 use serde_json::{json, Value};
@@ -107,7 +109,7 @@ fn execution(
         McpExecution {
             approved,
             arguments: McpArguments::new(args).unwrap(),
-            budget: McpBudget::Left(duration),
+            deadline: mcp_time(Instant::now() + duration),
             cancel: Arc::new(cancelled),
             stdio: None,
         },

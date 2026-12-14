@@ -6,11 +6,12 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio::sync::watch;
 
-use crate::ports::{McpCancelHandle, McpCancelSignal};
+use super::mcp_time::{mcp_instant, mcp_time};
+use crate::ports::{McpCancelHandle, McpCancelSignal, McpTime};
 
 /// A sticky, async cancellation signal. Dropping all senders also cancels.
 #[derive(Clone)]
@@ -82,8 +83,8 @@ impl McpCancelHandle for McpCancelSender {
         McpCancelSender::cancel(self);
     }
 
-    fn set_deadline(&self, left: Duration) -> bool {
-        self.set_deadline_at(Instant::now() + left)
+    fn set_deadline(&self, at: McpTime) -> bool {
+        self.set_deadline_at(mcp_instant(at))
     }
 }
 
@@ -113,9 +114,7 @@ impl McpCancel {
                 CancelState::Until(at) | CancelState::Cancelled(at) => at <= deadline,
                 CancelState::Open => false,
             },
-            Source::Port(signal) => {
-                signal.cancelled_by(Instant::now().saturating_duration_since(deadline))
-            }
+            Source::Port(signal) => signal.cancelled_by(mcp_time(deadline)),
         }
     }
 
@@ -158,11 +157,8 @@ impl McpCancelSignal for McpCancel {
         McpCancel::is_cancelled(self)
     }
 
-    fn cancelled_by(&self, overdue: Duration) -> bool {
-        match Instant::now().checked_sub(overdue) {
-            Some(deadline) => McpCancel::cancelled_by(self, deadline),
-            None => false,
-        }
+    fn cancelled_by(&self, deadline: McpTime) -> bool {
+        McpCancel::cancelled_by(self, mcp_instant(deadline))
     }
 
     fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {

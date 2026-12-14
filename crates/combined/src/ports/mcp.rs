@@ -227,10 +227,10 @@ pub trait McpCancelHandle: Send + Sync {
     /// Cancels the execution now. Sticky.
     fn cancel(&self);
 
-    /// Bounds the execution to `left` from now: its last live waiter's deadline. False, and no
-    /// change, when it is already cancelled or its bound has passed, so a caller that reaches
-    /// an elapsed fetch can't revive it.
-    fn set_deadline(&self, left: Duration) -> bool;
+    /// Bounds the execution at `at`: its last live waiter's deadline. False, and no change,
+    /// when it is already cancelled or its bound has passed, so a caller that reaches an
+    /// elapsed fetch can't revive it.
+    fn set_deadline(&self, at: McpTime) -> bool;
 }
 
 /// The runner's side of one execution's cancellation: sticky once cancelled or bounded and
@@ -238,8 +238,8 @@ pub trait McpCancelHandle: Send + Sync {
 pub trait McpCancelSignal: Send + Sync {
     fn is_cancelled(&self) -> bool;
 
-    /// Whether it was cancelled, or bounded, no later than `overdue` ago.
-    fn cancelled_by(&self, overdue: Duration) -> bool;
+    /// Whether it was cancelled, or bounded, no later than `deadline`.
+    fn cancelled_by(&self, deadline: McpTime) -> bool;
 
     /// Resolves once it is cancelled, or its bound passes.
     fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
@@ -248,30 +248,34 @@ pub trait McpCancelSignal: Send + Sync {
 pub struct McpExecution {
     pub approved: ApprovedMcp,
     pub arguments: McpArguments,
-    /// Where the execution's timeout ends, counted from when the runner receives it, as
-    /// [`CliCommand`](super::CliCommand) counts its `timeout_ms`. The timeout starts at
-    /// admission, so this is exactly what is left of it at dispatch, and the runner's expiry is
-    /// the broker's.
-    pub budget: McpBudget,
+    /// When the execution's timeout ends: admission plus the server's timeout, the deadline
+    /// core fences the label's queued stdio callers against. The runner compares against this
+    /// same point. A stdio execution is still dispatched once it has passed, so the runner can
+    /// commit the timeout and retire the group the call reserved without writing the call.
+    pub deadline: McpTime,
     pub cancel: Arc<dyn McpCancelSignal>,
     /// Present for a broker execution that owns both a source permit and a stdio reservation.
     pub stdio: Option<McpStdioExecution>,
 }
 
-/// An execution's timeout as dispatch finds it, to the nanosecond.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpBudget {
-    /// It ends this long from now. Never zero.
-    Left(Duration),
-    /// It ended this long ago. Only a stdio execution is dispatched so: the runner commits its
-    /// timeout, unless it was cancelled by then, and retires the group the call reserved
-    /// without writing the call.
-    Overdue(Duration),
-}
+/// A point on the MCP timeline: this long after the sources adapter's process-wide origin,
+/// which the broker and every MCP runner share. Core and ports carry and compare it and never
+/// read a clock for it, so the broker, the runner and a cancellation all compare against the
+/// same instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct McpTime(pub Duration);
 
-impl McpBudget {
-    pub fn is_expired(self) -> bool {
-        matches!(self, McpBudget::Overdue(_))
+impl McpTime {
+    pub fn saturating_add(self, duration: Duration) -> McpTime {
+        McpTime(self.0.saturating_add(duration))
+    }
+
+    pub fn saturating_sub(self, duration: Duration) -> McpTime {
+        McpTime(self.0.saturating_sub(duration))
+    }
+
+    pub fn checked_sub(self, duration: Duration) -> Option<McpTime> {
+        self.0.checked_sub(duration).map(McpTime)
     }
 }
 
