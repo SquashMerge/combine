@@ -9,12 +9,13 @@ permissions:
 
 jobs:
   iconutil:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 3
       - name: Extract original raster inputs without resampling
         shell: bash
         run: |
@@ -46,9 +47,13 @@ jobs:
         shell: bash
         run: |
           original=app/src-tauri/icons/icon.icns
+          source=560ce82ab7b6b587ea43dd8e6caf56bb96a1f885
+          test "$(git rev-parse HEAD~2)" = "$source"
+          test "$(git rev-parse "$source:$original")" = "$(git hash-object "$original")"
           result="$RUNNER_TEMP/results"
           {
-            printf 'Source parent: '; git rev-parse HEAD^
+            printf 'Source PR head: %s\n' "$source"
+            printf 'Runner arch: '; uname -m
             sw_vers
             shasum -a 256 "$original"
             /usr/bin/iconutil -c iconset "$original" -o "$result/original.iconset" || printf 'Original decode failed (%s)\n' "$?"
