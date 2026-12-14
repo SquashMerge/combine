@@ -573,6 +573,59 @@ impl PageRequested {
     }
 }
 
+/// Whether the daemon accepted first-page work, not whether it ran or published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelRefreshRequestedOutcome {
+    Admitted,
+    Ignored,
+}
+
+impl<'de> Deserialize<'de> for PanelRefreshRequestedOutcome {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "admitted" => Ok(Self::Admitted),
+            "ignored" => Ok(Self::Ignored),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["admitted", "ignored"],
+            )),
+        }
+    }
+}
+
+/// The correlated answer to `request_panel_refresh`. Operational refusals use `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PanelRefreshRequested {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub outcome: PanelRefreshRequestedOutcome,
+}
+
+impl PanelRefreshRequested {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            request: RequestId,
+            space: String,
+            panel: String,
+            outcome: PanelRefreshRequestedOutcome,
+        }
+
+        let frame: Frame = parse(text)?;
+        Ok(Self {
+            request: frame.request,
+            space: frame.space,
+            panel: frame.panel,
+            outcome: frame.outcome,
+        })
+    }
+}
+
 /// The binding change that cleared a previously held value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -827,6 +880,7 @@ pub enum DaemonMessage {
     SelectionSet(SelectionSet),
     SelectionCleared(SelectionCleared),
     PageRequested(PageRequested),
+    PanelRefreshRequested(PanelRefreshRequested),
     SpacePlugins(SpacePlugins),
     PanelClosed(PanelClosed),
     PanelPinned(PanelPinned),
@@ -875,6 +929,7 @@ impl DaemonMessage {
             Self::SelectionSet(_) => "selection_set",
             Self::SelectionCleared(_) => "selection_cleared",
             Self::PageRequested(_) => "page_requested",
+            Self::PanelRefreshRequested(_) => "panel_refresh_requested",
             Self::SpacePlugins(_) => "space_plugins",
             Self::PanelClosed(_) => "panel_closed",
             Self::PanelPinned(_) => "panel_pinned",
