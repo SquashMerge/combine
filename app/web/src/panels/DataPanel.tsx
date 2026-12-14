@@ -8,6 +8,7 @@ import type { RenderOutcome } from '../model/render';
 import { TABLE_VIEW_SAVE_MS, TableSession } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
+import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
 import { STATE_KEY } from '../renderers/view/schema';
 import type { SelectionValue, ViewTrigger } from '../renderers/view/viewInteraction';
 import { KindResultView, type KindViewActions } from './KindResultView';
@@ -22,7 +23,7 @@ import {
   initialState,
 } from './dataPanelMachine';
 import { PENDING_COPY, dataView } from './dataPanelView';
-import { laterPagesOf, pagesOf } from './laterPages';
+import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
 import { useNow } from './useNow';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
 import { INERT_OPEN_URL } from './ViewPanel';
@@ -69,6 +70,8 @@ export interface DataPanelProps {
   entry: PanelEntry;
   session: number;
   nativeSession?: DecimalU64;
+  /** Owned by the accepted space watch, so paging attempts survive a tab switch. */
+  pageAttempts?: PageAttempts;
   connected: boolean;
   port: PanelPort;
   openUrlPort?: OpenUrlPort;
@@ -116,6 +119,7 @@ function DataPanelInstance({
   entry,
   session,
   nativeSession,
+  pageAttempts,
   connected,
   port,
   openUrlPort,
@@ -135,6 +139,8 @@ function DataPanelInstance({
   entryRef.current = entry;
   const nativeRef = useRef(nativeSession);
   nativeRef.current = nativeSession;
+  const pageAttemptsRef = useRef(pageAttempts);
+  useLayoutEffect(() => { pageAttemptsRef.current = pageAttempts; }, [pageAttempts]);
   const coherentKinds = useRef(new Map<number, (kind: JsonObject | null) => void>());
   const appendedResults = useRef(new Set<string>());
   const content = useRef<HTMLDivElement>(null);
@@ -310,6 +316,12 @@ function DataPanelInstance({
         }
         case 'requestPage': {
           const registration = nativeRef.current;
+          const request = decision.state.plugin.pages?.request;
+          const view = decision.state.plugin.drawn?.view;
+          if (request?.token === effect.token && pageAttemptsRef.current !== undefined
+            && recordCollection(view?.kind.definition.view)?.paging === 'infinite') {
+            pageAttemptsRef.current.record(request);
+          }
           port.requestPage(hostId, space, panelId, effect.cursor).then(
             (outcome) => {
               if (nativeRef.current === registration) dispatch({ kind: 'pageRequested', token: effect.token, outcome });
@@ -483,6 +495,26 @@ function DataPanelInstance({
     }),
     [drawn, listed, statePages, state.session, state.connected],
   );
+  const base = drawn?.resultId;
+  const tail = pages?.tail;
+  const cursor = pages?.control === 'more' ? pages.offer : null;
+  const sentinel = useMemo((): PageSentinelBinding | undefined => {
+    if (pageAttempts === undefined || nativeSession === undefined || base === undefined
+      || tail === undefined || cursor === null) return undefined;
+    const expected = { base, tail, cursor };
+    return {
+      onAppear() {
+        const state = current.current;
+        if (state.closed || !state.connected || state.session !== session || state.plugin.drawn !== drawn
+          || nativeRef.current !== nativeSession || pageAttemptsRef.current !== pageAttempts
+          || !pageAttempts.canAuto(expected)) return;
+        dispatch({ kind: 'loadMore', expected });
+      },
+    };
+  }, [base, tail, cursor, drawn, session, nativeSession, pageAttempts, dispatch]);
+  const armed = base !== undefined && tail !== undefined && cursor !== null
+    && pageAttempts?.canAuto({ base, tail, cursor }) === true ? sentinel : undefined;
+
   const view = dataView(state, entry, panelId, nowMs, pages);
   const shown = drawn?.view;
   let viewActions: KindViewActions | undefined;
@@ -603,7 +635,7 @@ function DataPanelInstance({
           actions={draw === shown ? viewActions : undefined}
           records={draw === shown ? pages?.records : undefined}
           paging={draw === shown && pages?.control != null && (view.state === 'current' || view.state === 'stale')
-            ? { state: pages.control, onLoadMore: loadMore } : undefined}
+            ? { state: pages.control, onLoadMore: loadMore, sentinel: view.content ? armed : undefined } : undefined}
         />
       ))}
       <div

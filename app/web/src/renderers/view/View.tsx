@@ -6,8 +6,8 @@ import { bindView, errorText } from './binder';
 import type { BoundNode, ViewError, Zone } from './binder';
 import { Markdown, useMarkdown } from './markdown';
 import type { MarkdownInput } from './markdown';
-import { LoadMore, recordCollection } from './LoadMore';
-import type { ViewPaging } from './LoadMore';
+import { LoadMore, PageSentinel, recordCollection } from './LoadMore';
+import type { RecordCollection, ViewPaging } from './LoadMore';
 import { isPiece, Piece } from './pieces';
 import { validateView } from './validate';
 import { useViewTooltip, useViewTooltipLayer, useViewTooltipOn } from './tooltip';
@@ -81,7 +81,10 @@ interface Drawing {
   factory: RecordsTableFactory | null;
   fragments?: ReadonlyMap<string, DocumentFragment>;
   markdownFailed: boolean;
+  pageEnd: { collection: RecordCollection; marker: ReactElement } | null;
 }
+
+const visible = () => true;
 
 function Empty({ text, tooltip }: { text: string; tooltip?: string | undefined }) {
   const ref = useViewBoundary<HTMLSpanElement>();
@@ -102,6 +105,8 @@ function DrawNode({ node, path, drawing }: {
   const interaction = useContext(ViewInteractionContext);
   const site = useViewActions<HTMLElement>('on' in node ? node.on : undefined, interaction);
   const ref = useViewTooltip<HTMLElement>(() => node.tooltip ?? '', site.ref);
+  const pageEnd = drawing.pageEnd?.collection.path === path && drawing.pageEnd.collection.node === node.node
+    ? drawing.pageEnd.marker : null;
   function children(nodes: readonly BoundNode[]) {
     return nodes.map((child, i) => (
       <DrawNode key={i} node={child} path={`${path}/children/${i}`} drawing={drawing} />
@@ -128,7 +133,7 @@ function DrawNode({ node, path, drawing }: {
       return <Empty text={node.text} tooltip={node.tooltip} />;
     case 'list':
       return (
-        <ViewList items={node.items} tooltip={node.tooltip} records={drawing.records} drawItem={(item, index) => (
+        <ViewList items={node.items} tooltip={node.tooltip} records={drawing.records} pageEnd={pageEnd} drawItem={(item, index) => (
           <DrawNode node={item} path={`${path}/items/${index}/item`} drawing={drawing} />
         )} />
       );
@@ -147,7 +152,7 @@ function DrawNode({ node, path, drawing }: {
         </dl>
       );
     case 'table': {
-      const table = <ViewTable node={node} records={drawing.records} factory={drawing.factory} />;
+      const table = <ViewTable node={node} records={drawing.records} factory={drawing.factory} pageEnd={pageEnd} />;
       return interaction === undefined ? table : <ActionBoundary>{table}</ActionBoundary>;
     }
     case 'markdown':
@@ -245,15 +250,24 @@ export function View({
   // A live clock batch can fail independently of siblings that have already drawn.
   const liveMarkdownFailure = onRelativeBoundary !== undefined && markdown?.ok === false && table?.ok !== false;
   const drawsTree = !preparing && tree !== null && (readiness.status !== 'failed' || liveMarkdownFailure);
+  const pageControl = paging !== undefined;
+  const collection = useMemo(() => pageControl && errors.length === 0 ? recordCollection(view) : null,
+    [pageControl, errors, view]);
+  const sentinel = drawsTree && collection?.paging === 'infinite' && paging?.state === 'more'
+    && typeof IntersectionObserver !== 'undefined' ? paging.sentinel : undefined;
   const visibilityActions = drawsTree ? interaction?.visibility : undefined;
-  const visibility = useMemo(() => visibilityActions === undefined ? undefined
-    : createViewVisibility(document, visibilityActions.enabled, viewElementIsLive), [view, visibilityActions]);
+  const sentinelOnly = visibilityActions === undefined && sentinel !== undefined;
+  const visibility = useMemo(
+    () => visibilityActions === undefined && !sentinelOnly ? undefined
+      : createViewVisibility(document, visibilityActions?.enabled ?? visible, viewElementIsLive),
+    [view, visibilityActions, sentinelOnly],
+  );
   useLayoutEffect(() => visibility?.mount(), [visibility]);
   useLayoutEffect(() => { visibility?.recheck(); });
 
   if (preparing) return null;
   if (readiness.status === 'failed' && !liveMarkdownFailure) return <Alert {...readiness} />;
-  const loadMore = paging !== undefined && recordCollection(view) !== null ? <LoadMore paging={paging} /> : null;
+  const loadMore = paging !== undefined && collection !== null ? <LoadMore paging={paging} /> : null;
   if (tree === null) {
     const empty = interaction === undefined || fallback == null ? fallback ?? null
       : <ActionBoundary>{fallback}</ActionBoundary>;
@@ -264,6 +278,8 @@ export function View({
     factory: table?.ok ? table.factory : null,
     fragments: markdown?.ok ? markdown.fragments : undefined,
     markdownFailed: liveMarkdownFailure,
+    pageEnd: sentinel !== undefined && collection !== null
+      ? { collection, marker: <PageSentinel binding={sentinel} /> } : null,
   };
   return (
     <ViewInteractionContext.Provider value={interaction}>
