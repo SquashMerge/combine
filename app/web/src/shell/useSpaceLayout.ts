@@ -28,7 +28,7 @@ export interface SpaceLayoutView {
   error: string | null;
   /** The selected space's panels; null without a panel port. */
   panels: SpacePanelsView | null;
-  /** Attempt history for the eligible panels of the selected space's accepted watch. */
+  /** Per-panel slots for the selected space's accepted watch. Paging history starts with an authoritative list. */
   pageAttempts: ReadonlyMap<string, PageAttempts> | null;
   readOnlySpaces: ReadonlySet<string>;
   /**
@@ -110,10 +110,11 @@ interface PanelWatch {
   nativeSession: DecimalU64 | null;
   early: Extract<PanelsEvent, { kind: 'list' }>[];
   pageAttempts: ReadonlyMap<string, PageAttempts>;
+  partialSlots: Map<string, { slot: PageAttempts; readOnly: PageAttempts }>;
 }
 
 function newPanelWatch(): PanelWatch {
-  return { request: null, nativeSession: null, early: [], pageAttempts: new Map() };
+  return { request: null, nativeSession: null, early: [], pageAttempts: new Map(), partialSlots: new Map() };
 }
 
 function errorText(cause: unknown): string {
@@ -413,20 +414,24 @@ export function useSpaceLayout(
         if (event.request === watch.request && watch.nativeSession !== nativeSession) {
           watch.nativeSession = nativeSession;
           watch.pageAttempts = new Map();
+          watch.partialSlots.clear();
         }
         const correlated = watch.nativeSession === nativeSession;
         const loading = isLoadingList(event.list);
         const list = loading ? null : event.list;
         const authoritative = correlated && list?.error === null;
-        if (authoritative) {
-          const attempts = new Map<string, PageAttempts>();
+        let pageAttempts = watch.pageAttempts;
+        if (correlated && list !== null) {
+          const listedSlots = new Map<string, PageAttempts>();
           const session = panelsSessionRef.current;
           for (const { id, renderer, state, plugin } of list.panels) {
             if (renderer !== 'records' || state === 'removed' || plugin == null) continue;
-            const slot: PageAttempts = watch.pageAttempts.get(id) ?? createPageAttempts(
+            if (!authoritative && watch.pageAttempts.has(id)) continue;
+            const reserved = watch.partialSlots.get(id);
+            const slot: PageAttempts = watch.pageAttempts.get(id) ?? reserved?.slot ?? createPageAttempts(
               () => active && panelWatch.current === watch && watch.nativeSession === nativeSession
                 && nativeSessions.current.get(target.hostId) === nativeSession && panelsSessionRef.current === session
-                && watch.pageAttempts.get(id) === slot,
+                && (watch.pageAttempts.get(id) === slot || watch.partialSlots.get(id)?.slot === slot),
               (offer) => {
                 const held = panelsHeldRef.current;
                 if (!held?.connected || !held.authoritative) return false;
@@ -446,9 +451,26 @@ export function useSpaceLayout(
                 return summary.plugin?.announcement ?? null;
               },
             );
-            attempts.set(id, slot);
+            if (authoritative) {
+              listedSlots.set(id, slot);
+            } else {
+              // A partial list can draw a first page, but cannot start that panel's paging history.
+              // Even actions from the still-painted partial tile must not record an attempt.
+              const readOnly = reserved?.readOnly ?? {
+                isLive: slot.isLive, currentFirstPage: slot.currentFirstPage,
+                canAuto: () => false, record: () => undefined,
+              };
+              if (reserved === undefined) watch.partialSlots.set(id, { slot, readOnly });
+              listedSlots.set(id, readOnly);
+            }
           }
-          watch.pageAttempts = attempts;
+          if (authoritative) {
+            watch.pageAttempts = listedSlots;
+            watch.partialSlots.clear();
+            pageAttempts = listedSlots;
+          } else if (listedSlots.size > 0) {
+            pageAttempts = new Map([...watch.pageAttempts, ...listedSlots]);
+          }
         }
         latest = { nativeSession, list: authoritative ? list : null };
         // A listing error also marks a partial list: a failed scratch or project listing, or panels
@@ -457,7 +479,7 @@ export function useSpaceLayout(
           loading && current !== null && current.hostId === target.hostId && current.space === target.path && current.list !== null
             ? { ...current, authoritative: false }
             : { hostId: target.hostId, space: target.path, list, nativeSession, connected: true, authoritative,
-                pageAttempts: correlated ? watch.pageAttempts : undefined },
+                pageAttempts: correlated ? pageAttempts : undefined },
         );
       }
       // Settle the entire received backlog before a send (or its synchronous reply) can drain
