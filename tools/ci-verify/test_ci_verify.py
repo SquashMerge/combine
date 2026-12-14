@@ -22,12 +22,15 @@ SCRIPT = Path(__file__).resolve().parent.parent / "ci_verify.sh"
 
 STANDIN = """\
 #!/bin/sh
-printf '%s|%s\\n' "$(pwd -P)" "$CARGO_TARGET_DIR" >>"$STANDIN_CALLS"
+printf '%s|%s|%s\\n' "$(pwd -P)" "$CARGO_TARGET_DIR" "${COMBINE_VERIFY_COLD_TRELLIS:-}" >>"$STANDIN_CALLS"
 echo "stand-in verify ran"
 case ${STANDIN_MODE:-} in
   refuse)
     echo "heavy_run: cannot use configured lease: no slot"
     exit 1
+    ;;
+  lock)
+    git worktree lock --reason test "$PWD"
     ;;
   wait)
     trap 'echo stopped >"$STANDIN_CALLS.term"; exit 143' TERM
@@ -36,6 +39,22 @@ case ${STANDIN_MODE:-} in
     ;;
 esac
 exit "${STANDIN_STATUS:-0}"
+"""
+
+# Put first on PATH as `mkdir` or `mv` for one run: it stops before running the real tool on an
+# argument containing STUB_PAUSE_ON, until the test lets it go, so a test can hold a run at one
+# step while another runs.
+PAUSER = """\
+#!/bin/sh
+for arg in "$@"; do
+  case $arg in
+    *"$STUB_PAUSE_ON"*)
+      : >"$STUB_PAUSED"
+      while [ ! -e "$STUB_GO" ]; do /bin/sleep 0.05; done
+      ;;
+  esac
+done
+exec "/bin/${0##*/}" "$@"
 """
 
 GIT_ID = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
@@ -68,8 +87,8 @@ class CiVerify(unittest.TestCase):
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("COMBINE_FACTORY_VERIFY_", "GIT_", "STANDIN_", "MIMIR_"))
-            and k not in ("CARGO_TARGET_DIR", "RUSTC_WRAPPER")
+            if not k.startswith(("COMBINE_FACTORY_VERIFY_", "GIT_", "STANDIN_", "MIMIR_", "STUB_"))
+            and k not in ("CARGO_TARGET_DIR", "RUSTC_WRAPPER", "COMBINE_VERIFY_COLD_TRELLIS")
         }
         env.update(
             HOME=str(self.home),
@@ -97,6 +116,8 @@ class CiVerify(unittest.TestCase):
 
     def assert_cleaned_up(self, result):
         self.assertFalse(self.work.exists(), f"{self.work} is left:\n{result.stderr}")
+        if self.root.is_dir():
+            self.assertEqual(sorted(os.listdir(self.root)), [], result.stderr)
         worktrees = [
             line for line in self.git("worktree", "list", "--porcelain").splitlines() if line.startswith("worktree ")
         ]
@@ -129,7 +150,7 @@ class CiVerify(unittest.TestCase):
     def test_verify_runs_in_a_fresh_checkout_with_its_own_build_directory(self):
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.runs(), [[str(self.work / "checkout"), str(self.work / "target")]])
+        self.assertEqual(self.runs(), [[str(self.work / "checkout"), str(self.work / "target"), "1"]])
 
     def test_a_recorded_pass_is_reused_without_running(self):
         self.assertEqual(self.verify().returncode, 0)
@@ -266,12 +287,11 @@ class CiVerify(unittest.TestCase):
         self.assertEqual(self.runs(), [])
         self.assertFalse((self.repo / "relative").exists())
 
-    def start_waiting_run(self):
-        """Starts a run whose stand-in verify waits for TERM; returns once verify is running."""
+    def start(self, **extra):
         proc = subprocess.Popen(
             ["sh", str(SCRIPT)],
             cwd=self.repo,
-            env=self.env(STANDIN_MODE="wait"),
+            env=self.env(**extra),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -283,13 +303,43 @@ class CiVerify(unittest.TestCase):
                 proc.communicate()
 
         self.addCleanup(stop)
-        ready = Path(f"{self.calls}.ready")
-        deadline = time.monotonic() + 30
-        while not ready.exists():
-            self.assertIsNone(proc.poll(), "the script ended before verify started")
-            self.assertLess(time.monotonic(), deadline, "verify never started")
-            time.sleep(0.05)
         return proc
+
+    def wait_for(self, path, proc, what):
+        deadline = time.monotonic() + 30
+        while not path.exists():
+            self.assertIsNone(proc.poll(), f"the script ended before {what}")
+            self.assertLess(time.monotonic(), deadline, f"never {what}")
+            time.sleep(0.05)
+
+    def start_waiting_run(self):
+        """Starts a run whose stand-in verify waits for TERM; returns once verify is running."""
+        proc = self.start(STANDIN_MODE="wait")
+        self.wait_for(Path(f"{self.calls}.ready"), proc, "verify started")
+        return proc
+
+    def start_paused_run(self, tool, pause_on):
+        """Starts a run that stops before running `tool` on an argument containing `pause_on`.
+        Returns the run and the file that lets it go on."""
+        stubs = self.dir / f"stub-{tool}"
+        stubs.mkdir()
+        (stubs / tool).write_text(PAUSER)
+        (stubs / tool).chmod(0o755)
+        paused, go = self.dir / f"{tool}.paused", self.dir / f"{tool}.go"
+        proc = self.start(
+            PATH=f"{stubs}{os.pathsep}{os.environ['PATH']}",
+            STUB_PAUSE_ON=pause_on,
+            STUB_PAUSED=str(paused),
+            STUB_GO=str(go),
+        )
+        self.wait_for(paused, proc, f"paused at {tool}")
+        return proc, go
+
+    def dead_claim(self):
+        """A claim left by a run killed outright, with a registered checkout."""
+        self.work.mkdir(parents=True)
+        self.git("worktree", "add", "--quiet", "--detach", str(self.work / "checkout"), "HEAD")
+        (self.work / "owner").write_text("999999999\n")
 
     def test_term_stops_verify_cleans_up_and_exits_75(self):
         proc = self.start_waiting_run()
@@ -318,6 +368,39 @@ class CiVerify(unittest.TestCase):
         self.assertEqual(first.returncode, 75, stderr)
         self.assert_cleaned_up(subprocess.CompletedProcess([], 75, "", stderr))
 
+    def test_two_runs_reclaiming_one_dead_claim_never_clear_each_others(self):
+        self.dead_claim()
+        # A has found the claim dead and stops before taking the reclaim lock.
+        a, a_go = self.start_paused_run("mkdir", f"/.reclaim.{self.sha[:12]}")
+        # B clears it, claims it and is inside verify.
+        b = self.start_waiting_run()
+        sentinel = self.work / "checkout" / "sentinel"
+        sentinel.write_text("b's\n")
+        a_go.write_text("")
+        _, a_err = a.communicate(timeout=30)
+        self.assertEqual(a.returncode, 75, a_err)
+        self.assertIn("another run", a_err)
+        self.assertEqual(sentinel.read_text(), "b's\n", "A deleted B's live checkout")
+        self.assertEqual(len(self.runs()), 1)
+        b.send_signal(signal.SIGTERM)
+        _, b_err = b.communicate(timeout=30)
+        self.assertEqual(b.returncode, 75, b_err)
+        self.assert_cleaned_up(subprocess.CompletedProcess([], 75, "", b_err))
+
+    def test_a_run_finding_a_dead_claim_being_cleared_gives_75(self):
+        self.dead_claim()
+        # A holds the reclaim lock and stops before moving the claim aside.
+        a, a_go = self.start_paused_run("mv", f"/.stale.{self.sha[:12]}.")
+        b = self.verify()
+        self.assertEqual(b.returncode, 75, b.stderr)
+        self.assertIn("another run is clearing", b.stderr)
+        self.assertEqual(self.runs(), [])
+        a_go.write_text("")
+        _, a_err = a.communicate(timeout=30)
+        self.assertEqual(a.returncode, 0, a_err)
+        self.assertEqual(len(self.runs()), 1)
+        self.assert_cleaned_up(subprocess.CompletedProcess([], 0, "", a_err))
+
     # -- leftovers
 
     def test_a_dead_runs_leftovers_are_cleared_first(self):
@@ -340,6 +423,30 @@ class CiVerify(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("clearing", result.stderr)
         self.assert_cleaned_up(result)
+
+    def test_a_locked_checkout_in_a_dead_claim_gives_75_and_is_kept(self):
+        self.dead_claim()
+        checkout = self.work / "checkout"
+        sentinel = checkout / "sentinel"
+        sentinel.write_text("keep\n")
+        self.git("worktree", "lock", "--reason", "test", str(checkout))
+        result = self.verify()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn(f"cannot remove {checkout}; remove by hand", result.stderr)
+        self.assertEqual(sentinel.read_text(), "keep\n")
+        self.assertIn(f"worktree {checkout}", self.git("worktree", "list", "--porcelain"))
+        self.assertEqual(sorted(os.listdir(self.root)), [self.sha[:12]], "no lock or moved claim left")
+        self.assertEqual(self.runs(), [])
+
+    def test_a_checkout_locked_during_the_run_is_kept_and_reported(self):
+        result = self.verify(STANDIN_MODE="lock")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.pass_record.is_file())
+        checkout = self.work / "checkout"
+        self.assertIn(f"could not remove the worktree {checkout}", result.stderr)
+        self.assertIn(f"could not remove the worktree {checkout}", self.assert_log_names_the_sha())
+        self.assertTrue((checkout / "tools" / "verify").is_file(), "the locked checkout was deleted")
+        self.assertIn(f"worktree {checkout}", self.git("worktree", "list", "--porcelain"))
 
     def test_a_claim_with_no_owner_gives_75_and_is_left_alone(self):
         (self.work / "target").mkdir(parents=True)

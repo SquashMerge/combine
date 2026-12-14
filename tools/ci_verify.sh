@@ -16,7 +16,11 @@
 #
 # Each run claims <root>/<first 12 of sha> with one mkdir and writes its pid to `owner` in it, and
 # the ./tools/verify pid to `verify`. A claim is cleared only when both are dead (a run killed
-# outright); one with no owner yet, a link, or anything that isn't a real directory is left alone.
+# outright), by one run at a time (<root>/.reclaim.<12>), which moves it aside before deleting it;
+# one with no owner yet, a link, or anything that isn't a real directory is left alone. A worktree
+# git won't remove (a locked one) is never deleted around git: it is left and reported.
+# ./tools/verify runs with COMBINE_VERIFY_COLD_TRELLIS=1, since trellis starts cold in a new
+# checkout.
 #
 # Exit status:
 #   0   ./tools/verify passed, now or in a recorded earlier run
@@ -90,31 +94,53 @@ checkout="$work/checkout"
 owner="$work/owner"
 verify_pid="$work/verify"
 
-# Removes the run's directory, and only that: a literal path under the root, never the root.
-remove_work() {
-  case $work in
+reclaim_lock="$root/.reclaim.$short"
+stale="$root/.stale.$short.$$"
+
+# Removes a directory of this run's under the root, and nothing else: its claim, or a claim it
+# moved aside to clear. Never the root, and never a path that reaches below its own name.
+remove_dir() {
+  [ -n "$root" ] || return 1
+  case $1 in
     "$root"/????????????) ;;
+    "$root"/.stale.????????????.*) ;;
     *) return 1 ;;
   esac
-  [ -n "$root" ] || return 1
-  rm -rf "$work"
+  case ${1#"$root"/} in
+    */* | *..*) return 1 ;;
+  esac
+  rm -rf "$1"
 }
 
-# True when the checkout is the real directory this run's claim holds, not a link elsewhere.
-checkout_is_ours() {
-  [ ! -L "$work" ] && [ ! -L "$checkout" ] && [ -d "$checkout" ] || return 1
+registered() {
+  git worktree list --porcelain 2>/dev/null | grep -F -x -q -e "worktree $1" -e "worktree $2"
+}
+
+# Removes the claim's checkout through git, when it is a real directory at its own place and a
+# registered worktree. Fails when it is a link, elsewhere, or git refuses (a locked worktree): its
+# files are then left alone, never deleted around git. A checkout git doesn't know (a run killed
+# while adding it) is plain files, removed with the claim.
+remove_checkout() {
+  [ ! -L "$work" ] && [ ! -L "$checkout" ] || return 1
+  [ -d "$checkout" ] || return 0
   physical=$(cd -P "$checkout" 2>/dev/null && pwd -P) || return 1
-  [ "$physical" = "$root_physical/$short/checkout" ]
+  [ "$physical" = "$root_physical/$short/checkout" ] || return 1
+  registered "$checkout" "$physical" || return 0
+  git worktree remove --force "$checkout" >/dev/null 2>&1
 }
 
-# Removes the checkout's worktree and the run's directory. The worktree is removed through git only
-# when it is ours; the directory goes either way. A registration left behind is reused by
-# `worktree add --force` below, so there is no repository-wide prune.
+# This run's own claim, on exit. A checkout git won't remove is left, with the claim, and reported
+# here and in the log; the exit status stays. A registration left behind by a removed directory is
+# reused by `worktree add --force` below, so there is no repository-wide prune.
+# shellcheck disable=SC2329 # run by cleanup
 clear_work() {
-  if checkout_is_ours; then
-    git worktree remove --force "$checkout" >/dev/null 2>&1
+  if remove_checkout; then
+    remove_dir "$work"
+  else
+    note="could not remove the worktree $checkout (locked?); left it and $work; remove them by hand"
+    say "$note"
+    if [ -f "$log" ]; then printf 'ci-verify: %s\n' "$note" >>"$log"; fi
   fi
-  remove_work
 }
 
 alive() {
@@ -125,6 +151,7 @@ alive() {
 }
 
 created=0
+locked=0
 pid=''
 # shellcheck disable=SC2329 # run by the EXIT trap
 cleanup() {
@@ -132,6 +159,9 @@ cleanup() {
   trap - EXIT HUP INT TERM
   if [ "$created" = 1 ]; then
     clear_work
+  fi
+  if [ "$locked" = 1 ]; then
+    rmdir "$reclaim_lock" 2>/dev/null
   fi
   exit "$status"
 }
@@ -157,7 +187,10 @@ root_physical=$(cd -P "$root" 2>/dev/null && pwd -P) || unavailable "cannot read
 
 # The run's directory is its claim, taken by one mkdir; the owner file names the run that made it.
 # A claim with no owner yet is a run still starting, and is never cleared. One whose owner and
-# ./tools/verify are both dead was left by a run killed outright: it is cleared and taken again.
+# ./tools/verify are both dead was left by a run killed outright: it is cleared and taken again,
+# under a per-commit lock beside it (one mkdir too), so two runs never clear the same claim. The
+# lock holder looks again before clearing; a lock left by a run killed while holding it gives 75
+# until removed by hand.
 refuse_odd_work() {
   if [ -L "$work" ] || { [ -e "$work" ] && [ ! -d "$work" ]; }; then
     unavailable "$work is not a real directory; remove it by hand"
@@ -166,15 +199,9 @@ refuse_odd_work() {
     unavailable "$checkout is a link; remove it by hand"
   fi
 }
-claim() {
-  mkdir "$work" 2>/dev/null || return 1
-  created=1
-  printf '%s\n' "$$" >"$owner"
-}
-refuse_odd_work
-if ! claim; then
+# Exits 75 unless the claim is a dead run's.
+refuse_live_claim() {
   refuse_odd_work
-  [ -d "$work" ] || unavailable "cannot make $work"
   other=$(cat "$owner" 2>/dev/null)
   [ -n "$other" ] || unavailable "another run is starting on $sha ($work has no owner yet)"
   if alive "$other"; then unavailable "another run (pid $other) is verifying $sha"; fi
@@ -185,9 +212,29 @@ if ! claim; then
   if alive "$left"; then
     unavailable "./tools/verify (pid $left) from an earlier run is still running in $work"
   fi
-  say "clearing what an earlier run left in $work"
-  clear_work || unavailable "cannot clear $work"
-  claim || unavailable "cannot claim $work"
+}
+claim() {
+  mkdir "$work" 2>/dev/null || return 1
+  created=1
+  printf '%s\n' "$$" >"$owner"
+}
+refuse_odd_work
+if ! claim; then
+  refuse_live_claim
+  mkdir "$reclaim_lock" 2>/dev/null ||
+    unavailable "another run is clearing $work (or left $reclaim_lock; remove it by hand if none is)"
+  locked=1
+  # Its run may have finished and taken its claim away since; otherwise look again under the lock.
+  if ! claim; then
+    refuse_live_claim
+    say "clearing what an earlier run left in $work"
+    remove_checkout || unavailable "cannot remove $checkout; remove by hand"
+    mv "$work" "$stale" 2>/dev/null || unavailable "cannot move $work aside"
+    remove_dir "$stale" || unavailable "cannot remove $stale; remove by hand"
+    claim || unavailable "cannot claim $work"
+  fi
+  rmdir "$reclaim_lock" 2>/dev/null
+  locked=0
 fi
 
 git worktree add --quiet --force --detach "$checkout" "$sha" >/dev/null 2>&1 ||
@@ -205,6 +252,10 @@ fi
   printf 'started: %s\n' "$(utc)"
   printf 'checkout: %s\n\n' "$checkout"
 } >"$log" || unavailable "cannot write $log"
+
+# A fresh checkout starts trellis cold, so tools/verify retries its typed cold-start answers.
+COMBINE_VERIFY_COLD_TRELLIS=1
+export COMBINE_VERIFY_COLD_TRELLIS
 
 say "verifying $sha in $checkout; log: $log"
 (cd "$checkout" && exec ./tools/verify) >>"$log" 2>&1 </dev/null &
