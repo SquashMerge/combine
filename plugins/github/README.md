@@ -4,14 +4,14 @@ A first-party Combine plugin with three table panels for a space's GitHub reposi
 
 | Panel type | Reference | Shows | Columns |
 | --- | --- | --- | --- |
-| `issues` | `github@1/issues` | Open issues | #, Title, Labels, Assignees, Updated, Link |
-| `pull-requests` | `github@1/pull-requests` | Open pull requests | #, Title, Author, Assignees, Draft, Review, Checks, Updated, Link |
-| `action-runs` | `github@1/action-runs` | The latest GitHub Actions workflow runs | Workflow, Branch, Event, Status, Started, Link |
+| `issues` | `github@2/issues` | Open issues | ID, Title, State, Assignees, Labels, Updated |
+| `pull-requests` | `github@2/pull-requests` | Open pull requests | ID, Title, State, Author, Assignees, Checks, Review, Updated |
+| `action-runs` | `github@2/action-runs` | The latest GitHub Actions workflow runs | Workflow, Branch, Event, Status, Started, Link |
 
-Each panel asks `gh` for 50 items at most, and only for the fields it shows. Clicking a row opens it on GitHub. Issues and Pull requests can show only the items of one assignee (see Filtering by assignee).
+Issues and Pull requests use the shared `combine@1/issue-list` and `combine@1/pr-list` kinds. Clicking a row selects the issue (`selected_issue`) or pull request (`selected_pr`) for other panels; the GitHub URL stays in the record but the row doesn't open it. Assignees and Labels appear as chips. Action runs still opens its rows on GitHub and fetches at most 50 runs with no paging.
 
-- **Draft** is `Draft` or `Ready`.
-- **Review** is the review decision: `Approved`, `Changes requested`, `Review required` or `None`.
+- **State** shows `Draft` for a draft pull request.
+- **Review** shows the PR review decision: `Approved`, `ChangesRequested`, `ReviewRequired` or `None`.
 - **Checks** is `Failing` when any check failed (including cancelled and timed out), else `Pending` when any check isn't known to pass (still running, stale, or with an unknown or missing conclusion), else `Passing`: every check run succeeded, was neutral or was skipped, and every commit status succeeded. It is `None` when there are no checks. This follows `gh pr checks`, except that a run that couldn't start (`STARTUP_FAILURE`) counts as failing.
 - **Status** is a finished run's conclusion (`Success`, `Failure`, `Cancelled`, `Skipped` and so on), else its status (`Queued`, `In progress`, `Waiting`).
 
@@ -28,7 +28,7 @@ To show another repository, give the panels `owner/name` in one of two ways. Eit
   ```
 
   If the file already exists, add the key to its `settings` and keep the rest. The daemon picks up the change, and each panel of the space that now reads the value has a new execution manifest, so it is untrusted until you approve it (Review and approve in its header, or `combine trust approve <manifest hash>`). Approving a manifest also approves the setting values it reads. After that, a panel you place from the picker that reads the same value is approved by placing it. Setting the value to `""` shows the space's own repository again, and a value you haven't approved before needs approval again.
-- **For one panel: its `repo` parameter.** Ask the space's agent to make the panel with the `create_panel` tool, `plugin` `github@1/issues` (or `github@1/pull-requests`, `github@1/action-runs`) and `params` `{ "repo": "owner/name" }`. A panel's own value wins over the space setting, so such a panel doesn't read `github.repo`. An Issues or Pull requests panel still reads `github.assignee` when the space sets it, unless the panel gives its own `assignee` too (`""` for anyone). The agent's call approves the panel's first manifest (recorded as the agent's) only when every setting value it reads is already approved; otherwise the panel waits for your approval. No tool can approve the `-repo` allowlist entries it calls.
+- **For one panel: its `repo` parameter.** Ask the space's agent to make the panel with the `create_panel` tool, `plugin` `github@2/issues` (or `github@2/pull-requests`, `github@2/action-runs`) and `params` `{ "repo": "owner/name" }`. A panel's own value wins over the space setting, so such a panel doesn't read `github.repo`. Its other bindings still apply: `github.assignee` and both page-size settings for the lists, and the two Jira settings for Issues. The agent's call approves the panel's first manifest (recorded as the agent's) only when every setting value it reads is already approved; otherwise the panel waits for your approval. Approve the `-repo` CLI entries separately.
 
 ## Filtering by assignee
 
@@ -41,13 +41,28 @@ Issues and Pull requests take an optional `assignee` parameter, bound to the `gi
 | a GitHub login, such as `octocat` | items assigned to that user | `--assignee octocat` | the same `-assigned` entries |
 | `none` | unassigned items | `--search no:assignee` | `github-issues-unassigned`, `github-prs-unassigned` |
 
-The filter runs in `gh`'s query, so the 50 items are 50 of the matching ones. Each entry has a `-repo` form too, for a panel that also names a repository. A login is 1 to 39 letters, digits and hyphens, not starting with a hyphen; a user whose login is `none` can't be picked, because `none` means unassigned. With a login that doesn't exist, `gh issue list` fails (`source_failed`) and `gh pr list` shows no rows. The Action runs panel has no assignee.
+The filter runs in `gh`'s query, so each snapshot is the first N matching items. Each entry has a `-repo` form too, for a panel that also names a repository. A login is 1 to 39 letters, digits and hyphens, not starting with a hyphen; a user whose login is `none` can't be picked, because `none` means unassigned. With a login that doesn't exist, `gh issue list` fails (`source_failed`) and `gh pr list` shows no rows. The Action runs panel has no assignee.
 
 Set it for the whole space in `.workspace/settings.json`, as with `github.repo` (it applies to both panel types), or for one panel with `create_panel`'s `params`, such as `{ "assignee": "@me" }`. A panel that gives its own `assignee` doesn't read the setting; one that gives only its own `repo` still does. Approving works as for `github.repo`: a panel that reads a newly set value is untrusted until you approve its manifest.
 
 ```
 { "version": 1, "settings": { "github.assignee": "@me" } }
 ```
+
+## Page size and Jira links
+
+Issues and Pull requests fetch **20** items at first unless you set a different page size. In order of precedence:
+
+1. The panel's `page_size` parameter (for example, `create_panel` with `params` `{ "page_size": 75 }`).
+2. The space's `github.page_size` setting.
+3. The space's `paging.page_size` setting, the shared convention other paged plugins can use.
+4. The default of 20.
+
+Each size must be an integer from **1 through 200**, inclusive, matching the list CLI entries' `{limit}` slot. Loading more increases the limit by the effective page size up to 200 and replaces the snapshot with the first N items, rather than appending duplicates. For size 75 the limits are 75, 150, 200. A successful short or empty response ends paging; a full 200 is marked truncated. Refresh starts again at the first limit. Action runs reads neither page-size setting.
+
+Both configured page-size bindings are read and validated even if a higher-priority size wins. A setting that is read still requires approval, and an invalid value still stops the run with `invalid_params`. An explicit value for a bound parameter bypasses that parameter's setting under the normal binding rules; use `page_size` for the panel override.
+
+Issues can relate keys in the original GitHub issue title to Jira issues when the space sets both `jira.project` (an uppercase project key such as `PROJ`) and `jira.site` (a plain DNS hostname such as `example.atlassian.net`, not a URL). Only distinct keys for that project are linked, up to 32 in title order. No body is fetched. Missing or semantically invalid strings mean no links; a value of the wrong type is an `invalid_params` error. These settings still need approval if read, even if they produce no links. Pull requests and Action runs do not read them.
 
 ## Install
 
@@ -66,18 +81,22 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
     {
       "label": "github-issues",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["issue", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,labels,assignees,updatedAt,url"],
+      "args": ["issue", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,labels,assignees,updatedAt,url"],
+      "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 }
+      },
       "output": "json",
       "timeout_ms": 8000
     },
     {
       "label": "github-issues-repo",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["issue", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,labels,assignees,updatedAt,url",
+      "args": ["issue", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,labels,assignees,updatedAt,url",
                "--repo", "{repo}"],
       "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 },
         "repo": { "type": "string", "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})" }
       },
       "output": "json",
@@ -86,10 +105,11 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
     {
       "label": "github-issues-assigned",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["issue", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,labels,assignees,updatedAt,url",
+      "args": ["issue", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,labels,assignees,updatedAt,url",
                "--assignee", "{assignee}"],
       "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 },
         "assignee": { "type": "string", "pattern": "@me|[A-Za-z0-9][A-Za-z0-9-]{0,38}" }
       },
       "output": "json",
@@ -98,11 +118,12 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
     {
       "label": "github-issues-assigned-repo",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["issue", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,labels,assignees,updatedAt,url",
+      "args": ["issue", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,labels,assignees,updatedAt,url",
                "--assignee", "{assignee}",
                "--repo", "{repo}"],
       "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 },
         "assignee": { "type": "string", "pattern": "@me|[A-Za-z0-9][A-Za-z0-9-]{0,38}" },
         "repo": { "type": "string", "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})" }
       },
@@ -112,20 +133,24 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
     {
       "label": "github-issues-unassigned",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["issue", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,labels,assignees,updatedAt,url",
+      "args": ["issue", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,labels,assignees,updatedAt,url",
                "--search", "no:assignee"],
+      "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 }
+      },
       "output": "json",
       "timeout_ms": 8000
     },
     {
       "label": "github-issues-unassigned-repo",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["issue", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,labels,assignees,updatedAt,url",
+      "args": ["issue", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,labels,assignees,updatedAt,url",
                "--search", "no:assignee",
                "--repo", "{repo}"],
       "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 },
         "repo": { "type": "string", "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})" }
       },
       "output": "json",
@@ -134,18 +159,22 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
     {
       "label": "github-prs",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["pr", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,author,assignees,isDraft,reviewDecision,statusCheckRollup,updatedAt,url"],
+      "args": ["pr", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url"],
+      "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 }
+      },
       "output": "json",
       "timeout_ms": 8000
     },
     {
       "label": "github-prs-repo",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["pr", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,author,assignees,isDraft,reviewDecision,statusCheckRollup,updatedAt,url",
+      "args": ["pr", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
                "--repo", "{repo}"],
       "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 },
         "repo": { "type": "string", "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})" }
       },
       "output": "json",
@@ -154,10 +183,11 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
     {
       "label": "github-prs-assigned",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["pr", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,author,assignees,isDraft,reviewDecision,statusCheckRollup,updatedAt,url",
+      "args": ["pr", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
                "--assignee", "{assignee}"],
       "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 },
         "assignee": { "type": "string", "pattern": "@me|[A-Za-z0-9][A-Za-z0-9-]{0,38}" }
       },
       "output": "json",
@@ -166,11 +196,12 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
     {
       "label": "github-prs-assigned-repo",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["pr", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,author,assignees,isDraft,reviewDecision,statusCheckRollup,updatedAt,url",
+      "args": ["pr", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
                "--assignee", "{assignee}",
                "--repo", "{repo}"],
       "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 },
         "assignee": { "type": "string", "pattern": "@me|[A-Za-z0-9][A-Za-z0-9-]{0,38}" },
         "repo": { "type": "string", "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})" }
       },
@@ -180,20 +211,24 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
     {
       "label": "github-prs-unassigned",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["pr", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,author,assignees,isDraft,reviewDecision,statusCheckRollup,updatedAt,url",
+      "args": ["pr", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
                "--search", "no:assignee"],
+      "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 }
+      },
       "output": "json",
       "timeout_ms": 8000
     },
     {
       "label": "github-prs-unassigned-repo",
       "program": "/opt/homebrew/bin/gh",
-      "args": ["pr", "list", "--state", "open", "--limit", "50",
-               "--json", "number,title,author,assignees,isDraft,reviewDecision,statusCheckRollup,updatedAt,url",
+      "args": ["pr", "list", "--state", "open", "--limit", "{limit}",
+               "--json", "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
                "--search", "no:assignee",
                "--repo", "{repo}"],
       "slots": {
+        "limit": { "type": "integer", "min": 1, "max": 200 },
         "repo": { "type": "string", "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})" }
       },
       "output": "json",
@@ -223,7 +258,7 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
 }
 ```
 
-For a fresh install, add these fourteen entries to the file's `cli` list and keep the rest of the file. Each label may appear only once: a label that appears twice makes the whole file invalid, and then the daemon keeps its last good allowlist (empty at start) and `combine approvals` refuses the file, so no entry in it changes until the duplicate is gone. If 1.0.0's entries are already there, don't paste this block: merge by label as Upgrading from 1.0.0 says. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
+For a fresh install, add these fourteen entries to the file's `cli` list and keep the rest of the file. If 1.x entries are already there, follow [Upgrading to 2.0.0](#upgrading-to-200) instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
 
 ### 2. Approve the entries
 
@@ -251,7 +286,7 @@ combine approvals approve github-prs-unassigned-repo
 
 `combine approvals list` shows each entry's state. An entry you edit later is `changed` and runs again only once you approve it again.
 
-Upgrading from 1.0.0 keeps the approvals of the four unchanged entries. With only the default panels, the one entry to approve again is `github-prs`. `github-prs-repo` needs approving again only if a panel names a repository, and each new `-assigned` or `-unassigned` entry needs approving only if a panel uses that filter, in that repository form. See Upgrading from 1.0.0.
+When upgrading, approve the changed and new entries you use as described in [Upgrading to 2.0.0](#upgrading-to-200). The two Action runs entries are unchanged and keep their approvals.
 
 ### 3. Install the plugin
 
@@ -265,28 +300,42 @@ It shows every file with its SHA-256, the three panel types and the fourteen cap
 
 ### 4. Add the panels
 
-In the app, open the panel picker (or the tile chooser's Plugin option) and pick **Issues**, **Pull requests** or **Action runs** under `github`. There is no form: `repo` and `assignee` are optional, so the picker places the panel at once.
+In the app, open the panel picker (or the tile chooser's Plugin option) and pick **Issues**, **Pull requests** or **Action runs** under `github`. There is no form: all parameters are optional, so the picker places the panel at once.
 
-Placing a panel from the picker approves it when every space setting value it reads is one you have approved, which is always the case before `github.repo` or `github.assignee` is set. Otherwise the panel is untrusted until you approve its execution manifest: use **Review and approve** in its header, or `combine trust list` and `combine trust approve <manifest hash>` in your terminal.
+Placing a panel from the picker approves its new execution manifest only when every space setting value it reads is one you have approved. Absent settings don't count; configured settings that lose page-size precedence or produce no Jira links still count. Otherwise the panel is untrusted until you approve its execution manifest: use **Review and approve** in its header, or `combine trust list` and `combine trust approve <manifest hash>` in your terminal. This does not approve CLI entries.
 
-## Upgrading from 1.0.0
+## Upgrading to 2.0.0
 
-Release 1.0.0 had six entries. Merge release 1.1.0's list into the host's `settings.json` by label, and don't append the whole block: that would repeat six labels and make the whole file invalid.
+Merge the 2.0.0 allowlist above into the host's `settings.json` **by label**, preserving unrelated entries. Do not append the whole list. Use the column for your installed version:
 
-- **Keep** `github-issues`, `github-issues-repo`, `github-runs` and `github-runs-repo` as they are. Their definitions are unchanged, so their approvals still hold.
-- **Replace** `github-prs` and `github-prs-repo` with the definitions above, which also ask `gh` for `assignees`, and approve them again (`combine approvals approve github-prs`, and `github-prs-repo` if you use it). Until you do they are `changed`, and Pull requests panels fail with `not_approved`.
-- **Add** the eight new entries, or those you need, and approve them: `github-issues-assigned`, `github-issues-assigned-repo`, `github-issues-unassigned`, `github-issues-unassigned-repo`, `github-prs-assigned`, `github-prs-assigned-repo`, `github-prs-unassigned` and `github-prs-unassigned-repo`.
+| Labels | From 1.0.0 | From 1.1.x |
+| --- | --- | --- |
+| `github-issues`, `github-issues-repo` | Replace | Replace |
+| `github-issues-assigned`, `github-issues-assigned-repo` | Add | Replace |
+| `github-issues-unassigned`, `github-issues-unassigned-repo` | Add | Replace |
+| `github-prs`, `github-prs-repo` | Replace | Replace |
+| `github-prs-assigned`, `github-prs-assigned-repo` | Add | Replace |
+| `github-prs-unassigned`, `github-prs-unassigned-repo` | Add | Replace |
+| `github-runs`, `github-runs-repo` | Keep | Keep |
 
-Then install the plugin again with `combine plugin install plugins/github` (add the same `--project <path>` if 1.0.0 was installed for one project). It shows what changed, including the plugin hash before and after. The plugin hash is part of every panel's execution manifest, so every github panel in every space, Action runs included, then has a new manifest and is untrusted until you approve it: **Review and approve** in its header, or `combine trust list` and `combine trust approve <manifest hash>`. A project whose `.workspace/plugins.lock.json` pins `github` stops its github panels with `lockfile_mismatch` until you change that entry's `release` to `1.1.0` and its `hash` to the new plugin hash the install showed.
+Approve the changed or new entries you use with `combine approvals approve <label>`. Replaced entries with an old approval are `changed` and new entries are `pending` until approved. Keep both Action runs definitions and their existing approvals.
+
+Reinstall with `combine plugin install plugins/github` in the intended scope (add `--project <path>` for a project install). After replacement, if no matching major-1 install remains in scope, all existing `github@1/...` panels, including Action runs, show `plugin_wrong_major`. Don't edit their panel files. Re-place each panel individually from the picker as `github@2/...`. Each needs its new execution manifest approved: the picker approves it when all setting values it reads are already user-approved; otherwise use **Review and approve** or `combine trust approve <manifest hash>`. CLI entry approvals are independent.
+
+If `.workspace/plugins.lock.json` pins `github`, update its `release` to `2.0.0` and its `hash` to the new plugin hash shown by the install. A stale pin on an otherwise resolved install stops it with `lockfile_mismatch`.
+
+### Historical: 1.0.0 → 1.1.0
+
+The 1.1.0 upgrade kept `github-issues`, `github-issues-repo`, `github-runs` and `github-runs-repo`; it replaced `github-prs` and `github-prs-repo` to request assignees and added the eight filtered `-assigned` and `-unassigned` forms (with and without `-repo`). This describes the old upgrade, not the 2.0.0 block above.
 
 ## When gh fails
 
-When a panel's `gh` call fails, the loader reports it as one loader error with no records. The panel shows that the run failed (the daemon's summary, `the loader returned no records and 1 errors`) and keeps its last good rows; it doesn't show the error itself (#206). The error names the entry, one of the codes below, and a message that says what to check, with the daemon's own words in brackets. To read it, run the panel's loader with `run_loader`.
+When a `gh` call fails, the loader reports one error with no records. The panel header shows the error's code and message in the daemon's summary, for example `the loader returned no records and 1 error; the first is auth_required: gh isn't signed in to GitHub on this host: run gh auth login (the command exited with status 4)`. `run_loader` can show the full error, including its CLI label. This is not a successful empty page: the panel keeps the last good draw, and a failed Load more leaves that cursor available to retry.
 
 | Code | Cause |
 | --- | --- |
 | `auth_required` | `gh` isn't signed in on this host (it exited with status 4): run `gh auth login`. |
-| `source_failed` | `gh` couldn't be started (check `program`), or it failed: the folder isn't a GitHub repository, a token expired, the repository named doesn't exist, or (for issues) the assignee login doesn't. |
+| `source_failed` | `gh` couldn't be started (check `program`), the entry refused the repo, assignee or limit, or `gh` failed or returned unusable data. Check the token, repository and assignee login. |
 | `source_timeout` | `gh` took longer than `timeout_ms`. |
 | `rate_limited` | The call failed recently and waits out its backoff (10 s, doubling up to 10 min). |
 

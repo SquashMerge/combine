@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "github",
-  "release": "1.1.0",
+  "release": "2.0.0",
   "description": "Open issues, open pull requests and recent Actions runs of the space's GitHub repository, through gh; issues and pull requests can be filtered by assignee",
   "capabilities": {
     "cli": [
@@ -24,17 +24,9 @@
   "panels": {
     "issues": {
       "title": "Issues",
-      "produces": "combine/row@1",
+      "kind": "combine@1/issue-list",
       "loader": "issues.js",
       "refresh": { "interval_secs": 60 },
-      "columns": [
-        { "id": "number", "label": "#", "type": "number" },
-        { "id": "title", "label": "Title", "type": "text" },
-        { "id": "labels", "label": "Labels", "type": "tags" },
-        { "id": "assignees", "label": "Assignees", "type": "tags" },
-        { "id": "updated", "label": "Updated", "type": "time" },
-        { "id": "link", "label": "Link", "type": "url" }
-      ],
       "params": {
         "type": "object",
         "additionalProperties": false,
@@ -54,26 +46,20 @@
             "maxLength": 39,
             "pattern": "^(|none|@me|[A-Za-z0-9][A-Za-z0-9-]{0,38})$",
             "x-combine-setting": "github.assignee"
-          }
+          },
+          "page_size": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "github_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "github.page_size" },
+          "shared_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "paging.page_size" },
+          "jira_project": { "type": "string", "x-combine-setting": "jira.project" },
+          "jira_site": { "type": "string", "x-combine-setting": "jira.site" }
         }
       }
     },
     "pull-requests": {
       "title": "Pull requests",
-      "produces": "combine/row@1",
+      "kind": "combine@1/pr-list",
       "loader": "pull-requests.js",
       "refresh": { "interval_secs": 60 },
-      "columns": [
-        { "id": "number", "label": "#", "type": "number" },
-        { "id": "title", "label": "Title", "type": "text" },
-        { "id": "author", "label": "Author", "type": "user" },
-        { "id": "assignees", "label": "Assignees", "type": "tags" },
-        { "id": "draft", "label": "Draft", "type": "state" },
-        { "id": "review", "label": "Review", "type": "state" },
-        { "id": "checks", "label": "Checks", "type": "state" },
-        { "id": "updated", "label": "Updated", "type": "time" },
-        { "id": "link", "label": "Link", "type": "url" }
-      ],
       "params": {
         "type": "object",
         "additionalProperties": false,
@@ -93,7 +79,10 @@
             "maxLength": 39,
             "pattern": "^(|none|@me|[A-Za-z0-9][A-Za-z0-9-]{0,38})$",
             "x-combine-setting": "github.assignee"
-          }
+          },
+          "page_size": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "github_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "github.page_size" },
+          "shared_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "paging.page_size" }
         }
       }
     },

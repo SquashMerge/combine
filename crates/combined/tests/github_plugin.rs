@@ -1,305 +1,442 @@
 #![cfg(feature = "test-support")]
-//! The first-party github plugin in `plugins/github/`: the daemon's own manifest checks and its
-//! plugin store accept the shipped folder; each panel's loader, run by the real loader engine
-//! over a scripted `ctx.cli.run`, returns `combine/row@1` records the daemon's result checks
-//! accept, within the caps; gh failures become the loader contract's errors; and the allowlist
-//! entries in the plugin's README parse as host settings and match the manifest, for every
-//! repository and assignee form. Nothing here runs `gh`.
+//! The shipped GitHub plugin through the real store, loader engine and result checks.
+//! The CLI answers are scripted: nothing here runs `gh`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
 use combined::core::{
-    check_plugin, check_value, finish_run, panel_descriptor, RecordTypeRegistry, ResultOutcome,
-    RunReport, ValidResult, CELLS_MAX, RECORD_MAX_BYTES, RESULT_MAX_BYTES, TABLE_RECORDS_MAX,
-    TAGS_MAX, TAG_MAX_BYTES,
+    check_plugin, check_plugin_kinds, check_result, check_value, creation_approval,
+    finish_scheduled_run, format_rfc3339_ms, kind_descriptor, panel_descriptor, resolve,
+    resolve_panel_kinds, resolve_params, ExecutionManifest, KindIndex, LockInput, PagingMode,
+    PanelKinds, ParamLevel, ParamResolution, Problem, ProblemCode, RecordTypeRegistry, Resolved,
+    ResultOutcome, RunDescriptor, RunFailure, RunReport, SettingsInput, TrustView, ValidResult,
+    RECORD_MAX_BYTES, RESULT_MAX_BYTES,
 };
 use combined::model::{
-    check_loader_files, parse_host_settings, parse_plugin_manifest, plugin_hash, valid_plugin_path,
-    ArgWord, OutputFormat, PluginInstall, PluginManifest, RefreshPolicy, Release, Scope, Slot,
-    SpaceId, TrustFile, PLUGIN_BYTES_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
+    check_loader_files, parse_host_settings, parse_plugin_lock, parse_plugin_manifest,
+    parse_space_settings, plugin_hash, ArgWord, EntryState, Origin, OutputFormat, ParamKind,
+    PluginInstall, PluginManifest, PluginRef, RefreshPolicy, Release, Scope, Slot, SpaceId,
+    TrustFile, ValueApproval,
 };
 use combined::ports::{
-    CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, HostTrust, LoaderEngine, LoaderEvents,
-    LoaderRequest, RunErrorCode, SourceCatalog, TraceOutcome, WallClock,
+    CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, HostTrust, HostTrustSnapshot,
+    LoaderEngine, LoaderEvents, LoaderOutput, LoaderRequest, LoaderRun, PageContext, RunErrorCode,
+    SourceCatalog, TraceOutcome, WallClock,
 };
 use combined::testing::ShortTempDir;
 use serde_json::{json, Value};
 
 const NOW: u64 = 1_800_000_000_000;
-const PANELS: [&str; 3] = ["action-runs", "issues", "pull-requests"];
+const SPACE: &str = "/work/space";
+const ISSUES: List = List {
+    panel: "issues",
+    label: "github-issues",
+    kind: "combine@1/issue-list",
+    record: "combine/issue@1",
+    selection: "selected_issue",
+    item: issue,
+};
+const PRS: List = List {
+    panel: "pull-requests",
+    label: "github-prs",
+    kind: "combine@1/pr-list",
+    record: "combine/pull_request@1",
+    selection: "selected_pr",
+    item: pull,
+};
+const LISTS: [List; 2] = [ISSUES, PRS];
+const PANELS: [&str; 3] = ["action-runs", ISSUES.panel, PRS.panel];
+const REPO_PATTERN: &str = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})";
+const ASSIGNEE_PATTERN: &str = r"@me|[A-Za-z0-9][A-Za-z0-9-]{0,38}";
+const PAGE_PARAMS: [(&str, Option<&str>); 3] = [
+    ("page_size", None),
+    ("github_page_size", Some("github.page_size")),
+    ("shared_page_size", Some("paging.page_size")),
+];
+
+#[derive(Clone, Copy)]
+struct List {
+    panel: &'static str,
+    label: &'static str,
+    kind: &'static str,
+    record: &'static str,
+    selection: &'static str,
+    item: fn(u64) -> Value,
+}
 
 fn plugin_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/github")
 }
 
-/// Every file of the plugin folder by path, in byte order. The folder is flat.
-fn plugin_files() -> Vec<(String, Vec<u8>)> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(plugin_dir()).expect("plugins/github exists") {
-        let entry = entry.unwrap();
-        let kind = entry.file_type().unwrap();
-        let name = entry.file_name().into_string().expect("a UTF-8 name");
-        assert!(kind.is_file(), "{name} isn't a regular file");
-        assert!(
-            !name.starts_with('.'),
-            "{name}: the installer skips dot names"
-        );
-        files.push((name, fs::read(entry.path()).unwrap()));
-    }
-    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    files
+fn file_text(name: &str) -> String {
+    fs::read_to_string(plugin_dir().join(name)).expect("a shipped plugin file")
 }
 
-fn file_refs(files: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
-    files
-        .iter()
-        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+fn readme_settings() -> String {
+    let readme = file_text("README.md");
+    let (_, block) = readme.split_once("```json\n").unwrap();
+    let (settings, rest) = block.split_once("```").unwrap();
+    assert!(!rest.contains("```json\n"), "one pasteable allowlist");
+    settings.to_owned()
+}
+
+const CLI_BASES: [(&str, &str, &[&str]); 3] = [
+    (ISSUES.panel, ISSUES.label, &[
+        "issue", "list", "--state", "open", "--limit", "{limit}", "--json",
+        "number,title,state,labels,assignees,updatedAt,url",
+    ]),
+    (PRS.panel, PRS.label, &[
+        "pr", "list", "--state", "open", "--limit", "{limit}", "--json",
+        "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
+    ]),
+    ("action-runs", "github-runs", &[
+        "run", "list", "--limit", "50", "--json",
+        "databaseId,workflowName,headBranch,event,status,conclusion,startedAt,url",
+    ]),
+];
+const FILTERS: [(&str, &[&str]); 3] = [
+    ("", &[]),
+    ("-assigned", &["--assignee", "{assignee}"]),
+    ("-unassigned", &["--search", "no:assignee"]),
+];
+
+#[test]
+fn the_readme_defines_exactly_the_fourteen_allowlist_entries() {
+    let settings = parse_host_settings(&readme_settings()).unwrap();
+    let mut found = BTreeSet::new();
+    for (panel, base, words) in CLI_BASES {
+        let paged = panel != "action-runs";
+        let filters = if paged { &FILTERS[..] } else { &FILTERS[..1] };
+        for &(filter, suffix) in filters {
+            for with_repo in [false, true] {
+                let repo_suffix = if with_repo { "-repo" } else { "" };
+                let label = format!("{base}{filter}{repo_suffix}");
+                let entry = settings.entry(&label).unwrap();
+                found.insert(label.clone());
+                let mut argv = words.to_vec();
+                argv.extend_from_slice(suffix);
+                if with_repo {
+                    argv.extend(["--repo", "{repo}"]);
+                }
+                let template: Vec<_> = argv
+                    .iter()
+                    .map(|word| {
+                        if let Some(name) = word
+                            .strip_prefix('{')
+                            .and_then(|word| word.strip_suffix('}'))
+                        {
+                            ArgWord::Slot(name.to_owned())
+                        } else {
+                            ArgWord::Literal((*word).to_owned())
+                        }
+                    })
+                    .collect();
+                assert_eq!(entry.args, template, "{label}");
+                assert_eq!(entry.program, "/opt/homebrew/bin/gh");
+                assert_eq!(entry.output, Some(OutputFormat::Json));
+                assert_eq!(entry.timeout_ms, Some(8000));
+                assert!(entry.env.is_empty());
+                assert!(entry.mode.is_none() && entry.ttl_ms.is_none());
+                let mut slots = json!({});
+                if paged {
+                    assert_eq!(entry.slots["limit"], Slot::Integer { min: 1, max: 200 });
+                    slots["limit"] = json!(20);
+                }
+                if with_repo {
+                    let Slot::String(pattern) = &entry.slots["repo"] else {
+                        panic!("{label}: repo slot type");
+                    };
+                    assert_eq!(pattern.text(), REPO_PATTERN, "{label}");
+                    slots["repo"] = json!("Acme/Widgets");
+                }
+                if filter == "-assigned" {
+                    let Slot::String(pattern) = &entry.slots["assignee"] else {
+                        panic!("{label}: assignee slot type");
+                    };
+                    assert_eq!(pattern.text(), ASSIGNEE_PATTERN, "{label}");
+                    slots["assignee"] = json!("@me");
+                }
+                assert_eq!(entry.slots.len(), slots.as_object().unwrap().len());
+                let resolves = |slots: &Value| entry.resolve(Some(&slots.to_string()));
+                let expected = |slots: &Value| {
+                    argv.iter()
+                        .map(|&word| match word {
+                            "{limit}" => slots["limit"].to_string(),
+                            "{repo}" => slots["repo"].as_str().unwrap().to_owned(),
+                            "{assignee}" => slots["assignee"].as_str().unwrap().to_owned(),
+                            word => word.to_owned(),
+                        })
+                        .collect::<Vec<_>>()
+                };
+                if paged {
+                    for limit in [1, 200] {
+                        slots["limit"] = json!(limit);
+                        assert_eq!(resolves(&slots).unwrap(), expected(&slots), "{label}");
+                    }
+                    for bad in [json!(0), json!(201), json!(1.5), json!("20")] {
+                        slots["limit"] = bad;
+                        assert!(resolves(&slots).is_err(), "{label}: {slots}");
+                    }
+                    slots.as_object_mut().unwrap().remove("limit");
+                    assert!(resolves(&slots).is_err(), "{label}: missing limit");
+                    slots["limit"] = json!(20);
+                } else {
+                    assert_eq!(resolves(&slots).unwrap(), expected(&slots), "{label}");
+                    slots["limit"] = json!(50);
+                    assert!(resolves(&slots).is_err(), "{label}: fixed limit");
+                    slots.as_object_mut().unwrap().remove("limit");
+                }
+                if filter == "-assigned" {
+                    for name in ["", "-a", "a b", "x\n", "no:assignee"] {
+                        slots["assignee"] = json!(name);
+                        assert!(resolves(&slots).is_err(), "{label}: {name:?}");
+                    }
+                    slots["assignee"] = json!("octocat");
+                    assert_eq!(resolves(&slots).unwrap(), expected(&slots), "{label}");
+                }
+                if with_repo {
+                    slots["repo"] = json!("");
+                    assert!(resolves(&slots).is_err(), "{label}: empty repo slot");
+                }
+            }
+        }
+    }
+    assert_eq!(settings.entries().len(), 14);
+    assert_eq!(found.len(), 14);
+    assert_eq!(
+        found,
+        manifest(&plugin_files())
+            .capabilities
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    );
+}
+
+fn plugin_files() -> BTreeMap<String, Vec<u8>> {
+    fs::read_dir(plugin_dir())
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            let name = entry.file_name().into_string().unwrap();
+            assert!(!name.starts_with('.'));
+            (name, fs::read(entry.path()).unwrap())
+        })
         .collect()
 }
 
-fn file_text(name: &str) -> String {
-    fs::read_to_string(plugin_dir().join(name)).expect("a plugin file")
-}
-
-/// The manifest after the daemon's three phases of checks.
-fn manifest() -> PluginManifest {
-    let files = plugin_files();
-    let refs = file_refs(&files);
-    let bytes = refs.iter().find(|(p, _)| *p == "plugin.json").unwrap().1;
-    let manifest = parse_plugin_manifest(bytes).expect("phase 1 accepts plugin.json");
-    check_plugin(&manifest).expect("phase 2 accepts plugin.json");
-    check_loader_files(&manifest, &refs).expect("phase 3 accepts the loaders");
+fn manifest(files: &BTreeMap<String, Vec<u8>>) -> PluginManifest {
+    let refs: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let manifest = parse_plugin_manifest(&files["plugin.json"]).unwrap();
+    check_plugin(&manifest).unwrap();
+    check_loader_files(&manifest, &refs).unwrap();
+    check_plugin_kinds(&manifest, &refs).unwrap();
     manifest
 }
 
-#[test]
-fn the_daemon_accepts_the_shipped_manifest() {
+fn install() -> HostTrustSnapshot {
     let files = plugin_files();
-    assert!(files.len() <= PLUGIN_FILES_MAX);
-    let mut total = 0;
-    for (path, bytes) in &files {
-        assert!(valid_plugin_path(path), "{path}");
-        assert!(bytes.len() <= PLUGIN_FILE_MAX_BYTES, "{path}");
-        total += bytes.len();
-    }
-    assert!(total <= PLUGIN_BYTES_MAX);
-
-    let manifest = manifest();
-    assert_eq!(manifest.name, "github");
-    assert_eq!(manifest.release, Release::parse("1.1.0").unwrap());
-    assert_eq!(
-        manifest.capabilities,
-        [
-            "github-issues",
-            "github-issues-assigned",
-            "github-issues-assigned-repo",
-            "github-issues-repo",
-            "github-issues-unassigned",
-            "github-issues-unassigned-repo",
-            "github-prs",
-            "github-prs-assigned",
-            "github-prs-assigned-repo",
-            "github-prs-repo",
-            "github-prs-unassigned",
-            "github-prs-unassigned-repo",
-            "github-runs",
-            "github-runs-repo"
-        ]
-    );
-    let types: Vec<&str> = manifest.panels.keys().map(String::as_str).collect();
-    assert_eq!(types, PANELS);
-    for (name, panel) in &manifest.panels {
-        assert_eq!(panel.produces.as_deref(), Some("combine/row@1"), "{name}");
-        assert_eq!(panel.loader, format!("{name}.js"));
-        assert_eq!(
-            panel.refresh,
-            RefreshPolicy::Interval { secs: 60 },
-            "{name}"
-        );
-        assert!(panel.paging.is_none(), "{name}");
-        assert!(
-            panel.params.required.is_empty(),
-            "{name}: every parameter is optional"
-        );
-        let names: Vec<&str> = panel.params.properties.keys().map(String::as_str).collect();
-        if name == "action-runs" {
-            assert_eq!(names, ["repo"], "{name}");
-        } else {
-            assert_eq!(names, ["assignee", "repo"], "{name}");
-            check_assignee_param(name, &panel.params.properties["assignee"]);
-        }
-        let repo = &panel.params.properties["repo"];
-        assert_eq!(repo.setting.as_deref(), Some("github.repo"), "{name}");
-        assert!(repo.default.is_none(), "{name}");
-        let longest_owner = format!("{}/b", "o".repeat(39));
-        let longest_name = format!("a/{}", "n".repeat(100));
-        let longest_dotted = format!("a/.{}", "n".repeat(99));
-        let good_values = [
-            "",
-            "SquashMerge/combine",
-            "a/b",
-            "my-org/repo.name_2",
-            "github/.github",
-            "a/.b",
-            "a/..b",
-            "a/_",
-            &longest_owner,
-            &longest_name,
-            &longest_dotted,
-        ];
-        for good in good_values {
-            assert_eq!(check_value(repo, &json!(good)), Ok(()), "{name}: {good:?}");
-        }
-        // GitHub refuses `.` and `..` as names, and a name over 100 or an owner over 39
-        // characters; a space or a third segment isn't owner/name.
-        let too_long_owner = format!("{}/b", "o".repeat(40));
-        let too_long_name = format!("a/{}", "n".repeat(101));
-        let too_long_dotted = format!("a/.{}", "n".repeat(100));
-        let bad_values = [
-            "combine",
-            "-x/y",
-            "a/-b",
-            "a/b/c",
-            "owner/.",
-            "owner/..",
-            "a b/c",
-            "a/b c",
-            "a/b;rm",
-            "/a",
-            "a/",
-            &too_long_owner,
-            &too_long_name,
-            &too_long_dotted,
-        ];
-        for bad in bad_values {
-            assert!(check_value(repo, &json!(bad)).is_err(), "{name}: {bad:?}");
-        }
-        let columns = panel.columns.as_ref().unwrap().as_array().unwrap();
-        assert!(columns.len() <= CELLS_MAX);
-        assert!(
-            columns
-                .iter()
-                .any(|c| c["id"] == "link" && c["type"] == "url"),
-            "{name}: a link column"
-        );
-    }
-}
-
-/// The assignee parameter of Issues and Pull requests: empty, `@me`, `none` or a GitHub login.
-fn check_assignee_param(name: &str, assignee: &combined::model::ParamProperty) {
-    assert_eq!(
-        assignee.setting.as_deref(),
-        Some("github.assignee"),
-        "{name}"
-    );
-    assert!(assignee.default.is_none(), "{name}");
-    let longest = "a".repeat(39);
-    for good in [
-        "",
-        "@me",
-        "none",
-        "octocat",
-        "example-user",
-        "a",
-        "0",
-        "A-1",
-        "a--b",
-        "a-",
-        &longest,
-    ] {
-        assert_eq!(
-            check_value(assignee, &json!(good)),
-            Ok(()),
-            "{name}: {good:?}"
-        );
-    }
-    // A login is 1 to 39 letters, digits and hyphens, not starting with one; nothing else
-    // reaches gh's --assignee, so no flag, search qualifier, space or second login does.
-    let too_long = "a".repeat(40);
-    for bad in [
-        "-a",
-        "--help",
-        "@you",
-        "@me ",
-        " @me",
-        "a b",
-        "a,b",
-        "a_b",
-        "a.b",
-        "no:assignee",
-        "assignee:x",
-        "a\nb",
-        "a\"",
-        "dependabot[bot]",
-        "\u{00e9}",
-        &too_long,
-    ] {
-        assert!(
-            check_value(assignee, &json!(bad)).is_err(),
-            "{name}: {bad:?}"
-        );
-    }
-}
-
-#[test]
-fn the_daemon_loads_the_installed_copy_from_its_store() {
-    let files = plugin_files();
-    let hash = plugin_hash(&file_refs(&files));
+    let manifest = manifest(&files);
+    let refs: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let hash = plugin_hash(&refs);
     let config = ShortTempDir::new();
     let folder = config.path().join("plugins").join(&hash);
     fs::create_dir_all(&folder).unwrap();
-    for (path, bytes) in &files {
+    for (path, bytes) in files {
         fs::write(folder.join(path), bytes).unwrap();
     }
-    let install = PluginInstall {
+    let record = PluginInstall {
         scope: Scope::Host,
         name: "github".to_owned(),
-        release: Release::parse("1.1.0").unwrap(),
+        release: Release::parse("2.0.0").unwrap(),
         hash: hash.clone(),
         at_ms: 1,
     };
-    let trust_file = TrustFile::empty().with_install(install).unwrap();
-    fs::write(config.path().join("trust.json"), trust_file.encode()).unwrap();
-
-    let trust = FsHostTrust::unwatched_checked(
+    let file = TrustFile::empty().with_install(record).unwrap();
+    fs::write(config.path().join("trust.json"), file.encode()).unwrap();
+    let snapshot = FsHostTrust::unwatched_checked(
         config.path(),
         Arc::new(|_: &str| {}),
         combined::wiring::loader::build_view_check(),
-    );
-    let snapshot = trust.current();
-    let approved = snapshot.plugins[0]
+    )
+    .current();
+    let [installed] = snapshot.plugins.as_slice() else {
+        panic!("expected one installed plugin: {:?}", snapshot.plugins);
+    };
+    let approved = installed
         .approved
-        .clone()
-        .expect("the daemon runs the installed copy");
+        .as_ref()
+        .expect("the store accepts GitHub");
     assert_eq!(approved.hash, hash);
-    assert_eq!(approved.manifest, manifest());
-    let loaders: Vec<&str> = approved.loaders.keys().map(String::as_str).collect();
-    assert_eq!(loaders, ["action-runs.js", "issues.js", "pull-requests.js"]);
-}
-
-/// The part of a loader after the helper marker: a loader may import only `@combine/loader`, so
-/// each carries the same helpers.
-fn helpers(loader: &str) -> String {
-    let text = file_text(loader);
-    let at = text
-        .find("// --- The same helpers in every loader of this plugin")
-        .unwrap_or_else(|| panic!("{loader} has the helpers"));
-    text[at..].to_owned()
+    assert_eq!(approved.manifest, manifest);
+    snapshot
 }
 
 #[test]
-fn every_loader_carries_the_same_helpers() {
-    let issues = helpers("issues.js");
-    assert_eq!(helpers("pull-requests.js"), issues);
-    assert_eq!(helpers("action-runs.js"), issues);
+fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
+    let fixture = Fixture::new();
+    let installed = &fixture.store.plugins[0];
+    let manifest = &installed.approved.as_ref().unwrap().manifest;
+    assert_eq!(manifest.name, "github");
+    assert_eq!(manifest.release, Release::parse("2.0.0").unwrap());
+    assert!(manifest.kinds.is_empty());
+    assert_eq!(
+        manifest
+            .panels
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        PANELS
+    );
+    assert_eq!(
+        installed
+            .approved
+            .as_ref()
+            .unwrap()
+            .loaders
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["action-runs.js", "issues.js", "pull-requests.js"]
+    );
+    for panel in PANELS {
+        let (resolved, kinds) = fixture.resolve(panel).unwrap();
+        let declaration = resolved.panel_type;
+        assert_eq!(declaration.loader, format!("{panel}.js"));
+        assert_eq!(declaration.refresh, RefreshPolicy::Interval { secs: 60 });
+        assert!(declaration.params.required.is_empty());
+        assert!(declaration.paging.is_none());
+        assert!(declaration.x_axis.is_none());
+        assert!(declaration.reads.is_none());
+        assert!(kinds.reads.is_empty());
+        let params = &declaration.params.properties;
+        let repo = &params["repo"];
+        assert_eq!(repo.kind, ParamKind::String);
+        assert_eq!(repo.setting.as_deref(), Some("github.repo"));
+        assert_eq!(repo.max_length, Some(140));
+        assert!(repo.default.is_none());
+        assert_eq!(
+            repo.pattern.as_ref().unwrap().text,
+            format!("^(|{REPO_PATTERN})$")
+        );
+        assert!(check_value(repo, &json!("owner/.github")).is_ok());
+        assert!(check_value(repo, &json!("owner/..")).is_err());
+
+        if let Some(list) = LISTS.iter().find(|list| list.panel == panel) {
+            assert_eq!(declaration.kind.as_ref().unwrap().to_string(), list.kind);
+            assert!(declaration.produces.is_none());
+            assert!(declaration.columns.is_none());
+            let kind = kinds.filled.unwrap();
+            assert_eq!(kind.record_type_name(), list.record);
+            let selection = kind.selection().unwrap();
+            assert_eq!(selection.sets(), Some(list.selection));
+            assert_eq!(selection.value(), Some("/ref"));
+            let paging = kind.paging().unwrap();
+            assert_eq!(paging.mode, PagingMode::Snapshot);
+            assert_eq!(paging.key, "/ref");
+            let assignee = &params["assignee"];
+            assert_eq!(assignee.kind, ParamKind::String);
+            assert_eq!(assignee.setting.as_deref(), Some("github.assignee"));
+            assert_eq!(assignee.max_length, Some(39));
+            assert!(assignee.default.is_none());
+            assert_eq!(
+                assignee.pattern.as_ref().unwrap().text,
+                format!("^(|none|{ASSIGNEE_PATTERN})$")
+            );
+            for (name, binding) in PAGE_PARAMS {
+                let param = &params[name];
+                assert_eq!(param.kind, ParamKind::Integer);
+                assert_eq!(param.setting.as_deref(), binding);
+                assert_eq!(param.minimum.as_ref().unwrap().as_u64(), Some(1));
+                assert_eq!(param.maximum.as_ref().unwrap().as_u64(), Some(200));
+                assert!(param.default.is_none());
+            }
+            if panel == ISSUES.panel {
+                for (name, binding) in
+                    [("jira_project", "jira.project"), ("jira_site", "jira.site")]
+                {
+                    let param = &params[name];
+                    assert_eq!(param.kind, ParamKind::String);
+                    assert_eq!(param.setting.as_deref(), Some(binding));
+                    assert!(param.pattern.is_none());
+                    assert!(param.default.is_none());
+                    assert!(param.min_length.is_none() && param.max_length.is_none());
+                }
+                assert_eq!(params.len(), 7);
+            } else {
+                assert_eq!(params.len(), 5);
+            }
+        } else {
+            assert!(kinds.filled.is_none());
+            assert!(declaration.kind.is_none());
+            assert_eq!(declaration.produces.as_deref(), Some("combine/row@1"));
+            assert_eq!(params.len(), 1);
+            assert_eq!(
+                declaration.columns,
+                Some(json!([
+                    {"id":"workflow","label":"Workflow","type":"text"},
+                    {"id":"branch","label":"Branch","type":"text"},
+                    {"id":"event","label":"Event","type":"text"},
+                    {"id":"status","label":"Status","type":"state"},
+                    {"id":"started","label":"Started","type":"time"},
+                    {"id":"link","label":"Link","type":"url"}
+                ]))
+            );
+        }
+
+        let old = PluginRef::parse(&format!("github@1/{panel}")).unwrap();
+        assert_eq!(
+            resolve(&old, SPACE, &fixture.store.plugins, &LockInput::Missing)
+                .unwrap_err()
+                .1
+                .code,
+            ProblemCode::PluginWrongMajor
+        );
+        let current = PluginRef::parse(&format!("github@2/{panel}")).unwrap();
+        for (release, hash, matches) in [
+            ("1.1.0", installed.install.hash.as_str(), false),
+            ("2.0.0", &"0".repeat(64), false),
+            ("2.0.0", installed.install.hash.as_str(), true),
+        ] {
+            let pin =
+                json!({"version": 1, "plugins": {"github": {"release": release, "hash": hash}}});
+            let lock = parse_plugin_lock(pin.to_string().as_bytes()).unwrap();
+            let result = resolve(
+                &current,
+                SPACE,
+                &fixture.store.plugins,
+                &LockInput::Loaded(&lock),
+            );
+            if matches {
+                assert_eq!(result.unwrap().plugin.hash, hash);
+            } else {
+                assert_eq!(result.unwrap_err().1.code, ProblemCode::LockfileMismatch);
+            }
+        }
+    }
 }
 
-// --- Running the loaders.
+#[test]
+fn both_lists_carry_the_same_helpers() {
+    let issues = file_text("issues.js");
+    let prs = file_text("pull-requests.js");
+    let marker = "// --- The same helpers in both list loaders";
+    assert_eq!(
+        issues.split_once(marker).unwrap().1,
+        prs.split_once(marker).unwrap().1
+    );
+}
 
 struct FixedClock;
 
@@ -309,47 +446,19 @@ impl WallClock for FixedClock {
     }
 }
 
-/// A `CliSources` that records each call and answers from a script.
 #[derive(Default)]
 struct Scripted {
     calls: Mutex<Vec<CliCall>>,
-    answers: Mutex<VecDeque<CliAnswer>>,
-}
-
-impl Scripted {
-    fn answering(answer: CliAnswer) -> Arc<Scripted> {
-        Arc::new(Scripted {
-            answers: Mutex::new(VecDeque::from([answer])),
-            ..Scripted::default()
-        })
-    }
-
-    fn calls(&self) -> Vec<(String, Option<Value>)> {
-        self.calls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|call| {
-                let args = call
-                    .args
-                    .as_deref()
-                    .map(|a| serde_json::from_str(a).unwrap());
-                (call.label.clone(), args)
-            })
-            .collect()
-    }
+    answer: Mutex<Option<CliAnswer>>,
 }
 
 impl CliSources for Scripted {
     fn run(&self, call: CliCall) -> CliAnswer {
-        self.calls
+        self.calls.lock().unwrap().push(call);
+        self.answer
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(call);
-        self.answers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop_front()
+            .unwrap()
+            .take()
             .unwrap_or_else(CliAnswer::denied)
     }
 
@@ -367,60 +476,272 @@ fn gh_json(label: &str, value: &Value) -> CliAnswer {
     )
 }
 
-fn refused(label: &str, code: CliErrorCode, message: &str) -> CliAnswer {
-    CliAnswer::refused(label, code, message.to_owned())
+#[derive(Debug)]
+struct Executed {
+    run: LoaderRun,
+    report: RunReport,
+    calls: Vec<(String, Option<Value>)>,
 }
 
-/// What a scheduled run of panel type `panel` came to, with `params`, as the daemon checks it,
-/// and the calls its loader made.
-async fn run_panel(
-    panel: &str,
-    params: Value,
-    answer: CliAnswer,
-) -> (RunReport, Vec<(String, Option<Value>)>) {
-    let manifest = manifest();
-    let panel_type = &manifest.panels[panel];
-    let sources = Scripted::answering(answer);
-    let dyn_sources: Arc<dyn CliSources> = sources.clone();
-    let engine = QuickJsLoaderEngine::start_with_sources(
-        LoaderLimits::default(),
-        Arc::new(FixedClock),
-        dyn_sources,
-    );
-    let request = LoaderRequest {
-        page: None,
-        source: file_text(&panel_type.loader),
-        params: params.to_string(),
-        selection: None,
-        allowed_cli: Some(manifest.capabilities.clone()),
-        events: LoaderEvents::default(),
-        may_stream: false,
-        record_schema: None,
-    };
-    let run = engine
-        .run_in(SpaceId("/work/space".to_owned()), request)
-        .await
-        .expect("the engine answers");
-    let descriptor = panel_descriptor(&manifest.name, panel, panel_type).expect("a descriptor");
-    let registry = RecordTypeRegistry::shipped().expect("the shipped schemas load");
-    (finish_run(registry, &descriptor, &run), sources.calls())
-}
+impl Executed {
+    fn envelope(&self) -> Value {
+        let LoaderOutput::Returned(text) = &self.run.output else {
+            panic!("expected returned JSON, got {:?}", self.run.output);
+        };
+        serde_json::from_str(text).unwrap()
+    }
 
-fn valid_of(report: RunReport) -> ValidResult {
-    match report {
-        RunReport::Valid(valid) => valid,
-        RunReport::Failed(failure) => panic!("the run failed: {failure:?}"),
+    fn valid(&self) -> &ValidResult {
+        match &self.report {
+            RunReport::Valid(valid) => valid,
+            RunReport::Failed(failure) => panic!("run failed: {failure:?}"),
+        }
     }
 }
 
-/// The caps the daemon's result checks hold a table to, checked again on the records it kept.
-fn assert_within_caps(valid: &ValidResult) {
-    assert!(valid.records.len() <= TABLE_RECORDS_MAX);
-    let total: usize = valid.records.iter().map(|r| r.to_string().len()).sum();
-    assert!(total < RESULT_MAX_BYTES, "{total} bytes");
-    for record in &valid.records {
-        let bytes = record.to_string().len();
-        assert!(bytes <= RECORD_MAX_BYTES, "{bytes} bytes: {record}");
+struct Fixture {
+    store: HostTrustSnapshot,
+    kinds: KindIndex,
+    sources: Arc<Scripted>,
+    engine: QuickJsLoaderEngine,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let store = install();
+        let sources = Arc::new(Scripted::default());
+        let engine = QuickJsLoaderEngine::start_with_sources(
+            LoaderLimits::default(),
+            Arc::new(FixedClock),
+            sources.clone(),
+        );
+        Self {
+            store,
+            kinds: KindIndex::new(),
+            sources,
+            engine,
+        }
+    }
+
+    fn resolve(&self, panel: &str) -> Result<(Resolved<'_>, PanelKinds), Problem> {
+        let reference = PluginRef::parse(&format!("github@2/{panel}")).unwrap();
+        let plugins = &self.store.plugins;
+        let lock = LockInput::Missing;
+        let resolved = resolve(&reference, SPACE, plugins, &lock).map_err(|problem| problem.1)?;
+        let kinds = resolve_panel_kinds(&resolved, SPACE, plugins, &lock, &self.kinds)?;
+        Ok((resolved, kinds))
+    }
+
+    /// The normal installed panel route. An input problem stops the run before engine dispatch.
+    async fn run_resolved_panel(
+        &self,
+        panel: &str,
+        params: Value,
+        settings: Option<&str>,
+        cursor: Option<&str>,
+        answer: CliAnswer,
+    ) -> Result<Executed, Problem> {
+        let (resolved, kinds) = self.resolve(panel)?;
+        let params = resolved_params(&resolved, params, settings)?.json;
+        Ok(self
+            .execute(&resolved, &kinds, params, cursor, answer)
+            .await)
+    }
+
+    /// The same installed code and descriptor, without the normal parameter resolver.
+    async fn run_raw_loader(
+        &self,
+        panel: &str,
+        params: Value,
+        cursor: Option<&str>,
+        answer: CliAnswer,
+    ) -> Executed {
+        let (resolved, kinds) = self.resolve(panel).unwrap();
+        self.execute(&resolved, &kinds, params.to_string(), cursor, answer)
+            .await
+    }
+
+    async fn execute(
+        &self,
+        resolved: &Resolved<'_>,
+        kinds: &PanelKinds,
+        params: String,
+        cursor: Option<&str>,
+        answer: CliAnswer,
+    ) -> Executed {
+        let plugin = &resolved.plugin;
+        let panel = resolved.panel_type;
+        let kind = kinds.filled.as_deref();
+        let descriptor = if let Some(kind) = kind {
+            kind_descriptor(&plugin.manifest.name, kind)
+        } else {
+            RunDescriptor::Registry(
+                panel_descriptor(&plugin.manifest.name, &resolved.panel_type_name, panel).unwrap(),
+            )
+        };
+        let page = kind.and_then(|kind| kind.paging()).map(|_| PageContext {
+            cursor: cursor.map(str::to_owned),
+        });
+        assert!(page.is_some() || cursor.is_none());
+        *self.sources.answer.lock().unwrap() = Some(answer);
+        let run = self
+            .engine
+            .run_in(
+                SpaceId(SPACE.to_owned()),
+                LoaderRequest {
+                    page,
+                    source: plugin.loaders[&panel.loader].to_string(),
+                    params,
+                    selection: None,
+                    allowed_cli: Some(plugin.manifest.capabilities.clone()),
+                    events: LoaderEvents::default(),
+                    may_stream: false,
+                    record_schema: kind.map(|kind| kind.record_schema()),
+                },
+            )
+            .await
+            .unwrap();
+        let registry = RecordTypeRegistry::shipped().unwrap();
+        let report = finish_scheduled_run(registry, &descriptor, kind, &run);
+        let calls = std::mem::take(&mut *self.sources.calls.lock().unwrap())
+            .into_iter()
+            .map(|call| {
+                let slots = call.args.map(|args| serde_json::from_str(&args).unwrap());
+                (call.label, slots)
+            })
+            .collect();
+        Executed { run, report, calls }
+    }
+
+    async fn first(&self, list: List, items: Value) -> Executed {
+        self.run_resolved_panel(
+            list.panel,
+            json!({}),
+            None,
+            None,
+            gh_json(list.label, &items),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+fn resolved_params(
+    resolved: &Resolved<'_>,
+    params: Value,
+    settings: Option<&str>,
+) -> Result<ParamResolution, Problem> {
+    let panel_params = serde_json::from_value(params).unwrap();
+    let settings = settings.map(|text| parse_space_settings(text.as_bytes()));
+    let input = match &settings {
+        None => SettingsInput::Missing,
+        Some(Ok(settings)) => SettingsInput::Loaded(settings),
+        Some(Err(reason)) => SettingsInput::Unusable(reason),
+    };
+    resolve_params(&resolved.panel_type.params, &panel_params, input)
+}
+
+fn space_settings(values: Value) -> String {
+    json!({"version": 1, "settings": values}).to_string()
+}
+
+#[test]
+fn picker_approval_requires_every_read_setting_even_if_it_does_not_affect_the_result() {
+    let fixture = Fixture::new();
+    let installed = &fixture.store.plugins[0];
+    let overlay = BTreeMap::new();
+    let settings = json!({
+        "github.repo": "acme/other",
+        "github.assignee": "@me",
+        "github.page_size": 45,
+        "paging.page_size": 75,
+        "jira.project": "not a project",
+        "jira.site": "Jira.Example.test"
+    });
+    let explicit = json!({"repo": "acme/widgets", "page_size": 10});
+    for panel in PANELS {
+        let (resolved, kinds) = fixture.resolve(panel).unwrap();
+        let execution = |params, settings: Option<&str>| {
+            let params = resolved_params(&resolved, params, settings).unwrap();
+            ExecutionManifest::from_resolution(SPACE, &resolved, &params, &kinds)
+        };
+        let new_approval = |manifest: &ExecutionManifest, file: &TrustFile| {
+            creation_approval(
+                manifest,
+                panel,
+                &installed.install.hash,
+                Origin::User,
+                NOW,
+                &TrustView {
+                    file,
+                    overlay: &overlay,
+                },
+            )
+        };
+        let bare = execution(json!({}), None);
+        assert_eq!(bare.plugin_hash, installed.install.hash);
+        assert!(bare.settings.is_empty());
+        let approval = new_approval(&bare, &fixture.store.file).unwrap();
+        assert_eq!(approval.hash, bare.manifest_hash());
+        assert_eq!(approval.origin, Origin::User);
+        let already = fixture.store.file.with_approval(approval);
+        assert!(new_approval(&bare, &already).is_none());
+
+        let text = space_settings(settings.clone());
+        let params = if panel == "action-runs" {
+            json!({"repo": "acme/widgets"})
+        } else {
+            explicit.clone()
+        };
+        let configured = execution(params, Some(&text));
+        assert_ne!(configured.manifest_hash(), bare.manifest_hash());
+        let expected = match panel {
+            "issues" => json!({
+                "github.assignee": "@me", "github.page_size": 45, "paging.page_size": 75,
+                "jira.project": "not a project", "jira.site": "Jira.Example.test"
+            }),
+            "pull-requests" => json!({
+                "github.assignee": "@me", "github.page_size": 45, "paging.page_size": 75
+            }),
+            _ => json!({}),
+        };
+        assert_eq!(json!(configured.settings), expected);
+        let approve_except = |except: Option<&str>| {
+            configured
+                .settings
+                .iter()
+                .fold(already.clone(), |file, (key, value)| {
+                    if Some(key.as_str()) == except {
+                        file
+                    } else {
+                        file.with_value(ValueApproval {
+                            space: SPACE.to_owned(),
+                            key: key.clone(),
+                            value: value.clone(),
+                            at_ms: NOW,
+                        })
+                    }
+                })
+        };
+        for key in configured.settings.keys() {
+            let without = approve_except(Some(key));
+            let view = TrustView {
+                file: &without,
+                overlay: &overlay,
+            };
+            assert_eq!(
+                view.unapproved_settings(&configured),
+                std::slice::from_ref(key)
+            );
+            assert!(
+                new_approval(&configured, &without).is_none(),
+                "{panel}: {key}"
+            );
+        }
+        let approved_values = approve_except(None);
+        let approval = new_approval(&configured, &approved_values).unwrap();
+        assert_eq!(approval.hash, configured.manifest_hash());
+        assert_eq!(approval.settings, configured.settings);
     }
 }
 
@@ -428,252 +749,424 @@ fn issue(number: u64) -> Value {
     json!({
         "number": number,
         "title": format!("Issue {number}"),
-        "labels": [{"id": "LA_1", "name": "bug", "description": "", "color": "d73a4a"},
-                   {"id": "LA_2", "name": "help wanted", "description": "", "color": "008672"}],
-        "assignees": [{"id": "U_1", "login": "octocat", "name": "The Octocat"}],
+        "state": "OPEN",
+        "labels": [{"name": "bug"}, {"name": "help wanted"}],
+        "assignees": [{"login": "octocat"}],
         "updatedAt": "2026-12-01T10:00:00Z",
         "url": format!("https://github.com/acme/widgets/issues/{number}"),
     })
 }
 
-fn pull(number: u64, draft: bool, review: &str, rollup: Value) -> Value {
+fn pull(number: u64) -> Value {
     json!({
         "number": number,
         "title": format!("Pull {number}"),
-        "author": {"id": "U_1", "is_bot": false, "login": "octocat", "name": "The Octocat"},
-        "assignees": [{"id": "U_2", "login": "hubot", "name": "Hubot"},
-                      {"id": "U_1", "login": "octocat", "name": "The Octocat"}],
-        "isDraft": draft,
-        "reviewDecision": review,
-        "statusCheckRollup": rollup,
+        "state": "OPEN",
+        "author": {"login": "octocat"},
+        "assignees": [{"login": "hubot"}, {"login": "octocat"}],
+        "isDraft": false,
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [],
+        "headRefName": "feature/topic",
+        "baseRefName": "main",
         "updatedAt": "2026-12-01T11:00:00Z",
         "url": format!("https://github.com/acme/widgets/pull/{number}"),
     })
 }
 
-fn check_run(status: &str, conclusion: &str) -> Value {
-    json!({"__typename": "CheckRun", "name": "verify", "workflowName": "verify",
-           "status": status, "conclusion": conclusion,
-           "startedAt": "2026-12-01T11:00:00Z", "completedAt": "0001-01-01T00:00:00Z",
-           "detailsUrl": "https://github.com/acme/widgets/actions/runs/1/job/2"})
+fn items(list: List, count: u64) -> Value {
+    Value::Array((1..=count).map(list.item).collect())
 }
 
-fn status_context(state: &str) -> Value {
-    json!({"__typename": "StatusContext", "context": "ci/legacy", "state": state,
-           "startedAt": "2026-12-01T11:00:00Z", "targetUrl": "https://ci.example.com/1"})
+#[tokio::test]
+async fn a_full_default_issue_snapshot_offers_the_next_limit() {
+    let fixture = Fixture::new();
+    let result = fixture.first(ISSUES, items(ISSUES, 20)).await;
+    assert_eq!(
+        result.calls,
+        [(ISSUES.label.to_owned(), Some(json!({"limit": 20})))]
+    );
+    assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+    assert_eq!(result.valid().records.len(), 20);
+    assert_eq!(
+        result.envelope()["page"],
+        json!({"next_cursor": "40", "truncated": false})
+    );
+}
+
+fn assert_page(result: &Executed, list: List, next: Option<&str>, truncated: bool) {
+    let expected = json!({"next_cursor": next, "truncated": truncated});
+    let envelope = result.envelope();
+    assert_eq!(envelope["type"], list.record);
+    assert_eq!(envelope["page"], expected);
+    assert_eq!(result.valid().page.as_ref(), Some(&expected));
+}
+
+fn assert_call(result: &Executed, label: &str, slots: Option<Value>) {
+    assert_eq!(result.calls, [(label.to_owned(), slots)]);
+}
+
+fn assert_no_dispatch(fixture: &Fixture) {
+    assert!(fixture.sources.calls.lock().unwrap().is_empty());
+    assert!(fixture.sources.answer.lock().unwrap().is_none());
+}
+
+fn assert_failure(result: &Executed, code: RunErrorCode) -> &RunFailure {
+    let RunReport::Failed(failure) = &result.report else {
+        panic!("expected {code:?}, got {:?}", result.report);
+    };
+    assert_eq!(failure.code, code, "{failure:?}");
+    failure
+}
+
+fn assert_list_error(result: &Executed, list: List, label: &str, code: &str) -> String {
+    assert_page(result, list, None, false);
+    let envelope = result.envelope();
+    let message = envelope["errors"][0]["message"].as_str().unwrap();
+    assert_eq!(
+        envelope,
+        json!({
+            "type": list.record,
+            "records": [],
+            "page": {"next_cursor": null, "truncated": false},
+            "errors": [{"source": label, "code": code, "message": message}]
+        })
+    );
+    let valid = result.valid();
+    assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
+    assert!(valid.records.is_empty());
+    assert_eq!(
+        valid.errors,
+        envelope["errors"].as_array().unwrap().as_slice()
+    );
+    message.to_owned()
+}
+
+#[tokio::test]
+async fn the_installed_loaders_route_every_allowlist_form() {
+    let fixture = Fixture::new();
+    let allowlist = parse_host_settings(&readme_settings()).unwrap();
+    let mut seen = BTreeSet::new();
+    for (panel, base, words) in CLI_BASES {
+        let paged = panel != "action-runs";
+        let assignees = ["", "@me", "octocat", "none"];
+        for &assignee in if paged {
+            &assignees[..]
+        } else {
+            &assignees[..1]
+        } {
+            let filter = match assignee {
+                "" => "",
+                "none" => "-unassigned",
+                _ => "-assigned",
+            };
+            for repo in ["", "Acme/Widgets"] {
+                // An explicit empty parameter must win over the corresponding space setting.
+                let mut settings =
+                    json!({"github.repo": if repo.is_empty() { "acme/other" } else { repo }});
+                let mut params = json!({});
+                if repo.is_empty() {
+                    params["repo"] = json!("");
+                }
+                if paged {
+                    settings["github.assignee"] =
+                        json!(if assignee.is_empty() { "@me" } else { assignee });
+                    if assignee.is_empty() {
+                        params["assignee"] = json!("");
+                    }
+                }
+                let label = format!(
+                    "{base}{filter}{}",
+                    if repo.is_empty() { "" } else { "-repo" }
+                );
+                let result = fixture
+                    .run_resolved_panel(
+                        panel,
+                        params,
+                        Some(&space_settings(settings)),
+                        None,
+                        gh_json(&label, &json!([])),
+                    )
+                    .await
+                    .unwrap();
+                let mut expected_argv: Vec<_> = words
+                    .iter()
+                    .map(|&word| if word == "{limit}" { "20" } else { word })
+                    .collect();
+                let mut slots = json!({});
+                if paged {
+                    slots["limit"] = json!(20);
+                }
+                match filter {
+                    "-assigned" => {
+                        expected_argv.extend(["--assignee", assignee]);
+                        slots["assignee"] = json!(assignee);
+                    }
+                    "-unassigned" => expected_argv.extend(["--search", "no:assignee"]),
+                    _ => {}
+                }
+                if !repo.is_empty() {
+                    expected_argv.extend(["--repo", repo]);
+                    slots["repo"] = json!(repo);
+                }
+                let slots = (slots != json!({})).then_some(slots);
+                assert_call(&result, &label, slots);
+                assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+                let (called_label, called_slots) = &result.calls[0];
+                let args = called_slots.as_ref().map(Value::to_string);
+                let argv = allowlist
+                    .entry(called_label)
+                    .unwrap()
+                    .resolve(args.as_deref())
+                    .unwrap();
+                assert_eq!(argv, expected_argv, "{label}");
+                seen.insert(label);
+            }
+        }
+    }
+    assert_eq!(seen.len(), 14);
+}
+
+#[tokio::test]
+async fn both_lists_resolve_page_size_in_all_four_precedence_tiers() {
+    let fixture = Fixture::new();
+    let cases = [
+        (json!({}), json!({}), 20),
+        (json!({}), json!({"paging.page_size": 31}), 31),
+        (json!({}), json!({"github.page_size": 42}), 42),
+        (json!({"page_size": 53}), json!({}), 53),
+        (
+            json!({}),
+            json!({"github.page_size": 42, "paging.page_size": 31}),
+            42,
+        ),
+        (
+            json!({"page_size": 53}),
+            json!({"paging.page_size": 31}),
+            53,
+        ),
+        (
+            json!({"page_size": 53}),
+            json!({"github.page_size": 42}),
+            53,
+        ),
+        (
+            json!({"page_size": 53}),
+            json!({"github.page_size": 42, "paging.page_size": 31}),
+            53,
+        ),
+        (json!({"page_size": 1}), json!({}), 1),
+        (json!({}), json!({"paging.page_size": 200}), 200),
+        // Explicit bound parameters bypass their own (otherwise invalid) setting values.
+        (
+            json!({"github_page_size": 11, "shared_page_size": 12}),
+            json!({"github.page_size": "bad", "paging.page_size": false}),
+            11,
+        ),
+    ];
+    for list in LISTS {
+        for (params, settings, limit) in &cases {
+            let result = fixture
+                .run_resolved_panel(
+                    list.panel,
+                    params.clone(),
+                    Some(&space_settings(settings.clone())),
+                    None,
+                    gh_json(list.label, &json!([])),
+                )
+                .await
+                .unwrap();
+            assert_call(&result, list.label, Some(json!({"limit": limit})));
+            assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+            assert!(result.valid().records.is_empty());
+            assert_page(&result, list, None, false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_page_sizes_including_losing_bindings_stop_dispatch() {
+    let fixture = Fixture::new();
+    for list in LISTS {
+        for bad in [json!(0), json!(201), json!(1.5), json!("20"), json!(false)] {
+            for (parameter, key) in PAGE_PARAMS {
+                let (params, settings, from) = match key {
+                    None => (json!({"page_size": bad}), None, ParamLevel::Panel),
+                    Some(key) => (
+                        json!({"page_size": 17}),
+                        Some(space_settings(json!({key: bad}))),
+                        ParamLevel::Setting,
+                    ),
+                };
+                let problem = fixture
+                    .run_resolved_panel(
+                        list.panel,
+                        params,
+                        settings.as_deref(),
+                        None,
+                        CliAnswer::denied(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(problem.code, ProblemCode::InvalidParams);
+                assert_eq!(problem.param.as_deref(), Some(parameter));
+                assert_eq!(problem.setting.as_deref(), key);
+                assert_eq!(problem.level, Some(from));
+                assert_no_dispatch(&fixture);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn both_lists_grow_ordered_replacement_snapshots_until_the_cap() {
+    let fixture = Fixture::new();
+    for list in LISTS {
+        let default: Vec<_> = (1..=10).map(|step| step * 20).collect();
+        for (params, limits, short_last) in [
+            (json!({}), default.as_slice(), false),
+            (json!({"page_size": 75}), &[75, 150, 200][..], false),
+            (json!({"page_size": 75}), &[75, 150, 200][..], true),
+            (json!({"page_size": 200}), &[200][..], false),
+            (json!({"page_size": 1}), &[1, 2][..], true),
+        ] {
+            let mut offered = None;
+            for (index, &limit) in limits.iter().enumerate() {
+                let next = limits.get(index + 1).map(u64::to_string);
+                let count = if next.is_none() && short_last {
+                    limit - 1
+                } else {
+                    limit
+                };
+                let mut response = items(list, count);
+                // Keep provider order even when it's not sorted by the Ref id.
+                response.as_array_mut().unwrap().reverse();
+                let result = fixture
+                    .run_resolved_panel(
+                        list.panel,
+                        params.clone(),
+                        None,
+                        offered.as_deref(),
+                        gh_json(list.label, &response),
+                    )
+                    .await
+                    .unwrap();
+                assert_call(&result, list.label, Some(json!({"limit": limit})));
+                assert_page(&result, list, next.as_deref(), count == 200);
+                assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+                let ids: Vec<_> = result
+                    .valid()
+                    .records
+                    .iter()
+                    .map(|r| r["ref"]["id"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    ids,
+                    (1..=count)
+                        .rev()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                );
+                assert!(result
+                    .valid()
+                    .records
+                    .iter()
+                    .all(|record| record.to_string().len() <= RECORD_MAX_BYTES));
+                let LoaderOutput::Returned(text) = &result.run.output else {
+                    unreachable!()
+                };
+                assert!(text.len() <= RESULT_MAX_BYTES);
+                offered = result.envelope()["page"]["next_cursor"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_raw_page_sizes_and_cursors_fail_before_calling_gh() {
+    let fixture = Fixture::new();
+    for list in LISTS {
+        for parameter in PAGE_PARAMS.map(|(name, _)| name) {
+            let result = fixture
+                .run_raw_loader(
+                    list.panel,
+                    json!({parameter: "20"}),
+                    None,
+                    CliAnswer::denied(),
+                )
+                .await;
+            assert_list_error(&result, list, list.label, "source_failed");
+            assert!(result.calls.is_empty());
+        }
+        for cursor in ["", "020", "40.0", "30", "20", "201", " 40", "40\n", "2e2"] {
+            let result = fixture
+                .run_raw_loader(list.panel, json!({}), Some(cursor), CliAnswer::denied())
+                .await;
+            assert_list_error(&result, list, list.label, "source_failed");
+            assert!(result.calls.is_empty(), "{cursor:?}");
+        }
+        let first = fixture
+            .run_raw_loader(
+                list.panel,
+                json!({}),
+                None,
+                gh_json(list.label, &items(list, 20)),
+            )
+            .await;
+        assert_call(&first, list.label, Some(json!({"limit": 20})));
+        assert_page(&first, list, Some("40"), false);
+    }
 }
 
 fn workflow_run(id: u64, status: &str, conclusion: &str, started: &str) -> Value {
     json!({
-        "databaseId": id,
-        "workflowName": "verify",
-        "headBranch": "main",
-        "event": "push",
-        "status": status,
-        "conclusion": conclusion,
-        "startedAt": started,
+        "databaseId": id, "workflowName": "verify", "headBranch": "main", "event": "push",
+        "status": status, "conclusion": conclusion, "startedAt": started,
         "url": format!("https://github.com/acme/widgets/actions/runs/{id}"),
     })
 }
 
 #[tokio::test]
-async fn the_issues_loader_makes_rows_from_gh_issue_list() {
-    let gh = json!([issue(7), {
-        "number": 8, "title": "No labels", "labels": [], "assignees": [],
-        "updatedAt": "2026-12-02T09:30:00Z", "url": "https://github.com/acme/widgets/issues/8"
-    }]);
-    let (report, calls) = run_panel("issues", json!({}), gh_json("github-issues", &gh)).await;
-    assert_eq!(calls, [("github-issues".to_owned(), None)]);
-    let valid = valid_of(report);
-    assert_eq!(valid.outcome(), ResultOutcome::Complete);
-    assert_eq!(
-        valid.records,
-        [
-            json!({"key": "issue-7", "url": "https://github.com/acme/widgets/issues/7", "cells": {
-                "number": 7, "title": "Issue 7", "labels": ["bug", "help wanted"],
-                "assignees": ["octocat"], "updated": "2026-12-01T10:00:00Z",
-                "link": "https://github.com/acme/widgets/issues/7"}}),
-            json!({"key": "issue-8", "url": "https://github.com/acme/widgets/issues/8", "cells": {
-                "number": 8, "title": "No labels", "labels": [], "assignees": [],
-                "updated": "2026-12-02T09:30:00Z",
-                "link": "https://github.com/acme/widgets/issues/8"}}),
-        ]
-    );
-    assert_eq!(
-        valid.as_of, "2027-01-15T07:59:59.000Z",
-        "the fetch time of gh's output"
-    );
-}
-
-#[tokio::test]
-async fn the_pull_requests_loader_makes_rows_from_gh_pr_list() {
-    let gh = json!([
-        pull(1, true, "", json!([])),
-        pull(
-            2,
-            false,
-            "APPROVED",
-            json!([check_run("COMPLETED", "SUCCESS"), status_context("SUCCESS")])
-        ),
-        pull(
-            3,
-            false,
-            "CHANGES_REQUESTED",
-            json!([
-                check_run("COMPLETED", "SUCCESS"),
-                check_run("COMPLETED", "FAILURE")
-            ])
-        ),
-        pull(
-            4,
-            false,
-            "REVIEW_REQUIRED",
-            json!([
-                check_run("IN_PROGRESS", ""),
-                check_run("COMPLETED", "SKIPPED")
-            ])
-        ),
-        pull(5, false, "", json!([status_context("PENDING")])),
-        pull(
-            6,
-            false,
-            "",
-            json!([check_run("QUEUED", ""), status_context("ERROR")])
-        ),
-        pull(7, false, "", json!([check_run("COMPLETED", "CANCELLED")])),
-        pull(8, false, "", json!([check_run("COMPLETED", "NEUTRAL")])),
-    ]);
-    let (report, calls) = run_panel("pull-requests", json!({}), gh_json("github-prs", &gh)).await;
-    assert_eq!(calls, [("github-prs".to_owned(), None)]);
-    let valid = valid_of(report);
-    assert_eq!(valid.outcome(), ResultOutcome::Complete);
-    assert_eq!(
-        valid.records[1],
-        json!({"key": "pr-2", "url": "https://github.com/acme/widgets/pull/2", "cells": {
-            "number": 2, "title": "Pull 2", "author": "octocat",
-            "assignees": ["hubot", "octocat"], "draft": "Ready",
-            "review": "Approved", "checks": "Passing", "updated": "2026-12-01T11:00:00Z",
-            "link": "https://github.com/acme/widgets/pull/2"}})
-    );
-    let column = |id: &str| -> Vec<&str> {
-        valid
-            .records
-            .iter()
-            .map(|r| r["cells"][id].as_str().unwrap())
-            .collect()
-    };
-    assert_eq!(
-        column("draft"),
-        ["Draft", "Ready", "Ready", "Ready", "Ready", "Ready", "Ready", "Ready"]
-    );
-    assert_eq!(
-        column("review"),
-        [
-            "None",
-            "Approved",
-            "Changes requested",
-            "Review required",
-            "None",
-            "None",
-            "None",
-            "None"
-        ]
-    );
-    assert_eq!(
-        column("checks"),
-        ["None", "Passing", "Failing", "Pending", "Pending", "Failing", "Failing", "Passing"]
-    );
-}
-
-/// The Checks word for one pull request's rollup, classified as `gh pr checks` does.
-#[tokio::test]
-async fn the_checks_rollup_passes_only_known_passing_states() {
-    let missing_conclusion = json!({"__typename": "CheckRun", "name": "x", "status": "COMPLETED"});
-    let no_state = json!({"__typename": "StatusContext", "context": "ci"});
-    let cases = [
-        (json!([]), "None"),
-        (json!(null), "None"),
-        (
-            json!([
-                check_run("COMPLETED", "SUCCESS"),
-                check_run("COMPLETED", "NEUTRAL"),
-                check_run("COMPLETED", "SKIPPED"),
-                status_context("SUCCESS")
-            ]),
-            "Passing",
-        ),
-        (json!([check_run("COMPLETED", "STALE")]), "Pending"),
-        (json!([check_run("COMPLETED", "SOMETHING_NEW")]), "Pending"),
-        (json!([check_run("COMPLETED", "")]), "Pending"),
-        (json!([missing_conclusion]), "Pending"),
-        (json!([no_state]), "Pending"),
-        (json!([status_context("EXPECTED")]), "Pending"),
-        (json!([check_run("WAITING", "")]), "Pending"),
-        (
-            json!([
-                check_run("COMPLETED", "SUCCESS"),
-                check_run("COMPLETED", "STALE")
-            ]),
-            "Pending",
-        ),
-        (
-            json!([
-                check_run("COMPLETED", "STALE"),
-                check_run("COMPLETED", "FAILURE")
-            ]),
-            "Failing",
-        ),
-        (json!([check_run("COMPLETED", "TIMED_OUT")]), "Failing"),
-        (
-            json!([check_run("COMPLETED", "ACTION_REQUIRED")]),
-            "Failing",
-        ),
-        (
-            json!([check_run("COMPLETED", "STARTUP_FAILURE")]),
-            "Failing",
-        ),
-        (json!([status_context("FAILURE")]), "Failing"),
-        (json!([null, check_run("COMPLETED", "SUCCESS")]), "Passing"),
-    ];
-    let prs: Vec<Value> = cases
-        .iter()
-        .enumerate()
-        .map(|(n, (rollup, _))| pull(n as u64 + 1, false, "", rollup.clone()))
-        .collect();
-    let (report, _) = run_panel(
-        "pull-requests",
-        json!({}),
-        gh_json("github-prs", &json!(prs)),
-    )
-    .await;
-    let valid = valid_of(report);
-    for ((rollup, word), record) in cases.iter().zip(&valid.records) {
-        assert_eq!(record["cells"]["checks"], *word, "{rollup}");
-    }
-    assert_eq!(valid.records.len(), cases.len());
-}
-
-#[tokio::test]
-async fn the_action_runs_loader_makes_rows_from_gh_run_list() {
-    let gh = json!([
+async fn action_runs_keeps_unpaged_rows_and_ignores_unbound_settings() {
+    let fixture = Fixture::new();
+    let response = json!([
         workflow_run(46_973_508_158, "queued", "", "0001-01-01T00:00:00Z"),
         workflow_run(2, "in_progress", "", "2026-12-01T12:00:00Z"),
         workflow_run(3, "completed", "success", "2026-12-01T11:00:00Z"),
         workflow_run(4, "completed", "timed_out", "2026-12-01T10:00:00Z"),
     ]);
-    let (report, calls) = run_panel("action-runs", json!({}), gh_json("github-runs", &gh)).await;
-    assert_eq!(calls, [("github-runs".to_owned(), None)]);
-    let valid = valid_of(report);
+    let settings = space_settings(json!({
+        "github.assignee": true, "paging.page_size": "invalid", "github.page_size": 0,
+        "jira.project": 23, "jira.site": false,
+    }));
+    let result = fixture
+        .run_resolved_panel(
+            "action-runs",
+            json!({}),
+            Some(&settings),
+            None,
+            gh_json("github-runs", &response),
+        )
+        .await
+        .unwrap();
+    assert_call(&result, "github-runs", None);
+    let valid = result.valid();
     assert_eq!(valid.outcome(), ResultOutcome::Complete);
+    assert_eq!(valid.as_of, format_rfc3339_ms(NOW - 1_000));
+    assert_eq!(valid.page, None);
+    assert!(result.envelope().is_array());
     assert_eq!(
         valid.records[0],
-        json!({"key": "run-46973508158",
-            "url": "https://github.com/acme/widgets/actions/runs/46973508158", "cells": {
-            "workflow": "verify", "branch": "main", "event": "push", "status": "Queued",
-            "started": null,
-            "link": "https://github.com/acme/widgets/actions/runs/46973508158"}})
+        json!({
+            "key": "run-46973508158",
+            "url": "https://github.com/acme/widgets/actions/runs/46973508158",
+            "cells": {"workflow": "verify", "branch": "main", "event": "push", "status": "Queued",
+                      "started": null, "link": "https://github.com/acme/widgets/actions/runs/46973508158"}
+        })
     );
-    let statuses: Vec<&str> = valid
+    let statuses: Vec<_> = valid
         .records
         .iter()
         .map(|r| r["cells"]["status"].as_str().unwrap())
@@ -683,615 +1176,1149 @@ async fn the_action_runs_loader_makes_rows_from_gh_run_list() {
 }
 
 #[tokio::test]
-async fn an_empty_list_is_a_complete_result_with_no_rows() {
-    for (panel, label) in [
-        ("issues", "github-issues"),
-        ("pull-requests", "github-prs"),
-        ("action-runs", "github-runs"),
-    ] {
-        let (report, _) = run_panel(panel, json!({}), gh_json(label, &json!([]))).await;
-        let valid = valid_of(report);
-        assert_eq!(valid.outcome(), ResultOutcome::Complete, "{panel}");
-        assert!(
-            valid.records.is_empty() && valid.errors.is_empty(),
-            "{panel}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_repo_uses_the_repo_entry_and_an_empty_one_the_space_folder() {
-    for (panel, label) in [
-        ("issues", "github-issues"),
-        ("pull-requests", "github-prs"),
-        ("action-runs", "github-runs"),
-    ] {
-        let repo_label = format!("{label}-repo");
-        let (report, calls) = run_panel(
-            panel,
-            json!({"repo": "acme/widgets"}),
-            gh_json(&repo_label, &json!([])),
+async fn fifty_large_action_runs_still_fit_the_row_and_result_caps() {
+    let fixture = Fixture::new();
+    let long = "🐛é\"\\\u{1}".repeat(300);
+    let runs: Vec<_> = (1..=50)
+        .map(|n| {
+            let mut run = workflow_run(n, "completed", "success", "2026-12-01T10:00:00Z");
+            run["workflowName"] = json!(long);
+            run["headBranch"] = json!("b".repeat(300));
+            run
+        })
+        .collect();
+    let result = fixture
+        .run_resolved_panel(
+            "action-runs",
+            json!({}),
+            None,
+            None,
+            gh_json("github-runs", &json!(runs)),
         )
-        .await;
-        assert!(matches!(report, RunReport::Valid(_)), "{panel}");
-        assert_eq!(
-            calls,
-            [(repo_label, Some(json!({"repo": "acme/widgets"})))],
-            "{panel}"
-        );
-        let (_, calls) = run_panel(panel, json!({"repo": ""}), gh_json(label, &json!([]))).await;
-        assert_eq!(calls, [(label.to_owned(), None)], "{panel}");
+        .await
+        .unwrap();
+    let valid = result.valid();
+    assert_eq!(valid.outcome(), ResultOutcome::Complete);
+    assert_eq!(valid.records.len(), 50);
+    assert!(valid.page.is_none());
+    let LoaderOutput::Returned(text) = &result.run.output else {
+        unreachable!()
+    };
+    assert!(text.len() <= RESULT_MAX_BYTES);
+    for record in &valid.records {
+        assert!(record.to_string().len() <= RECORD_MAX_BYTES);
+        assert_cut(&long, record["cells"]["workflow"].as_str().unwrap(), 1024);
     }
 }
 
-/// Each assignee form, with and without a repository: the entry the loader calls and its slots.
-#[tokio::test]
-async fn an_assignee_picks_the_assigned_or_unassigned_entry() {
-    for (panel, base) in [("issues", "github-issues"), ("pull-requests", "github-prs")] {
-        let cases = [
-            (json!({}), base.to_owned(), None),
-            (json!({"assignee": ""}), base.to_owned(), None),
-            (
-                json!({"assignee": "@me"}),
-                format!("{base}-assigned"),
-                Some(json!({"assignee": "@me"})),
-            ),
-            (
-                json!({"assignee": "octocat"}),
-                format!("{base}-assigned"),
-                Some(json!({"assignee": "octocat"})),
-            ),
-            (
-                json!({"assignee": "none"}),
-                format!("{base}-unassigned"),
-                None,
-            ),
-            (
-                json!({"assignee": "", "repo": "acme/widgets"}),
-                format!("{base}-repo"),
-                Some(json!({"repo": "acme/widgets"})),
-            ),
-            (
-                json!({"assignee": "@me", "repo": "acme/widgets"}),
-                format!("{base}-assigned-repo"),
-                Some(json!({"assignee": "@me", "repo": "acme/widgets"})),
-            ),
-            (
-                json!({"assignee": "octocat", "repo": "acme/widgets"}),
-                format!("{base}-assigned-repo"),
-                Some(json!({"assignee": "octocat", "repo": "acme/widgets"})),
-            ),
-            (
-                json!({"assignee": "none", "repo": "acme/widgets"}),
-                format!("{base}-unassigned-repo"),
-                Some(json!({"repo": "acme/widgets"})),
-            ),
-        ];
-        for (params, label, slots) in cases {
-            let (report, calls) =
-                run_panel(panel, params.clone(), gh_json(&label, &json!([]))).await;
-            let valid = valid_of(report);
-            assert_eq!(
-                valid.outcome(),
-                ResultOutcome::Complete,
-                "{panel}: {params}"
-            );
-            assert_eq!(calls, [(label, slots)], "{panel}: {params}");
-        }
-    }
-    // gh's filtered answer is shown as it comes: an unassigned item has no assignee tags.
-    let gh = json!([{"number": 3, "title": "Free", "labels": [], "assignees": [],
-                     "updatedAt": "2026-12-02T09:30:00Z",
-                     "url": "https://github.com/acme/widgets/issues/3"}]);
-    let (report, _) = run_panel(
-        "issues",
-        json!({"assignee": "none"}),
-        gh_json("github-issues-unassigned", &gh),
-    )
-    .await;
-    let valid = valid_of(report);
-    assert_eq!(valid.records.len(), 1);
-    assert_eq!(valid.records[0]["cells"]["assignees"], json!([]));
-    let mut mine = pull(9, false, "", json!([]));
-    mine["assignees"] = json!([{"login": "octocat"}]);
-    let (report, _) = run_panel(
-        "pull-requests",
-        json!({"assignee": "@me"}),
-        gh_json("github-prs-assigned", &json!([mine])),
-    )
-    .await;
-    let valid = valid_of(report);
-    assert_eq!(valid.records[0]["cells"]["assignees"], json!(["octocat"]));
-}
-
-/// The action-runs entries take no assignee: whatever assignee the params hold, its loader calls
-/// github-runs, or github-runs-repo with a repository, never an -assigned or -unassigned label
-/// the plugin doesn't ship.
 #[tokio::test]
 async fn action_runs_has_no_assignee_form() {
-    let cases = [
-        (json!({"repo": ""}), "github-runs", None),
-        (json!({"assignee": "@me"}), "github-runs", None),
-        (json!({"assignee": "octocat"}), "github-runs", None),
-        (json!({"assignee": "none"}), "github-runs", None),
-        (
-            json!({"repo": "acme/widgets", "assignee": "@me"}),
-            "github-runs-repo",
-            Some(json!({"repo": "acme/widgets"})),
-        ),
-        (
-            json!({"repo": "acme/widgets", "assignee": "none"}),
-            "github-runs-repo",
-            Some(json!({"repo": "acme/widgets"})),
-        ),
-    ];
-    let manifest = manifest();
-    for (params, label, slots) in cases {
-        assert!(manifest.capabilities.iter().any(|c| c == label));
-        let (report, calls) =
-            run_panel("action-runs", params.clone(), gh_json(label, &json!([]))).await;
-        assert!(matches!(report, RunReport::Valid(_)), "{params}");
-        assert_eq!(calls, [(label.to_owned(), slots)], "{params}");
+    let fixture = Fixture::new();
+    for assignee in ["@me", "octocat", "none"] {
+        for repo in ["", "acme/widgets"] {
+            let (label, slots) = if repo.is_empty() {
+                ("github-runs", None)
+            } else {
+                ("github-runs-repo", Some(json!({"repo": repo})))
+            };
+            let result = fixture
+                .run_raw_loader(
+                    "action-runs",
+                    json!({"repo": repo, "assignee": assignee}),
+                    None,
+                    gh_json(label, &json!([])),
+                )
+                .await;
+            assert_call(&result, label, slots);
+            assert_eq!(result.valid().page, None);
+        }
+    }
+    for (name, value) in [("assignee", json!("@me")), ("page_size", json!(20))] {
+        let problem = fixture
+            .run_resolved_panel(
+                "action-runs",
+                json!({name: value}),
+                None,
+                None,
+                CliAnswer::denied(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(problem.code, ProblemCode::InvalidParams);
+        assert_eq!(problem.level, Some(ParamLevel::Panel));
+        assert_eq!(problem.param, None);
+        assert_eq!(
+            problem.message,
+            "params has a value the panel type doesn't declare"
+        );
+        assert_no_dispatch(&fixture);
     }
 }
 
-/// 50 items (the entries' `--limit`) at the most each field can hold on GitHub, and past it:
-/// long titles, 20 labels of 80 characters, multi-byte text and control characters.
 #[tokio::test]
-async fn fifty_oversized_items_stay_within_the_caps() {
-    let long = "\u{1F41B}é\"\\\u{1}".repeat(300);
-    let issues: Vec<Value> = (1..=50)
-        .map(|n| {
-            let mut one = issue(n);
-            one["title"] = json!(long);
-            one["labels"] = (0..20)
-                .map(|l| json!({"name": format!("{l}{}", "\u{1F3F7}".repeat(80))}))
-                .collect();
-            one["assignees"] = (0..20)
-                .map(|a| json!({"login": format!("user{a}")}))
-                .collect();
-            one
+async fn issues_map_to_typed_records_with_native_state_and_source_freshness() {
+    let fixture = Fixture::new();
+    let mut closed = issue(2);
+    closed["state"] = json!("cLoSeD");
+    closed["updatedAt"] = json!("2026-12-01T14:00:00+02:00");
+    closed["labels"] = json!([{"name": "in progress"}]);
+    closed["assignees"] = Value::Null;
+    let result = fixture.first(ISSUES, json!([issue(1), closed])).await;
+    assert_call(&result, ISSUES.label, Some(json!({"limit": 20})));
+    assert_page(&result, ISSUES, None, false);
+    assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+    assert_eq!(result.valid().as_of, format_rfc3339_ms(NOW - 1_000));
+    assert!(result.envelope().get("as_of").is_none());
+    assert_eq!(
+        result.valid().records,
+        [
+            json!({
+                "ref": {"backend":"github", "site":"github.com", "scope":"acme/widgets", "id":"1"},
+                "title": "Issue 1", "state": "Open", "native_state": "OPEN",
+                "url": "https://github.com/acme/widgets/issues/1",
+                "assignees": ["octocat"], "labels": ["bug", "help wanted"],
+                "updated_at": "2026-12-01T10:00:00Z"
+            }),
+            json!({
+                "ref": {"backend":"github", "site":"github.com", "scope":"acme/widgets", "id":"2"},
+                "title": "Issue 2", "state": "Closed", "native_state": "cLoSeD",
+                "url": "https://github.com/acme/widgets/issues/2",
+                "assignees": [], "labels": ["in progress"],
+                "updated_at": "2026-12-01T14:00:00+02:00"
+            }),
+        ]
+    );
+}
+
+fn check_run(status: &str, conclusion: &str) -> Value {
+    json!({"__typename": "CheckRun", "name": "verify", "status": status, "conclusion": conclusion})
+}
+
+fn status_context(state: &str) -> Value {
+    json!({"__typename": "StatusContext", "context": "ci/legacy", "state": state})
+}
+
+#[tokio::test]
+async fn pull_requests_map_state_review_author_and_branches() {
+    let fixture = Fixture::new();
+    let mut response = vec![pull(1)];
+    let cases = [
+        (
+            "oPeN",
+            true,
+            json!("changes_requested"),
+            "Draft",
+            "ChangesRequested",
+        ),
+        (
+            "MeRgEd",
+            true,
+            json!("review_required"),
+            "Merged",
+            "ReviewRequired",
+        ),
+        ("cLoSeD", true, json!("constructor"), "Closed", "None"),
+        ("OPEN", false, Value::Null, "Open", "None"),
+        ("OPEN", false, json!(""), "Open", "None"),
+        ("OPEN", false, json!("future"), "Open", "None"),
+        ("OPEN", false, json!("approved"), "Open", "Approved"),
+    ];
+    for (index, (state, draft, review, _, _)) in cases.iter().enumerate() {
+        let mut item = pull(index as u64 + 2);
+        item["state"] = json!(state);
+        item["isDraft"] = json!(draft);
+        item["reviewDecision"] = review.clone();
+        match index {
+            0 => {
+                item.as_object_mut().unwrap().remove("author");
+            }
+            1 => item["author"] = Value::Null,
+            2 => item["author"] = json!({}),
+            3 => item["author"] = json!({"login": null}),
+            4 => {
+                item.as_object_mut().unwrap().remove("reviewDecision");
+            }
+            _ => {}
+        }
+        response.push(item);
+    }
+    let settings = space_settings(json!({"jira.project": 2, "jira.site": false}));
+    response[0]["title"] = json!("Pull 1 PROJ-7");
+    let result = fixture
+        .run_resolved_panel(
+            PRS.panel,
+            json!({}),
+            Some(&settings),
+            None,
+            gh_json(PRS.label, &json!(response)),
+        )
+        .await
+        .unwrap();
+    assert_page(&result, PRS, None, false);
+    assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+    assert_eq!(result.valid().as_of, format_rfc3339_ms(NOW - 1_000));
+    let records = &result.valid().records;
+    assert_eq!(
+        records[0],
+        json!({
+            "ref": {"backend":"github", "site":"github.com", "scope":"acme/widgets", "id":"1"},
+            "title": "Pull 1 PROJ-7", "state": "Open", "author": "octocat",
+            "url": "https://github.com/acme/widgets/pull/1", "head": "feature/topic", "base": "main",
+            "updated_at": "2026-12-01T11:00:00Z", "assignees": ["hubot", "octocat"],
+            "checks": {"state": "None", "total": 0, "failed": 0}, "review": {"state": "Approved"}
+        })
+    );
+    for (index, ((_, _, _, state, review), record)) in cases.iter().zip(&records[1..]).enumerate() {
+        assert_eq!(record["state"], *state);
+        assert_eq!(record["review"], json!({"state": review}));
+        assert_eq!(record["author"], if index < 4 { "" } else { "octocat" });
+        assert!(record.get("links").is_none());
+    }
+    assert_eq!(records.len(), cases.len() + 1);
+    let valid_jira =
+        space_settings(json!({"jira.project": "PROJ", "jira.site": "jira.example.test"}));
+    let result = fixture
+        .run_resolved_panel(
+            PRS.panel,
+            json!({}),
+            Some(&valid_jira),
+            None,
+            gh_json(PRS.label, &json!([response[0]])),
+        )
+        .await
+        .unwrap();
+    assert!(result.valid().records[0].get("links").is_none());
+}
+
+#[tokio::test]
+async fn pull_request_checks_classify_every_object_and_count_all_failures() {
+    let fixture = Fixture::new();
+    let cases = [
+        (None, "None", 0, 0),
+        (Some(Value::Null), "None", 0, 0),
+        (Some(json!([])), "None", 0, 0),
+        (Some(json!([null, null])), "None", 0, 0),
+        (
+            Some(json!([
+                check_run("completed", "success"),
+                check_run("COMPLETED", "NEUTRAL"),
+                check_run("COMPLETED", "SKIPPED"),
+                status_context("sUcCeSs"),
+                null
+            ])),
+            "Passing",
+            4,
+            0,
+        ),
+        (
+            Some(json!([
+                check_run("IN_PROGRESS", "FAILURE"), check_run("COMPLETED", "STALE"),
+                check_run("COMPLETED", ""), {}, status_context("unexpected"), status_context("SUCCESS"),
+                {"status":"QUEUED","state":"ERROR"}, {"status":"COMPLETED","state":"SUCCESS"}
+            ])),
+            "Pending",
+            8,
+            0,
+        ),
+        (
+            Some(json!([
+                check_run("COMPLETED", "failure"), status_context("ERROR"),
+                check_run("COMPLETED", "TIMED_OUT"), check_run("COMPLETED", "CANCELLED"),
+                check_run("COMPLETED", "ACTION_REQUIRED"), check_run("COMPLETED", "STARTUP_FAILURE"),
+                {"status":"","state":"ERROR"}, status_context("PENDING"), status_context("SUCCESS"), null
+            ])),
+            "Failing",
+            9,
+            7,
+        ),
+    ];
+    let response: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (rollup, ..))| {
+            let mut item = pull(index as u64 + 1);
+            if let Some(rollup) = rollup {
+                item["statusCheckRollup"] = rollup.clone();
+            } else {
+                item.as_object_mut().unwrap().remove("statusCheckRollup");
+            }
+            item
         })
         .collect();
-    let (report, _) = run_panel(
-        "issues",
-        json!({}),
-        gh_json("github-issues", &json!(issues)),
-    )
-    .await;
-    let valid = valid_of(report);
-    assert_eq!(valid.records.len(), 50);
-    assert_within_caps(&valid);
-    let cells = &valid.records[0]["cells"];
-    let labels = cells["labels"].as_array().unwrap();
-    assert_eq!(labels.len(), TAGS_MAX);
-    for label in labels {
-        let text = label.as_str().unwrap();
-        assert!(
-            text.len() <= TAG_MAX_BYTES && text.ends_with('\u{2026}'),
-            "{text}"
+    let result = fixture.first(PRS, json!(response)).await;
+    assert_eq!(result.valid().records.len(), cases.len());
+    for ((_, state, total, failed), record) in cases.iter().zip(&result.valid().records) {
+        assert_eq!(
+            record["checks"],
+            json!({"state": state, "total": total, "failed": failed})
         );
     }
-    assert_eq!(cells["assignees"].as_array().unwrap().len(), TAGS_MAX);
-    assert!(cells["title"].as_str().unwrap().ends_with('\u{2026}'));
-
-    let pulls: Vec<Value> = (1..=50)
-        .map(|n| {
-            let mut one = pull(
-                n,
-                false,
-                "APPROVED",
-                json!((0..40)
-                    .map(|_| check_run("COMPLETED", "SUCCESS"))
-                    .collect::<Vec<_>>()),
-            );
-            one["title"] = json!(long);
-            one["assignees"] = (0..20)
-                .map(|a| json!({"login": format!("{a}{}", "x".repeat(80))}))
-                .collect();
-            one
-        })
-        .collect();
-    let (report, _) = run_panel(
-        "pull-requests",
-        json!({}),
-        gh_json("github-prs", &json!(pulls)),
-    )
-    .await;
-    let valid = valid_of(report);
-    assert_eq!(valid.records.len(), 50);
-    assert_within_caps(&valid);
-    let assignees = valid.records[0]["cells"]["assignees"].as_array().unwrap();
-    assert_eq!(assignees.len(), TAGS_MAX);
-    assert!(assignees
-        .iter()
-        .all(|tag| tag.as_str().unwrap().len() <= TAG_MAX_BYTES));
-
-    let runs: Vec<Value> = (1..=50)
-        .map(|n| {
-            let mut one = workflow_run(n, "completed", "success", "2026-12-01T10:00:00Z");
-            one["workflowName"] = json!(long);
-            one["headBranch"] = json!("b".repeat(300));
-            one
-        })
-        .collect();
-    let (report, _) = run_panel(
-        "action-runs",
-        json!({}),
-        gh_json("github-runs", &json!(runs)),
-    )
-    .await;
-    let valid = valid_of(report);
-    assert_eq!(valid.records.len(), 50);
-    assert_within_caps(&valid);
 }
 
-/// A failed gh call is one error and no records: the daemon reports `empty_with_errors`, and
-/// the panel keeps its last good result.
 #[tokio::test]
-async fn a_gh_failure_is_the_contracts_error_not_a_crash() {
+async fn both_lists_derive_canonical_refs_from_the_items_and_keep_original_urls() {
+    let fixture = Fixture::new();
+    for list in LISTS {
+        let first = (list.item)(1);
+        let original = (list.item)(2);
+        for explicit in [false, true] {
+            let host = if explicit {
+                "GitHub.Enterprise.Example"
+            } else {
+                "GitHub.COM"
+            };
+            let url = |item: &Value| {
+                item["url"]
+                    .as_str()
+                    .unwrap()
+                    .replace("github.com", host)
+                    .replace("acme/widgets", "Acme/WidGetS")
+            };
+            let mut mixed_case = first.clone();
+            mixed_case["url"] = json!(url(&first));
+            let mut same_identity_space = original.clone();
+            same_identity_space["url"] = json!(url(&original).to_ascii_lowercase());
+            let (params, label, slots) = if explicit {
+                (
+                    json!({"repo": "aCme/Widgets"}),
+                    format!("{}-repo", list.label),
+                    json!({"limit": 20, "repo": "aCme/Widgets"}),
+                )
+            } else {
+                (json!({}), list.label.to_owned(), json!({"limit": 20}))
+            };
+            let result = fixture
+                .run_resolved_panel(
+                    list.panel,
+                    params,
+                    None,
+                    None,
+                    gh_json(&label, &json!([mixed_case, same_identity_space])),
+                )
+                .await
+                .unwrap();
+            assert_call(&result, &label, Some(slots));
+            for (index, record) in result.valid().records.iter().enumerate() {
+                assert_eq!(
+                    record["ref"],
+                    json!({
+                        "backend":"github", "site":host.to_ascii_lowercase(),
+                        "scope":"acme/widgets", "id":(index + 1).to_string()
+                    })
+                );
+            }
+            assert_eq!(result.valid().records.len(), 2);
+            assert_eq!(result.valid().records[0]["url"], mixed_case["url"]);
+            assert_eq!(result.valid().records[1]["url"], same_identity_space["url"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_or_inconsistent_identity_refuses_the_whole_snapshot() {
+    let fixture = Fixture::new();
+    for list in LISTS {
+        let item = (list.item)(2);
+        let url = item["url"].as_str().unwrap();
+        let (prefix, _) = url.rsplit_once('/').unwrap();
+        let invalid_urls = [
+            url.replace("https:", "http:"),
+            url.replace("github.com", "alice@github.com"),
+            url.replace("github.com", "github.com:443"),
+            url.replace("github.com", "127.0.0.1"),
+            url.replace("github.com", "[::1]"),
+            url.replace("github.com", "github"),
+            url.replace("github.com", "github.1test"),
+            url.replace("github.com", "github..com"),
+            url.replace("github.com", "-github.com"),
+            url.replace("github.com", "github-.com"),
+            url.replace("github.com", "github.com."),
+            url.replace("github.com", &format!("{}.com", "x".repeat(64))),
+            url.replace(
+                "github.com",
+                &format!("{}.com", vec!["x".repeat(63); 4].join(".")),
+            ),
+            url.replace("github.com", "gíthub.com"),
+            url.replace("acme/widgets", "acme/%77idgets"),
+            url.replace("acme/widgets", "acme/.."),
+            url.replace("acme/widgets", "acme/wid gets"),
+            url.replace("acme/widgets", "acme/widgets/extra"),
+            url.replace("acme/widgets", "acme\\widgets"),
+            url.replace(
+                if list.panel == ISSUES.panel {
+                    "/issues/"
+                } else {
+                    "/pull/"
+                },
+                "/other/",
+            ),
+            format!("{url}?secret=1"),
+            format!("{url}#secret"),
+            format!("{url}\n"),
+            format!(" {url}"),
+            format!("{prefix}/02"),
+            format!("{prefix}/3"),
+        ];
+        for bad_url in invalid_urls {
+            let mut bad = item.clone();
+            bad["url"] = json!(bad_url);
+            let result = fixture.first(list, json!([(list.item)(1), bad])).await;
+            let message = assert_list_error(&result, list, list.label, "source_failed");
+            assert!(!message.contains(&bad_url), "{bad_url:?}");
+        }
+        for number in [
+            Value::Null,
+            json!(0),
+            json!(-1),
+            json!(2.5),
+            json!("2"),
+            json!(9_007_199_254_740_992_u64),
+        ] {
+            let mut bad = item.clone();
+            bad["number"] = number;
+            if let Some(number) = bad["number"].as_u64() {
+                bad["url"] = json!(format!("{prefix}/{number}"));
+            }
+            let result = fixture.first(list, json!([bad])).await;
+            assert_list_error(&result, list, list.label, "source_failed");
+        }
+        for other_url in [
+            url.replace("github.com", "github.example.test"),
+            url.replace("widgets", "other"),
+        ] {
+            let mut mixed = item.clone();
+            mixed["url"] = json!(other_url);
+            let result = fixture.first(list, json!([(list.item)(1), mixed])).await;
+            assert_list_error(&result, list, list.label, "source_failed");
+        }
+        let label = format!("{}-repo", list.label);
+        let result = fixture
+            .run_resolved_panel(
+                list.panel,
+                json!({"repo":"acme/other"}),
+                None,
+                None,
+                gh_json(&label, &json!([item])),
+            )
+            .await
+            .unwrap();
+        assert_list_error(&result, list, &label, "source_failed");
+        let duplicate = fixture.first(list, json!([item, item])).await;
+        assert_failure(&duplicate, RunErrorCode::InvalidOutput);
+    }
+}
+
+#[tokio::test]
+async fn malformed_provider_fields_refuse_the_whole_snapshot() {
+    let fixture = Fixture::new();
+    for list in LISTS {
+        for (name, invalid) in [
+            (
+                "state",
+                vec![Value::Null, json!(5), json!("InProgress"), json!("")],
+            ),
+            (
+                "title",
+                vec![Value::Null, json!({"secret": "do not stringify"})],
+            ),
+            ("updatedAt", vec![Value::Null, json!(5), json!("")]),
+            (
+                "assignees",
+                vec![json!({}), json!([5]), json!([{"login":false}])],
+            ),
+        ] {
+            for value in invalid {
+                let mut item = (list.item)(2);
+                item[name] = value;
+                let result = fixture.first(list, json!([(list.item)(1), item])).await;
+                let message = assert_list_error(&result, list, list.label, "source_failed");
+                assert!(!message.contains("do not stringify"));
+            }
+            let mut absent = (list.item)(2);
+            absent.as_object_mut().unwrap().remove(name);
+            let result = fixture.first(list, json!([absent])).await;
+            if name == "assignees" {
+                assert_eq!(result.valid().records[0]["assignees"], json!([]));
+            } else {
+                assert_list_error(&result, list, list.label, "source_failed");
+            }
+        }
+        for bad in [Value::Null, json!(5), json!([])] {
+            let result = fixture.first(list, json!([bad])).await;
+            assert_list_error(&result, list, list.label, "source_failed");
+        }
+        let mut bad_date = (list.item)(1);
+        bad_date["updatedAt"] = json!("not a timestamp");
+        let result = fixture.first(list, json!([bad_date])).await;
+        assert_failure(&result, RunErrorCode::InvalidOutput);
+    }
+    for (list, name, invalid) in [
+        (
+            ISSUES,
+            "labels",
+            vec![json!({}), json!([[]]), json!([{"name": 2}])],
+        ),
+        (PRS, "isDraft", vec![Value::Null, json!("false")]),
+        (
+            PRS,
+            "headRefName",
+            vec![Value::Null, json!(""), json!(true)],
+        ),
+        (PRS, "baseRefName", vec![Value::Null, json!(""), json!({})]),
+        (
+            PRS,
+            "author",
+            vec![json!("octocat"), json!([]), json!({"login": 1})],
+        ),
+        (PRS, "reviewDecision", vec![json!(1), json!({})]),
+        (
+            PRS,
+            "statusCheckRollup",
+            vec![
+                json!({}),
+                json!([true]),
+                json!([[]]),
+                json!([{"status": 1}]),
+                json!([{"status": "QUEUED", "state": false}]),
+                json!([{"status": "QUEUED", "conclusion": 5}]),
+                json!([check_run("COMPLETED", "FAILURE"), {"state": 5}]),
+            ],
+        ),
+    ] {
+        for value in invalid {
+            let mut item = (list.item)(2);
+            item[name] = value;
+            let result = fixture.first(list, json!([(list.item)(1), item])).await;
+            assert_list_error(&result, list, list.label, "source_failed");
+        }
+    }
+    for name in ["isDraft", "headRefName", "baseRefName"] {
+        let mut item = pull(1);
+        item.as_object_mut().unwrap().remove(name);
+        let result = fixture.first(PRS, json!([item])).await;
+        assert_list_error(&result, PRS, PRS.label, "source_failed");
+    }
+    let mut pr = pull(1);
+    pr["headRefName"] = json!("x".repeat(4097));
+    let result = fixture.first(PRS, json!([pr])).await;
+    assert_failure(&result, RunErrorCode::InvalidOutput);
+}
+
+fn encoded_content_bytes(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '\u{0}'..='\u{1f}' => 6,
+            '"' | '\\' => 2,
+            _ => c.len_utf8(),
+        })
+        .sum()
+}
+
+fn assert_cut(raw: &str, cut: &str, max: usize) {
+    assert!(serde_json::to_string(cut).unwrap().len() - 2 <= max);
+    assert!(encoded_content_bytes(cut) <= max);
+    let prefix = cut
+        .strip_suffix('…')
+        .expect("the cut ends with an ellipsis");
+    let omitted = raw
+        .strip_prefix(prefix)
+        .expect("the cut retains a whole-scalar prefix");
+    let next = omitted.chars().next().unwrap();
+    assert!(encoded_content_bytes(&format!("{prefix}{next}…")) > max);
+}
+
+#[tokio::test]
+async fn list_display_cuts_preserve_whole_unicode_scalars_and_validate_past_the_cap() {
+    let fixture = Fixture::new();
+    let long = "🧪é\"\\\u{0001}\n".repeat(300);
+    for (list, column, name) in [
+        (ISSUES, "labels", "name"),
+        (ISSUES, "assignees", "login"),
+        (PRS, "assignees", "login"),
+    ] {
+        let mut source = (list.item)(1);
+        source["title"] = json!(long);
+        if list.panel == PRS.panel {
+            source["author"]["login"] = json!(long);
+        }
+        let mut tags = vec![
+            json!(null),
+            json!({}),
+            json!({name: null}),
+            json!({name: ""}),
+            json!({name: long}),
+        ];
+        tags.extend((1..20).map(|i| json!({name: format!("tag-{i}")})));
+        source[column] = json!(tags);
+        let result = fixture.first(list, json!([source])).await;
+        let record = &result.valid().records[0];
+        assert_cut(&long, record["title"].as_str().unwrap(), 512);
+        if list.panel == PRS.panel {
+            assert_cut(&long, record["author"].as_str().unwrap(), 1024);
+        }
+        let display = record[column].as_array().unwrap();
+        assert_eq!(display.len(), 16);
+        assert_cut(&long, display[0].as_str().unwrap(), 64);
+        assert_eq!(
+            display[1..],
+            (1..16)
+                .map(|i| json!(format!("tag-{i}")))
+                .collect::<Vec<_>>()
+        );
+        tags.push(json!({name: {"not":"a string"}}));
+        source[column] = json!(tags);
+        let invalid = fixture.first(list, json!([source])).await;
+        assert_list_error(&invalid, list, list.label, "source_failed");
+    }
+    let mut source = issue(1);
+    source.as_object_mut().unwrap().remove("labels");
+    let result = fixture.first(ISSUES, json!([source])).await;
+    assert_eq!(result.valid().records[0]["labels"], json!([]));
+    source["labels"] = Value::Null;
+    let result = fixture.first(ISSUES, json!([source])).await;
+    assert_eq!(result.valid().records[0]["labels"], json!([]));
+}
+
+fn jira_link(site: &str, key: &str) -> Value {
+    json!({
+        "rel": "relates", "type": "issue",
+        "ref": {"backend":"jira", "site":site, "scope":"PROJ", "id":key},
+        "label": key
+    })
+}
+
+#[tokio::test]
+async fn issue_links_only_use_valid_jira_bindings_and_the_issue_title() {
+    let fixture = Fixture::new();
+    let mut issue = issue(1);
+    issue["title"] = json!("Fix proj-12, PROJ-12, OTHER-1, then PROJ-7");
+    issue["body"] = json!("PROJ-126");
+    let mut only_body = issue.clone();
+    only_body["number"] = json!(2);
+    only_body["url"] = json!("https://github.com/acme/widgets/issues/2");
+    only_body["title"] = json!("OTHER-1 only");
     let cases = [
+        (json!({}), false),
+        (json!({"jira.project":"PROJ"}), false),
+        (json!({"jira.site":"jira.example.test"}), false),
         (
-            CliErrorCode::SourceFailed,
-            "the command exited with status 4",
-            "auth_required",
-            "gh isn't signed in to GitHub on this host: run gh auth login",
+            json!({"jira.project":"pRoJ", "jira.site":"jira.example.test"}),
+            false,
         ),
         (
-            CliErrorCode::SourceFailed,
-            "the command exited with status 1",
-            "source_failed",
-            "the space's folder is a GitHub repository",
+            json!({"jira.project":"PROJ\n", "jira.site":"jira.example.test"}),
+            false,
         ),
         (
-            CliErrorCode::SourceFailed,
-            "the command couldn't be started",
-            "source_failed",
-            "gh couldn't be started",
+            json!({"jira.project":"PROJ", "jira.site":"https://jira.example.test"}),
+            false,
         ),
         (
-            CliErrorCode::SourceFailed,
-            "the output isn't valid JSON",
-            "source_failed",
-            "gh failed",
+            json!({"jira.project":"PROJ", "jira.site":"jira.example.test."}),
+            false,
         ),
         (
-            CliErrorCode::SourceTimeout,
-            "the command timed out",
-            "source_timeout",
-            "gh didn't answer in time",
+            json!({"jira.project":"PROJ", "jira.site":"jira.example.test:443"}),
+            false,
         ),
         (
-            CliErrorCode::RateLimited,
-            "the source is backing off",
-            "rate_limited",
-            "backoff",
+            json!({"jira.project":"PROJ", "jira.site":"jira.example.test/path"}),
+            false,
         ),
         (
-            CliErrorCode::BadArgs,
-            "repo doesn't match its pattern",
-            "source_failed",
-            "isn't owner/name",
+            json!({"jira.project":"PROJ", "jira.site":"user@jira.example.test"}),
+            false,
+        ),
+        (
+            json!({"jira.project":"PROJ", "jira.site":" Jira.Example.Test"}),
+            false,
+        ),
+        (
+            json!({"jira.project":"PROJ", "jira.site":"Jira.Example.Test"}),
+            true,
         ),
     ];
-    for panel in PANELS {
-        let label = match panel {
-            "issues" => "github-issues",
-            "pull-requests" => "github-prs",
-            _ => "github-runs",
-        };
-        for (cli_code, said, code, phrase) in cases {
-            let (report, _) = run_panel(panel, json!({}), refused(label, cli_code, said)).await;
-            let valid = valid_of(report);
+    for (values, links) in cases {
+        let result = fixture
+            .run_resolved_panel(
+                ISSUES.panel,
+                json!({}),
+                Some(&space_settings(values)),
+                None,
+                gh_json(ISSUES.label, &json!([issue, only_body])),
+            )
+            .await
+            .unwrap();
+        let valid = result.valid();
+        assert_eq!(valid.outcome(), ResultOutcome::Complete);
+        if links {
             assert_eq!(
-                valid.outcome(),
-                ResultOutcome::EmptyWithErrors,
-                "{panel}: {said}"
+                valid.records[0]["links"],
+                json!([
+                    jira_link("jira.example.test", "PROJ-12"),
+                    jira_link("jira.example.test", "PROJ-7")
+                ])
             );
-            assert!(valid.records.is_empty());
-            let [error] = valid.errors.as_slice() else {
-                panic!("{panel}: one error, got {:?}", valid.errors);
-            };
-            assert_eq!(error["source"], label, "{panel}: {said}");
-            assert_eq!(error["code"], code, "{panel}: {said}");
-            let message = error["message"].as_str().unwrap();
-            assert!(message.contains(phrase), "{panel}: {message}");
-            assert!(
-                message.contains(said),
-                "{panel}: the daemon's own words: {message}"
-            );
+        } else {
+            assert!(valid.records[0].get("links").is_none());
         }
+        assert!(valid.records[1].get("links").is_none());
+    }
+    for (key, parameter) in [("jira.project", "jira_project"), ("jira.site", "jira_site")] {
+        let result = fixture
+            .run_resolved_panel(
+                ISSUES.panel,
+                json!({}),
+                Some(&space_settings(json!({key: true}))),
+                None,
+                CliAnswer::denied(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(result.code, ProblemCode::InvalidParams);
+        assert_eq!(result.param.as_deref(), Some(parameter));
+        assert_eq!(result.level, Some(ParamLevel::Setting));
+        assert_eq!(result.setting.as_deref(), Some(key));
+        assert_no_dispatch(&fixture);
+    }
+    let problem = fixture
+        .run_resolved_panel(
+            ISSUES.panel,
+            json!({}),
+            Some("{"),
+            None,
+            CliAnswer::denied(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(problem.code, ProblemCode::SettingsUnusable);
+    assert_no_dispatch(&fixture);
+}
 
-        let (report, _) =
-            run_panel(panel, json!({}), gh_json(label, &json!({"not": "a list"}))).await;
-        let valid = valid_of(report);
-        assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors, "{panel}");
-        assert_eq!(valid.errors[0]["code"], "source_failed");
+#[tokio::test]
+async fn issue_links_use_the_original_title_and_keep_the_first_32_distinct_keys() {
+    let fixture = Fixture::new();
+    let settings = space_settings(json!({"jira.project":"PROJ", "jira.site":"jira.example.test"}));
+    let mut item = issue(1);
+    let suffix = (1..=33)
+        .rev()
+        .map(|n| format!("PROJ-{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    item["title"] = json!(format!(
+        "{} proj-34 PROJ-34 OTHER-7 {suffix}",
+        "x".repeat(520)
+    ));
+    let result = fixture
+        .run_resolved_panel(
+            ISSUES.panel,
+            json!({}),
+            Some(&settings),
+            None,
+            gh_json(ISSUES.label, &json!([item])),
+        )
+        .await
+        .unwrap();
+    assert_page(&result, ISSUES, None, false);
+    let record = &result.valid().records[0];
+    assert_eq!(record["title"], format!("{}…", "x".repeat(509)));
+    let expected: Vec<_> = (3..=34)
+        .rev()
+        .map(|n| jira_link("jira.example.test", &format!("PROJ-{n}")))
+        .collect();
+    assert_eq!(record["links"], json!(expected));
+    assert!(record.to_string().len() <= RECORD_MAX_BYTES);
+}
+
+#[tokio::test]
+async fn aggregate_pr_overflow_is_refused_at_the_result_root() {
+    let fixture = Fixture::new();
+    let mut response = items(PRS, 200);
+    let head = "h".repeat(2600);
+    let base = "b".repeat(2600);
+    for pr in response.as_array_mut().unwrap() {
+        pr["headRefName"] = json!(head);
+        pr["baseRefName"] = json!(base);
+    }
+    // The source is scripted; its size is below, but does not exercise, the stdout limiter.
+    assert!(response.to_string().len() < 2_000_000);
+    let result = fixture
+        .run_resolved_panel(
+            PRS.panel,
+            json!({"page_size": 200}),
+            None,
+            None,
+            gh_json(PRS.label, &response),
+        )
+        .await
+        .unwrap();
+    assert_call(&result, PRS.label, Some(json!({"limit": 200})));
+    let LoaderOutput::Returned(text) = &result.run.output else {
+        panic!("expected serialized loader output: {:?}", result.run.output);
+    };
+    assert!(text.len() > RESULT_MAX_BYTES);
+    let failure = assert_failure(&result, RunErrorCode::InvalidOutput);
+    assert_eq!(failure.index, None);
+    assert_eq!(failure.pointer, None);
+    assert_eq!(
+        failure.summary,
+        format!(
+            "the result is {} bytes of JSON; the limit is 983040",
+            text.len()
+        )
+    );
+
+    let envelope = result.envelope();
+    let records = envelope["records"].as_array().unwrap();
+    assert_eq!(records.len(), 200);
+    assert_eq!(
+        envelope["page"],
+        json!({"next_cursor": null, "truncated": true})
+    );
+    let (_, kinds) = fixture.resolve(PRS.panel).unwrap();
+    let RunDescriptor::Registry(descriptor) =
+        kind_descriptor("github", kinds.filled.as_deref().unwrap())
+    else {
+        panic!("the built-in PR kind uses a registry record");
+    };
+    for (index, record) in records.iter().enumerate() {
+        assert!(record.to_string().len() < RECORD_MAX_BYTES);
+        assert_eq!(record["ref"]["id"], (index + 1).to_string());
+        assert_eq!(record["head"], head);
+        assert_eq!(record["base"], base);
+    }
+    for chunk in records.chunks(100) {
+        let bounded = json!({"type": PRS.record, "records":chunk, "page":envelope["page"]});
+        check_result(
+            RecordTypeRegistry::shipped().unwrap(),
+            &descriptor,
+            &bounded.to_string(),
+            NOW,
+        )
+        .expect("all the mapped records are valid independently of the aggregate cap");
     }
 }
 
 #[tokio::test]
-async fn an_unapproved_entry_fails_the_run_with_not_approved() {
-    for panel in PANELS {
-        let (report, _) = run_panel(panel, json!({}), CliAnswer::denied()).await;
-        match report {
-            RunReport::Failed(failure) => {
-                assert_eq!(failure.code, RunErrorCode::NotApproved, "{panel}")
-            }
-            RunReport::Valid(valid) => panic!("{panel}: expected not_approved, got {valid:?}"),
-        }
+async fn both_list_loaders_cut_source_error_messages_before_summary() {
+    let fixture = Fixture::new();
+    let detail = "🧪é\"\\\u{0001}\n".repeat(300);
+    for list in LISTS {
+        let result = fixture
+            .run_resolved_panel(
+                list.panel,
+                json!({}),
+                None,
+                None,
+                CliAnswer::refused(list.label, CliErrorCode::SourceTimeout, detail.clone()),
+            )
+            .await
+            .unwrap();
+        let message = assert_list_error(&result, list, list.label, "source_timeout");
+        assert!(message.starts_with("gh didn't answer in time ("));
+        assert_cut(
+            &format!("gh didn't answer in time ({detail})"),
+            &message,
+            1024,
+        );
     }
 }
 
-// --- The README's allowlist entries.
-
-/// The ```json block of the README that holds the settings file.
-fn readme_settings() -> String {
-    let readme = file_text("README.md");
-    let start = readme
-        .find("```json\n")
-        .expect("the README has a json block")
-        + "```json\n".len();
-    let end = start + readme[start..].find("```").unwrap();
-    readme[start..end].to_owned()
-}
-
-#[test]
-fn the_readme_allowlist_entries_parse_and_match_the_manifest() {
-    let text = readme_settings();
-    let settings = parse_host_settings(&text).expect("the README's entries parse as settings.json");
-    let manifest = manifest();
-    let entries = settings.entries();
-    let labels: BTreeSet<&str> = entries.iter().map(|e| e.label.as_str()).collect();
-    let declared: BTreeSet<&str> = manifest.capabilities.iter().map(String::as_str).collect();
-    assert_eq!(
-        labels, declared,
-        "the entries are the plugin's capabilities"
-    );
-
-    let pattern_of = |panel: &str, param: &str| {
-        manifest.panels[panel].params.properties[param]
-            .pattern
-            .as_ref()
-            .unwrap()
-            .text
-            .clone()
-    };
-    let repo_pattern = pattern_of("issues", "repo");
-    let assignee_pattern = pattern_of("issues", "assignee");
-    assert_eq!(pattern_of("pull-requests", "assignee"), assignee_pattern);
-    // Each base entry's words once the filter and --repo pairs are taken out: every form of a
-    // base asks gh for the same thing.
-    let mut cores: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for entry in entries {
-        let label = entry.label.as_str();
-        assert_eq!(entry.program, "/opt/homebrew/bin/gh", "{label}");
-        assert_eq!(entry.output, Some(OutputFormat::Json), "{label}");
-        let words: Vec<String> = entry
-            .args
-            .iter()
-            .map(|word| match word {
-                ArgWord::Literal(text) => text.clone(),
-                ArgWord::Slot(name) => format!("{{{name}}}"),
-            })
-            .collect();
-        let at = |flag: &str| {
-            let i = words.iter().position(|w| w == flag);
-            i.map(|i| words[i + 1].clone())
-        };
-        assert_eq!(at("--limit").as_deref(), Some("50"), "{label}");
-        let (rest, with_repo) = match label.strip_suffix("-repo") {
-            Some(rest) => (rest, true),
-            None => (label, false),
-        };
-        let (base, filter) = if let Some(base) = rest.strip_suffix("-unassigned") {
-            (base, "unassigned")
-        } else if let Some(base) = rest.strip_suffix("-assigned") {
-            (base, "assigned")
-        } else {
-            (rest, "anyone")
-        };
-        let (command, state) = match base {
-            "github-issues" => (["issue", "list"], Some("open")),
-            "github-prs" => (["pr", "list"], Some("open")),
-            "github-runs" => (["run", "list"], None),
-            other => panic!("an unexpected label {other}"),
-        };
-        assert_eq!(words[..2], command, "{label}: the subcommand");
-        assert_eq!(at("--state").as_deref(), state, "{label}");
-        assert!(at("--json").is_some(), "{label} asks for --json");
-
-        let mut slots = BTreeSet::new();
-        if with_repo {
-            assert_eq!(at("--repo").as_deref(), Some("{repo}"), "{label}");
-            let Some(Slot::String(pattern)) = entry.slots.get("repo") else {
-                panic!("{label}: a string repo slot");
-            };
-            assert_eq!(
-                format!("^(|{})$", pattern.text()),
-                repo_pattern,
-                "{label}: the slot takes what the repo parameter takes, but empty"
-            );
-            slots.insert("repo");
-        } else {
-            assert!(at("--repo").is_none(), "{label} runs in the space's folder");
-        }
-        match filter {
-            "assigned" => {
-                assert_eq!(at("--assignee").as_deref(), Some("{assignee}"), "{label}");
-                assert!(at("--search").is_none(), "{label}");
-                let Some(Slot::String(pattern)) = entry.slots.get("assignee") else {
-                    panic!("{label}: a string assignee slot");
+#[tokio::test]
+async fn source_errors_keep_their_codes_and_unapproved_entries_fail_the_run() {
+    let fixture = Fixture::new();
+    for (panel, label, _) in CLI_BASES {
+        let list = LISTS.iter().find(|list| list.panel == panel).copied();
+        let cases = [
+            (
+                CliErrorCode::SourceFailed,
+                "the command exited with status 4",
+                "auth_required",
+                "gh auth login",
+            ),
+            (
+                CliErrorCode::SourceFailed,
+                "the command exited with status 1",
+                "source_failed",
+                "gh auth status",
+            ),
+            (
+                CliErrorCode::SourceFailed,
+                "the command exited with status 42",
+                "source_failed",
+                "gh auth status",
+            ),
+            (
+                CliErrorCode::SourceFailed,
+                "the command couldn't be started",
+                "source_failed",
+                "where gh is installed",
+            ),
+            (
+                CliErrorCode::SourceFailed,
+                "the output isn't valid JSON",
+                "source_failed",
+                "gh failed",
+            ),
+            (
+                CliErrorCode::SourceTimeout,
+                "the command timed out",
+                "source_timeout",
+                "gh didn't answer in time",
+            ),
+            (
+                CliErrorCode::RateLimited,
+                "the source is backing off",
+                "rate_limited",
+                "backoff",
+            ),
+            (
+                CliErrorCode::BadArgs,
+                "an argument didn't match",
+                "source_failed",
+                "isn't owner/name",
+            ),
+        ];
+        for (error, detail, code, phrase) in cases {
+            // The preexisting Action runs loader is outside this release's list error changes.
+            if list.is_none() && detail.ends_with("42") {
+                continue;
+            }
+            let result = fixture
+                .run_resolved_panel(
+                    panel,
+                    json!({}),
+                    None,
+                    None,
+                    CliAnswer::refused(label, error, detail.to_owned()),
+                )
+                .await
+                .unwrap();
+            let message = if let Some(list) = list {
+                assert_call(&result, label, Some(json!({"limit": 20})));
+                assert_list_error(&result, list, label, code)
+            } else {
+                assert_call(&result, label, None);
+                let valid = result.valid();
+                assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
+                assert!(valid.records.is_empty() && valid.page.is_none());
+                let [error] = valid.errors.as_slice() else {
+                    panic!("{:?}", valid.errors);
                 };
-                assert_eq!(
-                    format!("^(|none|{})$", pattern.text()),
-                    assignee_pattern,
-                    "{label}: the slot takes what the assignee parameter takes, but empty and none"
-                );
-                slots.insert("assignee");
-            }
-            "unassigned" => {
-                assert_eq!(at("--search").as_deref(), Some("no:assignee"), "{label}");
-                assert!(at("--assignee").is_none(), "{label}");
-            }
-            _ => {
-                assert!(at("--search").is_none(), "{label}");
-                assert!(at("--assignee").is_none(), "{label}");
+                assert_eq!(error["source"], label);
+                assert_eq!(error["code"], code);
+                error["message"].as_str().unwrap().to_owned()
+            };
+            assert!(
+                message.contains(phrase) && message.contains(detail),
+                "{message}"
+            );
+            if list.is_some() && error == CliErrorCode::BadArgs {
+                assert!(message.contains("limit isn't an integer from 1 to 200"));
             }
         }
-        let names: BTreeSet<&str> = entry.slots.keys().map(String::as_str).collect();
-        assert_eq!(names, slots, "{label}: its slots");
-
-        let mut core = Vec::new();
-        let mut i = 0;
-        while i < words.len() {
-            match words[i].as_str() {
-                "--repo" | "--assignee" | "--search" => i += 2,
-                word => {
-                    core.push(word.to_owned());
-                    i += 1;
-                }
-            }
-        }
-        match cores.get(base) {
-            Some(first) => assert_eq!(&core, first, "{label} asks for what {base} does"),
-            None => {
-                cores.insert(base, core);
-            }
+        let denied = fixture
+            .run_resolved_panel(panel, json!({}), None, None, CliAnswer::denied())
+            .await
+            .unwrap();
+        assert_failure(&denied, RunErrorCode::NotApproved);
+        assert!(matches!(denied.run.output, LoaderOutput::Failed(_)));
+    }
+    for list in LISTS {
+        for source in [json!({"not":"a list"}), items(list, 21)] {
+            let result = fixture.first(list, source).await;
+            assert_list_error(&result, list, list.label, "source_failed");
         }
     }
-    let fields_of = |base: &str| {
-        let core = &cores[base];
-        let i = core.iter().position(|w| w == "--json").unwrap();
-        core[i + 1].clone()
-    };
+    let runs = fixture
+        .run_resolved_panel(
+            "action-runs",
+            json!({}),
+            None,
+            None,
+            gh_json("github-runs", &json!({"not":"a list"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runs.valid().outcome(), ResultOutcome::EmptyWithErrors);
+    assert_eq!(runs.valid().page, None);
     assert_eq!(
-        fields_of("github-issues"),
-        "number,title,labels,assignees,updatedAt,url"
-    );
-    assert_eq!(
-        fields_of("github-prs"),
-        "number,title,author,assignees,isDraft,reviewDecision,statusCheckRollup,updatedAt,url"
-    );
-    assert_eq!(
-        fields_of("github-runs"),
-        "databaseId,workflowName,headBranch,event,status,conclusion,startedAt,url"
+        runs.valid().errors,
+        [json!({
+            "source": "github-runs", "code": "source_failed", "message": "gh's output isn't a list"
+        })]
     );
 }
 
-/// The README's assignee slot takes `@me` and logins, and refuses an empty value, a flag, a
-/// search qualifier, a space or a newline, before gh runs.
-#[test]
-fn the_assignee_slot_takes_every_value_the_loader_sends() {
-    let settings = parse_host_settings(&readme_settings()).unwrap();
-    for entry in settings.entries() {
-        let Some(Slot::String(pattern)) = entry.slots.get("assignee") else {
-            continue;
-        };
-        for good in ["@me", "octocat", "a", "a-b", &"z".repeat(39)] {
-            assert!(pattern.matches_whole(good), "{}: {good}", entry.label);
-        }
-        for bad in ["", "-a", "@me x", "x\n", "no:assignee", &"z".repeat(40)] {
-            assert!(!pattern.matches_whole(bad), "{}: {bad:?}", entry.label);
-        }
-    }
-}
-
-/// Release 1.0.0's six entries, by label, with the definition hash each had.
-const RELEASE_1_0_0: [(&str, &str); 6] = [
+// Frozen definition hashes from the published 1.0.0 and 1.1.0 allowlists, not derived
+// from the 2.0.0 block under test. An absent 1.0.0 hash marks an entry added in 1.1.0.
+const HISTORICAL_ENTRIES: [(&str, Option<&str>, &str); 14] = [
     (
         "github-issues",
+        Some("1f979f869a50b047fb1ab97fc16f28a2e88a6b71fe03eced17f1e8c04e990117"),
         "1f979f869a50b047fb1ab97fc16f28a2e88a6b71fe03eced17f1e8c04e990117",
     ),
     (
         "github-issues-repo",
+        Some("3d2f78114d11d5f20664318f9a24bf7996ec16c839577c70802f9637f6df89ee"),
         "3d2f78114d11d5f20664318f9a24bf7996ec16c839577c70802f9637f6df89ee",
     ),
     (
+        "github-issues-assigned",
+        None,
+        "7e51f15fb0f769ab36491e6c27cbb75fbd3866605493d484991a454faf842e63",
+    ),
+    (
+        "github-issues-assigned-repo",
+        None,
+        "7b3e4b782e65f92202f77add38765bb93c96cfec5af5f623905764991d76b329",
+    ),
+    (
+        "github-issues-unassigned",
+        None,
+        "3b74e35667b41c2b8f515cb41d896d798b1691e071b1e5a1b52e5ae2288d5e8d",
+    ),
+    (
+        "github-issues-unassigned-repo",
+        None,
+        "81ef17db309a4a93c85a00d4247a53816d9f2a3edc2f053ce0e411140d099687",
+    ),
+    (
         "github-prs",
-        "69bb7aa120b51b4dee9ee343b64a8494cedf6d9259ede58464b43bc870b073e8",
+        Some("69bb7aa120b51b4dee9ee343b64a8494cedf6d9259ede58464b43bc870b073e8"),
+        "d0ca208084c80233483855dd7e65c8cb4abaf986c1545c70cb8a5ca4c9c23938",
     ),
     (
         "github-prs-repo",
-        "fb5402ec4cdc5e40410c65adc005c4e80ef4dade24b98cdd0a5f1a6d9038125a",
+        Some("fb5402ec4cdc5e40410c65adc005c4e80ef4dade24b98cdd0a5f1a6d9038125a"),
+        "5f34d34faf2691cfe0ecf43eefb13916b6605a6366335ecf74d6f7271b6e0851",
+    ),
+    (
+        "github-prs-assigned",
+        None,
+        "bb1357d58520b5a6b0d93b68ddcfe790d8dfbbcfd7c96c8f8d19c117e5870d1b",
+    ),
+    (
+        "github-prs-assigned-repo",
+        None,
+        "869aee7e57fef3acb18251286c37c572edede70ae3d2bc89026a8f0253c871f0",
+    ),
+    (
+        "github-prs-unassigned",
+        None,
+        "fe8a15b69106885779cca715ed7510dd1b08caf5fe07b19401fa20d45b2b1f8d",
+    ),
+    (
+        "github-prs-unassigned-repo",
+        None,
+        "f200ac88c2b3553021d3e46718cf8001bdd812ee060cc1dc6ea42fea5727e9fd",
     ),
     (
         "github-runs",
+        Some("bc5b9a5296b9f5867b5e8e748c0c177bf98568f6d9d983a3ebabd0c0f7fab732"),
         "bc5b9a5296b9f5867b5e8e748c0c177bf98568f6d9d983a3ebabd0c0f7fab732",
     ),
     (
         "github-runs-repo",
+        Some("cfdd0257b200dbf8e24ae776f26b97c873aac23cc5204d7829c2023363f0ce4d"),
         "cfdd0257b200dbf8e24ae776f26b97c873aac23cc5204d7829c2023363f0ce4d",
     ),
 ];
 
-/// The labels in backticks on the README's upgrade bullet that starts with `**<word>**`.
-fn upgrade_labels(word: &str) -> BTreeSet<String> {
-    let readme = file_text("README.md");
-    let start = readme
-        .find("## Upgrading from 1.0.0\n")
-        .expect("the README has an upgrade section");
-    let section = &readme[start..];
-    let end = section[3..]
-        .find("\n## ")
-        .map_or(section.len(), |at| at + 3);
-    let bullet = format!("- **{word}** ");
-    let line = section[..end]
-        .lines()
-        .find(|line| line.starts_with(&bullet))
-        .unwrap_or_else(|| panic!("the upgrade section has a {word} bullet"));
-    line.split('`')
-        .skip(1)
-        .step_by(2)
-        .filter(|word| word.starts_with("github-"))
-        .map(str::to_owned)
-        .collect()
-}
-
-/// A fresh install pastes the README's list as is, so it holds each label once. An upgrade from
-/// 1.0.0 merges by label: the README keeps the entries whose definitions are unchanged, replaces
-/// the changed ones and adds only the new ones, which together are the fourteen capabilities.
 #[test]
-fn the_readme_gives_one_list_and_one_upgrade_by_label() {
-    let settings = parse_host_settings(&readme_settings()).unwrap();
-    let entries = settings.entries();
-    let labels: BTreeSet<&str> = entries.iter().map(|e| e.label.as_str()).collect();
-    assert_eq!(entries.len(), 14);
-    assert_eq!(labels.len(), entries.len(), "no label repeats");
+fn cli_approvals_keep_replace_or_add_by_label_on_both_upgrades() {
+    let text = readme_settings();
+    let fresh = parse_host_settings(&text).unwrap();
+    assert_eq!(fresh.entries().len(), 14);
+    for entry in fresh.entries() {
+        assert_eq!(fresh.state(entry), EntryState::Pending);
+    }
 
-    let keep = upgrade_labels("Keep");
-    let replace = upgrade_labels("Replace");
-    let add = upgrade_labels("Add");
-    let old: BTreeMap<&str, &str> = RELEASE_1_0_0.into_iter().collect();
-    for label in &keep {
-        let entry = entries.iter().find(|e| e.label == *label).unwrap();
+    let readme = file_text("README.md");
+    let (_, upgrade) = readme.split_once("## Upgrading to 2.0.0").unwrap();
+    let (matrix, history) = upgrade.split_once("### Historical: 1.0.0 → 1.1.0").unwrap();
+    let actions: BTreeMap<_, _> = matrix
+        .lines()
+        .filter(|line| line.starts_with("| `github-"))
+        .flat_map(|row| {
+            let columns: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+            columns[0]
+                .split(", ")
+                .map(move |label| (label.trim_matches('`'), (columns[1], columns[2])))
+        })
+        .collect();
+    assert_eq!(actions.len(), 14);
+    let old_10: BTreeMap<_, _> = HISTORICAL_ENTRIES
+        .iter()
+        .filter_map(|&(label, v10, _)| v10.map(|hash| (label, hash)))
+        .collect();
+    let old_11: BTreeMap<_, _> = HISTORICAL_ENTRIES
+        .iter()
+        .map(|&(label, _, v11)| (label, v11))
+        .collect();
+    assert_eq!(old_10.len(), 6);
+    assert_eq!(old_11.len(), 14);
+    // The 1.0 → 1.1 account predates the paged entries: four kept, two changed,
+    // and the eight filtered forms added.
+    let history = history.split_once("\n## ").unwrap().0;
+    let (kept, replaced) = history.split_once("; it replaced ").unwrap();
+    let (replaced, added) = replaced
+        .split_once(" to request assignees and added ")
+        .unwrap();
+    for (&label, &v10) in &old_10 {
+        let account = if old_11[label] == v10 { kept } else { replaced };
+        assert!(account.contains(&format!("`{label}`")), "{label}");
+    }
+    assert_eq!(kept.matches("`github-").count(), 4);
+    assert_eq!(replaced.matches("`github-").count(), 2);
+    assert!(added.contains("eight filtered `-assigned` and `-unassigned` forms"));
+
+    for (from_1_0, approvals) in [(true, old_10), (false, old_11)] {
+        // Host settings after merging by label: the 2.0.0 definitions and the old approvals.
+        let mut merged: Value = serde_json::from_str(&text).unwrap();
+        merged["approvals"] = json!(approvals);
+        let settings = parse_host_settings(&merged.to_string()).unwrap();
+        let mut counts = [0; 3];
+        for entry in settings.entries() {
+            let label = entry.label.as_str();
+            let (v10, v11) = actions[label];
+            let action = if from_1_0 { v10 } else { v11 };
+            let old = approvals.get(label).copied();
+            let expected = match action {
+                "Keep" => {
+                    assert!(label.starts_with("github-runs"));
+                    assert_eq!(old, Some(entry.definition_hash.as_str()));
+                    counts[0] += 1;
+                    EntryState::Approved
+                }
+                "Replace" => {
+                    assert!(!label.starts_with("github-runs"));
+                    assert_ne!(old.unwrap(), entry.definition_hash);
+                    counts[1] += 1;
+                    EntryState::Changed
+                }
+                "Add" => {
+                    assert!(from_1_0 && old.is_none());
+                    assert!(label.contains("-assigned") || label.contains("-unassigned"));
+                    counts[2] += 1;
+                    EntryState::Pending
+                }
+                other => panic!("{label}: unknown upgrade action {other}"),
+            };
+            assert_eq!(settings.state(entry), expected, "{label}");
+            merged["approvals"][label] = json!(entry.definition_hash);
+        }
+        assert_eq!(counts, if from_1_0 { [2, 4, 8] } else { [2, 12, 0] });
+        let approved = parse_host_settings(&merged.to_string()).unwrap();
+        for entry in approved.entries() {
+            assert_eq!(approved.state(entry), EntryState::Approved);
+        }
+
+        let entries = merged["cli"].as_array_mut().unwrap();
+        entries.push(entries[0].clone());
         assert_eq!(
-            Some(&entry.definition_hash.as_str()),
-            old.get(label.as_str()),
-            "{label} is kept, so its 1.0.0 approval must still hold"
+            parse_host_settings(&merged.to_string()).unwrap_err().detail,
+            "cli[14].label repeats the label of cli[0]"
         );
     }
-    for label in &replace {
-        let entry = entries.iter().find(|e| e.label == *label).unwrap();
-        let was = old
-            .get(label.as_str())
-            .expect("a replaced entry existed in 1.0.0");
-        assert_ne!(
-            entry.definition_hash, *was,
-            "{label} changed, so it is replaced"
-        );
-    }
-    for label in &add {
-        assert!(!old.contains_key(label.as_str()), "{label} is new");
-    }
-    let old_labels: BTreeSet<String> = old.keys().map(|l| (*l).to_owned()).collect();
-    assert_eq!(&keep | &replace, old_labels, "keep and replace cover 1.0.0");
-    assert!(keep.is_disjoint(&replace) && add.is_disjoint(&(&keep | &replace)));
-    let all: BTreeSet<String> = labels.iter().map(|l| (*l).to_owned()).collect();
-    assert_eq!(
-        &(&keep | &replace) | &add,
-        all,
-        "the upgrade ends with the fresh list"
-    );
-    assert_eq!((keep.len(), replace.len(), add.len()), (4, 2, 8));
 }
