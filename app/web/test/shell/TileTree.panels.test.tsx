@@ -1,9 +1,10 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { useLayoutEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTauriPanelPort } from '../../src/ipc/panels';
 import { parseDecimalU64, type DecimalU64, type HostId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import type { PanelList, PanelState, PanelSummary, ResultAnnouncement, SpacePanelsView } from '../../src/model/panels';
+import { PANELS_LOADING, type PanelList, type PanelState, type PanelSummary, type ResultAnnouncement, type SpacePanelsView } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { createPageAttempts, type PageAttempts } from '../../src/panels/laterPages';
 import * as lazy from '../../src/renderers/lazy';
@@ -117,6 +118,10 @@ function issuesList(announce: Partial<ResultAnnouncement> | null = {}, state: Pa
   };
 }
 
+function partialIssues(announce?: Partial<ResultAnnouncement>): PanelList {
+  return { ...issuesList(announce), error: 'Some panels are not listed.' };
+}
+
 function holdRefreshListener(): () => void {
   let ready!: () => void;
   listen.mockReturnValue(new Promise<() => void>((resolve) => { ready = () => resolve(() => undefined); }));
@@ -124,12 +129,17 @@ function holdRefreshListener(): () => void {
   return ready;
 }
 
-async function watchIssues(port: MemoryPanelPort) {
+async function watchIssues(
+  port: MemoryPanelPort,
+  initial = issuesList(),
+  onSlots?: (slots: ReadonlyMap<string, PageAttempts> | null) => void,
+) {
   const layoutPort = new MemoryLayoutPort();
   const hosts = snapshot([host('mac', HOST, { kind: 'connected' }, [space(HOST, SPACE.path)])]);
   const inputs = tileInputs(port);
   function WatchedTile() {
     const watched = useSpaceLayout(layoutPort, hosts, SPACE, undefined, port);
+    useLayoutEffect(() => { onSlots?.(watched.pageAttempts); }, [watched.pageAttempts]);
     if (watched.snapshot === null) return null;
     return <TileTree {...inputs} layout={watched.snapshot} panels={watched.panels} pageAttempts={watched.pageAttempts} />;
   }
@@ -141,7 +151,7 @@ async function watchIssues(port: MemoryPanelPort) {
   }
   await act(async () => {
     layoutPort.push(HOST, layout(['issues']));
-    publish(issuesList(), parseDecimalU64('1'));
+    publish(initial, parseDecimalU64('1'));
   });
   return publish;
 }
@@ -164,6 +174,176 @@ const sharedRequest = {
 };
 
 describe('TileTree authored refresh', () => {
+  it('retires dormant slots when changed partial lists replace the painted panel', async () => {
+    const port = new MemoryPanelPort();
+    const reported = vi.fn<(slots: ReadonlyMap<string, PageAttempts> | null) => void>();
+    const publish = await watchIssues(port, partialIssues(), reported);
+    const slot = (id: string) => reported.mock.lastCall?.[0]?.get(id);
+    const first = slot('issues');
+    expect(first?.isLive()).toBe(true);
+    await act(async () => port.resultSends[0]?.resolve(result()));
+    await act(async () => port.kindSends[0]?.resolve({ record: 'combine/row@1', view: refreshView }));
+    const shown = screen.getByText('Shown issue');
+
+    const changed = (id: string): PanelList => {
+      const partial = partialIssues();
+      return { ...partial, panels: partial.panels.map((panel) => ({ ...panel, id })) };
+    };
+    await act(async () => {
+      publish(changed('other'));
+      expect(shown.isConnected).toBe(true);
+      expect(first?.isLive()).toBe(true);
+      fireEvent.keyDown(shown, { key: 'Enter' });
+      expect(port.refreshRequests).toEqual([]);
+    });
+    expect(shown.isConnected).toBe(false);
+    expect(first?.isLive()).toBe(false);
+    const other = slot('other');
+    expect(other?.isLive()).toBe(true);
+
+    act(() => publish(changed('third')));
+    expect(other?.isLive()).toBe(false);
+    expect(slot('third')?.isLive()).toBe(true);
+
+    act(() => publish(partialIssues()));
+    expect(slot('issues')?.isLive()).toBe(true);
+    expect(slot('issues')?.currentFirstPage).not.toBe(first?.currentFirstPage);
+    expect(first?.isLive()).toBe(false);
+  });
+
+  it.each([
+    ['directly', false],
+    ['through a loading marker and an unpainted omission', true],
+  ] as const)('refreshes the same draw after its initially partial watch confirms the first page %s', async (_how, burst) => {
+    const ready = holdRefreshListener();
+    const native = createTauriPanelPort();
+    const port = new MemoryPanelPort();
+    const refresh = vi.spyOn(port, 'requestPanelRefresh').mockImplementation(native.requestPanelRefresh);
+    const publish = await watchIssues(port, partialIssues());
+    await act(async () => port.resultSends[0]?.resolve(result()));
+    await act(async () => port.kindSends[0]?.resolve({ record: 'combine/row@1', view: refreshView }));
+    const shown = screen.getByText('Shown issue');
+    const draw = screen.getByTestId('kind-result-view');
+    fireEvent.keyDown(shown, { key: 'Enter' });
+    expect(refresh).not.toHaveBeenCalled();
+
+    if (burst) {
+      act(() => publish({ ...partialIssues(), panels: [], error: PANELS_LOADING }));
+      expect(screen.getByText('Shown issue')).toBe(shown);
+      fireEvent.keyDown(shown, { key: 'Enter' });
+      expect(refresh).not.toHaveBeenCalled();
+    }
+    act(() => {
+      if (burst) publish({ ...partialIssues(), panels: [] });
+      publish(issuesList());
+    });
+    expect(screen.getByTestId('kind-result-view')).toBe(draw);
+    expect(screen.getByText('Shown issue')).toBe(shown);
+    expect(port.resultSends).toHaveLength(1);
+    expect(port.kindSends).toHaveLength(1);
+    expect(refresh).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(shown, { key: 'Enter' });
+    await act(async () => ready());
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('request_panel_refresh', {
+      ...sharedRequest, provenance: 'gesture', token: expect.stringMatching(/^[0-9a-f]{32}$/),
+    });
+  });
+
+  it('does not give a partial draw’s automatic callback a newer target generation', async () => {
+    const io = installIntersectionObserver();
+    const port = new MemoryPanelPort();
+    const publish = await watchIssues(port, partialIssues());
+    await act(async () => port.resultSends[0]?.resolve(result()));
+    await act(async () => port.kindSends[0]?.resolve({ record: 'combine/row@1', view: refreshView }));
+    const shown = screen.getByText('Shown issue');
+    expect(io.isObserved(shown)).toBe(true);
+    io.sample(shown, 1);
+    await act(async () => io.frame());
+    expect(port.refreshRequests).toEqual([]);
+    io.sample(shown, 0);
+    await act(async () => io.frame());
+    io.sample(shown, 1);
+    for (const observer of io.observers) observer.queueFrame();
+
+    act(() => publish(issuesList({ targetGeneration: nextGeneration })));
+    await act(async () => io.frame());
+    expect(screen.getByText('Shown issue')).toBe(shown);
+    expect(port.resultSends).toHaveLength(1);
+    expect(port.refreshRequests).toEqual([]);
+    fireEvent.keyDown(shown, { key: 'Enter' });
+    expect(port.refreshRequests).toMatchObject([
+      { ...sharedRequest, targetGeneration: nextGeneration, provenance: 'gesture' },
+    ]);
+  });
+
+  const replacement = parseDecimalU64('9007199254740999');
+  it.each([
+    ['a new producing generation', { generation: nextGeneration }],
+    ['a replacement base', { resultId: replacement, generation: nextGeneration }],
+  ])('does not authorize a still-painted partial draw that differs from %s', async (_reason, announcement) => {
+    const port = new MemoryPanelPort();
+    const publish = await watchIssues(port, partialIssues());
+    await act(async () => port.resultSends[0]?.resolve(result()));
+    await act(async () => port.kindSends[0]?.resolve({ record: 'combine/row@1', view: refreshView }));
+    const shown = screen.getByText('Shown issue');
+
+    await act(async () => {
+      publish(issuesList({ targetGeneration: nextGeneration, ...announcement }));
+      fireEvent.keyDown(shown, { key: 'Enter' });
+      expect(port.refreshRequests).toEqual([]);
+    });
+    expect(screen.getByText('Shown issue')).toBe(shown);
+    fireEvent.keyDown(shown, { key: 'Enter' });
+    expect(port.refreshRequests).toEqual([]);
+  });
+
+  it('keeps initially partial button attempts out of history without forgetting later attempts', async () => {
+    const io = installIntersectionObserver();
+    const port = new MemoryPanelPort();
+    const publish = await watchIssues(port, partialIssues());
+    const page = (id: DecimalU64, cursor: string) => ({
+      ...result(id),
+      result: parseResult({ records: [{ title: 'Issue' }], page: { next_cursor: cursor, truncated: false } })!,
+    });
+    await act(async () => port.resultSends[0]?.resolve(page(base, 'second')));
+    await act(async () => port.kindSends[0]?.resolve({
+      record: 'combine/row@1', paging: { mode: 'append', key: '/title' },
+      view: { node: 'list', paging: 'infinite', item: { node: 'text', value: '/title' } },
+    }));
+    const marker = () => screen.queryByTestId('view-page-sentinel');
+    const loadMore = () => fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    const supersede = () => act(async () => port.pageRequests.at(-1)?.resolve({ outcome: 'superseded' }));
+    const cursors = () => port.pageRequests.map(({ cursor }) => cursor);
+    expect(marker()).toBeNull();
+    loadMore();
+    expect(cursors()).toEqual(['second']);
+    await supersede();
+
+    await act(async () => {
+      publish(issuesList());
+      expect(marker()).toBeNull();
+      loadMore(); // This event still belongs to the partial tile snapshot.
+    });
+    expect(cursors()).toEqual(['second', 'second']);
+    await supersede();
+    io.sample(screen.getByTestId('view-page-sentinel'), 1);
+    await act(async () => io.frame());
+    expect(cursors()).toEqual(['second', 'second', 'second']);
+    await supersede();
+
+    const tail = parseDecimalU64('9007199254740996');
+    act(() => publish(partialIssues({ laterPages: [tail] })));
+    expect(port.resultSends.at(-1)?.resultId).toBe(tail);
+    await act(async () => port.resultSends.at(-1)?.resolve(page(tail, 'third')));
+    expect(marker()).toBeNull();
+    loadMore();
+    expect(cursors()).toEqual(['second', 'second', 'second', 'third']);
+    await supersede();
+    act(() => publish(issuesList({ laterPages: [tail] })));
+    expect(marker()).toBeNull(); // An already-authoritative slot did record the partial-list attempt.
+  });
+
   it('checks the accepted generation before invoke while React still shows the old draw', async () => {
     const io = installIntersectionObserver();
     const ready = holdRefreshListener();
@@ -214,7 +394,6 @@ describe('TileTree authored refresh', () => {
     expect(port.manifestSends).toEqual([]);
   });
 
-  const replacement = parseDecimalU64('9007199254740999');
   it.each([
     ['a replacement base', issuesList({ resultId: replacement, generation: nextGeneration, targetGeneration: nextGeneration })],
     ['revoked approval', issuesList({}, 'untrusted')],

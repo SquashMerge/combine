@@ -582,7 +582,8 @@ function DataPanelInstance({
       const provenance = isViewGesture(trigger) ? 'gesture' : 'automatic';
       const automatic = provenance === 'automatic';
       const offer = () => {
-        if (!sessionIsLive() || pageAttemptsRef.current !== watch
+        // Promotion from a partial list enables paging, but keeps the same watch's offer reader.
+        if (!sessionIsLive() || pageAttemptsRef.current?.currentFirstPage !== watch.currentFirstPage
           || nativeRef.current !== nativeSession || live.current.port !== port) return null;
         // The accepted list can change while React still shows this draw.
         const latest = watch.currentFirstPage();
