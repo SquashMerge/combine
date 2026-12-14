@@ -13,14 +13,16 @@ use async_trait::async_trait;
 use tokio::sync::oneshot;
 
 use super::diagram_check::{ENGINE_STACK_BYTES, TIME_LIMIT};
-use super::loader_isolate::{self, StartHook, WorkerOutput, WorkerRequest, WorkerRun};
+use super::loader_isolate::{
+    self, McpHostSources, StartHook, WorkerOutput, WorkerRequest, WorkerRun,
+};
 use crate::model::{cut_json, SpaceId};
 use crate::ports::{
     CliSources, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput,
-    LoaderRequest, LoaderRun, LoaderView, NoCliSources, RunErrorCode, RunFence,
-    ScheduledLoaderRequest, ScheduledLoaderRun, ScheduledViewOutcome, SourceCatalog, Trace,
-    WallClock, ENGINE_CONCURRENCY, LINES_PLACES, LINES_TIME_LIMIT_MS, LINES_WORKERS,
-    LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
+    LoaderRequest, LoaderRun, LoaderView, McpAccess, McpFailure, McpSources, NoCliSources,
+    RunErrorCode, RunFence, ScheduledLoaderRequest, ScheduledLoaderRun, ScheduledViewOutcome,
+    SourceCatalog, Trace, WallClock, ENGINE_CONCURRENCY, LINES_PLACES, LINES_TIME_LIMIT_MS,
+    LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
 };
 
 /// How many `run_loader` runs may wait while every worker is busy.
@@ -251,7 +253,25 @@ impl QuickJsLoaderEngine {
         wall: Arc<dyn WallClock>,
         sources: Arc<dyn CliSources>,
     ) -> QuickJsLoaderEngine {
-        QuickJsLoaderEngine::start_shaped(shape, wall, sources, None)
+        QuickJsLoaderEngine::start_shaped(shape, wall, sources, None, None)
+    }
+
+    /// Starts an engine with an MCP broker. Async broker calls run on `runtime` from the
+    /// synchronous isolate workers; the declaration on each request still controls access.
+    pub fn start_with_mcp(
+        shape: EngineShape,
+        wall: Arc<dyn WallClock>,
+        sources: Arc<dyn CliSources>,
+        mcp: Arc<dyn McpSources>,
+        runtime: tokio::runtime::Handle,
+    ) -> QuickJsLoaderEngine {
+        Self::start_shaped(
+            shape,
+            wall,
+            sources,
+            Some(McpHostSources { mcp, runtime }),
+            None,
+        )
     }
 
     /// [`QuickJsLoaderEngine::start_with_sources`] whose workers call `hook` between receiving
@@ -263,7 +283,13 @@ impl QuickJsLoaderEngine {
         sources: Arc<dyn CliSources>,
         hook: Option<StartHook>,
     ) -> QuickJsLoaderEngine {
-        QuickJsLoaderEngine::start_shaped(EngineShape::loaders_with(limits), wall, sources, hook)
+        QuickJsLoaderEngine::start_shaped(
+            EngineShape::loaders_with(limits),
+            wall,
+            sources,
+            None,
+            hook,
+        )
     }
 
     /// [`QuickJsLoaderEngine::start_with_shape`] whose workers call `hook` between receiving
@@ -272,6 +298,7 @@ impl QuickJsLoaderEngine {
         shape: EngineShape,
         wall: Arc<dyn WallClock>,
         sources: Arc<dyn CliSources>,
+        mcp: Option<McpHostSources>,
         hook: Option<StartHook>,
     ) -> QuickJsLoaderEngine {
         let (events, inbox) = mpsc::channel();
@@ -290,7 +317,7 @@ impl QuickJsLoaderEngine {
                 std::thread::Builder::new()
                     .name(name.into())
                     .spawn(move || {
-                        supervise(shape, &served, &workers_events, &inbox, &wall, hook);
+                        supervise(shape, &served, mcp, &workers_events, &inbox, &wall, hook);
                     })
                     .err()
                     .map(|error| format!("cannot start the loader thread: {error}"))
@@ -390,8 +417,9 @@ impl LoaderEngine for QuickJsLoaderEngine {
     async fn run_in(
         &self,
         space: SpaceId,
-        request: LoaderRequest,
+        mut request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
+        request.mcp_access = McpAccess::Denied;
         self.submit(Admission::RunLoader, Some(space), request, None, None, None)
             .await
             .map(ScheduledLoaderRun::into_run)
@@ -414,8 +442,8 @@ impl LoaderEngine for QuickJsLoaderEngine {
         .await
     }
 
-    /// Maps `lines` through the loader's `onLines` export. The run is never allowed a CLI
-    /// source, a stream, an event or selection context, whatever `request` says.
+    /// Maps `lines` through the loader's `onLines` export. The run is never allowed a CLI or
+    /// MCP source, a stream, an event or selection context, whatever `request` says.
     async fn run_lines(
         &self,
         request: LoaderRequest,
@@ -425,6 +453,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
             page: None,
             selection: None,
             allowed_cli: Some(Vec::new()),
+            mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
             ..request
@@ -436,7 +465,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
 
     /// Maps `lines` through the loader's `onLines` export for `run_loader`: on `run_loader`'s
     /// places and the loader pool, never the stream lane's, under the lane's time limit. The
-    /// run is never allowed a CLI source, a stream, an event or selection context.
+    /// run is never allowed a CLI or MCP source, a stream, an event or selection context.
     async fn run_loader_lines(
         &self,
         request: LoaderRequest,
@@ -446,6 +475,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
             page: None,
             selection: None,
             allowed_cli: Some(Vec::new()),
+            mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
             ..request
@@ -482,45 +512,6 @@ impl Drop for EndMark {
             worker: self.worker,
         });
     }
-}
-
-fn spawn_worker(
-    id: u64,
-    name: String,
-    limits: LoaderLimits,
-    sources: Arc<dyn CliSources>,
-    wall: Arc<dyn WallClock>,
-    events: &mpsc::Sender<Event>,
-    hook: Option<StartHook>,
-) -> Result<Worker, String> {
-    let (requests, inbox) = mpsc::channel();
-    let ended = Arc::new(AtomicBool::new(false));
-    let marker = EndMark {
-        ended: Arc::clone(&ended),
-        worker: id,
-        events: events.clone(),
-    };
-    let answers = events.clone();
-    std::thread::Builder::new()
-        .name(name)
-        .stack_size(ENGINE_STACK_BYTES)
-        .spawn(move || {
-            let _marker = marker;
-            loader_isolate::work(
-                limits,
-                &sources,
-                wall.as_ref(),
-                &inbox,
-                hook.as_ref(),
-                |output| answers.send(Event::Done { worker: id, output }).is_ok(),
-            );
-        })
-        .map_err(|error| format!("cannot start a loader worker: {error}"))?;
-    Ok(Worker {
-        id,
-        requests,
-        ended,
-    })
 }
 
 /// A worker serving a run, and the run's caller.
@@ -565,6 +556,7 @@ struct Supervisor<'a> {
     shape: EngineShape,
     limits: LoaderLimits,
     sources: &'a Arc<dyn CliSources>,
+    mcp: Option<McpHostSources>,
     events: &'a mpsc::Sender<Event>,
     wall: &'a Arc<dyn WallClock>,
     /// The one FIFO, for `run_loader` and scheduled runs alike.
@@ -577,6 +569,43 @@ struct Supervisor<'a> {
 }
 
 impl Supervisor<'_> {
+    fn spawn_worker(&self, id: u64, name: String) -> Result<Worker, String> {
+        let (requests, inbox) = mpsc::channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let marker = EndMark {
+            ended: Arc::clone(&ended),
+            worker: id,
+            events: self.events.clone(),
+        };
+        let answers = self.events.clone();
+        let limits = self.limits;
+        let sources = Arc::clone(self.sources);
+        let mcp = self.mcp.clone();
+        let wall = Arc::clone(self.wall);
+        let hook = self.hook.clone();
+        std::thread::Builder::new()
+            .name(name)
+            .stack_size(ENGINE_STACK_BYTES)
+            .spawn(move || {
+                let _marker = marker;
+                loader_isolate::work(
+                    limits,
+                    &sources,
+                    mcp,
+                    wall.as_ref(),
+                    &inbox,
+                    hook.as_ref(),
+                    |output| answers.send(Event::Done { worker: id, output }).is_ok(),
+                );
+            })
+            .map_err(|error| format!("cannot start a loader worker: {error}"))?;
+        Ok(Worker {
+            id,
+            requests,
+            ended,
+        })
+    }
+
     /// Handles one event. False means the engine was dropped.
     fn handle(&mut self, event: Event) -> bool {
         match event {
@@ -683,15 +712,7 @@ impl Supervisor<'_> {
                 } else {
                     "combined-loader-run".to_owned()
                 };
-                match spawn_worker(
-                    id,
-                    name,
-                    self.limits,
-                    Arc::clone(self.sources),
-                    Arc::clone(self.wall),
-                    self.events,
-                    self.hook.clone(),
-                ) {
+                match self.spawn_worker(id, name) {
                     Ok(worker) => worker,
                     Err(reason) => {
                         let error = LoaderEngineError::Unavailable(reason);
@@ -755,6 +776,7 @@ impl Supervisor<'_> {
 fn supervise(
     shape: EngineShape,
     sources: &Arc<dyn CliSources>,
+    mcp: Option<McpHostSources>,
     events: &mpsc::Sender<Event>,
     inbox: &Receiver<Event>,
     wall: &Arc<dyn WallClock>,
@@ -764,6 +786,7 @@ fn supervise(
         shape,
         limits: shape.limits,
         sources,
+        mcp,
         events,
         wall,
         waiting: VecDeque::new(),
@@ -817,6 +840,8 @@ pub(super) struct Caught {
     pub(super) thrown_null: bool,
     /// The `code` of a thrown `SourceError`, as the loader set it.
     pub(super) source_code: Option<String>,
+    /// The thrown error itself was made by the MCP host, not just named `SourceError`.
+    pub(super) mcp_denial: bool,
 }
 
 impl Caught {
@@ -962,6 +987,14 @@ pub(super) fn classify(
                 Ending::Discard,
             )
         }
+        Raw::Threw(_, caught) if caught.mcp_denial => (
+            failed(
+                RunErrorCode::NotApproved,
+                McpFailure::NotApproved.summary().to_owned(),
+                Some(loader_message(&caught)),
+            ),
+            Ending::Keep,
+        ),
         Raw::Threw(_, caught) if caught.source_code.as_deref() == Some("not_approved") => (
             failed(
                 RunErrorCode::NotApproved,
@@ -1037,6 +1070,7 @@ mod tests {
             params: "{}".to_owned(),
             selection: None,
             allowed_cli: None,
+            mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
             record_schema: None,
@@ -1484,6 +1518,7 @@ mod tests {
             params: "{}".to_owned(),
             selection: None,
             allowed_cli: None,
+            mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
             record_schema: None,
@@ -1884,6 +1919,7 @@ mod tests {
                 "export default async function load(ctx) {{ return []; }}\n\
                  export async function onLines(ctx, lines) {{ {body} }}"
             ),
+            mcp_access: McpAccess::Denied,
             ..loader("return [];")
         }
     }
@@ -1893,6 +1929,7 @@ mod tests {
             EngineShape::stream_lane(),
             Arc::new(Clock),
             Arc::new(NoCliSources),
+            None,
             hook,
         )
     }

@@ -198,9 +198,10 @@ pub use settings_edit::{
     check_setting, edit_setting, same_setting_value, SaveRefusal, SettingEdit,
 };
 pub use sources::{
-    SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
-    SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES, SOURCE_CACHE_MAX_BYTES,
-    SOURCE_CACHE_MAX_ENTRIES, SOURCE_PERMITS,
+    McpAdmission, McpClock, McpOutcome, McpPending, McpRetire, McpStart, McpTimeoutNotice,
+    McpWaiter, SourceBroker, SourceLimits, SourceParts, WeakSourceBroker, BACKOFF_FIRST_MS,
+    BACKOFF_FORGET_MS, BACKOFF_MAX_MS, SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES,
+    SOURCE_CACHE_MAX_BYTES, SOURCE_CACHE_MAX_ENTRIES, SOURCE_PERMITS,
 };
 pub use spaces::Spaces;
 pub use spawn::{PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT};

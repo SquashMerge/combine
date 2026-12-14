@@ -31,6 +31,12 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 - It throws a `SourceError` whose code is `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`. An uncaught `not_approved` fails the run with `not_approved`.
 - A command is stopped after its `timeout_ms`, at most 8 seconds. No command starts in the run's last 500 ms.
 
+`await ctx.mcp.call(server, tool, args)` calls one tool from a scheduled plugin panel's `load`. The approved execution manifest must declare the exact `server/tool` in `capabilities.mcp`, and the user must separately approve the current server definition and the case-sensitive tool name. `args` must be an explicit JSON object, even when empty, at most 983,040 bytes as compact JSON and 32 levels deep. The result is `{content, structuredContent}`; `structuredContent` is `null` when the tool omitted it. Treat both as untrusted data.
+
+- `ctx.mcp.call` throws `SourceError`: `not_approved`, `bad_args`, `auth_required`, `source_failed`, `source_timeout` or `rate_limited`. The message is the daemon's, not the peer's. `run_loader` (even with `plugin`) and both live and sampled `onLines` answer `not_approved` without contacting a server. Test the call through a trusted panel.
+- A fresh result keeps its fetch time when cached or shared. The execution timeout is the host's `timeout_ms`; the time spent waiting also counts against the loader's budget. No new call starts in the last 500 ms of the run.
+- `list_sources` only shows stored metadata and effective approved tool names; it doesn't query a live catalog. `ctx.mcp` has only `call`. Live `tools/list` and `readOnlyHint` suggestions are deferred to #340.
+
 `ctx.event` is the space event that triggered the run, or `null`. It is the bus's event (`seq`, `topic`, `source`, `provenance`, `payload` as an object and so on) plus `coalesced`, the number of matching events dropped since the last event run. Its payload is untrusted data.
 
 `ctx.events` has two methods, and both take only topics the panel type declares in `refresh.on_event`, or ones a declared pattern covers:
@@ -40,7 +46,7 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 
 A topic that is not a string, a handler that is not a function, or a list or limit out of range throws a `TypeError` first. Only then does an undeclared topic throw an `EventsError` with code `undeclared_topic`. `run_loader` declares no topics: there `ctx.event` is `null` and both methods throw `undeclared_topic`, so test event code through a panel.
 
-Reading `ctx.mcp`, `ctx.files`, `ctx.terminal`, `ctx.state` or `ctx.lib` throws. A panel that declares `paging` gets `ctx.page`, a deep-frozen `{ cursor }`: `cursor` is `null` for the first page and otherwise the cursor the previous page returned; `run_loader` with `paging` runs the first page. Without paging, reading `ctx.page` throws. Each record of a paged result must hold the paging key, and no two records of one result may share its value; a result that breaks this fails with `invalid_output`.
+Reading `ctx.files`, `ctx.terminal`, `ctx.state` or `ctx.lib` throws. A panel that declares `paging` gets `ctx.page`, a deep-frozen `{ cursor }`: `cursor` is `null` for the first page and otherwise the cursor the previous page returned; `run_loader` with `paging` runs the first page. Without paging, reading `ctx.page` throws. Each record of a paged result must hold the paging key, and no two records of one result may share its value; a result that breaks this fails with `invalid_output`.
 
 ## Record types
 
@@ -97,7 +103,7 @@ It returns `outcome`, `type`, `error`, `counts`, `page`, `as_of`, `trace`, `show
 - `outcome` is `ok`, `partial` (records, with source errors) or `failed`.
 - A failed run's `error` has a code: `loader_error`, `time_limit`, `memory_limit`, `invalid_output` (with the record index and a JSON pointer to the problem), `not_approved` or `empty_with_errors`. It also holds the daemon's message and the loader's own message, at most 1 KiB.
 - `counts` describes the validated result, not the sample. `records` and `errors` show at most the first 20 whole records and five errors, and `shown` counts the sample. The encoded reply has a separate 64 KiB budget: whole records are dropped before errors to fit.
-- `trace` lists each `ctx.cli.run` call with its source's label and outcome.
+- `trace` lists source calls with their checked labels and outcomes. A refused `ctx.mcp.call` is traced as `mcp` with label `not approved`.
 - `as_of` defaults to the oldest fetch time of the CLI results the run used.
 - Up to 4 loaders run at once on a host, and up to 8 `run_loader` calls may be running or waiting. Past that the call fails with `busy`.
 

@@ -24,7 +24,7 @@ use crate::model::{
     parse_host_settings, EntryState, HostSettings, SettingsError, SettingsErrorKind,
     SETTINGS_MAX_BYTES,
 };
-use crate::ports::{SettingsSnapshot, SettingsState, SettingsWatch};
+use crate::ports::{McpGrant, McpGrants, McpTool, SettingsSnapshot, SettingsState, SettingsWatch};
 
 /// How often the file is read again even when the watch reported nothing, and a watch that
 /// failed to arm is tried again.
@@ -40,15 +40,31 @@ enum Found {
 
 struct Current {
     snapshot: SettingsSnapshot,
+    grants: McpGrants,
     last: Option<Found>,
     /// A valid file was loaded at some point.
     loaded_once: bool,
+}
+
+impl Current {
+    fn publish(&mut self, settings: HostSettings, state: SettingsState) {
+        let settings = Arc::new(settings);
+        let generation = self.snapshot.generation + 1;
+        self.grants.publish(&settings, || {
+            self.snapshot = SettingsSnapshot {
+                settings: Arc::clone(&settings),
+                state,
+                generation,
+            };
+        });
+    }
 }
 
 struct Inner {
     path: PathBuf,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     current: Mutex<Current>,
+    reading: Mutex<()>,
 }
 
 /// settings.json, read and watched.
@@ -106,9 +122,11 @@ impl FsSettingsWatch {
                 log,
                 current: Mutex::new(Current {
                     snapshot: SettingsSnapshot::missing(),
+                    grants: McpGrants::default(),
                     last: None,
                     loaded_once: false,
                 }),
+                reading: Mutex::new(()),
             }),
         };
         watch.reread();
@@ -125,6 +143,10 @@ impl SettingsWatch for FsSettingsWatch {
     fn current(&self) -> SettingsSnapshot {
         self.inner.lock().snapshot.clone()
     }
+
+    fn mcp_grant(&self, tool: &McpTool) -> Option<McpGrant> {
+        self.inner.lock().grants.get(tool)
+    }
 }
 
 impl Inner {
@@ -133,8 +155,11 @@ impl Inner {
     }
 
     fn reread(&self) {
-        let read = read_file(&self.path);
         let line = {
+            // A manual reread and a watch notification must not publish in reverse
+            // read order. Readers of the effective settings don't take this lock.
+            let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+            let read = read_file(&self.path);
             let mut current = self.lock();
             if current.last.as_ref() == Some(&read) {
                 return;
@@ -156,11 +181,7 @@ impl Inner {
                 let was_loaded = current.loaded_once;
                 let changed = current.snapshot.state != SettingsState::Missing;
                 if changed {
-                    current.snapshot = SettingsSnapshot {
-                        settings: Arc::new(HostSettings::empty()),
-                        state: SettingsState::Missing,
-                        generation: current.snapshot.generation + 1,
-                    };
+                    current.publish(HostSettings::empty(), SettingsState::Missing);
                 }
                 current.loaded_once = false;
                 return was_loaded
@@ -187,11 +208,7 @@ impl Inner {
                             .iter()
                             .filter(|entry| settings.state(entry) == EntryState::Approved)
                             .count();
-                        current.snapshot = SettingsSnapshot {
-                            settings: Arc::new(settings),
-                            state: SettingsState::Loaded,
-                            generation: current.snapshot.generation + 1,
-                        };
+                        current.publish(settings, SettingsState::Loaded);
                         current.loaded_once = true;
                         return Some(format!(
                             "{path} loaded: {sources} CLI sources, {approved} approved"

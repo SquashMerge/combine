@@ -30,9 +30,10 @@ use crate::model::{cut_json, json_len, SpaceId};
 use crate::ports::{
     CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError,
     LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
-    LoaderViewReceipt, LoaderViewVerdict, RunErrorCode, RunFence, ScheduledViewOutcome,
-    StreamRefusal, StreamRequest, StreamSpec, Trace, TraceEntry, TraceKind, TraceOutcome,
-    ViewCheck, ViewCheckError, ViewDiagnostic, WallClock, RUN_MARGIN_MS,
+    LoaderViewReceipt, LoaderViewVerdict, McpAccess, McpArguments, McpCall, McpFailure, McpSources,
+    McpTool, RunErrorCode, RunFence, ScheduledViewOutcome, StreamRefusal, StreamRequest,
+    StreamSpec, Trace, TraceEntry, TraceKind, TraceOutcome, ViewCheck, ViewCheckError,
+    ViewDiagnostic, WallClock, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH, RUN_MARGIN_MS,
 };
 
 const BINDER_SOURCE: &str = include_str!("vendor/binder.js");
@@ -282,15 +283,16 @@ fn view_summary(prefix: &str, separator: &str, error: &Object<'_>) -> rquickjs::
 /// host function `cliHost(label, argsText)`, the run's triggering `event` (deep-frozen, or `null`)
 /// and a frozen `events`, whose `on` and `recent` call the host functions `eventsOn(topic)` and
 /// `eventsRecent(topicsText, limit)`. `ctx.cli.stream` checks the shape of its arguments and
-/// calls `streamHost(label, argsText, shapeOk)`, which answers JSON text. A lines run is one
-/// whose `linesText` isn't null: it calls the loader's `onLines` with `ctx` and the deep-frozen
-/// parsed lines. The limits in `events.recent` are `EVENTS_KEEP_DEFAULT`,
-/// `EVENTS_KEEP_MAX` and `ON_EVENT_MAX`. The runner answers a promise of the loader's
-/// result as JSON text: `undefined` for no value, `null` when writing it ran out of stack,
-/// `false` for anything else JSON can't hold. Scheduled loads also get a deep-frozen selection
-/// snapshot as `ctx.state` and `ctx.selection`. Its ninth argument, `recordCheck`, is the host
+/// calls `streamHost(label, argsText, shapeOk)`, which answers JSON text. `ctx.mcp.call` passes
+/// raw values to its host, which invokes the private normalizer only after checking authority.
+/// A lines run has non-null `linesText`: it calls the loader's `onLines` with `ctx` and the
+/// deep-frozen parsed lines. The limits in `events.recent` are `EVENTS_KEEP_DEFAULT`,
+/// `EVENTS_KEEP_MAX` and `ON_EVENT_MAX`. The runner returns a private MCP denial identity check
+/// and a promise of the loader's result as JSON text: `undefined` for no value, `null` when
+/// writing it ran out of stack, `false` for anything else JSON can't hold. Scheduled loads also
+/// get a deep-frozen selection snapshot as `ctx.state` and `ctx.selection`. `recordCheck` is the host
 /// validator's function or `null`: when it isn't `null`, the runner calls it once with the text
-/// `JSON.stringify` gave, and answers that same text. Its eleventh, `pageText`, is the JSON of
+/// `JSON.stringify` gave, and answers that same text. `pageText` is the JSON of
 /// `{ cursor }` for a `load` run of a paged panel, or `null`: the runner deep-freezes it as
 /// `ctx.page`, and without it reading `ctx.page` throws.
 ///
@@ -300,8 +302,9 @@ fn view_summary(prefix: &str, separator: &str, error: &Object<'_>) -> rquickjs::
 const RUNNER_SOURCE: &str = r#"(function () {
   "use strict";
   const { parse, stringify } = JSON;
-  const { freeze, keys, defineProperty } = Object;
-  const { apply, get } = Reflect;
+  const { freeze, keys, defineProperty, create, getPrototypeOf, setPrototypeOf,
+          getOwnPropertyDescriptor } = Object;
+  const { apply, get, ownKeys } = Reflect;
   const then = Promise.prototype.then;
   const resolve = Promise.resolve.bind(Promise);
   const ProxyOf = Proxy;
@@ -338,8 +341,13 @@ const RUNNER_SOURCE: &str = r#"(function () {
   });
   const ErrorOf = Error;
   const isArray = Array.isArray;
-  const ABSENT = freeze({ mcp: true, files: true, terminal: true, state: true, lib: true, page: true });
-  const isInteger = Number.isInteger;
+  const ABSENT = freeze({ files: true, terminal: true, state: true, lib: true, page: true });
+  const { isInteger, isFinite } = Number;
+  const objectProto = Object.prototype;
+  const arrayProto = Array.prototype;
+  const mcpDenials = new WeakSet();
+  const noteMcpDenial = WeakSet.prototype.add.bind(mcpDenials);
+  const isMcpDenial = WeakSet.prototype.has.bind(mcpDenials);
   function deepFreeze(value) {
     if (value !== null && typeof value === "object") {
       const names = keys(value);
@@ -398,6 +406,70 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
+  // Copy only JSON data, without calling getters or letting toJSON, sparse arrays, coercion
+  // or prototype changes silently replace values. The depth cap also excludes cycles.
+  function mcpArgs(args, maxBytes, maxDepth) {
+    const invalid = {};
+    let remaining = maxBytes;
+    function charge(count) {
+      remaining -= count;
+      if (remaining < 0) throw invalid;
+    }
+    function copy(value, depth) {
+      charge(1);
+      if (value === null || typeof value === "boolean") return value;
+      if (typeof value === "string") {
+        charge(value.length);
+        return value;
+      }
+      if (typeof value === "number" && isFinite(value)) return value;
+      if (typeof value !== "object" || depth > maxDepth) throw invalid;
+      const array = isArray(value);
+      const proto = getPrototypeOf(value);
+      if (proto !== null && proto !== (array ? arrayProto : objectProto)) throw invalid;
+      const names = ownKeys(value);
+      const result = array ? setPrototypeOf([], null) : create(null);
+      function field(name) {
+        const entry = getOwnPropertyDescriptor(value, name);
+        if (!entry || !entry.enumerable || !apply(hasOwn, entry, ["value"])) throw invalid;
+        return copy(entry.value, depth + 1);
+      }
+      if (array) {
+        const length = getOwnPropertyDescriptor(value, "length").value;
+        if (!isInteger(length) || length < 0 || names.length !== length + 1) throw invalid;
+        for (let i = 0; i < length; i += 1) result[i] = field(i);
+      } else {
+        for (let i = 0; i < names.length; i += 1) {
+          const name = names[i];
+          if (typeof name !== "string") throw invalid;
+          charge(name.length);
+          result[name] = field(name);
+        }
+      }
+      return result;
+    }
+    try {
+      if (args === null || typeof args !== "object" || isArray(args)) return undefined;
+      const text = stringify(copy(args, 1));
+      return text.length <= maxBytes ? text : undefined;
+    } catch (error) {
+      let oom = false;
+      try { oom = error instanceof Internal && error.message === "out of memory"; } catch {}
+      if (oom) throw error;
+      return undefined;
+    }
+  }
+  function mcpOf(mcpHost) {
+    return freeze({
+      call: async function call(server, tool, args) {
+        const answer = parse(mcpHost(server, tool, args, mcpArgs));
+        if (answer.ok) return answer.value;
+        const error = sourceError(answer.code, answer.message);
+        if (answer.code === "not_approved") noteMcpDenial(error);
+        throw error;
+      },
+    });
+  }
   const BAD_ON = "ctx.events.on takes a declared topic and a handler function";
   const BAD_RECENT = "ctx.events.recent takes a list of 1 to 16 declared topics and an optional limit from 1 to 200";
   const UNDECLARED = "ctx.events takes only topics this panel's on_event declares, or ones they cover";
@@ -430,7 +502,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
-  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck, selectionText, pageText) {
+  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck, selectionText, pageText, mcpHost) {
     const triggered = parse(eventText);
     let event = null;
     if (triggered !== null) {
@@ -438,7 +510,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       event.coalesced = triggered.coalesced;
       deepFreeze(event);
     }
-    const members = { params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost, streamHost), event, events: eventsOf(event, eventsOn, eventsRecent) };
+    const members = { params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost, streamHost), mcp: mcpOf(mcpHost), event, events: eventsOf(event, eventsOn, eventsRecent) };
     if (selectionText != null) {
       const selection = deepFreeze(parse(selectionText));
       members.state = selection.state;
@@ -449,14 +521,14 @@ const RUNNER_SOURCE: &str = r#"(function () {
       __proto__: null,
       get(target, key, receiver) {
         if (typeof key === "string" && apply(hasOwn, ABSENT, [key]) && !apply(hasOwn, target, [key])) {
-          throw new Type("ctx." + key + " isn't available: in this release a loader's ctx has only params, cli, event and events");
+          throw new Type("ctx." + key + " isn't available: in this release a loader's ctx has only params, cli, mcp, event and events");
         }
         return get(target, key, receiver);
       },
     });
     const lines = linesText === null ? null : deepFreeze(parse(linesText));
     const started = apply(then, resolve(undefined), [() => (lines === null ? load(ctx) : load(ctx, lines))]);
-    return apply(then, started, [(result) => {
+    const completed = apply(then, started, [(result) => {
       let text;
       try {
         text = stringify(result);
@@ -468,6 +540,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       if (recordCheck !== null && typeof text === "string") recordCheck(text);
       return text;
     }]);
+    return [completed, isMcpDenial];
   };
 })()
 "#;
@@ -482,11 +555,18 @@ struct LoaderRuntime {
 
 pub(super) struct IsolateState {
     limits: LoaderLimits,
+    mcp: Option<McpHostSources>,
     runtime: Option<LoaderRuntime>,
     last_build_error: Option<String>,
     builds: u64,
     #[cfg(test)]
     leave_job_pending: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct McpHostSources {
+    pub(super) mcp: Arc<dyn McpSources>,
+    pub(super) runtime: tokio::runtime::Handle,
 }
 
 /// One run as the worker receives it: the loader and the space its CLI sources run in.
@@ -521,12 +601,16 @@ pub(super) type WorkerOutput = Result<WorkerRun, LoaderEngineError>;
 pub(super) fn work(
     limits: LoaderLimits,
     sources: &Arc<dyn CliSources>,
+    mcp: Option<McpHostSources>,
     wall: &dyn WallClock,
     requests: &Receiver<WorkerRequest>,
     hook: Option<&StartHook>,
     mut answer: impl FnMut(WorkerOutput) -> bool,
 ) {
-    let mut state = IsolateState::new(limits);
+    let mut state = IsolateState {
+        mcp,
+        ..IsolateState::new(limits)
+    };
     while let Ok(WorkerRequest {
         request,
         space,
@@ -712,8 +796,27 @@ fn pump<'js>(ctx: &Ctx<'js>, first_job_error: &mut Option<Value<'js>>) {
     }
 }
 
-fn rejection<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> Caught {
+fn rejection<'js>(
+    ctx: &Ctx<'js>,
+    promise: &Promise<'js>,
+    is_mcp_denial: Option<&Function<'js>>,
+) -> Caught {
     match promise.result::<Value>() {
+        Some(Err(Error::Exception)) => {
+            let thrown = ctx.catch();
+            if is_mcp_denial
+                .is_some_and(|check| matches!(check.call::<_, bool>((thrown.clone(),)), Ok(true)))
+            {
+                Caught {
+                    name: Some("SourceError".to_owned()),
+                    message: Some(McpFailure::NotApproved.summary().to_owned()),
+                    mcp_denial: true,
+                    ..Caught::default()
+                }
+            } else {
+                thrown_from(ctx, thrown)
+            }
+        }
         Some(Err(error)) => caught_from(ctx, error),
         _ => Caught::default(),
     }
@@ -737,13 +840,13 @@ fn settled<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> Raw {
     }
 }
 
-/// What a run's CLI calls left behind.
+/// What a run's host calls left behind.
 #[derive(Default)]
-struct CliRecord {
+struct HostRecord {
     trace: Trace,
     /// The host refused a call as `not_approved`: only then does a thrown `SourceError` with
     /// that code count as the host's own.
-    refused_not_approved: bool,
+    cli_refused_not_approved: bool,
     /// Whether `ctx.cli.stream` was called: it may be once per run.
     stream_called: bool,
     /// The stream entry `ctx.cli.stream` resolved.
@@ -752,18 +855,20 @@ struct CliRecord {
     on_lines: bool,
 }
 
-/// The host side of `ctx.cli.run`: one blocking call into the CLI sources.
-struct CliHost {
+/// The host side of the loader's source calls.
+struct SourceHost {
     sources: Arc<dyn CliSources>,
     space: Option<SpaceId>,
     /// The labels the run may call; `None` filters nothing.
     allowed: Option<Arc<BTreeSet<String>>>,
+    mcp: Option<McpHostSources>,
+    mcp_access: McpAccess,
     /// The run's deadline, in nanoseconds after `origin`.
     due: u64,
     origin: Instant,
     /// Whether the run may call `ctx.cli.stream`.
     may_stream: bool,
-    record: Rc<RefCell<CliRecord>>,
+    record: Rc<RefCell<HostRecord>>,
 }
 
 const STREAM_UNAVAILABLE: &str =
@@ -771,7 +876,7 @@ const STREAM_UNAVAILABLE: &str =
 const STREAM_ONCE: &str = "ctx.cli.stream can be called once per run";
 const STREAM_BAD_ARGS: &str = "ctx.cli.stream takes a label string and an args object of the source's slots (omit args for a source with none)";
 
-impl CliHost {
+impl SourceHost {
     /// Answers `ctx.cli.stream(label, …)` as JSON text: `{"ok":true}`, `{"ok":false,
     /// "type":true,"message":..}` for a `TypeError`, or `{"ok":false,"code":..,"message":..}`
     /// for a `SourceError`. The call checks only and starts nothing.
@@ -825,7 +930,7 @@ impl CliHost {
         match refusal {
             Some(StreamRefusal::BadArgs) => source_error(CliErrorCode::BadArgs, STREAM_BAD_ARGS),
             _ => {
-                record.refused_not_approved = true;
+                record.cli_refused_not_approved = true;
                 let message = CliAnswer::denied()
                     .result
                     .err()
@@ -867,7 +972,7 @@ impl CliHost {
             ),
             Ok(CliValue::Json(value)) => format!(r#"{{"ok":true,"kind":"json","value":{value}}}"#),
             Err(CliError { code, message }) => {
-                record.refused_not_approved |= code == CliErrorCode::NotApproved;
+                record.cli_refused_not_approved |= code == CliErrorCode::NotApproved;
                 format!(
                     r#"{{"ok":false,"code":"{}","message":{}}}"#,
                     code.as_str(),
@@ -876,13 +981,98 @@ impl CliHost {
             }
         }
     }
+
+    fn mcp_failure(&self, error: McpFailure, label: &str) -> String {
+        let entry = match error {
+            McpFailure::NotApproved => TraceEntry::denied(TraceKind::Mcp),
+            _ => TraceEntry {
+                kind: TraceKind::Mcp,
+                label: label.to_owned(),
+                outcome: match error {
+                    McpFailure::Timeout => TraceOutcome::Timeout,
+                    McpFailure::Cancelled => TraceOutcome::Cancelled,
+                    _ => TraceOutcome::Failed,
+                },
+            },
+        };
+        self.record.borrow_mut().trace.record(entry);
+        format!(
+            r#"{{"ok":false,"code":"{}","message":{}}}"#,
+            error.code(),
+            json_string(error.summary())
+        )
+    }
+
+    fn call_mcp<'js>(
+        &self,
+        server: Value<'js>,
+        tool: Value<'js>,
+        args: Value<'js>,
+        normalize: Function<'js>,
+    ) -> rquickjs::Result<String> {
+        let entered_at = Instant::now();
+        let (McpAccess::Declared(declared), Some(sources), Some(space)) =
+            (&self.mcp_access, &self.mcp, &self.space)
+        else {
+            return Ok(self.mcp_failure(McpFailure::NotApproved, ""));
+        };
+        let checked_tool = || {
+            let server = server.as_string()?.to_string().ok()?;
+            let tool = tool.as_string()?.to_string().ok()?;
+            McpTool::new(&server, &tool).ok()
+        };
+        let Some(tool) = checked_tool() else {
+            return Ok(self.mcp_failure(McpFailure::BadArgs, "invalid MCP call"));
+        };
+        let label = format!("{}/{}", tool.server(), tool.tool());
+        if !declared.iter().any(|entry| entry == &label) {
+            return Ok(self.mcp_failure(McpFailure::NotApproved, ""));
+        }
+        let approved = match sources.mcp.approve(&tool) {
+            Ok(approved) => approved,
+            Err(error) => return Ok(self.mcp_failure(error, &label)),
+        };
+        let normalized: Option<String> =
+            normalize.call((args, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH))?;
+        let Some(arguments) = normalized
+            .filter(|text| text.len() <= MCP_VALUE_MAX_BYTES)
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|value| McpArguments::new(value).ok())
+        else {
+            return Ok(self.mcp_failure(McpFailure::BadArgs, &label));
+        };
+        // The broker counts the call's time from when it entered the host, and stops before
+        // the run's own end; both go over as millisecond budgets, as a CLI call's does.
+        let spent_ms = u64::try_from(entered_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let used = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let loader_left_ms = self.due.saturating_sub(used) / 1_000_000;
+        match sources.runtime.block_on(sources.mcp.call(McpCall {
+            space: space.clone(),
+            approved,
+            arguments,
+            spent_ms,
+            loader_left_ms,
+        })) {
+            Ok(answer) => {
+                let mut record = self.record.borrow_mut();
+                record.trace.note_fetch(answer.fetched_unix_ms);
+                record.trace.record(TraceEntry {
+                    kind: TraceKind::Mcp,
+                    label,
+                    outcome: answer.outcome,
+                });
+                Ok(format!(r#"{{"ok":true,"value":{}}}"#, answer.value))
+            }
+            Err(error) => Ok(self.mcp_failure(error, &label)),
+        }
+    }
 }
 
 /// The host side of `ctx.events`: the run's declared topics and the ring events it may read.
 struct EventsHost {
     events: LoaderEvents,
     /// The run's record, where each `recent` call leaves its trace entries.
-    record: Rc<RefCell<CliRecord>>,
+    record: Rc<RefCell<HostRecord>>,
 }
 
 impl EventsHost {
@@ -938,7 +1128,7 @@ fn json_string(text: &str) -> String {
 fn run_in<'js>(
     ctx: &Ctx<'js>,
     request: &LoaderRequest,
-    host: CliHost,
+    host: SourceHost,
     events: EventsHost,
     lines: Option<&str>,
     validator: Option<Rc<HostValidator>>,
@@ -966,6 +1156,13 @@ fn run_in<'js>(
         }
     }) {
         Ok(stream) => stream,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+    };
+    let mcp = match Function::new(ctx.clone(), {
+        let host = Rc::clone(&host);
+        move |server, tool, args, normalize| host.call_mcp(server, tool, args, normalize)
+    }) {
+        Ok(mcp) => mcp,
         Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
     };
     let events = Rc::new(events);
@@ -1016,7 +1213,7 @@ fn run_in<'js>(
     pump(ctx, first_job_error);
     match loaded.state() {
         PromiseState::Pending => return Raw::NeverSettled(Stage::Load, None),
-        PromiseState::Rejected => return Raw::Threw(Stage::Load, rejection(ctx, &loaded)),
+        PromiseState::Rejected => return Raw::Threw(Stage::Load, rejection(ctx, &loaded, None)),
         PromiseState::Resolved => {}
     }
     let export = if lines.is_some() {
@@ -1065,7 +1262,7 @@ fn run_in<'js>(
         .as_ref()
         .filter(|_| lines.is_none())
         .map(|page| serde_json::json!({ "cursor": page.cursor }).to_string());
-    let mut arguments = Args::new(ctx.clone(), 11);
+    let mut arguments = Args::new(ctx.clone(), 12);
     let pushed = arguments
         .push_arg(load)
         .and_then(|()| arguments.push_arg(request.params.as_str()))
@@ -1077,18 +1274,28 @@ fn run_in<'js>(
         .and_then(|()| arguments.push_arg(lines_arg))
         .and_then(|()| arguments.push_arg(record_check))
         .and_then(|()| arguments.push_arg(selection_text.as_deref()))
-        .and_then(|()| arguments.push_arg(page_text.as_deref()));
+        .and_then(|()| arguments.push_arg(page_text.as_deref()))
+        .and_then(|()| arguments.push_arg(mcp));
     if let Err(error) = pushed {
         return Raw::Threw(Stage::Setup, caught_from(ctx, error));
     }
-    let promise = match runner.call_arg::<Promise>(arguments) {
-        Ok(promise) => promise,
+    let started = match runner.call_arg::<Array>(arguments) {
+        Ok(started) => started,
         Err(error) => return Raw::Threw(Stage::Run, caught_from(ctx, error)),
+    };
+    let (promise, is_mcp_denial) = match started
+        .get::<Promise>(0)
+        .and_then(|promise| Ok((promise, started.get::<Function>(1)?)))
+    {
+        Ok(started) => started,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
     };
     pump(ctx, first_job_error);
     match promise.state() {
         PromiseState::Pending => Raw::NeverSettled(Stage::Run, None),
-        PromiseState::Rejected => Raw::Threw(Stage::Run, rejection(ctx, &promise)),
+        PromiseState::Rejected => {
+            Raw::Threw(Stage::Run, rejection(ctx, &promise, Some(&is_mcp_denial)))
+        }
         PromiseState::Resolved => settled(ctx, &promise),
     }
 }
@@ -1097,6 +1304,7 @@ impl IsolateState {
     pub(super) fn new(limits: LoaderLimits) -> IsolateState {
         IsolateState {
             limits,
+            mcp: None,
             runtime: None,
             last_build_error: None,
             builds: 0,
@@ -1186,14 +1394,16 @@ impl IsolateState {
                 )));
             }
         };
-        let record = Rc::new(RefCell::new(CliRecord::default()));
-        let host = CliHost {
+        let record = Rc::new(RefCell::new(HostRecord::default()));
+        let host = SourceHost {
             sources: Arc::clone(sources),
             space,
             allowed: request
                 .allowed_cli
                 .as_ref()
                 .map(|labels| Arc::new(labels.iter().cloned().collect())),
+            mcp: self.mcp.clone(),
+            mcp_access: request.mcp_access.clone(),
             due,
             origin: runtime.origin,
             may_stream: request.may_stream && lines.is_none(),
@@ -1228,11 +1438,11 @@ impl IsolateState {
             context.with(|ctx| ctx.eval::<(), _>("queueMicrotask(() => {});").unwrap());
         }
         let mut record = std::mem::take(&mut *record.borrow_mut());
-        if record.refused_not_approved {
+        if record.cli_refused_not_approved {
             record.trace.note_refused_not_approved();
         }
         if let Raw::Threw(_, caught) = &mut raw {
-            if !record.refused_not_approved {
+            if !record.cli_refused_not_approved {
                 caught.source_code = None;
             }
         }
@@ -1394,6 +1604,7 @@ mod tests {
             params: "{}".to_owned(),
             selection: None,
             allowed_cli: None,
+            mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
             record_schema: None,
@@ -2470,6 +2681,7 @@ export default async function load(ctx) { return value; }"#,
             let request = LoaderRequest {
                 page: None,
                 selection: selection.clone(),
+                mcp_access: McpAccess::Denied,
                 ..request(
                     r#"export default function load(ctx) {
   let state = "unavailable";
@@ -2484,11 +2696,11 @@ export default async function load(ctx) { return value; }"#,
                 Some(selection) => json!({
                     "state": selection.state,
                     "selection": {"last": selection.last},
-                    "keys": ["cli", "event", "events", "params", "selection", "state"],
+                    "keys": ["cli", "event", "events", "mcp", "params", "selection", "state"],
                 }),
                 None => json!({
                     "state": "unavailable", "selection": null,
-                    "keys": ["cli", "event", "events", "params"],
+                    "keys": ["cli", "event", "events", "mcp", "params"],
                 }),
             };
             assert_eq!(seen, expected);
@@ -2559,6 +2771,7 @@ export default async function load(ctx) { return value; }"#,
         let request = LoaderRequest {
             page: None,
             record_schema,
+            mcp_access: McpAccess::Denied,
             ..request(source)
         };
         state
@@ -2670,7 +2883,7 @@ export default async function load(ctx) { return value; }"#,
         assert_eq!(seen["recordCheck"], "undefined");
         assert_eq!(
             seen["ctx"],
-            serde_json::json!(["cli", "event", "events", "params"])
+            serde_json::json!(["cli", "event", "events", "mcp", "params"])
         );
     }
 
@@ -2682,6 +2895,7 @@ export default async function load(ctx) { return value; }"#,
         let request = LoaderRequest {
             page: None,
             record_schema: Some(kind_schema()),
+            mcp_access: McpAccess::Denied,
             selection: Some(crate::model::SelectionContext {
                 state: [(
                     "selected_issue".to_owned(),
@@ -2774,6 +2988,7 @@ export default async function load(ctx) { return value; }"#,
             let request = LoaderRequest {
                 page: None,
                 record_schema: Some(schema),
+                mcp_access: McpAccess::Denied,
                 ..request(GOOD)
             };
             let error = state

@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use combined::model::SpaceId;
 use combined::ports::{
-    LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, LoaderView,
+    LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, LoaderView, McpAccess,
     RunErrorCode, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome, Trace, TraceEntry,
     TraceKind, TraceOutcome, TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
 };
@@ -60,6 +60,7 @@ async fn the_default_scheduled_reply_has_no_view_receipt() {
                     selection: None,
                     page: None,
                     allowed_cli: None,
+                    mcp_access: McpAccess::Denied,
                     events: Default::default(),
                     may_stream: false,
                     record_schema: None,
