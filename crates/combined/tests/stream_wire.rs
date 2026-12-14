@@ -14,18 +14,22 @@ mod plugin_support;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
     GetPanelResult, PanelResult, PanelResultAppend, RequestId, UnwatchLayout,
 };
+use combined::adapters::loader::{EngineShape, QuickJsLoaderEngine};
+use combined::adapters::sources::McpBroker;
 use combined::core::{SchedulerSettings, StreamLimits};
-use combined::model::{Scope, SpaceId};
+use combined::model::{parse_host_settings, Scope, SpaceId};
 use combined::ports::{
-    LoaderEngineError, LoaderOutput, LoaderRun, SettingsWatch, StreamEnd, StreamLine,
-    StreamRequest, StreamSpec, Trace, WallClock,
+    ApprovedMcp, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
+    McpAccess, McpExecution, McpFailure, McpResult, McpRunner, SettingsWatch, StreamEnd,
+    StreamLine, StreamRequest, StreamSpec, Trace, TraceEntry, TraceKind, WallClock,
 };
 use combined::testing::{
     approve_all, wait_until, FakeStreamRunner, FixedHostTrust, FixedSettings, HeldLoaderEngine,
@@ -333,6 +337,159 @@ impl Rig {
     }
 }
 
+#[derive(Default)]
+struct CountedMcp(AtomicUsize);
+
+#[async_trait::async_trait]
+impl McpRunner for CountedMcp {
+    fn eligible(&self, _: &ApprovedMcp) -> Result<(), McpFailure> {
+        Ok(())
+    }
+
+    async fn execute(&self, _: McpExecution) -> Result<McpResult, McpFailure> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        McpResult::new(json!({"content":[{"type":"text","text":"base"}],"structuredContent":null}))
+    }
+
+    async fn retire(&self, _: &str, _: &str) {}
+    async fn shutdown(&self) {}
+}
+
+struct ObserveMcpLines {
+    lane: QuickJsLoaderEngine,
+    calls: Mutex<Vec<McpAccess>>,
+    traces: Mutex<Vec<Trace>>,
+}
+
+#[async_trait::async_trait]
+impl LoaderEngine for ObserveMcpLines {
+    async fn run(&self, _: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        panic!("expected a stream mapping")
+    }
+
+    async fn run_lines(
+        &self,
+        request: LoaderRequest,
+        lines: String,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.calls.lock().unwrap().push(request.mcp_access.clone());
+        let run = self.lane.run_lines(request, lines).await?;
+        self.traces.lock().unwrap().push(run.trace.clone());
+        Ok(run)
+    }
+}
+
+#[test]
+fn production_on_lines_denies_mcp_before_transport() {
+    use combined::adapters::fs::project_dirs::FsProjectDirs;
+    use combined::core::{SourceBroker, SourceParts};
+    use combined::testing::{FakeMonotonic, FakeSourceRunner, FakeWallClock};
+
+    let trust = Arc::new(FixedHostTrust::new());
+    trust.install(Scope::Host, &[
+        ("plugin.json", r#"{"version":1,"name":"jira","release":"1.0.0","capabilities":{"cli":["tail"],"mcp":["tracker/Issue.Read"]},"panels":{"log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#),
+        ("l.js", r#"export default async function load(ctx) {
+            const reply = await ctx.mcp.call("tracker", "Issue.Read", {phase:"load"});
+            ctx.cli.stream("tail", {});
+            return [{at:"2023-11-14T22:00:00Z",text:reply.content[0].text}];
+        }
+        export async function onLines(ctx, lines) {
+            try { await ctx.mcp.call("tracker", "Issue.Read", {phase:"map"}); }
+            catch(e) { return [{at:lines[0].at,text:`${lines[0].text}: ${e.code}: ${e.message}`}]; }
+            throw new Error("MCP call unexpectedly allowed");
+        }"#),
+    ]);
+    let mut entries: Value = serde_json::from_str(&approve_all(ENTRY)).unwrap();
+    entries["mcp"]["servers"] = json!([{
+        "label":"tracker","transport":"stdio","program":"/fixture/no-process","cwd":"/work","ttl_ms":0
+    }]);
+    let parsed = parse_host_settings(&entries.to_string()).unwrap();
+    entries["mcp"]["approvals"]["tracker"] =
+        json!({"hash":parsed.mcp().servers()[0].definition_hash,"tools":["Issue.Read"]});
+    let settings = Arc::new(FixedSettings::loaded(&entries.to_string()));
+    let runner = Arc::new(FakeStreamRunner::new());
+    let transport = Arc::new(CountedMcp::default());
+    let wall = Arc::new(FakeWallClock::new(plugin_support::finished_ms()));
+    let sources = Arc::new(SourceBroker::new(SourceParts {
+        settings: settings.clone(),
+        runner: Arc::new(FakeSourceRunner::new()),
+        mcp_runner: transport.clone(),
+        dirs: Arc::new(FsProjectDirs),
+        clock: Arc::new(FakeMonotonic::new(0)),
+        wall: wall.clone(),
+    }));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mcp = Arc::new(McpBroker::new(&sources));
+    let engine = |shape| {
+        QuickJsLoaderEngine::start_with_mcp(
+            shape,
+            wall.clone(),
+            sources.clone(),
+            mcp.clone(),
+            runtime.handle().clone(),
+        )
+    };
+    let lane = Arc::new(ObserveMcpLines {
+        lane: engine(EngineShape::stream_lane()),
+        calls: Mutex::default(),
+        traces: Mutex::default(),
+    });
+    let rig = PanelRig::with_config(PanelServerConfig {
+        options: wire_options(),
+        host_trust: Some(trust),
+        settings: Some(settings),
+        loader_engine: Some(Arc::new(engine(EngineShape::loaders()))),
+        stream_runner: Some(runner.clone()),
+        stream_lane: Some(lane.clone()),
+        ..PanelServerConfig::default()
+    });
+    rig.spawn_terminal();
+    let mut mcp = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+    mcp.wait_loaded();
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    let made = mcp.tool("create_panel", json!({"plugin":"jira@1/log"}));
+    assert!(!made.is_error, "{:?}", made.body);
+    assert!(
+        runner.wait_for_starts(1),
+        "permitted load did not start the stream"
+    );
+    assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+    runner.feed(
+        0,
+        StreamLine {
+            bytes: b"live line".to_vec(),
+            cut: false,
+        },
+    );
+
+    let deadline = Instant::now() + WAIT;
+    let append = loop {
+        let message = client
+            .recv_within(deadline.saturating_duration_since(Instant::now()))
+            .expect("an append from the production stream lane");
+        if let DaemonMessage::PanelResultAppend(append) = message {
+            break append;
+        }
+    };
+    assert_eq!(append.panel, made.body["panel"]);
+    let records: Value = serde_json::from_str(append.records.as_str()).unwrap();
+    assert_eq!(
+        records[0]["text"],
+        "live line: not_approved: MCP tool is not approved"
+    );
+    assert_eq!(*lane.calls.lock().unwrap(), [McpAccess::Denied]);
+    let traces = lane.traces.lock().unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].entries(), [TraceEntry::denied(TraceKind::Mcp)]);
+    assert!(traces[0].mcp_refused_not_approved());
+    assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn a_real_dependent_stream_call_publishes_only_a_snapshot_and_keeps_source_checks() {
     use combine_protocol::{SelectionJson, SelectionReason, SetSelection};
@@ -358,6 +515,7 @@ fn a_real_dependent_stream_call_publishes_only_a_snapshot_and_keeps_source_check
     let sources = Arc::new(SourceBroker::new(SourceParts {
         settings: settings.clone(),
         runner: commands.clone(),
+        mcp_runner: Arc::new(combined::testing::NoMcpRunner),
         dirs: Arc::new(FsProjectDirs),
         clock: Arc::new(FakeMonotonic::new(0)),
         wall: Arc::new(FakeWallClock::new(plugin_support::finished_ms())),

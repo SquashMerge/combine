@@ -227,6 +227,8 @@ fn list_sources_is_described(era: Era) {
         "null for a stream source",
         "Stored MCP servers follow in settings order",
         "effective approved tool names",
+        "ctx.mcp.call(server, tool, args) if it declares the exact server/tool",
+        "Listing sources does not contact any server.",
         "No discovery proposals",
     ] {
         assert!(description.contains(needle), "{needle}");
@@ -237,6 +239,8 @@ fn list_sources_is_described(era: Era) {
     let run_loader = run_loader["description"].as_str().unwrap();
     for needle in [
         "ctx.cli.run(label, args)",
+        "ctx.mcp.call(server, tool, args)",
+        "It always answers not_approved in run_loader, even with plugin attribution, and in onLines.",
         "not_approved",
         "SourceError",
         "list_sources",
@@ -579,6 +583,7 @@ fn broker(settings: &str) -> Arc<dyn CliSources> {
     Arc::new(SourceBroker::new(SourceParts {
         settings,
         runner: Arc::new(CliRunner::new(None)),
+        mcp_runner: Arc::new(combined::testing::NoMcpRunner),
         dirs: Arc::new(FsProjectDirs),
         clock: Arc::new(MonotonicClock::new()),
         wall: Arc::new(FakeWallClock::new(START_WALL_MS - 5_000)),
@@ -713,7 +718,7 @@ export default async function load(ctx) {
 
 both_eras!(list_sources_reports_states_and_cache_through_the_channel);
 
-fn list_sources_projects_only_stored_mcp_metadata(era: Era) {
+fn list_sources_keeps_mcp_private_settings_out_of_the_reply(era: Era) {
     let scratch = ShortTempDir::new();
     let path = scratch.path().join("settings.json");
     let mut settings = json!({
@@ -745,6 +750,7 @@ fn list_sources_projects_only_stored_mcp_metadata(era: Era) {
     let sources = Arc::new(SourceBroker::new(SourceParts {
         settings: watch.clone(),
         runner: runner.clone(),
+        mcp_runner: Arc::new(combined::testing::NoMcpRunner),
         dirs: Arc::new(FsProjectDirs),
         clock: Arc::new(MonotonicClock::new()),
         wall: Arc::new(FakeWallClock::new(START_WALL_MS)),
@@ -847,4 +853,4 @@ fn list_sources_projects_only_stored_mcp_metadata(era: Era) {
     assert_eq!(runner.starts(), 0);
 }
 
-both_eras!(list_sources_projects_only_stored_mcp_metadata);
+both_eras!(list_sources_keeps_mcp_private_settings_out_of_the_reply);

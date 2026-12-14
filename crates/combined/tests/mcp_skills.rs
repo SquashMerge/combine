@@ -41,10 +41,12 @@ const HIDDEN_TOOLS: [&str; 5] = [
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 50] = [
+const NOT_TOOLS: [&str; 52] = [
     "approve_panel",
     "as_of",
+    "auth_required",
     "bad_args",
+    "bearer_env",
     "caller_not_terminal",
     "create_and_place",
     "delivery_mode_active",
@@ -769,6 +771,7 @@ fn skills_cover_their_workflows() {
                 "load(ctx)",
                 "@combine/loader",
                 "ctx.cli.run",
+                "ctx.mcp.call",
                 "run_loader",
                 "list_sources",
                 "combine approvals approve <label>",
@@ -792,6 +795,8 @@ fn skills_cover_their_workflows() {
                 "refresh_panel",
                 "combine plugin install",
                 "combine trust approve",
+                "capabilities.mcp",
+                "combine approvals mcp approve-tool <label> <tool>",
                 ".workspace/settings.json",
                 "x-combine-setting",
             ],
@@ -833,6 +838,7 @@ fn the_plugins_skill_example_manifest_passes_the_daemons_checks() {
     let end = start + text[start..].find("\n```").expect("the fence's end");
     let manifest = parse_plugin_manifest(&text.as_bytes()[start..end]).unwrap();
     check_plugin(&manifest).unwrap();
+    assert_eq!(manifest.mcp_capabilities, ["tracker/ReadIssues"]);
     let panel = manifest.panels.values().next().unwrap();
     assert!(!panel.params.properties.is_empty());
 }

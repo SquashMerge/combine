@@ -3,48 +3,113 @@
 // (allowlist entry github-issues); with one it shows that repository (github-issues-repo). An
 // assignee parameter filters in gh: @me or a login through --assignee (github-issues-assigned),
 // none through --search no:assignee (github-issues-unassigned), each with a -repo form.
-import { ok } from "@combine/loader";
+import { ok, ref, link, issueKeys } from "@combine/loader";
 
-const TYPE = "combine/row@1";
-const LABEL = "github-issues";
-const TITLE_BYTES = 1024;
+const JIRA_PROJECT = /^[A-Z][A-Z0-9_]{1,9}$/;
 
-export default async function load(ctx) {
-  const { label, slots } = entryOf(LABEL, ctx.params, true);
-  let issues;
-  try {
-    issues = await ctx.cli.run(label, slots);
-  } catch (error) {
-    return failed(label, error);
-  }
-  if (!Array.isArray(issues)) return notAList(label);
-  return issues.map((issue) => ({
-    key: "issue-" + issue.number,
-    url: issue.url,
-    cells: {
-      number: issue.number,
-      title: cut(text(issue.title), TITLE_BYTES),
-      labels: tags((issue.labels || []).map((one) => text(one && one.name))),
-      assignees: tags((issue.assignees || []).map((one) => text(one && one.login))),
-      updated: issue.updatedAt || null,
-      link: issue.url,
-    },
-  }));
+export default function load(ctx) {
+  const project = stringParam(ctx.params, "jira_project");
+  const site = stringParam(ctx.params, "jira_site");
+  const relate = JIRA_PROJECT.test(project) && isDottedHost(site);
+  return loadList(ctx, "combine/issue@1", "github-issues", "issues", (issue) => {
+    const native_state = requiredString(issue.state, "state");
+    const state = native_state.toUpperCase();
+    if (state !== "OPEN" && state !== "CLOSED") throw new Malformed("unknown issue state");
+    const record = {
+      state: state === "OPEN" ? "Open" : "Closed",
+      native_state,
+      labels: tags(issue.labels, "name", "labels"),
+    };
+    if (relate) {
+      const keys = issueKeys(issue.title, [project]).slice(0, 32);
+      if (keys.length !== 0) {
+        record.links = keys.map((key) =>
+          link("relates", { type: "issue", ref: ref("jira", site, project, key), label: key }),
+        );
+      }
+    }
+    return record;
+  });
 }
 
-// --- The same helpers in every loader of this plugin: a loader may import only
+// --- The same helpers in both list loaders: a loader may import only
 // @combine/loader, so they can't be shared. tests/github_plugin.rs keeps the copies equal.
 
+const LIMIT_MAX = 200;
 const TAGS_MAX = 16;
 const TAG_BYTES = 64;
+const SCOPE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$/;
+const DNS_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const ITEM_URL = /^https:\/\/([^/]+)\/([^/]+\/[^/]+)\/(issues|pull)\/([1-9][0-9]*)$/;
 
-// The allowlist entry a panel calls, and its slot values. `base` runs in the space's folder; a
-// repo parameter adds -repo and the repo slot. For a panel type that filters by assignee
-// (Issues and Pull requests, not Action runs, which has no such entries), an assignee
-// parameter adds -unassigned for none, else -assigned and the assignee slot (@me or a login).
-function entryOf(base, params, byAssignee) {
+async function loadList(ctx, type, base, itemPath, fieldsOf) {
+  const params = ctx.params;
+  const { label, slots } = entryOf(base, params);
+  const sizes = [params.page_size, params.github_page_size, params.shared_page_size]
+    .filter((size) => size !== undefined);
+  if (sizes.some((size) => !Number.isInteger(size) || size < 1 || size > LIMIT_MAX)) {
+    return listError(type, label, "source_failed", "a page size isn't an integer from 1 to 200");
+  }
+  const size = sizes[0] ?? 20;
+  const limit = limitOf(size, ctx.page.cursor);
+  if (limit === null) return listError(type, label, "source_failed", "invalid snapshot cursor");
+  slots.limit = limit;
+
+  let items;
+  try {
+    items = await ctx.cli.run(label, slots);
+  } catch (error) {
+    return failed(type, label, error);
+  }
+  if (!Array.isArray(items)) return listError(type, label, "source_failed", "gh's output isn't a list");
+  if (items.length > limit) return listError(type, label, "source_failed", "gh returned more items than requested");
+
+  const records = [];
+  try {
+    const scope = slots.repo?.toLowerCase();
+    for (const item of items) {
+      const identity = itemRef(item, itemPath);
+      const first = records[0]?.ref;
+      if ((scope !== undefined && scope !== identity.scope) ||
+          (first && (first.site !== identity.site || first.scope !== identity.scope))) {
+        throw new Malformed("items don't belong to the same requested repository");
+      }
+      if (typeof item.title !== "string") throw new Malformed("expected a string for title");
+      records.push({
+        ref: identity,
+        title: cut(item.title, 512),
+        url: item.url,
+        updated_at: requiredString(item.updatedAt, "updatedAt"),
+        assignees: tags(item.assignees, "login", "assignees"),
+        ...fieldsOf(item),
+      });
+    }
+  } catch (error) {
+    if (!(error instanceof Malformed)) throw error;
+    return listError(type, label, "source_failed", "gh returned an invalid item: " + error.message);
+  }
+  const full = records.length === limit;
+  return ok(type, records, {
+    page: {
+      next_cursor: full && limit < LIMIT_MAX ? String(Math.min(limit + size, LIMIT_MAX)) : null,
+      truncated: full && limit === LIMIT_MAX,
+    },
+  });
+}
+
+// A later cursor is a canonical first-N limit reachable by repeated growth from size.
+function limitOf(size, cursor) {
+  if (cursor === null) return size;
+  if (!/^[1-9][0-9]{0,2}$/.test(cursor)) return null;
+  const limit = Number(cursor);
+  return limit > size && limit <= LIMIT_MAX && (limit === LIMIT_MAX || limit % size === 0)
+    ? limit
+    : null;
+}
+
+function entryOf(base, params) {
   const repo = stringParam(params, "repo");
-  const assignee = byAssignee ? stringParam(params, "assignee") : "";
+  const assignee = stringParam(params, "assignee");
   const slots = {};
   let label = base;
   if (assignee === "none") {
@@ -57,7 +122,7 @@ function entryOf(base, params, byAssignee) {
     label += "-repo";
     slots.repo = repo;
   }
-  return { label, slots: Object.keys(slots).length === 0 ? undefined : slots };
+  return { label, slots };
 }
 
 function stringParam(params, name) {
@@ -67,7 +132,7 @@ function stringParam(params, name) {
 // A gh failure as the loader contract reports one: no records and one error, so the panel
 // shows the failure and keeps its last good result. A refusal of an unapproved entry is thrown
 // again: the run then fails with not_approved, which the panel names.
-function failed(label, error) {
+function failed(type, label, error) {
   if (!error || error.name !== "SourceError") throw error;
   if (error.code === "not_approved") throw error;
   const said = typeof error.message === "string" ? error.message : "";
@@ -80,10 +145,10 @@ function failed(label, error) {
     code = "rate_limited";
     message = "gh failed recently, so the call waits out its backoff before it runs again";
   } else if (error.code === "bad_args") {
-    message = "the repository isn't owner/name, or the assignee isn't @me or a GitHub login, so the allowlist entry refused it";
+    message = "the repository isn't owner/name, the assignee isn't @me or a GitHub login, or the limit isn't an integer from 1 to 200, so the allowlist entry refused it";
   } else if (said.indexOf("couldn't be started") >= 0) {
     message = "gh couldn't be started: check that the entry's program is where gh is installed on this host";
-  } else if (said.indexOf("exited with status 4") >= 0) {
+  } else if (said.endsWith("exited with status 4")) {
     code = "auth_required";
     message = "gh isn't signed in to GitHub on this host: run gh auth login";
   } else {
@@ -93,25 +158,67 @@ function failed(label, error) {
       "login names a GitHub user";
   }
   if (said !== "") message += " (" + said + ")";
-  return ok(TYPE, [], { errors: [{ source: label, code, message: cut(message, 1024) }] });
+  return listError(type, label, code, message);
 }
 
-function notAList(label) {
-  return ok(TYPE, [], {
-    errors: [{ source: label, code: "source_failed", message: "gh's output isn't a list" }],
+function listError(type, label, code, message) {
+  return ok(type, [], {
+    page: { next_cursor: null, truncated: false },
+    errors: [{ source: label, code, message: cut(message, 1024) }],
   });
 }
 
-function text(value) {
-  return typeof value === "string" ? value : value === undefined || value === null ? "" : String(value);
+class Malformed extends Error {}
+
+function isDottedHost(host) {
+  const labels = host.split(".");
+  return host.length <= 253 && labels.length > 1 && labels.every((label) => DNS_LABEL.test(label))
+    && !/^[0-9]+(?:\.[0-9]+){3}$/.test(host);
 }
 
-// At most TAGS_MAX non-empty tags of at most TAG_BYTES each.
-function tags(values) {
+function itemRef(item, itemPath) {
+  requireObject(item, "item");
+  if (!Number.isSafeInteger(item.number) || item.number < 1 || typeof item.url !== "string") {
+    throw new Malformed("invalid item identity");
+  }
+  const match = ITEM_URL.exec(item.url);
+  if (!match) throw new Malformed("invalid item URL");
+  const [, host, scope, path, id] = match;
+  if (path !== itemPath || id !== String(item.number) || !SCOPE.test(scope)
+      || !isDottedHost(host) || !/^[A-Za-z]/.test(host.slice(host.lastIndexOf(".") + 1))) {
+    throw new Malformed("invalid item URL");
+  }
+  return ref("github", host, scope, item.number);
+}
+
+function requireObject(value, field) {
+  if (value == null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Malformed("expected an object for " + field);
+  }
+}
+
+function optionalString(value, field) {
+  if (value == null) return "";
+  if (typeof value !== "string") throw new Malformed("expected a string for " + field);
+  return value;
+}
+
+function requiredString(value, field) {
+  const text = optionalString(value, field);
+  if (text === "") throw new Malformed("missing " + field);
+  return text;
+}
+
+// Validate every entry, including the ones beyond the display cap.
+function tags(values, key, field) {
+  if (values == null) return [];
+  if (!Array.isArray(values)) throw new Malformed("expected a list for " + field);
   const out = [];
-  for (const value of values) {
-    if (value === "" || out.length === TAGS_MAX) continue;
-    out.push(cut(value, TAG_BYTES));
+  for (const entry of values) {
+    if (entry == null) continue;
+    requireObject(entry, field);
+    const value = optionalString(entry[key], field);
+    if (value !== "" && out.length < TAGS_MAX) out.push(cut(value, TAG_BYTES));
   }
   return out;
 }

@@ -1,6 +1,10 @@
 use std::io;
+use std::sync::Arc;
 
 use combined::wiring::fd_limit::{FdLimit, FdLimits};
+
+#[path = "adapters/sources/process_mcp_spawn.rs"]
+mod process_mcp_spawn;
 
 /// The process's `RLIMIT_NOFILE`, through `getrlimit` and `setrlimit`. They are here and not in
 /// the library because the library forbids `unsafe`.
@@ -41,5 +45,8 @@ impl FdLimits for ProcessFdLimits {
 }
 
 fn main() -> std::process::ExitCode {
-    combined::wiring::main(&ProcessFdLimits)
+    combined::wiring::main(
+        &ProcessFdLimits,
+        Arc::new(process_mcp_spawn::ProcessMcpSpawner),
+    )
 }

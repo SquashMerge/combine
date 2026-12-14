@@ -195,8 +195,7 @@ pub fn input_hash(manifest_hash: &str, kind_hash: Option<&str>) -> String {
 /// The normalized manifest of one plugin panel: everything that decides what its loader runs
 /// and what it may reach. A title, a placement and a panel ID are outside it.
 ///
-/// Its canonical text is version 2 (SPEC.md, Security model): `capabilities.mcp` is always
-/// empty until the MCP capability labels land.
+/// Its canonical text is version 2 (SPEC.md, Security model).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionManifest {
     pub space: String,
@@ -207,6 +206,8 @@ pub struct ExecutionManifest {
     pub panel_type: String,
     /// The CLI labels the plugin declares, in byte order.
     pub capabilities: Vec<String>,
+    /// The MCP `server/tool` names the plugin declares, in byte order.
+    pub mcp_capabilities: Vec<String>,
     /// The panel type's paging as (mode, key).
     pub paging: Option<(String, String)>,
     pub params: BTreeMap<String, Value>,
@@ -240,6 +241,7 @@ impl ExecutionManifest {
             plugin_hash: resolved.plugin.hash.clone(),
             panel_type: resolved.panel_type_name.clone(),
             capabilities: manifest.capabilities.clone(),
+            mcp_capabilities: manifest.mcp_capabilities.clone(),
             paging,
             params: resolution
                 .params
@@ -255,7 +257,13 @@ impl ExecutionManifest {
     /// Compact JSON with its keys in byte order at every level.
     pub fn canonical_json(&self) -> String {
         let text = |value: &str| serde_json::to_string(value).unwrap_or_default();
-        let capabilities: Vec<String> = self.capabilities.iter().map(|label| text(label)).collect();
+        let labels = |names: &[String]| {
+            names
+                .iter()
+                .map(|name| text(name))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         let paging = |paging: &Option<(String, String)>| match paging {
             Some((mode, key)) => format!("{{\"key\":{},\"mode\":{}}}", text(key), text(mode)),
             None => "null".to_owned(),
@@ -299,8 +307,9 @@ impl ExecutionManifest {
             })
             .collect();
         format!(
-            "{{\"capabilities\":{{\"cli\":[{}],\"mcp\":[]}},\"kind\":{},\"paging\":{},\"panel_type\":{},\"params\":{},\"plugin\":{{\"hash\":{},\"name\":{},\"release\":{},\"scope\":{}}},\"reads\":[{}],\"settings\":{},\"space\":{},\"version\":{}}}",
-            capabilities.join(","),
+            "{{\"capabilities\":{{\"cli\":[{}],\"mcp\":[{}]}},\"kind\":{},\"paging\":{},\"panel_type\":{},\"params\":{},\"plugin\":{{\"hash\":{},\"name\":{},\"release\":{},\"scope\":{}}},\"reads\":[{}],\"settings\":{},\"space\":{},\"version\":{}}}",
+            labels(&self.capabilities),
+            labels(&self.mcp_capabilities),
             kind,
             paging(&self.paging),
             text(&self.panel_type),

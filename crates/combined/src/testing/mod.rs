@@ -42,7 +42,9 @@ pub use panel_server::{
 };
 pub use scratch_dir::{check_in_scratch, fresh_dir, wait_until, work_dir, ShortTempDir};
 pub use scratch_store::MemoryScratchStore;
-pub use sources::{approve_all, FakeMonotonic, FakeSourceRunner, FakeStreamRunner, FixedSettings};
+pub use sources::{
+    approve_all, FakeMonotonic, FakeSourceRunner, FakeStreamRunner, FixedSettings, NoMcpRunner,
+};
 pub use wall_clock::FakeWallClock;
 pub use wire_client::{attach, read_until_tail, WireClient, RECV_TIMEOUT};
 

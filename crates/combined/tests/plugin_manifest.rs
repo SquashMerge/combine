@@ -59,6 +59,7 @@ fn a_valid_manifest_parses_every_field() {
     );
     assert_eq!(manifest.description.as_deref(), Some("Jira issues"));
     assert_eq!(manifest.capabilities, ["gh", "jira-search"]);
+    assert!(manifest.mcp_capabilities.is_empty());
     let issue = &manifest.panels["issue-list"];
     assert_eq!(issue.title, "Issues");
     assert_eq!(issue.produces.as_deref(), Some("combine/issue@1"));
@@ -94,8 +95,42 @@ fn a_valid_manifest_parses_every_field() {
         "title": "P", "produces": "combine/log@1", "loader": "l.js" } } });
     let minimal = parse(&minimal).unwrap();
     assert!(minimal.capabilities.is_empty() && minimal.description.is_none());
+    assert!(minimal.mcp_capabilities.is_empty());
     assert_eq!(minimal.panels["p"].refresh, RefreshPolicy::Manual);
     assert!(minimal.panels["p"].params.properties.is_empty());
+}
+
+#[test]
+fn mcp_only_capabilities_are_sorted_and_keep_exact_names() {
+    let value = with(|v| {
+        v["capabilities"] = json!({ "mcp": ["z/search", "9/issue.read", "9/Issue.Read"] });
+    });
+    let manifest = parse(&value).unwrap();
+    assert!(manifest.capabilities.is_empty());
+    assert_eq!(
+        manifest.mcp_capabilities,
+        ["9/Issue.Read", "9/issue.read", "z/search"]
+    );
+    assert_eq!(check_plugin(&manifest), Ok(()));
+}
+
+#[test]
+fn mcp_tools_alone_use_the_same_capability_limit() {
+    let plugin = |count| {
+        with(|v| {
+            v["capabilities"] = json!({
+                "mcp": (0..count).map(|i| format!("s/t{i}")).collect::<Vec<_>>(),
+            });
+        })
+    };
+    assert_eq!(parse(&plugin(64)).unwrap().mcp_capabilities.len(), 64);
+    assert_eq!(
+        parse(&plugin(65)).unwrap_err(),
+        (
+            ManifestErrorKind::Capabilities,
+            "capabilities holds 65 CLI labels and MCP tools in all; the limit is 64".into()
+        )
+    );
 }
 
 #[test]
@@ -192,7 +227,7 @@ fn each_refusal_has_its_kind_and_message() {
         (with(|v| v["version"] = json!(2)), Version, "plugin.json must be an object whose version is 1".into()),
         (with(|v| v["version"] = json!(1.0)), Version, "plugin.json must be an object whose version is 1".into()),
         (with(|v| v["capabilities"] = json!({ "net": [] })), Capabilities,
-            "capabilities has a field other than cli".into()),
+            "capabilities has a field other than cli or mcp".into()),
         (with(|v| v["capabilities"] = json!({ "cli": "gh" })), Capabilities,
             "capabilities.cli must be a list of strings".into()),
         (with(|v| v["capabilities"] = json!({ "cli": [1] })), Capabilities,
@@ -203,6 +238,10 @@ fn each_refusal_has_its_kind_and_message() {
             "capabilities.cli[1] must be 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit".into()),
         (with(|v| v["capabilities"] = json!({ "cli": ["gh", "x", "gh"] })), Capabilities,
             "capabilities.cli[2] repeats capabilities.cli[0]".into()),
+        (with(|v| v["capabilities"]["mcp"] = Value::Null), Capabilities,
+            "capabilities.mcp must be a list of strings".into()),
+        (with(|v| v["capabilities"]["mcp"] = json!(["s/read", "s/read"])), Capabilities,
+            "capabilities.mcp[1] repeats capabilities.mcp[0]".into()),
         (with(|v| v["panels"] = json!({})), Panel, "a plugin declares at least one panel type or kind".into()),
         (with(|v| v["panels"] = json!({ "Bad": {} })), Panel,
             "panels has a name that isn't 1 to 64 bytes of a-z, 0-9 and -, starting with a letter".into()),

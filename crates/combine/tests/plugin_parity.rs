@@ -375,6 +375,78 @@ fn long(n: usize) -> String {
     "x".repeat(n)
 }
 
+fn mcp_capability_rows() -> Vec<Row> {
+    let with_mcp = |mcp| with(|v| v["capabilities"]["mcp"] = mcp);
+    let mixed = |count| {
+        with_mcp(json!((0..count)
+            .map(|i| format!("fixture/tool-{i}"))
+            .collect::<Vec<_>>()))
+    };
+    let max_name = format!("9{}/{}", "-".repeat(63), "T".repeat(128));
+    let mut rows = vec![
+        ok("explicitly empty MCP capabilities", with_mcp(json!([]))),
+        ok(
+            "MCP names at both length limits and case-sensitive tools",
+            with_mcp(json!([max_name, "0/.", "x/Read", "x/read"])),
+        ),
+        ok("64 CLI labels and MCP tools in all", mixed(62)),
+        no(
+            "65 CLI labels and MCP tools in all",
+            mixed(63),
+            "capabilities",
+            "capabilities holds 65 CLI labels and MCP tools in all; the limit is 64",
+        ),
+        no(
+            "an exact duplicate MCP name",
+            with_mcp(json!(["s/read", "s/Read", "s/read"])),
+            "capabilities",
+            "capabilities.mcp[2] repeats capabilities.mcp[0]",
+        ),
+        no(
+            "CLI parsing still wins when both lists are bad",
+            with(|v| v["capabilities"] = json!({ "cli": ["-x"], "mcp": null })),
+            "capabilities",
+            "capabilities.cli[0] must be 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit",
+        ),
+    ];
+    for (what, value) in [
+        ("null MCP list", Value::Null),
+        ("MCP list as a string", json!("s/read")),
+        ("MCP list as an object", json!({ "s": "read" })),
+        ("non-string MCP tool", json!(["s/read", 1])),
+    ] {
+        rows.push(no(
+            what,
+            with_mcp(value),
+            "capabilities",
+            "capabilities.mcp must be a list of strings",
+        ));
+    }
+    for (what, name) in [
+        ("no separator", "s".to_owned()),
+        ("more than one separator", "s/read/extra".to_owned()),
+        ("empty server", "/read".to_owned()),
+        ("empty tool", "s/".to_owned()),
+        ("uppercase server", "S/read".to_owned()),
+        ("server starting with a hyphen", "-s/read".to_owned()),
+        ("server with an underscore", "s_1/read".to_owned()),
+        ("server too long", format!("{}/read", long(65))),
+        ("tool too long", format!("s/{}", long(129))),
+        ("non-ASCII tool", "s/réad".to_owned()),
+        ("tool with unsupported punctuation", "s/read:all".to_owned()),
+        ("leading space is not trimmed", " s/read".to_owned()),
+        ("trailing space is not trimmed", "s/read ".to_owned()),
+    ] {
+        rows.push(no(
+            what,
+            with_mcp(json!(["s/valid", name])),
+            "capabilities",
+            "capabilities.mcp[1] must be <server>/<tool>, with server [a-z0-9][a-z0-9-]{0,63} and tool [A-Za-z0-9_.-]{1,128}",
+        ));
+    }
+    rows
+}
+
 fn rows() -> Vec<Row> {
     let issue = "panels.issue-list";
     let prop = "panels.issue-list.params.properties.limit";
@@ -443,7 +515,7 @@ fn rows() -> Vec<Row> {
         no("a long release", with(|v| v["release"] = json!("1.2.1234567890")), "plugin", "release must be MAJOR.MINOR.PATCH, each a number of at most 9 digits without leading zeros"),
         no("a bad description", with(|v| v["description"] = json!("a\nb")), "plugin", "description must be a string of at most 1024 bytes with no control characters"),
         // Row 6.
-        no("capabilities with another field", with(|v| v["capabilities"] = json!({ "net": [] })), "capabilities", "capabilities has a field other than cli"),
+        no("capabilities with another field", with(|v| v["capabilities"] = json!({ "net": [] })), "capabilities", "capabilities has a field other than cli or mcp"),
         no("cli not a list", with(|v| v["capabilities"] = json!({ "cli": "gh" })), "capabilities", "capabilities.cli must be a list of strings"),
         no("cli holds a number", with(|v| v["capabilities"] = json!({ "cli": [1] })), "capabilities", "capabilities.cli must be a list of strings"),
         no("65 labels", with(|v| v["capabilities"] = json!({ "cli": (0..65).map(|i| format!("c{i}")).collect::<Vec<_>>() })), "capabilities", "capabilities.cli holds 65 labels; the limit is 64"),
@@ -731,6 +803,7 @@ fn rows() -> Vec<Row> {
         "panels.mine.loader names no file of the plugin",
     ));
     rows.extend(kind_file_rows());
+    rows.extend(mcp_capability_rows());
     rows.push(no_k(
         "phase 1 kinds beat phase 4",
         declaring(&["list", "clash", "A"]),
@@ -823,6 +896,7 @@ fn a_manifest_parses_to_the_same_value_in_both() {
     assert_eq!(manifest.name, "jira");
     assert_eq!(manifest.release.to_string(), "1.2.0");
     assert_eq!(manifest.capabilities, ["gh", "jira-search"]);
+    assert!(manifest.mcp_capabilities.is_empty());
     assert_eq!(
         cli_outcome(&bytes, &[]).unwrap(),
         daemon_outcome(&bytes, &[]).unwrap()
@@ -2318,6 +2392,7 @@ fn both_manifest(
         plugin_hash: hash,
         panel_type: panel_type.to_owned(),
         capabilities: daemon_plugin.capabilities.clone(),
+        mcp_capabilities: daemon_plugin.mcp_capabilities.clone(),
         paging,
         params,
         settings,
@@ -2546,6 +2621,40 @@ fn resolved_both(plugins: &[Installed], owner: &str, panel_type: &str) -> String
     assert_eq!(cli_side.canonical_json(), daemon_side.canonical_json());
     assert_eq!(cli_side.manifest_hash(), daemon_side.manifest_hash());
     daemon_side.canonical_json()
+}
+
+#[test]
+fn nonempty_mcp_is_bound_by_both_execution_manifest_producers() {
+    let plugin = |mcp: Option<Value>| {
+        let mut manifest = json!({
+            "version": 1, "name": "acme", "release": "1.0.0",
+            "capabilities": { "cli": ["jira-search", "gh"] },
+            "panels": { "issues": { "title": "Issues", "produces": "combine/issue@1",
+                "loader": "l.js" } }
+        });
+        if let Some(mcp) = mcp {
+            manifest["capabilities"]["mcp"] = mcp;
+        }
+        // Hold the package hash fixed to isolate the declaration's effect on approval identity.
+        Installed {
+            manifest,
+            kinds: vec![],
+            hash: 'a',
+        }
+    };
+    let run = |mcp| resolved_both(&[plugin(mcp)], "acme", "issues");
+    let omitted = run(None);
+    let empty = run(Some(json!([])));
+    assert_eq!(empty, omitted);
+    let declared = run(Some(json!(["jira/search", "gh/pr.list", "gh/PR_List"])));
+    assert_eq!(
+        declared,
+        empty.replace(
+            r#""mcp":[]"#,
+            r#""mcp":["gh/PR_List","gh/pr.list","jira/search"]"#
+        )
+    );
+    assert_ne!(hex(declared.as_bytes()), hex(empty.as_bytes()));
 }
 
 #[test]

@@ -474,6 +474,7 @@
           { "label": "Title", "filter": false, "sort": "/title" },
           { "label": "State", "filter": false, "sort": "/state" },
           { "label": "Assignees", "filter": false },
+          { "label": "Labels", "filter": false },
           { "label": "Updated", "filter": false, "sort": "/updated_at" }
         ],
         "rows": [
@@ -484,6 +485,7 @@
               { "node": "text", "text": "Save draft", "tone": "neutral" },
               { "node": "text", "text": "Open", "tone": "neutral" },
               { "node": "chips", "texts": ["ada", "lin"] },
+              { "node": "chips", "texts": ["editor"] },
               { "node": "time", "format": "datetime", "text": "2026-01-02 03:04" }
             ],
             "on": { "click": [{ "type": "select", "value": "/0/ref" }] }
@@ -515,6 +517,7 @@
           { "label": "Title", "filter": false, "sort": "/title" },
           { "label": "State", "filter": false, "sort": "/state" },
           { "label": "Assignees", "filter": false },
+          { "label": "Labels", "filter": false },
           { "label": "Updated", "filter": false, "sort": "/updated_at" }
         ],
         "rows": [
@@ -525,6 +528,7 @@
               { "node": "text", "text": "Save draft", "tone": "neutral" },
               { "node": "text", "text": "Open", "tone": "neutral" },
               { "node": "chips", "texts": ["ada", "lin"] },
+              { "node": "chips", "texts": ["editor"] },
               { "node": "time", "format": "datetime", "text": "2016-12-31 23:59" }
             ],
             "on": { "click": [{ "type": "select", "value": "/0/ref" }] }
@@ -584,6 +588,7 @@
           { "label": "Title", "filter": false, "sort": "/title" },
           { "label": "State", "filter": false, "sort": "/state" },
           { "label": "Assignees", "filter": false },
+          { "label": "Labels", "filter": false },
           { "label": "Updated", "filter": false, "sort": "/updated_at" }
         ],
         "rows": [
@@ -594,6 +599,7 @@
               { "node": "text", "text": "Restore draft", "tone": "neutral" },
               { "node": "text", "text": "Open", "tone": "neutral" },
               { "node": "chips", "texts": [] },
+              { "node": "chips", "texts": ["editor"] },
               { "node": "time", "format": "datetime", "text": "" }
             ],
             "on": { "click": [{ "type": "select", "value": "/0/ref" }] }
@@ -605,6 +611,7 @@
               { "node": "text", "text": "Save draft", "tone": "neutral" },
               { "node": "text", "text": "Open", "tone": "neutral" },
               { "node": "chips", "texts": ["ada", "lin"] },
+              { "node": "chips", "texts": ["editor"] },
               { "node": "time", "format": "datetime", "text": "2026-01-02 03:04" }
             ],
             "on": { "click": [{ "type": "select", "value": "/1/ref" }] }
@@ -616,6 +623,7 @@
               { "node": "text", "text": "Rename draft", "tone": "neutral" },
               { "node": "text", "text": "Open", "tone": "neutral" },
               { "node": "chips", "texts": [] },
+              { "node": "chips", "texts": ["editor"] },
               { "node": "time", "format": "datetime", "text": "" }
             ],
             "on": { "click": [{ "type": "select", "value": "/2/ref" }] }
@@ -627,6 +635,7 @@
               { "node": "text", "text": "Delete draft", "tone": "neutral" },
               { "node": "text", "text": "Open", "tone": "neutral" },
               { "node": "chips", "texts": ["lin"] },
+              { "node": "chips", "texts": ["editor"] },
               { "node": "time", "format": "datetime", "text": "2026-01-02 03:05" }
             ],
             "on": { "click": [{ "type": "select", "value": "/3/ref" }] }
@@ -901,6 +910,7 @@
           "title": "Fix editor",
           "state": "Open",
           "author": "ada",
+          "assignees": ["ada", "lin"],
           "url": "https://github.com/acme/widget/pull/42",
           "head": "fix-editor",
           "base": "main",
@@ -913,6 +923,7 @@
           "title": "Add shortcut",
           "state": "Draft",
           "author": "lin",
+          "assignees": ["lin"],
           "url": "https://github.com/acme/widget/pull/43",
           "head": "add-shortcut",
           "base": "main",
@@ -928,6 +939,7 @@
           { "label": "Title", "filter": false, "sort": "/title" },
           { "label": "State", "filter": false, "sort": "/state" },
           { "label": "Author", "filter": false, "sort": "/author" },
+          { "label": "Assignees", "filter": false },
           { "label": "Checks", "filter": false, "sort": "/checks/state" },
           { "label": "Review", "filter": false, "sort": "/review/state" },
           { "label": "Updated", "filter": false, "sort": "/updated_at" }
@@ -940,6 +952,7 @@
               { "node": "text", "text": "Fix editor", "tone": "neutral" },
               { "node": "text", "text": "Open", "tone": "neutral" },
               { "node": "text", "text": "ada", "tone": "neutral" },
+              { "node": "chips", "texts": ["ada", "lin"] },
               { "node": "text", "text": "Passing", "tone": "neutral" },
               { "node": "text", "text": "Approved", "tone": "neutral" },
               { "node": "time", "format": "datetime", "text": "2026-01-02 03:04" }
@@ -953,11 +966,59 @@
               { "node": "text", "text": "Add shortcut", "tone": "neutral" },
               { "node": "text", "text": "Draft", "tone": "neutral" },
               { "node": "text", "text": "lin", "tone": "neutral" },
+              { "node": "chips", "texts": ["lin"] },
               { "node": "text", "text": "", "tone": "neutral" },
               { "node": "text", "text": "", "tone": "neutral" },
               { "node": "time", "format": "datetime", "text": "2026-01-02 03:05" }
             ],
             "on": { "click": [{ "type": "select", "value": "/1/ref" }] }
+          }
+        ]
+      }
+    },
+    {
+      "name": "pr-list-without-assignees",
+      "kind": "combine/pr-list",
+      "records": [
+        {
+          "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "44" },
+          "title": "Document editor shortcuts",
+          "state": "Draft",
+          "author": "lin",
+          "url": "https://github.com/acme/widget/pull/44",
+          "head": "document-shortcuts",
+          "base": "main",
+          "updated_at": "2026-01-02T03:06:00Z"
+        }
+      ],
+      "page": { "next_cursor": null, "truncated": false },
+      "expected": {
+        "node": "table",
+        "paging": "button",
+        "columns": [
+          { "label": "ID", "filter": false, "sort": "/ref/id" },
+          { "label": "Title", "filter": false, "sort": "/title" },
+          { "label": "State", "filter": false, "sort": "/state" },
+          { "label": "Author", "filter": false, "sort": "/author" },
+          { "label": "Assignees", "filter": false },
+          { "label": "Checks", "filter": false, "sort": "/checks/state" },
+          { "label": "Review", "filter": false, "sort": "/review/state" },
+          { "label": "Updated", "filter": false, "sort": "/updated_at" }
+        ],
+        "rows": [
+          {
+            "at": "/0",
+            "cells": [
+              { "node": "text", "text": "44", "tone": "neutral" },
+              { "node": "text", "text": "Document editor shortcuts", "tone": "neutral" },
+              { "node": "text", "text": "Draft", "tone": "neutral" },
+              { "node": "text", "text": "lin", "tone": "neutral" },
+              { "node": "chips", "texts": [] },
+              { "node": "text", "text": "", "tone": "neutral" },
+              { "node": "text", "text": "", "tone": "neutral" },
+              { "node": "time", "format": "datetime", "text": "2026-01-02 03:06" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/0/ref" }] }
           }
         ]
       }

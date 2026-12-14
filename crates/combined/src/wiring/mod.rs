@@ -24,7 +24,9 @@ use crate::core::{
     TerminalList,
 };
 use crate::mcp_server::StderrAudit;
-use crate::ports::{FileStore, NoHostTrust, TerminalBackend, ViewCheck, WallClock};
+use crate::ports::{
+    FileStore, McpProcessSpawner, NoHostTrust, TerminalBackend, ViewCheck, WallClock,
+};
 use crate::rpc::socket::{self, BindError};
 use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats, StreamParts};
 use cli::Command;
@@ -113,11 +115,14 @@ impl From<ServeError> for StartError {
 
 /// The daemon's entry point: runs the command named on the command line. `limits` is the
 /// process's open-file limit, which `serve` raises before it watches anything.
-pub fn main(limits: &dyn FdLimits) -> ExitCode {
+pub fn main(
+    limits: &dyn FdLimits,
+    mcp_spawner: Arc<dyn crate::ports::McpProcessSpawner>,
+) -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let result = cli::parse(args).and_then(|command| match command {
         Command::Serve { config } => {
-            run_serve(config.as_deref(), limits).map(|()| ExitCode::SUCCESS)
+            run_serve(config.as_deref(), limits, mcp_spawner).map(|()| ExitCode::SUCCESS)
         }
         Command::Connect { socket, config } => run_connect(socket, config.as_deref()),
         Command::Version => {
@@ -378,6 +383,71 @@ fn serve_options() -> ServeOptions {
     ServeOptions::default()
 }
 
+#[cfg(feature = "test-support")]
+fn select_mcp_https_fixture(
+    backend: &backend::BackendChoice,
+    ca_file: Option<OsString>,
+    url: Option<OsString>,
+    read_ca: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<Option<crate::adapters::sources::HttpsFixture>, StartError> {
+    use crate::adapters::sources::HttpsFixture;
+
+    if ca_file.is_none() && url.is_none() {
+        return Ok(None);
+    }
+    if !matches!(backend, backend::BackendChoice::Fake) {
+        return Err(StartError::Config(
+            "MCP HTTPS fixture requires the fake backend".to_owned(),
+        ));
+    }
+    let (Some(ca_file), Some(url)) = (ca_file, url) else {
+        return Err(StartError::Config(
+            "MCP HTTPS fixture requires both a CA file and an exact loopback URL".to_owned(),
+        ));
+    };
+    let url = url
+        .to_str()
+        .filter(|url| HttpsFixture::accepts(url))
+        .ok_or_else(|| StartError::Config("invalid MCP HTTPS fixture URL".to_owned()))?;
+    let ca = read_ca(Path::new(&ca_file))
+        .map_err(|_| StartError::Config("cannot read the MCP HTTPS fixture CA".to_owned()))?;
+    HttpsFixture::new(url, &ca)
+        .map(Some)
+        .map_err(|_| StartError::Config("invalid MCP HTTPS fixture CA".to_owned()))
+}
+
+/// A fresh Fake has no terminals, hence no space a client can watch or place a panel in.
+#[cfg(feature = "test-support")]
+async fn seed_fake_project(
+    choice: &backend::BackendChoice,
+    backend: &dyn TerminalBackend,
+) -> Result<(), StartError> {
+    if !matches!(choice, backend::BackendChoice::Fake) {
+        return Ok(());
+    }
+    let Some(cwd) = std::env::var_os("COMBINE_TEST_FAKE_PROJECT") else {
+        return Ok(());
+    };
+    let cwd = cwd
+        .into_string()
+        .ok()
+        .filter(|cwd| Path::new(cwd).is_absolute())
+        .ok_or_else(|| StartError::Config("the Fake project needs an absolute path".to_owned()))?;
+    backend
+        .spawn(crate::model::SpawnSpec {
+            argv: vec!["sh".to_owned()],
+            cwd,
+            env: Default::default(),
+            labels: Default::default(),
+            cols: 80,
+            rows: 24,
+            group: None,
+        })
+        .await
+        .map_err(|error| StartError::Backend(format!("cannot seed the Fake project: {error}")))?;
+    Ok(())
+}
+
 struct Startup {
     resolved: ResolvedConfig,
     data_dir: DataDir,
@@ -387,6 +457,9 @@ struct Startup {
     config_dir: Option<PathBuf>,
     settings: Option<PathBuf>,
     home: Option<PathBuf>,
+    mcp_spawner: Arc<dyn McpProcessSpawner>,
+    #[cfg(feature = "test-support")]
+    mcp_https_fixture: Option<crate::adapters::sources::HttpsFixture>,
 }
 
 struct StartupInputs<B, A> {
@@ -401,6 +474,10 @@ impl Startup {
         resolved: ResolvedConfig,
         config_flag: Option<&Path>,
         env: &DaemonEnv,
+        mcp_spawner: Arc<dyn McpProcessSpawner>,
+        #[cfg(feature = "test-support")] mcp_https_fixture: Option<
+            crate::adapters::sources::HttpsFixture,
+        >,
     ) -> Result<Self, StartError> {
         let data_dir = DataDir::open(&resolved.data_dir)
             .map_err(|error| StartError::Data(error.to_string()))?;
@@ -418,6 +495,9 @@ impl Startup {
             config_dir: config::config_dir(config_flag, env),
             settings: config::settings_path(config_flag, env),
             home: env.home.clone(),
+            mcp_spawner,
+            #[cfg(feature = "test-support")]
+            mcp_https_fixture,
         })
     }
 
@@ -440,6 +520,9 @@ impl Startup {
             config_dir,
             settings,
             home,
+            mcp_spawner,
+            #[cfg(feature = "test-support")]
+            mcp_https_fixture,
         } = self;
         let Some(host_trust) = prepare_trust(config_dir, inputs.checker, shutdown.as_mut()).await?
         else {
@@ -448,54 +531,82 @@ impl Startup {
         // Pele's warm runtime builds now, beside the backend, and lives as long as the daemon.
         let diagram_check = diagram::build(DiagramLimits::default());
         let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
-        let wiring = sources::build(settings, home, Arc::clone(&wall));
-        let Some(backend) = rpc::until_shutdown(shutdown.as_mut(), inputs.backend).await else {
-            return Ok(Served::Cancelled);
-        };
-        let mut parts = server_parts_with_panels(
-            backend?,
-            id_base,
-            host_id,
-            ids,
-            Arc::new(FsFileStore::with_fallback(data_dir.path().join("spaces"))),
-            LayoutTiming::default(),
-            PanelParts {
-                diagram_check,
-                wall_clock: Arc::clone(&wall),
-                scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
-                timing: PanelTiming::default(),
-                loader: loader::build_with_sources(
-                    inputs.loader_limits,
-                    Arc::clone(&wall),
-                    wiring.sources,
-                ),
-            },
-        )?;
-        parts.caller_identity = backend::caller_identity(&resolved.backend);
-        parts.streams = Some(StreamParts {
-            runner: wiring.streams,
-            lane: loader::build_lane(wall),
-            settings: wiring.settings,
-            limits: StreamLimits::production(),
-        });
-        serve_after_build_then(
-            parts,
-            &resolved.socket,
-            shutdown,
-            Arc::new(ServerStats::new()),
-            options,
-            |parts| (inputs.activate)(host_trust, parts),
-        )
-        .await
+        let wiring = sources::build_with_mcp(
+            settings,
+            home,
+            Arc::clone(&wall),
+            mcp_spawner,
+            #[cfg(feature = "test-support")]
+            mcp_https_fixture,
+        );
+        let mcp = Arc::clone(&wiring.mcp);
+        let served = async {
+            let Some(backend) = rpc::until_shutdown(shutdown.as_mut(), inputs.backend).await else {
+                return Ok(Served::Cancelled);
+            };
+            let backend = backend?;
+            #[cfg(feature = "test-support")]
+            seed_fake_project(&resolved.backend, &*backend).await?;
+            let mut parts = server_parts_with_panels(
+                backend,
+                id_base,
+                host_id,
+                ids,
+                Arc::new(FsFileStore::with_fallback(data_dir.path().join("spaces"))),
+                LayoutTiming::default(),
+                PanelParts {
+                    diagram_check,
+                    wall_clock: Arc::clone(&wall),
+                    scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
+                    timing: PanelTiming::default(),
+                    loader: loader::build_with_mcp(
+                        inputs.loader_limits,
+                        Arc::clone(&wall),
+                        wiring.sources,
+                        wiring.mcp_sources,
+                    ),
+                },
+            )?;
+            parts.caller_identity = backend::caller_identity(&resolved.backend);
+            parts.streams = Some(StreamParts {
+                runner: wiring.streams,
+                lane: loader::build_lane(wall),
+                settings: wiring.settings,
+                limits: StreamLimits::production(),
+            });
+            serve_after_build_then(
+                parts,
+                &resolved.socket,
+                shutdown,
+                Arc::new(ServerStats::new()),
+                options,
+                |parts| (inputs.activate)(host_trust, parts),
+            )
+            .await
+        }
+        .await;
+        mcp.shutdown().await;
+        served
     }
 }
 
 /// Runs the daemon until it fails or gets SIGTERM or SIGINT, which write every pending layout
 /// before it returns.
-fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), StartError> {
+fn run_serve(
+    config_flag: Option<&Path>,
+    limits: &dyn FdLimits,
+    mcp_spawner: Arc<dyn McpProcessSpawner>,
+) -> Result<(), StartError> {
     let env = DaemonEnv::from_process();
     let file = load_config(config_flag, &env)?;
     let resolved = config::resolve(file, &env)?;
+    #[cfg(feature = "test-support")]
+    let mcp_https_fixture = select_mcp_https_fixture(
+        &resolved.backend,
+        std::env::var_os("COMBINE_TEST_MCP_CA_FILE"),
+        std::env::var_os("COMBINE_TEST_MCP_HTTPS_URL"),
+        |path| std::fs::read(path),
+    )?;
     eprintln!("combined: {}", fd_limit::raise(limits));
     eprintln!(
         "combined: data dir {}, socket {}, backend {}",
@@ -510,7 +621,14 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
     let options = serve_options();
 
     let backend_choice = resolved.backend.clone();
-    let startup = Startup::open(resolved, config_flag, &env)?;
+    let startup = Startup::open(
+        resolved,
+        config_flag,
+        &env,
+        mcp_spawner,
+        #[cfg(feature = "test-support")]
+        mcp_https_fixture,
+    )?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -550,6 +668,35 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
 }
 
 #[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_fixture_ca_is_rejected_before_read_for_non_fake() {
+        let backend = backend::BackendChoice::HerdrCore {
+            socket: "/unused-fixture.sock".into(),
+            source: config::HerdrCoreSource::ConfigFile,
+        };
+        let read = std::cell::Cell::new(false);
+        let result = select_mcp_https_fixture(
+            &backend,
+            Some("fixture-ca.pem".into()),
+            Some("https://127.0.0.1:1234/mcp".into()),
+            |_| {
+                read.set(true);
+                Ok(Vec::new())
+            },
+        );
+        assert!(
+            !read.get(),
+            "a non-Fake backend must never read the CA file"
+        );
+        assert!(matches!(result, Err(StartError::Config(message))
+            if message == "MCP HTTPS fixture requires the fake backend"));
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
 mod v2_startup {
     use super::*;
     use crate::adapters::fs::data_dir::DataDirError;
@@ -560,7 +707,8 @@ mod v2_startup {
     };
     use crate::ports::{
         AttachOptions, Attachment, BackendResult, Capabilities, LoaderEngineError, LoaderEvents,
-        LoaderRequest, PromptOutcome, ViewCheckError, ViewDiagnostic,
+        LoaderRequest, McpAccess, McpProcess, McpProcessLaunch, McpSpawnFailure, PromptOutcome,
+        ViewCheckError, ViewDiagnostic,
     };
     use crate::testing::{FakeBackend, FakeConfig, ShortTempDir, WireClient};
     use combine_protocol::TermId;
@@ -577,6 +725,14 @@ mod v2_startup {
     const VIEW: &str = r#"{"node":"unknown"}"#;
     type Expired = Arc<dyn Fn() -> bool + Send + Sync>;
 
+    struct NeverSpawn;
+
+    impl McpProcessSpawner for NeverSpawn {
+        fn spawn(&self, _: McpProcessLaunch<'_>) -> Result<McpProcess, McpSpawnFailure> {
+            panic!("V2 startup must not execute an MCP process")
+        }
+    }
+
     fn startup(dir: &ShortTempDir, configured: bool) -> Startup {
         let flag = dir.path().join("daemon.json");
         Startup::open(
@@ -587,6 +743,8 @@ mod v2_startup {
             },
             configured.then_some(flag.as_path()),
             &DaemonEnv::default(),
+            Arc::new(NeverSpawn),
+            None,
         )
         .unwrap()
     }
@@ -727,6 +885,7 @@ mod v2_startup {
                 params: "{}".into(),
                 selection: None,
                 allowed_cli: None,
+                mcp_access: McpAccess::Denied,
                 events: LoaderEvents::default(),
                 may_stream: false,
                 record_schema: None,

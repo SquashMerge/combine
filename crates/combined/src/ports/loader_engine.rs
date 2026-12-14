@@ -126,6 +126,13 @@ pub struct PageContext {
     pub cursor: Option<String>,
 }
 
+/// Only a scheduled load of a trusted plugin can carry its checked MCP declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAccess {
+    Denied,
+    Declared(Arc<[String]>),
+}
+
 /// One loader run to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaderRequest {
@@ -140,6 +147,7 @@ pub struct LoaderRequest {
     /// The CLI source labels the run may call: `None` filters nothing, `Some` answers every
     /// other label as not approved, before the sources hear of it.
     pub allowed_cli: Option<Vec<String>>,
+    pub mcp_access: McpAccess,
     /// What `ctx.event` and `ctx.events` show: the topics the panel declares, the event that
     /// started the run and the ring events before it.
     pub events: LoaderEvents,
@@ -388,6 +396,8 @@ pub struct Trace {
     /// The host refused a CLI call as not approved, whether or not its entry was kept: the
     /// daemon's own fact, never the loader's.
     refused_not_approved: bool,
+    /// Kept separately so an MCP refusal doesn't use the CLI-only result summary.
+    mcp_refused_not_approved: bool,
 }
 
 impl Trace {
@@ -397,11 +407,14 @@ impl Trace {
 
     /// Keeps `entry` while fewer than [`TRACE_MAX_ENTRIES`] are kept and the entries text
     /// stays within [`TRACE_MAX_BYTES`]; otherwise counts it as dropped.
-    /// A CLI call refused as not approved is noted ([`Trace::refused_not_approved`]) even when
-    /// its entry is dropped.
+    /// A call refused as not approved is noted even when its entry is dropped.
     pub fn record(&mut self, entry: TraceEntry) {
-        if entry == TraceEntry::denied(TraceKind::Cli) {
-            self.refused_not_approved = true;
+        if entry.outcome == TraceOutcome::Denied && entry.label == "not approved" {
+            match entry.kind {
+                TraceKind::Cli => self.refused_not_approved = true,
+                TraceKind::Mcp => self.mcp_refused_not_approved = true,
+                _ => {}
+            }
         }
         let len = entry.encoded_len();
         let next = if self.entries.is_empty() {
@@ -426,6 +439,10 @@ impl Trace {
     /// the trace dropped past its caps.
     pub fn refused_not_approved(&self) -> bool {
         self.refused_not_approved
+    }
+
+    pub fn mcp_refused_not_approved(&self) -> bool {
+        self.mcp_refused_not_approved
     }
 
     /// Notes that the run used a source result fetched at `unix_ms`; the oldest is kept.

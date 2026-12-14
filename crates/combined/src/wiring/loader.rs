@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::adapters::loader::{
     EngineShape, LoaderLimits, QuickJsLoaderEngine, QuickJsViewCheck, LOADER_MEMORY_LIMIT,
 };
-use crate::ports::{CliSources, LoaderEngine, NoCliSources, ViewCheck, WallClock};
+use crate::ports::{CliSources, LoaderEngine, McpSources, NoCliSources, ViewCheck, WallClock};
 
 /// Constructs a checker without starting a loader pool or taking a worker place.
 pub fn build_view_check() -> Arc<dyn ViewCheck> {
@@ -26,6 +26,25 @@ pub fn build_with_sources(
     sources: Arc<dyn CliSources>,
 ) -> Arc<dyn LoaderEngine> {
     let engine = QuickJsLoaderEngine::start_with_sources(limits, wall, sources);
+    report_engine(engine)
+}
+
+pub fn build_with_mcp(
+    limits: LoaderLimits,
+    wall: Arc<dyn WallClock>,
+    sources: Arc<dyn CliSources>,
+    mcp: Arc<dyn McpSources>,
+) -> Arc<dyn LoaderEngine> {
+    report_engine(QuickJsLoaderEngine::start_with_mcp(
+        EngineShape::loaders_with(limits),
+        wall,
+        sources,
+        mcp,
+        tokio::runtime::Handle::current(),
+    ))
+}
+
+fn report_engine(engine: QuickJsLoaderEngine) -> Arc<dyn LoaderEngine> {
     if let Some(reason) = engine.refused() {
         eprintln!("combined: the loader engine can't start: {reason}");
     }
@@ -52,8 +71,8 @@ mod tests {
     use crate::model::SpaceId;
     use crate::ports::{
         LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderView,
-        LoaderViewVerdict, RecordSchema, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome,
-        ViewDiagnostic,
+        LoaderViewVerdict, McpAccess, RecordSchema, RunFence, ScheduledLoaderRequest,
+        ScheduledViewOutcome, ViewDiagnostic,
     };
     use futures::executor::block_on;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,6 +93,7 @@ mod tests {
             params: "{}".to_owned(),
             selection: None,
             allowed_cli: None,
+            mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
             record_schema: None,

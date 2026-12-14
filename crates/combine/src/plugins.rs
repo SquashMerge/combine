@@ -428,10 +428,48 @@ fn refresh_text(refresh: &RefreshPolicy) -> String {
 }
 
 fn capabilities_text(manifest: &PluginManifest) -> String {
-    if manifest.capabilities.is_empty() {
+    let parts: Vec<_> = [
+        ("cli", &manifest.capabilities),
+        ("mcp", &manifest.mcp_capabilities),
+    ]
+    .into_iter()
+    .filter(|(_, names)| !names.is_empty())
+    .map(|(kind, names)| format!("{kind} {}", names.join(", ")))
+    .collect();
+    if parts.is_empty() {
         "none".to_owned()
     } else {
-        format!("cli {}", manifest.capabilities.join(", "))
+        parts.join("; ")
+    }
+}
+
+fn capabilities_diff(before: Option<&PluginManifest>, now: &PluginManifest) -> String {
+    let mut changes = Vec::new();
+    for (kind, was, now) in [
+        (
+            "cli",
+            before.map_or(&[][..], |m| m.capabilities.as_slice()),
+            &now.capabilities,
+        ),
+        (
+            "mcp",
+            before.map_or(&[][..], |m| m.mcp_capabilities.as_slice()),
+            &now.mcp_capabilities,
+        ),
+    ] {
+        let was: BTreeSet<_> = was.iter().map(String::as_str).collect();
+        let now: BTreeSet<_> = now.iter().map(String::as_str).collect();
+        for (sign, names) in [("+", now.difference(&was)), ("-", was.difference(&now))] {
+            let names: Vec<_> = names.copied().collect();
+            if !names.is_empty() {
+                changes.push(format!("{sign} {kind} {}", names.join(", ")));
+            }
+        }
+    }
+    if changes.is_empty() {
+        "unchanged".to_owned()
+    } else {
+        changes.join("; ")
     }
 }
 
@@ -657,25 +695,7 @@ fn reinstall_display(
             "  params: {name} changed\n    was: {was}\n    now: {now}\n"
         ));
     }
-    let was_caps: BTreeSet<&str> = before
-        .iter()
-        .flat_map(|before| before.manifest.capabilities.iter().map(String::as_str))
-        .collect();
-    let now_caps: BTreeSet<&str> = manifest.capabilities.iter().map(String::as_str).collect();
-    let added: Vec<&str> = now_caps.difference(&was_caps).copied().collect();
-    let removed: Vec<&str> = was_caps.difference(&now_caps).copied().collect();
-    let caps = if added.is_empty() && removed.is_empty() {
-        "unchanged".to_owned()
-    } else {
-        let part = |sign: &str, labels: &[&str]| {
-            (!labels.is_empty()).then(|| format!("{sign} cli {}", labels.join(", ")))
-        };
-        [part("+", &added), part("-", &removed)]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("; ")
-    };
+    let caps = capabilities_diff(before.map(|installed| &installed.manifest), manifest);
     text.push_str(&kinds_diff(
         before.map_or(&BTreeMap::new(), |before| &before.kinds),
         &new.kinds,
@@ -1188,6 +1208,132 @@ pub fn trust_dir_path(config: Option<PathBuf>, home: Option<&Path>) -> Result<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use combined::testing::ShortTempDir;
+    use serde_json::json;
+
+    struct Prompt {
+        answer: bool,
+        shown: Vec<String>,
+    }
+
+    impl Confirm for Prompt {
+        fn confirm(&mut self, shown: &str) -> Result<bool, ConfirmError> {
+            self.shown.push(shown.to_owned());
+            Ok(self.answer)
+        }
+    }
+
+    impl Prompt {
+        fn capabilities(&self) -> &str {
+            self.shown
+                .last()
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("  capabilities: "))
+                .unwrap()
+        }
+    }
+
+    fn write_plugin(dir: &Path, capabilities: Value) {
+        let manifest = json!({
+            "version": 1, "name": "jira", "release": "1.0.0", "capabilities": capabilities,
+            "panels": { "issues": { "title": "Issues", "produces": "combine/issue@1",
+                "loader": "l.js" } }
+        });
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(MANIFEST_FILE), manifest.to_string()).unwrap();
+        fs::write(dir.join("l.js"), "export default () => [];").unwrap();
+    }
+
+    #[test]
+    fn an_empty_mcp_list_keeps_the_existing_install_capabilities_line() {
+        let dir = ShortTempDir::new();
+        let plugin = dir.path().join("plugin");
+        let cfg = dir.path().join("cfg");
+        let mut prompt = Prompt {
+            answer: false,
+            shown: Vec::new(),
+        };
+        for (capabilities, expected) in [
+            (json!({ "mcp": [] }), "none"),
+            (json!({ "cli": ["jira-search"] }), "cli jira-search"),
+            (
+                json!({ "cli": ["jira-search"], "mcp": [] }),
+                "cli jira-search",
+            ),
+        ] {
+            write_plugin(&plugin, capabilities);
+            assert!(matches!(
+                install(&plugin, None, &cfg, &mut prompt, &mut Vec::new()),
+                Err(Stop::Refused(message)) if message == "not installed; nothing changed"
+            ));
+            assert_eq!(prompt.capabilities(), expected);
+        }
+        assert!(!cfg.join(TRUST_FILE).exists());
+    }
+
+    #[test]
+    fn install_and_reinstall_show_mcp_but_noop_and_repair_do_not_ask() {
+        let dir = ShortTempDir::new();
+        let plugin = dir.path().join("plugin");
+        let cfg = dir.path().join("cfg");
+        let mut prompt = Prompt {
+            answer: true,
+            shown: Vec::new(),
+        };
+        write_plugin(
+            &plugin,
+            json!({ "cli": ["jira-search"], "mcp": ["jira/search", "jira/Issue.Read"] }),
+        );
+        assert!(install(&plugin, None, &cfg, &mut prompt, &mut Vec::new()).is_ok());
+        assert_eq!(
+            prompt.capabilities(),
+            "cli jira-search; mcp jira/Issue.Read, jira/search"
+        );
+
+        let trust_path = cfg.join(TRUST_FILE);
+        let initial = fs::read(&trust_path).unwrap();
+        let records = parse_trust_file(&initial).unwrap();
+        assert!(records.manifests().is_empty());
+        assert!(!cfg.join("settings.json").exists());
+        let installed_loader = cfg
+            .join(PLUGINS_DIR)
+            .join(&records.plugins()[0].hash)
+            .join("l.js");
+
+        prompt.answer = false;
+        let mut out = Vec::new();
+        assert!(install(&plugin, None, &cfg, &mut prompt, &mut out).is_ok());
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("with this plugin hash"));
+        fs::remove_file(&installed_loader).unwrap();
+        let mut out = Vec::new();
+        assert!(install(&plugin, None, &cfg, &mut prompt, &mut out).is_ok());
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("so it was written again"));
+        assert_eq!(
+            fs::read(&installed_loader).unwrap(),
+            b"export default () => [];"
+        );
+        assert_eq!(prompt.shown.len(), 1);
+
+        write_plugin(
+            &plugin,
+            json!({ "cli": ["gh"], "mcp": ["jira/search", "jira/Issue.Write"] }),
+        );
+        assert!(matches!(
+            install(&plugin, None, &cfg, &mut prompt, &mut Vec::new()),
+            Err(Stop::Refused(message)) if message == "not installed; nothing changed"
+        ));
+        assert_eq!(prompt.shown.len(), 2);
+        assert_eq!(
+            prompt.capabilities(),
+            "+ cli gh; - cli jira-search; + mcp jira/Issue.Write; - mcp jira/Issue.Read"
+        );
+        assert_eq!(fs::read(&trust_path).unwrap(), initial);
+    }
 
     #[test]
     fn del_and_c1_controls_are_escaped_in_params_json() {

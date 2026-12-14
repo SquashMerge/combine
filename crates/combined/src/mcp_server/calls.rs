@@ -30,8 +30,9 @@ use crate::model::{
     RefreshPolicy, Slot, SourceMode, PARAMS_MAX,
 };
 use crate::ports::{
-    CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, PageContext,
-    RunErrorCode, SettingsState, SourceCatalog, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES,
+    CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
+    PageContext, RunErrorCode, SettingsState, SourceCatalog, LOADER_PARAMS_MAX_BYTES,
+    LOADER_SOURCE_MAX_BYTES,
 };
 
 const LATER_MILESTONES_SUFFIX: &str =
@@ -1932,6 +1933,7 @@ impl McpServer {
             params: params.to_owned(),
             selection: None,
             allowed_cli: None,
+            mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
             record_schema: Some(descriptor.record_type.record_schema()),

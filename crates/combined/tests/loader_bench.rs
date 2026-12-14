@@ -158,6 +158,7 @@ impl Input {
             params: json!({ "n": self.records, "pad": self.pad }).to_string(),
             selection: None,
             allowed_cli: None,
+            mcp_access: combined::ports::McpAccess::Denied,
             events: combined::ports::LoaderEvents::default(),
             may_stream: false,
             record_schema: None,
