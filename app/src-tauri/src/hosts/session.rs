@@ -13,7 +13,7 @@ use combine_protocol::{
 
 use super::attachments::Attachments;
 use super::outbound::{Outbound, Outgoing, Registration, RequestKind, SendError};
-use super::panels::{PanelReply, SelectionOutcome, SessionPanels};
+use super::panels::{PanelReply, RefreshOutcome, SelectionOutcome, SessionPanels};
 use super::spawn::SpawnReply;
 use super::supervisor::{SessionEnd, SessionIo, SessionPhase};
 use super::terminal_actions::TerminalActionReply;
@@ -199,6 +199,22 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::PageRequested(reply) => {
                             panel_reply(PanelReply::PageRequested(reply));
                         }
+                        DaemonMessage::PanelRefreshRequested(reply) => {
+                            registration.refresh_reply(
+                                reply.request,
+                                Some((&reply.space, &reply.panel)),
+                                |pending| {
+                                    events.session_panels(
+                                        host_id,
+                                        native_session,
+                                        SessionPanels::Reply(PanelReply::Refresh {
+                                            pending,
+                                            outcome: RefreshOutcome::Semantic(reply.outcome),
+                                        }),
+                                    );
+                                },
+                            );
+                        }
                         DaemonMessage::PanelResultAppend(append) => {
                             registration.notify(|| {
                                 events.session_panels(
@@ -290,6 +306,21 @@ impl SessionPhase for LivePhase {
                         }
                         DaemonMessage::Error(error) => {
                             if let Some(request) = error.request {
+                                if registration.refresh_reply(request, None, |pending| {
+                                    events.session_panels(
+                                        host_id,
+                                        native_session,
+                                        SessionPanels::Reply(PanelReply::Refresh {
+                                            pending,
+                                            outcome: RefreshOutcome::Error {
+                                                code: error.code,
+                                                message: display_text(error.trimmed_message()),
+                                            },
+                                        }),
+                                    );
+                                }) {
+                                    continue;
+                                }
                                 registration.selection_reply(request, None, |pending| {
                                     events.session_panels(
                                         host_id,
@@ -726,6 +757,185 @@ mod tests {
             &events[5].2,
             SessionPanels::Reply(PanelReply::Disconnected)
         ));
+    }
+
+    #[test]
+    fn v5_refresh_owner_matches_full_reply_before_consumption() {
+        use combine_protocol::{
+            GetKind, PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome,
+            RequestPanelRefresh,
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let events: Arc<dyn HostEvents> = Arc::new(ScopedEvents(tx));
+        let mut retired = start(Arc::clone(&events));
+        read_client(&mut retired.daemon);
+        let mut rig = start_on(
+            Arc::clone(&events),
+            Arc::clone(&retired.outbound),
+            Arc::clone(&retired.attachments),
+            Arc::clone(&retired.terminals),
+        );
+        read_client(&mut rig.daemon);
+        let host = host_id(HOST_A);
+        let first = RequestId(9_007_199_254_740_993);
+        rig.outbound.set_next_request(&host, first);
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../web/test/fixtures/refresh-event.json"
+        ))
+        .unwrap();
+        let queue = |rig: &mut Rig, key: &str| {
+            rig.outbound
+                .send_refresh(
+                    &host,
+                    2,
+                    fixture[key]["token"].as_str().unwrap().to_owned(),
+                    |request| RequestPanelRefresh {
+                        request,
+                        space: "/work".to_owned(),
+                        panel: "issues".to_owned(),
+                        result_id: 17,
+                        target_generation: None,
+                        provenance: PanelRefreshProvenance::Gesture,
+                    },
+                )
+                .unwrap();
+            let ClientMessage::RequestPanelRefresh(refresh) = read_client(&mut rig.daemon) else {
+                panic!("expected a refresh request");
+            };
+            refresh.request
+        };
+        let admitted = queue(&mut rig, "panelRefreshRequestedAdmitted");
+        assert_eq!(admitted, first);
+        let ignored = queue(&mut rig, "panelRefreshRequestedIgnored");
+        let refused = queue(&mut rig, "panelRefreshError");
+        let answer = PanelRefreshRequested {
+            request: admitted,
+            space: "/work".to_owned(),
+            panel: "issues".to_owned(),
+            outcome: PanelRefreshRequestedOutcome::Admitted,
+        };
+        write_message(
+            &mut retired.daemon,
+            &DaemonMessage::PanelRefreshRequested(answer.clone()),
+        )
+        .unwrap();
+        write_message(
+            &mut retired.daemon,
+            &error_for(refused, ErrorCode::Internal, "retired"),
+        )
+        .unwrap();
+        assert_eq!(end_session(retired), SessionEnd::Closed);
+        assert!(
+            rx.try_recv().is_err(),
+            "the retired reader cannot consume any current owner"
+        );
+        for wrong in [
+            PanelRefreshRequested {
+                request: RequestId(first.0 - 1),
+                ..answer.clone()
+            },
+            PanelRefreshRequested {
+                space: "/other".to_owned(),
+                ..answer.clone()
+            },
+            PanelRefreshRequested {
+                panel: "other".to_owned(),
+                ..answer.clone()
+            },
+        ] {
+            write_message(
+                &mut rig.daemon,
+                &DaemonMessage::PanelRefreshRequested(wrong),
+            )
+            .unwrap();
+        }
+
+        // More than a full legacy kind table's worth of requests cannot evict the refresh
+        // owners. Round-trip each outgoing frame so the fake socket's writer can't back up.
+        for _ in 0..1025 {
+            rig.outbound
+                .send(&host, RequestKind::Panel, |request| {
+                    ClientMessage::GetKind(GetKind {
+                        request,
+                        hash: "a".repeat(64),
+                    })
+                })
+                .unwrap();
+            assert!(matches!(
+                read_client(&mut rig.daemon),
+                ClientMessage::GetKind(_)
+            ));
+        }
+        let admitted_reply = DaemonMessage::PanelRefreshRequested(answer.clone());
+        let refused_reply = error_for(
+            refused,
+            ErrorCode::InvalidRequest,
+            "the connection isn't watching that space",
+        );
+        for message in [
+            admitted_reply.clone(),
+            DaemonMessage::PanelRefreshRequested(PanelRefreshRequested {
+                request: ignored,
+                outcome: PanelRefreshRequestedOutcome::Ignored,
+                ..answer
+            }),
+            refused_reply.clone(),
+            admitted_reply,
+            refused_reply,
+        ] {
+            write_message(&mut rig.daemon, &message).unwrap();
+        }
+
+        for (key, request, outcome) in [
+            (
+                "panelRefreshRequestedAdmitted",
+                admitted,
+                RefreshOutcome::Semantic(PanelRefreshRequestedOutcome::Admitted),
+            ),
+            (
+                "panelRefreshRequestedIgnored",
+                ignored,
+                RefreshOutcome::Semantic(PanelRefreshRequestedOutcome::Ignored),
+            ),
+            (
+                "panelRefreshError",
+                refused,
+                RefreshOutcome::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: "the connection isn't watching that space".to_owned(),
+                },
+            ),
+        ] {
+            let (emitting_host, session, event) = rx.recv_timeout(WAIT).expect("one owned reply");
+            assert_eq!(emitting_host, host);
+            assert_eq!(session, 2);
+            let SessionPanels::Reply(reply) = event else {
+                panic!("expected an owned reply, got {event:?}");
+            };
+            assert_eq!(
+                reply,
+                PanelReply::Refresh {
+                    pending: crate::hosts::outbound::PendingRefresh {
+                        request,
+                        native_session: session,
+                        space: "/work".to_owned(),
+                        panel: "issues".to_owned(),
+                        token: fixture[key]["token"].as_str().unwrap().to_owned(),
+                    },
+                    outcome,
+                }
+            );
+        }
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+        assert!(matches!(
+            rx.try_recv().unwrap().2,
+            SessionPanels::Reply(PanelReply::Disconnected)
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate replies and errors don't escape"
+        );
     }
 
     #[test]

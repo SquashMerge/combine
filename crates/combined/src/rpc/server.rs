@@ -18,10 +18,11 @@ use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EndTerminal,
     ErrorCode, ErrorMessage, GetExecutionManifest, GetKind, GetPanel, GetPanelResult, HostId,
     JsonRpcMessage, Kind, KindDefinition, Layout, Mcp, McpOpen, McpOpened, PageRefusalCode,
-    PageRequested, PageRequestedOutcome, PanelApproved, PanelClosed, PanelReopened,
-    PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus,
-    Renderer, ReopenPanel, ReportRender, RequestId, RequestPage, SpacePlugins,
-    SubscriptionDelivery, TermId, WireMessage,
+    PageRequested, PageRequestedOutcome, PanelApproved, PanelClosed, PanelRefreshProvenance,
+    PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResultAppend,
+    PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus, Renderer, ReopenPanel,
+    ReportRender, RequestId, RequestPage, RequestPanelRefresh, SpacePlugins, SubscriptionDelivery,
+    TermId, WireMessage,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -55,16 +56,16 @@ use crate::core::{
     RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
     ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
     ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
-    SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefusal, SelectionStore,
-    SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush, StreamKey,
-    SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList,
-    TopicList, UserApproval, ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS,
-    LAYOUT_FILE, MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
+    SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefreshRefusal,
+    SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
+    StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
+    TerminalActions, TerminalList, TopicList, UserApproval, ValidatedScheduledCompletion,
+    WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
 };
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
-    EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, SpaceFile, SpaceId,
-    TermEvent, TermInfo, TileId,
+    EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile,
+    SpaceId, TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
@@ -1910,6 +1911,9 @@ impl Server {
                     ClientMessage::GetKind(get) => self.get_kind(conn, get),
                     ClientMessage::SetSelection(set) => self.set_selection(conn, set),
                     ClientMessage::RequestPage(page) => self.request_page(conn, page),
+                    ClientMessage::RequestPanelRefresh(refresh) => {
+                        self.request_panel_refresh(conn, refresh, now)
+                    }
                     ClientMessage::GetExecutionManifest(get) => {
                         self.get_execution_manifest(conn, get)
                     }
@@ -2528,6 +2532,103 @@ impl Server {
                 self.queue_panel_out(conn, PanelOut::Answer(answer));
             }
         }
+    }
+
+    /// A View refresh owes one answer at admission. Shed it before dispatch if that answer
+    /// wouldn't fit; unlike paging it neither queues a later answer nor settles dirty inputs.
+    fn request_panel_refresh(
+        &mut self,
+        conn: ConnectionId,
+        refresh: RequestPanelRefresh,
+        now: Millis,
+    ) {
+        let Some(state) = self.conns.get(&conn).filter(|state| {
+            !state.closing && state.panel_out.len() < self.options.watch_answer_limit
+        }) else {
+            return;
+        };
+        let RequestPanelRefresh {
+            request,
+            space,
+            panel,
+            result_id,
+            target_generation,
+            provenance,
+        } = refresh;
+        let space = SpaceId(space);
+        let outcome = (|| {
+            if let Some(why) = panel_folder_refusal(&panel) {
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    format!("the panel ID isn't valid: {why}"),
+                ));
+            }
+            if !self.terminals.space_listed(&space) {
+                return Err((
+                    ErrorCode::UnknownSpace,
+                    "the host lists no such space".to_owned(),
+                ));
+            }
+            let revision =
+                plugin_target(&self.panels, &self.layouts, conn, &space, &panel, || {
+                    format!("the panel {panel} has no loader result; get_panel fetches it")
+                })?;
+            if state.watch_unanswered.is_some() {
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    "the connection's watch is still loading".to_owned(),
+                ));
+            }
+            if self.scheduler_dirty.contains(&space)
+                || self.scheduler.selection_dirty(&space)
+                || !self.scheduler.selection_ready(&space)
+            {
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    "the space's panel or selection inputs aren't settled".to_owned(),
+                ));
+            }
+            let offer = state
+                .result_offers
+                .get(&panel)
+                .filter(|offer| offer.revision == revision)
+                .map(ResultOffer::first_page);
+            let provenance = match provenance {
+                PanelRefreshProvenance::Automatic => Provenance::Automatic,
+                PanelRefreshProvenance::Gesture => Provenance::Gesture,
+            };
+            self.scheduler
+                .refresh_from_view(
+                    &space,
+                    &panel,
+                    conn,
+                    (result_id, target_generation, provenance),
+                    offer,
+                    now,
+                )
+                .map_err(|why| panel_refresh_refusal(&panel, why))
+        })();
+        let item = match outcome {
+            Ok(admission) => PanelOut::Answer(DaemonMessage::PanelRefreshRequested(
+                PanelRefreshRequested {
+                    request,
+                    space: space.0,
+                    panel,
+                    outcome: if admission.is_some() {
+                        PanelRefreshRequestedOutcome::Admitted
+                    } else {
+                        PanelRefreshRequestedOutcome::Ignored
+                    },
+                },
+            )),
+            Err((code, message)) => PanelOut::Error(ErrorMessage {
+                code,
+                message,
+                request: Some(request),
+                attachment: None,
+            }),
+        };
+        self.queue_panel_out(conn, item);
     }
 
     /// Marks every connection holding a page ask in `space` as owing a look at its asks.
@@ -4718,7 +4819,8 @@ fn invalid_request(request: RequestId, message: String) -> ErrorMessage {
 
 /// The checks a result, manifest or approval request makes of its space and panel at send time,
 /// in order: the host lists the space; the connection watches it; the space has loaded and the
-/// panel exists. A panel that runs no code is refused with `static_text`.
+/// panel exists. Returns the current plugin panel revision. A panel that runs no code is
+/// refused with `static_text`.
 fn plugin_target(
     panels: &PanelStore,
     layouts: &Layouts,
@@ -4726,7 +4828,7 @@ fn plugin_target(
     space: &SpaceId,
     panel: &str,
     static_text: impl FnOnce() -> String,
-) -> Result<(), (ErrorCode, String)> {
+) -> Result<u64, (ErrorCode, String)> {
     let found = panels.get(space, panel);
     if let Err(error @ PanelApiError::UnknownSpace) = &found {
         return Err((panel_error_code(error), error.to_string()));
@@ -4743,9 +4845,36 @@ fn plugin_target(
         return Err((panel_error_code(&error), error.to_string()));
     }
     match view.file.body {
-        PanelBody::Plugin(_) => Ok(()),
+        PanelBody::Plugin(_) => Ok(view.revision),
         PanelBody::Static(_) => Err((ErrorCode::InvalidRequest, static_text())),
     }
+}
+
+fn panel_refresh_refusal(panel: &str, why: SelectionRefreshRefusal) -> (ErrorCode, String) {
+    use SelectionRefreshRefusal::{Busy, Evaluation, Exhausted, Input};
+
+    let message = match why {
+        Exhausted => {
+            return (
+                ErrorCode::Internal,
+                "the daemon has run out of run generations".to_owned(),
+            )
+        }
+        Evaluation(RefreshRefusal::Api(error)) => {
+            return (panel_error_code(&error), error.to_string())
+        }
+        Evaluation(RefreshRefusal::Pending) => {
+            "the space's settings and plugin lockfile are still being read; try again".to_owned()
+        }
+        Evaluation(RefreshRefusal::Untrusted) => format!("the panel {panel} isn't approved"),
+        Evaluation(
+            RefreshRefusal::PluginUnavailable(message) | RefreshRefusal::InvalidParams(message),
+        ) => message,
+        Evaluation(RefreshRefusal::NotPluginPanel | RefreshRefusal::FollowedInputRequired)
+        | Input(_)
+        | Busy => format!("the panel {panel} can't refresh the connection's current result"),
+    };
+    (ErrorCode::InvalidRequest, message)
 }
 
 fn no_manifest_yet(panel: &str, why: &str) -> String {
@@ -6660,6 +6789,182 @@ mod tests {
                     "MCP admission and cancellation cannot change the app target"
                 );
             }
+        }
+
+        async fn refresh_draw() -> (Rig, ConnectionId, RequestPanelRefresh) {
+            let mut rig = Rig::new().await;
+            rig.ready();
+            let conn = rig.connect();
+            rig.watch(conn, 1);
+            rig.approve();
+            for order in rig.orders() {
+                rig.complete(&order);
+            }
+            let now = rig.server.clock.now();
+            let state = rig.server.conns.get_mut(&conn).unwrap();
+            panels_for(
+                PanelReadWorld {
+                    panels: &rig.server.panels,
+                    scheduler: &rig.server.scheduler,
+                    now,
+                },
+                &mut BTreeMap::new(),
+                &mut Vec::new(),
+                conn,
+                state,
+                &rig.space,
+                Some(RequestId(1)),
+            );
+            let refresh = RequestPanelRefresh {
+                request: RequestId(2),
+                space: rig.space.0.clone(),
+                panel: "issues".to_owned(),
+                result_id: state.result_offers["issues"].result_id,
+                target_generation: None,
+                provenance: PanelRefreshProvenance::Gesture,
+            };
+            (rig, conn, refresh)
+        }
+
+        #[tokio::test]
+        async fn view_refresh_sheds_full_or_closing_connections_before_dispatch() {
+            let (mut rig, conn, refresh) = refresh_draw().await;
+            let now = rig.server.clock.now();
+            let state = rig.server.conns.get_mut(&conn).unwrap();
+            state.watch_unanswered = None;
+            let limit = rig.server.options.watch_answer_limit;
+            let existing = invalid_request(RequestId(42), "already queued".to_owned());
+            state
+                .panel_out
+                .resize_with(limit, || PanelOut::Error(existing.clone()));
+            rig.server.request_panel_refresh(conn, refresh.clone(), now);
+            let state = rig
+                .server
+                .conns
+                .get_mut(&conn)
+                .expect("full connection stays live");
+            assert_eq!(state.panel_out.len(), limit);
+            assert!(state
+                .panel_out
+                .iter()
+                .all(|reply| matches!(reply, PanelOut::Error(error) if error == &existing)));
+            assert!(!state.closing);
+            state.panel_out.clear();
+            state.closing = true;
+            rig.server.request_panel_refresh(conn, refresh.clone(), now);
+            let state = rig
+                .server
+                .conns
+                .get_mut(&conn)
+                .expect("closing state stays owned by its writer");
+            assert!(state.panel_out.is_empty() && state.closing);
+            assert!(state.page_asks.is_empty());
+            state.closing = false;
+            assert!(
+                rig.orders().is_empty(),
+                "neither request reached the scheduler"
+            );
+
+            rig.server.request_panel_refresh(conn, refresh, now);
+            assert!(matches!(
+                rig.server.conns[&conn].panel_out.front(),
+                Some(PanelOut::Answer(DaemonMessage::PanelRefreshRequested(reply)))
+                    if reply.outcome == PanelRefreshRequestedOutcome::Admitted
+            ));
+            assert_eq!(
+                rig.orders().len(),
+                1,
+                "same offer admits once there is reply capacity"
+            );
+        }
+
+        #[tokio::test]
+        async fn view_refresh_refuses_pending_watch_and_dirty_inputs_without_reconciling() {
+            let (mut rig, conn, refresh) = refresh_draw().await;
+            let now = rig.server.clock.now();
+            for blocked in ["watch", "store", "selection", "unsealed selection"] {
+                if blocked == "store" {
+                    rig.server.scheduler_dirty.insert(rig.space.clone());
+                }
+                if blocked == "selection" {
+                    rig.server.scheduler.invalidate_selection(&rig.space);
+                }
+                if blocked == "unsealed selection" {
+                    rig.server.accept_selection_changes();
+                    assert!(!rig.server.scheduler.selection_dirty(&rig.space));
+                    assert!(!rig.server.scheduler.selection_ready(&rig.space));
+                }
+                rig.server.handle_event(ConnEvent::Message(
+                    conn,
+                    ClientMessage::RequestPanelRefresh(refresh.clone()),
+                ));
+                let state = rig.server.conns.get_mut(&conn).unwrap();
+                assert!(
+                    matches!(
+                        state.panel_out.pop_front(),
+                        Some(PanelOut::Error(error)) if error.code == ErrorCode::InvalidRequest
+                            && error.request == Some(refresh.request)
+                    ),
+                    "{blocked}"
+                );
+                assert!(state.panel_out.is_empty() && state.page_asks.is_empty());
+                assert_eq!(state.result_offers["issues"].result_id, refresh.result_id);
+                match blocked {
+                    "watch" => assert_eq!(state.watch_unanswered.take(), Some(RequestId(1))),
+                    "store" => assert!(rig.server.scheduler_dirty.remove(&rig.space)),
+                    "selection" => assert!(rig.server.scheduler.selection_dirty(&rig.space)),
+                    "unsealed selection" => {
+                        assert!(rig.server.accepted_selections.contains_key(&rig.space));
+                        assert!(!rig.server.scheduler.selection_ready(&rig.space));
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(rig.orders().is_empty(), "{blocked}");
+            }
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            rig.server.request_panel_refresh(conn, refresh, now);
+            assert_eq!(
+                rig.orders().len(),
+                1,
+                "normal reconciliation makes the same draw eligible"
+            );
+        }
+
+        #[tokio::test]
+        async fn view_refresh_does_not_use_later_pages_or_an_offer_at_another_revision() {
+            let (mut rig, conn, refresh) = refresh_draw().await;
+            let now = rig.server.clock.now();
+            let state = rig.server.conns.get_mut(&conn).unwrap();
+            state.watch_unanswered = None;
+            let later = refresh.result_id + 1;
+            state
+                .result_offers
+                .get_mut("issues")
+                .unwrap()
+                .later_pages
+                .push(later);
+            rig.server.request_panel_refresh(
+                conn,
+                RequestPanelRefresh {
+                    result_id: later,
+                    ..refresh.clone()
+                },
+                now,
+            );
+            let state = rig.server.conns.get_mut(&conn).unwrap();
+            let offer = state.result_offers.get_mut("issues").unwrap();
+            offer.revision += 1;
+            rig.server.request_panel_refresh(conn, refresh, now);
+            let state = &rig.server.conns[&conn];
+            assert_eq!(state.panel_out.len(), 2);
+            assert!(state.panel_out.iter().all(|item| matches!(
+                item,
+                PanelOut::Answer(DaemonMessage::PanelRefreshRequested(reply))
+                    if reply.outcome == PanelRefreshRequestedOutcome::Ignored
+            )));
+            assert!(state.page_asks.is_empty());
+            assert!(rig.orders().is_empty());
         }
 
         #[derive(Clone, Copy, Debug)]

@@ -414,6 +414,68 @@ impl RequestPage {
     }
 }
 
+/// The source of a refresh action on a drawn View.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelRefreshProvenance {
+    Automatic,
+    Gesture,
+}
+
+impl<'de> Deserialize<'de> for PanelRefreshProvenance {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "automatic" => Ok(Self::Automatic),
+            "gesture" => Ok(Self::Gesture),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["automatic", "gesture"],
+            )),
+        }
+    }
+}
+
+/// Asks to refresh the first page currently drawn by the client. Shared targets omit
+/// `target_generation`. The daemon answers at admission, not when the loader finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestPanelRefresh {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub result_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_generation: Option<u64>,
+    pub provenance: PanelRefreshProvenance,
+}
+
+impl RequestPanelRefresh {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            request: RequestId,
+            space: String,
+            panel: String,
+            result_id: u64,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            target_generation: Option<u64>,
+            provenance: PanelRefreshProvenance,
+        }
+
+        let frame: Frame = parse(text)?;
+        Ok(Self {
+            request: frame.request,
+            space: frame.space,
+            panel: frame.panel,
+            result_id: frame.result_id,
+            target_generation: frame.target_generation,
+            provenance: frame.provenance,
+        })
+    }
+}
+
 /// The source of a selection change proposed by the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -681,6 +743,7 @@ pub enum ClientMessage {
     SaveSetting(SaveSetting),
     SetSelection(SetSelection),
     RequestPage(RequestPage),
+    RequestPanelRefresh(RequestPanelRefresh),
     ReportRender(ReportRender),
     ClosePanel(ClosePanel),
     PinPanel(PinPanel),
@@ -730,6 +793,7 @@ impl ClientMessage {
             Self::SaveSetting(_) => "save_setting",
             Self::SetSelection(_) => "set_selection",
             Self::RequestPage(_) => "request_page",
+            Self::RequestPanelRefresh(_) => "request_panel_refresh",
             Self::ReportRender(_) => "report_render",
             Self::ClosePanel(_) => "close_panel",
             Self::PinPanel(_) => "pin_panel",
