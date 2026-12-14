@@ -784,6 +784,7 @@ fn manifest(settings: &[(&str, Value)]) -> ExecutionManifest {
         plugin_hash: "a".repeat(64),
         panel_type: "proj".into(),
         capabilities: Vec::new(),
+        mcp_capabilities: Vec::new(),
         paging: None,
         params: BTreeMap::new(),
         settings: settings

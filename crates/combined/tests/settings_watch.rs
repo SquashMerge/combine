@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use combined::adapters::fs::settings::FsSettingsWatch;
 use combined::model::SettingsErrorKind;
-use combined::ports::{SettingsSnapshot, SettingsState, SettingsWatch};
+use combined::ports::{McpTool, SettingsSnapshot, SettingsState, SettingsWatch};
 use combined::testing::{wait_until, ShortTempDir};
 
 /// How long a test waits for the watch to read a change; it only matters when one is missing.
@@ -228,6 +228,61 @@ fn assert_only_settings(rig: &Rig, expected: &[u8]) {
         .map(|entry| entry.unwrap().file_name())
         .collect::<Vec<_>>();
     assert_eq!(names, ["settings.json"]);
+}
+
+#[tokio::test]
+async fn mcp_publication_orders_tool_and_definition_lifetimes() {
+    let rig = Rig::new();
+    let mut approved = approved_mcp_file();
+    approved["mcp"]["approvals"]["sample"]["tools"] = serde_json::json!(["issues.read", "Other"]);
+    fs::write(&rig.path, approved.to_string()).unwrap();
+    let watch = rig.unwatched();
+    let read = McpTool::new("sample", "issues.read").unwrap();
+    let other = McpTool::new("sample", "Other").unwrap();
+    let first = watch.mcp_grant(&read).unwrap();
+    let untouched = watch.mcp_grant(&other).unwrap();
+    assert!(first.definition().same_lifetime(untouched.definition()));
+
+    fs::write(&rig.path, SECRET).unwrap();
+    watch.reread();
+    assert!(
+        first.is_current(),
+        "invalid settings must keep the last good MCP grant"
+    );
+    assert_eq!(
+        watch.mcp_grant(&read).unwrap().generation(),
+        first.generation()
+    );
+
+    let mut partial = approved.clone();
+    partial["mcp"]["approvals"]["sample"]["tools"] = serde_json::json!(["Other"]);
+    fs::write(&rig.path, partial.to_string()).unwrap();
+    watch.reread();
+    tokio::time::timeout(BOUND, first.revoked()).await.unwrap();
+    assert!(first.try_admit_start(|| ()).is_none());
+    assert!(first.definition().is_current());
+    assert_eq!(
+        watch.mcp_grant(&other).unwrap().generation(),
+        untouched.generation()
+    );
+    assert!(watch.mcp_grant(&read).is_none());
+
+    fs::remove_file(&rig.path).unwrap();
+    watch.reread();
+    fs::write(&rig.path, approved.to_string()).unwrap();
+    watch.reread();
+    tokio::time::timeout(BOUND, first.definition().revoked())
+        .await
+        .unwrap();
+    let fresh = watch.mcp_grant(&read).unwrap();
+    assert!(!untouched.is_current());
+    assert!(!first.definition().same_lifetime(fresh.definition()));
+    assert_ne!(fresh.generation(), first.generation());
+    assert_eq!(
+        fresh.server().definition_hash,
+        first.server().definition_hash
+    );
+    assert!(fresh.is_current());
 }
 
 #[test]

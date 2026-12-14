@@ -594,6 +594,7 @@ impl Fixture {
                     params,
                     selection: None,
                     allowed_cli: Some(plugin.manifest.capabilities.clone()),
+                    mcp_access: combined::ports::McpAccess::Denied,
                     events: LoaderEvents::default(),
                     may_stream: false,
                     record_schema: kind.map(|kind| kind.record_schema()),

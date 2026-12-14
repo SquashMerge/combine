@@ -9,9 +9,22 @@ mod daemon_support;
 mod mcp_support;
 mod panel_support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use combined::adapters::loader::LoaderLimits;
+use combined::adapters::fs::project_dirs::FsProjectDirs;
+use combined::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
+use combined::adapters::sources::McpBroker;
+use combined::core::{SourceBroker, SourceParts};
+use combined::model::{parse_host_settings, Scope, SpaceId};
+use combined::ports::{
+    ApprovedMcp, LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, McpAccess,
+    McpExecution, McpFailure, McpResult, McpRunner, McpSources, McpTool,
+};
+use combined::testing::{
+    FakeMonotonic, FakeSourceRunner, FakeWallClock, FixedHostTrust, FixedSettings,
+};
 use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{PanelRig, PanelServerConfig};
@@ -92,6 +105,196 @@ fn ctx_cli_with_an_empty_allowlist_is_not_approved(era: Era) {
 }
 
 both_eras!(ctx_cli_with_an_empty_allowlist_is_not_approved);
+
+#[derive(Default)]
+struct CountedMcp(AtomicUsize);
+
+#[async_trait::async_trait]
+impl McpRunner for CountedMcp {
+    fn eligible(&self, _: &ApprovedMcp) -> Result<(), McpFailure> {
+        Ok(())
+    }
+
+    async fn execute(&self, _: McpExecution) -> Result<McpResult, McpFailure> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        McpResult::new(json!({"content":[],"structuredContent":null}))
+    }
+
+    async fn retire(&self, _: &str, _: &str) {}
+    async fn shutdown(&self) {}
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InboundRun {
+    Load(McpAccess),
+    Sample(McpAccess),
+}
+
+struct ObserveInbound {
+    engine: QuickJsLoaderEngine,
+    requests: Mutex<Vec<InboundRun>>,
+}
+
+#[async_trait::async_trait]
+impl LoaderEngine for ObserveInbound {
+    async fn run(&self, _: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        panic!("standalone load should carry its space")
+    }
+
+    async fn run_in(
+        &self,
+        space: SpaceId,
+        request: LoaderRequest,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push(InboundRun::Load(request.mcp_access.clone()));
+        self.engine.run_in(space, request).await
+    }
+
+    async fn run_loader_lines(
+        &self,
+        request: LoaderRequest,
+        lines: String,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push(InboundRun::Sample(request.mcp_access.clone()));
+        self.engine.run_loader_lines(request, lines).await
+    }
+}
+
+struct McpDeniedRig {
+    rig: PanelRig,
+    wire: McpWire,
+    transport: Arc<CountedMcp>,
+    engine: Arc<ObserveInbound>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+fn rig_with_approved_tool(era: Era) -> McpDeniedRig {
+    let mut text = json!({"version":1,"mcp":{"servers":[{
+        "label":"tracker","transport":"stdio","program":"/fixture/no-process","cwd":"/work"
+    }]}});
+    let parsed = parse_host_settings(&text.to_string()).unwrap();
+    text["mcp"]["approvals"]["tracker"] =
+        json!({"hash":parsed.mcp().servers()[0].definition_hash,"tools":["Issue.Read"]});
+    let transport = Arc::new(CountedMcp::default());
+    let wall = Arc::new(FakeWallClock::new(1_700_000_000_000));
+    let broker = Arc::new(SourceBroker::new(SourceParts {
+        settings: Arc::new(FixedSettings::loaded(&text.to_string())),
+        runner: Arc::new(FakeSourceRunner::new()),
+        mcp_runner: transport.clone(),
+        dirs: Arc::new(FsProjectDirs),
+        clock: Arc::new(FakeMonotonic::new(0)),
+        wall: wall.clone(),
+    }));
+    let mcp = Arc::new(McpBroker::new(&broker));
+    assert!(mcp
+        .approve(&McpTool::new("tracker", "Issue.Read").unwrap())
+        .is_ok());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let engine = Arc::new(ObserveInbound {
+        engine: QuickJsLoaderEngine::start_with_mcp(
+            EngineShape::loaders(),
+            wall,
+            broker,
+            mcp,
+            runtime.handle().clone(),
+        ),
+        requests: Mutex::default(),
+    });
+    let trust = Arc::new(FixedHostTrust::new());
+    trust.install(Scope::Host, &[
+        ("plugin.json", r#"{"version":1,"name":"tracker","release":"1.0.0","capabilities":{"mcp":["tracker/Issue.Read"]},"panels":{"log":{"title":"Log","produces":"combine/log@1","loader":"loader.js"}}}"#),
+        ("loader.js", LOG_LOADER),
+    ]);
+    let rig = PanelRig::with_config(PanelServerConfig {
+        options: wire_options(),
+        loader_engine: Some(engine.clone()),
+        host_trust: Some(trust),
+        ..PanelServerConfig::default()
+    });
+    rig.spawn_terminal();
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), era);
+    wire.wait_loaded();
+    McpDeniedRig {
+        rig,
+        wire,
+        transport,
+        engine,
+        _runtime: runtime,
+    }
+}
+
+fn denied_trace() -> Value {
+    json!({"entries":[{"kind":"mcp","label":"not approved","outcome":"denied"}],"dropped":0})
+}
+
+fn run_loader_load_denies_mcp_with_and_without_attribution(era: Era) {
+    let mut world = rig_with_approved_tool(era);
+    let source = r#"export default async function load(ctx) {
+        return await ctx.mcp.call("tracker", "Issue.Read", {key: "INBOUND_CALL_ARG"});
+    }"#;
+    for attribution in [Some("tracker"), None] {
+        let mut arguments = log_arguments(source);
+        if let Some(plugin) = attribution {
+            arguments["plugin"] = json!(plugin);
+        }
+        let run = world.wire.tool("run_loader", arguments);
+        assert!(!run.is_error, "{:?}", run.body);
+        assert_eq!(run.body["outcome"], "failed");
+        assert_eq!(run.body["error"]["code"], "not_approved");
+        assert_eq!(run.body["error"]["message"], "MCP tool is not approved");
+        assert_eq!(run.body["trace"], denied_trace());
+        assert!(!run.body.to_string().contains("INBOUND_CALL_ARG"));
+    }
+    assert_eq!(
+        *world.engine.requests.lock().unwrap(),
+        [
+            InboundRun::Load(McpAccess::Denied),
+            InboundRun::Load(McpAccess::Denied)
+        ]
+    );
+    assert_eq!(world.transport.0.load(Ordering::SeqCst), 0);
+    assert!(world.rig.list_ids().is_empty());
+}
+
+both_eras!(run_loader_load_denies_mcp_with_and_without_attribution);
+
+fn run_loader_sample_lines_denies_mcp_before_transport(era: Era) {
+    let mut world = rig_with_approved_tool(era);
+    let source = r#"export default function load() { throw new Error("load ran"); }
+        export async function onLines(ctx, lines) {
+            try { await ctx.mcp.call("tracker", "Issue.Read", {}); }
+            catch (e) { return [{at: lines[0].at, text: `${lines[0].text}: ${e.code}: ${e.message}`}]; }
+            throw new Error("MCP call unexpectedly allowed");
+        }"#;
+    let run = world
+        .wire
+        .tool("run_loader", lines_arguments(source, json!(["sample"])));
+    assert!(!run.is_error, "{:?}", run.body);
+    assert_eq!(run.body["outcome"], "ok");
+    assert_eq!(
+        run.body["records"][0]["text"],
+        "sample: not_approved: MCP tool is not approved"
+    );
+    assert_eq!(run.body["trace"], denied_trace());
+    assert_eq!(
+        *world.engine.requests.lock().unwrap(),
+        [InboundRun::Sample(McpAccess::Denied)]
+    );
+    assert_eq!(world.transport.0.load(Ordering::SeqCst), 0);
+    assert!(world.rig.list_ids().is_empty());
+}
+
+both_eras!(run_loader_sample_lines_denies_mcp_before_transport);
 
 fn the_audit_line_is_written_without_the_source(era: Era) {
     const MARKER: &str = "SECRET-MARKER-154";

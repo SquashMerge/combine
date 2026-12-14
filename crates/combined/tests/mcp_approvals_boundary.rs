@@ -322,6 +322,7 @@ fn tools_cannot_change_mcp_approvals(era: Era) {
     let sources = Arc::new(SourceBroker::new(SourceParts {
         settings: watch.clone(),
         runner: runner.clone(),
+        mcp_runner: Arc::new(combined::testing::NoMcpRunner),
         dirs: Arc::new(FsProjectDirs),
         clock: Arc::new(FakeMonotonic::new(0)),
         wall: Arc::new(FakeWallClock::new(START_WALL_MS)),

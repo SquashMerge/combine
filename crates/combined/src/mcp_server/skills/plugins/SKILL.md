@@ -16,7 +16,7 @@ A plugin is a folder with a `plugin.json` and the loader files it names. Each pa
   "name": "issues",
   "release": "1.0.0",
   "description": "Open issues of this project",
-  "capabilities": { "cli": ["gh-issues"] },
+  "capabilities": { "cli": ["gh-issues"], "mcp": ["tracker/ReadIssues"] },
   "panels": {
     "open": {
       "title": "Open issues",
@@ -40,7 +40,7 @@ Rules:
 
 - `plugin.json` is at most 65,536 bytes. `version` is the file's format number, 1. The plugin's own version is `release`.
 - `name` is `[a-z][a-z0-9-]{0,31}`. `release` is `MAJOR.MINOR.PATCH`.
-- A plugin has 0 to 16 panel types and 0 to 16 kinds (`kinds/<name>.json`), at least one of either, and at most 64 capability labels.
+- A plugin has 0 to 16 panel types and 0 to 16 kinds (`kinds/<name>.json`), at least one of either, and at most 64 CLI and MCP capabilities combined.
 - A plugin has at most 64 files of at most 204,800 bytes each, 1 MiB in all. Paths are 1 to 512 bytes, at most 8 segments deep, of `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`, and none starts with a dot.
 - `produces` is a shipped record type. `min_minor` is optional and only 0 is accepted. A panel type that fills a kind has `kind` (`<plugin>@<major>/<kind>`) instead of `produces`, and may follow 1 to 4 keys with `reads`.
 - A repeated key in an object is refused, and nesting is at most 32 levels.
@@ -48,6 +48,10 @@ Rules:
 ## Capabilities
 
 `capabilities.cli` narrows the CLI source labels the plugin's loaders may call. Each label still needs the user's approval under `combine approvals`. A label the manifest doesn't declare answers `not_approved`.
+
+`capabilities.mcp` lists the exact `server/tool` pairs a scheduled `load` may call with `ctx.mcp.call`. Server labels match `[a-z0-9][a-z0-9-]{0,63}` and tool names match `[A-Za-z0-9_.-]{1,128}`. Names are case-sensitive; duplicates are refused. An omitted list is empty. These declarations are part of the execution manifest, not grants. The user must separately run `combine approvals mcp approve <label>` for the stored server and `combine approvals mcp approve-tool <label> <tool>` for the exact tool. `list_sources` reports stored grants, not a live catalog. Live `tools/list` and `readOnlyHint` suggestions are deferred to #340.
+
+For HTTPS, `bearer_env` in the approved server definition is the daemon's exact environment variable name. Use a dedicated name in the launchd plist's `EnvironmentVariables` and restart the daemon after changing its environment. Don't put the bearer value in the plugin.
 
 ## Parameters
 
@@ -88,6 +92,7 @@ A matching event is dropped, not queued, while the panel has a run queued or run
 `combine plugin install <dir>` shows the plugin and asks the user to confirm on their terminal. It installs only on the user's yes, and no flag skips the question. It installs at host scope or, with `--project <path>`, at project scope. `--config <path>` names the daemon's config.
 
 - The installed copy is kept in the daemon's config, under `plugins/<plugin hash>/`.
+- Installation shows nonempty MCP declarations, and reinstall shows the additions and removals. Neither approves the servers or tools.
 - `.workspace/plugins.lock.json` pins the `release` and `hash` a project uses. A lockfile that disagrees is `lockfile_mismatch`, and one that can't be used is `lockfile_unusable`.
 - Installing and the lockfile approve nothing. An install approves no panel's execution manifest: each plugin panel still needs its own approval (see Approval).
 

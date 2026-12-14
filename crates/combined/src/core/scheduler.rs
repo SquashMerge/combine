@@ -52,7 +52,7 @@ use crate::model::{
     SpaceSettings,
 };
 use crate::ports::{
-    HostTrustSnapshot, LoadedPlugin, PageContext, RecordSchema, StoreError, StoredFile,
+    HostTrustSnapshot, LoadedPlugin, McpAccess, PageContext, RecordSchema, StoreError, StoredFile,
     StreamRequest, ENGINE_CONCURRENCY,
 };
 use combine_protocol::{KindDefinition, PanelKind, PanelState};
@@ -158,6 +158,8 @@ pub struct RunOrder {
     pub params: String,
     /// The CLI labels the plugin declares.
     pub allowed_cli: Vec<String>,
+    /// The selected plugin's exact declaration, sealed with this run's approval.
+    pub mcp_access: McpAccess,
     pub descriptor: RunDescriptor,
     /// `ctx.page`: `None` for a panel without paging, the first page with a `null` cursor, or a
     /// later page's cursor.
@@ -818,6 +820,7 @@ enum LaunchKind {
     Loader {
         loader: Arc<str>,
         allowed_cli: Vec<String>,
+        mcp_access: McpAccess,
         params_json: String,
     },
     /// The built-in Events panel: reads the ring for `patterns` and keeps the last `keep`.
@@ -1502,6 +1505,7 @@ fn evaluate(
             kind: LaunchKind::Loader {
                 loader: Arc::clone(loader),
                 allowed_cli: manifest.capabilities.clone(),
+                mcp_access: McpAccess::Declared(manifest.mcp_capabilities.clone().into()),
                 params_json: resolution.json,
             },
             triggers,
@@ -4476,6 +4480,7 @@ impl Scheduler {
         let LaunchKind::Loader {
             loader,
             allowed_cli,
+            mcp_access,
             params_json,
         } = &launch.kind
         else {
@@ -4487,6 +4492,7 @@ impl Scheduler {
         let loader = Arc::clone(loader);
         let params = params_json.clone();
         let allowed_cli = allowed_cli.clone();
+        let mcp_access = mcp_access.clone();
         let declared = Arc::clone(&launch.declared);
         let revision = panel.revision;
         let paged = paging_of(&launch.descriptor).is_some();
@@ -4543,6 +4549,7 @@ impl Scheduler {
             loader,
             params,
             allowed_cli,
+            mcp_access,
             descriptor: (*descriptor).clone(),
             page,
             kind: kind.clone(),
