@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use rmcp::model::{CallToolRequestParams, CallToolResult};
@@ -13,8 +13,8 @@ use super::mcp_cancel::{McpCancel, McpCancelSender};
 use super::{mcp_http, mcp_stdio};
 use crate::model::{McpLaunch, McpServer};
 use crate::ports::{
-    ApprovedMcp, ChangeListener, McpExecution, McpFailure, McpProcessSpawner, McpResult, McpRunner,
-    McpStdioReservation, MCP_VALUE_MAX_DEPTH,
+    ApprovedMcp, ChangeListener, McpBudget, McpExecution, McpFailure, McpProcessSpawner, McpResult,
+    McpRunner, McpStdioReservation, MCP_VALUE_MAX_DEPTH,
 };
 
 pub(super) const MESSAGE_MAX: usize = 1_048_576;
@@ -81,7 +81,11 @@ impl McpRunner for ManagedMcpRunner {
 
     async fn execute(&self, execution: McpExecution) -> Result<McpResult, McpFailure> {
         // The execution's time counts from here, as a CLI command's counts from its start.
-        let deadline = Instant::now() + Duration::from_millis(execution.timeout_ms);
+        let now = Instant::now();
+        let deadline = match execution.budget {
+            McpBudget::Left(left) => now + left,
+            McpBudget::Overdue(by) => now.checked_sub(by).unwrap_or(now),
+        };
         let cancel = McpCancel::from_signal(Arc::clone(&execution.cancel));
         let active = self.tasks.start().ok_or(McpFailure::Cancelled)?;
         let stop = self.tasks.stop.clone();

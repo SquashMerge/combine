@@ -12,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use combined::adapters::fs::settings::FsSettingsWatch;
-use combined::adapters::sources::{HttpsFixture, ManagedMcpRunner, McpAdmitted, McpBroker};
+use combined::adapters::sources::{
+    execution_budget, HttpsFixture, ManagedMcpRunner, McpAdmitted, McpBroker,
+};
 use combined::core::{
     SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
     SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES, SOURCE_CACHE_MAX_BYTES,
@@ -21,9 +23,9 @@ use combined::core::{
 use combined::model::{parse_host_settings, EntryState, McpServer, SpaceId};
 use combined::ports::{
     ApprovedMcp, CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, CommandEnd,
-    CommandFailure, DirRefusal, McpAnswer, McpArguments, McpCall, McpExecution, McpFailure,
-    McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult, McpRunner,
-    McpSources, McpSpawnFailure, McpStdioReservation, McpTool, Monotonic, ProjectDirs,
+    CommandFailure, DirRefusal, McpAnswer, McpArguments, McpBudget, McpCall, McpExecution,
+    McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult,
+    McpRunner, McpSources, McpSpawnFailure, McpStdioReservation, McpTool, Monotonic, ProjectDirs,
     SettingsSnapshot, SettingsState, SettingsWatch, StreamRefusal, StreamSpec, TraceOutcome,
     NOT_APPROVED, RUN_MARGIN_MS,
 };
@@ -1527,7 +1529,7 @@ struct StartedMcp {
     tool: String,
     arguments: String,
     entered_at: Instant,
-    timeout_ms: u64,
+    budget: McpBudget,
     reply: oneshot::Sender<Result<McpResult, McpFailure>>,
     closing: oneshot::Receiver<Option<McpFailure>>,
     joined: oneshot::Sender<()>,
@@ -1586,7 +1588,10 @@ impl McpRunner for HeldMcp {
     async fn execute(&self, execution: McpExecution) -> Result<McpResult, McpFailure> {
         // A runner counts the execution's time from when it receives it.
         let entered_at = Instant::now();
-        let deadline = entered_at + Duration::from_millis(execution.timeout_ms);
+        let deadline = match execution.budget {
+            McpBudget::Left(left) => entered_at + left,
+            McpBudget::Overdue(by) => entered_at - by,
+        };
         let grant = execution.approved.grant();
         self.eligible(&execution.approved)?;
         let (reply, response) = oneshot::channel();
@@ -1600,7 +1605,7 @@ impl McpRunner for HeldMcp {
                         tool: grant.tool().tool().to_owned(),
                         arguments: execution.arguments.compact().to_owned(),
                         entered_at,
-                        timeout_ms: execution.timeout_ms,
+                        budget: execution.budget,
                         reply,
                         closing,
                         joined,
@@ -1862,18 +1867,67 @@ async fn mcp_and_cli_contend_for_eight_permits() {
     }
 }
 
-/// The runner got what was left of the admitted execution's deadline when it was dispatched:
-/// no more, and less only by the whole millisecond the budget rounds down.
+/// The runner got exactly what was left of the admitted execution's deadline when it was
+/// dispatched, so its own expiry is that deadline: no earlier, and no later than its receipt.
 fn assert_runner_budget(started: &StartedMcp, admitted: McpAdmitted) {
-    let budget = Duration::from_millis(started.timeout_ms);
     assert!(started.entered_at >= admitted.at);
-    assert!(budget <= admitted.deadline - admitted.at);
+    let runner_deadline = match started.budget {
+        McpBudget::Left(left) => {
+            assert!(!left.is_zero());
+            assert!(left <= admitted.deadline - admitted.at);
+            started.entered_at + left
+        }
+        McpBudget::Overdue(by) => started.entered_at - by,
+    };
     assert!(
-        budget + Duration::from_millis(1)
-            > admitted
-                .deadline
-                .saturating_duration_since(started.entered_at),
-        "the runner's budget restarted or lost time: {budget:?}"
+        runner_deadline >= admitted.deadline,
+        "the runner's budget lost time: {:?}",
+        started.budget
+    );
+}
+
+#[test]
+fn an_execution_budget_keeps_every_nanosecond_left() {
+    let now = Instant::now();
+    for left in [
+        Duration::from_nanos(1),
+        Duration::from_micros(100),
+        Duration::from_nanos(999_999),
+        Duration::from_millis(1),
+        Duration::from_nanos(8_000_000_001),
+    ] {
+        assert_eq!(execution_budget(now + left, now), McpBudget::Left(left));
+    }
+    assert_eq!(
+        execution_budget(now, now),
+        McpBudget::Overdue(Duration::ZERO)
+    );
+    let later = now + Duration::from_nanos(250_001);
+    assert_eq!(
+        execution_budget(now, later),
+        McpBudget::Overdue(Duration::from_nanos(250_001))
+    );
+}
+
+#[tokio::test]
+async fn mcp_a_one_millisecond_timeout_reaches_the_runner_with_its_exact_budget() {
+    // SPEC allows a 1 ms timeout. Whenever dispatch happens, the runner's expiry is the
+    // admitted deadline: never a lost fraction, never a refusal while time is left.
+    let (mcp, mut probe) = HeldMcp::new();
+    let rig = mcp_rig(&mcp_stdio(1, 0), mcp, SourceLimits::default());
+    let _release = Release(&rig);
+    let call = mcp_start(&rig, TOOL, json!({"key":"brief"}), MCP_WAIT);
+    let started = probe.next().await;
+    let [admitted] = rig.mcp.admissions()[..] else {
+        panic!("one fetch was admitted");
+    };
+    assert_eq!(admitted.deadline - admitted.at, Duration::from_millis(1));
+    assert_runner_budget(&started, admitted);
+    started.succeed(json!({"brief":true}));
+    let answer = mcp_bound(call).await.unwrap();
+    assert!(
+        matches!(&answer, Ok(_) | Err(McpFailure::Timeout)),
+        "{answer:?}"
     );
 }
 
@@ -1933,9 +1987,9 @@ async fn mcp_dispatch_gives_the_runner_only_what_is_left_of_the_execution_timeou
     release.send(()).unwrap();
     let started = probe.next().await;
     assert!(
-        started.timeout_ms <= 700,
-        "the execution timeout restarted at dispatch: {} ms",
-        started.timeout_ms
+        matches!(started.budget, McpBudget::Left(left) if left <= Duration::from_millis(700)),
+        "the execution timeout restarted at dispatch: {:?}",
+        started.budget
     );
     assert_runner_budget(&started, admitted);
     started.succeed(json!({"held":true}));
@@ -1943,9 +1997,50 @@ async fn mcp_dispatch_gives_the_runner_only_what_is_left_of_the_execution_timeou
 }
 
 #[tokio::test]
-async fn mcp_dispatch_after_the_execution_timeout_never_reaches_the_runner() {
+async fn mcp_stdio_dispatch_after_the_execution_timeout_goes_to_the_runner_overdue() {
     let (mcp, mut probe) = HeldMcp::new();
     let rig = mcp_rig(&mcp_stdio(1_000, 0), mcp.clone(), SourceLimits::default());
+    let _release = Release(&rig);
+    let (reached, release) = rig.mcp.hold_dispatch();
+    let call = mcp_start(&rig, TOOL, json!({"key":"expired"}), MCP_WAIT);
+    mcp_bound(reached).await.unwrap();
+    let [admitted] = rig.mcp.admissions()[..] else {
+        panic!("one fetch was admitted");
+    };
+    tokio::time::sleep_until(admitted.deadline.into()).await;
+    release.send(()).unwrap();
+    // A committed stdio timeout goes to the runner, overdue, so the runner can retire the
+    // group the call reserved; the runner's expiry is still the admitted deadline.
+    let started = probe.next().await;
+    assert!(started.budget.is_expired(), "{:?}", started.budget);
+    assert_runner_budget(&started, admitted);
+    // The fake runner times out at once and joins when the test lets go of the call.
+    drop(started);
+    assert_eq!(
+        mcp_bound(call).await.unwrap().unwrap_err(),
+        McpFailure::Timeout
+    );
+    assert_eq!(
+        mcp.released.load(Ordering::SeqCst),
+        mcp.reserved.load(Ordering::SeqCst)
+    );
+    // Its permit and label are free again.
+    let cli = hold_cli(&rig, SOURCE_PERMITS).await;
+    for (index, call) in cli.into_iter().enumerate() {
+        rig.runner.finish(index, ok("released"));
+        assert!(mcp_bound(call).await.unwrap().result.is_ok());
+    }
+    let next = mcp_start(&rig, TOOL, json!({"key":"other"}), MCP_WAIT);
+    probe.next().await.succeed(json!({"next":true}));
+    assert!(mcp_bound(next).await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn mcp_http_dispatch_after_the_execution_timeout_never_reaches_the_runner() {
+    let (mcp, mut probe) = HeldMcp::new();
+    let definition = json!({"label":"remote","transport":"http","url":"https://127.0.0.1:1/mcp",
+        "timeout_ms":1_000,"ttl_ms":0});
+    let rig = mcp_rig(&definition, mcp.clone(), SourceLimits::default());
     let _release = Release(&rig);
     let (reached, release) = rig.mcp.hold_dispatch();
     let call = mcp_start(&rig, TOOL, json!({"key":"expired"}), MCP_WAIT);
@@ -1961,21 +2056,91 @@ async fn mcp_dispatch_after_the_execution_timeout_never_reaches_the_runner() {
     );
     assert!(
         probe.started.try_recv().is_err(),
-        "an expired execution reached the runner"
+        "an expired HTTP execution reached the runner"
     );
-    assert_eq!(
-        mcp.released.load(Ordering::SeqCst),
-        mcp.reserved.load(Ordering::SeqCst)
-    );
-    // Its permit and label are free again.
+    assert_eq!(mcp.reserved.load(Ordering::SeqCst), 0);
     let cli = hold_cli(&rig, SOURCE_PERMITS).await;
     for (index, call) in cli.into_iter().enumerate() {
         rig.runner.finish(index, ok("released"));
         assert!(mcp_bound(call).await.unwrap().result.is_ok());
     }
-    let next = mcp_start(&rig, TOOL, json!({"key":"other"}), MCP_WAIT);
-    probe.next().await.succeed(json!({"next":true}));
-    assert!(mcp_bound(next).await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn mcp_an_earlier_last_waiter_cancellation_stays_a_cancellation_after_the_deadline() {
+    let (mcp, mut probe) = HeldMcp::new();
+    let rig = mcp_rig(&mcp_stdio(1_000, 0), mcp, SourceLimits::default());
+    let _release = Release(&rig);
+    let (reached, release) = rig.mcp.hold_dispatch();
+    // The only waiter's own deadline ends well before the execution's.
+    let short = mcp_start(
+        &rig,
+        TOOL,
+        json!({"key":"short"}),
+        Duration::from_millis(300),
+    );
+    mcp_bound(reached).await.unwrap();
+    let [admitted] = rig.mcp.admissions()[..] else {
+        panic!("one fetch was admitted");
+    };
+    // A distinct key queues behind the label, bound to that execution.
+    let mut waits = rig.mcp.observe_mcp_waits();
+    let after = *waits.borrow_and_update();
+    let queued = mcp_start(&rig, TOOL, json!({"key":"queued"}), MCP_WAIT);
+    mcp_waiting(&mut waits, after).await;
+    assert_eq!(
+        mcp_bound(short).await.unwrap().unwrap_err(),
+        McpFailure::Timeout
+    );
+    // Dispatch resumes after the execution deadline: the earlier cancellation wins, so the
+    // cancelled fetch sends nothing and its queued caller isn't timed out with it.
+    tokio::time::sleep_until(admitted.deadline.into()).await;
+    release.send(()).unwrap();
+    let started = probe.next().await;
+    assert_eq!(started.arguments, r#"{"key":"queued"}"#);
+    started.succeed(json!({"queued":true}));
+    let answer = mcp_bound(queued).await.unwrap().unwrap();
+    assert_eq!(answer.value.as_ref(), &json!({"queued":true}));
+    assert!(probe.started.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn mcp_expiry_before_dispatch_retires_the_reserved_warm_group() {
+    let (spawner, cleanup, reap) = ExitingStdio::hold_first_reap();
+    let runner = Arc::new(ManagedMcpRunner::new(None, spawner.clone()));
+    let rig = mcp_rig(&mcp_stdio(950, 0), runner.clone(), SourceLimits::default());
+    let _release = Release(&rig);
+    let warm = mcp_start(&rig, TOOL, json!({}), MCP_WAIT);
+    assert_eq!(
+        mcp_bound(warm).await.unwrap().unwrap().value["structuredContent"]["process"],
+        0
+    );
+    let (reached, release) = rig.mcp.hold_dispatch();
+    let held = mcp_start(&rig, TOOL, json!({"would":"write"}), MCP_WAIT);
+    mcp_bound(reached).await.unwrap();
+    let admitted = *rig.mcp.admissions().last().unwrap();
+    tokio::time::sleep_until(admitted.deadline.into()).await;
+    release.send(()).unwrap();
+    assert_eq!(
+        mcp_bound(held).await.unwrap().unwrap_err(),
+        McpFailure::Timeout
+    );
+    // The warm group the call reserved is retired, and nothing was written to it.
+    mcp_bound(cleanup).await.unwrap();
+    assert_eq!(
+        *spawner.calls.borrow(),
+        1,
+        "only the warm-up request was written"
+    );
+    reap.send(()).unwrap();
+    // Another key gets a new group, not the reserved one.
+    let next = mcp_start(&rig, TOOL, json!({"fresh":true}), MCP_WAIT);
+    assert_eq!(
+        mcp_bound(next).await.unwrap().unwrap().value["structuredContent"]["process"],
+        1
+    );
+    assert_eq!(*spawner.calls.borrow(), 2);
+    runner.shutdown().await;
 }
 
 #[tokio::test]

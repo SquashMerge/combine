@@ -248,14 +248,31 @@ pub trait McpCancelSignal: Send + Sync {
 pub struct McpExecution {
     pub approved: ApprovedMcp,
     pub arguments: McpArguments,
-    /// How long the execution may still take, in milliseconds, counted from when the runner
-    /// receives it, as [`CliCommand`](super::CliCommand) counts its `timeout_ms`. The execution
-    /// timeout starts at admission; this is the whole milliseconds of it left at dispatch, never
-    /// zero, since a fetch whose timeout has run out is never dispatched.
-    pub timeout_ms: u64,
+    /// Where the execution's timeout ends, counted from when the runner receives it, as
+    /// [`CliCommand`](super::CliCommand) counts its `timeout_ms`. The timeout starts at
+    /// admission, so this is exactly what is left of it at dispatch, and the runner's expiry is
+    /// the broker's.
+    pub budget: McpBudget,
     pub cancel: Arc<dyn McpCancelSignal>,
     /// Present for a broker execution that owns both a source permit and a stdio reservation.
     pub stdio: Option<McpStdioExecution>,
+}
+
+/// An execution's timeout as dispatch finds it, to the nanosecond.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpBudget {
+    /// It ends this long from now. Never zero.
+    Left(Duration),
+    /// It ended this long ago. Only a stdio execution is dispatched so: the runner commits its
+    /// timeout, unless it was cancelled by then, and retires the group the call reserved
+    /// without writing the call.
+    Overdue(Duration),
+}
+
+impl McpBudget {
+    pub fn is_expired(self) -> bool {
+        matches!(self, McpBudget::Overdue(_))
+    }
 }
 
 pub struct McpStdioExecution {

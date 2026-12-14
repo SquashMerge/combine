@@ -17,8 +17,8 @@ use crate::core::{
     McpAdmission, McpOutcome, McpRetire, McpStart, McpWaiter, SourceBroker, WeakSourceBroker,
 };
 use crate::ports::{
-    ApprovedMcp, McpAnswer, McpArguments, McpCall, McpDefinition, McpExecution, McpFailure,
-    McpSources, McpStdioExecution, McpTool, TraceOutcome,
+    ApprovedMcp, McpAnswer, McpArguments, McpBudget, McpCall, McpDefinition, McpExecution,
+    McpFailure, McpSources, McpStdioExecution, McpTool, TraceOutcome,
 };
 
 /// [`McpSources`] over a core [`SourceBroker`]. Clones share the broker.
@@ -165,35 +165,51 @@ impl McpBroker {
                 let _ = reached.send(());
                 let _ = release.await;
             }
-            // The runner gets only what is left of the execution timeout, in whole
-            // milliseconds; a fetch whose timeout has run out is never dispatched.
-            let left_ms = u64::try_from(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis(),
-            )
-            .unwrap_or(u64::MAX);
-            let result = if !approved.grant().is_current() {
+            // The runner gets exactly what is left of the execution timeout, so its expiry and
+            // core's stdio deadline are the same instant. The order below is the runner's own
+            // (mcp_runner.rs, `Call::check`): a stdio execution whose timeout ran out before any
+            // cancellation is a committed timeout, which goes to the runner overdue so it
+            // retires the group the call reserved without writing the call; otherwise a
+            // cancellation wins, and an expired execution is a timeout that sends nothing.
+            let budget = execution_budget(deadline, Instant::now());
+            let dispatch = if !approved.grant().is_current() {
                 Err(McpFailure::NotApproved)
-            } else if stdio.is_none() && cancel.is_cancelled() {
+            } else if budget.is_expired() && stdio.is_some() && !cancel.cancelled_by(deadline) {
+                Ok(budget)
+            } else if cancel.is_cancelled() {
                 Err(McpFailure::Cancelled)
-            } else if left_ms == 0 {
+            } else if budget.is_expired() {
                 Err(McpFailure::Timeout)
             } else {
+                Ok(budget)
+            };
+            let result = match dispatch {
                 // Never race this future against caller cancellation. The runner receives the
                 // signal, but only its return says the worker/group has joined.
-                runner
-                    .execute(McpExecution {
-                        approved,
-                        arguments,
-                        timeout_ms: left_ms,
-                        cancel,
-                        stdio,
-                    })
-                    .await
+                Ok(budget) => {
+                    runner
+                        .execute(McpExecution {
+                            approved,
+                            arguments,
+                            budget,
+                            cancel,
+                            stdio,
+                        })
+                        .await
+                }
+                Err(error) => Err(error),
             };
             start.finish(result, &move || clock.now());
         });
+    }
+}
+
+/// An execution timeout that ends at `deadline`, as `now` finds it, to the nanosecond: what is
+/// left of it, or how long ago it ran out. It has run out at `deadline` itself.
+pub fn execution_budget(deadline: Instant, now: Instant) -> McpBudget {
+    match deadline.checked_duration_since(now) {
+        Some(left) if !left.is_zero() => McpBudget::Left(left),
+        _ => McpBudget::Overdue(now.saturating_duration_since(deadline)),
     }
 }
 
