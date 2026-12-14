@@ -435,6 +435,16 @@ export function useSpaceLayout(
                 return summary?.state !== 'untrusted' && announcement?.resultId === offer.base
                   && (announcement.laterPages?.at(-1) ?? announcement.resultId) === offer.tail;
               },
+              () => {
+                const current = watched.current;
+                const held = panelsHeldRef.current;
+                if (current?.hostId !== target.hostId || current.path !== target.path
+                  || held?.hostId !== target.hostId || held.space !== target.path || held.nativeSession !== nativeSession
+                  || !held.connected || !held.authoritative || held.pageAttempts?.get(id) !== slot) return null;
+                const summary = held.list?.panels.find((panel) => panel.id === id);
+                if (summary?.renderer !== 'records' || summary.state === 'untrusted' || summary.state === 'removed') return null;
+                return summary.plugin?.announcement ?? null;
+              },
             );
             attempts.set(id, slot);
           }

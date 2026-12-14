@@ -486,7 +486,8 @@ describe('DataPanel', () => {
       const validate = vi.fn<(request: ViewSelectionChange) => SelectionIntakeResult>();
       for (const [, outcome] of outcomes) validate.mockReturnValueOnce(outcome);
       const onViewStateChange = vi.fn();
-      const watch = createPageAttempts(() => true, () => false);
+      const watch = createPageAttempts(() => true, () => false,
+        () => entry.kind === 'listed' ? entry.summary.plugin?.announcement ?? null : null);
       const refresh = { hostId: HOST, space: '/work', panel: 'p', nativeSession: port.nativeSession, resultId: '5', provenance: 'gesture' };
       const onTableView = vi.fn();
       const writeText = vi.fn().mockResolvedValue(undefined);

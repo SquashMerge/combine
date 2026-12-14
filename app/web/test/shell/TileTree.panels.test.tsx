@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createTauriPanelPort } from '../../src/ipc/panels';
 import { parseDecimalU64, type DecimalU64, type HostId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
 import type { PanelList, PanelState, PanelSummary, ResultAnnouncement, SpacePanelsView } from '../../src/model/panels';
@@ -7,13 +8,19 @@ import { parseDescriptor, parseResult } from '../../src/model/records';
 import { createPageAttempts, type PageAttempts } from '../../src/panels/laterPages';
 import * as lazy from '../../src/renderers/lazy';
 import { TileTree } from '../../src/shell/TileTree';
+import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
 import { installIntersectionObserver } from '../support/fakeIntersectionObserver';
 import { fakeXtermFactory } from '../support/fakeXterm';
+import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_ID, MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { host, snapshot, space } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
 
 vi.mock(import('../../src/renderers/lazy'), { spy: true });
+const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 const HOST = HOST_ID as HostId;
 const SPACE = { hostId: HOST, path: '/work' };
@@ -43,29 +50,28 @@ function view(panels: PanelSummary[], skipped: PanelList['skipped'] = [], listEr
   return { session: 1, connected: true, authoritative: listError === null, list: { space: '/work', panels, closedPanels: [], skipped, error: listError } };
 }
 
+function tileInputs(port: MemoryPanelPort, focusedTile = 't2') {
+  return {
+    notice: null, error: null, focusedTile, activeTabs: {},
+    onFocus: vi.fn(), onSelectTab: vi.fn(), onSplit: vi.fn(), onClose: vi.fn(),
+    terminalPort: new MemoryTerminalPort(), createAdapter: fakeXtermFactory().factory,
+    space: SPACE, panelPort: port,
+  };
+}
+
 function mount(
   panelIds: string[],
   panels: SpacePanelsView | null,
   options: { active?: string | null; focused?: string; pageAttempts?: ReadonlyMap<string, PageAttempts> } = {},
 ) {
   const port = new MemoryPanelPort();
+  const inputs = tileInputs(port, options.focused);
   const element = (next: SpacePanelsView | null) => (
     <TileTree
+      {...inputs}
       layout={layout(panelIds, options.active)}
-      notice={null}
-      error={null}
-      focusedTile={options.focused ?? 't2'}
-      activeTabs={{}}
-      onFocus={vi.fn()}
-      onSelectTab={vi.fn()}
-      onSplit={vi.fn()}
-      onClose={vi.fn()}
-      terminalPort={new MemoryTerminalPort()}
-      createAdapter={fakeXtermFactory().factory}
-      space={SPACE}
       panels={next}
       pageAttempts={options.pageAttempts}
-      panelPort={port}
     />
   );
   const rendered = render(element(panels));
@@ -79,6 +85,9 @@ const section = (tile = 't1') => body(tile).querySelector('section.view-panel') 
 beforeEach(() => installTerminalDom());
 afterEach(() => {
   vi.mocked(lazy.renderSource).mockReset();
+  invoke.mockReset();
+  listen.mockReset();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -89,23 +98,52 @@ const nextGeneration = parseDecimalU64('9007199254740998');
 const kindHash = 'ab'.repeat(32);
 const descriptorHash = 'cd'.repeat(32);
 
-function sharedIssues(announce: Partial<ResultAnnouncement> = {}): SpacePanelsView {
+function issuesList(announce: Partial<ResultAnnouncement> | null = {}, state: PanelState = 'validated'): PanelList {
   return {
-    ...view([{
-      ...summary('issues', 'Issues', 'validated'),
+    space: SPACE.path, closedPanels: [], skipped: [], error: null,
+    panels: [{
+      ...summary('issues', 'Issues', state),
       renderer: 'records',
       plugin: {
         reference: 'gh@1/issues', kind: { id: 'combine/issue-list', hash: kindHash },
         refresh: { policy: 'manual', intervalSecs: null }, manifestHash: 'ef'.repeat(32),
-        announcement: {
+        announcement: announce === null ? null : {
           resultId: base, generation, targetGeneration: generation, descriptorHash,
           recordType: 'combine/row@1', bytes: 1024, records: 1, errors: 0, recordsCapped: false,
           asOfMs: 0, finishedMs: 0, mark: 'current', ...announce,
         },
       },
-    }]),
-    nativeSession: registration,
+    }],
   };
+}
+
+function holdRefreshListener(): () => void {
+  let ready!: () => void;
+  listen.mockReturnValue(new Promise<() => void>((resolve) => { ready = () => resolve(() => undefined); }));
+  invoke.mockResolvedValue(null);
+  return ready;
+}
+
+async function watchIssues(port: MemoryPanelPort) {
+  const layoutPort = new MemoryLayoutPort();
+  const hosts = snapshot([host('mac', HOST, { kind: 'connected' }, [space(HOST, SPACE.path)])]);
+  const inputs = tileInputs(port);
+  function WatchedTile() {
+    const watched = useSpaceLayout(layoutPort, hosts, SPACE, undefined, port);
+    if (watched.snapshot === null) return null;
+    return <TileTree {...inputs} layout={watched.snapshot} panels={watched.panels} pageAttempts={watched.pageAttempts} />;
+  }
+  render(<WatchedTile />);
+  await act(async () => {});
+  expect(layoutPort.calls).toEqual([{ kind: 'watch', hostId: HOST, space: SPACE.path }]);
+  function publish(list: PanelList, request: DecimalU64 | null = null) {
+    port.emit({ kind: 'list', hostId: HOST, nativeSession: registration, request, list });
+  }
+  await act(async () => {
+    layoutPort.push(HOST, layout(['issues']));
+    publish(issuesList(), parseDecimalU64('1'));
+  });
+  return publish;
 }
 
 const refreshView = {
@@ -126,6 +164,110 @@ const sharedRequest = {
 };
 
 describe('TileTree authored refresh', () => {
+  it('checks the accepted generation before invoke while React still shows the old draw', async () => {
+    const io = installIntersectionObserver();
+    const ready = holdRefreshListener();
+    const native = createTauriPanelPort();
+    const port = new MemoryPanelPort();
+    const refresh = vi.spyOn(port, 'requestPanelRefresh').mockImplementation(native.requestPanelRefresh);
+    const publish = await watchIssues(port);
+    await act(async () => port.resultSends[0]?.resolve(result()));
+    await act(async () => port.kindSends[0]?.resolve({ record: 'combine/row@1', view: refreshView }));
+    const shown = screen.getByText('Shown issue');
+    const draw = screen.getByTestId('kind-result-view');
+    io.sample(shown, 1);
+    await act(async () => io.frame());
+    fireEvent.keyDown(shown, { key: 'Enter' });
+    expect(refresh.mock.calls.map(([request]) => request)).toEqual([
+      { ...sharedRequest, provenance: 'automatic' }, { ...sharedRequest, provenance: 'gesture' },
+    ]);
+    expect(invoke).not.toHaveBeenCalled();
+
+    await act(async () => {
+      publish(issuesList({ targetGeneration: nextGeneration, mark: 'failed' }));
+      ready();
+      await Promise.resolve();
+      expect(draw.dataset.greyed).toBeUndefined(); // The list update has not committed to the tile.
+      expect(screen.getByText('Shown issue')).toBe(shown);
+      expect(invoke).not.toHaveBeenCalled();
+      expect(refresh.mock.calls.map(([, signal]) => signal.aborted)).toEqual([true, true]);
+
+      io.sample(shown, 0);
+      io.frame();
+      await Promise.resolve();
+      io.sample(shown, 1);
+      io.frame();
+      await Promise.resolve();
+      expect(refresh).toHaveBeenCalledTimes(2); // A new appearance is still tied to the old draw.
+
+      fireEvent.keyDown(shown, { key: 'Enter' });
+      await Promise.resolve();
+      expect(draw.dataset.greyed).toBeUndefined();
+      expect(invoke).toHaveBeenCalledExactlyOnceWith('request_panel_refresh', {
+        ...sharedRequest, targetGeneration: nextGeneration, provenance: 'gesture',
+        token: expect.stringMatching(/^[0-9a-f]{32}$/),
+      });
+    });
+    expect(draw.dataset.greyed).toBe('true');
+    expect(port.resultSends).toHaveLength(1);
+    expect(port.pageRequests).toEqual([]);
+    expect(port.manifestSends).toEqual([]);
+  });
+
+  const replacement = parseDecimalU64('9007199254740999');
+  it.each([
+    ['a replacement base', issuesList({ resultId: replacement, generation: nextGeneration, targetGeneration: nextGeneration })],
+    ['revoked approval', issuesList({}, 'untrusted')],
+    ['an absent offer', issuesList(null)],
+    ['a partial list', { ...issuesList(), error: 'Some panels are not listed.' }],
+  ] as const)('retires old requests and refuses new ones before React commits %s', async (reason, list) => {
+    const ready = holdRefreshListener();
+    const native = createTauriPanelPort();
+    const port = new MemoryPanelPort();
+    const refresh = vi.spyOn(port, 'requestPanelRefresh').mockImplementation(native.requestPanelRefresh);
+    const publish = await watchIssues(port);
+    await act(async () => port.resultSends[0]?.resolve(result()));
+    await act(async () => port.kindSends[0]?.resolve({ record: 'combine/row@1', view: refreshView }));
+    const shown = screen.getByText('Shown issue');
+    const draw = screen.getByTestId('kind-result-view');
+    fireEvent.keyDown(shown, { key: 'Enter' });
+    expect(refresh.mock.calls.map(([request]) => request)).toEqual([{ ...sharedRequest, provenance: 'gesture' }]);
+    const signal = refresh.mock.calls[0]?.[1];
+    expect(signal?.aborted).toBe(false);
+
+    await act(async () => {
+      publish(list);
+      ready();
+      await Promise.resolve();
+      expect(draw.hidden).toBe(false);
+      expect(draw.dataset.greyed).toBeUndefined();
+      expect(screen.getByText('Shown issue')).toBe(shown);
+      expect(port.resultSends).toHaveLength(1);
+      expect(signal?.aborted).toBe(true);
+      expect(invoke).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(shown, { key: 'Enter' });
+      expect(refresh).toHaveBeenCalledTimes(1);
+    });
+
+    if (reason === 'a replacement base') {
+      expect(port.resultSends.map(({ resultId }) => resultId)).toEqual([base, replacement]);
+      expect(screen.getByText('Shown issue')).toBe(shown);
+      fireEvent.keyDown(shown, { key: 'Enter' });
+      expect(refresh).toHaveBeenCalledTimes(1);
+      await act(async () => port.resultSends[1]?.resolve(result(replacement)));
+      expect(shown.isConnected).toBe(false);
+      fireEvent.keyDown(screen.getByText('Shown issue'), { key: 'Enter' });
+      await act(async () => {});
+      expect(invoke).toHaveBeenCalledExactlyOnceWith('request_panel_refresh', {
+        ...sharedRequest, resultId: replacement, targetGeneration: nextGeneration,
+        provenance: 'gesture', token: expect.stringMatching(/^[0-9a-f]{32}$/),
+      });
+    } else {
+      expect(invoke).not.toHaveBeenCalled();
+    }
+  });
+
   it('forwards a shared draw’s announced generation for visibility and gestures, but never retags an automatic callback', async () => {
     const io = installIntersectionObserver();
     const actual = await vi.importActual<typeof lazy>('../../src/renderers/lazy');
@@ -135,9 +277,8 @@ describe('TileTree authored refresh', () => {
       await preparing;
       return actual.renderSource(...args);
     });
-    const pageAttempts = new Map([['issues', createPageAttempts(() => true, () => false)]]);
-    const tile = mount(['issues'], sharedIssues(), { pageAttempts });
-    const { port } = tile;
+    const port = new MemoryPanelPort();
+    const publish = await watchIssues(port);
     const definition = {
       record: 'combine/row@1',
       view: { node: 'stack', children: [
@@ -190,7 +331,7 @@ describe('TileTree authored refresh', () => {
     await act(async () => io.frame());
     io.sample(shown, 1);
     for (const observer of io.observers) observer.queueFrame();
-    tile.rerender(sharedIssues({ targetGeneration: nextGeneration, mark: 'failed' }));
+    act(() => publish(issuesList({ targetGeneration: nextGeneration, mark: 'failed' })));
     await act(async () => io.frame());
     expect(screen.getByText('Shown issue')).toBe(shown);
     expect(port.refreshRequests).toHaveLength(2);
@@ -214,12 +355,14 @@ describe('TileTree authored refresh', () => {
     expect(port.refreshRequests).toHaveLength(3);
   });
 
-  it.each(['missing registration', 'missing watch', 'retired watch', 'changed registration', 'changed session', 'replaced draw'])(
+  it.each(['missing registration', 'missing watch', 'retired watch', 'changed registration', 'changed session'])(
     'cannot refresh without the exact live draw scope (%s)', async (reason) => {
       let live = true;
+      const list = issuesList();
+      const first = { ...view([]), list, nativeSession: registration };
+      const announcement = list.panels[0]?.plugin?.announcement ?? null;
       const pageAttempts = reason === 'missing watch' ? undefined
-        : new Map([['issues', createPageAttempts(() => live, () => false)]]);
-      const first = sharedIssues();
+        : new Map([['issues', createPageAttempts(() => live, () => false, () => announcement)]]);
       const tile = mount(['issues'], reason === 'missing registration' ? { ...first, nativeSession: undefined } : first,
         { pageAttempts });
       const { port } = tile;
@@ -243,12 +386,6 @@ describe('TileTree authored refresh', () => {
         expect(port.refreshRequests).toHaveLength(1);
         expect(signal?.aborted).toBe(true);
         tile.rerender({ ...first, connected: false });
-      } else if (reason === 'replaced draw') {
-        const replacement = parseDecimalU64('9007199254740999');
-        tile.rerender(sharedIssues({ resultId: replacement }));
-        expect(signal?.aborted).toBe(false);
-        await act(async () => port.resultSends[1]?.resolve(result(replacement)));
-        expect(shown.isConnected).toBe(false);
       } else {
         tile.rerender(reason === 'changed registration'
           ? { ...first, nativeSession: parseDecimalU64('9007199254740994') }

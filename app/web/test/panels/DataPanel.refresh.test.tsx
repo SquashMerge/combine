@@ -586,9 +586,12 @@ describe('a data panel refreshing', () => {
       requestSelection,
     });
     const firstEntry = kindEntry('5', HASH_A);
+    let accepted = firstEntry;
+    const watch = () => createPageAttempts(() => true, () => false,
+      () => accepted.kind === 'listed' ? accepted.summary.plugin?.announcement ?? null : null);
     const panel = mount(firstEntry, port, {
       openUrlPort: open, onViewStateChange, viewSelection: selection(1, 'old'),
-      nativeSession: port.nativeSession, pageAttempts: createPageAttempts(() => true, () => false),
+      nativeSession: port.nativeSession, pageAttempts: watch(),
     });
     const oldUrl = 'https://example.test/last-good';
     const newUrl = 'https://example.test/reconnected';
@@ -603,6 +606,7 @@ describe('a data panel refreshing', () => {
           { type: 'select', value: '/customer' }, { type: 'refresh' },
           { type: 'set_state', key: 'local', value: '/customer' },
         ],
+        key: { F2: [{ type: 'refresh' }] },
       } }),
       selection: { sets: key, value: '/customer', schema: { type: 'string' } },
     });
@@ -623,8 +627,17 @@ describe('a data panel refreshing', () => {
     expect(onViewStateChange).not.toHaveBeenCalled();
     expect(requestSelection).not.toHaveBeenCalled();
 
+    panel.rerender(firstEntry);
+    fireEvent.keyDown(row, { key: 'F2' });
+    const refresh = { hostId: HOST, space: '/work', panel: 'p', resultId: '5', provenance: 'gesture' };
+    expect(port.refreshRequests).toMatchObject([{ ...refresh, nativeSession: '1' }]);
+    const signal = port.refreshRequests[0]?.signal;
+    expect(signal?.aborted).toBe(false);
+
     const candidate = kindEntry('6', HASH_B);
+    accepted = candidate;
     panel.rerender(candidate);
+    expect(signal?.aborted).toBe(true);
     await act(async () => port.resultSends[1]?.resolve(result('6', HASH_B, 'candidate', newUrl)));
     await act(async () => port.kindSends[1]?.resolve(ownDefinition({
       node: 'markdown', value: '**{/customer}**', on: { click: [{ type: 'refresh' }] },
@@ -634,13 +647,12 @@ describe('a data panel refreshing', () => {
     expect(staged.childElementCount).toBe(0);
     fireEvent.click(staged);
     fireEvent.keyDown(staged, { key: 'Enter' });
-    expect(port.refreshRequests).toEqual([]);
+    expect(port.refreshRequests).toHaveLength(1);
     expect(requestSelection).not.toHaveBeenCalled();
 
     fireEvent.keyDown(row, { key: 'Enter' });
     const shown = { hostId: HOST, space: '/work', panelId: 'p', session: 1, resultId: '5', kindHash: HASH_A, drawToken: 2 };
-    const refresh = { hostId: HOST, space: '/work', panel: 'p', resultId: '5', provenance: 'gesture' };
-    expect(port.refreshRequests).toMatchObject([{ ...refresh, nativeSession: '1' }]);
+    expect(port.refreshRequests).toHaveLength(1);
     expect(onViewStateChange).toHaveBeenCalledExactlyOnceWith({
       key: 'local', value: 'old', trigger: { kind: 'key', key: 'Enter' },
     });
@@ -653,7 +665,6 @@ describe('a data panel refreshing', () => {
 
     // The machine retires the candidate before receiving new props.
     act(() => port.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST }));
-    expect(port.refreshRequests[0]?.signal.aborted).toBe(true);
     expect(staged.isConnected).toBe(false);
     expect(previous.hidden).toBe(false);
     fireEvent.click(row);
@@ -664,9 +675,10 @@ describe('a data panel refreshing', () => {
     expect(port.resultSends).toHaveLength(2);
 
     const reconnected = kindEntry('5', HASH_C);
+    accepted = reconnected;
     panel.rerender(reconnected, 2, {
       viewSelection: selection(2, 'new'), nativeSession: port.nativeSession,
-      pageAttempts: createPageAttempts(() => true, () => false),
+      pageAttempts: watch(),
     });
     await waitFor(() => expect(port.resultSends).toHaveLength(3));
     await act(async () => port.resultSends[2]?.resolve(result('5', HASH_C, 'new', newUrl)));

@@ -85,14 +85,21 @@ export interface PageOffer {
 export interface PageAttempts {
   /** Watch lifetime only; the caller must check its own draw and offer. */
   isLive(): boolean;
+  /** The live watch's accepted first-page offer, whether or not it has a cursor. */
+  currentFirstPage(): Readonly<ResultAnnouncement> | null;
   canAuto(offer: PageOffer): boolean;
   record(offer: PageOffer): void;
 }
 
-export function createPageAttempts(isLive: () => boolean, isCurrent: (offer: PageOffer) => boolean): PageAttempts {
+export function createPageAttempts(
+  isLive: () => boolean,
+  isCurrent: (offer: PageOffer) => boolean,
+  firstPage: () => Readonly<ResultAnnouncement> | null = () => null,
+): PageAttempts {
   let highest: PageOffer | undefined;
   return {
     isLive,
+    currentFirstPage: () => isLive() ? firstPage() : null,
     canAuto(offer) {
       if (!isLive() || !isCurrent(offer)) return false;
       if (highest === undefined) return true;

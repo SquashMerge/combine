@@ -582,27 +582,24 @@ function DataPanelInstance({
       const provenance = isViewGesture(trigger) ? 'gesture' : 'automatic';
       const automatic = provenance === 'automatic';
       const offer = () => {
-        if (!sessionIsLive() || pageAttemptsRef.current !== watch || !watch.isLive()
+        if (!sessionIsLive() || pageAttemptsRef.current !== watch
           || nativeRef.current !== nativeSession || live.current.port !== port) return null;
-        const entry = entryRef.current;
-        if (entry.kind !== 'listed' || entry.summary.state === 'untrusted' || entry.summary.plugin == null) return null;
-        const listed = current.current.plugin.listed?.summary;
-        if (listed === undefined || listed.state === 'untrusted' || listed.state === 'removed') return null;
-        const latest = listed.plugin?.announcement;
-        if (latest == null) return null;
+        // The accepted list can change while React still shows this draw.
+        const latest = watch.currentFirstPage();
         const committed = base.announcement;
-        if (latest.resultId !== base.resultId) return automatic ? null : committed;
-        if (latest.generation !== committed.generation || latest.descriptorHash !== committed.descriptorHash
+        if (latest === null || latest.resultId !== base.resultId
+          || latest.generation !== committed.generation || latest.descriptorHash !== committed.descriptorHash
           || latest.recordType !== committed.recordType) return null;
         // An automatic callback belongs to this draw's generation. Only a fresh gesture may
         // use an updated generation for the same producing result.
-        if (automatic) return latest.targetGeneration === committed.targetGeneration ? committed : null;
-        return latest.targetGeneration !== undefined ? latest : committed;
+        if (automatic && latest.targetGeneration !== committed.targetGeneration) return null;
+        return latest;
       };
       retireRefreshes();
       const allowed = offer();
       if (allowed === null) return;
-      const { targetGeneration } = allowed;
+      const acceptedGeneration = allowed.targetGeneration;
+      const targetGeneration = acceptedGeneration ?? base.announcement.targetGeneration;
       if (automatic && [...refreshes.current].some((request) => request.automatic)) return;
 
       const request: PanelRefreshRequest = {
@@ -614,11 +611,15 @@ function DataPanelInstance({
         controller, automatic,
         isLive() {
           const currentOffer = offer();
-          return currentOffer !== null && currentOffer.targetGeneration === targetGeneration;
+          return currentOffer !== null && currentOffer.targetGeneration === acceptedGeneration;
         },
       };
       refreshes.current.add(pending);
-      return port.requestPanelRefresh(request, controller.signal, pending.isLive)
+      return port.requestPanelRefresh(request, controller.signal, () => {
+        if (pending.isLive()) return true;
+        controller.abort();
+        return false;
+      })
         .finally(() => { refreshes.current.delete(pending); }).then(() => undefined);
     }
     const readSession: KindViewActions['readSession'] = () => {
