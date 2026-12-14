@@ -248,8 +248,10 @@ pub trait McpCancelSignal: Send + Sync {
 pub struct McpExecution {
     pub approved: ApprovedMcp,
     pub arguments: McpArguments,
-    /// How long the execution may take, in milliseconds, counted from when the runner receives
-    /// it, as [`CliCommand`](super::CliCommand) counts its `timeout_ms`.
+    /// How long the execution may still take, in milliseconds, counted from when the runner
+    /// receives it, as [`CliCommand`](super::CliCommand) counts its `timeout_ms`. The execution
+    /// timeout starts at admission; this is the whole milliseconds of it left at dispatch, never
+    /// zero, since a fetch whose timeout has run out is never dispatched.
     pub timeout_ms: u64,
     pub cancel: Arc<dyn McpCancelSignal>,
     /// Present for a broker execution that owns both a source permit and a stdio reservation.
@@ -268,7 +270,7 @@ pub struct McpStdioReservation {
 }
 
 impl McpStdioReservation {
-    pub(crate) fn new(id: u64, release: impl FnOnce() + Send + 'static) -> Self {
+    pub fn new(id: u64, release: impl FnOnce() + Send + 'static) -> Self {
         Self {
             id,
             release: Some(Box::new(release)),

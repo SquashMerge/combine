@@ -9,6 +9,8 @@ mod mcp_stdio;
 mod stream_runner;
 
 pub use cli_runner::{CliRunner, CLI_LANG, CLI_PATH};
+#[cfg(feature = "test-support")]
+pub use mcp_broker::McpAdmitted;
 pub use mcp_broker::McpBroker;
 pub use mcp_cancel::{McpCancel, McpCancelSender};
 #[cfg(feature = "test-support")]

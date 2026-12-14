@@ -253,11 +253,13 @@ impl McpPending {
         self.stdio
     }
 
-    /// Admits the call at `now`, on the settings and grant as they are now: a fresh cached
-    /// value, a running fetch to join, a new fetch, or a wait. A new fetch keeps `cancel`.
+    /// Admits the call on the settings, grant and time as they are now: a fresh cached value, a
+    /// running fetch to join, a new fetch, or a wait. `now` is read again at the commit, under
+    /// the broker's lock and the grant's gate, so a call whose deadline passed while it was
+    /// checked, locked or reserving a stdio label starts nothing. A new fetch keeps `cancel`.
     pub fn admit(
         &mut self,
-        now: Duration,
+        now: McpClock<'_>,
         cancel: Box<dyn McpCancelHandle>,
     ) -> Result<McpAdmission, McpFailure> {
         let shared = Arc::clone(&self.shared);
@@ -392,6 +394,11 @@ struct Fetch {
     running: Option<Box<dyn RunningCommand>>,
 }
 
+/// The caller's monotonic clock, as a [`Duration`] since its own origin. Core reads the time
+/// through it at each decision that needs the time as it is then (admission, a waiter's
+/// liveness, a commit), as it reads [`Monotonic`] for CLI calls, and never reads a clock itself.
+pub type McpClock<'a> = &'a (dyn Fn() -> Duration + Sync);
+
 /// What one MCP fetch gave its waiters: the value and its fetch time, or why it gave none.
 pub type McpOutcome = Result<(Arc<Value>, u64), McpFailure>;
 
@@ -484,9 +491,9 @@ impl McpWaiter {
         }
     }
 
-    /// Stops waiting at `now`. The fetch is bounded by its remaining waiters, or cancelled when
-    /// none is left.
-    pub fn leave(self, now: Duration) {
+    /// Stops waiting. The fetch is bounded by its remaining waiters, or cancelled when none is
+    /// left.
+    pub fn leave(self, now: McpClock<'_>) {
         self.shared.leave_mcp(&self.key, self.fetch, self.id, now);
     }
 }
@@ -559,9 +566,22 @@ pub struct McpStart {
     fetch: u64,
     reservation: Option<McpStdioReservation>,
     monitor: Option<McpDefinition>,
+    admitted_at: Duration,
+    deadline: Duration,
 }
 
 impl McpStart {
+    /// When the fetch was admitted, on the caller's timeline: its execution timeout starts here.
+    pub fn admitted_at(&self) -> Duration {
+        self.admitted_at
+    }
+
+    /// When its execution timeout ends, on the caller's timeline. Core fences the label's
+    /// queued stdio callers against this same deadline; the runner gets what is left of it.
+    pub fn execution_deadline(&self) -> Duration {
+        self.deadline
+    }
+
     /// A new stdio label's definition, which the caller retires once it is revoked.
     pub fn take_monitor(&mut self) -> Option<McpDefinition> {
         self.monitor.take()
@@ -581,8 +601,8 @@ impl McpStart {
         }
     }
 
-    /// The runner returned `result` at `now`. The stdio reservation is released first.
-    pub fn finish(mut self, result: Result<McpResult, McpFailure>, now: Duration) {
+    /// The runner returned `result`. The stdio reservation is released first.
+    pub fn finish(mut self, result: Result<McpResult, McpFailure>, now: McpClock<'_>) {
         let stdio = self.reservation.is_some();
         drop(self.reservation.take());
         self.shared
@@ -598,7 +618,7 @@ pub struct McpTimeoutNotice {
 }
 
 impl McpTimeoutNotice {
-    pub fn notify(&self, now: Duration) {
+    pub fn notify(&self, now: McpClock<'_>) {
         if let Some(shared) = self.shared.upgrade() {
             shared.timeout_mcp(self.fetch, &self.key, &mut shared.lock(), now);
         }
@@ -1244,7 +1264,7 @@ impl Shared {
         mcp: &Arc<McpKey>,
         stdio: bool,
         clock: Millis,
-        now: Duration,
+        now: McpClock<'_>,
         deadline: Duration,
         queue: &mut Option<u64>,
         cancel: Box<dyn McpCancelHandle>,
@@ -1284,7 +1304,7 @@ impl Shared {
                     .get(label)
                     .filter(|slot| slot.definition.same_lifetime(definition))
                     .and_then(|slot| match slot.phase {
-                        StdioPhase::Running { fetch, deadline } if now < deadline => Some(fetch),
+                        StdioPhase::Running { fetch, deadline } if now() < deadline => Some(fetch),
                         _ => None,
                     });
                 let id = state.next_waiter;
@@ -1307,7 +1327,7 @@ impl Shared {
         }
         mcp.grant
             .try_admit_start(|| {
-                let started = now;
+                let started = now();
                 if started >= deadline {
                     return Err(McpFailure::Timeout);
                 }
@@ -1327,6 +1347,8 @@ impl Shared {
                         }
                     }
                 }
+                let execution_deadline =
+                    started.saturating_add(Duration::from_millis(mcp.grant.server().timeout_ms));
                 let new_slot = stdio
                     && state
                         .stdio
@@ -1336,9 +1358,7 @@ impl Shared {
                                 definition: definition.clone(),
                                 phase: StdioPhase::Running {
                                     fetch: id,
-                                    deadline: started.saturating_add(Duration::from_millis(
-                                        mcp.grant.server().timeout_ms,
-                                    )),
+                                    deadline: execution_deadline,
                                 },
                             },
                         )
@@ -1369,6 +1389,8 @@ impl Shared {
                         fetch: id,
                         reservation: reservation.take(),
                         monitor: new_slot.then(|| definition.clone()),
+                        admitted_at: started,
+                        deadline: execution_deadline,
                     },
                 ))
             })
@@ -1380,7 +1402,7 @@ impl Shared {
         state: &mut State,
         mcp: &Arc<McpKey>,
         clock: Millis,
-        now: Duration,
+        now: McpClock<'_>,
         deadline: Duration,
         queue: Option<u64>,
     ) -> Result<Option<McpAdmission>, McpFailure> {
@@ -1409,6 +1431,7 @@ impl Shared {
                 fetched_unix_ms: *fetched_unix_ms,
             }));
         }
+        let now = now();
         if now >= deadline {
             return Err(McpFailure::Timeout);
         }
@@ -1463,8 +1486,9 @@ impl Shared {
         })
     }
 
-    fn leave_mcp(&self, mcp: &Arc<McpKey>, id: u64, waiter: u64, now: Duration) {
+    fn leave_mcp(&self, mcp: &Arc<McpKey>, id: u64, waiter: u64, now: McpClock<'_>) {
         let mut state = self.lock();
+        let now = now();
         if let Some(fetch) = state.mcp_fetches.get_mut(&id) {
             fetch.waiters.remove(&waiter);
             if !fetch
@@ -1482,7 +1506,7 @@ impl Shared {
 
     /// The runner commits this notice before starting reap. Only callers bound
     /// to this execution see its timeout; the label and permit remain occupied.
-    fn timeout_mcp(&self, id: u64, mcp: &Arc<McpKey>, state: &mut State, now: Duration) {
+    fn timeout_mcp(&self, id: u64, mcp: &Arc<McpKey>, state: &mut State, now: McpClock<'_>) {
         let label = mcp.grant.tool().server();
         let Some(slot) = state.stdio.get_mut(label) else {
             return;
@@ -1504,7 +1528,7 @@ impl Shared {
             state.dedup.remove(&key);
             let count = state.mcp_fetches.get(&id).and_then(|fetch| {
                 mcp.grant.try_admit_start(|| {
-                    let live = fetch.has_waiter(now);
+                    let live = fetch.has_waiter(now());
                     fetch.slot.set(Err(McpFailure::Timeout));
                     live
                 })
@@ -1524,7 +1548,7 @@ impl Shared {
         mcp: &Arc<McpKey>,
         result: Result<McpResult, McpFailure>,
         stdio: bool,
-        now: Duration,
+        now: McpClock<'_>,
     ) {
         let grant = &mcp.grant;
         let key = Key::Mcp(Arc::clone(mcp));
@@ -1546,7 +1570,7 @@ impl Shared {
             let Some(fetch) = &fetch else {
                 return;
             };
-            if !current || !fetch.has_waiter(now) {
+            if !current || !fetch.has_waiter(now()) {
                 return;
             }
             let outcome = result.map(|result| {

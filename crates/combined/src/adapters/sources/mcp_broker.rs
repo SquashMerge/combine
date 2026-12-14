@@ -4,11 +4,13 @@
 //! for changes and deadlines, and runs each execution and retirement through the MCP runner.
 
 use std::sync::Arc;
+#[cfg(feature = "test-support")]
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 #[cfg(feature = "test-support")]
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::mcp_cancel::McpCancel;
 use crate::core::{
@@ -26,6 +28,25 @@ pub struct McpBroker {
     clock: Clock,
     #[cfg(feature = "test-support")]
     waits: Arc<watch::Sender<u64>>,
+    #[cfg(feature = "test-support")]
+    hooks: Arc<Hooks>,
+}
+
+/// A started fetch's admission, as a test observes it.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpAdmitted {
+    /// When it was admitted: its execution timeout starts here.
+    pub at: Instant,
+    /// When its execution timeout ends.
+    pub deadline: Instant,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct Hooks {
+    admitted: Mutex<Vec<McpAdmitted>>,
+    dispatch: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 /// The timeline core's MCP admission works on: time since this broker was made.
@@ -53,7 +74,34 @@ impl McpBroker {
             },
             #[cfg(feature = "test-support")]
             waits: Arc::new(watch::Sender::new(0)),
+            #[cfg(feature = "test-support")]
+            hooks: Arc::default(),
         }
+    }
+
+    /// Every started fetch's admission so far, oldest first.
+    #[cfg(feature = "test-support")]
+    pub fn admissions(&self) -> Vec<McpAdmitted> {
+        self.hooks
+            .admitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Holds the next started fetch after its admission, before its dispatch to the runner:
+    /// the first receiver resolves once it is held, and dropping or sending on the sender lets
+    /// it go on.
+    #[cfg(feature = "test-support")]
+    pub fn hold_dispatch(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, held) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *self
+            .hooks
+            .dispatch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((reached, released));
+        (held, release)
     }
 
     /// Counts the MCP calls that have reached a queue or joined-fetch wait.
@@ -83,32 +131,68 @@ impl McpBroker {
             ));
         }
         let clock = self.clock;
+        // The execution timeout started at admission; core fences the label's queued stdio
+        // callers against this same deadline.
+        let deadline = clock.at(start.execution_deadline());
+        #[cfg(feature = "test-support")]
+        self.hooks
+            .admitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(McpAdmitted {
+                at: clock.at(start.admitted_at()),
+                deadline,
+            });
+        #[cfg(feature = "test-support")]
+        let hold = self
+            .hooks
+            .dispatch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let stdio = start.reservation_id().map(|reservation| {
             let notice = start.timeout_notice();
             McpStdioExecution {
                 reservation,
-                on_timeout: Box::new(move || notice.notify(clock.now())),
+                on_timeout: Box::new(move || notice.notify(&move || clock.now())),
             }
         });
-        let execution = McpExecution {
-            timeout_ms: approved.server().timeout_ms,
-            approved,
-            arguments,
-            cancel: Arc::new(cancel),
-            stdio,
-        };
+        let cancel: Arc<McpCancel> = Arc::new(cancel);
         let runner = self.broker.mcp_runner();
         tokio::spawn(async move {
-            let result = if !execution.approved.grant().is_current() {
+            #[cfg(feature = "test-support")]
+            if let Some((reached, release)) = hold {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+            // The runner gets only what is left of the execution timeout, in whole
+            // milliseconds; a fetch whose timeout has run out is never dispatched.
+            let left_ms = u64::try_from(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+            let result = if !approved.grant().is_current() {
                 Err(McpFailure::NotApproved)
-            } else if execution.stdio.is_none() && execution.cancel.is_cancelled() {
+            } else if stdio.is_none() && cancel.is_cancelled() {
                 Err(McpFailure::Cancelled)
+            } else if left_ms == 0 {
+                Err(McpFailure::Timeout)
             } else {
                 // Never race this future against caller cancellation. The runner receives the
                 // signal, but only its return says the worker/group has joined.
-                runner.execute(execution).await
+                runner
+                    .execute(McpExecution {
+                        approved,
+                        arguments,
+                        timeout_ms: left_ms,
+                        cancel,
+                        stdio,
+                    })
+                    .await
             };
-            start.finish(result, clock.now());
+            start.finish(result, &move || clock.now());
         });
     }
 }
@@ -145,7 +229,8 @@ impl Leaving {
 impl Drop for Leaving {
     fn drop(&mut self) {
         if let Some(waiter) = self.waiter.take() {
-            waiter.leave(self.clock.now());
+            let clock = self.clock;
+            waiter.leave(&move || clock.now());
         }
     }
 }
@@ -175,7 +260,8 @@ impl McpSources for McpBroker {
         };
         let (waiter, outcome) = loop {
             let (sender, cancel) = McpCancel::channel();
-            match pending.admit(self.clock.now(), Box::new(sender))? {
+            let clock = self.clock;
+            match pending.admit(&move || clock.now(), Box::new(sender))? {
                 McpAdmission::Cached {
                     compact,
                     fetched_unix_ms,
