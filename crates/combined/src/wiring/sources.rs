@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::clock::MonotonicClock;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::settings::FsSettingsWatch;
-use crate::adapters::sources::{CliRunner, ManagedMcpRunner, StreamCliRunner};
+use crate::adapters::sources::{CliRunner, ManagedMcpRunner, McpBroker, StreamCliRunner};
 use crate::core::{SourceBroker, SourceParts};
 use crate::ports::{
     ApprovedMcp, CliSources, McpExecution, McpFailure, McpProcessSpawner, McpResult, McpRunner,
@@ -64,7 +64,7 @@ pub(super) fn build_with_mcp(
     let mcp: Arc<dyn McpRunner> = Arc::new(mcp);
     let sources = build_broker(&settings, home, wall, Arc::clone(&mcp));
     ManagedSourceWiring {
-        mcp_sources: sources.clone(),
+        mcp_sources: Arc::new(McpBroker::new(&sources)),
         sources,
         settings,
         streams,
@@ -121,7 +121,6 @@ impl McpRunner for DisabledMcpRunner {
 mod tests {
     use std::fs;
     use std::path::Path;
-    use std::time::Instant;
 
     use super::*;
     use crate::model::{parse_host_settings, EntryState, SpaceId};
@@ -240,15 +239,14 @@ mod tests {
             .mcp_sources
             .approve(&McpTool::new("remote", "Read").unwrap())
             .expect("the same tool is approved");
-        let now = Instant::now();
         let result = wiring
             .mcp_sources
             .call(McpCall {
                 space: SpaceId(dir.to_string_lossy().into_owned()),
                 approved,
                 arguments: McpArguments::new(serde_json::json!({})).unwrap(),
-                entered_at: now,
-                loader_deadline: now,
+                spent_ms: 0,
+                loader_left_ms: 0,
             })
             .await;
         assert_eq!(result.unwrap_err(), McpFailure::AuthRequired);

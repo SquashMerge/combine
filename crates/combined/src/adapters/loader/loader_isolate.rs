@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rquickjs::context::EvalOptions;
 use rquickjs::convert::Coerced;
@@ -1041,12 +1041,17 @@ impl SourceHost {
         else {
             return Ok(self.mcp_failure(McpFailure::BadArgs, &label));
         };
+        // The broker counts the call's time from when it entered the host, and stops before
+        // the run's own end; both go over as millisecond budgets, as a CLI call's does.
+        let spent_ms = u64::try_from(entered_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let used = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let loader_left_ms = self.due.saturating_sub(used) / 1_000_000;
         match sources.runtime.block_on(sources.mcp.call(McpCall {
             space: space.clone(),
             approved,
             arguments,
-            entered_at,
-            loader_deadline: self.origin + Duration::from_nanos(self.due),
+            spent_ms,
+            loader_left_ms,
         })) {
             Ok(answer) => {
                 let mut record = self.record.borrow_mut();

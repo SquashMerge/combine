@@ -24,9 +24,10 @@ use rmcp::transport::{StreamableHttpClientTransport, Transport};
 use rmcp::RoleClient;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::mcp_cancel::McpCancel;
 use super::mcp_runner::{project, Call, MESSAGE_MAX};
 use crate::model::McpLaunch;
-use crate::ports::{McpCancel, McpFailure, McpGrant, McpResult};
+use crate::ports::{McpFailure, McpGrant, McpResult};
 
 const DIAGNOSTICS_MAX: usize = 65_536;
 // rmcp 3.13.0 does not drain its handler receiver in WorkerTransport::close.
@@ -568,11 +569,11 @@ pub(super) async fn execute(
         tool: approved.tool().tool().to_owned(),
         grant: approved.grant().clone(),
         cancel: [
-            call.execution.cancel.clone(),
+            call.cancel.clone(),
             call.stop.clone(),
             call.abandoned.clone(),
         ],
-        deadline: call.execution.deadline,
+        deadline: call.deadline,
         stop_io: stop_io.clone(),
         decision: Arc::clone(&decision),
         _live: Arc::new(live),

@@ -7,12 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use combined::adapters::sources::{HttpsFixture, ManagedMcpRunner};
+use combined::adapters::sources::{HttpsFixture, ManagedMcpRunner, McpCancel, McpCancelSender};
 use combined::model::{parse_host_settings, HostSettings};
 use combined::ports::{
-    ApprovedMcp, McpArguments, McpCancel, McpCancelSender, McpExecution, McpFailure, McpGrants,
-    McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpRunner, McpSpawnFailure,
-    McpTool,
+    ApprovedMcp, McpArguments, McpExecution, McpFailure, McpGrants, McpProcess, McpProcessGroup,
+    McpProcessLaunch, McpProcessSpawner, McpRunner, McpSpawnFailure, McpTool,
 };
 use mcp_https::{HttpsServer, Reply, Request, CA_PEM};
 use serde_json::{json, Value};
@@ -103,15 +102,13 @@ fn execution(
     duration: Duration,
 ) -> (McpCancelSender, McpExecution) {
     let (cancel, cancelled) = McpCancel::channel();
-    let entered_at = Instant::now();
     (
         cancel,
         McpExecution {
             approved,
             arguments: McpArguments::new(args).unwrap(),
-            entered_at,
-            deadline: entered_at + duration,
-            cancel: cancelled,
+            timeout_ms: u64::try_from(duration.as_millis()).unwrap(),
+            cancel: Arc::new(cancelled),
             stdio: None,
         },
     )
@@ -1307,7 +1304,8 @@ async fn stdio_caps_timeout_and_replace_group() {
         let pipes = Arc::new(Pipes::new(mode));
         let runner = ManagedMcpRunner::new(None, pipes.clone());
         let (_cancel, call) = execution(approved.clone(), json!({}), Duration::from_millis(450));
-        let deadline = call.deadline;
+        // The runner counts the timeout from when it receives the call, no earlier than this.
+        let deadline = Instant::now() + Duration::from_millis(call.timeout_ms);
         assert_eq!(runner.execute(call).await.err(), Some(McpFailure::Timeout));
         assert!(Instant::now() >= deadline, "public timeout arrived early");
         assert_eq!(pipes.reaped.load(Ordering::SeqCst), 1);

@@ -1,25 +1,26 @@
 //! The CLI and MCP source broker: approval, args, the source cache and its in-flight dedup, freshness,
 //! per-key backoff and the source permit pool (SPEC.md, Data sources, Refresh and cache,
-//! Limits). All execution goes through the CLI and MCP runner ports.
+//! Limits). All execution goes through the CLI and MCP runner ports. No I/O: it reads time
+//! through Monotonic and WallClock, and an MCP call's deadlines come from its caller, the
+//! sources adapter's broker, which owns the waits, timers and tasks.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::de::IgnoredAny;
 use serde_json::Value;
-use tokio::sync::watch;
 
 use crate::model::{
     EntryState, HostSettings, McpTransport, Millis, OutputFormat, SourceMode, SpaceId,
 };
 use crate::ports::{
-    ApprovedMcp, CacheState, CatalogEntry, CliAnswer, CliCall, CliCommand, CliErrorCode,
-    CliSources, CliValue, CommandEnd, CommandFailure, McpAnswer, McpCall, McpCancel,
-    McpCancelSender, McpDefinition, McpExecution, McpFailure, McpGrant, McpResult, McpRunner,
-    McpSources, McpStdioExecution, McpStdioReservation, McpTool, Monotonic, ProjectDirs,
-    RunningCommand, SettingsSnapshot, SettingsWatch, SourceCatalog, SourceRunner, StreamRefusal,
-    StreamSpec, TraceOutcome, WallClock, CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES, RUN_MARGIN_MS,
+    ApprovedMcp, CacheState, CatalogEntry, ChangeListener, ChangeSignal, CliAnswer, CliCall,
+    CliCommand, CliErrorCode, CliSources, CliValue, CommandEnd, CommandFailure, McpCall,
+    McpCancelHandle, McpDefinition, McpFailure, McpGrant, McpResult, McpRunner,
+    McpStdioReservation, McpTool, Monotonic, ProjectDirs, RunningCommand, SettingsSnapshot,
+    SettingsWatch, SourceCatalog, SourceRunner, StreamRefusal, StreamSpec, TraceOutcome, WallClock,
+    CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES, RUN_MARGIN_MS,
 };
 
 /// How many commands run at once. The loader engine's own admission is separate.
@@ -118,17 +119,9 @@ impl SourceBroker {
                 limits,
                 state: Mutex::new(State::new()),
                 changed: Condvar::new(),
-                mcp_changed: watch::Sender::new(()),
-                #[cfg(feature = "test-support")]
-                mcp_waits: watch::Sender::new(0),
+                mcp_changed: ChangeSignal::new(),
             }),
         }
-    }
-
-    /// Counts the MCP calls that have reached a queue or joined-fetch wait.
-    #[cfg(feature = "test-support")]
-    pub fn observe_mcp_waits(&self) -> watch::Receiver<u64> {
-        self.shared.mcp_waits.subscribe()
     }
 
     /// How many callers are blocked in a wait.
@@ -193,9 +186,17 @@ impl CliSources for SourceBroker {
     }
 }
 
-#[async_trait::async_trait]
-impl McpSources for SourceBroker {
-    fn approve(&self, tool: &McpTool) -> Result<ApprovedMcp, McpFailure> {
+/// Core's MCP admission, for the sources adapter's [`McpSources`] implementation, which owns
+/// the waits, timers and tasks (adapters/sources/mcp_broker.rs). MCP calls share the CLI
+/// calls' permits, cache and backoff.
+impl SourceBroker {
+    /// The MCP runner admission reserves stdio labels on, and executions run through.
+    pub fn mcp_runner(&self) -> Arc<dyn McpRunner> {
+        Arc::clone(&self.shared.parts.mcp_runner)
+    }
+
+    /// The effective grant for `tool`, probed before the loader's arguments are inspected.
+    pub fn approve_mcp(&self, tool: &McpTool) -> Result<ApprovedMcp, McpFailure> {
         self.shared
             .parts
             .settings
@@ -204,8 +205,86 @@ impl McpSources for SourceBroker {
             .ok_or(McpFailure::NotApproved)
     }
 
-    async fn call(&self, call: McpCall) -> Result<McpAnswer, McpFailure> {
-        self.shared.run_mcp(call).await
+    /// A listener for what can admit a waiting MCP call or finish a retirement: a permit or a
+    /// stdio label coming free.
+    pub fn mcp_changes(&self) -> ChangeListener {
+        self.shared.mcp_changed.listen()
+    }
+
+    /// Checks `call`, which reached the broker at `now`, and fixes its deadline.
+    pub fn mcp_pending(&self, call: &McpCall, now: Duration) -> Result<McpPending, McpFailure> {
+        self.shared.pending_mcp(call, now)
+    }
+
+    /// Takes a step toward retiring `definition`'s stdio label, once it is revoked.
+    pub fn mcp_retire_step(&self, definition: &McpDefinition) -> McpRetire {
+        self.shared.retire_step(definition)
+    }
+
+    /// The runner retired `label`'s session: the label is free again.
+    pub fn mcp_retired(&self, label: &str) {
+        self.shared.retired(label);
+    }
+
+    /// A handle that doesn't keep the broker alive.
+    pub fn downgrade(&self) -> WeakSourceBroker {
+        WeakSourceBroker(Arc::downgrade(&self.shared))
+    }
+}
+
+/// A [`SourceBroker`] that may be gone.
+#[derive(Clone)]
+pub struct WeakSourceBroker(Weak<Shared>);
+
+impl WeakSourceBroker {
+    pub fn upgrade(&self) -> Option<SourceBroker> {
+        self.0.upgrade().map(|shared| SourceBroker { shared })
+    }
+}
+
+impl McpPending {
+    /// The call's deadline, on the caller's timeline.
+    pub fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
+    /// Whether the call needs a stdio label.
+    pub fn is_stdio(&self) -> bool {
+        self.stdio
+    }
+
+    /// Admits the call at `now`, on the settings and grant as they are now: a fresh cached
+    /// value, a running fetch to join, a new fetch, or a wait. A new fetch keeps `cancel`.
+    pub fn admit(
+        &mut self,
+        now: Duration,
+        cancel: Box<dyn McpCancelHandle>,
+    ) -> Result<McpAdmission, McpFailure> {
+        let shared = Arc::clone(&self.shared);
+        let grant = &self.key.grant;
+        if !grant.is_current() {
+            return Err(McpFailure::NotApproved);
+        }
+        if let Err(error) = shared.parts.mcp_runner.eligible(&self.approved) {
+            return Err(grant
+                .try_admit_start(|| error)
+                .unwrap_or(McpFailure::NotApproved));
+        }
+        let snapshot = shared.parts.settings.current();
+        let mut state = shared.lock();
+        state.observe(snapshot);
+        let clock = shared.parts.clock.now();
+        state.forget_backoff(clock);
+        shared.admit_mcp(
+            &mut state,
+            &self.key,
+            self.stdio,
+            clock,
+            now,
+            self.deadline,
+            &mut self.queue,
+            cancel,
+        )
     }
 }
 
@@ -313,36 +392,102 @@ struct Fetch {
     running: Option<Box<dyn RunningCommand>>,
 }
 
-type McpOutcome = Result<(Arc<Value>, u64), McpFailure>;
+/// What one MCP fetch gave its waiters: the value and its fetch time, or why it gave none.
+pub type McpOutcome = Result<(Arc<Value>, u64), McpFailure>;
+
+/// Where a fetch leaves its outcome for its waiters, who look again on each change.
+struct McpSlot {
+    outcome: Mutex<SlotState>,
+    changed: ChangeSignal,
+}
+
+enum SlotState {
+    Pending,
+    Done(McpOutcome),
+    /// The fetch ended without an outcome for its waiters.
+    Closed,
+}
+
+impl McpSlot {
+    fn new() -> McpSlot {
+        McpSlot {
+            outcome: Mutex::new(SlotState::Pending),
+            changed: ChangeSignal::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SlotState> {
+        self.outcome.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, outcome: McpOutcome) {
+        *self.lock() = SlotState::Done(outcome);
+        self.changed.notify();
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        if matches!(*state, SlotState::Pending) {
+            *state = SlotState::Closed;
+            drop(state);
+            self.changed.notify();
+        }
+    }
+}
 
 struct McpFetch {
-    cancel: McpCancelSender,
-    waiters: HashMap<u64, Instant>,
-    result: watch::Sender<Option<McpOutcome>>,
+    cancel: Box<dyn McpCancelHandle>,
+    /// Each live waiter's deadline, on the caller's timeline.
+    waiters: HashMap<u64, Duration>,
+    slot: Arc<McpSlot>,
 }
 
 impl McpFetch {
-    fn last_deadline(&self) -> Option<Instant> {
+    fn last_deadline(&self) -> Option<Duration> {
         self.waiters.values().copied().max()
     }
 
-    fn has_waiter(&self) -> bool {
-        self.last_deadline()
-            .is_some_and(|deadline| Instant::now() < deadline)
+    fn has_waiter(&self, now: Duration) -> bool {
+        self.last_deadline().is_some_and(|deadline| now < deadline)
     }
 }
 
-struct McpWaiter {
-    shared: Arc<Shared>,
-    key: Key,
-    fetch: u64,
-    id: u64,
-    result: watch::Receiver<Option<McpOutcome>>,
+impl Drop for McpFetch {
+    fn drop(&mut self) {
+        self.slot.close();
+    }
 }
 
-impl Drop for McpWaiter {
-    fn drop(&mut self) {
-        self.shared.leave_mcp(&self.key, self.fetch, self.id);
+/// One caller waiting on a fetch's outcome. The caller must [`leave`](McpWaiter::leave) once
+/// it stops waiting, so a fetch nobody waits for is cancelled.
+pub struct McpWaiter {
+    shared: Arc<Shared>,
+    key: Arc<McpKey>,
+    fetch: u64,
+    id: u64,
+    slot: Arc<McpSlot>,
+}
+
+impl McpWaiter {
+    /// A listener for the fetch's outcome. Make it before reading [`McpWaiter::outcome`].
+    pub fn listen(&self) -> ChangeListener {
+        self.slot.changed.listen()
+    }
+
+    /// The fetch's outcome, once it has one: `None` while it runs, and
+    /// `Some(Err(McpFailure::Failed))` when it ended without one for its waiters.
+    pub fn outcome(&self) -> Option<Result<McpOutcome, McpFailure>> {
+        match &*self.slot.lock() {
+            SlotState::Pending => None,
+            SlotState::Done(outcome) => Some(Ok(outcome.clone())),
+            SlotState::Closed => Some(Err(McpFailure::Failed)),
+        }
+    }
+
+    /// Stops waiting at `now`. The fetch is bounded by its remaining waiters, or cancelled when
+    /// none is left.
+    pub fn leave(self, now: Duration) {
+        self.shared.leave_mcp(&self.key, self.fetch, self.id, now);
     }
 }
 
@@ -353,7 +498,7 @@ struct StdioSlot {
 
 enum StdioPhase {
     Idle,
-    Running { fetch: u64, deadline: Instant },
+    Running { fetch: u64, deadline: Duration },
     TimingOut,
     Retiring,
 }
@@ -364,35 +509,112 @@ struct StdioWait {
     timed_out: bool,
 }
 
-struct McpQueue<'a> {
-    shared: &'a Shared,
-    label: &'a str,
-    id: Option<u64>,
+/// One MCP call from its checks until it is answered or gives up: its key, its deadline and
+/// its place in its label's stdio queue. The sources adapter's async loop drives it
+/// (adapters/sources/mcp_broker.rs). Times are [`Duration`]s on the caller's monotonic
+/// timeline; core reads no clock but [`Monotonic`] for the cache, as for CLI calls.
+pub struct McpPending {
+    shared: Arc<Shared>,
+    approved: ApprovedMcp,
+    key: Arc<McpKey>,
+    stdio: bool,
+    deadline: Duration,
+    queue: Option<u64>,
 }
 
-impl Drop for McpQueue<'_> {
+impl Drop for McpPending {
     fn drop(&mut self) {
-        let Some(id) = self.id else { return };
+        let Some(id) = self.queue else { return };
+        let label = self.key.grant.tool().server();
         let mut state = self.shared.lock();
-        let pending = state.mcp_queues.get_mut(self.label).unwrap();
-        pending.remove(&id);
-        if pending.is_empty() {
-            state.mcp_queues.remove(self.label);
+        if let Some(pending) = state.mcp_queues.get_mut(label) {
+            pending.remove(&id);
+            if pending.is_empty() {
+                state.mcp_queues.remove(label);
+            }
         }
     }
 }
 
-enum McpAdmission {
-    Cached(Arc<str>, u64),
-    Waiting,
-    Joined(McpWaiter),
-    Start {
-        waiter: McpWaiter,
-        started: Instant,
-        cancel: McpCancel,
-        monitor: Option<McpDefinition>,
-        reservation: Option<McpStdioReservation>,
+/// What an admission decided.
+pub enum McpAdmission {
+    /// A fresh cached value, as compact JSON.
+    Cached {
+        compact: Arc<str>,
+        fetched_unix_ms: u64,
     },
+    /// No permit or stdio label is free yet: wait for a change and admit again.
+    Waiting,
+    /// The call joined a running fetch.
+    Joined(McpWaiter),
+    /// The call started a fetch: the caller executes it and waits on it.
+    Start(McpWaiter, McpStart),
+}
+
+/// A started fetch, for the caller to execute through the MCP runner and then
+/// [`finish`](McpStart::finish).
+pub struct McpStart {
+    shared: Arc<Shared>,
+    key: Arc<McpKey>,
+    fetch: u64,
+    reservation: Option<McpStdioReservation>,
+    monitor: Option<McpDefinition>,
+}
+
+impl McpStart {
+    /// A new stdio label's definition, which the caller retires once it is revoked.
+    pub fn take_monitor(&mut self) -> Option<McpDefinition> {
+        self.monitor.take()
+    }
+
+    /// The stdio reservation the execution runs under.
+    pub fn reservation_id(&self) -> Option<u64> {
+        self.reservation.as_ref().map(|reservation| reservation.id)
+    }
+
+    /// What the runner calls when it commits a stdio timeout.
+    pub fn timeout_notice(&self) -> McpTimeoutNotice {
+        McpTimeoutNotice {
+            shared: Arc::downgrade(&self.shared),
+            key: Arc::clone(&self.key),
+            fetch: self.fetch,
+        }
+    }
+
+    /// The runner returned `result` at `now`. The stdio reservation is released first.
+    pub fn finish(mut self, result: Result<McpResult, McpFailure>, now: Duration) {
+        let stdio = self.reservation.is_some();
+        drop(self.reservation.take());
+        self.shared
+            .finish_mcp(self.fetch, &self.key, result, stdio, now);
+    }
+}
+
+/// A runner's notice that a stdio execution timed out, before it starts reaping.
+pub struct McpTimeoutNotice {
+    shared: Weak<Shared>,
+    key: Arc<McpKey>,
+    fetch: u64,
+}
+
+impl McpTimeoutNotice {
+    pub fn notify(&self, now: Duration) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.timeout_mcp(self.fetch, &self.key, &mut shared.lock(), now);
+        }
+    }
+}
+
+/// Where retiring a revoked stdio definition stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpRetire {
+    /// The label no longer holds this definition: nothing to retire.
+    Gone,
+    /// An execution still holds the label: wait for a change and look again.
+    Busy,
+    /// The label is now retiring: retire it through the runner, then
+    /// [`SourceBroker::mcp_retired`].
+    Ready,
 }
 
 #[derive(Default)]
@@ -536,9 +758,8 @@ struct Shared {
     limits: SourceLimits,
     state: Mutex<State>,
     changed: Condvar,
-    mcp_changed: watch::Sender<()>,
-    #[cfg(feature = "test-support")]
-    mcp_waits: watch::Sender<u64>,
+    /// Wakes MCP calls waiting on admission, and retirements waiting on an idle label.
+    mcp_changed: ChangeSignal,
 }
 
 fn refused(label: &str, code: CliErrorCode, text: &str) -> CliAnswer {
@@ -639,7 +860,7 @@ impl Shared {
 
     fn release_permit(&self, state: &mut State) {
         state.free_permits += 1;
-        self.mcp_changed.send_replace(());
+        self.mcp_changed.notify();
         self.changed.notify_all();
     }
 
@@ -978,165 +1199,59 @@ impl Shared {
         self.changed.notify_all();
     }
 
-    async fn run_mcp(self: &Arc<Self>, call: McpCall) -> Result<McpAnswer, McpFailure> {
+    /// Checks an MCP call that arrived at `now` and fixes its deadline: the server's timeout
+    /// and kill grace from when the call entered the host, and no later than the loader's run
+    /// less the margin.
+    fn pending_mcp(
+        self: &Arc<Self>,
+        call: &McpCall,
+        now: Duration,
+    ) -> Result<McpPending, McpFailure> {
         let grant = call.approved.grant().clone();
         if self.parts.settings.mcp_grant(grant.tool()).as_ref() != Some(&grant) {
             return Err(McpFailure::NotApproved);
         }
         let timeout = Duration::from_millis(grant.server().timeout_ms);
-        let deadline = (call.entered_at + timeout + Duration::from_millis(CLI_KILL_GRACE_MS)).min(
-            call.loader_deadline
-                .checked_sub(Duration::from_millis(RUN_MARGIN_MS))
-                .unwrap_or(call.entered_at),
-        );
-        let key = Key::Mcp(Arc::new(McpKey {
-            space: call.space,
-            grant: grant.clone(),
-            arguments: call.arguments.compact().to_owned(),
-        }));
+        let entered = now.saturating_sub(Duration::from_millis(call.spent_ms));
+        let loader_deadline = now.saturating_add(Duration::from_millis(call.loader_left_ms));
+        let deadline = entered
+            .saturating_add(timeout)
+            .saturating_add(Duration::from_millis(CLI_KILL_GRACE_MS))
+            .min(
+                loader_deadline
+                    .checked_sub(Duration::from_millis(RUN_MARGIN_MS))
+                    .unwrap_or(entered),
+            );
         let stdio = call.approved.transport() == McpTransport::Stdio;
-        // Subscribe before checking readiness. A release between checking and polling the
-        // wait must be visible both to a queued stdio call and to an HTTP call.
-        let mut changed = self.mcp_changed.subscribe();
-        let mut stdio_changed = if stdio {
-            self.parts.mcp_runner.stdio_readiness()
-        } else {
-            None
-        };
-        let mut queue = McpQueue {
-            shared: self,
-            label: grant.tool().server(),
-            id: None,
-        };
-        let (mut waiter, outcome) = loop {
-            if !grant.is_current() {
-                return Err(McpFailure::NotApproved);
-            }
-            if let Err(error) = self.parts.mcp_runner.eligible(&call.approved) {
-                return Err(grant
-                    .try_admit_start(|| error)
-                    .unwrap_or(McpFailure::NotApproved));
-            }
-            let snapshot = self.parts.settings.current();
-            let admission = {
-                let mut state = self.lock();
-                state.observe(snapshot);
-                let now = self.parts.clock.now();
-                state.forget_backoff(now);
-                self.admit_mcp(&mut state, &key, stdio, now, deadline, &mut queue)?
-            };
-            match admission {
-                McpAdmission::Cached(compact, fetched_unix_ms) => {
-                    let value = serde_json::from_str(&compact).map_err(|_| McpFailure::Failed)?;
-                    return grant
-                        .try_admit_start(|| McpAnswer {
-                            value: Arc::new(value),
-                            fetched_unix_ms,
-                            outcome: TraceOutcome::Cached,
-                        })
-                        .ok_or(McpFailure::NotApproved);
-                }
-                McpAdmission::Joined(waiter) => break (waiter, TraceOutcome::Shared),
-                McpAdmission::Start {
-                    waiter,
-                    started,
-                    cancel,
-                    monitor,
-                    reservation,
-                } => {
-                    if let Some(definition) = monitor {
-                        tokio::spawn(Self::retire_invalid_definition(
-                            Arc::downgrade(self),
-                            definition,
-                        ));
-                    }
-                    let shared = Arc::clone(self);
-                    let id = waiter.fetch;
-                    let fetch_key = key.clone();
-                    let stdio = reservation.as_ref().map(|reservation| {
-                        let shared = Arc::downgrade(self);
-                        let key = key.clone();
-                        McpStdioExecution {
-                            reservation: reservation.id,
-                            on_timeout: Box::new(move || {
-                                if let Some(shared) = shared.upgrade() {
-                                    shared.timeout_mcp(id, &key, &mut shared.lock());
-                                }
-                            }),
-                        }
-                    });
-                    let execution = McpExecution {
-                        approved: call.approved,
-                        arguments: call.arguments,
-                        entered_at: started,
-                        deadline: started + timeout,
-                        cancel,
-                        stdio,
-                    };
-                    tokio::spawn(async move {
-                        shared
-                            .execute_mcp(id, fetch_key, execution, reservation)
-                            .await;
-                    });
-                    break (waiter, TraceOutcome::Ok);
-                }
-                McpAdmission::Waiting => {
-                    #[cfg(feature = "test-support")]
-                    self.mcp_waits.send_modify(|n| *n += 1);
-                    tokio::select! {
-                        biased;
-                        _ = grant.revoked() => return Err(McpFailure::NotApproved),
-                        _ = tokio::time::sleep_until(deadline.into()) => return Err(McpFailure::Timeout),
-                        _ = changed.changed() => {}
-                        _ = async {
-                            match &mut stdio_changed {
-                                Some(changed) => { let _ = changed.changed().await; }
-                                None => std::future::pending().await,
-                            }
-                        } => {}
-                    }
-                }
-            }
-        };
-        drop(queue);
-        #[cfg(feature = "test-support")]
-        self.mcp_waits.send_modify(|n| *n += 1);
-        let fetched = tokio::select! {
-            biased;
-            _ = grant.revoked() => return Err(McpFailure::NotApproved),
-            _ = tokio::time::sleep_until(deadline.into()) => return Err(McpFailure::Timeout),
-            result = waiter.result.wait_for(Option::is_some) => {
-                result.ok().and_then(|result| result.clone()).ok_or(McpFailure::Failed)?
-            }
-        };
-        grant
-            .try_admit_start(|| {
-                if Instant::now() >= deadline {
-                    return Err(McpFailure::Timeout);
-                }
-                let (value, fetched_unix_ms) = fetched?;
-                Ok(McpAnswer {
-                    value,
-                    fetched_unix_ms,
-                    outcome,
-                })
-            })
-            .ok_or(McpFailure::NotApproved)?
+        Ok(McpPending {
+            shared: Arc::clone(self),
+            approved: call.approved.clone(),
+            key: Arc::new(McpKey {
+                space: call.space.clone(),
+                grant,
+                arguments: call.arguments.compact().to_owned(),
+            }),
+            stdio,
+            deadline,
+            queue: None,
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit_mcp(
         self: &Arc<Self>,
         state: &mut State,
-        key: &Key,
+        mcp: &Arc<McpKey>,
         stdio: bool,
-        now: Millis,
-        deadline: Instant,
-        queue: &mut McpQueue<'_>,
+        clock: Millis,
+        now: Duration,
+        deadline: Duration,
+        queue: &mut Option<u64>,
+        cancel: Box<dyn McpCancelHandle>,
     ) -> Result<McpAdmission, McpFailure> {
-        let Key::Mcp(mcp) = key else { unreachable!() };
         if let Some(answer) = mcp
             .grant
-            .try_admit_start(|| self.reuse_mcp(state, key, now, deadline, queue))
+            .try_admit_start(|| self.reuse_mcp(state, mcp, clock, now, deadline, *queue))
             .ok_or(McpFailure::NotApproved)??
         {
             return Ok(answer);
@@ -1163,15 +1278,13 @@ impl Shared {
                 reservation.is_some()
             });
         if !admitted {
-            if stdio && queue.id.is_none() {
+            if stdio && queue.is_none() {
                 let bound = state
                     .stdio
                     .get(label)
                     .filter(|slot| slot.definition.same_lifetime(definition))
                     .and_then(|slot| match slot.phase {
-                        StdioPhase::Running { fetch, deadline } if Instant::now() < deadline => {
-                            Some(fetch)
-                        }
+                        StdioPhase::Running { fetch, deadline } if now < deadline => Some(fetch),
                         _ => None,
                     });
                 let id = state.next_waiter;
@@ -1188,18 +1301,21 @@ impl Shared {
                             timed_out: false,
                         },
                     );
-                queue.id = Some(id);
+                *queue = Some(id);
             }
             return Ok(McpAdmission::Waiting);
         }
         mcp.grant
             .try_admit_start(|| {
-                state.free_permits -= 1;
-                let started = Instant::now();
+                let started = now;
                 if started >= deadline {
-                    state.free_permits += 1;
                     return Err(McpFailure::Timeout);
                 }
+                // A fresh fetch's cancellation is open, so its first waiter's bound holds.
+                if !cancel.set_deadline(deadline.saturating_sub(started)) {
+                    return Err(McpFailure::Timeout);
+                }
+                state.free_permits -= 1;
                 let id = state.next_fetch;
                 state.next_fetch += 1;
                 if stdio {
@@ -1220,29 +1336,41 @@ impl Shared {
                                 definition: definition.clone(),
                                 phase: StdioPhase::Running {
                                     fetch: id,
-                                    deadline: started
-                                        + Duration::from_millis(mcp.grant.server().timeout_ms),
+                                    deadline: started.saturating_add(Duration::from_millis(
+                                        mcp.grant.server().timeout_ms,
+                                    )),
                                 },
                             },
                         )
                         .is_none();
-                let (cancel, cancelled) = McpCancel::channel();
+                let waiter = state.next_waiter;
+                state.next_waiter += 1;
+                let slot = Arc::new(McpSlot::new());
                 state.mcp_fetches.insert(
                     id,
                     McpFetch {
                         cancel,
-                        waiters: HashMap::new(),
-                        result: watch::Sender::new(None),
+                        waiters: HashMap::from([(waiter, deadline)]),
+                        slot: Arc::clone(&slot),
                     },
                 );
-                state.dedup.insert(key.clone(), id);
-                Ok(McpAdmission::Start {
-                    waiter: self.join_mcp(state, key, id, deadline).unwrap(),
-                    started,
-                    cancel: cancelled,
-                    monitor: new_slot.then(|| definition.clone()),
-                    reservation: reservation.take(),
-                })
+                state.dedup.insert(Key::Mcp(Arc::clone(mcp)), id);
+                Ok(McpAdmission::Start(
+                    McpWaiter {
+                        shared: Arc::clone(self),
+                        key: Arc::clone(mcp),
+                        fetch: id,
+                        id: waiter,
+                        slot,
+                    },
+                    McpStart {
+                        shared: Arc::clone(self),
+                        key: Arc::clone(mcp),
+                        fetch: id,
+                        reservation: reservation.take(),
+                        monitor: new_slot.then(|| definition.clone()),
+                    },
+                ))
             })
             .ok_or(McpFailure::NotApproved)?
     }
@@ -1250,53 +1378,60 @@ impl Shared {
     fn reuse_mcp(
         self: &Arc<Self>,
         state: &mut State,
-        key: &Key,
-        now: Millis,
-        deadline: Instant,
-        queue: &McpQueue<'_>,
+        mcp: &Arc<McpKey>,
+        clock: Millis,
+        now: Duration,
+        deadline: Duration,
+        queue: Option<u64>,
     ) -> Result<Option<McpAdmission>, McpFailure> {
-        if queue
-            .id
-            .is_some_and(|id| state.mcp_queues[queue.label][&id].timed_out)
-        {
+        let label = mcp.grant.tool().server();
+        if queue.is_some_and(|id| {
+            state
+                .mcp_queues
+                .get(label)
+                .and_then(|pending| pending.get(&id))
+                .is_some_and(|waiter| waiter.timed_out)
+        }) {
             return Err(McpFailure::Timeout);
         }
+        let key = Key::Mcp(Arc::clone(mcp));
         if let Some(Cached {
             value: CacheValue::Mcp(value),
             fetched_unix_ms,
             ..
         }) = state
             .cache
-            .get(key)
-            .filter(|cached| cached.fresh_until > now)
+            .get(&key)
+            .filter(|cached| cached.fresh_until > clock)
         {
-            return Ok(Some(McpAdmission::Cached(
-                Arc::clone(value),
-                *fetched_unix_ms,
-            )));
+            return Ok(Some(McpAdmission::Cached {
+                compact: Arc::clone(value),
+                fetched_unix_ms: *fetched_unix_ms,
+            }));
         }
-        let at = Instant::now();
-        if at >= deadline {
+        if now >= deadline {
             return Err(McpFailure::Timeout);
         }
         if state
             .backoff
-            .get(key)
-            .is_some_and(|backoff| backoff.retry_at > now)
+            .get(&key)
+            .is_some_and(|backoff| backoff.retry_at > clock)
         {
             return Err(McpFailure::RateLimited);
         }
-        if let Some(id) = state.dedup.get(key).copied() {
-            if state.stdio.get(queue.label).is_some_and(|slot| {
-                matches!(slot.phase, StdioPhase::Running { fetch, deadline } if fetch == id && at >= deadline)
+        if let Some(id) = state.dedup.get(&key).copied() {
+            if state.stdio.get(label).is_some_and(|slot| {
+                matches!(slot.phase, StdioPhase::Running { fetch, deadline } if fetch == id && now >= deadline)
             }) {
                 return Ok(None);
             }
-            if let Some(waiter) = self.join_mcp(state, key, id, deadline) {
+            if let Some(waiter) = self.join_mcp(state, mcp, id, deadline, now) {
                 return Ok(Some(McpAdmission::Joined(waiter)));
             }
-            state.mcp_fetches[&id].cancel.cancel();
-            state.dedup.remove(key);
+            if let Some(fetch) = state.mcp_fetches.get(&id) {
+                fetch.cancel.cancel();
+            }
+            state.dedup.remove(&key);
         }
         Ok(None)
     }
@@ -1304,71 +1439,50 @@ impl Shared {
     fn join_mcp(
         self: &Arc<Self>,
         state: &mut State,
-        key: &Key,
+        mcp: &Arc<McpKey>,
         id: u64,
-        deadline: Instant,
+        deadline: Duration,
+        now: Duration,
     ) -> Option<McpWaiter> {
         let waiter = state.next_waiter;
         state.next_waiter += 1;
-        let fetch = state.mcp_fetches.get_mut(&id).unwrap();
-        if !fetch.cancel.set_deadline(
-            fetch
-                .last_deadline()
-                .map_or(deadline, |last| last.max(deadline)),
-        ) {
+        let fetch = state.mcp_fetches.get_mut(&id)?;
+        let bound = fetch
+            .last_deadline()
+            .map_or(deadline, |last| last.max(deadline));
+        if !fetch.cancel.set_deadline(bound.saturating_sub(now)) {
             return None;
         }
         fetch.waiters.insert(waiter, deadline);
         Some(McpWaiter {
             shared: Arc::clone(self),
-            key: key.clone(),
+            key: Arc::clone(mcp),
             fetch: id,
             id: waiter,
-            result: fetch.result.subscribe(),
+            slot: Arc::clone(&fetch.slot),
         })
     }
 
-    fn leave_mcp(&self, key: &Key, id: u64, waiter: u64) {
+    fn leave_mcp(&self, mcp: &Arc<McpKey>, id: u64, waiter: u64, now: Duration) {
         let mut state = self.lock();
         if let Some(fetch) = state.mcp_fetches.get_mut(&id) {
             fetch.waiters.remove(&waiter);
             if !fetch
                 .last_deadline()
-                .is_some_and(|deadline| fetch.cancel.set_deadline(deadline))
+                .is_some_and(|deadline| fetch.cancel.set_deadline(deadline.saturating_sub(now)))
             {
                 fetch.cancel.cancel();
-                if state.dedup.get(key) == Some(&id) {
-                    state.dedup.remove(key);
+                let key = Key::Mcp(Arc::clone(mcp));
+                if state.dedup.get(&key) == Some(&id) {
+                    state.dedup.remove(&key);
                 }
             }
         }
     }
 
-    async fn execute_mcp(
-        &self,
-        id: u64,
-        key: Key,
-        execution: McpExecution,
-        reservation: Option<McpStdioReservation>,
-    ) {
-        let result = if !execution.approved.grant().is_current() {
-            Err(McpFailure::NotApproved)
-        } else if execution.stdio.is_none() && execution.cancel.is_cancelled() {
-            Err(McpFailure::Cancelled)
-        } else {
-            // Never race this future against caller cancellation. The runner receives the
-            // signal, but only its return says the worker/group has joined.
-            self.parts.mcp_runner.execute(execution).await
-        };
-        let stdio = reservation.is_some();
-        drop(reservation);
-        self.finish_mcp(id, key, result, stdio);
-    }
-
     /// The runner commits this notice before starting reap. Only callers bound
     /// to this execution see its timeout; the label and permit remain occupied.
-    fn timeout_mcp(&self, id: u64, key: &Key, state: &mut State) {
-        let Key::Mcp(mcp) = key else { unreachable!() };
+    fn timeout_mcp(&self, id: u64, mcp: &Arc<McpKey>, state: &mut State, now: Duration) {
         let label = mcp.grant.tool().server();
         let Some(slot) = state.stdio.get_mut(label) else {
             return;
@@ -1385,33 +1499,42 @@ impl Shared {
                 waiter.timed_out = true;
             }
         }
-        if state.dedup.get(key) == Some(&id) {
-            state.dedup.remove(key);
-            let fetch = &state.mcp_fetches[&id];
-            let count = mcp.grant.try_admit_start(|| {
-                let live = fetch.has_waiter();
-                fetch.result.send_replace(Some(Err(McpFailure::Timeout)));
-                live
+        let key = Key::Mcp(Arc::clone(mcp));
+        if state.dedup.get(&key) == Some(&id) {
+            state.dedup.remove(&key);
+            let count = state.mcp_fetches.get(&id).and_then(|fetch| {
+                mcp.grant.try_admit_start(|| {
+                    let live = fetch.has_waiter(now);
+                    fetch.slot.set(Err(McpFailure::Timeout));
+                    live
+                })
             });
             if count == Some(true) {
-                let now = self.parts.clock.now();
-                state.forget_backoff(now);
-                state.fail(key, now, self.limits.backoff_keys);
+                let clock = self.parts.clock.now();
+                state.forget_backoff(clock);
+                state.fail(&key, clock, self.limits.backoff_keys);
             }
         }
-        self.mcp_changed.send_replace(());
+        self.mcp_changed.notify();
     }
 
-    fn finish_mcp(&self, id: u64, key: Key, result: Result<McpResult, McpFailure>, stdio: bool) {
-        let Key::Mcp(mcp) = &key else { unreachable!() };
+    fn finish_mcp(
+        &self,
+        id: u64,
+        mcp: &Arc<McpKey>,
+        result: Result<McpResult, McpFailure>,
+        stdio: bool,
+        now: Duration,
+    ) {
         let grant = &mcp.grant;
-        let now = self.parts.clock.now();
+        let key = Key::Mcp(Arc::clone(mcp));
+        let clock = self.parts.clock.now();
         let fetched_unix_ms = self.parts.wall.now_unix_ms();
         let mut state = self.lock();
         if stdio && matches!(&result, Err(McpFailure::Timeout)) {
-            self.timeout_mcp(id, &key, &mut state);
+            self.timeout_mcp(id, mcp, &mut state, now);
         }
-        let fetch = state.mcp_fetches.remove(&id).unwrap();
+        let fetch = state.mcp_fetches.remove(&id);
         let current = state.dedup.get(&key) == Some(&id);
         if current {
             state.dedup.remove(&key);
@@ -1420,7 +1543,10 @@ impl Shared {
         let mut backoff = false;
         let mut success = false;
         let _ = grant.try_admit_start(|| {
-            if !current || !fetch.has_waiter() {
+            let Some(fetch) = &fetch else {
+                return;
+            };
+            if !current || !fetch.has_waiter(now) {
                 return;
             }
             let outcome = result.map(|result| {
@@ -1433,8 +1559,8 @@ impl Shared {
                             + key.owned_bytes()
                             + SOURCE_CACHE_ENTRY_OVERHEAD_BYTES,
                         value: CacheValue::Mcp(result.compact),
-                        fresh_until: now.saturating_add(Millis(ttl_ms)),
-                        fetched_at: now,
+                        fresh_until: clock.saturating_add(Millis(ttl_ms)),
+                        fetched_at: clock,
                         fetch_id: id,
                         fetched_unix_ms,
                     });
@@ -1442,59 +1568,50 @@ impl Shared {
                 (value, fetched_unix_ms)
             });
             backoff = matches!(outcome, Err(McpFailure::Failed | McpFailure::Timeout));
-            fetch.result.send_replace(Some(outcome));
+            fetch.slot.set(outcome);
         });
         // Commit was fenced above. Keep the potentially expensive eviction pass outside the
         // publication gate; lookups still need the broker lock and this exact live grant.
         if success {
             state.backoff.remove(&key);
             if let Some(cache) = cache {
-                state.insert_cache(key.clone(), cache, now, &self.limits);
+                state.insert_cache(key, cache, clock, &self.limits);
             }
         } else if backoff {
-            state.forget_backoff(now);
-            state.fail(&key, now, self.limits.backoff_keys);
+            state.forget_backoff(clock);
+            state.fail(&key, clock, self.limits.backoff_keys);
         }
         if stdio {
-            let label = grant.tool().server();
-            state.stdio.get_mut(label).unwrap().phase = StdioPhase::Idle;
+            if let Some(slot) = state.stdio.get_mut(grant.tool().server()) {
+                slot.phase = StdioPhase::Idle;
+            }
         }
         self.release_permit(&mut state);
+        drop(fetch);
     }
 
-    async fn retire_invalid_definition(shared: Weak<Self>, definition: McpDefinition) {
-        definition.revoked().await;
-        let Some(shared) = shared.upgrade() else {
-            return;
+    /// Marks `definition`'s idle stdio label as retiring, or says why it can't yet.
+    fn retire_step(&self, definition: &McpDefinition) -> McpRetire {
+        let mut state = self.lock();
+        let Some(slot) = state.stdio.get_mut(&definition.server().label) else {
+            return McpRetire::Gone;
         };
-        let label = &definition.server().label;
-        let mut changed = shared.mcp_changed.subscribe();
-        loop {
-            {
-                let mut state = shared.lock();
-                let Some(slot) = state.stdio.get_mut(label) else {
-                    return;
-                };
-                if !slot.definition.same_lifetime(&definition) {
-                    return;
-                }
-                if matches!(slot.phase, StdioPhase::Idle) {
-                    // No replacement, including a same-hash reapproval, can acquire this
-                    // label until retire returns. Idle retirement takes no source permit.
-                    slot.phase = StdioPhase::Retiring;
-                    break;
-                }
-            }
-            let _ = changed.changed().await;
+        if !slot.definition.same_lifetime(definition) {
+            return McpRetire::Gone;
         }
-        shared
-            .parts
-            .mcp_runner
-            .retire(label, &definition.server().definition_hash)
-            .await;
-        let mut state = shared.lock();
+        if matches!(slot.phase, StdioPhase::Idle) {
+            // No replacement, including a same-hash reapproval, can acquire this
+            // label until retire returns. Idle retirement takes no source permit.
+            slot.phase = StdioPhase::Retiring;
+            return McpRetire::Ready;
+        }
+        McpRetire::Busy
+    }
+
+    fn retired(&self, label: &str) {
+        let mut state = self.lock();
         state.stdio.remove(label);
-        shared.mcp_changed.send_replace(());
+        self.mcp_changed.notify();
     }
 
     fn list(&self) -> SourceCatalog {

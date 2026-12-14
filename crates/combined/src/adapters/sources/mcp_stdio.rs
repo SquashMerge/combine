@@ -19,11 +19,12 @@ use tokio::io::AsyncWrite;
 use tokio::net::unix::pipe::{Receiver, Sender};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::mcp_cancel::{McpCancel, McpCancelSender};
 use super::mcp_runner::{project, Call, MESSAGE_MAX};
 use super::{CLI_LANG, CLI_PATH};
 use crate::model::McpLaunch;
 use crate::ports::{
-    McpCancel, McpCancelSender, McpFailure, McpGrant, McpProcessLaunch, McpProcessSpawner,
+    ChangeListener, ChangeSignal, McpFailure, McpGrant, McpProcessLaunch, McpProcessSpawner,
     McpResult, McpStdioReservation,
 };
 
@@ -138,7 +139,7 @@ impl SlotBook {
 
 pub(super) struct Sessions {
     slots: Mutex<SlotBook>,
-    changed: watch::Sender<()>,
+    changed: ChangeSignal,
     home: Option<PathBuf>,
     spawner: Arc<dyn McpProcessSpawner>,
     #[cfg(feature = "test-support")]
@@ -151,7 +152,7 @@ impl Sessions {
     pub fn new(home: Option<PathBuf>, spawner: Arc<dyn McpProcessSpawner>) -> Self {
         Self {
             slots: Mutex::new(SlotBook::default()),
-            changed: watch::Sender::new(()),
+            changed: ChangeSignal::new(),
             home,
             spawner,
             #[cfg(feature = "test-support")]
@@ -161,8 +162,8 @@ impl Sessions {
         }
     }
 
-    pub fn readiness(&self) -> watch::Receiver<()> {
-        self.changed.subscribe()
+    pub fn readiness(&self) -> ChangeListener {
+        self.changed.listen()
     }
 
     pub fn reserve(self: &Arc<Self>, label: &str, hash: &str) -> Option<McpStdioReservation> {
@@ -186,7 +187,7 @@ impl Sessions {
         let label = label.to_owned();
         Some(McpStdioReservation::new(id, move || {
             sessions.slots.lock().unwrap().reserved.remove(&label);
-            sessions.changed.send_replace(());
+            sessions.changed.notify();
         }))
     }
 
@@ -488,7 +489,7 @@ impl Sessions {
         // Free capacity only after reap. Keep the retire sender alive while
         // forwarding unsent work: removing the slot isn't an explicit retire.
         let _slot = self.slots.lock().unwrap().sessions.remove(&label);
-        self.changed.send_replace(());
+        self.changed.notify();
         let reason = match terminal {
             Some((reply, reason)) => {
                 let _ = reply.send(Outcome::Done(Err(reason)));
@@ -530,7 +531,7 @@ impl Sessions {
             return true;
         }
         slot.phase = SlotPhase::Idle;
-        self.changed.send_replace(());
+        self.changed.notify();
         false
     }
 
@@ -608,9 +609,9 @@ impl WriteGrant {
     fn new(call: &Call, retiring: &McpCancel) -> Self {
         Self {
             grant: call.execution.approved.grant().clone(),
-            deadline: call.execution.deadline,
+            deadline: call.deadline,
             cancel: [
-                call.execution.cancel.clone(),
+                call.cancel.clone(),
                 call.abandoned.clone(),
                 call.stop.clone(),
                 retiring.clone(),

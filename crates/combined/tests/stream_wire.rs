@@ -23,6 +23,7 @@ use combine_protocol::{
     GetPanelResult, PanelResult, PanelResultAppend, RequestId, UnwatchLayout,
 };
 use combined::adapters::loader::{EngineShape, QuickJsLoaderEngine};
+use combined::adapters::sources::McpBroker;
 use combined::core::{SchedulerSettings, StreamLimits};
 use combined::model::{parse_host_settings, Scope, SpaceId};
 use combined::ports::{
@@ -422,12 +423,13 @@ fn production_on_lines_denies_mcp_before_transport() {
         .enable_all()
         .build()
         .unwrap();
+    let mcp = Arc::new(McpBroker::new(&sources));
     let engine = |shape| {
         QuickJsLoaderEngine::start_with_mcp(
             shape,
             wall.clone(),
             sources.clone(),
-            sources.clone(),
+            mcp.clone(),
             runtime.handle().clone(),
         )
     };

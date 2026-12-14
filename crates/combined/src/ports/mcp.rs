@@ -2,15 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::os::fd::OwnedFd;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tokio::sync::watch;
 
-use super::McpGrant;
+use super::{ChangeListener, McpGrant};
 use crate::model::{valid_mcp_tool, McpServer, McpTransport, SpaceId};
 use crate::ports::TraceOutcome;
 
@@ -197,9 +198,12 @@ pub struct McpCall {
     pub space: SpaceId,
     pub approved: ApprovedMcp,
     pub arguments: McpArguments,
-    /// The host entry time, before authorization and argument checks.
-    pub entered_at: Instant,
-    pub loader_deadline: Instant,
+    /// How long ago, in milliseconds, the call entered the host: its authorization and argument
+    /// checks count against its timeout.
+    pub spent_ms: u64,
+    /// How long, in milliseconds, the loader's run has left. The broker stops waiting
+    /// [`RUN_MARGIN_MS`](super::RUN_MARGIN_MS) before it.
+    pub loader_left_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -217,118 +221,37 @@ pub trait McpSources: Send + Sync {
     async fn call(&self, call: McpCall) -> Result<McpAnswer, McpFailure>;
 }
 
-/// A sticky, async cancellation signal. Dropping all senders also cancels.
-#[derive(Clone)]
-pub struct McpCancel(watch::Receiver<CancelState>);
+/// The broker's side of one execution's cancellation. The sources adapter implements it; core
+/// holds it while the fetch is live, and dropping it cancels the execution.
+pub trait McpCancelHandle: Send + Sync {
+    /// Cancels the execution now. Sticky.
+    fn cancel(&self);
 
-#[derive(Clone)]
-pub struct McpCancelSender(watch::Sender<CancelState>);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CancelState {
-    Open,
-    Until(Instant),
-    Cancelled(Instant),
+    /// Bounds the execution to `left` from now: its last live waiter's deadline. False, and no
+    /// change, when it is already cancelled or its bound has passed, so a caller that reaches
+    /// an elapsed fetch can't revive it.
+    fn set_deadline(&self, left: Duration) -> bool;
 }
 
-impl CancelState {
-    fn elapsed(self) -> bool {
-        match self {
-            Self::Open => false,
-            Self::Until(deadline) => Instant::now() >= deadline,
-            Self::Cancelled(_) => true,
-        }
-    }
-}
+/// The runner's side of one execution's cancellation: sticky once cancelled or bounded and
+/// past its bound.
+pub trait McpCancelSignal: Send + Sync {
+    fn is_cancelled(&self) -> bool;
 
-impl McpCancelSender {
-    pub fn cancel(&self) {
-        self.0.send_if_modified(|state| {
-            let now = Instant::now();
-            let at = match *state {
-                CancelState::Cancelled(_) => return false,
-                CancelState::Open => now,
-                CancelState::Until(deadline) => deadline.min(now),
-            };
-            *state = CancelState::Cancelled(at);
-            true
-        });
-    }
+    /// Whether it was cancelled, or bounded, no later than `overdue` ago.
+    fn cancelled_by(&self, overdue: Duration) -> bool;
 
-    /// Bound a fetch by its last live waiter's deadline. An elapsed fetch cannot
-    /// be revived by a caller that reaches it before the owner polls cancellation.
-    pub(crate) fn set_deadline(&self, deadline: Instant) -> bool {
-        let mut accepted = false;
-        self.0.send_if_modified(|state| {
-            if state.elapsed() {
-                return false;
-            }
-            accepted = true;
-            let next = CancelState::Until(deadline);
-            if *state == next {
-                return false;
-            }
-            *state = next;
-            true
-        });
-        accepted
-    }
-}
-
-impl McpCancel {
-    pub fn channel() -> (McpCancelSender, Self) {
-        let (sender, receiver) = watch::channel(CancelState::Open);
-        (McpCancelSender(sender), Self(receiver))
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.0.borrow().elapsed() || self.0.has_changed().is_err()
-    }
-
-    pub(crate) fn cancelled_by(&self, deadline: Instant) -> bool {
-        match *self.0.borrow() {
-            CancelState::Until(at) | CancelState::Cancelled(at) => at <= deadline,
-            CancelState::Open => false,
-        }
-    }
-
-    pub async fn cancelled(&self) {
-        let mut rx = self.0.clone();
-        loop {
-            let state = *rx.borrow_and_update();
-            match state {
-                CancelState::Cancelled(_) => return,
-                CancelState::Open => {
-                    if rx.changed().await.is_err() {
-                        return;
-                    }
-                }
-                CancelState::Until(deadline) => {
-                    tokio::select! {
-                        biased;
-                        result = rx.changed() => {
-                            if result.is_err() {
-                                return;
-                            }
-                        }
-                        _ = tokio::time::sleep_until(deadline.into()) => {
-                            if rx.borrow().elapsed() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    /// Resolves once it is cancelled, or its bound passes.
+    fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 pub struct McpExecution {
     pub approved: ApprovedMcp,
     pub arguments: McpArguments,
-    pub entered_at: Instant,
-    pub deadline: Instant,
-    pub cancel: McpCancel,
+    /// How long the execution may take, in milliseconds, counted from when the runner receives
+    /// it, as [`CliCommand`](super::CliCommand) counts its `timeout_ms`.
+    pub timeout_ms: u64,
+    pub cancel: Arc<dyn McpCancelSignal>,
     /// Present for a broker execution that owns both a source permit and a stdio reservation.
     pub stdio: Option<McpStdioExecution>,
 }
@@ -368,7 +291,7 @@ pub trait McpRunner: Send + Sync {
 
     /// Subscribe before trying to reserve a stdio label. Runners without their
     /// own session slots use the broker's label accounting alone.
-    fn stdio_readiness(&self) -> Option<watch::Receiver<()>> {
+    fn stdio_readiness(&self) -> Option<ChangeListener> {
         None
     }
 

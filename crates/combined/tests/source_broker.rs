@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use combined::adapters::fs::settings::FsSettingsWatch;
-use combined::adapters::sources::{HttpsFixture, ManagedMcpRunner};
+use combined::adapters::sources::{HttpsFixture, ManagedMcpRunner, McpBroker};
 use combined::core::{
     SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
     SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES, SOURCE_CACHE_MAX_BYTES,
@@ -53,6 +53,7 @@ impl ProjectDirs for Dirs {
 
 struct Rig {
     broker: SourceBroker,
+    mcp: McpBroker,
     runner: Arc<FakeSourceRunner>,
     clock: Arc<FakeMonotonic>,
     wall: Arc<FakeWallClock>,
@@ -125,6 +126,7 @@ fn rig_built(
         SourceBroker::with_limits(parts, limits)
     };
     Rig {
+        mcp: McpBroker::new(&broker),
         broker,
         runner,
         clock,
@@ -1520,7 +1522,7 @@ struct StartedMcp {
     tool: String,
     arguments: String,
     entered_at: Instant,
-    deadline: Instant,
+    timeout_ms: u64,
     reply: oneshot::Sender<Result<McpResult, McpFailure>>,
     closing: oneshot::Receiver<Option<McpFailure>>,
     joined: oneshot::Sender<()>,
@@ -1562,6 +1564,9 @@ impl McpRunner for HeldMcp {
     }
 
     async fn execute(&self, execution: McpExecution) -> Result<McpResult, McpFailure> {
+        // A runner counts the execution's time from when it receives it.
+        let entered_at = Instant::now();
+        let deadline = entered_at + Duration::from_millis(execution.timeout_ms);
         let grant = execution.approved.grant();
         self.eligible(&execution.approved)?;
         let (reply, response) = oneshot::channel();
@@ -1574,8 +1579,8 @@ impl McpRunner for HeldMcp {
                     .send(StartedMcp {
                         tool: grant.tool().tool().to_owned(),
                         arguments: execution.arguments.compact().to_owned(),
-                        entered_at: execution.entered_at,
-                        deadline: execution.deadline,
+                        entered_at,
+                        timeout_ms: execution.timeout_ms,
                         reply,
                         closing,
                         joined,
@@ -1587,7 +1592,7 @@ impl McpRunner for HeldMcp {
             biased;
             _ = grant.revoked() => Err(McpFailure::NotApproved),
             _ = execution.cancel.cancelled() => Err(McpFailure::Cancelled),
-            _ = tokio::time::sleep_until(execution.deadline.into()) => Err(McpFailure::Timeout),
+            _ = tokio::time::sleep_until(deadline.into()) => Err(McpFailure::Timeout),
             result = response => result.unwrap_or(Err(McpFailure::Cancelled)),
         };
         let _ = ending.send(result.as_ref().err().copied());
@@ -1682,6 +1687,7 @@ fn mcp_rig(definition: &Value, runner: Arc<dyn McpRunner>, limits: SourceLimits)
         limits,
     );
     Rig {
+        mcp: McpBroker::new(&broker),
         broker,
         runner: cli,
         clock,
@@ -1690,14 +1696,7 @@ fn mcp_rig(definition: &Value, runner: Arc<dyn McpRunner>, limits: SourceLimits)
     }
 }
 
-fn mcp_call(
-    broker: &SourceBroker,
-    space: &str,
-    name: &str,
-    args: Value,
-    budget: Duration,
-) -> McpCall {
-    let entered_at = Instant::now();
+fn mcp_call(broker: &McpBroker, space: &str, name: &str, args: Value, budget: Duration) -> McpCall {
     let approved = broker
         .approve(&McpTool::new("remote", name).unwrap())
         .unwrap();
@@ -1705,8 +1704,8 @@ fn mcp_call(
         space: SpaceId(space.into()),
         approved,
         arguments: McpArguments::new(args).unwrap(),
-        entered_at,
-        loader_deadline: entered_at + Duration::from_millis(RUN_MARGIN_MS) + budget,
+        spent_ms: 0,
+        loader_left_ms: RUN_MARGIN_MS + u64::try_from(budget.as_millis()).unwrap(),
     }
 }
 
@@ -1716,7 +1715,7 @@ fn mcp_start(
     args: Value,
     budget: Duration,
 ) -> JoinHandle<Result<McpAnswer, McpFailure>> {
-    let broker = rig.broker.clone();
+    let broker = rig.mcp.clone();
     let call = mcp_call(&broker, "/work", name, args, budget);
     tokio::spawn(async move { broker.call(call).await })
 }
@@ -1771,7 +1770,7 @@ async fn mcp_queue_expiry_does_not_retire_live_owner() {
     let mut owner = probe.next().await;
     let mut cli = hold_cli(&rig, 6).await;
 
-    let mut waits = rig.broker.observe_mcp_waits();
+    let mut waits = rig.mcp.observe_mcp_waits();
     let after = *waits.borrow_and_update();
     let queued = mcp_start(
         &rig,
@@ -1813,7 +1812,7 @@ async fn mcp_and_cli_contend_for_eight_permits() {
     let rig = mcp_rig(&mcp_stdio(8_000, 0), mcp, SourceLimits::default());
     let _release = Release(&rig);
     let mut cli = hold_cli(&rig, 8).await;
-    let mut waits = rig.broker.observe_mcp_waits();
+    let mut waits = rig.mcp.observe_mcp_waits();
     let after = *waits.borrow_and_update();
     let queued = mcp_start(&rig, TOOL, json!({}), MCP_WAIT);
     mcp_waiting(&mut waits, after).await;
@@ -1825,7 +1824,7 @@ async fn mcp_and_cli_contend_for_eight_permits() {
     let started = probe.next().await;
     assert!(started.entered_at >= released_at);
     assert_eq!(
-        started.deadline - started.entered_at,
+        Duration::from_millis(started.timeout_ms),
         Duration::from_secs(8)
     );
     let contender = cli_start(&rig, 8);
@@ -1854,7 +1853,7 @@ async fn mcp_shared_waiters_keep_individual_deadlines() {
     );
     let mut started = probe.next().await;
     assert_eq!(started.arguments, r#"{"a":{"x":2,"y":1},"z":[4,3]}"#);
-    let mut waits = rig.broker.observe_mcp_waits();
+    let mut waits = rig.mcp.observe_mcp_waits();
     let after = *waits.borrow_and_update();
     let args = json!({"z":[4,3],"a":{"x":2,"y":1}});
     let long = mcp_start(&rig, TOOL, args.clone(), MCP_WAIT);
@@ -1871,8 +1870,8 @@ async fn mcp_shared_waiters_keep_individual_deadlines() {
     assert_eq!(shared.fetched_unix_ms, WALL_START + 125);
     rig.wall.advance(90);
     let cached = rig
-        .broker
-        .call(mcp_call(&rig.broker, "/work", TOOL, args, Duration::ZERO))
+        .mcp
+        .call(mcp_call(&rig.mcp, "/work", TOOL, args, Duration::ZERO))
         .await
         .unwrap();
     assert_eq!(cached.outcome, TraceOutcome::Cached);
@@ -1886,18 +1885,13 @@ async fn mcp_published_revoke_cancels_stall_and_fences_reapproval() {
     let (mcp, mut probe) = HeldMcp::new();
     let definition = mcp_stdio(8_000, 10_000);
     let rig = mcp_rig(&definition, mcp, SourceLimits::default());
-    let stale = mcp_call(&rig.broker, "/work", TOOL, json!({}), MCP_WAIT);
+    let stale = mcp_call(&rig.mcp, "/work", TOOL, json!({}), MCP_WAIT);
     let old_grant = stale.approved.grant().clone();
     let other_tool = McpTool::new("remote", OTHER_TOOL).unwrap();
-    let other_generation = rig
-        .broker
-        .approve(&other_tool)
-        .unwrap()
-        .grant()
-        .generation();
+    let other_generation = rig.mcp.approve(&other_tool).unwrap().grant().generation();
     let active = mcp_start(&rig, TOOL, json!({}), MCP_WAIT);
     let mut started = probe.next().await;
-    let mut waits = rig.broker.observe_mcp_waits();
+    let mut waits = rig.mcp.observe_mcp_waits();
     let after = *waits.borrow_and_update();
     let unrelated = mcp_start(&rig, OTHER_TOOL, json!({}), MCP_WAIT);
     mcp_waiting(&mut waits, after).await;
@@ -1918,7 +1912,7 @@ async fn mcp_published_revoke_cancels_stall_and_fences_reapproval() {
         McpFailure::NotApproved
     );
     assert_ne!(
-        rig.broker
+        rig.mcp
             .approve(old_grant.tool())
             .unwrap()
             .grant()
@@ -1926,15 +1920,11 @@ async fn mcp_published_revoke_cancels_stall_and_fences_reapproval() {
         old_grant.generation()
     );
     assert_eq!(
-        rig.broker
-            .approve(&other_tool)
-            .unwrap()
-            .grant()
-            .generation(),
+        rig.mcp.approve(&other_tool).unwrap().grant().generation(),
         other_generation
     );
     assert_eq!(
-        rig.broker.call(stale).await.unwrap_err(),
+        rig.mcp.call(stale).await.unwrap_err(),
         McpFailure::NotApproved
     );
     let after = *waits.borrow_and_update();
@@ -1969,7 +1959,7 @@ async fn mcp_execution_timeout_fails_the_queued_cohort_without_replay() {
     let rig = mcp_rig(&mcp_stdio(850, 0), mcp, SourceLimits::default());
     let active = mcp_start(&rig, TOOL, json!({"key":"active"}), MCP_WAIT);
     let mut started = probe.next().await;
-    let mut waits = rig.broker.observe_mcp_waits();
+    let mut waits = rig.mcp.observe_mcp_waits();
     let after = *waits.borrow_and_update();
     let old = mcp_start(&rig, OTHER_TOOL, json!({"key":"waiting"}), MCP_WAIT);
     mcp_waiting(&mut waits, after).await;
@@ -1988,9 +1978,9 @@ async fn mcp_execution_timeout_fails_the_queued_cohort_without_replay() {
         McpFailure::Timeout
     );
     assert_eq!(
-        rig.broker
+        rig.mcp
             .call(mcp_call(
-                &rig.broker,
+                &rig.mcp,
                 "/work",
                 TOOL,
                 json!({"key":"active"}),
@@ -2015,7 +2005,7 @@ async fn mcp_idle_retirement_serializes_same_hash_replacement() {
     let definition = mcp_stdio(8_000, 10_000);
     let rig = mcp_rig(&definition, mcp, SourceLimits::default());
     let _release = Release(&rig);
-    let old = mcp_call(&rig.broker, "/work", TOOL, json!({}), MCP_WAIT);
+    let old = mcp_call(&rig.mcp, "/work", TOOL, json!({}), MCP_WAIT);
     let first = mcp_start(&rig, TOOL, json!({}), MCP_WAIT);
     probe.next().await.succeed(json!({"old":true}));
     assert!(mcp_bound(first).await.unwrap().is_ok());
@@ -2030,7 +2020,7 @@ async fn mcp_idle_retirement_serializes_same_hash_replacement() {
     assert_eq!(retirement.label, "remote");
     assert_eq!(retirement.hash, old.approved.server().definition_hash);
     assert!(!old.approved.grant().definition().is_current());
-    let mut waits = rig.broker.observe_mcp_waits();
+    let mut waits = rig.mcp.observe_mcp_waits();
     let after = *waits.borrow_and_update();
     let new = mcp_start(&rig, TOOL, json!({}), MCP_WAIT);
     mcp_waiting(&mut waits, after).await;
@@ -2057,7 +2047,7 @@ async fn mcp_revocation_between_eligibility_and_admission_starts_nothing() {
     let (mcp, mut probe) = HeldMcp::new();
     let definition = mcp_stdio(8_000, 0);
     let rig = mcp_rig(&definition, mcp.clone(), SourceLimits::default());
-    let request = mcp_call(&rig.broker, "/work", TOOL, json!({}), MCP_WAIT);
+    let request = mcp_call(&rig.mcp, "/work", TOOL, json!({}), MCP_WAIT);
     let settings = rig.settings.clone();
     *mcp.checking.lock().unwrap() = Some(Box::new(move || {
         settings
@@ -2065,7 +2055,7 @@ async fn mcp_revocation_between_eligibility_and_admission_starts_nothing() {
             .unwrap();
     }));
     assert_eq!(
-        rig.broker.call(request).await.unwrap_err(),
+        rig.mcp.call(request).await.unwrap_err(),
         McpFailure::NotApproved
     );
     assert!(probe.started.try_recv().is_err());
@@ -2137,7 +2127,7 @@ async fn mcp_cache_keys_keep_spaces_tools_arrays_and_cli_disjoint() {
     let (mcp, mut probe) = HeldMcp::new();
     let rig = mcp_rig(&mcp_stdio(8_000, 1_000), mcp, SourceLimits::default());
     assert!(matches!(
-        rig.broker
+        rig.mcp
             .approve(&McpTool::new("remote", "issue.read").unwrap()),
         Err(McpFailure::NotApproved)
     ));
@@ -2163,7 +2153,7 @@ async fn mcp_cache_keys_keep_spaces_tools_arrays_and_cli_disjoint() {
     .into_iter()
     .enumerate()
     {
-        let broker = rig.broker.clone();
+        let broker = rig.mcp.clone();
         let request = mcp_call(&broker, space, tool, args.clone(), MCP_WAIT);
         let call = tokio::spawn(async move { broker.call(request).await });
         probe.next().await.succeed(json!({"fetch":i}));
@@ -2172,8 +2162,8 @@ async fn mcp_cache_keys_keep_spaces_tools_arrays_and_cli_disjoint() {
             TraceOutcome::Ok
         );
         let cached = rig
-            .broker
-            .call(mcp_call(&rig.broker, space, tool, args, Duration::ZERO))
+            .mcp
+            .call(mcp_call(&rig.mcp, space, tool, args, Duration::ZERO))
             .await
             .unwrap();
         assert_eq!(cached.value.as_ref(), &json!({"fetch":i}));
@@ -2233,14 +2223,8 @@ async fn mcp_keys_pay_cache_bytes_and_use_the_cli_entry_limit() {
     let missed = rig.broker.run(call("remote", None, 0));
     assert_eq!(error_of(&missed).code, CliErrorCode::SourceTimeout);
     assert_eq!(
-        rig.broker
-            .call(mcp_call(
-                &rig.broker,
-                "/work",
-                TOOL,
-                json!({}),
-                Duration::ZERO
-            ))
+        rig.mcp
+            .call(mcp_call(&rig.mcp, "/work", TOOL, json!({}), Duration::ZERO))
             .await
             .unwrap()
             .outcome,
@@ -2262,9 +2246,9 @@ async fn mcp_http_eligibility_precedes_cache_and_shared_reuse() {
     mcp.eligible.store(false, Ordering::SeqCst);
     for key in ["fresh", "shared"] {
         let answer = rig
-            .broker
+            .mcp
             .call(mcp_call(
-                &rig.broker,
+                &rig.mcp,
                 "/work",
                 TOOL,
                 json!({"key":key}),
@@ -2306,8 +2290,8 @@ async fn mcp_failures_back_off_per_key_and_success_resets_them() {
         );
         rig.clock.advance(delay - 1);
         let still_backing_off = rig
-            .broker
-            .call(mcp_call(&rig.broker, "/work", TOOL, json!({}), MCP_WAIT))
+            .mcp
+            .call(mcp_call(&rig.mcp, "/work", TOOL, json!({}), MCP_WAIT))
             .await;
         assert_eq!(still_backing_off.unwrap_err(), McpFailure::RateLimited);
         let other = mcp_start(&rig, TOOL, json!({"other":true}), MCP_WAIT);
@@ -2460,7 +2444,7 @@ async fn mcp_stdio_exit_retirement_waits_without_spending_a_shared_permit() {
     spawner.exited.store(true, Ordering::SeqCst);
     mcp_bound(cleanup).await.unwrap();
     assert_eq!(spawner.reaped.load(Ordering::SeqCst), 0);
-    let mut waits = rig.broker.observe_mcp_waits();
+    let mut waits = rig.mcp.observe_mcp_waits();
     let after = *waits.borrow_and_update();
     let expired = mcp_start(&rig, TOOL, args.clone(), Duration::from_millis(750));
     mcp_waiting(&mut waits, after).await;
@@ -2504,7 +2488,7 @@ async fn mcp_stdio_timeout_fences_old_cohort_before_reap() {
     let active_key = json!({"hold":true});
     let active = mcp_start(&rig, TOOL, active_key.clone(), MCP_WAIT);
     mcp_bound(calls.wait_for(|n| *n == 1)).await.unwrap();
-    let mut waits = rig.broker.observe_mcp_waits();
+    let mut waits = rig.mcp.observe_mcp_waits();
     let after = *waits.borrow_and_update();
     let same_old = mcp_start(&rig, TOOL, active_key.clone(), MCP_WAIT);
     mcp_waiting(&mut waits, after).await;
@@ -2514,9 +2498,9 @@ async fn mcp_stdio_timeout_fences_old_cohort_before_reap() {
     mcp_waiting(&mut waits, after).await;
 
     mcp_bound(cleanup).await.unwrap();
-    let same_new = mcp_call(&rig.broker, "/work", TOOL, active_key, MCP_WAIT);
+    let same_new = mcp_call(&rig.mcp, "/work", TOOL, active_key, MCP_WAIT);
     assert_eq!(
-        mcp_bound(rig.broker.call(same_new)).await.unwrap_err(),
+        mcp_bound(rig.mcp.call(same_new)).await.unwrap_err(),
         McpFailure::RateLimited,
         "a new same-key caller must see backoff during reap"
     );
@@ -2624,9 +2608,9 @@ async fn mcp_result_heavy_mixed_cache_retains_only_charged_bytes() {
         "cached"
     );
     let cached = rig
-        .broker
+        .mcp
         .call(mcp_call(
-            &rig.broker,
+            &rig.mcp,
             "/work",
             TOOL,
             json!({"key":1}),
@@ -2646,9 +2630,9 @@ async fn mcp_result_heavy_mixed_cache_retains_only_charged_bytes() {
         CliErrorCode::SourceTimeout
     );
     assert_eq!(
-        rig.broker
+        rig.mcp
             .call(mcp_call(
-                &rig.broker,
+                &rig.mcp,
                 "/work",
                 TOOL,
                 json!({"key":1}),
@@ -2659,9 +2643,9 @@ async fn mcp_result_heavy_mixed_cache_retains_only_charged_bytes() {
         McpFailure::Timeout
     );
     assert_eq!(
-        rig.broker
+        rig.mcp
             .call(mcp_call(
-                &rig.broker,
+                &rig.mcp,
                 "/work",
                 TOOL,
                 json!({"key":2}),

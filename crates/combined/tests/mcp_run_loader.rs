@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
+use combined::adapters::sources::McpBroker;
 use combined::core::{SourceBroker, SourceParts};
 use combined::model::{parse_host_settings, Scope, SpaceId};
 use combined::ports::{
@@ -190,7 +191,8 @@ fn rig_with_approved_tool(era: Era) -> McpDeniedRig {
         clock: Arc::new(FakeMonotonic::new(0)),
         wall: wall.clone(),
     }));
-    assert!(broker
+    let mcp = Arc::new(McpBroker::new(&broker));
+    assert!(mcp
         .approve(&McpTool::new("tracker", "Issue.Read").unwrap())
         .is_ok());
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -202,8 +204,8 @@ fn rig_with_approved_tool(era: Era) -> McpDeniedRig {
         engine: QuickJsLoaderEngine::start_with_mcp(
             EngineShape::loaders(),
             wall,
-            broker.clone(),
             broker,
+            mcp,
             runtime.handle().clone(),
         ),
         requests: Mutex::default(),

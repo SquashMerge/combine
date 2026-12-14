@@ -2,6 +2,7 @@
 
 mod backend;
 mod caller_identity;
+mod change_signal;
 mod cli_sources;
 mod diagram_check;
 mod file_store;
@@ -25,6 +26,7 @@ pub use backend::{
     Capabilities, PromptOutcome, PutResult, TerminalBackend,
 };
 pub use caller_identity::CallerIdentity;
+pub use change_signal::{ChangeListener, ChangeSignal, Changed};
 pub use cli_sources::{
     CacheState, CatalogEntry, CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue,
     NoCliSources, SourceCatalog, StreamRefusal, StreamSpec, NOT_APPROVED, RUN_MARGIN_MS,
@@ -51,7 +53,7 @@ pub use loader_engine::{
     TRACE_MAX_ENTRIES,
 };
 pub use mcp::{
-    ApprovedMcp, McpAnswer, McpArguments, McpCall, McpCancel, McpCancelSender, McpExecution,
+    ApprovedMcp, McpAnswer, McpArguments, McpCall, McpCancelHandle, McpCancelSignal, McpExecution,
     McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult,
     McpRunner, McpSources, McpSpawnFailure, McpStdioExecution, McpStdioReservation, McpTool,
     MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
