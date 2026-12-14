@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "name": "github",
+  "release": "2.0.0",
+  "description": "Open issues, open pull requests and recent Actions runs of the space's GitHub repository, through gh; issues and pull requests can be filtered by assignee",
+  "capabilities": {
+    "cli": [
+      "github-issues",
+      "github-issues-assigned",
+      "github-issues-assigned-repo",
+      "github-issues-repo",
+      "github-issues-unassigned",
+      "github-issues-unassigned-repo",
+      "github-prs",
+      "github-prs-assigned",
+      "github-prs-assigned-repo",
+      "github-prs-repo",
+      "github-prs-unassigned",
+      "github-prs-unassigned-repo",
+      "github-runs",
+      "github-runs-repo"
+    ]
+  },
+  "panels": {
+    "issues": {
+      "title": "Issues",
+      "kind": "combine@1/issue-list",
+      "loader": "issues.js",
+      "refresh": { "interval_secs": 60 },
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repository",
+            "description": "owner/name of the GitHub repository to show. Leave it empty to show the repository of the space's folder.",
+            "maxLength": 140,
+            "pattern": "^(|[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98}))$",
+            "x-combine-setting": "github.repo"
+          },
+          "assignee": {
+            "type": "string",
+            "title": "Assignee",
+            "description": "Whose items to show: leave it empty for anyone's, @me for yours, none for unassigned ones, or a GitHub login.",
+            "maxLength": 39,
+            "pattern": "^(|none|@me|[A-Za-z0-9][A-Za-z0-9-]{0,38})$",
+            "x-combine-setting": "github.assignee"
+          },
+          "page_size": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "github_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "github.page_size" },
+          "shared_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "paging.page_size" },
+          "jira_project": { "type": "string", "x-combine-setting": "jira.project" },
+          "jira_site": { "type": "string", "x-combine-setting": "jira.site" }
+        }
+      }
+    },
+    "pull-requests": {
+      "title": "Pull requests",
+      "kind": "combine@1/pr-list",
+      "loader": "pull-requests.js",
+      "refresh": { "interval_secs": 60 },
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repository",
+            "description": "owner/name of the GitHub repository to show. Leave it empty to show the repository of the space's folder.",
+            "maxLength": 140,
+            "pattern": "^(|[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98}))$",
+            "x-combine-setting": "github.repo"
+          },
+          "assignee": {
+            "type": "string",
+            "title": "Assignee",
+            "description": "Whose items to show: leave it empty for anyone's, @me for yours, none for unassigned ones, or a GitHub login.",
+            "maxLength": 39,
+            "pattern": "^(|none|@me|[A-Za-z0-9][A-Za-z0-9-]{0,38})$",
+            "x-combine-setting": "github.assignee"
+          },
+          "page_size": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "github_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "github.page_size" },
+          "shared_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "paging.page_size" }
+        }
+      }
+    },
+    "action-runs": {
+      "title": "Action runs",
+      "produces": "combine/row@1",
+      "loader": "action-runs.js",
+      "refresh": { "interval_secs": 60 },
+      "columns": [
+        { "id": "workflow", "label": "Workflow", "type": "text" },
+        { "id": "branch", "label": "Branch", "type": "text" },
+        { "id": "event", "label": "Event", "type": "text" },
+        { "id": "status", "label": "Status", "type": "state" },
+        { "id": "started", "label": "Started", "type": "time" },
+        { "id": "link", "label": "Link", "type": "url" }
+      ],
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repository",
+            "description": "owner/name of the GitHub repository to show. Leave it empty to show the repository of the space's folder.",
+            "maxLength": 140,
+            "pattern": "^(|[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98}))$",
+            "x-combine-setting": "github.repo"
+          }
+        }
+      }
+    }
+  }
+}
