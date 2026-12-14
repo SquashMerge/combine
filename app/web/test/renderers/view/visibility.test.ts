@@ -408,6 +408,35 @@ it.each(['retain', 'dispose', 'rebind'] as const)(
   },
 );
 
+it('requires fresh clipping when another action reparents a due site', async () => {
+  const { io, root, site, frame, advance } = setup();
+  const source = root.appendChild(document.createElement('div'));
+  const clipped = root.appendChild(document.createElement('div'));
+  clipped.style.overflow = 'hidden';
+  const first = site(appeared(0.5, 40));
+  const second = site(appeared(0.5, 40), source);
+  first.fire.mockImplementationOnce(() => clipped.append(second.target));
+  io.sample(first.target, 1);
+  io.sample(second.target, 1);
+  await frame();
+  await advance(40);
+  await frame();
+  expect(first.fire).toHaveBeenCalledExactlyOnceWith('appear');
+  expect(second.target.parentElement).toBe(clipped);
+  expect(second.target.isConnected).toBe(true);
+  expect(second.fire).not.toHaveBeenCalled();
+
+  // Same ratio, but this sample now describes the target in its new clipping ancestry.
+  await frame();
+  await advance(39);
+  await frame();
+  expect(second.fire).not.toHaveBeenCalled();
+  await advance(1);
+  expect(second.fire).not.toHaveBeenCalled();
+  await frame();
+  expect(second.fire).toHaveBeenCalledExactlyOnceWith('appear');
+});
+
 it('retires a detached target’s pending sample and waits for another full dwell once attached', async () => {
   const { io, root, site, frame, advance } = setup();
   const { target, fire } = site(appeared(1, 100));

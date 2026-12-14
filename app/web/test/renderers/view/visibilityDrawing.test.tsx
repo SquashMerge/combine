@@ -14,6 +14,7 @@ vi.mock(import('../../../src/renderers/lazy'), { spy: true });
 
 afterEach(() => {
   vi.mocked(renderSource).mockReset();
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -133,16 +134,19 @@ it('requires new dwell on a visual replacement that has not fired yet', async ()
   expect(send).toHaveBeenCalledExactlyOnceWith(appear, [update('age')]);
 });
 
-it('samples only committed Markdown, preserves its latch across a clock batch, and ignores a late replacement', async () => {
-  const { io, interaction, send, frame } = drawing();
-  const markdown = vi.mocked(renderSource);
+function holdMarkdown() {
   const ready: ((outcome: RenderOutcome) => void)[] = [];
-  markdown.mockImplementation(() => new Promise((resolve) => ready.push(resolve)));
-  function settleMarkdown(index: number, text: string) {
+  vi.mocked(renderSource).mockImplementation(() => new Promise((resolve) => ready.push(resolve)));
+  return (index: number, text: string) => {
     const fragment = document.createDocumentFragment();
     fragment.append(text);
     return act(async () => ready[index]!({ ok: true, fragment }));
-  }
+  };
+}
+
+it('samples only committed Markdown, preserves its latch across a clock batch, and ignores a late replacement', async () => {
+  const { io, interaction, send, frame } = drawing();
+  const settleMarkdown = holdMarkdown();
   const view = { node: 'markdown', value: 'Seen {/at:relative}', on: on('markdown') };
   const records = [{ at: 0 }];
   const { rerender, unmount } = render(show(view, records, interaction));
@@ -169,6 +173,63 @@ it('samples only committed Markdown, preserves its latch across a clock batch, a
   await frame();
   expect(io.observers.every(({ targets }) => targets.size === 0)).toBe(true);
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+it('ends a Markdown appearance when the document hides during a pending clock batch', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+  const { io, interaction, send, frame } = drawing();
+  const settleMarkdown = holdMarkdown();
+  const view = {
+    node: 'markdown', value: 'Seen {/at:relative}', on: {
+      ...on('markdown', 40),
+      disappear: { do: [update('gone')], threshold: 0.5, dwell_ms: 0 },
+    },
+  };
+  const records = [{ at: 0 }];
+  const { rerender, unmount } = render(show(view, records, interaction));
+  const box = screen.getByTestId('view-markdown');
+  await settleMarkdown(0, 'Seen just now');
+  io.sample(box, 1);
+  await frame();
+  await advance(40);
+  await frame();
+  expect(send).toHaveBeenCalledExactlyOnceWith(appear, [update('markdown')]);
+
+  rerender(show(view, records, interaction, 60_000));
+  await commit();
+  expect(io.isObserved(box)).toBe(false);
+  expect(screen.queryByText('Seen just now')).toBeNull();
+  hidden.mockReturnValue(true);
+  document.dispatchEvent(new Event('visibilitychange'));
+  io.sample(box, 0);
+  await frame();
+  hidden.mockReturnValue(false);
+  document.dispatchEvent(new Event('visibilitychange'));
+  await frame();
+  expect(io.isObserved(box)).toBe(false);
+  expect(screen.getByRole('status').textContent).toBe('Loading Markdown…');
+  expect(send).toHaveBeenCalledTimes(1);
+
+  await settleMarkdown(1, 'Seen 1 min ago');
+  expect(screen.getByText('Seen 1 min ago')).toBeTruthy();
+  expect(io.isObserved(box)).toBe(true);
+  await advance(40);
+  expect(send).toHaveBeenCalledTimes(1);
+  io.sample(box, 1);
+  await frame();
+  await advance(39);
+  await frame();
+  expect(send).toHaveBeenCalledTimes(1);
+  await advance(1);
+  expect(send).toHaveBeenCalledTimes(1);
+  await frame();
+  expect(send.mock.calls).toEqual([[appear, [update('markdown')]], [appear, [update('markdown')]]]);
+
+  unmount();
+  io.sample(box, 0);
+  await frame();
+  expect(send).toHaveBeenCalledTimes(2);
 });
 
 it('uses the live KindResultView session and fences prep, disconnect, and late callbacks from a prior draw', async () => {

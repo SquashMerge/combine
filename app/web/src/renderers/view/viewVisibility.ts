@@ -30,6 +30,7 @@ interface Pool {
 
 interface Site {
   target: Element;
+  paused: boolean;
   binding: unknown;
   phases: Partial<Record<VisibilityTransition, Phase>>;
   notify: (transition: VisibilityTransition) => void;
@@ -218,6 +219,7 @@ export function createViewVisibility(
       site.quietUntil, lastScroll.get(document) ?? 0, window === null ? 0 : lastScroll.get(window) ?? 0,
       ...ancestors.slice(1).map((element) => lastScroll.get(element) ?? 0),
     );
+    resetSample(site);
     fresh.add(site);
   }
 
@@ -246,7 +248,9 @@ export function createViewVisibility(
   }
 
   function live(site: Site) {
-    return !document.hidden && enabled() && elementIsLive(site.target);
+    // A visual pause may remove the old element; that alone is not a hide of the logical site.
+    return !document.hidden && enabled()
+      && ((site.paused && !site.target.isConnected) || elementIsLive(site.target));
   }
 
   function sample(pool: Pool, entries: readonly IntersectionObserverEntry[]) {
@@ -344,13 +348,13 @@ export function createViewVisibility(
     for (const site of check) {
       updateAncestors(site);
       if (!live(site)) suspend(site);
-      else if (site.pool === undefined) {
+      else if (!site.paused && site.pool === undefined) {
         joinPool(site);
         fresh.add(site);
       }
     }
     check.clear();
-    const detached = [...sites].some(({ target }) => !target.isConnected);
+    const detached = [...sites].some(({ paused, target }) => !paused && !target.isConnected);
     if (mutations !== undefined && (rebuildMutations || detached !== watchingDetached)) {
       // MutationObserver cannot unobserve individual ancestors. Rebuild once after the batch.
       mutations.disconnect();
@@ -386,8 +390,8 @@ export function createViewVisibility(
       const sample = site.sample;
       if (sample === undefined) continue;
       for (const kind of transitions) {
-        // An earlier action can synchronously retire the registration or replace its target.
-        if (!sites.has(site) || site.sample !== sample || fresh.has(site)) break;
+        // An earlier action can retire this sample or move its owner before the next ancestry check.
+        if (!sites.has(site) || site.sample !== sample || check.has(site) || fresh.has(site)) break;
         const phase = site.phases[kind];
         if (phase === undefined) continue;
         const due = deadline(site, phase);
@@ -458,9 +462,13 @@ export function createViewVisibility(
         if (current !== undefined && (!Object.is(current.binding, binding)
           || transitions.some((kind) => !sameTiming(current?.phases[kind], rules[kind])))) dispose();
         if (target === null) {
-          if (current !== undefined) {
+          if (current !== undefined && !current.paused) {
+            // Retain lifecycle tracking while a visual replacement is pending, but do not sample it.
+            current.paused = true;
+            leavePool(current);
             resetSample(current);
-            detach(current);
+            check.add(current);
+            queue();
           }
           return;
         }
@@ -473,7 +481,7 @@ export function createViewVisibility(
             }
           }
           current = {
-            target, binding, phases, notify, ancestors: [], observedAt: Infinity, seenVisible: false,
+            target, paused: false, binding, phases, notify, ancestors: [], observedAt: Infinity, seenVisible: false,
             quietUntil: 0, requestedQuiet: 0,
           };
         } else if (current.target !== target) {
@@ -482,6 +490,7 @@ export function createViewVisibility(
           resetSample(current);
           current.target = target;
         }
+        current.paused = false;
         sites.add(current);
         current.notify = notify;
         check.add(current);
