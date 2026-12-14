@@ -21,10 +21,6 @@ export function Notices({ notices, onOpen, onDismiss }: NoticesProps) {
   useEffect(() => {
     if (hidden === 0) setExpanded(false);
   }, [hidden]);
-  // The toggle stays right after the cards that always show, and the cards it reveals come
-  // after it, so forward Tab from the focused toggle reaches them.
-  const always = notices.slice(0, notices.length - hidden);
-  const revealed = expanded ? notices.slice(notices.length - hidden) : [];
   const card = (notice: AgentNotice) => {
     const title = `${notice.state === 'blocked' ? 'Blocked' : 'Error'}: ${notice.name}`;
     const detail = `${notice.hostName} ${folderName(notice.space.path)}${notice.kind === null ? '' : ` ${notice.kind}`}`;
@@ -48,20 +44,29 @@ export function Notices({ notices, onOpen, onDismiss }: NoticesProps) {
       </div>
     );
   };
+  // One keyed list, the toggle placed right after the cards that always show: the cards it
+  // reveals come after it, so forward Tab from the focused toggle reaches them, and a card that
+  // crosses that boundary as notices go keeps its element, and its focus.
+  const fold = notices.length - hidden;
+  const items = (expanded ? notices : notices.slice(0, fold)).map(card);
+  if (hidden > 0) {
+    items.splice(
+      fold,
+      0,
+      <button
+        key="agent-notices-more"
+        type="button"
+        className="agent-notices-more"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        {expanded ? 'Show fewer' : `+${hidden} more`}
+      </button>,
+    );
+  }
   return (
     <div className="agent-notices" role="status" aria-label="Notices">
-      {always.map(card)}
-      {hidden > 0 && (
-        <button
-          type="button"
-          className="agent-notices-more"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((open) => !open)}
-        >
-          {expanded ? 'Show fewer' : `+${hidden} more`}
-        </button>
-      )}
-      {revealed.map(card)}
+      {items}
     </div>
   );
 }

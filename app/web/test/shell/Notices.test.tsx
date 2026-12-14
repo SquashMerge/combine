@@ -128,6 +128,20 @@ describe('Notices', () => {
     expect(screen.getByRole('button', { name: 'Show fewer' })).toBe(toggle);
   });
 
+  it('a focused card keeps its focus when it crosses the fold as other notices go', () => {
+    const five = named(['t1', 't2', 't3', 't4', 't5']);
+    const { rerender } = render(<Notices notices={five} {...props} />);
+    fireEvent.click(screen.getByRole('button', { name: '+3 more' }));
+    const t3 = screen.getByRole('button', { name: 'Dismiss Blocked: t3' });
+    t3.focus();
+    // Expanded 5 -> 4: t3 moves from after the toggle to before it.
+    rerender(<Notices notices={five.filter((n) => n.key !== 't1')} {...props} />);
+    expect(document.activeElement).toBe(t3);
+    // 4 -> 3: the toggle goes and every card shows.
+    rerender(<Notices notices={five.filter((n) => n.key !== 't1' && n.key !== 't2')} {...props} />);
+    expect(document.activeElement).toBe(t3);
+  });
+
   it('an expanded stack folds again once it no longer overflows', () => {
     const five = named(['t1', 't2', 't3', 't4', 't5']);
     const { rerender } = render(<Notices notices={five} {...props} />);
