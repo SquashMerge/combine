@@ -18,7 +18,7 @@ use combine_protocol::{
 };
 use combine_protocol::{PanelState, Renderer};
 use combined::adapters::fs::file_store::FsFileStore;
-use combined::core::{PanelApiError, PanelCreate, PanelTiming, PanelView};
+use combined::core::{PanelApiError, PanelCreate, PanelTiming, PanelView, PANELS_LOADING};
 use combined::model::{Lifetime, PanelBody, SpaceId};
 use combined::ports::{
     DirListing, FileChange, FileStore, StoreError, StoreRevision, StoredFile, WriteOutcome,
@@ -235,6 +235,7 @@ pub struct StallingStore {
     entered: AtomicBool,
     log: Mutex<Vec<StoreOp>>,
     muted: Arc<AtomicBool>,
+    delivered: Arc<Mutex<Vec<String>>>,
 }
 
 impl StallingStore {
@@ -245,6 +246,7 @@ impl StallingStore {
             entered: AtomicBool::new(false),
             log: Mutex::new(Vec::new()),
             muted: Arc::new(AtomicBool::new(false)),
+            delivered: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -297,6 +299,17 @@ impl StallingStore {
         Stall {
             release: Some(release),
         }
+    }
+
+    /// How many changes of `path` the daemon has taken from the store. The daemon handles a
+    /// change in the pass that takes it, before anything it wakes for later.
+    pub fn changes_taken(&self, path: &str) -> usize {
+        self.delivered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|taken| taken.as_str() == path)
+            .count()
     }
 
     /// Whether a stalled call has started.
@@ -402,9 +415,19 @@ impl FileStore for StallingStore {
 
     fn changes(&self) -> BoxStream<'static, FileChange> {
         let muted = Arc::clone(&self.muted);
+        let delivered = Arc::clone(&self.delivered);
         self.inner
             .changes()
-            .filter(move |_| std::future::ready(!muted.load(Ordering::SeqCst)))
+            .filter(move |change| {
+                let deliver = !muted.load(Ordering::SeqCst);
+                if deliver {
+                    delivered
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(change.path.clone());
+                }
+                std::future::ready(deliver)
+            })
             .boxed()
     }
 }
@@ -567,6 +590,39 @@ impl PanelRig {
     pub fn connections(&self) -> usize {
         self.server.stats().connections()
     }
+
+    /// Waits until a watch of the space is answered with its panels, not with `the space's
+    /// panels are loading`: the daemon has listed the space's panels and accepted its first
+    /// plugin lockfile reply and host trust snapshot (SPEC.md, Selection contract, Initial
+    /// load). Later re-reads never bring that state back. A client of its own watches and is
+    /// closed.
+    pub fn wait_panels_served(&self) {
+        let mut client = self.client();
+        let (_, mut panels) = watch_panels(&mut client, &self.space, 1);
+        while panels.error.as_deref() == Some(PANELS_LOADING) {
+            panels = next_panels(&client, WAIT).expect("the space's panels were never served");
+        }
+        assert_eq!(panels.error, None, "{panels:?}");
+    }
+
+    /// A create, tried again while the daemon answers that the space is still being read: its
+    /// panels (`SpaceLoading`), or, for a plugin panel, its settings and plugin lockfile
+    /// (`SelectionLoading`), which the re-read of them after the space's first watch can make
+    /// so again once the space has loaded (SPEC.md, MCP errors, `space_loading`). Both refuse
+    /// before applying the create and ask the caller to try again.
+    pub fn create_when_loaded(&self, create: PanelCreate) -> Result<PanelView, PanelApiError> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self.create(create.clone()) {
+                Err(PanelApiError::SpaceLoading | PanelApiError::SelectionLoading)
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => return other,
+            }
+        }
+    }
 }
 
 /// A persistent Markdown panel with a daemon-made ID.
@@ -630,21 +686,31 @@ pub fn settled_read_count(store: &MemoryFileStore, space: &SpaceId, path: &str, 
 }
 
 /// Sends `watch_layout` for `space` and returns the `layout` that answers it and the `panels`
-/// that follows it at once. Anything between the two fails the test.
+/// that follows it at once. Anything between the two fails the test. A client that already
+/// watches the space may have pushes from that watch (`layout` and `panels` with no request,
+/// `space_plugins`) queued ahead of the answer; they are skipped, since SPEC orders only the
+/// answer's own pair (Version 5 messages, `panels`).
 pub fn watch_panels(client: &mut WireClient, space: &SpaceId, request: u64) -> (Layout, Panels) {
     let deadline = Instant::now() + WAIT;
-    let layout = loop {
+    let send = |client: &mut WireClient| {
         client.send(&ClientMessage::WatchLayout(WatchLayout {
             request: RequestId(request),
             space: space.0.clone(),
-        }));
+        }))
+    };
+    send(client);
+    let layout = loop {
         match client.recv() {
-            DaemonMessage::Layout(layout) => break layout,
+            DaemonMessage::Layout(layout) if layout.request.is_some() => break layout,
+            DaemonMessage::Layout(Layout { request: None, .. })
+            | DaemonMessage::Panels(Panels { request: None, .. })
+            | DaemonMessage::SpacePlugins(_) => {}
             // The terminal that made the project a space may not have been seen yet.
             DaemonMessage::Error(error)
                 if error.code == ErrorCode::UnknownSpace && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(20));
+                send(client);
             }
             other => panic!("expected the layout, got {other:?}"),
         }

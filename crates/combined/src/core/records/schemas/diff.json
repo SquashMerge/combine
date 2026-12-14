@@ -1,0 +1,9 @@
+{"type":"object","additionalProperties":false,"required":["path","status","binary","additions","deletions","patch","truncated"],"properties":{
+"path":{"type":"string","minLength":1,"maxLength":4096},
+"old_path":{"type":"string","minLength":1,"maxLength":4096},
+"status":{"type":"string","enum":["Added","Modified","Deleted","Renamed","Copied"]},
+"binary":{"type":"boolean"},
+"additions":{"type":"integer","minimum":0,"maximum":9007199254740991},
+"deletions":{"type":"integer","minimum":0,"maximum":9007199254740991},
+"patch":{"type":"string","maxLength":196608},
+"truncated":{"type":"boolean"}}}

@@ -330,7 +330,7 @@ fn check_plugin_refuses_a_bad_descriptor() {
         (Box::new(|p| { p["produces"] = json!("combine/row@1"); p["columns"] = json!([1]); }),
             "panels.issue-list: columns must be a list of objects with a string id, label and type".into()),
         (Box::new(|p| p["produces"] = json!("combine/nope@1")),
-            "panels.issue-list.produces must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1".into()),
+            "panels.issue-list.produces must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1".into()),
         (Box::new(|p| p["min_minor"] = json!(1)),
             "panels.issue-list.min_minor is 1; this daemon ships minor 0 of combine/issue@1".into()),
     ];

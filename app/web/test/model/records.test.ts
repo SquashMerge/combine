@@ -48,6 +48,18 @@ describe('parseDescriptor', () => {
     expect(parseDescriptor({ record_type: 'combine/series@1', x_axis: 'time' })?.xAxis).toBe('time');
   });
 
+  it.each([
+    { record_type: 'combine/issue_detail@1' },
+    { record_type: 'combine/pull_request_detail@1' },
+    { record_type: 'combine/diff@1' },
+    { record_type: 'example/custom_record@7' },
+  ])('preserves $record_type even without a default view', (wire) => {
+    const parsed = parseDescriptor(wire);
+    if (parsed === null) throw new Error('descriptor was refused');
+    expect(parsed.recordType).toBe(wire.record_type);
+    expect(viewKind(parsed.recordType)).toBeNull();
+  });
+
   it.each([null, 'x', [], {}, { record_type: 3 }])('refuses %j', (value) => {
     expect(parseDescriptor(value)).toBeNull();
   });
@@ -99,7 +111,6 @@ describe('viewKind', () => {
     ['combine/check@1', 'table'],
     ['combine/log@1', 'log'],
     ['combine/series@1', 'chart'],
-    ['combine/diff@1', null],
   ])('%s is %s', (type, kind) => {
     expect(viewKind(type)).toBe(kind);
   });

@@ -60,6 +60,16 @@ describe('withCspProbe', () => {
     expect(inner.reports).toEqual([]);
     expect(invoke).not.toHaveBeenCalled();
   });
+  it('forwards page requests without adding render evidence', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const asked = port.requestPage(host, '/work', 'issues', 'c2');
+    expect(inner.pageRequests).toMatchObject([{ hostId: host, space: '/work', panel: 'issues', cursor: 'c2' }]);
+    inner.pageRequests[0]?.resolve({ outcome: 'superseded' });
+    await expect(asked).resolves.toEqual({ outcome: 'superseded' });
+    expect(inner.reports).toEqual([]);
+    expect(invoke).not.toHaveBeenCalled();
+  });
   it('is_inert_without_the_flag', async () => {
     const port = new MemoryPanelPort();
     const ready = vi.fn();

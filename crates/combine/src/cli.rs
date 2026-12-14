@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use combine_protocol::PROTOCOL_VERSION;
 
-use crate::approvals::{self, ApprovalsAction, TtyConfirm};
+use crate::approvals::{self, mcp_discovery::Family, ApprovalsAction, McpAction, TtyConfirm};
 use crate::trust::{self, TrustAction};
 use crate::{plugins, relay, settings, socket};
 
@@ -14,6 +14,12 @@ pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine approvals list [--config <path>]
        combine approvals approve <label> [--config <path>]
        combine approvals revoke <label> [--config <path>]
+       combine approvals mcp list [--project <directory>] [--config <path>]
+       combine approvals mcp approve <label> [--config <path>]
+       combine approvals mcp approve <name> --proposal [--as <label>] [--from claude|opencode] [--project <directory>] [--config <path>]
+       combine approvals mcp revoke <label> [--config <path>]
+       combine approvals mcp approve-tool <label> <tool> [--config <path>]
+       combine approvals mcp revoke-tool <label> <tool> [--config <path>]
        combine plugin install <dir> [--project <path>] [--config <path>]
        combine trust list [--project <path>] [--socket <path>] [--config <path>]
        combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
@@ -97,6 +103,9 @@ fn parse_approvals(mut args: impl Iterator<Item = OsString>) -> Result<Invocatio
         return Err("approvals needs list, approve <label> or revoke <label>".to_string());
     };
     let action = action.to_string_lossy().into_owned();
+    if action == "mcp" {
+        return parse_mcp_approvals(args);
+    }
     let takes_label = match action.as_str() {
         "list" => false,
         "approve" | "revoke" => true,
@@ -134,6 +143,123 @@ fn parse_approvals(mut args: impl Iterator<Item = OsString>) -> Result<Invocatio
         _ => unreachable!("the action was checked above"),
     };
     Ok(Invocation::Approvals { action, config })
+}
+
+fn parse_mcp_approvals(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    let action = args
+        .next()
+        .and_then(|s| s.into_string().ok())
+        .ok_or("approvals mcp needs an action")?;
+    let count = match action.as_str() {
+        "list" => 0,
+        "approve" | "revoke" => 1,
+        "approve-tool" | "revoke-tool" => 2,
+        _ => return Err("unknown MCP approvals action".into()),
+    };
+    let mut positional = Vec::new();
+    let (mut config, mut project, mut label, mut from) = (None, None, None, None);
+    let (mut proposal, mut options) = (false, true);
+    while let Some(arg) = args.next() {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        let flag = arg.to_str().ok_or("MCP arguments must be UTF-8")?;
+        if options && flag.starts_with('-') {
+            if flag == "--proposal" {
+                if proposal {
+                    return Err("--proposal was given twice".into());
+                }
+                proposal = true;
+                continue;
+            }
+            if !["--config", "--project", "--as", "--from"].contains(&flag) {
+                return Err("unexpected MCP approval option".into());
+            }
+            let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            if value.to_str().is_some_and(|s| s.starts_with("--")) {
+                return Err(format!("{flag} needs a value"));
+            }
+            match flag {
+                "--config" | "--project" => {
+                    let slot = if flag == "--config" {
+                        &mut config
+                    } else {
+                        &mut project
+                    };
+                    if slot.is_some() {
+                        return Err(format!("{flag} was given twice"));
+                    }
+                    *slot = Some(PathBuf::from(value));
+                }
+                "--as" => {
+                    if label.is_some() {
+                        return Err("--as was given twice".into());
+                    }
+                    let value = value.into_string().map_err(|_| "invalid --as label")?;
+                    if !settings::valid_label(&value) {
+                        return Err("invalid --as label".into());
+                    }
+                    label = Some(value);
+                }
+                "--from" => {
+                    if from.is_some() {
+                        return Err("--from was given twice".into());
+                    }
+                    from = Some(match value.to_str() {
+                        Some("claude") => Family::Claude,
+                        Some("opencode") => Family::Opencode,
+                        _ => return Err("--from must be claude or opencode".into()),
+                    });
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            if positional.len() >= count {
+                return Err("extra MCP approval argument".into());
+            }
+            positional.push(flag.to_owned());
+        }
+    }
+    if positional.len() != count {
+        return Err("missing MCP approval argument".into());
+    }
+    if proposal && action != "approve"
+        || (label.is_some() || from.is_some()) && !(action == "approve" && proposal)
+        || project.is_some() && !(action == "list" || action == "approve" && proposal)
+    {
+        return Err("option is not applicable to this MCP action".into());
+    }
+    if count > 0 && !(action == "approve" && proposal) && !settings::valid_label(&positional[0]) {
+        return Err("invalid MCP storage label".into());
+    }
+    if count == 2 && !settings::valid_mcp_tool(&positional[1]) {
+        return Err("invalid MCP tool name".into());
+    }
+    let action = match action.as_str() {
+        "list" => McpAction::List { project },
+        "approve" => McpAction::Approve {
+            name: positional.remove(0),
+            proposal,
+            label,
+            from,
+            project,
+        },
+        "revoke" => McpAction::Revoke(positional.remove(0)),
+        "approve-tool" => McpAction::ApproveTool {
+            label: positional.remove(0),
+            tool: positional.remove(0),
+        },
+        "revoke-tool" => McpAction::RevokeTool {
+            label: positional.remove(0),
+            tool: positional.remove(0),
+        },
+        _ => unreachable!(),
+    };
+    Ok(Invocation::Approvals {
+        action: ApprovalsAction::Mcp(action),
+        config,
+    })
 }
 
 fn parse_plugin(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
@@ -628,6 +754,6 @@ mod tests {
         ] {
             assert!(USAGE.contains(form), "{form}");
         }
-        assert_eq!(USAGE.lines().count(), 8);
+        assert_eq!(USAGE.lines().count(), 14);
     }
 }

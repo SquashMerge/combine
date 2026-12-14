@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use combined::core::{
     check_plugin, check_plugin_kinds, input_hash, kind_descriptor, resolve, resolve_panel_kinds,
-    resolve_params, Descriptor, ExecutionManifest, KindIndex, LockInput, ManifestRead, PanelKinds,
-    ProblemCode, SettingsInput,
+    resolve_params, Descriptor, ExecutionManifest, KindIndex, KindRegistry, LockInput,
+    ManifestRead, PanelKinds, ProblemCode, SettingsInput,
 };
 use combined::model::{
-    parse_plugin_manifest, ApprovedPlugin, ParamSchema, PluginInstall, PluginRef, Release, Scope,
+    parse_plugin_manifest, ApprovedPlugin, KindId, ParamSchema, PluginInstall, PluginRef, Release,
+    Scope,
 };
 use combined::ports::LoadedPlugin;
 
@@ -58,6 +59,20 @@ fn kind_files_that_pass_the_metamodel_pass_phase_four() {
         ("kinds/own.json", OWN),
     ];
     assert_eq!(check(&manifest, &files), Ok(()));
+}
+
+#[test]
+fn v2_unknown_node_is_structural_input() {
+    let manifest = parse_plugin_manifest(PLUGIN.as_bytes()).unwrap();
+    let unknown = LIST.replace(r#""view":{}"#, r#""view":{"node":"unknown"}"#);
+    assert_eq!(check(&manifest, &[("kinds/list.json", &unknown)]), Ok(()));
+    let id = KindId::parse("acme/list").unwrap();
+    let mut registry = KindRegistry::with_built_ins().unwrap();
+    let registered = registry
+        .register_plugin_kind(id.clone(), 1, unknown.as_bytes())
+        .unwrap();
+    assert!(Arc::ptr_eq(&registered, &registry.resolve(&id).unwrap()));
+    assert_eq!(registered.view().unwrap()["node"], "unknown");
 }
 
 #[test]
@@ -235,8 +250,8 @@ fn the_index_holds_the_built_in_kinds_and_each_loaded_plugins_kinds() {
     let list = setter("selected_issue", r#"{"type":"object"}"#);
     let plugin = acme('a', &list);
     let index = indexed(std::slice::from_ref(&plugin));
-    assert!(index.built_in(1, "placeholder-issues").is_some());
-    assert!(index.built_in(2, "placeholder-issues").is_none());
+    assert!(index.built_in(1, "issue-list").is_some());
+    assert!(index.built_in(2, "issue-list").is_none());
     assert!(index.built_in(1, "nothing").is_none());
     let kind = index.plugin_kind(&"a".repeat(64), "list").unwrap();
     assert_eq!(kind.id().to_string(), "acme/list");
@@ -320,14 +335,11 @@ fn a_kind_with_no_default_read_reads_nothing_and_so_does_on_event() {
 #[test]
 fn a_panel_type_fills_a_built_in_kind_and_another_plugins_kind() {
     let built_in = [jira(
-        r#"{"title":"P","kind":"combine@1/placeholder-issues","loader":"l.js"}"#,
+        r#"{"title":"P","kind":"combine@1/issue-list","loader":"l.js"}"#,
         &[],
     )];
     let kinds = resolved_kinds(&built_in, &indexed(&built_in)).unwrap();
-    assert_eq!(
-        kinds.filled.unwrap().id().to_string(),
-        "combine/placeholder-issues"
-    );
+    assert_eq!(kinds.filled.unwrap().id().to_string(), "combine/issue-list");
     let list = setter("selected_issue", r#"{"type":"object"}"#);
     let mut plugins = vec![jira(FILLS_ACME, &[]), acme('a', &list)];
     let kinds = resolved_kinds(&plugins, &indexed(&plugins)).unwrap();
@@ -457,10 +469,10 @@ fn r6_and_r7_the_built_in_kinds() {
         missing(panel, &[], vec![]),
         "This panel fills combine@1/nothing, which isn't installed on this host: Combine has no built-in kind combine/nothing"
     );
-    let panel = r#"{"title":"P","kind":"combine@2/placeholder-issues","loader":"l.js"}"#;
+    let panel = r#"{"title":"P","kind":"combine@2/issue-list","loader":"l.js"}"#;
     assert_eq!(
         missing(panel, &[], vec![]),
-        "This panel fills combine@2/placeholder-issues, which isn't installed on this host: Combine's built-in kinds are at major 1"
+        "This panel fills combine@2/issue-list, which isn't installed on this host: Combine's built-in kinds are at major 1"
     );
 }
 

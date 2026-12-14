@@ -2,11 +2,13 @@
 
 `combined` is the daemon: one per agent host, running as you. `SPEC.md`, "Hosts and connections" and "Persistence", is the design; this page is how to install and check it. Combine never runs the commands below, and never writes `~/Library/LaunchAgents` itself. You run them.
 
+To install from a release, on macOS or Linux, follow [install.md](install.md); it also has the systemd user unit for Linux. This page builds from source on macOS.
+
 ## Paths
 
 | Name | Path | Holds |
 | --- | --- | --- |
-| `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings; `settings.json`, the CLI allowlist and approvals; `trust.json`, plugin installs and panel approvals; `plugins/`, installed plugin files |
+| `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings; `settings.json`, CLI and MCP sources and their approvals; `trust.json`, plugin installs and panel approvals; `plugins/`, installed plugin files |
 | `<daemon data>` | `~/Library/Application Support/com.squashmerge.combined/`, mode 0700 | `host.json`, `ids.json`, `combined.lock`, `combined.sock`, `combined.sock.lock` |
 | `<daemon cache>` | `~/Library/Caches/com.squashmerge.combined/` | cached source data (later milestones) |
 | log | `~/Library/Logs/combined.log` | stdout and stderr when run by launchd |
@@ -34,7 +36,7 @@ Optional. With no file at `~/.config/combine/daemon.json`, every default applies
 | `data_dir` | the `<daemon data>` directory | see Paths |
 | `socket` | the daemon's socket | `<data_dir>/combined.sock` |
 
-`combined serve --config <path>` reads another file; a missing file named that way stops the start. The flag also decides where `settings.json`, the CLI allowlist and its approvals, is read: in the same directory as the `daemon.json` in use. `combine approvals list|approve|revoke` takes the same `--config` (SPEC.md, "CLI approvals"). A socket path is at most 103 bytes.
+`combined serve --config <path>` reads another file; a missing file named that way stops the start. The flag also decides where `settings.json` is read: in the same directory as the `daemon.json` in use. `combine approvals` takes the same `--config` (SPEC.md, "CLI approvals" and "MCP approvals"). A socket path is at most 103 bytes.
 
 ## Before you install
 
@@ -110,7 +112,7 @@ Keystroke echo at typing speed, measured for #42 (`docs/m1-acceptance.md`), agai
 
 | Bridge | p95 | p99 | Within budget |
 | --- | --- | --- | --- |
-| OpenSSH, LAN name (`Jasons-Mac-Mini.local`) | 11.4 ms | 28.0 ms | yes |
+| OpenSSH, LAN name (`homebox.local`) | 11.4 ms | 28.0 ms | yes |
 | macOS `sshd` over the tailnet (tailnet IP, Tailscale SSH off) | 13.3 ms | 36.0 ms | close, no |
 | Tailscale SSH (MagicDNS name, `RunSSH` on) | 25.9 ms | 61.4 ms | no |
 
@@ -120,8 +122,8 @@ Tailscale SSH answers in `tailscaled`, not in `sshd`, and adds most of the tail.
 
 ```
 Host mini
-  HostName Jasons-Mac-Mini.local
-  User jcarreira
+  HostName homebox.local
+  User me
 ```
 
 **Away from home:** use the tailnet, but reach `sshd` rather than Tailscale SSH.
@@ -147,14 +149,24 @@ combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--co
 - **`trust approve <hash>`** shows the execution manifest the daemon hashed, checks that its SHA-256 is the hash, and asks `Approve? [y/N] ` on `/dev/tty`. It exits 2 when no terminal is attached.
 - **Exit codes.** 0 done or already done; 1 refused, declined or not found; 2 usage, config or IO, no terminal, no daemon, or a refused channel.
 
+## MCP sources for plugin panels
+
+A scheduled loader can call `ctx.mcp.call(server, tool, args)` only for a declared `capabilities.mcp` entry in its approved plugin execution manifest. Separately, approve the stored server with `combine approvals mcp approve <label>` and the exact, case-sensitive tool with `combine approvals mcp approve-tool <label> <tool>`. An approval binds the current definition hash; changing a launch setting, including `bearer_env`, invalidates it. Installing a plugin doesn't grant either approval.
+
+`list_sources` reports stored metadata and effective approved tool names only. It doesn't contact servers, and `ctx.mcp` only calls tools; it doesn't list them. A live `tools/list` catalog and `readOnlyHint` suggestions are deferred to #340.
+
+For HTTPS, set `bearer_env` to the exact variable name the daemon should read. Use a dedicated variable in the launchd plist's `EnvironmentVariables`, and restart the service after changing its environment. No prefix is required. Don't reuse an ambient variable such as `HOME`: its normal daemon and approved-child behavior is unchanged. The MCP client doesn't store the bearer or send it to stdio servers. An unset, empty or unusable bearer fails with `auth_required` before network traffic or use of cached data. There is no OAuth or browser flow.
+
+Stdio uses the approved executable, arguments, working directory and environment overrides. On macOS an executable script needs a shebang; there's no shell fallback. The stdio launcher is not supported on Linux; HTTPS is available there.
+
 ## Check that no network port is open
 
 ```sh
-lsof -a -p "$(pgrep -x combined)" -i    # prints nothing
+lsof -nP -a -p "$(pgrep -x combined)" -iTCP
 lsof -a -p "$(pgrep -x combined)" -U    # lists combined.sock
 ```
 
-The first prints nothing, because `lsof` shows no network socket for `combined`. The second lists `combined.sock` and the daemon's other Unix sockets (its connections to herdr-core, its clients' connections and the runtime's internal socket pair), none of them a network socket.
+The first has no `LISTEN` rows. An idle daemon has no network socket; a daemon calling an approved HTTPS source can have an outbound TCP connection. The second lists `combined.sock` and the daemon's other Unix sockets (its connections to herdr-core, its clients' connections and the runtime's internal socket pair), none of them a network socket.
 
 ## Exit codes
 

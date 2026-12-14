@@ -317,7 +317,7 @@ pub fn panel_manifest(
         plugin_hash: plugin_hash.to_owned(),
         panel_type: panel_type.to_owned(),
         cli: plugin.capabilities.clone(),
-        mcp: Vec::new(),
+        mcp: plugin.mcp_capabilities.clone(),
         paging,
         params: params.clone(),
         settings: settings.clone(),

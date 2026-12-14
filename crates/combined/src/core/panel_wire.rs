@@ -133,6 +133,7 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
             ResultMark::Current
         },
         fresh_publication: result.fresh_publication,
+        later_pages: result.later_pages.clone(),
     }
 }
 

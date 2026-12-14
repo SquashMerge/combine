@@ -3,6 +3,7 @@ import type { MarkedText } from '../model/markedText';
 import type { PanelEntry, PanelSummary, PluginPanel, ResultAnnouncement } from '../model/panels';
 import { displayCell, isStale, partialNotice, showingFirst, updatedAgo, viewKind } from '../model/records';
 import { matchesResultOffer, type DataState, type DrawnResult, type ResultMeta } from './dataPanelMachine';
+import { type LaterPagesView, laterPagesOf, pagesOf } from './laterPages';
 import { viewMarked, viewState } from './viewPanelMachine';
 
 export type DataViewState =
@@ -81,7 +82,8 @@ const UNTRUSTED_COPY = "This panel's loader isn't approved on this host.";
 const DROPPED_COPY = 'The result was dropped to save memory; it comes back at the next refresh.';
 /** What the header says, after a `·`, while a newer result or revision is pulled or drawn. */
 export const PENDING_COPY = 'loading newer…';
-const LOADED_ROWS_COPY = 'Filters and sort apply to the loaded rows only.';
+export const LOADED_ROWS_COPY = 'Filters and sort apply to the loaded rows only.';
+export const PAGES_MISSING_COPY = 'Some loaded pages are no longer kept; refresh to load them again.';
 
 function base(state: DataViewState, overrides: Partial<DataView> = {}): DataView {
   return {
@@ -109,12 +111,22 @@ function noticesOf(
   meta: ResultMeta | null,
   announcement: ResultAnnouncement | null,
   hasTable = meta !== null && viewKind(meta.recordType) === 'table',
+  pages: LaterPagesView | null = null,
 ): string[] {
   if (meta === null) return [];
   const notices: string[] = [];
   const partial = partialNotice(meta.errors);
   if (partial !== null) notices.push(partial);
-  if (announcement !== null) {
+  if (pages !== null) {
+    if (pages.more || pages.truncated || pages.missing) {
+      notices.push(showingFirst(pages.loaded));
+      if (pages.hasTable) notices.push(LOADED_ROWS_COPY);
+      if (pages.missing) notices.push(PAGES_MISSING_COPY);
+    }
+  } else if (announcement !== null && meta.more === true) {
+    notices.push(showingFirst(meta.records));
+    if (hasTable) notices.push(LOADED_ROWS_COPY);
+  } else if (announcement !== null) {
     if (announcement.recordsCapped) {
       notices.push(showingFirst(announcement.records));
       if (hasTable) notices.push(LOADED_ROWS_COPY);
@@ -233,9 +245,15 @@ function pluginView(
   summary: PanelSummary,
   plugin: PluginPanel,
   nowMs: number,
+  precomputed?: LaterPagesView | null,
 ): DataView {
   const { announcement } = plugin;
   const { drawn } = state.plugin;
+  const pages = precomputed !== undefined ? precomputed : laterPagesOf({
+    drawn, announcement, pages: pagesOf(state.plugin), session: state.session, connected: state.connected,
+  });
+  const problem: DataLine[] = pages?.problem == null ? []
+    : [{ text: `Couldn't load more: ${shownError(pages.problem.message)}`, alert: pages.problem.alert }];
   const firstFailure = announcement !== null && drawn === null ? unshownFailure(state, announcement) : null;
   const raw = summary.error?.message ?? null;
   const message = raw === null ? null : shownError(raw);
@@ -269,7 +287,7 @@ function pluginView(
           pending: newer.pending,
           greyed: true,
           content: true,
-          notices: noticesOf(drawn.meta, described, drawn.hasTable),
+          notices: noticesOf(drawn.meta, described, drawn.hasTable, pages),
         });
       }
       if (firstFailure !== null) lines.push(firstFailure.line);
@@ -286,7 +304,7 @@ function pluginView(
         pending: newer.pending,
         greyed: true,
         content: true,
-        notices: noticesOf(drawn.meta, described, drawn.hasTable),
+        notices: noticesOf(drawn.meta, described, drawn.hasTable, pages),
       });
     }
     const lines: DataLine[] = message === null ? [] : [{ text: message, alert: true }];
@@ -323,16 +341,23 @@ function pluginView(
   const common = {
     content: true,
     greyed: described.mark === 'failed' || (kindRefresh && (newer.pending || newer.lines.length > 0)),
-    notices: noticesOf(drawn.meta, described, drawn.hasTable),
+    notices: noticesOf(drawn.meta, described, drawn.hasTable, pages),
     ...newer,
   };
+  const withProblem = { ...common, lines: [...common.lines, ...problem] };
   const ago = `· ${updatedAgo(described.asOfMs, nowMs)}`;
-  if (stale) return base('stale', { glyph: 'dashed-ring', word: 'Stale', detail: ago, ...common });
-  return base('current', { glyph: 'check', word: 'Current', detail: ago, ...common });
+  if (stale) return base('stale', { glyph: 'dashed-ring', word: 'Stale', detail: ago, ...withProblem });
+  return base('current', { glyph: 'check', word: 'Current', detail: ago, ...withProblem });
 }
 
 /** Maps the machine's state and the panel's list entry to what the data panel draws. */
-export function dataView(state: DataState, entry: PanelEntry, id: string, nowMs: number): DataView {
+export function dataView(
+  state: DataState,
+  entry: PanelEntry,
+  id: string,
+  nowMs: number,
+  pages?: LaterPagesView | null,
+): DataView {
   switch (entry.kind) {
     case 'loading':
       return base('loading', LOADING);
@@ -346,7 +371,7 @@ export function dataView(state: DataState, entry: PanelEntry, id: string, nowMs:
       const plugin = entry.summary.plugin ?? null;
       return plugin === null
         ? staticView(state, entry, id, nowMs)
-        : pluginView(state, entry.summary, plugin, nowMs);
+        : pluginView(state, entry.summary, plugin, nowMs, pages);
     }
   }
 }

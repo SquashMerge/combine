@@ -1,6 +1,6 @@
 ---
 name: panels
-description: Show Mermaid diagrams and Markdown notes as Combine panels next to this terminal, fix a failed diagram with update_panel until it is validated, and show records as a table, log or chart in a window over the app. Use it to draw a diagram, keep a note beside the code, show data, or repair, place or remove a panel.
+description: Show Mermaid diagrams and Markdown notes as Combine panels next to this terminal, fix a failed diagram with update_panel until it is validated, and show supported records as a table, log or chart in a window over the app. Detail and diff types have no default records view. Use it to draw a diagram, keep a note beside the code, show data, or repair, place or remove a panel.
 ---
 # Combine panels
 
@@ -10,7 +10,7 @@ A panel is a tab beside this terminal in the Combine app. It belongs to this ter
 
 - `mermaid`: Mermaid 12.1.0 syntax, checked by Pele 1.13.0, the renderer the app uses.
 - `markdown`: CommonMark without raw HTML.
-- `records`: records you pass in, drawn as a table, a log or a chart. It opens in a window over the app rather than in a tab: see Show records.
+- `records`: records you pass in, drawn as a table, a log or a chart for supported types. It opens in a window over the app rather than in a tab: see Show records.
 
 Another kind, the plugin panel, runs a loader and has no content, and the built-in Events panel shows space events. See `skill://combine/plugins/SKILL.md`.
 
@@ -32,12 +32,12 @@ update_panel {"panel": "panel-1", "content": "flowchart TD\n  A[Start] --> B[Fin
 
 ## Show records
 
-`create_panel` with `renderer` "records" and `records` shows data you already have.
+`create_panel` with `renderer` "records" and `records` accepts data you already have.
 
 - `records` is a result envelope, `{type, records, as_of, errors}`, of a record type Combine ships, the shape a loader returns. `combine/row@1` also needs `columns` and `combine/series@1` needs `x_axis`, declared as for `run_loader`. The optional `title`, `id` and `idempotency_key` work as for any panel. See `skill://combine/loaders/SKILL.md` for the record types and their schemas.
-- The records are checked as a loader's result is: 960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points in a series result, across all its series. A refusal is `invalid_field` with field `records`, `columns` or `x_axis`. Ask the source for one page and only the fields you show.
+- The result is capped at 960 KiB, with 256 KiB per detail or diff record and 8 KiB per other record. An issue or pull request detail result must hold exactly one record. A diff or table result holds at most 1,000 records, and a series result holds at most 1,000 points across all its series. A refusal is `invalid_field` with field `records`, `columns` or `x_axis`. Ask the source for one page and only the fields you show.
 - The panel is `validated` at once. It is always scratch, so `lifetime` "persistent" is refused with `invalid_field`, and it is never placed in a tile, so `placement` is refused with `invalid_field`. `content` and `params` are refused.
-- The app shows it in a window over the app: rows, issues, pull requests and checks as a table, logs as a log and series as a chart. The user closes it, which deletes it, or pins it, which keeps it in the project and puts it in the focused tile. Until then it expires 7 days after its last change, like any scratch panel.
+- The panel opens in a window over the app: rows, issues, pull requests and checks draw as a table, logs as a log and series as a chart. `combine/issue_detail@1`, `combine/pull_request_detail@1` and `combine/diff@1` are admitted but have no default records view. The user closes the panel, which deletes it, or pins it, which keeps it in the project and puts it in the focused tile. Until then it expires 7 days after its last change, like any scratch panel.
 - `update_panel` changes only its title. To show other records, create a new panel.
 
 ```

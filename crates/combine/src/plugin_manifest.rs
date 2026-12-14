@@ -16,6 +16,7 @@ use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
 
 use crate::event_trigger::{check_on_event, parse_on_event, EventTrigger};
+use crate::settings::valid_mcp_tool;
 use crate::strict_json::{parse_strict, StrictJsonError, StrictValue, STRICT_DEPTH_MAX};
 
 /// The most bytes plugin.json may hold.
@@ -46,7 +47,7 @@ pub const PARAM_PATTERN_MAX_BYTES: usize = 1_024;
 pub const TITLE_MAX_BYTES: usize = 256;
 /// The most bytes of a description.
 pub const DESCRIPTION_MAX_BYTES: usize = 1_024;
-/// The most CLI labels a plugin declares.
+/// The most CLI labels and MCP tools a plugin declares in all.
 pub const CAPABILITIES_MAX: usize = 64;
 /// The shortest `refresh.interval_secs`.
 pub const INTERVAL_MIN_SECS: u32 = 10;
@@ -315,6 +316,8 @@ pub struct PluginManifest {
     pub description: Option<String>,
     /// The CLI labels the plugin's loaders may call, in byte order.
     pub capabilities: Vec<String>,
+    /// The MCP `server/tool` names the plugin declares, in byte order.
+    pub mcp_capabilities: Vec<String>,
     /// The kinds the plugin declares, in declared order.
     pub kinds: Vec<String>,
     pub panels: BTreeMap<String, PanelType>,
@@ -554,9 +557,9 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
         }
         other => other.map(str::to_owned),
     };
-    let capabilities = match field(top, "capabilities") {
+    let (capabilities, mcp_capabilities) = match field(top, "capabilities") {
         Some(value) => parse_capabilities(value)?,
-        None => Vec::new(),
+        None => (Vec::new(), Vec::new()),
     };
     let kinds = match field(top, "kinds") {
         Some(value) => parse_kinds(value)?,
@@ -602,6 +605,7 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
         release,
         description,
         capabilities,
+        mcp_capabilities,
         kinds,
         panels: parsed,
     })
@@ -634,15 +638,27 @@ fn parse_kinds(value: &StrictValue) -> Result<Vec<String>, ManifestError> {
     Ok(names.into_iter().map(str::to_owned).collect())
 }
 
-fn parse_capabilities(value: &StrictValue) -> Result<Vec<String>, ManifestError> {
-    let caps = |detail: String| fail(ManifestErrorKind::Capabilities, detail);
+fn parse_capabilities(value: &StrictValue) -> Result<(Vec<String>, Vec<String>), ManifestError> {
     let entries = value.as_object().unwrap_or(&[]);
-    if entries.iter().any(|(key, _)| key != "cli") {
-        return Err(caps("capabilities has a field other than cli".to_owned()));
+    if entries.iter().any(|(key, _)| key != "cli" && key != "mcp") {
+        return Err(fail(
+            ManifestErrorKind::Capabilities,
+            "capabilities has a field other than cli or mcp",
+        ));
     }
-    let Some(cli) = field(entries, "cli") else {
-        return Ok(Vec::new());
+    let cli = match field(entries, "cli") {
+        Some(value) => parse_cli_capabilities(value)?,
+        None => Vec::new(),
     };
+    let mcp = match field(entries, "mcp") {
+        Some(value) => parse_mcp_capabilities(value, cli.len())?,
+        None => Vec::new(),
+    };
+    Ok((cli, mcp))
+}
+
+fn parse_cli_capabilities(cli: &StrictValue) -> Result<Vec<String>, ManifestError> {
+    let caps = |detail: String| fail(ManifestErrorKind::Capabilities, detail);
     let labels: Option<Vec<&str>> = cli
         .as_array()
         .and_then(|items| items.iter().map(StrictValue::as_str).collect());
@@ -672,6 +688,45 @@ fn parse_capabilities(value: &StrictValue) -> Result<Vec<String>, ManifestError>
     let mut labels: Vec<String> = labels.into_iter().map(str::to_owned).collect();
     labels.sort();
     Ok(labels)
+}
+
+fn parse_mcp_capabilities(
+    mcp: &StrictValue,
+    cli_count: usize,
+) -> Result<Vec<String>, ManifestError> {
+    let caps = |detail: String| fail(ManifestErrorKind::Capabilities, detail);
+    let names: Option<Vec<&str>> = mcp
+        .as_array()
+        .and_then(|items| items.iter().map(StrictValue::as_str).collect());
+    let Some(names) = names else {
+        return Err(caps(
+            "capabilities.mcp must be a list of strings".to_owned(),
+        ));
+    };
+    let count = cli_count + names.len();
+    if count > CAPABILITIES_MAX {
+        return Err(caps(format!(
+            "capabilities holds {count} CLI labels and MCP tools in all; the limit is {CAPABILITIES_MAX}"
+        )));
+    }
+    for (i, name) in names.iter().enumerate() {
+        if !name
+            .split_once('/')
+            .is_some_and(|(server, tool)| valid_cli_label(server) && valid_mcp_tool(tool))
+        {
+            return Err(caps(format!(
+                "capabilities.mcp[{i}] must be <server>/<tool>, with server [a-z0-9][a-z0-9-]{{0,63}} and tool [A-Za-z0-9_.-]{{1,128}}"
+            )));
+        }
+        if let Some(j) = names[..i].iter().position(|earlier| earlier == name) {
+            return Err(caps(format!(
+                "capabilities.mcp[{i}] repeats capabilities.mcp[{j}]"
+            )));
+        }
+    }
+    let mut names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+    names.sort();
+    Ok(names)
 }
 
 const PANEL_FIELDS: [&str; 11] = [
@@ -1285,7 +1340,7 @@ pub fn json_len(text: &str) -> usize {
         .sum()
 }
 
-const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1";
+const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1";
 
 fn refuse(detail: String) -> ManifestError {
     fail(ManifestErrorKind::Panel, detail)
@@ -1372,7 +1427,10 @@ fn check_descriptor(
     let record_type = produces;
     let is_row = record_type == "combine/row@1";
     let is_series = record_type == "combine/series@1";
-    let is_table = !is_series && record_type != "combine/log@1";
+    let is_table = matches!(
+        record_type,
+        "combine/row@1" | "combine/issue@1" | "combine/pull_request@1" | "combine/check@1"
+    );
     let refusal = check_columns(is_row, columns.as_deref())
         .or_else(|| check_x_axis(is_series, x_axis))
         .or_else(|| check_paging(record_type, is_table, paging))
@@ -1446,7 +1504,12 @@ fn check_x_axis(is_series: bool, x_axis: Option<&str>) -> Option<String> {
 fn check_paging(record_type: &str, is_table: bool, paging: Option<(&str, &str)>) -> Option<String> {
     let (mode, key) = paging?;
     if !is_table {
-        return Some("combine/log@1 and combine/series@1 take no paging".to_owned());
+        return Some(match record_type {
+            "combine/log@1" | "combine/series@1" => {
+                "combine/log@1 and combine/series@1 take no paging".to_owned()
+            }
+            _ => format!("{record_type} takes no paging"),
+        });
     }
     if !matches!(mode, "append" | "snapshot") {
         return Some("paging mode is append or snapshot".to_owned());

@@ -33,6 +33,7 @@ fn manifest() -> ExecutionManifest {
         plugin_hash: "a".repeat(64),
         panel_type: "issue-list".into(),
         capabilities: vec!["jira-search".into()],
+        mcp_capabilities: Vec::new(),
         paging: Some(("snapshot".into(), "/ref".into())),
         params: BTreeMap::from([
             ("jql".to_owned(), json!("statusCategory != Done")),
@@ -644,6 +645,9 @@ fn approving_one_manifest_trusts_no_other() {
     other = manifest();
     other.plugin_hash = "b".repeat(64);
     assert_eq!(view.approval(&other.manifest_hash()), None);
+    other = manifest();
+    other.mcp_capabilities.push("jira/Issue.Read".into());
+    assert_eq!(view.approval(&other.manifest_hash()), None);
     assert_eq!(view.approval("nothing"), None);
 }
 
@@ -937,6 +941,9 @@ fn a_changed_plugin_or_parameter_is_never_derived() {
         view.value_derived_approval(&capability, "issues", &params),
         None
     );
+    let mut mcp = changed.clone();
+    mcp.mcp_capabilities.push("jira/Issue.Read".into());
+    assert_eq!(view.value_derived_approval(&mcp, "issues", &params), None);
     let mut moved = changed.clone();
     moved.space = "/work/q".into();
     assert_eq!(view.value_derived_approval(&moved, "issues", &params), None);

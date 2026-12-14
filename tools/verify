@@ -13,7 +13,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-heavy=${COMBINE_HEAVY_SH:-/Users/jcarreira/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh}
+heavy=${COMBINE_HEAVY_SH:-$HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh}
 if [ -z "${MIMIR_HEAVY_LOCK_HELD:-}" ] && [ -x "$heavy" ]; then
   exec "$heavy" sh "$0" "$@"
 fi
@@ -106,6 +106,8 @@ python3 -I -B tools/run-each/test_run_each.py
 if [ -f app/web/package-lock.json ]; then
   step "frontend: npm ci, typecheck, tests"
   npm ci --prefix app/web --ignore-scripts
+  ./tools/build-binder --check
+  node --test tools/build-binder.test.cjs
   npm run --prefix app/web check
 fi
 

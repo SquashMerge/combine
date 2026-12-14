@@ -1,9 +1,16 @@
-//! Builds the loader engine the daemon runs with (SPEC.md, Loaders).
+//! Builds the loader engine and the View definition checker (SPEC.md, Loaders).
 
 use std::sync::Arc;
 
-use crate::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
-use crate::ports::{CliSources, LoaderEngine, NoCliSources, WallClock};
+use crate::adapters::loader::{
+    EngineShape, LoaderLimits, QuickJsLoaderEngine, QuickJsViewCheck, LOADER_MEMORY_LIMIT,
+};
+use crate::ports::{CliSources, LoaderEngine, McpSources, NoCliSources, ViewCheck, WallClock};
+
+/// Constructs a checker without starting a loader pool or taking a worker place.
+pub fn build_view_check() -> Arc<dyn ViewCheck> {
+    Arc::new(QuickJsViewCheck::new(LOADER_MEMORY_LIMIT))
+}
 
 /// Starts the loader engine on its own thread, with no CLI sources.
 pub fn build(limits: LoaderLimits, wall: Arc<dyn WallClock>) -> Arc<dyn LoaderEngine> {
@@ -19,6 +26,25 @@ pub fn build_with_sources(
     sources: Arc<dyn CliSources>,
 ) -> Arc<dyn LoaderEngine> {
     let engine = QuickJsLoaderEngine::start_with_sources(limits, wall, sources);
+    report_engine(engine)
+}
+
+pub fn build_with_mcp(
+    limits: LoaderLimits,
+    wall: Arc<dyn WallClock>,
+    sources: Arc<dyn CliSources>,
+    mcp: Arc<dyn McpSources>,
+) -> Arc<dyn LoaderEngine> {
+    report_engine(QuickJsLoaderEngine::start_with_mcp(
+        EngineShape::loaders_with(limits),
+        wall,
+        sources,
+        mcp,
+        tokio::runtime::Handle::current(),
+    ))
+}
+
+fn report_engine(engine: QuickJsLoaderEngine) -> Arc<dyn LoaderEngine> {
     if let Some(reason) = engine.refused() {
         eprintln!("combined: the loader engine can't start: {reason}");
     }
@@ -42,8 +68,15 @@ pub fn build_lane(wall: Arc<dyn WallClock>) -> Arc<dyn LoaderEngine> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{LoaderEngineError, LoaderEvents, LoaderOutput, LoaderRequest};
+    use crate::model::SpaceId;
+    use crate::ports::{
+        LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderView,
+        LoaderViewVerdict, McpAccess, RecordSchema, RunFence, ScheduledLoaderRequest,
+        ScheduledViewOutcome, ViewDiagnostic,
+    };
     use futures::executor::block_on;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
     struct Fixed;
 
@@ -55,10 +88,12 @@ mod tests {
 
     fn request(source: &str) -> LoaderRequest {
         LoaderRequest {
+            page: None,
             source: source.to_owned(),
             params: "{}".to_owned(),
             selection: None,
             allowed_cli: None,
+            mcp_access: McpAccess::Denied,
             events: LoaderEvents::default(),
             may_stream: false,
             record_schema: None,
@@ -77,6 +112,40 @@ mod tests {
     }
 
     #[test]
+    fn v2_scheduled_reply_keeps_the_terminal_clock_sample() {
+        struct MovingWall(AtomicU64);
+
+        impl WallClock for MovingWall {
+            fn now_unix_ms(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        let wall = Arc::new(MovingWall(AtomicU64::new(1_000)));
+        let engine = build(LoaderLimits::default(), wall.clone());
+        let (view, key) = LoaderView::new("{}".into(), 900, move |run| {
+            assert_eq!(run.finished_ms, 1_000);
+            wall.0.store(1_500, Ordering::Relaxed);
+            LoaderPreflight::BareArray
+        });
+        let request = ScheduledLoaderRequest {
+            loader: LoaderRequest {
+                record_schema: Some(RecordSchema::Registry("combine/log@1".into())),
+                ..request("export default () => [];")
+            },
+            view: Some(view),
+        };
+        let reply =
+            block_on(engine.run_scheduled(SpaceId("/work".into()), request, RunFence::new()))
+                .expect("a worker reply");
+        let (run, ScheduledViewOutcome::Checked(receipt)) = reply.into_parts() else {
+            panic!("the worker did not return a receipt");
+        };
+        assert_eq!(receipt.verdict_for(&key), Some(LoaderViewVerdict::Passed));
+        assert_eq!(run.finished_ms, 1_000);
+    }
+
+    #[test]
     fn zero_limits_answer_unavailable() {
         let engine = build(
             LoaderLimits {
@@ -87,5 +156,28 @@ mod tests {
         );
         let answer = block_on(engine.run(request("export default () => [];")));
         assert!(matches!(answer, Err(LoaderEngineError::Unavailable(_))));
+    }
+
+    #[test]
+    fn view_check_returns_authored_diagnostics_in_order() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let answer = build_view_check().check(
+            r#"{"node":"stack","bogus":1,"children":[{"node":"nope"}]}"#,
+            Arc::new(move || Instant::now() >= deadline),
+            Arc::default(),
+        );
+        assert_eq!(
+            answer,
+            Ok(vec![
+                ViewDiagnostic {
+                    pointer: "/bogus".into(),
+                    message: "isn't a member of a stack node".into(),
+                },
+                ViewDiagnostic {
+                    pointer: "/children/0/node".into(),
+                    message: "names no node the view language has".into(),
+                },
+            ]),
+        );
     }
 }

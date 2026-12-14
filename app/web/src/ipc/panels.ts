@@ -21,6 +21,7 @@ import {
   GET_PANEL_RESULT_COMMAND,
   PANELS_EVENT,
   PIN_PANEL_COMMAND,
+  REQUEST_PAGE_COMMAND,
   REOPEN_PANEL_COMMAND,
   REPORT_RENDER_COMMAND,
   SAVE_SETTING_COMMAND,
@@ -166,6 +167,10 @@ export function createTauriPanelPort(): PanelPort {
       }
       if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
       return replies.waitKind(hostId, id, hash);
+    },
+    async requestPage(hostId, space, panel, cursor) {
+      const id = await send(REQUEST_PAGE_COMMAND, hostId, { hostId, space, panel, cursor });
+      return replies.waitPage(hostId, id);
     },
     fetchExecutionManifest: fetchManifest,
     approvePanel: (hostId, space, panel, manifestHash) =>

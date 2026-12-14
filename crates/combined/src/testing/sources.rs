@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::model::{parse_host_settings, Millis, SettingsError, SpaceId};
+use crate::model::{parse_host_settings, HostSettings, Millis, SettingsError, SpaceId};
 use crate::ports::{
-    CliCommand, CommandDone, CommandEnd, Monotonic, RunningCommand, SettingsSnapshot,
+    ApprovedMcp, CliCommand, CommandDone, CommandEnd, McpExecution, McpFailure, McpGrant,
+    McpGrants, McpResult, McpRunner, McpTool, Monotonic, RunningCommand, SettingsSnapshot,
     SettingsState, SettingsWatch, SourceRunner, StreamCommand, StreamEnd, StreamLine, StreamRunner,
     StreamSink,
 };
@@ -273,7 +274,23 @@ impl Monotonic for FakeMonotonic {
 
 /// A [`SettingsWatch`] a test sets.
 pub struct FixedSettings {
-    snapshot: Mutex<SettingsSnapshot>,
+    current: Mutex<FixedCurrent>,
+}
+
+struct FixedCurrent {
+    snapshot: SettingsSnapshot,
+    grants: McpGrants,
+}
+
+impl FixedCurrent {
+    fn publish(&mut self, settings: HostSettings, state: SettingsState) {
+        let settings = Arc::new(settings);
+        self.grants.publish(&settings, || {
+            self.snapshot.settings = Arc::clone(&settings);
+            self.snapshot.state = state;
+            self.snapshot.generation += 1;
+        });
+    }
 }
 
 impl Default for FixedSettings {
@@ -286,7 +303,10 @@ impl FixedSettings {
     /// No settings file.
     pub fn new() -> FixedSettings {
         FixedSettings {
-            snapshot: Mutex::new(SettingsSnapshot::missing()),
+            current: Mutex::new(FixedCurrent {
+                snapshot: SettingsSnapshot::missing(),
+                grants: McpGrants::default(),
+            }),
         }
     }
 
@@ -297,23 +317,21 @@ impl FixedSettings {
         settings
     }
 
-    fn lock(&self) -> MutexGuard<'_, SettingsSnapshot> {
-        self.snapshot.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, FixedCurrent> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Valid text replaces the settings and moves the generation. Invalid text keeps the last
     /// good settings and sets the state to Invalid.
     pub fn set_text(&self, text: &str) -> Result<(), SettingsError> {
-        let mut snapshot = self.lock();
+        let mut current = self.lock();
         match parse_host_settings(text) {
             Ok(settings) => {
-                snapshot.settings = Arc::new(settings);
-                snapshot.state = SettingsState::Loaded;
-                snapshot.generation += 1;
+                current.publish(settings, SettingsState::Loaded);
                 Ok(())
             }
             Err(error) => {
-                snapshot.state = SettingsState::Invalid(error.clone());
+                current.snapshot.state = SettingsState::Invalid(error.clone());
                 Err(error)
             }
         }
@@ -321,16 +339,40 @@ impl FixedSettings {
 
     /// The file is gone: no entries, and a new generation.
     pub fn remove(&self) {
-        let mut snapshot = self.lock();
-        let generation = snapshot.generation + 1;
-        *snapshot = SettingsSnapshot::missing();
-        snapshot.generation = generation;
+        self.lock()
+            .publish(HostSettings::empty(), SettingsState::Missing);
     }
 }
 
 impl SettingsWatch for FixedSettings {
     fn current(&self) -> SettingsSnapshot {
-        self.lock().clone()
+        self.lock().snapshot.clone()
+    }
+
+    fn mcp_grant(&self, tool: &McpTool) -> Option<McpGrant> {
+        self.lock().grants.get(tool)
+    }
+}
+
+/// A fixture that is not exercising MCP must never reach its transport.
+pub struct NoMcpRunner;
+
+#[async_trait::async_trait]
+impl McpRunner for NoMcpRunner {
+    fn eligible(&self, _: &ApprovedMcp) -> Result<(), McpFailure> {
+        panic!("fixture reached MCP eligibility")
+    }
+
+    async fn execute(&self, _: McpExecution) -> Result<McpResult, McpFailure> {
+        panic!("fixture reached MCP execution")
+    }
+
+    async fn retire(&self, _: &str, _: &str) {
+        panic!("fixture reached MCP retirement")
+    }
+
+    async fn shutdown(&self) {
+        panic!("fixture reached MCP shutdown")
     }
 }
 

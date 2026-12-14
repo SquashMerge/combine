@@ -1,7 +1,10 @@
 //! Reads the host's settings.json and keeps it current (SPEC.md, Data sources).
 //!
 //! The file is read whole, strictly, through [`parse_host_settings`]. A notify watch on its
-//! folder and a re-read every 30 s notice a change, including a rename over the file. A file
+//! folder, a check of the file's identity every second and a re-read every 30 s notice a change,
+//! including a rename over the file. The check is what bounds how late a change, such as a
+//! revoked approval, takes effect: on macOS the watch's events come through `fseventsd`, which
+//! under heavy file activity elsewhere on the host delivers them minutes late (#320). A file
 //! that is invalid or can't be read keeps the last good settings; a missing one empties them.
 //! One line is logged each time the bytes change, with the path, the error kind and its detail,
 //! and never any of the file's text.
@@ -9,18 +12,19 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{RecursiveMode, Watcher};
 
+use super::file_watch::{self, Armed};
 use crate::model::{
     parse_host_settings, EntryState, HostSettings, SettingsError, SettingsErrorKind,
     SETTINGS_MAX_BYTES,
 };
-use crate::ports::{SettingsSnapshot, SettingsState, SettingsWatch};
+use crate::ports::{McpGrant, McpGrants, McpTool, SettingsSnapshot, SettingsState, SettingsWatch};
 
 /// How often the file is read again even when the watch reported nothing, and a watch that
 /// failed to arm is tried again.
@@ -36,15 +40,31 @@ enum Found {
 
 struct Current {
     snapshot: SettingsSnapshot,
+    grants: McpGrants,
     last: Option<Found>,
     /// A valid file was loaded at some point.
     loaded_once: bool,
+}
+
+impl Current {
+    fn publish(&mut self, settings: HostSettings, state: SettingsState) {
+        let settings = Arc::new(settings);
+        let generation = self.snapshot.generation + 1;
+        self.grants.publish(&settings, || {
+            self.snapshot = SettingsSnapshot {
+                settings: Arc::clone(&settings),
+                state,
+                generation,
+            };
+        });
+    }
 }
 
 struct Inner {
     path: PathBuf,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     current: Mutex<Current>,
+    reading: Mutex<()>,
 }
 
 /// settings.json, read and watched.
@@ -60,12 +80,36 @@ impl FsSettingsWatch {
 
     /// Reads `path` once, then watches it from the `combined-settings` thread.
     pub fn start_with_log(path: PathBuf, log: Arc<dyn Fn(&str) + Send + Sync>) -> FsSettingsWatch {
+        FsSettingsWatch::start_inner(path, log, arm, None)
+    }
+
+    /// [`FsSettingsWatch::start_with_log`] with a watch that is armed but never reports an event,
+    /// as when `fseventsd` holds the events back. Returns once the thread has armed it and read
+    /// the file, so a change made after this returns can only be seen by the thread's own checks.
+    #[cfg(feature = "test-support")]
+    pub fn start_without_events(
+        path: PathBuf,
+        log: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> FsSettingsWatch {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let deaf: ArmFn = |_, _| Some(Box::new(()));
+        let watch = FsSettingsWatch::start_inner(path, log, deaf, Some(ready_tx));
+        let _ = ready_rx.recv();
+        watch
+    }
+
+    fn start_inner(
+        path: PathBuf,
+        log: Arc<dyn Fn(&str) + Send + Sync>,
+        arm: ArmFn,
+        ready: Option<mpsc::Sender<()>>,
+    ) -> FsSettingsWatch {
         let watch = FsSettingsWatch::unwatched(path, log);
         let weak = Arc::downgrade(&watch.inner);
         // A thread that won't spawn leaves the settings as read at start.
         let _ = thread::Builder::new()
             .name("combined-settings".to_string())
-            .spawn(move || watch_loop(weak));
+            .spawn(move || watch_loop(weak, arm, ready));
         watch
     }
 
@@ -78,9 +122,11 @@ impl FsSettingsWatch {
                 log,
                 current: Mutex::new(Current {
                     snapshot: SettingsSnapshot::missing(),
+                    grants: McpGrants::default(),
                     last: None,
                     loaded_once: false,
                 }),
+                reading: Mutex::new(()),
             }),
         };
         watch.reread();
@@ -97,6 +143,10 @@ impl SettingsWatch for FsSettingsWatch {
     fn current(&self) -> SettingsSnapshot {
         self.inner.lock().snapshot.clone()
     }
+
+    fn mcp_grant(&self, tool: &McpTool) -> Option<McpGrant> {
+        self.inner.lock().grants.get(tool)
+    }
 }
 
 impl Inner {
@@ -105,8 +155,11 @@ impl Inner {
     }
 
     fn reread(&self) {
-        let read = read_file(&self.path);
         let line = {
+            // A manual reread and a watch notification must not publish in reverse
+            // read order. Readers of the effective settings don't take this lock.
+            let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+            let read = read_file(&self.path);
             let mut current = self.lock();
             if current.last.as_ref() == Some(&read) {
                 return;
@@ -128,11 +181,7 @@ impl Inner {
                 let was_loaded = current.loaded_once;
                 let changed = current.snapshot.state != SettingsState::Missing;
                 if changed {
-                    current.snapshot = SettingsSnapshot {
-                        settings: Arc::new(HostSettings::empty()),
-                        state: SettingsState::Missing,
-                        generation: current.snapshot.generation + 1,
-                    };
+                    current.publish(HostSettings::empty(), SettingsState::Missing);
                 }
                 current.loaded_once = false;
                 return was_loaded
@@ -159,11 +208,7 @@ impl Inner {
                             .iter()
                             .filter(|entry| settings.state(entry) == EntryState::Approved)
                             .count();
-                        current.snapshot = SettingsSnapshot {
-                            settings: Arc::new(settings),
-                            state: SettingsState::Loaded,
-                            generation: current.snapshot.generation + 1,
-                        };
+                        current.publish(settings, SettingsState::Loaded);
                         current.loaded_once = true;
                         return Some(format!(
                             "{path} loaded: {sources} CLI sources, {approved} approved"
@@ -209,9 +254,12 @@ fn read_file(path: &Path) -> Found {
     }
 }
 
+/// Arms a watch on the folder of `path` that sends a unit for each event, or None when it can't.
+type ArmFn = fn(&Path, &mpsc::Sender<()>) -> Option<Armed>;
+
 /// Arms a non-recursive watch on the file's folder, sending a unit for each event. A bare file
 /// name's folder is `.`, as in `wiring::config::config_dir`.
-fn arm(path: &Path, events: &mpsc::Sender<()>) -> Option<RecommendedWatcher> {
+fn arm(path: &Path, events: &mpsc::Sender<()>) -> Option<Armed> {
     let folder = match path.parent()? {
         parent if parent.as_os_str().is_empty() => Path::new("."),
         parent => parent,
@@ -222,32 +270,23 @@ fn arm(path: &Path, events: &mpsc::Sender<()>) -> Option<RecommendedWatcher> {
     })
     .ok()?;
     watcher.watch(folder, RecursiveMode::NonRecursive).ok()?;
-    Some(watcher)
+    Some(Box::new(watcher))
 }
 
-fn watch_loop(inner: Weak<Inner>) {
+/// Reads the file as [`file_watch::watch_loop`] says, through a watch `arm` arms. `ready` is told
+/// once the first attempt to arm has been made and, when it armed, the file read.
+fn watch_loop(inner: Weak<Inner>, arm: ArmFn, ready: Option<mpsc::Sender<()>>) {
+    let Some(path) = inner.upgrade().map(|inner| inner.path.clone()) else {
+        return;
+    };
     let (events_tx, events_rx) = mpsc::channel();
-    let mut watcher: Option<RecommendedWatcher> = None;
-    loop {
-        if watcher.is_none() {
-            let Some(path) = inner.upgrade().map(|inner| inner.path.clone()) else {
-                return;
-            };
-            watcher = arm(&path, &events_tx);
-            if watcher.is_some() {
-                // Whatever changed before the watch was armed.
-                if let Some(inner) = inner.upgrade() {
-                    inner.reread();
-                }
-            }
-        }
-        match events_rx.recv_timeout(REREAD) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
-        inner.reread();
-    }
+    file_watch::watch_loop(
+        inner,
+        &path,
+        REREAD,
+        &events_rx,
+        || arm(&path, &events_tx),
+        Inner::reread,
+        ready,
+    );
 }

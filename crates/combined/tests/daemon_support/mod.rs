@@ -470,7 +470,7 @@ impl DaemonProcess {
         DaemonProcess::spawn_command(scratch, paths, combined_command(scratch), args, config)
     }
 
-    fn spawn_command(
+    pub fn spawn_command(
         scratch: &ShortTempDir,
         paths: &DaemonPaths,
         mut command: Command,

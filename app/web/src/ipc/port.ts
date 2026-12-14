@@ -6,6 +6,7 @@ import type { DecimalU64, HostId, TermId } from '../model/ids';
 import type { LayoutEvent, LayoutOp } from '../model/layout';
 import type {
   ExecutionManifest,
+  PageOutcome,
   PanelContent,
   PanelResultContent,
   PanelsEvent,
@@ -138,6 +139,12 @@ export interface PanelPort {
     resultId: DecimalU64,
     urgent: boolean,
   ): Promise<PanelResultContent>;
+  /**
+   * Asks for the page `cursor` names after the last page of a paged panel's result; resolves with how the host
+   * answered, once it has, and rejects with PanelRequestError for an error reply, a disconnect or the timeout.
+   * A published page also arrives as a later page in the panel's announcement.
+   */
+  requestPage(hostId: HostId, space: string, panel: string, cursor: string): Promise<PageOutcome>;
   /** The host's exact kind definition for `hash`; rejects with PanelRequestError. */
   fetchKind(hostId: HostId, hash: string): Promise<JsonObject>;
   /** What approving a plugin panel would approve; rejects with PanelRequestError. */

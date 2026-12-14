@@ -1,0 +1,122 @@
+{
+  "version": 1,
+  "title": "Issue detail",
+  "record": "combine/issue_detail@1",
+  "selection": { "reads": "selected_issue" },
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "fields",
+        "fields": [
+          { "label": "ID", "value": { "node": "text", "value": "/issue/ref/id" } },
+          { "label": "Title", "value": { "node": "text", "value": "/issue/title" } },
+          { "label": "State", "value": { "node": "text", "value": "/issue/state" } },
+          { "label": "Assignees", "value": { "node": "chips", "value": "/issue/assignees" } },
+          { "label": "Labels", "value": { "node": "chips", "value": "/issue/labels" } },
+          { "label": "Updated", "value": { "node": "time", "value": "/issue/updated_at", "format": "datetime" } },
+          { "label": "URL", "value": { "node": "link", "label": "/issue/url", "url": "/issue/url" } }
+        ]
+      },
+      {
+        "node": "section",
+        "title": "Body",
+        "collapsible": false,
+        "children": [{ "node": "markdown", "value": "/body_markdown" }]
+      },
+      {
+        "node": "section",
+        "title": "Comments",
+        "collapsible": false,
+        "children": [
+          {
+            "node": "fields",
+            "fields": [
+              {
+                "label": "Comment coverage",
+                "value": {
+                  "node": "badge",
+                  "value": "{/comments_total:number|All comments shown}",
+                  "tone": "warning",
+                  "tones": { "All comments shown": "neutral" }
+                }
+              }
+            ]
+          },
+          { "node": "text", "value": "A number means partial and gives the source total." },
+          {
+            "node": "list",
+            "items": "/comments",
+            "item": {
+              "node": "stack",
+              "children": [
+                {
+                  "node": "fields",
+                  "fields": [
+                    { "label": "Author", "value": { "node": "text", "value": "/author" } },
+                    { "label": "Created", "value": { "node": "time", "value": "/created_at", "format": "datetime" } }
+                  ]
+                },
+                { "node": "markdown", "value": "/body_markdown" }
+              ]
+            },
+            "empty": { "node": "empty", "text": "No comments." }
+          }
+        ]
+      },
+      {
+        "node": "section",
+        "title": "Detail links",
+        "collapsible": false,
+        "children": [
+          {
+            "node": "list",
+            "items": "/links",
+            "item": {
+              "node": "fields",
+              "fields": [
+                { "label": "Label", "value": { "node": "text", "value": "/label" } },
+                { "label": "Relation", "value": { "node": "text", "value": "/rel" } },
+                { "label": "URL", "value": { "node": "text", "value": "/url" } },
+                { "label": "Type", "value": { "node": "text", "value": "/type" } },
+                { "label": "Backend", "value": { "node": "text", "value": "/ref/backend" } },
+                { "label": "Site", "value": { "node": "text", "value": "/ref/site" } },
+                { "label": "Scope", "value": { "node": "text", "value": "/ref/scope" } },
+                { "label": "ID", "value": { "node": "text", "value": "/ref/id" } },
+                { "label": "State", "value": { "node": "text", "value": "/state" } }
+              ]
+            },
+            "empty": { "node": "empty", "text": "No links." }
+          }
+        ]
+      },
+      {
+        "node": "section",
+        "title": "Record links",
+        "collapsible": false,
+        "children": [
+          {
+            "node": "list",
+            "items": "/issue/links",
+            "item": {
+              "node": "fields",
+              "fields": [
+                { "label": "Label", "value": { "node": "text", "value": "/label" } },
+                { "label": "Relation", "value": { "node": "text", "value": "/rel" } },
+                { "label": "URL", "value": { "node": "text", "value": "/url" } },
+                { "label": "Type", "value": { "node": "text", "value": "/type" } },
+                { "label": "Backend", "value": { "node": "text", "value": "/ref/backend" } },
+                { "label": "Site", "value": { "node": "text", "value": "/ref/site" } },
+                { "label": "Scope", "value": { "node": "text", "value": "/ref/scope" } },
+                { "label": "ID", "value": { "node": "text", "value": "/ref/id" } },
+                { "label": "State", "value": { "node": "text", "value": "/state" } }
+              ]
+            },
+            "empty": { "node": "empty", "text": "No links." }
+          }
+        ]
+      }
+    ],
+    "empty": { "node": "empty", "text": "No issue selected." }
+  }
+}

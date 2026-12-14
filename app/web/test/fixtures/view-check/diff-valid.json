@@ -1,0 +1,21 @@
+{
+  "name": "diff-valid",
+  "view": {
+    "node": "stack",
+    "children": [
+      { "node": "diff", "patch": "" },
+      {
+        "node": "list",
+        "item": {
+          "node": "diff",
+          "patch": "/file~1patch",
+          "truncated": "/flags/~0cut",
+          "on": { "key": { "F2": [{ "type": "copy", "value": "/file~1patch" }] } },
+          "empty": { "node": "empty", "text": "No files." },
+          "tooltip": "Patch for {/path}"
+        }
+      }
+    ]
+  },
+  "errors": []
+}

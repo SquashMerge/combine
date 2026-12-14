@@ -16,14 +16,14 @@ A client that attaches afterwards must see `rendered`. SPEC.md, rev 36, is the s
 
 | Machine | Role | Hardware | Software |
 | --- | --- | --- | --- |
-| `mini` (`jasons-mac-mini`) | agent host | Apple Silicon, macOS | `combined` and `combine` (release, protocol 7) under launchd |
+| `mini` (`homebox`) | agent host | Apple Silicon, macOS | `combined` and `combine` (release, protocol 7) under launchd |
 | personal MBP | client | Intel (x86_64), macOS | `Combine.app`, built on the mini for `x86_64-apple-darwin` |
 
 - **Build.** Everything was built from main `6819626` (PR #103 merged; wire protocol 7, SPEC rev 36).
   - **Daemon and shim:** `heavy-medium.sh cargo build --release -p combined -p combine@0.0.0`, installed to `/opt/homebrew/bin/combined` and `/opt/homebrew/bin/combine`. Then `launchctl kickstart -k` restarted the `com.squashmerge.combined` job. The M1 daemon (protocol 4) is kept as `/opt/homebrew/bin/combined.m1-backup`.
   - **App:** `heavy-medium.sh sh tools/csp-probe/x86_64.sh` built it, with no probe feature and no config override. Checks: `lipo -archs` is `x86_64`, and the bundle has no probe markers. It was copied to the MBP as a `ditto` zip.
 - **herdr-core.** The isolated `m1demo` session under `/tmp/m1d` ran herdr-core 0.1.22, core id `f7763bad5dc088a8699a5a336b039333`. Before the agent started, a status reply named that pinned id, and it differs from the default core's. `~/.config/combine/daemon.json` points `combined` at `/tmp/m1d/run/herdr-core/m1demo.sock`. The default herdr-core, which runs the agents working on this repo, was not used.
-- **Project.** The demo project `~/m2demo/jasons-mac-mini-diagrams` is a git repository holding only a README and a project `.mcp.json`. The `.mcp.json` registers one server, `combine`: `/opt/homebrew/bin/combine mcp --socket <the daemon's combined.sock>`. Nothing was added to any user-global agent config.
+- **Project.** The demo project `~/m2demo/homebox-diagrams` is a git repository holding only a README and a project `.mcp.json`. The `.mcp.json` registers one server, `combine`: `/opt/homebrew/bin/combine mcp --socket <the daemon's combined.sock>`. Nothing was added to any user-global agent config.
 - **Agent.** Claude Code 2.1.332 (`claude-opus-5-5`) ran headless inside a terminal of the demo core:
   - started with `hc run --bg --no-parent --name s9-agent`, with `HC_SESSION=m1demo` and the demo's scratch XDG paths;
   - the terminal got `HC_TERMINAL_ID=t5` and `HC_TERMINAL_SOCKET=/tmp/m1d/run/herdr-core/m1demo.sock`;
@@ -50,8 +50,8 @@ The prompt asked for a Mermaid class diagram titled "Combine daemon": Daemon, Co
 The run took 22.4 s over 6 turns and ended without error. No call answered `validating`. The daemon's audit log has one line per mutating call:
 
 ```
-combined: mcp create_panel space="/Users/jcarreira/m2demo/jasons-mac-mini-diagrams" slot=null panel="panel-1048577" revision=1048578 state=failed
-combined: mcp update_panel space="/Users/jcarreira/m2demo/jasons-mac-mini-diagrams" slot=null panel="panel-1048577" revision=1048579 state=validated
+combined: mcp create_panel space="/Users/me/m2demo/homebox-diagrams" slot=null panel="panel-1048577" revision=1048578 state=failed
+combined: mcp update_panel space="/Users/me/m2demo/homebox-diagrams" slot=null panel="panel-1048577" revision=1048579 state=validated
 ```
 
 On disk, `.workspace/panels/panel-1048577/` holds `panel.json`, which has `created_by: { "type": "agent", "slot": null }` and no `placement`, and the repaired 35-line `diagram.mmd`. The daemon placed the panel in the first tile: `layout.json`'s `main` tile lists `.active-terminal` and `panel-1048577`, with the panel active.
@@ -62,7 +62,7 @@ An independent check confirmed the state before any client attached. A driver in
 
 The x86_64 `Combine.app` was opened on the MBP. Its `hosts.json` is unchanged from M1.
 
-- **Hosts.** The rail showed `mini` as Connected, with the space `jasons-mac-mini-diagrams`. `work-mbp` showed `protocol version mismatch: client 7, daemon 4`, since that host still runs the M1 daemon. That's expected, and not part of this check.
+- **Hosts.** The rail showed `mini` as Connected, with the space `homebox-diagrams`. `work-mbp` showed `protocol version mismatch: client 7, daemon 4`, since that host still runs the M1 daemon. That's expected, and not part of this check.
 - **The panel.** Selecting the space showed the `main` tile with the tabs **Active terminal** and **Combine daemon**, the panel active. The diagram was fully drawn:
   - class boxes with their members;
   - `«interface»` on TerminalBackend;
@@ -80,6 +80,6 @@ The x86_64 `Combine.app` was opened on the MBP. Its `hosts.json` is unchanged fr
 
 ## Notes
 
-- **The terminal list.** The space's navigator listed the agent's terminal as `sh /Users/jcarreira/m2demo/s9-run-agent.sh`, `exited`, since the headless run had finished.
+- **The terminal list.** The space's navigator listed the agent's terminal as `sh /Users/me/m2demo/s9-run-agent.sh`, `exited`, since the headless run had finished.
 - **The app's look.** The app is still unstyled: system serif type and plain buttons. The brand restyle is planned as the next slice, after the logo and app-icon change (#108). Panel sets and loader-backed panels are being planned in #107.
 - **`work-mbp`.** It wasn't updated for M2. Updating it means installing the protocol 7 `combined` there, as on the mini.

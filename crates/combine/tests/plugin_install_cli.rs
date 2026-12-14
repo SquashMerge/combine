@@ -605,7 +605,7 @@ fn a_malformed_manifest_is_refused_with_its_message() {
     for (text, expected) in [
         (
             r#"{"version":1,"name":"a","release":"1.0.0","panels":{"p":{"title":"P","produces":"combine/nope@1","loader":"l.js"}}}"#,
-            "panel: panels.p.produces must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1",
+            "panel: panels.p.produces must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1",
         ),
         (
             r#"{"version":1,"name":"a","release":"1.0.0","panels":{"p":{"title":"P","produces":"combine/log@1","loader":"missing.js"}}}"#,

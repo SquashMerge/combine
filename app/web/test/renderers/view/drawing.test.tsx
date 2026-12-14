@@ -4,16 +4,20 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, expect, it, vi } from 'vitest';
 import type { RenderOutcome } from '../../../src/model/render';
 import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
-import { errorText } from '../../../src/renderers/view/binder';
+import { bindView, errorText } from '../../../src/renderers/view/binder';
 import type { BoundNode, ViewError } from '../../../src/renderers/view/binder';
+import { useMarkdown } from '../../../src/renderers/view/markdown';
+import { validateBoundInputs } from '../../../src/renderers/view/validate';
 import { View } from '../../../src/renderers/view/View';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 
 vi.mock(import('../../../src/renderers/lazy'), { spy: true });
+vi.mock(import('../../../src/renderers/view/markdown'), { spy: true });
 
 afterEach(() => {
   vi.mocked(renderSource).mockReset();
   vi.mocked(loadRecordsTable).mockClear();
+  vi.mocked(useMarkdown).mockClear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.head.querySelector('style[data-test-view-layout]')?.remove();
@@ -108,6 +112,22 @@ function verify(node: BoundNode, root: Element, covered: Set<string>): void {
       }
       break;
     }
+    case 'diff': {
+      expect(root.className).toBe('combine-view__diff-node');
+      const patch = root.firstElementChild!;
+      expect(patch.className).toBe('combine-view__diff');
+      expect(patch.querySelector('.combine-view__diff-truncated')?.textContent)
+        .toBe(node.truncated ? 'Patch truncated' : undefined);
+      if (node.patch === '') {
+        expect(patch.querySelector('.combine-view__empty')?.textContent).toBe('No patch text.');
+      } else {
+        const lines = [...patch.querySelectorAll('code')].map((code) => code.textContent);
+        const expected = node.patch.replaceAll('\r\n', '\n').split('\n');
+        if (expected.at(-1) === '') expected.pop();
+        expect(lines).toEqual(expected);
+      }
+      break;
+    }
     case 'table': {
       const grid = within(root as HTMLElement).getByRole('grid');
       expect([...grid.querySelectorAll('.records-header-label')].map((label) => label.textContent))
@@ -158,7 +178,7 @@ function expectStep2(errors: readonly ViewError[]) {
   expect(screen.queryByText('Default renderer')).toBeNull();
 }
 
-it('draws exactly the thirteen core nodes from the existing V1 binder fixtures', async () => {
+it('draws exactly the fourteen core nodes from the shared binder fixtures', async () => {
   tableViewport();
   const covered = new Set<string>();
   for (const { name, view, records, inputs, expected } of fixtures) {
@@ -181,7 +201,7 @@ it('draws exactly the thirteen core nodes from the existing V1 binder fixtures',
     unmount();
   }
   expect([...covered].sort()).toEqual([
-    'badge', 'chips', 'empty', 'fields', 'link', 'list', 'markdown', 'row', 'section',
+    'badge', 'chips', 'diff', 'empty', 'fields', 'link', 'list', 'markdown', 'row', 'section',
     'stack', 'table', 'text', 'time',
   ]);
 });
@@ -608,22 +628,141 @@ function fragment(text: string): RenderOutcome {
   return { ok: true, fragment };
 }
 
+it.each(['Markdown', 'table'])('D6a: prepares only authored siblings and remains pending with %s outstanding', async (last) => {
+  tableViewport();
+  const requests = markdownRequests();
+  let finishTable!: (factory: Awaited<ReturnType<typeof loadRecordsTable>>) => void;
+  vi.mocked(loadRecordsTable).mockImplementationOnce(() => new Promise((finish) => { finishTable = finish; }));
+  const table = await import('../../../src/renderers/records/render');
+  const patch = '@@ -0,0 +1 @@\n+Do not prepare **as Markdown**';
+  const view = { node: 'stack', children: [
+    { node: 'diff', patch: '/patch' },
+    { node: 'markdown', value: 'Only authored Markdown' },
+    { node: 'table', columns: [{ label: 'File', cell: { node: 'text', value: '/file' } }] },
+  ] };
+  const records = [{ patch, file: 'src/main.ts' }];
+  const ready = vi.fn();
+  const draw = (preparing: boolean) => (
+    <View view={view} records={records} nowMs={0} zone={0} preparing={preparing} onReadiness={ready} />
+  );
+  const { container, rerender } = render(draw(true));
+  const finishMarkdown = () => requests[0]!.finish(fragment('Prepared Markdown'));
+  const finishRecords = () => finishTable(table.drawViewTable);
+  const finish = last === 'Markdown' ? [finishRecords, finishMarkdown] : [finishMarkdown, finishRecords];
+
+  expect(ready.mock.calls).toEqual([[{ status: 'pending' }]]);
+  expect(container.childElementCount).toBe(0);
+  await act(async () => { finish[0]!(); });
+  expect(ready.mock.lastCall).toEqual([{ status: 'pending' }]);
+  expect(container.childElementCount).toBe(0);
+  await act(async () => { finish[1]!(); });
+  expect(ready.mock.calls.map(([state]) => state.status)).toEqual(['pending', 'pending', 'ready']);
+  expect(ready.mock.lastCall).toEqual([{ status: 'ready', empty: false, hasTable: true }]);
+  expect(container.childElementCount).toBe(0);
+  rerender(draw(false));
+  expect(screen.getByText('+Do not prepare **as Markdown**').localName).toBe('code');
+  expect(screen.getByText('Prepared Markdown').localName).toBe('p');
+  expect(within(screen.getByRole('grid')).getByText('src/main.ts')).toBeTruthy();
+  expect(new Set(vi.mocked(useMarkdown).mock.calls.map(([batch]) => batch)).size).toBe(1);
+  expect(useMarkdown).toHaveBeenCalledWith([['/children/1/text', 'Only authored Markdown']]);
+  expect(vi.mocked(renderSource).mock.calls).toEqual([['markdown', 'Only authored Markdown']]);
+  expect(vi.mocked(loadRecordsTable).mock.calls).toEqual([[]]);
+});
+
+it('D6a: a fresh diff-only candidate is ready without asset requests', () => {
+  const ready = vi.fn();
+  render(
+    <View view={{ node: 'diff', patch: '/patch' }} records={[{ patch: '# Not Markdown' }]}
+      nowMs={0} zone={0} preparing onReadiness={ready} />,
+  );
+  expect(ready.mock.calls).toEqual([[{ status: 'ready', empty: false, hasTable: false }]]);
+  expect(vi.mocked(useMarkdown).mock.calls).toEqual([[[]]]);
+  expect(renderSource).not.toHaveBeenCalled();
+  expect(loadRecordsTable).not.toHaveBeenCalled();
+});
+
 const markdown = { node: 'markdown', value: '/source' };
 const failed = (message: string): RenderOutcome => ({ ok: false, error: { message, line: 2, column: 4 } });
+const MARKDOWN_TOO_LARGE = 'Markdown: The source is larger than 204,800 bytes.';
 
-it('reports a real oversized Markdown input outside the mounted list window at its bound-tree pointer', async () => {
+function boundInputError(view: unknown, records: readonly unknown[]) {
+  const bound = bindView(view, records, { now_ms: 0, zone: 0 });
+  if (!bound.ok) throw new Error(bound.errors.map(errorText).join('\n'));
+  return validateBoundInputs(bound.tree);
+}
+
+it('prepares an exact {} without a bound tree or Markdown assets', () => {
+  const view = {};
+  const records: unknown[] = [];
+  expect(bindView(view, records, { now_ms: 0, zone: 0 })).toEqual({ ok: true, tree: null });
+  expect(boundInputError(view, records)).toBeNull();
+  const ready = vi.fn();
+  const { container } = render(
+    <View view={view} records={records} nowMs={0} zone={0} preparing onReadiness={ready} />,
+  );
+  expect(ready.mock.calls).toEqual([[{ status: 'ready', empty: true, hasTable: false }]]);
+  expect(container.childElementCount).toBe(0);
+  expect(renderSource).not.toHaveBeenCalled();
+});
+
+// The suffix adds 12 UTF-8 bytes, including three for each unpaired surrogate.
+const unicodeAtCap = '😀'.repeat((204_800 - 12) / 4) + 'é界\udc00x\ud800';
+
+it.each([
+  ['empty Markdown', '', 0],
+  ['ASCII at the cap', 'x'.repeat(204_800), 204_800],
+  ['ASCII one byte over', 'x'.repeat(204_801), 204_801],
+  ['Unicode at the cap', unicodeAtCap, 204_800],
+  ['Unicode one byte over', unicodeAtCap + 'x', 204_801],
+])('agrees with real Markdown preparation on %s', async (_name, source, bytes) => {
+  expect(new TextEncoder().encode(source).byteLength).toBe(bytes);
+  const diagnostic = bytes > 204_800 ? { pointer: '/text', message: MARKDOWN_TOO_LARGE } : null;
+  const records = [{ source }];
+  expect(boundInputError(markdown, records)).toEqual(diagnostic);
+
+  const ready = vi.fn();
+  const { container } = render(
+    <View view={markdown} records={records} nowMs={0} zone={0} preparing onReadiness={ready} />,
+  );
+  expect(ready.mock.calls).toEqual([[{ status: 'pending' }]]);
+  await waitFor(() => expect(ready.mock.lastCall).toEqual([
+    diagnostic === null ? { status: 'ready', empty: false, hasTable: false }
+      : { status: 'failed', step: 3, errors: [diagnostic] },
+  ]));
+  expect(renderSource).toHaveBeenCalledExactlyOnceWith('markdown', source);
+  expect(container.childElementCount).toBe(0);
+});
+
+it('agrees on the first oversized Markdown input outside the mounted list window', async () => {
   const view = { node: 'stack', children: [
     { node: 'text', value: 'Other content' },
-    { node: 'list', items: '/items', item: markdown },
+    { node: 'section', title: 'Items', children: [
+      { node: 'row', children: [{ node: 'list', items: '/source~1items~0', item: markdown }] },
+    ] },
+    markdown,
   ] };
-  const items = Array.from({ length: 41 }, (_, index) => ({ source: index === 40 ? 'x'.repeat(204_801) : 'small' }));
-  render(show(view, [{ items }]));
+  const oversized = '界'.repeat(68_267);
+  const items = Array.from({ length: 42 }, (_, index) => ({ source: index >= 40 ? oversized : 'small' }));
+  const records = [{ 'source/items~': items, source: oversized }];
+  const diagnostic = {
+    pointer: '/children/1/children/0/children/0/items/40/item/text',
+    message: MARKDOWN_TOO_LARGE,
+  };
+  expect(boundInputError(view, records)).toEqual(diagnostic);
+  render(show(view, records));
   expect(screen.getAllByRole('listitem')).toHaveLength(40);
   const alert = await screen.findByRole('alert');
-  expect(alert.textContent).toBe('Step 3/children/1/items/40/item/text: Markdown: The source is larger than 204,800 bytes.');
+  expect(alert.textContent).toBe(`Step 3${diagnostic.pointer}: ${diagnostic.message}`);
   expect(screen.queryByText('Other content')).toBeNull();
   expect(screen.queryByText('small')).toBeNull();
   expect(screen.queryByText('Default renderer')).toBeNull();
+});
+
+it('reports a later binding error before preparing an earlier oversized Markdown input', () => {
+  const view = { node: 'stack', children: [markdown, { node: 'text', value: '/object' }] };
+  render(show(view, [{ source: 'x'.repeat(204_801), object: {} }]));
+  expectStep2([{ at: 'result', pointer: '/0/object', message: 'must be a string, number, boolean or null' }]);
+  expect(renderSource).not.toHaveBeenCalled();
 });
 
 it('waits for the whole Markdown batch and reports its first failure in tree order', async () => {

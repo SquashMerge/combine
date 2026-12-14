@@ -1,5 +1,6 @@
 import type { DecimalU64 } from '../model/ids';
 import type {
+  PageOutcome,
   PanelContent,
   PanelEntry,
   PanelResultContent,
@@ -9,6 +10,8 @@ import type {
 } from '../model/panels';
 import { viewKind, type JsonObject, type RecordsDescriptor, type RecordsResult, type ResultError } from '../model/records';
 import type { RenderOutcome } from '../model/render';
+import { recordCollection } from '../renderers/view/LoadMore';
+import { type LaterPages, initialLaterPages, kindPaging, laterPagesOf, pagesOf } from './laterPages';
 import {
   type Shown,
   type MachineState as ViewMachineState,
@@ -24,6 +27,8 @@ export interface ResultMeta {
   recordType: string;
   /** Milliseconds since the epoch, or null when the result carries no `as_of`. */
   asOf: number | null;
+  /** The result says more records exist than it holds: a next cursor, or `truncated`. */
+  more?: boolean;
 }
 
 /**
@@ -110,6 +115,8 @@ export interface PluginState {
   failed: (ResultOffer & { message: string; stage: 'load' | 'draw'; kindResult?: true }) | null;
   /** Appends that arrived for the result being fetched or rendered, oldest first. */
   appends: BufferedAppend[];
+  /** The later pages of a paged View draw; absent until there is one. */
+  pages?: LaterPages;
 }
 
 export interface DataState {
@@ -147,11 +154,21 @@ export type Input =
   /** The log on screen could not take appends: pull the newest drawn result again. */
   | { kind: 'resync' }
   | { kind: 'reportDone'; sent: boolean }
+  /** The user asked for the next page. */
+  | { kind: 'loadMore' }
+  | { kind: 'pageFetched'; token: number; content: PanelResultContent }
+  /** A later page's pull failed: `superseded` means a newer pull replaced it, anything else that it can't be had. */
+  | { kind: 'pageFetchFailed'; token: number; code: string | null; message: string }
+  | { kind: 'pageRequested'; token: number; outcome: PageOutcome }
+  | { kind: 'pageRequestFailed'; token: number; message: string }
   | { kind: 'unmount' };
 
 export type Effect =
   | { kind: 'fetchResult'; token: number; resultId: DecimalU64; urgent: boolean }
   | { kind: 'fetchKind'; token: number; hash: string }
+  /** Pulls a later page; never evidence for the selection, so it makes no selection request. */
+  | { kind: 'fetchPage'; token: number; resultId: DecimalU64 }
+  | { kind: 'requestPage'; token: number; cursor: string }
   | { kind: 'fetchPanel'; token: number; revision: DecimalU64; urgent: boolean }
   /** `descriptor` and `result` are null when the daemon sent a static panel without them. */
   | {
@@ -212,6 +229,7 @@ function metaOf(descriptor: RecordsDescriptor | null, result: RecordsResult | nu
     records: result?.records.length ?? 0,
     recordType: descriptor?.recordType ?? '',
     asOf: result?.asOf ?? null,
+    more: result?.page != null && (result.page.nextCursor !== null || result.page.truncated),
   };
 }
 
@@ -403,6 +421,16 @@ function pluginPrepared(state: DataState, token: number, outcome: PreparedView):
   }
 
   const { content, kind } = preparing;
+  const page = content.result.page;
+  // An empty first page that offers more is still drawn by the View, which shows Load more, but only
+  // when the View has a root record collection to draw it under. A kind whose view is `{}` keeps the
+  // default first-page renderer and its notes (SPEC.md, Plugin record kinds, Paging).
+  if (
+    kindPaging(kind.definition) !== null && recordCollection(kind.definition['view']) !== null
+    && page != null && typeof page.nextCursor === 'string' && !page.truncated
+  ) {
+    return presentPlugin(state, { ...rendering.drawn, view: preparing, hasTable: false }, { kind: 'clear' });
+  }
   // Only a checked null tree reaches here. Own record schemas never have a registry default.
   const fallback = typeof kind.definition.record === 'string' ? viewKind(content.descriptor.recordType) : null;
   const drawn = { ...rendering.drawn, hasTable: fallback === 'table' };
@@ -614,14 +642,27 @@ function ownsToken(plugin: PluginState, token: number): boolean {
 }
 
 function retirePluginWork(state: DataState): DataState {
+  const { pages } = state.plugin;
   return {
     ...state,
-    plugin: { ...state.plugin, fetching: null, rendering: null, appends: [] },
+    plugin: {
+      ...state.plugin,
+      fetching: null,
+      rendering: null,
+      appends: [],
+      ...(pages === undefined || pages.pulling === null ? {} : { pages: { ...pages, pulling: null } }),
+    },
   };
 }
 
+function withoutPages(plugin: PluginState): PluginState {
+  const { pages: _pages, ...rest } = plugin;
+  return rest;
+}
+
 function retirePluginSession(state: DataState): DataState {
-  return retirePluginWork({ ...state, held: state.held?.plugin == null ? state.held : null });
+  const retired = retirePluginWork({ ...state, held: state.held?.plugin == null ? state.held : null });
+  return retired.plugin.pages === undefined ? retired : { ...retired, plugin: withoutPages(retired.plugin) };
 }
 
 /** Moves the draw named by `token` out of `rendering`: it finished, so nothing is loading. */
@@ -651,11 +692,155 @@ function releaseHeld(state: DataState, held: NonNullable<DataState['held']>, out
     { kind: 'rendered', token: held.token, outcome }, null);
 }
 
+function listedAnnouncement(state: DataState): ResultAnnouncement | null {
+  return state.plugin.listed?.summary.plugin?.announcement ?? null;
+}
+
+function sameList<T>(a: readonly T[], b: readonly T[]): boolean {
+  return a.length === b.length && a.every((item, i) => item === b[i]);
+}
+
+function samePages(a: LaterPages, b: LaterPages): boolean {
+  return a.base?.resultId === b.base?.resultId && a.base?.session === b.base?.session
+    && sameList(a.announced, b.announced) && sameList(a.gone, b.gone)
+    && a.held.length === b.held.length && a.held.every((page, i) => page === b.held[i])
+    && a.pulling === b.pulling && a.request === b.request && a.awaiting === b.awaiting && a.problem === b.problem;
+}
+
+/** Keeps the later pages of a paged View draw in step with the first page and the announcement, and pulls the next one. */
+function settlePages(decision: Decision): Decision {
+  const { state } = decision;
+  const { plugin } = state;
+  const drawn = plugin.drawn;
+  if (drawn === null || drawn.view === null || kindPaging(drawn.view.kind.definition) === null) {
+    return plugin.pages === undefined ? decision : { ...decision, state: { ...state, plugin: withoutPages(plugin) } };
+  }
+  let pages = pagesOf(plugin);
+  if (pages.base?.resultId !== drawn.resultId || pages.base.session !== drawn.session) {
+    pages = { ...initialLaterPages(), base: { resultId: drawn.resultId, session: drawn.session }, request: pages.request };
+  }
+  const announcement = listedAnnouncement(state);
+  const named = announcement !== null && announcement.resultId === drawn.resultId
+    && drawn.session === state.session;
+  if (named) {
+    const announced = announcement.laterPages ?? [];
+    const listed = (id: DecimalU64) => announced.includes(id);
+    pages = {
+      ...pages,
+      announced: sameList(pages.announced, announced) ? pages.announced : [...announced],
+      held: pages.held.filter((page) => listed(page.resultId)),
+      gone: pages.gone.filter(listed),
+      awaiting: pages.awaiting !== null && listed(pages.awaiting) ? null : pages.awaiting,
+    };
+  }
+  const effects = [...decision.effects];
+  let nextToken = state.nextToken;
+  if (named && state.connected && pages.pulling === null && plugin.fetching === null && plugin.rendering === null) {
+    const next = pages.announced.find((id) => !pages.held.some((page) => page.resultId === id) && !pages.gone.includes(id));
+    if (next !== undefined) {
+      pages = { ...pages, pulling: { token: nextToken, resultId: next } };
+      effects.push({ kind: 'fetchPage', token: nextToken, resultId: next });
+      nextToken += 1;
+    }
+  }
+  const before = pagesOf(plugin);
+  if (plugin.pages !== undefined && samePages(before, pages) && nextToken === state.nextToken) {
+    return { ...decision, effects };
+  }
+  return { state: { ...state, nextToken, plugin: { ...plugin, pages } }, effects };
+}
+
+function withPages(state: DataState, pages: LaterPages): DataState {
+  return { ...state, plugin: { ...state.plugin, pages } };
+}
+
+function pageFetched(state: DataState, token: number, content: PanelResultContent): Decision {
+  const pages = pagesOf(state.plugin);
+  const drawn = state.plugin.drawn;
+  if (pages.pulling?.token !== token || drawn === null) return { state, effects: [] };
+  const { resultId } = pages.pulling;
+  const matches = content.resultId === resultId
+    && content.descriptorHash === drawn.announcement.descriptorHash
+    && content.kindHash === (drawn.kind?.hash ?? null);
+  return {
+    state: withPages(state, {
+      ...pages,
+      pulling: null,
+      held: matches ? [...pages.held, { resultId, result: content.result }] : pages.held,
+      gone: matches ? pages.gone : [...pages.gone, resultId],
+    }),
+    effects: [],
+  };
+}
+
+function pageFetchFailed(state: DataState, token: number, code: string | null): Decision {
+  const pages = pagesOf(state.plugin);
+  if (pages.pulling?.token !== token) return { state, effects: [] };
+  const { resultId } = pages.pulling;
+  return {
+    state: withPages(state, {
+      ...pages, pulling: null, gone: code === 'superseded' ? pages.gone : [...pages.gone, resultId],
+    }),
+    effects: [],
+  };
+}
+
+function loadMore(state: DataState): Decision {
+  const { drawn } = state.plugin;
+  const pages = pagesOf(state.plugin);
+  const view = laterPagesOf({
+    drawn, announcement: listedAnnouncement(state), pages, session: state.session, connected: state.connected,
+  });
+  if (drawn === null || view === null || view.control !== 'more' || view.offer === null) return { state, effects: [] };
+  const token = state.nextToken;
+  return {
+    state: {
+      ...withPages(state, { ...pages, problem: null, request: { token, cursor: view.offer, base: drawn.resultId } }),
+      nextToken: token + 1,
+    },
+    effects: [{ kind: 'requestPage', token, cursor: view.offer }],
+  };
+}
+
+function pageRequested(state: DataState, token: number, outcome: PageOutcome): Decision {
+  const pages = pagesOf(state.plugin);
+  const { request } = pages;
+  if (request?.token !== token) return { state, effects: [] };
+  const answered = { ...pages, request: null };
+  switch (outcome.outcome) {
+    case 'published': {
+      const fresh = request.base === pages.base?.resultId && !pages.announced.includes(outcome.resultId);
+      return { state: withPages(state, { ...answered, awaiting: fresh ? outcome.resultId : pages.awaiting }), effects: [] };
+    }
+    case 'failed':
+      return { state: withPages(state, { ...answered, problem: { message: outcome.message, alert: true } }), effects: [] };
+    case 'refused':
+      return { state: withPages(state, { ...answered, problem: { message: outcome.message, alert: false } }), effects: [] };
+    case 'superseded':
+      return { state: withPages(state, answered), effects: [] };
+  }
+}
+
+function pageRequestFailed(state: DataState, token: number, message: string): Decision {
+  const pages = pagesOf(state.plugin);
+  if (pages.request?.token !== token) return { state, effects: [] };
+  return { state: withPages(state, { ...pages, request: null, problem: { message, alert: true } }), effects: [] };
+}
+
 /** The data panel's state machine, as a pure function: results of plugin panels and records of static ones. */
 export function decide(state: DataState, input: Input): Decision {
   if (state.closed) return { state, effects: [] };
+  return settlePages(decideInput(state, input));
+}
+
+function decideInput(state: DataState, input: Input): Decision {
+  if (state.closed) return { state, effects: [] };
   switch (input.kind) {
     case 'sync': {
+      const pages = state.plugin.pages;
+      const cleared = pages === undefined || pages.awaiting === null ? state
+        : withPages(state, { ...pages, awaiting: null });
+      state = cleared;
       const live: DataState = { ...state, session: input.session, connected: input.connected };
       const synced = input.session !== state.session || !input.connected ? retirePluginSession(live) : live;
       const { entry } = input;
@@ -704,6 +889,16 @@ export function decide(state: DataState, input: Input): Decision {
     }
     case 'reportDone':
       return viaView(state, input, null);
+    case 'loadMore':
+      return loadMore(state);
+    case 'pageFetched':
+      return pageFetched(state, input.token, input.content);
+    case 'pageFetchFailed':
+      return pageFetchFailed(state, input.token, input.code);
+    case 'pageRequested':
+      return pageRequested(state, input.token, input.outcome);
+    case 'pageRequestFailed':
+      return pageRequestFailed(state, input.token, input.message);
     case 'unmount':
       return { state: { ...initialState(), closed: true }, effects: [] };
   }

@@ -87,6 +87,18 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
   ['fields', { members: members([['fields', member('fields', true)], TOOLTIP, ON, EMPTY]) }],
   ['markdown', { members: members([['value', member('binding', true)], TOOLTIP, ON, EMPTY]) }],
   [
+    'diff',
+    {
+      members: members([
+        ['patch', member('pointer', true)],
+        ['truncated', member('pointer')],
+        TOOLTIP,
+        ON,
+        EMPTY,
+      ]),
+    },
+  ],
+  [
     'text',
     {
       members: members([
@@ -142,7 +154,6 @@ export const PIECES: ReadonlySet<string> = new Set(['text', 'badge', 'chips', 't
 /** Recognised and refused; the value is the suffix of the message. */
 export const UNSUPPORTED_NODES: ReadonlyMap<string, string> = new Map([
   ['tabs', ''],
-  ['diff', ' (V6, issue 233)'],
   ['chart', ''],
   ['log', ''],
   ['avatar', ''],
@@ -361,6 +372,14 @@ export interface MarkdownNode {
   on?: On;
   empty?: EmptyNode;
 }
+export interface DiffNode {
+  node: 'diff';
+  patch: string;
+  truncated?: string;
+  tooltip?: string;
+  on?: On;
+  empty?: EmptyNode;
+}
 
 export type ViewNode =
   | StackNode
@@ -371,6 +390,7 @@ export type ViewNode =
   | TableNode
   | FieldsNode
   | MarkdownNode
+  | DiffNode
   | Piece;
 
 export type Action =

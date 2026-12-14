@@ -475,6 +475,104 @@ impl SelectionSet {
     }
 }
 
+/// Why the daemon refused a well-formed `request_page` without starting a page run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageRefusalCode {
+    NotPaged,
+    NotOffered,
+    Busy,
+    Full,
+    NotRunnable,
+}
+
+/// How an admitted page run ended, or why the request was refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PageRequestedOutcome {
+    /// The page was kept; pull it with `get_panel_result`.
+    Published { result_id: u64 },
+    /// The page run failed. `code` matches `[a-z][a-z0-9_]{0,63}`.
+    Failed { code: String, message: String },
+    /// The run was dropped because its target moved on.
+    Superseded,
+    Refused {
+        code: PageRefusalCode,
+        message: String,
+    },
+}
+
+/// The correlated semantic answer to `request_page`. Operational failures use `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PageRequested {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    #[serde(flatten)]
+    pub outcome: PageRequestedOutcome,
+}
+
+impl PageRequested {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            request: RequestId,
+            space: String,
+            panel: String,
+            outcome: String,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            result_id: Option<u64>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            code: Option<String>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            message: Option<String>,
+        }
+
+        let frame: Frame = parse(text)?;
+        let mismatch = || bad_json(&"page_requested fields do not match the outcome");
+        let outcome = match (
+            frame.outcome.as_str(),
+            frame.result_id,
+            frame.code,
+            frame.message,
+        ) {
+            ("published", Some(result_id), None, None) => {
+                PageRequestedOutcome::Published { result_id }
+            }
+            ("failed", None, Some(code), Some(message)) => {
+                PageRequestedOutcome::Failed { code, message }
+            }
+            ("superseded", None, None, None) => PageRequestedOutcome::Superseded,
+            ("refused", None, Some(code), Some(message)) => {
+                let code = serde_json::from_value(serde_json::Value::String(code))
+                    .map_err(|_| mismatch())?;
+                PageRequestedOutcome::Refused { code, message }
+            }
+            _ => return Err(mismatch()),
+        };
+        let message = Self {
+            request: frame.request,
+            space: frame.space,
+            panel: frame.panel,
+            outcome,
+        };
+        message.validate().map_err(|detail| bad_json(&detail))?;
+        Ok(message)
+    }
+
+    /// Checks what the types can't say: a failed run's code is a lowercase identifier.
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        match &self.outcome {
+            PageRequestedOutcome::Failed { code, .. } => validate_selection_key(code)
+                .map_err(|_| "a failed page's code must match [a-z][a-z0-9_]{0,63}"),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The binding change that cleared a previously held value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -728,6 +826,7 @@ pub enum DaemonMessage {
     SettingSaved(SettingSaved),
     SelectionSet(SelectionSet),
     SelectionCleared(SelectionCleared),
+    PageRequested(PageRequested),
     SpacePlugins(SpacePlugins),
     PanelClosed(PanelClosed),
     PanelPinned(PanelPinned),
@@ -775,6 +874,7 @@ impl DaemonMessage {
             Self::SettingSaved(_) => "setting_saved",
             Self::SelectionSet(_) => "selection_set",
             Self::SelectionCleared(_) => "selection_cleared",
+            Self::PageRequested(_) => "page_requested",
             Self::SpacePlugins(_) => "space_plugins",
             Self::PanelClosed(_) => "panel_closed",
             Self::PanelPinned(_) => "panel_pinned",

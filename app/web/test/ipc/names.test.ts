@@ -19,6 +19,7 @@ import {
   OPEN_URL_COMMAND,
   PANELS_EVENT,
   PIN_PANEL_COMMAND,
+  REQUEST_PAGE_COMMAND,
   READ_CLIPBOARD_IMAGE_COMMAND,
   REOPEN_PANEL_COMMAND,
   REPORT_RENDER_COMMAND,
@@ -93,6 +94,7 @@ const contract = JSON.parse(
     createAndPlace: string;
     saveSetting: string;
     setSelection: string;
+    requestPage: string;
     sendPrompt: string;
     endSubscription: string;
     cspProbeReport: string;
@@ -141,6 +143,7 @@ it('matches the shared ipc contract fixture', () => {
   expect(CREATE_AND_PLACE_COMMAND).toBe(contract.commands.createAndPlace);
   expect(SAVE_SETTING_COMMAND).toBe(contract.commands.saveSetting);
   expect(SET_SELECTION_COMMAND).toBe(contract.commands.setSelection);
+  expect(REQUEST_PAGE_COMMAND).toBe(contract.commands.requestPage);
   expect(SEND_PROMPT_COMMAND).toBe(contract.commands.sendPrompt);
   expect(END_SUBSCRIPTION_COMMAND).toBe(contract.commands.endSubscription);
   expect(CSP_PROBE_REPORT_COMMAND).toBe(contract.commands.cspProbeReport);

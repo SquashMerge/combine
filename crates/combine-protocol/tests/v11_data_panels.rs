@@ -45,6 +45,7 @@ fn plugin_entry() -> PanelSummary {
                 finished_ms: 1_796_112_001_234,
                 mark: ResultMark::Current,
                 fresh_publication: false,
+                later_pages: Vec::new(),
             }),
             selection_empty: false,
         }),

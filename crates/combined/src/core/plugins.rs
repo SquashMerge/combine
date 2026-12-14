@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::ports::LoadedPlugin;
 
-const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1";
+const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1";
 
 fn refuse(detail: String) -> ManifestError {
     ManifestError::new(ManifestErrorKind::Panel, detail)

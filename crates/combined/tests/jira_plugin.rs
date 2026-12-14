@@ -346,7 +346,11 @@ fn the_daemon_loads_the_installed_copy_from_its_store() {
     let trust_file = TrustFile::empty().with_install(install).unwrap();
     fs::write(config.path().join("trust.json"), trust_file.encode()).unwrap();
 
-    let trust = FsHostTrust::unwatched(config.path(), Arc::new(|_: &str| {}));
+    let trust = FsHostTrust::unwatched_checked(
+        config.path(),
+        Arc::new(|_: &str| {}),
+        combined::wiring::loader::build_view_check(),
+    );
     let snapshot = trust.current();
     let approved = snapshot.plugins[0]
         .approved
@@ -443,10 +447,12 @@ async fn run_panel(params: Value, answer: CliAnswer) -> (RunReport, Vec<(String,
         dyn_sources,
     );
     let request = LoaderRequest {
+        page: None,
         source: file_text(&panel_type.loader),
         params: params.to_string(),
         selection: None,
         allowed_cli: Some(manifest.capabilities.clone()),
+        mcp_access: combined::ports::McpAccess::Denied,
         events: LoaderEvents::default(),
         may_stream: false,
         record_schema: None,

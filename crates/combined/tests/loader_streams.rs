@@ -106,10 +106,12 @@ fn lane(sources: &Arc<Scripted>) -> QuickJsLoaderEngine {
 /// A loader whose `load` is `<body>`, followed by `extra` module code.
 fn loader(body: &str, extra: &str, may_stream: bool) -> LoaderRequest {
     LoaderRequest {
+        page: None,
         source: format!("export default async function load(ctx) {{ {body} }}\n{extra}"),
         params: r#"{"pod":"web"}"#.to_owned(),
         selection: None,
         allowed_cli: None,
+        mcp_access: combined::ports::McpAccess::Denied,
         events: LoaderEvents::default(),
         may_stream,
         record_schema: None,
@@ -341,7 +343,7 @@ async fn ctx_cli_run_of_a_stream_entry_is_not_approved() {
 }
 
 #[tokio::test]
-async fn the_pinned_ctx_text_is_unchanged() {
+async fn an_unavailable_ctx_member_names_the_supported_members() {
     let sources = sources();
     let run = load(
         &sources,
@@ -354,7 +356,7 @@ async fn the_pinned_ctx_text_is_unchanged() {
     .await;
     assert_eq!(
         value(run.output),
-        json!(["ctx.files isn't available: in this release a loader's ctx has only params, cli, event and events"])
+        json!(["ctx.files isn't available: in this release a loader's ctx has only params, cli, mcp, event and events"])
     );
 }
 
@@ -402,10 +404,12 @@ async fn both_lines_entry_points_discard_selection_context() {
         };
         let mut request = loader(
             "return [];",
-            r#"export function onLines(ctx, lines) {
+            r#"export async function onLines(ctx, lines) {
   let state = false;
   try { ctx.state; } catch (e) { state = e instanceof TypeError; }
-  return { keys: Object.keys(ctx), state, selection: ctx.selection === undefined, lines };
+  let mcp;
+  try { await ctx.mcp.call("tracker", "Read", {}); } catch (e) { mcp = [e.name, e.code, e.message]; }
+  return { keys: Object.keys(ctx), state, selection: ctx.selection === undefined, lines, mcp };
 }"#,
             false,
         );
@@ -422,9 +426,10 @@ async fn both_lines_entry_points_discard_selection_context() {
         assert_eq!(
             value(run.output),
             json!({
-                "keys": ["params", "cli", "event", "events"],
+                "keys": ["params", "cli", "mcp", "event", "events"],
                 "state": true, "selection": true,
                 "lines": serde_json::from_str::<Value>(&lines_text()).expect("JSON"),
+                "mcp": ["SourceError", "not_approved", "MCP tool is not approved"],
             })
         );
     }

@@ -554,6 +554,13 @@ impl Core {
                 Some(set.request),
                 None,
             ),
+            ClientMessage::RequestPage(page) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                "paging is not available",
+                Some(page.request),
+                None,
+            ),
             ClientMessage::ClosePanel(close) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

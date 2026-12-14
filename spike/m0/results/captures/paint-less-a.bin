@@ -21,4 +21,4 @@ line 30 fn main() { let x = "str"; // comment }
 line 31 lorem ipsum dolor sit amet lorem ipsum dolor sit amet 
 line 32 lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem ipsum dolor 
 sit amet 
-[0m[7m/Users/jcarreira/projects/squashmerge/combine/spike/m0/fixtures/sample.txt[0m[24;75H[0m[?9001l
+[0m[7m/Users/developer/projects/squashmerge/combine/spike/m0/fixtures/sample.txt[0m[24;75H[0m[?9001l

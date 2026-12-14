@@ -6,7 +6,7 @@
  */
 
 import { formatPointer, parseBinding, parsePointer } from './binder';
-import type { ViewError } from './binder';
+import type { BoundNode, ViewError } from './binder';
 import {
   ACTIONS,
   COLUMN_MEMBERS,
@@ -434,4 +434,55 @@ export function validateView(view: unknown): ViewError[] {
   const errors: ViewError[] = [];
   checkNode(errors, view, [], 'node', false);
   return errors;
+}
+
+// Keep this in step with the browser renderer's source cap in renderers/outcome.ts.
+const MAX_MARKDOWN_BYTES = 204800;
+const MARKDOWN_TOO_LARGE = 'Markdown: The source is larger than 204,800 bytes.';
+
+interface BoundInputError {
+  pointer: string;
+  message: string;
+}
+
+function oversizedMarkdown(text: string): boolean {
+  if (text.length > MAX_MARKDOWN_BYTES) return true;
+  let bytes = 0;
+  // String iteration keeps surrogate pairs together. A lone surrogate costs three bytes,
+  // just like the replacement character the browser's UTF-8 encoder emits for it.
+  for (const character of text) {
+    const unit = character.charCodeAt(0);
+    bytes += character.length === 2 ? 4 : unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3;
+    if (bytes > MAX_MARKDOWN_BYTES) return true;
+  }
+  return false;
+}
+
+/** Checks portable renderer inputs in View preparation order, including offscreen items. */
+export function validateBoundInputs(tree: BoundNode | null): BoundInputError | null {
+  function visit(node: BoundNode, path: readonly string[]): BoundInputError | null {
+    switch (node.node) {
+      case 'stack':
+      case 'row':
+      case 'section':
+        for (const [i, child] of node.children.entries()) {
+          const error = visit(child, [...path, 'children', String(i)]);
+          if (error !== null) return error;
+        }
+        break;
+      case 'list':
+        for (const [i, { item }] of node.items.entries()) {
+          const error = visit(item, [...path, 'items', String(i), 'item']);
+          if (error !== null) return error;
+        }
+        break;
+      case 'markdown':
+        if (oversizedMarkdown(node.text)) {
+          return { pointer: formatPointer([...path, 'text']), message: MARKDOWN_TOO_LARGE };
+        }
+        break;
+    }
+    return null;
+  }
+  return tree === null ? null : visit(tree, []);
 }

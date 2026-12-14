@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use combined::core::{SchedulerLimits, SchedulerSettings, SchedulerTiming, RESULTS_MAX_BYTES};
 use combined::model::{Origin, Scope, SpaceId};
 use combined::ports::{
-    LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRun, RunErrorCode, Trace,
+    LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRun, PageContext, RunErrorCode, Trace,
 };
 use combined::testing::{FixedHostTrust, HeldLoaderEngine};
 use mcp_era::Era;
@@ -1224,8 +1224,13 @@ fn prospective_selection_create_waits_for_the_winning_lock_then_lands_once(era: 
     assert_eq!(world.rig.list_ids(), before);
     assert_eq!(world.trust.recorded().len(), approvals);
     world.rewatch();
+    // The rewrite changes nothing a client is shown, so no `panels` push says the daemon saw
+    // it (#332): it has once it has taken the change.
+    let taken = store.changes_taken(LOCK);
     world.write(LOCK, "{ \"version\":1,\"plugins\":{} }\n");
-    world.panels_until(|panels| panels.request.is_none());
+    poll("the rewritten lock", || {
+        (store.changes_taken(LOCK) > taken).then_some(())
+    });
     let winning = store.stall(&world.space, LOCK);
     first.release();
     poll("the winning lock", || store.entered().then_some(()));
@@ -1488,6 +1493,46 @@ fn panel_status_shows_kind_missing_with_the_last_good_marked_failed(era: Era) {
 }
 
 both_eras!(panel_status_shows_kind_missing_with_the_last_good_marked_failed);
+
+const PAGED_KIND_FILE: &str = r#"{"version":1,"title":"List","record":"combine/issue@1","paging":{"mode":"append","key":"/ref"},"view":{}}"#;
+
+fn a_scheduled_run_hands_its_page_to_the_engine(era: Era) {
+    let mut world = World::start(era);
+    world.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", KIND_OWNER),
+            ("l.js", LOADER),
+            ("kinds/list.json", PAGED_KIND_FILE),
+        ],
+    );
+    world.trust.install(
+        Scope::Host,
+        &[("plugin.json", KIND_FILLER), ("l.js", LOADER)],
+    );
+    world.panel("k1", &panel_json("zed@1/fills"));
+    world.approve("k1");
+    world.panel("p1", &panel_json("jira@1/list"));
+    world.approve("p1");
+    assert!(world.engine.wait_for_runs(2));
+    let mut pages: Vec<_> = (0..2)
+        .map(|i| world.engine.run(i))
+        .map(|held| {
+            assert!(held.scheduled);
+            held.request.page
+        })
+        .collect();
+    pages.sort_by_key(Option::is_some);
+    assert_eq!(
+        pages,
+        [None, Some(PageContext { cursor: None })],
+        "an unpaged panel's run has no page; a paged panel's first page has a null cursor"
+    );
+    world.finish_ok(0);
+    world.finish_ok(1);
+}
+
+both_eras!(a_scheduled_run_hands_its_page_to_the_engine);
 
 fn each_state_reaches_both_tools(era: Era) {
     let mut world = World::start(era);
@@ -2346,8 +2391,10 @@ fn the_refresh_audit_line_holds_no_params(era: Era) {
         lines[1]
     );
     for line in &lines {
-        assert!(!line.contains("400") && !line.contains("PROJ"), "{line}");
-        assert!(!line.contains("limit"), "{line}");
+        // The space path ends in a random hex suffix that can itself contain "400".
+        let rest = line.replace(world.space.0.as_str(), "");
+        assert!(!rest.contains("400") && !rest.contains("PROJ"), "{line}");
+        assert!(!rest.contains("limit"), "{line}");
     }
     let created = world.wire.tool(
         "create_panel",
@@ -2547,10 +2594,12 @@ fn hold_workers(
                 futures::executor::block_on(engine.run_in(
                     space,
                     combined::ports::LoaderRequest {
+                        page: None,
                         source: r#"export default async function load(ctx) { try { await ctx.cli.run("w"); } catch (e) {} return []; }"#.to_owned(),
                         params: "{}".to_owned(),
                         selection: None,
                         allowed_cli: None,
+                        mcp_access: combined::ports::McpAccess::Denied,
                         events: combined::ports::LoaderEvents::default(),
                         may_stream: false,
                         record_schema: None,

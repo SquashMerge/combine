@@ -317,6 +317,7 @@ export type BoundNode = (
   | { node: 'table'; paging: Paging; columns: BoundColumn[]; rows: BoundRow[] }
   | { node: 'fields'; fields: { label: string; value: BoundNode }[]; on?: BoundOn }
   | { node: 'markdown'; text: string; on?: BoundOn }
+  | { node: 'diff'; patch: string; truncated?: true; on?: BoundOn }
   | { node: 'text' | 'badge'; text: string; tone: Tone; on?: BoundOn }
   | { node: 'chips'; texts: string[]; on?: BoundOn }
   | { node: 'time'; format: TimeFormat; text: string; on?: BoundOn }
@@ -427,7 +428,7 @@ function parseInstant(value: unknown): number | null {
   const minute = Number(m[5]);
   const second = Number(m[6]);
   if (month < 1 || month > 12 || day < 1 || day > monthLength(year, month)) return null;
-  if (hour > 23 || minute > 59 || second > 59) return null;
+  if (hour > 23 || minute > 59 || second > 60) return null;
   const fraction = ((m[7] ?? '').slice(1) + '000').slice(0, 3);
   const zoneText = m[8] ?? 'Z';
   let offsetMinutes = 0;
@@ -437,8 +438,20 @@ function parseInstant(value: unknown): number | null {
     if (offsetHour > 23 || offsetMinute > 59) return null;
     offsetMinutes = (zoneText.charAt(0) === '-' ? -1 : 1) * (offsetHour * 60 + offsetMinute);
   }
-  const seconds = daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
-  return seconds * 1000 + Number(fraction) - offsetMinutes * MINUTE_MS;
+  const minuteStart =
+    (daysFromCivil(year, month, day) * 1440 + hour * 60 + minute - offsetMinutes) * MINUTE_MS;
+  if (second === 60) {
+    // A leap second, admitted where the record checks admit one: in UTC the minute is 23:59 on
+    // the last day of its month. Whatever its fraction, it is the last millisecond of that
+    // minute, as the record checks order it: it never rolls over to the next day, and no leap
+    // instant is earlier than a :59 one, so a relative age never runs backwards.
+    const utcDay = Math.floor(minuteStart / DAY_MS);
+    const [utcYear, utcMonth, utcDate] = civilFromDays(utcDay);
+    if (minuteStart - utcDay * DAY_MS !== DAY_MS - MINUTE_MS) return null;
+    if (utcDate !== monthLength(utcYear, utcMonth)) return null;
+    return minuteStart + MINUTE_MS - 1;
+  }
+  return minuteStart + second * 1000 + Number(fraction);
 }
 
 function zoneOffset(zone: Zone, ms: number): number {
@@ -796,6 +809,21 @@ function bindTime(run: Run, ctx: Context, node: { [name: string]: unknown }): Bo
   return withTooltip(withOn({ node: 'time', format, text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
 }
 
+function bindDiff(run: Run, ctx: Context, node: { [name: string]: unknown }): BoundNode {
+  const tokens = pointerCached(run, needString(node, 'patch'));
+  const value = walk(ctx.value, tokens);
+  if (value !== undefined && value !== null && typeof value !== 'string') {
+    throw stop([...ctx.path, ...tokens], 'must be a string or null');
+  }
+  const bound: { node: 'diff'; patch: string; truncated?: true } = { node: 'diff', patch: value ?? '' };
+  if (member(node, 'truncated') !== undefined
+    && walk(ctx.value, pointerCached(run, needString(node, 'truncated'))) === true) {
+    bound.truncated = true;
+  }
+  const tooltip = bindTooltip(run, ctx, node);
+  return withTooltip(withOn(bound, bindOn(run, ctx, member(node, 'on'))), tooltip);
+}
+
 function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): BoundNode {
   const node = needObject(view);
   const kind = needString(node, 'node');
@@ -901,6 +929,8 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
       const tooltip = bindTooltip(run, ctx, node);
       return withTooltip(withOn({ node: 'markdown', text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
     }
+    case 'diff':
+      return bindDiff(run, ctx, node);
     case 'text': {
       const text = bindText(run, ctx, needString(node, 'value'));
       const tone = member(node, 'tone');

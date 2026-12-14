@@ -7,7 +7,7 @@ to show the probe can see one. The shipped x86_64 bundle is built and checked fo
 
 ## Host
 
-- `hostname -s`: Jasons-Mac-Mini
+- `hostname -s`: homebox
 - `sw_vers -productVersion`: 27.2
 - Architecture: arm64 (`uname -m`), no Rosetta (`sysctl -n sysctl.proc_translated` is 0)
 - Session: logged-in GUI session
@@ -27,15 +27,15 @@ default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'uns
 aarch64 probe bundle and probe run:
 
 ```sh
-CARGO_TARGET_DIR=/Users/jcarreira/projects/squashmerge/combine-targets/48-e-csp-probe \
-  /Users/jcarreira/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh sh tools/csp-probe/run.sh
+CARGO_TARGET_DIR=$HOME/projects/squashmerge/combine-targets/48-e-csp-probe \
+  $HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh sh tools/csp-probe/run.sh
 ```
 
 x86_64 shipped bundle and marker check:
 
 ```sh
-CARGO_TARGET_DIR=/Users/jcarreira/projects/squashmerge/combine-targets/48-e-csp-probe \
-  /Users/jcarreira/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh sh tools/csp-probe/x86_64.sh
+CARGO_TARGET_DIR=$HOME/projects/squashmerge/combine-targets/48-e-csp-probe \
+  $HOME/projects/squashmerge/trellis-evidence/heavy-lock/heavy-medium.sh sh tools/csp-probe/x86_64.sh
 ```
 
 ## Probe run (aarch64)
@@ -120,12 +120,12 @@ Built with `tauri build --target x86_64-apple-darwin`, with no feature and no co
 
 ```
 lipo -archs: x86_64
-bundle: /Users/jcarreira/projects/squashmerge/combine-targets/48-e-csp-probe/x86_64-apple-darwin/release/bundle/macos/Combine.app
+bundle: $HOME/projects/squashmerge/combine-targets/48-e-csp-probe/x86_64-apple-darwin/release/bundle/macos/Combine.app
 CFBundleExecutable: combine-app
 no probe markers
 ```
 
-- Path: `/Users/jcarreira/projects/squashmerge/combine-targets/48-e-csp-probe/x86_64-apple-darwin/release/bundle/macos/Combine.app`
+- Path: `$HOME/projects/squashmerge/combine-targets/48-e-csp-probe/x86_64-apple-darwin/release/bundle/macos/Combine.app`
 - `CFBundleExecutable`: `combine-app`
 - `lipo -archs`: `x86_64`
 - Marker check (`grep -a` for `COMBINE_CSP_PROBE_OUT` and `COMBINE_CSP_PROBE_DATA`): 0 hits

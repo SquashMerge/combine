@@ -13,27 +13,35 @@ mod plugin_support;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
     read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, ClientMessage,
     ClosePanel, DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
-    GetPanelResult, PanelLifetime, PanelState, ParamSource, PluginAvailability, RefreshKind,
-    Renderer, ReopenPanel, RequestId, ResultMark, TermId, UnwatchLayout, WatchLayout, WireMessage,
+    GetPanelResult, PageRequestedOutcome, PanelLifetime, PanelState, ParamSource,
+    PluginAvailability, RefreshKind, Renderer, ReopenPanel, RequestId, RequestPage, ResultMark,
+    SaveSetting, TermId, UnwatchLayout, WatchLayout, WireMessage,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::core::{
     descriptor_hash, panel_result, records_file, ColumnSpec, Descriptor, DescriptorSpec, LastGood,
-    PanelCreate, RecordTypeRegistry, ResultKind, RunDescriptor, TrustView, RESULT_MAX_BYTES,
-    TRIMMED_REASON,
+    PanelCreate, PluginPanelStatus, RecordTypeRegistry, ResultKind, RunDescriptor, TrustView,
+    RESULT_MAX_BYTES, TRIMMED_REASON,
 };
 use combined::model::{
-    parse_space_settings, plugin_hash, Lifetime, Millis, Origin, PanelBody, PluginInstall, Release,
-    Scope, SpaceId, TrustFile,
+    parse_space_settings, plugin_hash, Lifetime, ManifestApproval, Millis, Origin, PanelBody,
+    PluginInstall, Release, Scope, SpaceId, TrustFile,
 };
-use combined::ports::{DiagramFailure, DiagramVerdict, FailureCode, HostTrust, RecordSchema};
-use combined::testing::{attach, HeldLoaderEngine, ShortTempDir, WireClient};
+use combined::ports::{
+    CliAnswer, CliCall, CliSources, CliValue, DiagramFailure, DiagramVerdict, FailureCode,
+    HostTrust, LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, RecordSchema, RunFence,
+    ScheduledLoaderRequest, ScheduledLoaderRun, SourceCatalog, StreamRefusal, StreamSpec,
+    TraceOutcome, TrustState, ViewCheck, ViewCheckError, ViewDiagnostic,
+};
+use combined::testing::{attach, wait_until, HeldLoaderEngine, ShortTempDir, WireClient};
+use combined::wiring::loader::build_view_check;
 use panel_support::{markdown, named, WAIT};
 use plugin_support::{
     as_of_ms, entry, finished_ms, layout_names, log_result, row_result, settings_text, World,
@@ -125,7 +133,7 @@ fn a_listed_fill_and_a_retained_result_can_name_different_definitions() {
         Some(first_hash.as_str())
     );
 
-    let changed = DOTS.replace("Dots", "New dots");
+    let changed = DOTS.replace(r#""view":{}"#, r#""view":{"node":"diff","patch":"/patch"}"#);
     let new_hash = dot_hash(&changed);
     install_dot_kind(&world, &changed);
     let new = world
@@ -150,9 +158,36 @@ fn a_listed_fill_and_a_retained_result_can_name_different_definitions() {
     assert_eq!(world.kind(&first_hash).unwrap().definition.as_str(), wide);
 
     assert!(world.engine.wait_for_runs(2));
-    world.finish(1, r#"[{"x":2}]"#);
-    let next = announced(&world, "dots").result_id;
-    assert_ne!(next, first);
+    world.finish(1, r#"[{"x":2,"patch":17}]"#);
+    let failed = world.entry_until("dots", |p| p.error.is_some());
+    assert_eq!(
+        failed.error.unwrap().message,
+        "step 2: the result at /0/patch must be a string or null"
+    );
+    let kept = failed.plugin.unwrap().announcement.unwrap();
+    assert_eq!((kept.result_id, kept.mark), (first, ResultMark::Failed));
+    assert_eq!(
+        world.result("dots", first).unwrap().result.as_str(),
+        old.result.as_str()
+    );
+    assert_eq!(world.kind(&first_hash).unwrap().definition.as_str(), wide);
+
+    world.refresh("dots");
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, r#"[{"x":2,"patch":"+changed"}]"#);
+    let next = world
+        .entry_until("dots", |panel| {
+            panel
+                .plugin
+                .as_ref()
+                .and_then(|p| p.announcement.as_ref())
+                .is_some_and(|draw| draw.result_id != first)
+        })
+        .plugin
+        .unwrap()
+        .announcement
+        .unwrap()
+        .result_id;
     assert_eq!(
         world.result("dots", next).unwrap().kind_hash.as_deref(),
         Some(new_hash.as_str())
@@ -746,6 +781,19 @@ fn install_fixture(
     name: &str,
     files: &[(&str, &str)],
 ) -> TrustFile {
+    let file = file
+        .with_install(store_fixture(config, name, Scope::Host, files))
+        .unwrap();
+    std::fs::write(config.join("trust.json"), file.encode()).unwrap();
+    file
+}
+
+fn store_fixture(
+    config: &std::path::Path,
+    name: &str,
+    scope: Scope,
+    files: &[(&str, &str)],
+) -> PluginInstall {
     let refs: Vec<_> = files
         .iter()
         .map(|(path, text)| (*path, text.as_bytes()))
@@ -756,20 +804,19 @@ fn install_fixture(
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::write(dest, text).unwrap();
     }
-    let file = file
-        .with_install(PluginInstall {
-            scope: Scope::Host,
-            name: name.to_owned(),
-            release: Release::parse("1.0.0").unwrap(),
-            hash,
-            at_ms: 1,
-        })
-        .unwrap();
-    std::fs::write(config.join("trust.json"), file.encode()).unwrap();
-    file
+    PluginInstall {
+        scope,
+        name: name.to_owned(),
+        release: Release::parse("1.0.0").unwrap(),
+        hash,
+        at_ms: 1,
+    }
 }
 
-fn message_until(client: &WireClient, select: impl Fn(&DaemonMessage) -> bool) -> DaemonMessage {
+fn message_until(
+    client: &WireClient,
+    mut select: impl FnMut(&DaemonMessage) -> bool,
+) -> DaemonMessage {
     let deadline = Instant::now() + WAIT;
     loop {
         let message = client.recv_waiting(deadline.saturating_duration_since(Instant::now()));
@@ -777,6 +824,2471 @@ fn message_until(client: &WireClient, select: impl Fn(&DaemonMessage) -> bool) -
             return message;
         }
     }
+}
+
+fn panels_when(
+    client: &WireClient,
+    predicate: impl Fn(&combine_protocol::Panels) -> bool,
+) -> combine_protocol::Panels {
+    let DaemonMessage::Panels(panels) = message_until(
+        client,
+        |m| matches!(m, DaemonMessage::Panels(panels) if predicate(panels)),
+    ) else {
+        unreachable!()
+    };
+    panels
+}
+
+fn ask_manifest(
+    client: &mut WireClient,
+    space: &SpaceId,
+    panel: &str,
+    request: u64,
+) -> combine_protocol::ExecutionManifest {
+    client.send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+        request: RequestId(request),
+        space: space.0.clone(),
+        panel: panel.to_owned(),
+    }));
+    let DaemonMessage::ExecutionManifest(manifest) = message_until(client, |m| match m {
+        DaemonMessage::ExecutionManifest(m) => m.request == RequestId(request),
+        DaemonMessage::Error(e) if e.request == Some(RequestId(request)) => panic!("{e:?}"),
+        _ => false,
+    }) else {
+        unreachable!()
+    };
+    manifest
+}
+
+fn scheduled_status(
+    rig: &panel_support::PanelRig,
+    id: &str,
+    ready: impl Fn(&PluginPanelStatus) -> bool,
+) -> PluginPanelStatus {
+    let mut last = None;
+    assert!(
+        wait_until(WAIT, || {
+            last = rig
+                .panels
+                .plugin_panels(&rig.space)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.panel == id);
+            last.as_ref().is_some_and(&ready)
+        }),
+        "{id} never reached the expected scheduled status: {last:?}"
+    );
+    last.unwrap()
+}
+
+fn approve_before_watch(
+    rig: &panel_support::PanelRig,
+    trust: &FsHostTrust,
+    id: &str,
+    panel_type: &str,
+) {
+    rig.store.write_outside(
+        &rig.space,
+        &plugin_support::panel_path(id),
+        plugin_support::panel_json(panel_type).into_bytes(),
+    );
+    let status = scheduled_status(rig, id, |p| p.trust.is_some());
+    trust
+        .record(ManifestApproval {
+            hash: status.trust.unwrap().manifest_hash,
+            space: rig.space.0.clone(),
+            panel: id.into(),
+            origin: Origin::User,
+            at_ms: 1,
+            settings: BTreeMap::new(),
+        })
+        .unwrap();
+}
+
+const STEP_3_ROOT: &str =
+    "step 3: the bound view at /text: Markdown: The source is larger than 204,800 bytes.";
+
+#[test]
+fn v2_first_dispatch_checks_the_markdown_byte_boundary_and_error_order_headlessly() {
+    let markdown = |copies| json!({"node":"markdown","value":"{/body}".repeat(copies)});
+    let body = r#"{extra:{},body:"a".repeat(4096)}"#;
+    let unicode = r#"[{body:"😀".repeat(1024)}]"#;
+    let over = json!({"node":"markdown","value":format!("{}x", "{/body}".repeat(50))});
+    let cases = [
+        ("inclusive", markdown(50), format!("[{body}]")),
+        ("too-wide", markdown(51), format!("[{body}]")),
+        ("one-over", over.clone(), format!("[{body}]")),
+        ("unicode", markdown(50), unicode.into()),
+        ("unicode-over", over, unicode.into()),
+        (
+            "offscreen",
+            json!({"node":"stack","children":[{"node":"list","item":markdown(51)}]}),
+            r#"Array.from({length:42}, (_, i) => ({body:i < 40 ? "small" : "界".repeat(1364)}))"#
+                .into(),
+        ),
+        (
+            "binding",
+            json!({"node":"stack","children":[
+                markdown(51), {"node":"text","value":"{/extra}"}
+            ]}),
+            format!("[{body}]"),
+        ),
+        ("schema", markdown(51), r#"[{body:17}]"#.into()),
+        (
+            "preflight",
+            markdown(51),
+            format!(
+                r#"({{type:"shapes/preflight@1",records:[{body}],as_of:"2099-01-01T00:00:00Z"}})"#
+            ),
+        ),
+    ];
+    let mut manifest = json!({
+        "version":1,"name":"shapes","release":"1.0.0","panels":{},
+        "kinds":cases.iter().map(|(id, _, _)| id).collect::<Vec<_>>(),
+    });
+    let mut files = Vec::new();
+    for (id, view, output) in &cases {
+        let loader = format!("{id}.js");
+        manifest["panels"][id] =
+            json!({"title":id,"kind":format!("shapes@1/{id}"),"loader":loader});
+        files.push((loader, format!("export default () => {output};")));
+        files.push((
+            format!("kinds/{id}.json"),
+            json!({
+                "version":1, "title":id, "view":view,
+                "record":{"type":"object","required":["body"],"properties":{
+                    "body":{"type":"string","maxLength":4096},"extra":{"type":"object"}
+                }},
+            })
+            .to_string(),
+        ));
+    }
+    files.push(("plugin.json".into(), manifest.to_string()));
+    let refs: Vec<_> = files
+        .iter()
+        .map(|(p, text)| (p.as_str(), text.as_str()))
+        .collect();
+    let config = ShortTempDir::new();
+    install_fixture(config.path(), &TrustFile::empty(), "shapes", &refs);
+    let trust = FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), build_view_check());
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    for (id, _, _) in &cases {
+        approve_before_watch(&rig, &trust, id, &format!("shapes@1/{id}"));
+    }
+    let run = |id| {
+        scheduled_status(&rig, id, |p| {
+            p.run.as_ref().is_some_and(|run| run.last.is_some())
+        })
+        .run
+        .unwrap()
+    };
+    let passed = run("inclusive");
+    assert_eq!(
+        passed.last.as_ref().unwrap().outcome,
+        combined::core::RunOutcome::Ok
+    );
+    let good = passed.last_good.unwrap();
+    assert_eq!(good.records, Some(1));
+    assert_eq!(run("unicode").last_good.unwrap().records, Some(1));
+    for (id, detail) in [
+        ("too-wide", STEP_3_ROOT),
+        ("one-over", STEP_3_ROOT),
+        ("unicode-over", STEP_3_ROOT),
+        ("offscreen", "step 3: the bound view at /children/0/items/40/item/text: Markdown: The source is larger than 204,800 bytes."),
+        (
+            "binding",
+            "step 2: the result at /0/extra must be a string, number, boolean or null",
+        ),
+        (
+            "schema",
+            "record 0: the value at the pointer must be a string",
+        ),
+        (
+            "preflight",
+            "the value at the pointer is later than the run finished",
+        ),
+    ] {
+        let refused = run(id);
+        assert!(
+            refused.last_good.is_none(),
+            "{id} must fail without a client"
+        );
+        let last = refused.last.unwrap();
+        assert_eq!(last.code.as_deref(), Some("invalid_output"));
+        let message = last.message.unwrap();
+        assert_eq!(message, detail);
+    }
+    let mut client = rig.client();
+    let panels = selection_snapshot(&rig.space, &mut client, 1);
+    assert_eq!(
+        entry(&panels, "too-wide").error.as_ref().unwrap().message,
+        STEP_3_ROOT
+    );
+    let result = panel_result_on(&rig.space, &mut client, 2, "inclusive", good.result_id).unwrap();
+    assert_eq!(
+        result.result.as_str(),
+        format!(r#"[{{"extra":{{}},"body":"{}"}}]"#, "a".repeat(4096))
+    );
+    let draw = entry(&panels, "inclusive")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (draw.as_of_ms, draw.finished_ms),
+        (panel_support::START_WALL_MS, panel_support::START_WALL_MS)
+    );
+}
+
+#[test]
+fn v2_headless_binding_uses_dispatch_time_and_utc() {
+    struct ClockGate {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl CliSources for ClockGate {
+        fn run(&self, call: CliCall) -> CliAnswer {
+            assert_eq!(call.label, "clock");
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv_timeout(WAIT).unwrap();
+            CliAnswer::value(
+                "clock",
+                CliValue::Json("null".into()),
+                panel_support::START_WALL_MS,
+                TraceOutcome::Ok,
+            )
+        }
+
+        fn list_sources(&self) -> SourceCatalog {
+            SourceCatalog::default()
+        }
+    }
+
+    // 204,750 from the body, 22 padding, two 10-byte UTC dates and 8 for "just now".
+    // Any nonzero offset pushes one year outside the four-digit unsigned range.
+    // Using the terminal clock would instead append the 9 bytes of "1 min ago".
+    let view = format!(
+        "{}{}{{/first:time(date)}}{{/last:time(date)}}{{/at:relative}}",
+        "{/body}".repeat(50),
+        "x".repeat(22),
+    );
+    let definition = json!({
+        "version":1,"title":"Clock","record":{"type":"object"},
+        "view":{"node":"markdown","value":view}
+    })
+    .to_string();
+    let config = ShortTempDir::new();
+    install_fixture(
+        config.path(),
+        &TrustFile::empty(),
+        "clock",
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"clock","release":"1.0.0","capabilities":{"cli":["clock"]},
+                "kinds":["stamp"],"panels":{"stamp":{"title":"Clock","kind":"clock@1/stamp","loader":"l.js"}}}"#,
+            ),
+            ("kinds/stamp.json", &definition),
+            (
+                "l.js",
+                r#"export default async ctx => {
+                await ctx.cli.run("clock");
+                return [{body:"a".repeat(4095),first:"0000-01-01T00:00:00Z",last:"9999-12-31T23:59:59Z",at:1700000000000}];
+            }"#,
+            ),
+        ],
+    );
+    let trust = FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), build_view_check());
+    let (entered, running) = mpsc::channel();
+    let (release, waiting) = mpsc::channel();
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        sources: Some(Arc::new(ClockGate {
+            entered,
+            release: Mutex::new(waiting),
+        })),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    approve_before_watch(&rig, &trust, "clock", "clock@1/stamp");
+    running.recv_timeout(WAIT).unwrap();
+    let finished = panel_support::START_WALL_MS + 60_000;
+    rig.wall.set(finished);
+    release.send(()).unwrap();
+    let run = scheduled_status(&rig, "clock", |p| p.run.as_ref().unwrap().last.is_some())
+        .run
+        .unwrap();
+    let last = run.last.unwrap();
+    assert_eq!(last.finished_unix_ms, finished);
+    assert_eq!(last.outcome, combined::core::RunOutcome::Ok, "{last:?}");
+    let good = run.last_good.unwrap();
+    assert_eq!(good.records, Some(1));
+
+    let refresh = rig.panels.refresh(&rig.space, "clock").unwrap();
+    running.recv_timeout(WAIT).unwrap();
+    release.send(()).unwrap();
+    let run = scheduled_status(&rig, "clock", |p| {
+        p.run
+            .as_ref()
+            .and_then(|run| run.last.as_ref())
+            .is_some_and(|last| last.generation == refresh.generation)
+    })
+    .run
+    .unwrap();
+    assert_eq!(run.last.unwrap().message.as_deref(), Some(STEP_3_ROOT));
+    assert_eq!(run.last_good.unwrap().result_id, good.result_id);
+}
+
+struct LoadPhase {
+    phase: AtomicU64,
+    stream: Option<StreamSpec>,
+}
+
+impl LoadPhase {
+    fn set(&self, phase: u64) {
+        self.phase.store(phase, Ordering::SeqCst);
+    }
+}
+
+impl CliSources for LoadPhase {
+    fn run(&self, call: CliCall) -> CliAnswer {
+        assert_eq!(call.label, "phase");
+        CliAnswer::value(
+            &call.label,
+            CliValue::Json(self.phase.load(Ordering::SeqCst).to_string().into()),
+            panel_support::START_WALL_MS,
+            TraceOutcome::Ok,
+        )
+    }
+
+    fn list_sources(&self) -> SourceCatalog {
+        SourceCatalog::default()
+    }
+
+    fn check_stream(&self, label: &str, _: &str) -> Result<StreamSpec, StreamRefusal> {
+        self.stream
+            .clone()
+            .filter(|spec| spec.label == label)
+            .ok_or(StreamRefusal::NotApproved)
+    }
+}
+
+struct LoaderCalls {
+    engine: Arc<dyn LoaderEngine>,
+    scheduled: AtomicU64,
+    lines: AtomicU64,
+}
+
+impl LoaderCalls {
+    fn over(engine: Arc<dyn LoaderEngine>) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            scheduled: AtomicU64::new(0),
+            lines: AtomicU64::new(0),
+        })
+    }
+
+    fn scheduled(&self) -> u64 {
+        self.scheduled.load(Ordering::SeqCst)
+    }
+
+    fn lines(&self) -> u64 {
+        self.lines.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl LoaderEngine for LoaderCalls {
+    async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        self.engine.run(request).await
+    }
+
+    async fn run_scheduled(
+        &self,
+        space: SpaceId,
+        request: ScheduledLoaderRequest,
+        fence: RunFence,
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
+        assert!(
+            request.view.is_some(),
+            "this fixture schedules only kind-bearing loads"
+        );
+        self.scheduled.fetch_add(1, Ordering::SeqCst);
+        self.engine.run_scheduled(space, request, fence).await
+    }
+
+    async fn run_lines(
+        &self,
+        request: LoaderRequest,
+        lines: String,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.lines.fetch_add(1, Ordering::SeqCst);
+        self.engine.run_lines(request, lines).await
+    }
+}
+
+struct DefinitionChecks {
+    checker: Arc<dyn ViewCheck>,
+    count: AtomicU64,
+}
+
+impl ViewCheck for DefinitionChecks {
+    fn check(
+        &self,
+        view: &str,
+        expired: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        self.checker.check(view, expired, stop)
+    }
+}
+
+fn ask_page(
+    client: &mut WireClient,
+    space: &SpaceId,
+    request: u64,
+    panel: &str,
+    cursor: &str,
+) -> PageRequestedOutcome {
+    let request = RequestId(request);
+    client.send(&ClientMessage::RequestPage(RequestPage {
+        request,
+        space: space.0.clone(),
+        panel: panel.into(),
+        cursor: cursor.into(),
+    }));
+    let DaemonMessage::PageRequested(reply) = message_until(client, |m| match m {
+        DaemonMessage::PageRequested(m) => m.request == request,
+        DaemonMessage::Error(e) if e.request == Some(request) => panic!("{e:?}"),
+        _ => false,
+    }) else {
+        unreachable!()
+    };
+    reply.outcome
+}
+
+#[test]
+fn v2_page_gate_checks_each_page_and_only_a_passing_refresh_replaces_it() {
+    use combined::testing::FakeWallClock;
+    use combined::wiring::loader::build_with_sources;
+
+    for mode in ["append", "snapshot"] {
+        let config = ShortTempDir::new();
+        let definition = json!({
+            "version":1,"title":"Paged issues","record":"combine/issue@1",
+            "paging":{"mode":mode,"key":"/ref"},"view":{"node":"diff","patch":"/ext/pager/patch"}
+        })
+        .to_string();
+        install_fixture(
+            config.path(),
+            &TrustFile::empty(),
+            "pager",
+            &[
+                (
+                    "plugin.json",
+                    r#"{"version":1,"name":"pager","release":"1.0.0",
+                "capabilities":{"cli":["phase"]},"kinds":["issues"],
+                "panels":{"issues":{"title":"Paged issues","kind":"pager@1/issues","loader":"l.js"}}}"#,
+                ),
+                ("kinds/issues.json", &definition),
+                (
+                    "l.js",
+                    r#"export default async ctx => {
+                const phase = await ctx.cli.run("phase");
+                const id = ctx.page.cursor ?? "first";
+                const patch = (id === "third" && phase === 0) || (id === "first" && phase === 2)
+                    ? { malformed: true } : "+hello";
+                const next_cursor = {first:"second",second:"third",third:null}[id];
+                return {type:"combine/issue@1", records:[{
+                    ref:{backend:"pager",site:"example.test",scope:"demo/project",id},
+                    title:"Issue",state:"Open",native_state:"open",url:"https://example.test/issue",
+                    assignees:[],labels:[],updated_at:"1970-01-01T00:00:00Z",ext:{pager:{patch}}
+                }], page:{next_cursor,truncated:false}};
+            }"#,
+                ),
+            ],
+        );
+        let phase = Arc::new(LoadPhase {
+            phase: AtomicU64::new(0),
+            stream: None,
+        });
+        let definitions = Arc::new(DefinitionChecks {
+            checker: build_view_check(),
+            count: AtomicU64::new(0),
+        });
+        let trust =
+            FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), definitions.clone());
+        let loader = LoaderCalls::over(build_with_sources(
+            Default::default(),
+            Arc::new(FakeWallClock::new(panel_support::START_WALL_MS)),
+            phase.clone(),
+        ));
+        let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            loader_engine: Some(loader.clone()),
+            ..Default::default()
+        });
+        rig.spawn_terminal();
+        approve_before_watch(&rig, &trust, "pages", "pager@1/issues");
+        let first = scheduled_status(&rig, "pages", |p| {
+            p.run.as_ref().unwrap().last_good.is_some()
+        })
+        .run
+        .unwrap()
+        .last_good
+        .unwrap();
+        let mut client = rig.client();
+        selection_snapshot(&rig.space, &mut client, 1);
+        let base = panel_result_on(&rig.space, &mut client, 2, "pages", first.result_id).unwrap();
+        let PageRequestedOutcome::Published { result_id: second } =
+            ask_page(&mut client, &rig.space, 3, "pages", "second")
+        else {
+            panic!("a valid second page must publish")
+        };
+        let kept = panel_result_on(&rig.space, &mut client, 4, "pages", second).unwrap();
+        let why = "step 2: the result at /0/ext/pager/patch must be a string or null";
+        assert_eq!(
+            ask_page(&mut client, &rig.space, 5, "pages", "third"),
+            PageRequestedOutcome::Failed {
+                code: "invalid_output".into(),
+                message: why.into()
+            }
+        );
+        phase.set(1);
+        let PageRequestedOutcome::Published { result_id: third } =
+            ask_page(&mut client, &rig.space, 6, "pages", "third")
+        else {
+            panic!("a refused page must leave its offer intact")
+        };
+        let page = panel_result_on(&rig.space, &mut client, 7, "pages", third).unwrap();
+        assert_eq!(page.kind_hash, base.kind_hash);
+        assert_eq!(kept.kind_hash, base.kind_hash);
+        assert_eq!(
+            rig.events(&rig.space, None)
+                .events
+                .iter()
+                .filter(|e| e.topic == "issue.refreshed")
+                .count(),
+            1
+        );
+
+        phase.set(2);
+        rig.panels.refresh(&rig.space, "pages").unwrap();
+        let failed = panels_when(&client, |p| entry(p, "pages").error.is_some());
+        let panel = entry(&failed, "pages");
+        assert_eq!(panel.error.as_ref().unwrap().message, why);
+        let draw = panel
+            .plugin
+            .as_ref()
+            .unwrap()
+            .announcement
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            (draw.result_id, draw.mark),
+            (first.result_id, ResultMark::Failed)
+        );
+        let counts = (loader.scheduled(), definitions.count.load(Ordering::SeqCst));
+        assert_eq!(counts, (5, 1));
+        let retained =
+            panel_result_on(&rig.space, &mut client, 8, "pages", first.result_id).unwrap();
+        assert_eq!(retained.result, base.result);
+        assert_eq!(
+            panel_result_on(&rig.space, &mut client, 9, "pages", third)
+                .unwrap()
+                .result,
+            page.result
+        );
+        client.send(&ClientMessage::GetKind(GetKind {
+            request: RequestId(11),
+            hash: base.kind_hash.as_deref().unwrap().to_owned(),
+        }));
+        let DaemonMessage::Kind(kind) = message_until(
+            &client,
+            |m| matches!(m, DaemonMessage::Kind(k) if k.request == RequestId(11)),
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(kind.definition.as_str(), definition);
+        assert_eq!(
+            (loader.scheduled(), definitions.count.load(Ordering::SeqCst)),
+            counts
+        );
+        assert_eq!(
+            rig.events(&rig.space, None)
+                .events
+                .iter()
+                .filter(|e| e.topic == "issue.refreshed")
+                .count(),
+            1
+        );
+
+        phase.set(3);
+        rig.panels.refresh(&rig.space, "pages").unwrap();
+        scheduled_status(&rig, "pages", |p| {
+            p.run
+                .as_ref()
+                .and_then(|r| r.last_good.as_ref())
+                .is_some_and(|draw| draw.result_id > third)
+        });
+        expect_error(
+            panel_result_on(&rig.space, &mut client, 10, "pages", third),
+            ErrorCode::ResultGone,
+        );
+        assert_eq!(
+            rig.events(&rig.space, None)
+                .events
+                .iter()
+                .filter(|e| e.topic == "issue.refreshed")
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn v2_last_good_gate_leaves_the_live_stream_on_its_checked_base() {
+    for mapped in [false, true] {
+        checked_stream_keeps_base_and_appends(mapped);
+    }
+}
+
+fn checked_stream_keeps_base_and_appends(mapped: bool) {
+    use combined::ports::{SettingsWatch, StreamLine};
+    use combined::testing::{approve_all, FakeStreamRunner, FakeWallClock, FixedSettings};
+    use combined::wiring::loader::{build_lane, build_with_sources};
+
+    let config = ShortTempDir::new();
+    let mut source = r#"export default async ctx => {
+        const phase = await ctx.cli.run("phase");
+        ctx.cli.stream("tail", {});
+        return [{at:"2023-11-14T22:13:20.000Z",text:phase === 1 ? "seed" : "a".repeat(4096),
+            ext:{logs:{hint:phase === 3 ? {} : "ready"}}}];
+    }"#
+    .to_owned();
+    if mapped {
+        source.push_str(
+            r#"
+            export function onLines(ctx, lines) {
+                if (lines[0].text === "too many") return Array(101).fill(lines[0]);
+                if (lines[0].text === "bad record") return [{at:lines[0].at, text:17}];
+                return lines.map(line => ({...line, level:"warn"}));
+            }
+        "#,
+        );
+    }
+    let step_3 = "step 3: the bound view at /items/0/item/text: Markdown: The source is larger than 204,800 bytes.";
+    let definition = json!({
+        "version":1,"title":"Messages","record":"combine/log@1",
+        "view":{"node":"list","item":{"node":"markdown","value":"{/text}".repeat(51),"tooltip":"{/ext/logs/hint}"}}
+    })
+    .to_string();
+    install_fixture(
+        config.path(),
+        &TrustFile::empty(),
+        "logs",
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"logs","release":"1.0.0","kinds":["messages"],
+            "capabilities":{"cli":["phase","tail"]},
+            "panels":{"log":{"title":"Messages","kind":"logs@1/messages","loader":"l.js"}}}"#,
+            ),
+            ("kinds/messages.json", &definition),
+            ("l.js", &source),
+        ],
+    );
+    let settings = Arc::new(FixedSettings::loaded(&approve_all(
+        r#"{"version":1,"cli":[{"label":"tail","program":"/usr/bin/tail","mode":"stream"}]}"#,
+    )));
+    let snapshot = settings.current();
+    let entry_spec = snapshot.settings.entry("tail").unwrap();
+    let phase = Arc::new(LoadPhase {
+        phase: AtomicU64::new(0),
+        stream: Some(StreamSpec {
+            label: "tail".into(),
+            definition_hash: entry_spec.definition_hash.clone(),
+            program: entry_spec.program.clone(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        }),
+    });
+    let runner = Arc::new(FakeStreamRunner::new());
+    let clock = Arc::new(FakeWallClock::new(panel_support::START_WALL_MS));
+    let loader = LoaderCalls::over(build_with_sources(
+        Default::default(),
+        clock.clone(),
+        phase.clone(),
+    ));
+    let lines = LoaderCalls::over(build_lane(clock));
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        options: mcp_support::wire_options(),
+        host_trust: Some(FsHostTrust::unwatched_checked(
+            config.path(),
+            Arc::new(|_| {}),
+            build_view_check(),
+        )),
+        loader_engine: Some(loader.clone()),
+        settings: Some(settings),
+        stream_runner: Some(runner.clone()),
+        stream_lane: Some(lines.clone()),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    let mut mcp =
+        mcp_support::McpWire::open(&rig, mcp_support::cwd_caller(&rig), mcp_era::Era::Legacy);
+    mcp.wait_loaded();
+    let made = mcp.tool(
+        "create_panel",
+        json!({"plugin":"logs@1/log","title":"Messages"}),
+    );
+    assert!(!made.is_error, "{made:?}");
+    let panel = made.body["panel"].as_str().unwrap();
+    let mut client = rig.client();
+    let (_, initial) = panel_support::watch_panels(&mut client, &rig.space, 1);
+    let failed = |p: &combine_protocol::Panels| entry(p, panel).error.is_some();
+    let first = if initial
+        .panels
+        .iter()
+        .any(|p| p.id == panel && p.error.is_some())
+    {
+        initial
+    } else {
+        panels_when(&client, |p| {
+            p.panels.iter().any(|p| p.id == panel && p.error.is_some())
+        })
+    };
+    assert_eq!(entry(&first, panel).error.as_ref().unwrap().message, step_3);
+    assert!(entry(&first, panel)
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .is_none());
+    assert!(
+        runner.starts().is_empty(),
+        "a refused load's stream is still provisional"
+    );
+
+    phase.set(1);
+    rig.panels.refresh(&rig.space, panel).unwrap();
+    let current = scheduled_status(&rig, panel, |p| p.run.as_ref().unwrap().last_good.is_some());
+    let id = current.run.unwrap().last_good.unwrap().result_id;
+    assert!(runner.wait_for_starts(1));
+    assert!(runner.admits(0));
+    runner.spawned(0);
+    let base = panel_result_on(&rig.space, &mut client, 2, panel, id).unwrap();
+    for (phase_value, why) in [
+        (2, step_3),
+        (
+            3,
+            "step 2: the result at /0/ext/logs/hint must be a string, number, boolean or null",
+        ),
+    ] {
+        phase.set(phase_value);
+        let refresh = rig.panels.refresh(&rig.space, panel).unwrap();
+        let refused = scheduled_status(&rig, panel, |p| {
+            p.run
+                .as_ref()
+                .and_then(|r| r.last.as_ref())
+                .is_some_and(|last| last.generation == refresh.generation)
+        });
+        assert_eq!(
+            refused.run.unwrap().last.unwrap().message.as_deref(),
+            Some(why)
+        );
+        let status = mcp.tool("panel_status", json!({"panel":panel}));
+        assert!(!status.is_error, "{status:?}");
+        assert_eq!(status.body["run"]["last"]["message"], why);
+        let good = &status.body["run"]["last_good"];
+        assert_eq!(good["result_id"], id.to_string());
+        assert_eq!(good["records"], 1);
+        assert_eq!(good["mark"], "failed");
+        let listed = mcp.tool("list_panels", json!({}));
+        assert!(!listed.is_error, "{listed:?}");
+        assert_eq!(listed.body["panels"][0]["run"]["last_good"], *good);
+        let retained =
+            panel_result_on(&rig.space, &mut client, phase_value + 1, panel, id).unwrap();
+        assert_eq!(retained.result, base.result);
+        assert_eq!(retained.kind_hash, base.kind_hash);
+    }
+    let snapshot = selection_snapshot(&rig.space, &mut client, 5);
+    assert!(failed(&snapshot));
+    let draw = entry(&snapshot, panel)
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .as_ref()
+        .unwrap();
+    assert_eq!((draw.result_id, draw.mark), (id, ResultMark::Failed));
+    assert_eq!(
+        runner.starts().len(),
+        1,
+        "refused loads must not install or rebase a stream"
+    );
+    assert_eq!(runner.cancels(), 0);
+    let mut unwatched = rig.client();
+    // This actual append would exceed the View's Markdown cap if it were checked either
+    // as a fresh load or as a later item in the assembled ring.
+    let text = "a".repeat(4090);
+    runner.feed(
+        0,
+        StreamLine {
+            bytes: text.as_bytes().to_vec(),
+            cut: false,
+        },
+    );
+    let DaemonMessage::PanelResultAppend(append) = message_until(&client, |m| {
+        matches!(m, DaemonMessage::PanelResultAppend(_))
+    }) else {
+        unreachable!()
+    };
+    assert_eq!((append.result_id, append.from_seq), (id, 0));
+    let mut row = json!({"at":"2023-11-14T22:13:20.000Z","text":text});
+    if mapped {
+        row["level"] = json!("warn");
+    }
+    assert_eq!(append.records.as_str(), format!("[{row}]"));
+    assert_eq!(append.lines_dropped, 0);
+    assert_eq!(lines.lines(), u64::from(mapped));
+    if mapped {
+        for (n, bad) in ["too many", "bad record"].into_iter().enumerate() {
+            runner.feed(
+                0,
+                StreamLine {
+                    bytes: bad.as_bytes().to_vec(),
+                    cut: false,
+                },
+            );
+            let DaemonMessage::PanelResultAppend(drop) = message_until(&client, |m| {
+                matches!(m, DaemonMessage::PanelResultAppend(_))
+            }) else {
+                unreachable!()
+            };
+            assert_eq!(drop.result_id, id);
+            assert_eq!(drop.from_seq, 1);
+            assert_eq!(drop.records.as_str(), "[]");
+            assert_eq!(drop.lines_dropped, n as u64 + 1);
+        }
+        assert_eq!(lines.lines(), 3);
+    }
+    let retained = panel_result_on(&rig.space, &mut client, 6, panel, id).unwrap();
+    assert_eq!(
+        (retained.appended, retained.lines_dropped),
+        (1, 2 * u64::from(mapped))
+    );
+    let seed =
+        json!({"at":"2023-11-14T22:13:20.000Z","ext":{"logs":{"hint":"ready"}},"text":"seed"});
+    assert_eq!(
+        retained.result.as_str(),
+        format!(r#"{{"type":"combine/log@1","records":[{seed},{row}]}}"#)
+    );
+    assert_eq!(retained.kind_hash, base.kind_hash);
+    expect_error(
+        panel_result_on(&rig.space, &mut client, 7, panel, id + 1),
+        ErrorCode::ResultGone,
+    );
+    expect_error(
+        panel_result_on(&rig.space, &mut unwatched, 8, panel, id),
+        ErrorCode::InvalidRequest,
+    );
+    let deadline = Instant::now() + QUIET;
+    while let Some(msg) = unwatched.recv_within(deadline.saturating_duration_since(Instant::now()))
+    {
+        assert!(!matches!(msg, DaemonMessage::PanelResultAppend(_)));
+    }
+    assert_eq!(loader.scheduled(), 4);
+    assert_eq!(lines.scheduled(), 0);
+}
+
+#[test]
+fn v2_events_and_single_source_panels_keep_their_own_checks() {
+    let engine = HeldLoaderEngine::new();
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        diagram: panel_support::TestDiagramCheck::Built(|| {
+            combined::wiring::diagram::build(Default::default())
+        }),
+        loader_engine: Some(Arc::new(engine.clone())),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    let diagram = "classDiagram\n  class Animal\n  class Dog\n  Animal <|-- Dog\n";
+    rig.create_when_loaded(named("diagram", panel_support::mermaid(diagram)))
+        .unwrap();
+    let (mermaid, source) = rig.wait_state("diagram", PanelState::Validated);
+    assert!(mermaid.error.is_none());
+    assert_eq!(source, diagram);
+    rig.store.write_outside(
+        &rig.space,
+        "panels/markdown/panel.json",
+        br#"{"version":1,"renderer":"markdown"}"#.to_vec(),
+    );
+    rig.store.write_outside(
+        &rig.space,
+        "panels/markdown/content.md",
+        vec![b'a'; combined::core::SOURCE_MAX_BYTES + 1],
+    );
+    let (failed, _) = rig.wait_state("markdown", PanelState::Failed);
+    let error = failed.error.unwrap();
+    assert_eq!(error.code, "too_large");
+    assert_eq!(
+        error.message,
+        "the source is 204801 bytes; the limit is 204800"
+    );
+
+    let topic = "agent/v2-proof";
+    rig.panels
+        .emit(&rig.space, topic, "{}", None)
+        .unwrap()
+        .unwrap();
+    rig.store.write_outside(
+        &rig.space,
+        &plugin_support::panel_path("events"),
+        json!({"version":1,"plugin":"combine@1/events","params":{"topics":topic}})
+            .to_string()
+            .into_bytes(),
+    );
+    let event_run = scheduled_status(&rig, "events", |p| {
+        p.run
+            .as_ref()
+            .and_then(|r| r.last_good.as_ref())
+            .is_some_and(|good| good.records == Some(1))
+    });
+    let mut client = rig.client();
+    selection_snapshot(&rig.space, &mut client, 1);
+    let good = event_run.run.unwrap().last_good.unwrap();
+    let result = panel_result_on(&rig.space, &mut client, 2, "events", good.result_id).unwrap();
+    assert!(result.kind_hash.is_none());
+    assert_eq!(result.descriptor.record_type, "combine/log@1");
+    assert_eq!(
+        result.result.as_str(),
+        r#"{"type":"combine/log@1","records":[{"at":"2023-11-14T22:13:20.000Z","level":"info","source":"agent/v2-proof","text":"agent/v2-proof"}]}"#
+    );
+    assert_eq!(engine.runs(), 0);
+}
+
+#[test]
+fn v2_terminal_fences_reject_an_unchecked_return_for_an_empty_view() {
+    let mut world = World::selection();
+    let first = scheduled_status(&world.rig, "issues", |p| {
+        p.run.as_ref().unwrap().last_good.is_some()
+    })
+    .run
+    .unwrap()
+    .last_good
+    .unwrap();
+    let events = world.rig.events(&world.space, None).events;
+    let refreshed = || {
+        world
+            .rig
+            .events(&world.space, None)
+            .events
+            .into_iter()
+            .filter(|event| event.topic == "issue.refreshed")
+            .count()
+    };
+    assert_eq!(refreshed(), 1);
+    world.refresh("issues");
+    assert!(world.engine.wait_for_runs(3));
+    world
+        .engine
+        .finish_unchecked(2, HeldLoaderEngine::returned("[]", finished_ms()));
+    let failed = world.entry_until("issues", |panel| {
+        panel
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == "loader_unavailable")
+    });
+    let retained = failed.plugin.unwrap().announcement.unwrap();
+    assert_eq!(
+        (retained.result_id, retained.mark),
+        (first.result_id, ResultMark::Failed)
+    );
+    assert_eq!(
+        world
+            .result("issues", first.result_id)
+            .unwrap()
+            .result
+            .as_str(),
+        "[]"
+    );
+    assert_eq!(world.rig.events(&world.space, None).events, events);
+
+    // The same unwitnessed reply is valid for a scheduled load without a kind.
+    world.panel("plain", "jira@1/log");
+    world.entry_until("plain", |p| p.state == PanelState::Untrusted);
+    world.approve_directly("plain");
+    assert!(world.engine.wait_for_runs(4));
+    let text = log_result(1);
+    world
+        .engine
+        .finish_unchecked(3, HeldLoaderEngine::returned(&text, finished_ms()));
+    let plain = announced(&world, "plain");
+    let result = world.result("plain", plain.result_id).unwrap();
+    assert!(result.kind_hash.is_none());
+    assert_eq!(result.result.as_str(), text);
+}
+
+#[test]
+fn v2_terminal_matrix_cannot_publish_over_a_checked_selected_draw() {
+    use combine_protocol::{SelectionReason, SelectionSetOutcome};
+    use combined::ports::LoaderEngineError;
+
+    let mut world = World::selection();
+    let definition = r#"{"version":1,"title":"Paged detail","record":"combine/issue@1",
+        "paging":{"mode":"append","key":"/ref"},"view":{"node":"diff","patch":"/ext/pager/patch"}}"#;
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"pager","release":"1.0.0","kinds":["detail"],
+            "panels":{"detail":{"title":"Detail","kind":"pager@1/detail",
+                "reads":["choices@1/issue"],"loader":"l.js"}}}"#,
+            ),
+            ("l.js", plugin_support::LOADER),
+            ("kinds/detail.json", definition),
+        ],
+    );
+    world.panel("detail", "pager@1/detail");
+    world.entry_until("detail", |p| p.state == PanelState::Untrusted);
+    world.approve_directly("detail");
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            200,
+            "selected_issue",
+            selection_ref("7"),
+            SelectionReason::Gesture,
+            None
+        ),
+        SelectionSetOutcome::Applied { .. }
+    ));
+    let input_args = json!({"panel":"detail","input":{"state":{"selected_issue":selection_ref("7")},"last":"selected_issue"}});
+    let mut next_run = 2;
+    let mut take_run = |world: &World| {
+        let n = next_run;
+        next_run += 1;
+        assert!(world.engine.wait_for_runs(next_run));
+        assert_eq!(
+            world.engine.run(n).request.selection.unwrap().state["selected_issue"],
+            selection_ref("7")
+        );
+        n
+    };
+    let result = |id, next_cursor, patch| {
+        json!({
+            "type":"combine/issue@1","records":[{
+                "ref":selection_ref(id),"title":"Issue","state":"Open","native_state":"open",
+                "url":"https://example.test/issue","assignees":[],"labels":[],
+                "updated_at":"2023-11-14T22:00:00Z",
+                "ext":{"pager":{"patch":patch,"receipt":{"verdict":"passed","key":"current"}}}
+            }],"page":{"next_cursor":next_cursor,"truncated":false}
+        })
+        .to_string()
+    };
+    let base_text = result("base", Some("two"), json!("+base"));
+    world.finish(take_run(&world), &base_text);
+    let base = selection_offer(&world.space, &mut world.client, 201);
+    let before = world.rig.events(&world.space, None).events;
+    assert!(before.iter().any(|event| event.topic == "issue.refreshed"));
+
+    let send_page = |world: &mut World, request, cursor: &str| {
+        world.client.send(&ClientMessage::RequestPage(RequestPage {
+            request: RequestId(request),
+            space: world.space.0.clone(),
+            panel: "detail".into(),
+            cursor: cursor.into(),
+        }));
+    };
+    let page_reply = |world: &World, request| match message_until(
+        &world.client,
+        |m| matches!(m, DaemonMessage::PageRequested(page) if page.request == RequestId(request)),
+    ) {
+        DaemonMessage::PageRequested(reply) => reply.outcome,
+        _ => unreachable!(),
+    };
+    let second_text = result("next", Some("three"), json!("+next"));
+    send_page(&mut world, 202, "two");
+    world.finish(take_run(&world), &second_text);
+    let PageRequestedOutcome::Published { result_id: page } = page_reply(&world, 202) else {
+        panic!("the checked second page must publish");
+    };
+    let check_kept = |world: &mut World, request, settled| {
+        let runs = world.engine.runs();
+        if settled {
+            let snapshot = selection_snapshot(&world.space, &mut world.client, request);
+            let draw = entry(&snapshot, "detail")
+                .plugin
+                .as_ref()
+                .unwrap()
+                .announcement
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                (draw.result_id, draw.later_pages.as_slice()),
+                (base.result_id, &[page][..])
+            );
+        }
+        let cache = world.mcp.tool("panel_status", input_args.clone());
+        assert!(!cache.is_error, "{cache:?}");
+        assert_eq!(
+            cache.body["run"]["last_good"]["result_id"],
+            base.result_id.to_string()
+        );
+        let first =
+            selected_pull(&world.space, &mut world.client, request + 1, base.result_id).unwrap();
+        let kept = selected_pull(&world.space, &mut world.client, request + 2, page).unwrap();
+        assert_eq!(first.result.as_str(), base_text);
+        assert_eq!(kept.result.as_str(), second_text);
+        assert_eq!(first.kind_hash, kept.kind_hash);
+        assert_eq!(
+            world
+                .kind(first.kind_hash.as_deref().unwrap())
+                .unwrap()
+                .definition
+                .as_str(),
+            definition
+        );
+        assert_eq!(world.rig.events(&world.space, None).events, before);
+        assert_eq!(
+            world.engine.runs(),
+            runs,
+            "reading the retained draw must not run its View"
+        );
+    };
+    // Both retryable terminal replies must produce a new dispatch, not a publication.
+    send_page(&mut world, 203, "three");
+    let mut pending = take_run(&world);
+    for (i, refusal) in [
+        LoaderEngineError::Busy { queued: 0 },
+        LoaderEngineError::Cancelled,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        world.engine.finish(pending, Err(refusal));
+        pending = take_run(&world);
+        assert_eq!(
+            world
+                .engine
+                .run(pending)
+                .request
+                .page
+                .unwrap()
+                .cursor
+                .as_deref(),
+            Some("three")
+        );
+        check_kept(&mut world, 210 + 10 * i as u64, false);
+    }
+    world.engine.finish(
+        pending,
+        Err(LoaderEngineError::Unavailable("test outage".into())),
+    );
+    for (i, fault) in ["loader_unavailable", "invalid_output", "loader_unavailable"]
+        .into_iter()
+        .enumerate()
+    {
+        let request = 240 + 10 * i as u64;
+        if i != 0 {
+            send_page(&mut world, request, "three");
+            let run = take_run(&world);
+            if i == 1 {
+                world.finish(run, &result("refused", Some("bogus"), json!(17)));
+            } else {
+                let text = result("unchecked", Some("four"), json!("+unchecked"));
+                world
+                    .engine
+                    .finish_unchecked(run, HeldLoaderEngine::returned(&text, finished_ms()));
+            }
+        }
+        assert!(
+            matches!(page_reply(&world, if i == 0 { 203 } else { request }), PageRequestedOutcome::Failed { code, .. } if code == fault)
+        );
+        check_kept(&mut world, request + 3, true);
+    }
+    // The next cursor and old pages survived every refusal. The receipt-shaped authored data is
+    // otherwise valid and can only land when the real worker issues a receipt.
+    send_page(&mut world, 280, "three");
+    world.finish(
+        take_run(&world),
+        &result("unchecked", Some("four"), json!("+unchecked")),
+    );
+    assert_eq!(
+        page_reply(&world, 280),
+        PageRequestedOutcome::Published {
+            result_id: page + 1
+        }
+    );
+    assert_eq!(world.rig.events(&world.space, None).events, before);
+
+    // A late checked completion loses its audience and cannot advance the offered draw.
+    send_page(&mut world, 281, "four");
+    let overtaken = take_run(&world);
+    // The third log can't start until the server consumes the late reply and frees its permit.
+    // The logs share a manifest, so one approval makes all three runnable.
+    for id in ["fence-a", "fence-b", "fence-c"] {
+        world.panel(id, "jira@1/log");
+        world.entry_until(id, |p| p.state == PanelState::Untrusted);
+    }
+    world.approve_directly("fence-a");
+    assert!(world.engine.wait_for_runs(overtaken + 3));
+    assert_eq!(world.engine.runs(), overtaken + 3);
+    world.client.send(&ClientMessage::SetSelection(
+        combine_protocol::SetSelection {
+            request: RequestId(282),
+            space: world.space.0.clone(),
+            key: "selected_issue".into(),
+            reason: SelectionReason::Cleared,
+            value: combine_protocol::SelectionJson::new("null".into()).unwrap(),
+            expected: Some(
+                combine_protocol::SelectionJson::new(selection_ref("7").to_string()).unwrap(),
+            ),
+        },
+    ));
+    assert_eq!(page_reply(&world, 281), PageRequestedOutcome::Superseded);
+    assert!(wait_until(WAIT, || world.engine.cancelled(overtaken)));
+    world.finish(
+        overtaken,
+        &result("overtaken", None::<&str>, json!("+late")),
+    );
+    assert!(
+        world.engine.wait_for_runs(overtaken + 4),
+        "the late reply did not release its permit"
+    );
+    let empty = selection_snapshot(&world.space, &mut world.client, 283);
+    assert!(entry(&empty, "detail")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .is_none());
+    for (n, id) in [base.result_id, page, page + 1, page + 2]
+        .into_iter()
+        .enumerate()
+    {
+        expect_error(
+            selected_pull(&world.space, &mut world.client, 284 + n as u64, id),
+            ErrorCode::ResultGone,
+        );
+    }
+    let cache = world.mcp.tool("panel_status", input_args);
+    assert!(!cache.is_error, "{cache:?}");
+    assert_eq!(
+        cache.body["run"]["last_good"]["result_id"],
+        base.result_id.to_string()
+    );
+    let publication_count = |events: &[combined::model::BusEvent]| {
+        events
+            .iter()
+            .filter(|e| e.topic == "issue.refreshed")
+            .count()
+    };
+    assert_eq!(
+        publication_count(&world.rig.events(&world.space, None).events),
+        publication_count(&before)
+    );
+    world.finish(overtaken + 3, &log_result(1));
+    let accepted = panels_when(&world.client, |p| {
+        p.panels.iter().any(|p| {
+            p.id.starts_with("fence-")
+                && p.plugin.as_ref().is_some_and(|p| p.announcement.is_some())
+        })
+    });
+    let id = accepted
+        .panels
+        .iter()
+        .filter(|p| p.id.starts_with("fence-"))
+        .find_map(|p| {
+            p.plugin
+                .as_ref()?
+                .announcement
+                .as_ref()
+                .map(|draw| draw.result_id)
+        })
+        .unwrap();
+    assert_eq!(
+        id,
+        page + 2,
+        "the superseded reply must not allocate a result ID"
+    );
+}
+
+#[test]
+fn v2_event_interval_and_selected_dispatches_use_the_same_view_gate() {
+    use combine_protocol::SelectionReason;
+    use combined::core::StatusSelector;
+    use combined::model::SelectionContext;
+
+    const WHY: &str = "step 2: the result at /0/x must be a string, number, boolean or null";
+    let config = ShortTempDir::new();
+    let choice = DOTS.replace(
+        r#""view":{}"#,
+        r#""selection":{"sets":"dot","value":"/x","schema":{"type":"integer"}},"view":{}"#,
+    );
+    install_fixture(
+        config.path(),
+        &TrustFile::empty(),
+        "shapes",
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"shapes","release":"1.0.0","kinds":["dot","text"],
+            "capabilities":{"cli":["phase"]},"panels":{
+                "choice":{"title":"Choice","kind":"shapes@1/dot","loader":"choice.js"},
+                "follow":{"title":"Follow","kind":"shapes@1/text","loader":"follow.js","reads":["shapes@1/dot"]},
+                "event":{"title":"Event","kind":"shapes@1/text","loader":"event.js",
+                    "refresh":{"on_event":[{"topic":"agent/update","schema":{"type":"object"}}]}},
+                "interval":{"title":"Interval","kind":"shapes@1/text","loader":"interval.js","refresh":{"interval_secs":10}}
+            }}"#,
+            ),
+            ("kinds/dot.json", &choice),
+            (
+                "kinds/text.json",
+                r#"{"version":1,"title":"Text","record":{"type":"object"},"view":{"node":"text","value":"{/x}"}}"#,
+            ),
+            ("choice.js", "export default () => [{x:42}];"),
+            (
+                "follow.js",
+                r#"export default async ctx => [{x:ctx.state.dot === 42
+                    ? (await ctx.cli.run("phase") === 2 ? "selected" : {}) : "other selection"}];"#,
+            ),
+            (
+                "event.js",
+                r#"export default ctx => [{x:ctx.event?.topic === "agent/update" ? {} : "initial"}];"#,
+            ),
+            (
+                "interval.js",
+                r#"export default async ctx => [{x:await ctx.cli.run("phase") === 0 ? "initial" : {}}];"#,
+            ),
+        ],
+    );
+    let phase = Arc::new(LoadPhase {
+        phase: AtomicU64::new(0),
+        stream: None,
+    });
+    let trust = FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), build_view_check());
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        sources: Some(phase.clone()),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    for id in ["choice", "follow", "event", "interval"] {
+        approve_before_watch(&rig, &trust, id, &format!("shapes@1/{id}"));
+    }
+    let initial = |id| {
+        scheduled_status(&rig, id, |p| p.run.as_ref().unwrap().last_good.is_some())
+            .run
+            .unwrap()
+            .last_good
+            .unwrap()
+    };
+    let timed = initial("interval").result_id;
+    let before = initial("event").result_id;
+    phase.set(1);
+    let event = rig
+        .panels
+        .emit(&rig.space, "agent/update", "{}", None)
+        .unwrap()
+        .unwrap();
+    let event_run = scheduled_status(&rig, "event", |p| {
+        p.run
+            .as_ref()
+            .and_then(|r| r.last.as_ref())
+            .is_some_and(|last| last.event == Some(event))
+    })
+    .run
+    .unwrap();
+    assert_eq!(event_run.last.unwrap().message.as_deref(), Some(WHY));
+    assert_eq!(event_run.last_good.unwrap().result_id, before);
+
+    let input = SelectionContext {
+        state: BTreeMap::from([("dot".into(), json!(42))]),
+        last: Some("dot".into()),
+    };
+    let mut dispatched = None;
+    assert!(wait_until(WAIT, || {
+        dispatched = rig
+            .panels
+            .refresh_selected(&rig.space, "follow", Some(input.clone()))
+            .ok();
+        dispatched.is_some()
+    }));
+    let generation = dispatched.unwrap().generation;
+    assert!(
+        wait_until(WAIT, || {
+            let reply = rig
+                .panels
+                .selected_status(
+                    &rig.space,
+                    "follow",
+                    None,
+                    StatusSelector::Input(input.clone()),
+                )
+                .unwrap();
+            let run = reply.scheduled.unwrap().run.unwrap();
+            if let Some(last) = run.last.filter(|last| last.generation == generation) {
+                assert_eq!(last.message.as_deref(), Some(WHY));
+                assert!(run.last_good.is_none());
+                true
+            } else {
+                false
+            }
+        }),
+        "the explicit no-client load never finished"
+    );
+
+    let mut client = rig.client();
+    selection_snapshot(&rig.space, &mut client, 1);
+    phase.set(2);
+    let offered = select_dot_and_wait_for_panels(&rig.space, &mut client, 2, |p| {
+        entry(p, "follow")
+            .plugin
+            .as_ref()
+            .is_some_and(|plug| plug.announcement.is_some())
+    });
+    let good = entry(&offered, "follow")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .as_ref()
+        .unwrap();
+    let prior = panel_result_on(&rig.space, &mut client, 3, "follow", good.result_id).unwrap();
+    assert_eq!(prior.result.as_str(), r#"[{"x":"selected"}]"#);
+
+    // Leave the draw's live audience, then restore the same input. The checked cache
+    // entry can be drawn again, but the real rerun now refuses the selected data.
+    set_selection(
+        &rig.space,
+        &mut client,
+        4,
+        "dot",
+        json!(null),
+        SelectionReason::Cleared,
+        Some(json!(42)),
+    );
+    let empty = selection_snapshot(&rig.space, &mut client, 5);
+    assert!(entry(&empty, "follow")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .is_none());
+    expect_error(
+        panel_result_on(&rig.space, &mut client, 6, "follow", good.result_id),
+        ErrorCode::ResultGone,
+    );
+    phase.set(3);
+    let declared = select_dot_and_wait_for_panels(&rig.space, &mut client, 7, |p| {
+        entry(p, "follow").error.is_some()
+    });
+    let followed = entry(&declared, "follow");
+    assert_eq!(followed.error.as_ref().unwrap().message, WHY);
+    let kept = followed
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (kept.result_id, kept.mark),
+        (good.result_id, ResultMark::Failed)
+    );
+    let retained = panel_result_on(&rig.space, &mut client, 8, "follow", good.result_id).unwrap();
+    assert_eq!(retained.result, prior.result);
+    assert_eq!(retained.kind_hash, prior.kind_hash);
+
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let run = rig
+                .panels
+                .plugin_panels(&rig.space)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.panel == "interval")
+                .unwrap()
+                .run
+                .unwrap();
+            let last = run.last.unwrap();
+            if last.outcome != combined::core::RunOutcome::Failed {
+                return false;
+            }
+            assert_eq!(last.message.as_deref(), Some(WHY));
+            assert_eq!(run.last_good.unwrap().result_id, timed);
+            true
+        }),
+        "the interval never ran the admitted View again"
+    );
+}
+
+#[test]
+fn v2_installed_kind_reasons_follow_the_chosen_project_install_and_prior_approvals() {
+    v2_shared_kind_fallback(false);
+}
+
+#[test]
+fn v2_shared_kind_fallback_requires_the_prior_value_approval() {
+    v2_shared_kind_fallback(true);
+}
+
+fn v2_shared_kind_fallback(value_derived: bool) {
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    use combined::core::RefreshRefusal;
+    use combined::model::ValueApproval;
+
+    const OWNER: &str = r#"{"version":1,"name":"shapes","release":"1.0.0","kinds":["dot"],
+        "panels":{"own":{"title":"Own","kind":"shapes@1/dot","loader":"l.js"}}}"#;
+    const CONSUMER: &str = r#"{"version":1,"name":"drawing","release":"1.0.0","kinds":["retained-note"],"panels":{
+        "fill":{"title":"Fill","kind":"shapes@1/dot","loader":"l.js","params":{
+            "type":"object","additionalProperties":false,"required":["project"],"properties":{
+                "project":{"type":"string","x-combine-setting":"jira.project"}}}},
+        "follow":{"title":"Follow","kind":"drawing@1/retained-note","reads":["shapes@1/dot"],"loader":"follow.js"}}}"#;
+    const RETAINED_NOTE: &str = r#"{
+        "version": 1, "title": "Retained note",
+        "record": {
+            "type": "object",
+            "properties": {
+                "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "text": { "type": "string", "maxLength": 4096 }
+            },
+            "required": ["key", "text"],
+            "additionalProperties": false
+        },
+        "selection": { "reads": "selected_issue" },
+        "paging": { "mode": "append", "key": "/key" },
+        "view": {}
+    }"#;
+    const WHY: &str = "the kind shapes/dot: the view at /node names no node the view language has";
+    let config = ShortTempDir::new();
+    let good = DOTS.replace(
+        r#""view":{}"#,
+        r#""selection":{"sets":"dot","value":"/x","schema":{"type":"integer"}},"view":{}"#,
+    );
+    let bad = good.replace(r#""view":{}"#, r#""view":{"node":"unknown"}"#);
+    let owner = |scope, definition: &str| {
+        store_fixture(
+            config.path(),
+            "shapes",
+            scope,
+            &[
+                ("plugin.json", OWNER),
+                ("kinds/dot.json", definition),
+                ("l.js", "export default () => [{x:42}];"),
+            ],
+        )
+    };
+    let host = owner(Scope::Host, &good);
+    let base = install_fixture(
+        config.path(),
+        &TrustFile::empty().with_install(host).unwrap(),
+        "drawing",
+        &[
+            ("plugin.json", CONSUMER),
+            ("kinds/retained-note.json", RETAINED_NOTE),
+            ("l.js", plugin_support::LOADER),
+            (
+                "follow.js",
+                r#"export default (ctx) => ({
+                    type: "drawing/retained-note@1",
+                    records: [{key:"selection",text:String(ctx.state.dot)}],
+                    page: {next_cursor:null,truncated:false},
+                });"#,
+            ),
+        ],
+    );
+    let trust = FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), build_view_check());
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        ..panel_support::PanelServerConfig::default()
+    });
+    let project = Scope::Project(rig.space.0.clone());
+    let broken = owner(project.clone(), &bad);
+    let working = owner(project, &good);
+    let set_project = |install: &PluginInstall| {
+        let file = trust.current().file.with_install(install.clone()).unwrap();
+        std::fs::write(config.path().join("trust.json"), file.encode()).unwrap();
+        trust.reread();
+    };
+    assert_eq!(trust.current().file.plugins(), base.plugins());
+    set_project(&broken);
+    rig.spawn_terminal();
+    rig.wait_listed(std::path::Path::new(&rig.space.0));
+    rig.store
+        .write_outside(&rig.space, SETTINGS, settings_text("ORIGINAL").into_bytes());
+    for (id, panel) in [
+        ("own", "shapes@1/own"),
+        ("fill", "drawing@1/fill"),
+        ("follow", "drawing@1/follow"),
+    ] {
+        rig.store.write_outside(
+            &rig.space,
+            &plugin_support::panel_path(id),
+            plugin_support::panel_json(panel).into_bytes(),
+        );
+    }
+    let mut client = rig.client();
+    let codes = |panels: &combine_protocol::Panels, want_owner, want_other| {
+        [
+            ("own", want_owner),
+            ("fill", want_other),
+            ("follow", want_other),
+        ]
+        .into_iter()
+        .all(|(id, code)| {
+            panels
+                .panels
+                .iter()
+                .any(|p| p.id == id && p.error.as_ref().is_some_and(|e| e.code == code))
+        })
+    };
+    let refused = |p: &combine_protocol::Panels| codes(p, "plugin_unavailable", "kind_missing");
+    let (_, initial) = panel_support::watch_panels(&mut client, &rig.space, 1);
+    let bad_panels = if refused(&initial) {
+        initial
+    } else {
+        panels_when(&client, refused)
+    };
+    for (id, verb) in [
+        ("own", "can't be used"),
+        ("fill", "fills"),
+        ("follow", "follows"),
+    ] {
+        let error = entry(&bad_panels, id).error.as_ref().unwrap();
+        assert!(
+            error.message.contains(verb) && error.message.contains(WHY),
+            "{error:?}"
+        );
+    }
+
+    // A lock pin does not make an unavailable install usable or permit a host fallback.
+    let pin = |hash: &str| {
+        json!({"version": 1, "plugins": {
+            "shapes": {"release": "1.0.0", "hash": hash}
+        }})
+        .to_string()
+        .into_bytes()
+    };
+    rig.store
+        .write_outside(&rig.space, "plugins.lock.json", pin(&broken.hash));
+    set_project(&working);
+    let locked = panels_when(&client, |p| codes(p, "lockfile_mismatch", "kind_missing"));
+    for id in ["own", "fill", "follow"] {
+        assert!(entry(&locked, id)
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("plugins.lock.json pins shapes"));
+    }
+    rig.store.write_outside(
+        &rig.space,
+        "plugins.lock.json",
+        br#"{"version":1,"plugins":{}}"#.to_vec(),
+    );
+    panels_when(&client, |p| {
+        ["own", "fill", "follow"].iter().all(|id| {
+            p.panels
+                .iter()
+                .any(|panel| panel.id == *id && panel.state == PanelState::Untrusted)
+        })
+    });
+    let mut approvals = BTreeMap::new();
+    for (n, id) in [(10, "own"), (20, "fill"), (22, "follow")] {
+        let manifest = ask_manifest(&mut client, &rig.space, id, n);
+        assert!(!manifest.approved);
+        approvals.insert(id, manifest.manifest_hash.clone());
+        client.send(&ClientMessage::ApprovePanel(ApprovePanel {
+            request: RequestId(n + 1),
+            space: rig.space.0.clone(),
+            panel: id.to_owned(),
+            manifest_hash: manifest.manifest_hash,
+        }));
+        message_until(
+            &client,
+            |m| matches!(m, DaemonMessage::PanelApproved(reply) if reply.request == RequestId(n + 1)),
+        );
+    }
+    let announcement = |p: &combine_protocol::PanelSummary| {
+        p.plugin
+            .as_ref()
+            .and_then(|plugin| plugin.announcement.clone())
+    };
+    let mut completed = select_dot_and_wait_for_panels(&rig.space, &mut client, 24, |p| {
+        ["own", "fill", "follow"].iter().all(|id| {
+            p.panels
+                .iter()
+                .any(|panel| panel.id == *id && announcement(panel).is_some())
+        })
+    });
+    if value_derived {
+        trust
+            .record_value(ValueApproval {
+                space: rig.space.0.clone(),
+                key: "jira.project".into(),
+                value: json!("NEXT"),
+                at_ms: 1,
+            })
+            .unwrap();
+        let earlier = announcement(entry(&completed, "fill")).unwrap().result_id;
+        rig.store
+            .write_outside(&rig.space, SETTINGS, settings_text("NEXT").into_bytes());
+        completed = panels_when(&client, |p| {
+            announcement(entry(p, "fill")).is_some_and(|draw| draw.result_id != earlier)
+        });
+        let manifest = ask_manifest(&mut client, &rig.space, "fill", 29);
+        assert!(manifest.approved);
+        assert_ne!(manifest.manifest_hash, approvals["fill"]);
+        assert!(trust
+            .current()
+            .file
+            .approval(&manifest.manifest_hash)
+            .is_none());
+        approvals.insert("fill", manifest.manifest_hash);
+    }
+    let last = announcement(entry(&completed, "fill")).unwrap().result_id;
+    let prior_fill = panel_result_on(&rig.space, &mut client, 23, "fill", last).unwrap();
+    let last_follow = announcement(entry(&completed, "follow")).unwrap().result_id;
+    let previous = panel_result_on(&rig.space, &mut client, 25, "follow", last_follow).unwrap();
+    let note = combined::core::parse_kind(
+        combined::model::KindId::parse("drawing/retained-note").unwrap(),
+        1,
+        RETAINED_NOTE.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(previous.kind_hash.as_deref(), Some(note.kind_hash()));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(previous.result.as_str()).unwrap(),
+        json!({
+            "type": "drawing/retained-note@1",
+            "records": [{"key": "selection", "text": "42"}],
+            "page": {"next_cursor": null, "truncated": false},
+        })
+    );
+
+    set_project(&broken);
+    let failed = panels_when(&client, refused);
+    assert!(announcement(entry(&failed, "own")).is_none());
+    let follow = entry(&failed, "follow");
+    assert!(follow.error.as_ref().unwrap().message.contains(WHY));
+    let fallback = announcement(follow).unwrap();
+    assert_eq!(
+        (fallback.result_id, fallback.mark),
+        (last_follow, ResultMark::Failed)
+    );
+    let still_drawn = panel_result_on(&rig.space, &mut client, 26, "follow", last_follow).unwrap();
+    assert_eq!(still_drawn.result, previous.result);
+    assert_eq!(still_drawn.kind_hash, previous.kind_hash);
+    let Outcome::Ignored { value } = set_selection(
+        &rig.space,
+        &mut client,
+        27,
+        "dot",
+        json!(null),
+        Reason::Cleared,
+        Some(json!(99)),
+    ) else {
+        panic!("a stale expectation must not clear the held selection during kind_missing");
+    };
+    assert_eq!(value.as_str(), "42");
+    let retained = announcement(entry(&failed, "fill")).unwrap();
+    assert_eq!(
+        (retained.result_id, retained.mark),
+        (last, ResultMark::Failed)
+    );
+    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request: RequestId(30),
+        space: rig.space.0.clone(),
+        panel: "fill".into(),
+        result_id: last,
+    }));
+    let DaemonMessage::PanelResult(retained) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::PanelResult(result) if result.request == RequestId(30)),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(
+        retained.kind_hash.as_deref(),
+        Some(dot_hash(&good).as_str())
+    );
+    assert_eq!(retained.result, prior_fill.result);
+    let hash = retained.kind_hash.unwrap();
+    client.send(&ClientMessage::GetKind(GetKind {
+        request: RequestId(28),
+        hash: hash.into(),
+    }));
+    let DaemonMessage::Kind(kind) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::Kind(k) if k.request == RequestId(28)),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(kind.definition.as_str(), good);
+
+    // Returning to the exact install restores the approvals and runs the follower with
+    // the selection it was already showing, without a new gesture or approval.
+    set_project(&working);
+    let recovered = panels_when(&client, |p| {
+        p.panels
+            .iter()
+            .any(|panel| panel.id == "own" && announcement(panel).is_some())
+            && p.panels.iter().any(|panel| {
+                panel.id == "follow"
+                    && panel.error.is_none()
+                    && announcement(panel).is_some_and(|draw| draw.result_id != last_follow)
+            })
+            && p.panels.iter().any(|panel| {
+                panel.id == "fill"
+                    && panel.error.is_none()
+                    && announcement(panel).is_some_and(|draw| draw.result_id != last)
+            })
+    });
+    for (n, id) in [(31, "own"), (32, "fill"), (33, "follow")] {
+        let manifest = ask_manifest(&mut client, &rig.space, id, n);
+        assert!(manifest.approved);
+        assert_eq!(manifest.manifest_hash, approvals[id]);
+    }
+    let draw = announcement(entry(&recovered, "follow")).unwrap();
+    assert_eq!(draw.mark, ResultMark::Current);
+    let current = panel_result_on(&rig.space, &mut client, 34, "follow", draw.result_id).unwrap();
+    assert_eq!(current.result, previous.result);
+    assert_eq!(current.kind_hash, previous.kind_hash);
+
+    // handoff-1: same View refusal, but this time the prior authority for the shared fill
+    // is absent. The follower's independent approval and the held selection still apply.
+    let fill_id = announcement(entry(&recovered, "fill")).unwrap().result_id;
+    let changed = trust.current().file.with_install(broken).unwrap();
+    let mut withdrawn = TrustFile::empty();
+    for install in changed.plugins() {
+        withdrawn = withdrawn.with_install(install.clone()).unwrap();
+    }
+    for approval in changed
+        .manifests()
+        .iter()
+        .filter(|a| value_derived || a.panel != "fill")
+    {
+        withdrawn = withdrawn.with_approval(approval.clone());
+    }
+    for approval in changed
+        .values()
+        .iter()
+        .filter(|a| !value_derived || a.value != json!("NEXT"))
+    {
+        withdrawn = withdrawn.with_value(approval.clone());
+    }
+    std::fs::write(config.path().join("trust.json"), withdrawn.encode()).unwrap();
+    trust.reread();
+    let refused_again = panels_when(&client, refused);
+    let fill = entry(&refused_again, "fill");
+    assert_eq!(
+        fill.error.as_ref().unwrap().message,
+        entry(&failed, "fill").error.as_ref().unwrap().message
+    );
+    assert!(
+        announcement(fill).is_none(),
+        "withdrawn approval must clear the shared announcement"
+    );
+    expect_error(
+        panel_result_on(&rig.space, &mut client, 35, "fill", fill_id),
+        ErrorCode::ResultGone,
+    );
+    assert!(matches!(
+        rig.panels.refresh(&rig.space, "fill"),
+        Err(RefreshRefusal::PluginUnavailable(reason)) if reason.contains(WHY)
+    ));
+    let stopped = scheduled_status(&rig, "fill", |p| p.problem.is_some())
+        .run
+        .unwrap();
+    assert!(!stopped.running && !stopped.queued && !stopped.deferred);
+    assert_eq!(
+        announcement(entry(&refused_again, "follow"))
+            .unwrap()
+            .result_id,
+        draw.result_id
+    );
+    let Outcome::Ignored { value } = set_selection(
+        &rig.space,
+        &mut client,
+        36,
+        "dot",
+        json!(null),
+        Reason::Cleared,
+        Some(json!(99)),
+    ) else {
+        panic!("withdrawal must not change the existing selection rules");
+    };
+    assert_eq!(value.as_str(), "42");
+}
+
+struct ScheduledLoaderCalls {
+    engine: Arc<dyn LoaderEngine>,
+    calls: Mutex<Vec<(SpaceId, String)>>,
+}
+
+#[async_trait::async_trait]
+impl LoaderEngine for ScheduledLoaderCalls {
+    async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        self.engine.run(request).await
+    }
+
+    async fn run_scheduled(
+        &self,
+        space: SpaceId,
+        request: ScheduledLoaderRequest,
+        fence: RunFence,
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((space.clone(), request.loader.source.clone()));
+        self.engine.run_scheduled(space, request, fence).await
+    }
+
+    async fn run_lines(
+        &self,
+        request: LoaderRequest,
+        lines: String,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.engine.run_lines(request, lines).await
+    }
+}
+
+#[test]
+fn k4_stored_panels_keep_missing_fill_and_follow() {
+    use combine_protocol::{SelectionReason, SelectionSetOutcome};
+    use combined::core::{KindRegistry, ProblemCode};
+    use combined::model::KindId;
+    use combined::testing::FakeWallClock;
+    use combined::wiring::loader::build;
+    use serde_json::Value;
+
+    const PLUGIN: &str = r#"{"version":1,"name":"tickets","release":"1.0.0","panels":{
+        "old-issues":{"title":"Old issues","kind":"combine@1/placeholder-issues","loader":"old-issues.js"},
+        "old-notes":{"title":"Old notes","kind":"combine@1/placeholder-notes","loader":"old-notes.js"},
+        "old-follow":{"title":"Old follow","kind":"combine@1/issue-detail","reads":["combine@1/placeholder-issues"],"loader":"old-follow.js"},
+        "live-issues":{"title":"Live issues","kind":"combine@1/issue-list","loader":"live-issues.js"}
+    }}"#;
+    const RETIRED: [(&str, &str, &str); 3] = [
+        ("old-issues", "fills", "placeholder-issues"),
+        ("old-notes", "fills", "placeholder-notes"),
+        ("old-follow", "follows", "placeholder-issues"),
+    ];
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../app/web/test/fixtures/starter-kinds.json"
+    ))
+    .unwrap();
+    let issue_list = fixtures["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "issue-list-admitted")
+        .unwrap();
+    assert_eq!(issue_list["kind"], "combine/issue-list");
+    let envelope = json!({
+        "type": "combine/issue@1",
+        "records": issue_list["records"],
+        "page": issue_list["page"],
+    });
+    let live_source = format!("export default () => ({envelope});");
+    let old_follow_source = format!(
+        r#"export default ctx => {{
+            const issue = {};
+            issue.ref = ctx.state.selected_issue;
+            return {{type:"combine/issue_detail@1",records:[{{issue,body_markdown:"",comments:[]}}]}};
+        }};"#,
+        issue_list["records"][0]
+    );
+    let config = ShortTempDir::new();
+    install_fixture(
+        config.path(),
+        &TrustFile::empty(),
+        "tickets",
+        &[
+            ("plugin.json", PLUGIN),
+            ("old-issues.js", "export default () => [];"),
+            (
+                "old-notes.js",
+                r#"export default () => [{key:"note",text:"Old note"}];"#,
+            ),
+            ("old-follow.js", &old_follow_source),
+            ("live-issues.js", &live_source),
+        ],
+    );
+    let trust = FsHostTrust::unwatched_checked(config.path(), Arc::new(|_| {}), build_view_check());
+    let now = fixtures["inputs"]["now_ms"].as_u64().unwrap();
+    let loader = Arc::new(ScheduledLoaderCalls {
+        engine: build(Default::default(), Arc::new(FakeWallClock::new(now))),
+        calls: Mutex::new(Vec::new()),
+    });
+    let mut rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust),
+        loader_engine: Some(loader.clone()),
+        ..Default::default()
+    });
+    rig.wall.set(now);
+    let saved = ["old-issues", "old-notes", "old-follow", "live-issues"].map(|id| {
+        let path = plugin_support::panel_path(id);
+        let bytes = plugin_support::panel_json(&format!("tickets@1/{id}")).into_bytes();
+        rig.store.write_quiet(&rig.space, &path, bytes);
+        let bytes = rig.store.bytes(&rig.space, &path).unwrap();
+        let writes = rig.store.write_count(&rig.space, &path);
+        (path, bytes, writes)
+    });
+    rig.restart();
+    rig.spawn_terminal();
+    rig.wait_listed(std::path::Path::new(&rig.space.0));
+    let mut client = rig.client();
+
+    let kinds = KindRegistry::with_built_ins().unwrap();
+    let kind = kinds
+        .resolve(&KindId::parse("combine/issue-list").unwrap())
+        .unwrap();
+    let detail = kinds
+        .resolve(&KindId::parse("combine/issue-detail").unwrap())
+        .unwrap();
+    assert_eq!(detail.selection().unwrap().reads(), Some("selected_issue"));
+    let detail_fill = combine_protocol::PanelKind {
+        id: detail.id().to_string(),
+        hash: detail.kind_hash().to_owned(),
+    };
+    let settled = |panels: &combine_protocol::Panels| {
+        panels.space == rig.space.0
+            && panels.error.is_none()
+            && panels.panels.len() == saved.len()
+            && panels
+                .panels
+                .iter()
+                .all(|p| p.state != PanelState::Validating)
+    };
+    let assert_retired = |panels: &combine_protocol::Panels| {
+        assert!(settled(panels), "{panels:?}");
+        for (id, verb, old_kind) in RETIRED {
+            let panel = entry(panels, id);
+            assert_eq!(panel.state, PanelState::Failed, "{id}");
+            let error = panel.error.as_ref().unwrap();
+            assert_eq!(error.code, "kind_missing", "{id}");
+            assert_eq!(
+                error.message,
+                format!("This panel {verb} combine@1/{old_kind}, which isn't installed on this host: Combine has no built-in kind combine/{old_kind}"),
+                "{id}"
+            );
+            let plugin = panel.plugin.as_ref().unwrap();
+            assert_eq!(plugin.reference, format!("tickets@1/{id}"));
+            assert_eq!(
+                plugin.kind.as_ref(),
+                (id == "old-follow").then_some(&detail_fill),
+                "{id}"
+            );
+            assert!(
+                plugin.manifest_hash.is_none(),
+                "{id} has an execution manifest"
+            );
+            assert!(plugin.announcement.is_none(), "{id} has a result");
+            assert!(
+                !plugin.selection_empty,
+                "{id} fell back to a selection reader"
+            );
+        }
+    };
+    let (_, first) = panel_support::watch_panels(&mut client, &rig.space, 1);
+    let first = if settled(&first) {
+        first
+    } else {
+        panels_when(&client, settled)
+    };
+    assert_retired(&first);
+    assert_eq!(entry(&first, "live-issues").state, PanelState::Untrusted);
+
+    let manifest = ask_manifest(&mut client, &rig.space, "live-issues", 2);
+    assert!(!manifest.approved);
+    client.send(&ClientMessage::ApprovePanel(ApprovePanel {
+        request: RequestId(3),
+        space: rig.space.0.clone(),
+        panel: "live-issues".into(),
+        manifest_hash: manifest.manifest_hash.clone(),
+    }));
+    let mut approved = false;
+    let mut draw = None;
+    message_until(&client, |message| {
+        match message {
+            DaemonMessage::PanelApproved(reply) if reply.request == RequestId(3) => {
+                assert_eq!(reply.space, rig.space.0);
+                assert_eq!(reply.panel, "live-issues");
+                assert_eq!(reply.manifest_hash, manifest.manifest_hash);
+                approved = true;
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(3)) => {
+                panic!("{error:?}")
+            }
+            DaemonMessage::Panels(panels) if settled(panels) => {
+                assert_retired(panels);
+                let live = entry(panels, "live-issues");
+                assert_ne!(live.state, PanelState::Failed, "{:?}", live.error);
+                draw = live.plugin.as_ref().unwrap().announcement.clone();
+            }
+            _ => {}
+        }
+        approved && draw.is_some()
+    });
+    let draw = draw.unwrap();
+    assert_eq!(draw.mark, ResultMark::Current);
+    let result =
+        panel_result_on(&rig.space, &mut client, 4, "live-issues", draw.result_id).unwrap();
+    assert_eq!(result.kind_hash.as_deref(), Some(kind.kind_hash()));
+    let published: Value = serde_json::from_str(result.result.as_str()).unwrap();
+    assert_eq!(published, envelope);
+    client.send(&ClientMessage::GetKind(GetKind {
+        request: RequestId(5),
+        hash: result.kind_hash.unwrap().into(),
+    }));
+    let DaemonMessage::Kind(reply) = message_until(&client, |message| match message {
+        DaemonMessage::Kind(reply) => reply.request == RequestId(5),
+        DaemonMessage::Error(error) if error.request == Some(RequestId(5)) => panic!("{error:?}"),
+        _ => false,
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(reply.hash, kind.kind_hash());
+    assert_eq!(reply.definition.as_str(), kind.raw_definition().as_str());
+    let only_live_dispatch = [(rig.space.clone(), live_source)];
+    assert_eq!(*loader.calls.lock().unwrap(), only_live_dispatch);
+
+    // The live setter supplies a value the detail kind would read by default, but the
+    // explicit missing read must still win.
+    let selected = published.pointer("/records/0/ref").unwrap();
+    let outcome = set_selection(
+        &rig.space,
+        &mut client,
+        6,
+        "selected_issue",
+        selected.clone(),
+        SelectionReason::Gesture,
+        None,
+    );
+    let SelectionSetOutcome::Applied { value } = outcome else {
+        panic!("the published issue Ref must be selectable: {outcome:?}");
+    };
+    assert_eq!(
+        &serde_json::from_str::<Value>(value.as_str()).unwrap(),
+        selected
+    );
+    let (_, after_gesture) = panel_support::rewatch_panels(&mut client, &rig.space, 7);
+    assert_retired(&after_gesture);
+
+    let statuses = rig.panels.plugin_panels(&rig.space).unwrap();
+    for (id, _, _) in RETIRED {
+        let status = statuses.iter().find(|p| p.panel == id).unwrap();
+        assert_eq!(
+            status.problem.as_ref().unwrap().code,
+            ProblemCode::KindMissing,
+            "{id}"
+        );
+        let run = status.run.as_ref().unwrap();
+        assert!(!run.running && !run.queued && !run.deferred, "{status:?}");
+        assert!(run.last.is_none() && run.last_good.is_none(), "{status:?}");
+    }
+    assert_eq!(*loader.calls.lock().unwrap(), only_live_dispatch);
+    for (path, bytes, writes) in saved {
+        assert_eq!(rig.store.bytes(&rig.space, &path), Some(bytes), "{path}");
+        assert_eq!(rig.store.write_count(&rig.space, &path), writes, "{path}");
+    }
+}
+
+type ApprovalHold = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+struct ApprovalCheck {
+    real: Arc<dyn ViewCheck>,
+    gate: Mutex<Option<ApprovalHold>>,
+}
+
+impl ApprovalCheck {
+    fn hold(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, entering) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        assert!(self
+            .gate
+            .lock()
+            .unwrap()
+            .replace((entered, waiting))
+            .is_none());
+        (entering, release)
+    }
+}
+
+impl ViewCheck for ApprovalCheck {
+    fn check(
+        &self,
+        view: &str,
+        expired: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((entered, waiting)) = gate {
+            entered.send(()).unwrap();
+            waiting
+                .recv_timeout(WAIT)
+                .map_err(|_| ViewCheckError::Unavailable)?;
+        }
+        self.real.check(view, expired, stop)
+    }
+}
+
+#[test]
+fn v2_approval_rereads_run_off_the_rpc_loop_and_keep_their_write_results() {
+    let config = ShortTempDir::new();
+    let file = install_fixture(
+        config.path(),
+        &TrustFile::empty(),
+        "drawing",
+        &[
+            ("plugin.json", FILL_PLUGIN),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    let file = install_fixture(
+        config.path(),
+        &file,
+        "shapes",
+        &[("plugin.json", KIND_PLUGIN), ("kinds/dot.json", DOTS)],
+    );
+    let kind_path = config
+        .path()
+        .join("plugins")
+        .join(
+            &file
+                .plugins()
+                .iter()
+                .find(|p| p.name == "shapes")
+                .unwrap()
+                .hash,
+        )
+        .join("kinds/dot.json");
+    let trust_path = config.path().join("trust.json");
+    let check = Arc::new(ApprovalCheck {
+        real: build_view_check(),
+        gate: Mutex::default(),
+    });
+    // The barrier proves RPC ordering, not how much of a wall-clock second the machine uses.
+    let view_time = Instant::now();
+    let trust = FsHostTrust::unwatched_with_view_clock(
+        config.path(),
+        Arc::new(|_| {}),
+        check.clone(),
+        Arc::new(move || view_time),
+    );
+    let stall_reread = || {
+        let replacement = kind_path.with_extension("new");
+        std::fs::copy(&kind_path, &replacement).unwrap();
+        std::fs::rename(replacement, &kind_path).unwrap();
+        check.hold()
+    };
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        ..panel_support::PanelServerConfig::default()
+    });
+    let terminal = rig.spawn_terminal();
+    rig.wait_listed(std::path::Path::new(&rig.space.0));
+    rig.store.write_outside(
+        &rig.space,
+        &plugin_support::panel_path("dots"),
+        plugin_support::panel_json("drawing@1/dots").into_bytes(),
+    );
+    rig.store.write_outside(
+        &rig.space,
+        &plugin_support::panel_path("alternate"),
+        plugin_support::panel_json("drawing@1/alternate").into_bytes(),
+    );
+    let mut client = rig.client();
+    let (_, initial) = panel_support::watch_panels(&mut client, &rig.space, 1);
+    let ready = |p: &combine_protocol::Panels| {
+        ["dots", "alternate"].iter().all(|id| {
+            p.panels
+                .iter()
+                .any(|p| p.id == *id && p.state == PanelState::Untrusted)
+        })
+    };
+    if !ready(&initial) {
+        panels_when(&client, ready);
+    }
+    let manifest = ask_manifest(&mut client, &rig.space, "dots", 2);
+    let other = ask_manifest(&mut client, &rig.space, "alternate", 7);
+    assert!(!other.approved);
+    assert_ne!(other.manifest_hash, manifest.manifest_hash);
+    let before = trust.current();
+    let (entering, release) = stall_reread();
+    client.send(&ClientMessage::ApprovePanel(ApprovePanel {
+        request: RequestId(3),
+        space: rig.space.0.clone(),
+        panel: "dots".into(),
+        manifest_hash: manifest.manifest_hash.clone(),
+    }));
+    entering.recv_timeout(WAIT).unwrap();
+    let written = combined::model::parse_trust_file(&std::fs::read(&trust_path).unwrap()).unwrap();
+    assert!(written.approval(&manifest.manifest_hash).is_some());
+    assert_eq!(trust.current().generation, before.generation);
+    assert!(trust
+        .current()
+        .file
+        .approval(&manifest.manifest_hash)
+        .is_none());
+
+    // Terminal attach doesn't depend on the settings read or the trust snapshot.
+    let unrelated = |client: &mut WireClient, approval_request: u64, request: u64| {
+        client.send(&ClientMessage::Attach(Attach {
+            request: RequestId(request),
+            terminal: terminal.clone(),
+            options: AttachRequestOptions {
+                cols: 80,
+                rows: 24,
+                display: Display {
+                    foreground: "#d4d4d4".into(),
+                    background: "#1e1e1e".into(),
+                    cursor_color: "#ffffff".into(),
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                observe: true,
+                history: 0,
+            },
+            instance: None,
+        }));
+        message_until(client, |m| match m {
+            DaemonMessage::Attached(m) => m.request == RequestId(request),
+            DaemonMessage::PanelApproved(m) if m.request == RequestId(approval_request) => {
+                panic!("approval answered before reread")
+            }
+            DaemonMessage::SettingSaved(m) if m.request == RequestId(approval_request) => {
+                panic!("setting answered before reread")
+            }
+            DaemonMessage::Error(m)
+                if [Some(RequestId(request)), Some(RequestId(approval_request))]
+                    .contains(&m.request) =>
+            {
+                panic!("{m:?}")
+            }
+            _ => false,
+        });
+    };
+    unrelated(&mut client, 3, 4);
+    release.send(()).unwrap();
+    let DaemonMessage::PanelApproved(approved) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::PanelApproved(approved) if approved.request == RequestId(3)),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(approved.manifest_hash, manifest.manifest_hash);
+    assert_eq!(*trust.current().file, written);
+    assert!(trust.current().plugins.iter().all(|p| p.approved.is_ok()));
+
+    let save = |client: &mut WireClient, request, color, expected: Option<&str>| {
+        client.send(&ClientMessage::SaveSetting(SaveSetting {
+            request: RequestId(request),
+            space: rig.space.0.clone(),
+            key: "drawing.color".into(),
+            value: serde_json::from_value(json!(color)).unwrap(),
+            expected: expected.map(|value| serde_json::from_value(json!(value)).unwrap()),
+        }));
+    };
+    let value_saved = |client: &WireClient, request| {
+        let DaemonMessage::SettingSaved(saved) = message_until(
+            client,
+            |m| matches!(m, DaemonMessage::SettingSaved(saved) if saved.request == RequestId(request)),
+        ) else {
+            unreachable!()
+        };
+        saved
+    };
+    let before = trust.current();
+    let (entering, release) = stall_reread();
+    save(&mut client, 5, "blue", None);
+    entering.recv_timeout(WAIT).unwrap();
+    let persisted =
+        combined::model::parse_trust_file(&std::fs::read(&trust_path).unwrap()).unwrap();
+    assert_eq!(persisted.values().len(), 1);
+    let value = &persisted.values()[0];
+    assert_eq!(
+        (&*value.space, &*value.key, &value.value),
+        (&*rig.space.0, "drawing.color", &json!("blue"))
+    );
+    assert_eq!(trust.current().generation, before.generation);
+    assert!(trust.current().file.values().is_empty());
+    unrelated(&mut client, 5, 6);
+    release.send(()).unwrap();
+    assert!(value_saved(&client, 5).approved);
+    let after = trust.current();
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(*after.file, persisted);
+
+    // A new manifest write fails before it can edit trust.json. Its reread must nevertheless
+    // notice the invalid file and the changed kind fingerprint, even while the old approvals hold.
+    std::fs::write(&trust_path, "{ invalid").unwrap();
+    let before = trust.current();
+    let (entering, release) = stall_reread();
+    client.send(&ClientMessage::ApprovePanel(ApprovePanel {
+        request: RequestId(8),
+        space: rig.space.0.clone(),
+        panel: "alternate".into(),
+        manifest_hash: other.manifest_hash.clone(),
+    }));
+    entering.recv_timeout(WAIT).unwrap();
+    assert_eq!(trust.current().generation, before.generation);
+    assert_eq!(trust.current().state, TrustState::Loaded);
+    unrelated(&mut client, 8, 9);
+    release.send(()).unwrap();
+    let DaemonMessage::Error(error) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::Error(error) if error.request == Some(RequestId(8))),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(
+        error.message.ends_with("; nothing was approved"),
+        "{error:?}"
+    );
+    let after = trust.current();
+    assert!(matches!(after.state, TrustState::Invalid(_)));
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(*after.file, persisted);
+    assert!(after.file.approval(&other.manifest_hash).is_none());
+    assert!(after.plugins.iter().all(|p| p.approved.is_ok()));
+
+    // The failing value write also rereads; the settings write itself still lands.
+    std::fs::write(&trust_path, persisted.encode()).unwrap();
+    trust.reread();
+    std::fs::write(&trust_path, "{ invalid").unwrap();
+    let before = trust.current();
+    let (entering, release) = stall_reread();
+    save(&mut client, 10, "red", Some("blue"));
+    entering.recv_timeout(WAIT).unwrap();
+    assert_eq!(trust.current().generation, before.generation);
+    unrelated(&mut client, 10, 11);
+    release.send(()).unwrap();
+    assert!(!value_saved(&client, 10).approved);
+    assert_eq!(std::fs::read_to_string(trust_path).unwrap(), "{ invalid");
+    let after = trust.current();
+    assert!(matches!(after.state, TrustState::Invalid(_)));
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(*after.file, persisted);
+    let bytes = rig.store.bytes(&rig.space, SETTINGS).unwrap();
+    assert_eq!(
+        parse_space_settings(&bytes).unwrap().values["drawing.color"],
+        json!("red")
+    );
 }
 
 #[test]
@@ -797,7 +3309,11 @@ fn a_structurally_invalid_kind_on_daemon_load_keeps_the_dependents_exact_grey_re
         "shapes",
         &[("plugin.json", KIND_PLUGIN), ("kinds/dot.json", DOTS)],
     );
-    let trust = FsHostTrust::unwatched(config.path(), Arc::new(|_| {}));
+    let trust = FsHostTrust::unwatched_checked(
+        config.path(),
+        Arc::new(|_| {}),
+        combined::wiring::loader::build_view_check(),
+    );
     let engine = HeldLoaderEngine::new();
     let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
         host_trust: Some(trust.clone()),
@@ -930,6 +3446,46 @@ fn selection_ref(id: &str) -> serde_json::Value {
     json!({"backend":"github","site":"github.com","scope":"demo/project","id":id})
 }
 
+fn select_dot_and_wait_for_panels(
+    space: &SpaceId,
+    client: &mut WireClient,
+    request: u64,
+    predicate: impl Fn(&combine_protocol::Panels) -> bool,
+) -> combine_protocol::Panels {
+    use combine_protocol::{SelectionJson, SelectionReason, SelectionSetOutcome, SetSelection};
+
+    let request = RequestId(request);
+    client.send(&ClientMessage::SetSelection(SetSelection {
+        request,
+        space: space.0.clone(),
+        key: "dot".into(),
+        value: SelectionJson::new("42".into()).unwrap(),
+        reason: SelectionReason::Gesture,
+        expected: None,
+    }));
+
+    // A changed panels push can precede the reply in the same flush. Wait for both
+    // on this connection; the daemon will not repeat an unchanged announcement.
+    let mut applied = false;
+    let mut offered = None;
+    message_until(client, |message| {
+        match message {
+            DaemonMessage::SelectionSet(reply) if reply.request == request => {
+                assert!(matches!(reply.outcome, SelectionSetOutcome::Applied { .. }));
+                applied = true;
+            }
+            DaemonMessage::Panels(panels)
+                if panels.space == space.0 && panels.request.is_none() && predicate(panels) =>
+            {
+                offered = Some(panels.clone());
+            }
+            _ => {}
+        }
+        applied && offered.is_some()
+    });
+    offered.unwrap()
+}
+
 fn set_selection(
     space: &SpaceId,
     client: &mut WireClient,
@@ -1020,11 +3576,21 @@ fn selected_pull(
     request: u64,
     result_id: u64,
 ) -> Result<combine_protocol::PanelResult, ErrorMessage> {
+    panel_result_on(space, client, request, "detail", result_id)
+}
+
+fn panel_result_on(
+    space: &SpaceId,
+    client: &mut WireClient,
+    request: u64,
+    panel: &str,
+    result_id: u64,
+) -> Result<combine_protocol::PanelResult, ErrorMessage> {
     let request = RequestId(request);
     client.send(&ClientMessage::GetPanelResult(GetPanelResult {
         request,
         space: space.0.clone(),
-        panel: "detail".to_owned(),
+        panel: panel.to_owned(),
         result_id,
     }));
     match message_until(client, |message| match message {
@@ -1163,6 +3729,282 @@ fn distinct_clients_get_only_their_own_checked_detail_and_offers() {
         "reattaching a retained ID is not fresh evidence"
     );
     assert_eq!(reused.mark, ResultMark::Stale);
+}
+
+/// The `panels` pushes (no `request`) `client` gets until a message `until` picks arrives.
+fn pushes_until(client: &WireClient, until: impl Fn(&DaemonMessage) -> bool) -> usize {
+    let deadline = Instant::now() + WAIT;
+    let mut pushes = 0;
+    loop {
+        let message = client.recv_waiting(deadline.saturating_duration_since(Instant::now()));
+        if until(&message) {
+            return pushes;
+        }
+        if matches!(&message, DaemonMessage::Panels(panels) if panels.request.is_none()) {
+            pushes += 1;
+        }
+    }
+}
+
+#[test]
+fn a_settled_dependent_panel_pushes_panels_only_when_what_it_shows_changes() {
+    // #332: every selection turn pushed a space with a dependent panel its panels, changed or
+    // not, so a daemon whose passes kept re-dirtying the selection pushed them forever.
+    use combine_protocol::{PinPanel, SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    let mut world = World::selection();
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            801,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    let first = selection_offer(&world.space, &mut world.client, 802);
+    let settled = Instant::now() + WAIT;
+    while world.quiet_panels().is_some() {
+        assert!(
+            Instant::now() < settled,
+            "the settled panels kept being pushed"
+        );
+    }
+
+    // A refused pin runs a selection turn that changes nothing the client is shown.
+    for request in 803..806 {
+        let request = RequestId(request);
+        world.client.send(&ClientMessage::PinPanel(PinPanel {
+            request,
+            space: world.space.0.clone(),
+            panel: "detail".to_owned(),
+        }));
+        let pushes = pushes_until(&world.client, |message| match message {
+            DaemonMessage::Error(error) => error.request == Some(request),
+            DaemonMessage::PanelPinned(pinned) => pinned.request == request,
+            _ => false,
+        });
+        assert_eq!(pushes, 0, "an unchanged dependent panel was pushed again");
+    }
+    assert_eq!(world.quiet_panels(), None);
+
+    // A real change is still pushed: the result of a new pick.
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            806,
+            "selected_issue",
+            selection_ref("8"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(4));
+    world.finish(3, &log_result(2));
+    let DaemonMessage::Panels(pushed) = message_until(&world.client, |message| match message {
+        DaemonMessage::Panels(panels) => {
+            panels.request.is_none()
+                && entry(panels, "detail")
+                    .plugin
+                    .as_ref()
+                    .and_then(|plugin| plugin.announcement.as_ref())
+                    .is_some_and(|announced| announced.result_id != first.result_id)
+        }
+        _ => false,
+    }) else {
+        unreachable!()
+    };
+    let announced = entry(&pushed, "detail")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .clone()
+        .unwrap();
+    assert_eq!(announced.records, 2);
+}
+
+/// Asks `client` to watch a space the host doesn't list, and waits for the refusal.
+fn refused_watch(client: &mut WireClient, request: u64) {
+    let request = RequestId(request);
+    client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request,
+        space: "/not/a/listed/space".to_owned(),
+    }));
+    let DaemonMessage::Error(error) = message_until(
+        client,
+        |message| matches!(message, DaemonMessage::Error(error) if error.request == Some(request)),
+    ) else {
+        unreachable!();
+    };
+    assert_eq!(error.code, ErrorCode::UnknownSpace);
+}
+
+#[test]
+fn a_refused_watch_keeps_the_existing_watch_offered_its_dependent_results() {
+    // #332 review: a refused watch forgot what the connection's current watch was offered, so a
+    // dependent result landing afterwards was never pushed to it.
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    let mut world = World::selection();
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            850,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    assert_eq!(world.quiet_panels(), None);
+    refused_watch(&mut world.client, 851);
+    world.finish(2, &log_result(1));
+    let offered = world.next(&world.client, QUIET, |message| match message {
+        DaemonMessage::Panels(panels)
+            if panels.request.is_none()
+                && entry(panels, "detail")
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.announcement.is_some()) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(
+        offered.is_some(),
+        "the old watch never got its selected result"
+    );
+}
+
+#[test]
+fn a_refused_watch_does_not_release_panels_ahead_of_the_first_layout() {
+    // A refused watch cleared the gate an earlier watch still waiting for its first layout
+    // holds, so a `panels` push could precede the layout that answers that watch.
+    let (mut world, store) = World::stalling();
+    let stalled = store.stall(&world.space, combined::core::LAYOUT_FILE);
+    world.client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request: RequestId(853),
+        space: world.space.0.clone(),
+    }));
+    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    refused_watch(&mut world.client, 854);
+    let created = world.mcp.tool(
+        "create_panel",
+        json!({"id":"gated","renderer":"markdown","content":"hello"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    let premature = world.next(&world.client, QUIET, |message| match message {
+        DaemonMessage::Panels(panels) if panels.panels.iter().any(|panel| panel.id == "gated") => {
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(
+        premature.is_none(),
+        "panels preceded the first layout answer"
+    );
+    stalled.release();
+}
+
+#[test]
+fn a_panels_push_during_a_settings_read_is_replaced_once_the_read_lands() {
+    // #332 review: a push the daemon sends for an unrelated change while a settings read is in
+    // flight shows the selected result as not ready. Once the read lands the result is current
+    // again, and the watcher must be pushed it, not left with the interim view.
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+
+    let (base, store) = World::stalling();
+    let mut world = World::selection_in(base);
+    let mut observer = world.rig.client();
+    selection_snapshot(&world.space, &mut observer, 860);
+
+    // These plugins read no settings, so they still run with an unusable settings file, and
+    // reading it again changes nothing the space itself announces.
+    world.write(SETTINGS, "{");
+    world.entry_until("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.kind.is_none())
+    });
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            861,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    let result_id = |panels: &combine_protocol::Panels| {
+        entry(panels, "detail")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .announcement
+            .as_ref()
+            .map(|result| result.result_id)
+    };
+    let stable = world.panels_until(|panels| result_id(panels).is_some());
+    let expected = result_id(&stable);
+
+    let pending = store.stall(&world.space, SETTINGS);
+    world.write(SETTINGS, "{ ");
+    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    let created = world.mcp.tool(
+        "create_panel",
+        json!({"id":"side","renderer":"markdown","content":"unrelated change"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    let passing = world.panels_until(|panels| {
+        panels.request.is_none() && panels.panels.iter().any(|panel| panel.id == "side")
+    });
+    assert_eq!(
+        result_id(&passing),
+        None,
+        "the read hides the result meanwhile"
+    );
+    pending.release();
+
+    // An execution manifest is answered only once the read has landed.
+    let mut request = 862;
+    assert!(daemon_support::wait_until(WAIT, || {
+        request += 1;
+        let request = RequestId(request);
+        observer.send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+            request,
+            space: world.space.0.clone(),
+            panel: "detail".to_owned(),
+        }));
+        matches!(
+            message_until(&observer, |message| match message {
+                DaemonMessage::ExecutionManifest(manifest) => manifest.request == request,
+                DaemonMessage::Error(error) => error.request == Some(request),
+                _ => false,
+            }),
+            DaemonMessage::ExecutionManifest(_)
+        )
+    }));
+    let restored = world.next(&world.client, QUIET, |message| match message {
+        DaemonMessage::Panels(panels) if result_id(panels) == expected => Some(()),
+        _ => None,
+    });
+    assert!(restored.is_some(), "the watcher never got its result back");
 }
 
 #[test]
@@ -1486,8 +4328,13 @@ fn a_checked_dependent_reply_waits_through_a_superseded_lock_read() {
     let detail = entry(&pending, "detail").plugin.as_ref().unwrap();
     assert!(!detail.selection_empty);
     assert!(detail.announcement.is_none());
+    // The rewrite changes nothing a client is shown, so no `panels` push says the daemon saw
+    // it (#332): it has once it has taken the change.
+    let taken = store.changes_taken("plugins.lock.json");
     world.write("plugins.lock.json", "{ \"version\":1,\"plugins\":{} }\n");
-    world.panels_until(|panels| panels.request.is_none());
+    assert!(daemon_support::wait_until(WAIT, || {
+        store.changes_taken("plugins.lock.json") > taken
+    }));
     let winning = store.stall(&world.space, "plugins.lock.json");
     first.release();
     assert!(daemon_support::wait_until(WAIT, || store.entered()));
@@ -3243,6 +6090,33 @@ fn records_capped_at_the_table_cap() {
 }
 
 #[test]
+fn a_diff_at_its_kind_result_cap_is_not_a_capped_table() {
+    let mut world = World::start();
+    install_dot_panel(
+        &world,
+        r#"{"version":1,"title":"File diffs","record":"combine/diff@1","paging":{"mode":"append","key":"/path"},"view":{}}"#,
+    );
+    world.watch();
+    let records = (0..1_000)
+        .map(|n| {
+            json!({
+                "path": format!("src/file-{n}"), "status": "Modified", "binary": false,
+                "additions": 0, "deletions": 0, "patch": "", "truncated": false
+            })
+        })
+        .collect::<Vec<_>>();
+    let result = json!({
+        "type": "combine/diff@1", "records": records,
+        "page": {"next_cursor": "next", "truncated": false},
+    });
+    world.run_to_result("dots", 0, &result.to_string());
+    let notice = announced(&world, "dots");
+    assert_eq!(notice.record_type, "combine/diff@1");
+    assert_eq!(notice.records, 1_000);
+    assert!(!notice.records_capped);
+}
+
+#[test]
 fn an_unapproved_panel_is_untrusted_with_its_hash() {
     let mut world = World::start();
     world.panel("p", "jira@1/log");
@@ -3610,7 +6484,11 @@ fn an_approved_decimal_setting_survives_trust_json() {
         .unwrap();
     std::fs::write(config.path().join("trust.json"), installed.encode()).unwrap();
     let quiet: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_: &str| {});
-    let trust = FsHostTrust::unwatched(config.path(), quiet.clone());
+    let trust = FsHostTrust::unwatched_checked(
+        config.path(),
+        quiet.clone(),
+        combined::wiring::loader::build_view_check(),
+    );
 
     let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
         options: mcp_support::wire_options(),
@@ -3696,7 +6574,11 @@ fn an_approved_decimal_setting_survives_trust_json() {
 
     assert!(ratio_approved(&trust, &space, &read));
     assert!(!ratio_approved(&trust, &space, &neighbour));
-    let reopened = FsHostTrust::unwatched(config.path(), quiet);
+    let reopened = FsHostTrust::unwatched_checked(
+        config.path(),
+        quiet,
+        combined::wiring::loader::build_view_check(),
+    );
     assert!(ratio_approved(&reopened, &space, &read));
     assert!(!ratio_approved(&reopened, &space, &neighbour));
 }

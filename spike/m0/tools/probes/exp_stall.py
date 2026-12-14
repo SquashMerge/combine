@@ -1,11 +1,12 @@
-import sys, time, re
-sys.path.insert(0, '/Users/jcarreira/projects/squashmerge/combine/spike/m0/tools')
+import os, sys, time, re
+M0 = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(M0, 'tools'))
 from hcframe import *
 mb, stall, name = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
 c = Conn()
 try: c.call("terminal.kill", {"terminal": name}); c.call("terminal.rm", {"terminal": name})
 except Exception: pass
-c.call("terminal.run", {"argv": ["python3", "/Users/jcarreira/projects/squashmerge/combine/spike/m0/fixtures/flood.py", str(mb)], "name": name, "no_parent": True, "size": {"cols": 80, "rows": 24}})
+c.call("terminal.run", {"argv": ["python3", os.path.join(M0, 'fixtures/flood.py'), str(mb)], "name": name, "no_parent": True, "size": {"cols": 80, "rows": 24}})
 time.sleep(0.5)
 a = c.attach(name, 80, 24); ch = a["channel"]
 segs = []  # (t, credit_phase, bytes)

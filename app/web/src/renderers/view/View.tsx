@@ -6,11 +6,14 @@ import { bindView, errorText } from './binder';
 import type { BoundNode, ViewError, Zone } from './binder';
 import { Markdown, useMarkdown } from './markdown';
 import type { MarkdownInput } from './markdown';
+import { LoadMore, recordCollection } from './LoadMore';
+import type { ViewPaging } from './LoadMore';
 import { isPiece, Piece } from './pieces';
 import { validateView } from './validate';
 import { useViewTooltip, useViewTooltipLayer, useViewTooltipOn } from './tooltip';
 import { useViewActions, useViewBoundary, ViewInteractionContext } from './viewEvents';
 import type { ViewInteraction } from './viewInteraction';
+import { ViewDiff } from './ViewDiff';
 import { ViewList } from './ViewList';
 import { ViewTable } from './ViewTable';
 import './view.css';
@@ -25,6 +28,8 @@ export interface ViewProps {
   onReadiness?: (readiness: ViewReadiness) => void;
   onRelativeBoundary?: (relativeUntilMs: number | null) => void;
   interaction?: ViewInteraction;
+  /** Draws Load more after the view when it has a root list or table of the panel's records. */
+  paging?: ViewPaging;
 }
 
 function inputsOf(tree: BoundNode | null) {
@@ -144,6 +149,12 @@ function DrawNode({ node, path, drawing }: {
     }
     case 'markdown':
       return <Markdown fragment={drawing.fragments?.get(`${path}/text`)} pending={!drawing.markdownFailed} on={node.on} tooltip={node.tooltip} />;
+    case 'diff':
+      return (
+        <div className="combine-view__diff-node" ref={ref} tabIndex={site.tabIndex}>
+          <ViewDiff patch={node.patch} truncated={node.truncated} />
+        </div>
+      );
     case 'text':
     case 'badge':
     case 'chips':
@@ -183,7 +194,7 @@ function diagnostic(error: ViewError): Diagnostic {
 }
 
 export function View({
-  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction,
+  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging,
 }: ViewProps) {
   useViewTooltipLayer();
   const errors = useMemo(() => validateView(view), [view]);
@@ -232,8 +243,12 @@ export function View({
   // A live clock batch can fail independently of siblings that have already drawn.
   const liveMarkdownFailure = onRelativeBoundary !== undefined && markdown?.ok === false && table?.ok !== false;
   if (readiness.status === 'failed' && !liveMarkdownFailure) return <Alert {...readiness} />;
-  if (tree === null) return interaction === undefined || fallback == null ? fallback ?? null
-    : <ActionBoundary>{fallback}</ActionBoundary>;
+  const loadMore = paging !== undefined && recordCollection(view) !== null ? <LoadMore paging={paging} /> : null;
+  if (tree === null) {
+    const empty = interaction === undefined || fallback == null ? fallback ?? null
+      : <ActionBoundary>{fallback}</ActionBoundary>;
+    return loadMore === null ? empty : <>{empty}{loadMore}</>;
+  }
   const drawing: Drawing = {
     records,
     factory: table?.ok ? table.factory : null,
@@ -243,6 +258,7 @@ export function View({
   return (
     <ViewInteractionContext.Provider value={interaction}>
       <DrawNode node={tree} path="" drawing={drawing} />
+      {loadMore}
       {readiness.status === 'failed' && <Alert {...readiness} />}
     </ViewInteractionContext.Provider>
   );

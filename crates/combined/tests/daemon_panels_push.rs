@@ -23,7 +23,9 @@ fn content_path(id: &str) -> String {
     format!("panels/{id}/content.md")
 }
 
-/// A rig whose project is a space with its panels read.
+/// A rig whose project is a space with its panels read and served: a watch of it is answered
+/// with its panels, not with `the space's panels are loading`, which it gets until the space's
+/// plugin lockfile and the host trust have been read too.
 fn loaded_rig() -> PanelRig {
     let rig = PanelRig::new();
     rig.spawn_terminal();
@@ -31,6 +33,7 @@ fn loaded_rig() -> PanelRig {
         wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
+    rig.wait_panels_served();
     rig
 }
 

@@ -1,19 +1,22 @@
-//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram check, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust and the monotonic clock.
+//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust and the monotonic clock.
 
 mod backend;
 mod caller_identity;
+mod change_signal;
 mod cli_sources;
 mod diagram_check;
 mod file_store;
 mod git_probe;
 mod host_trust;
 mod loader_engine;
+mod mcp;
 mod monotonic;
 mod project_dirs;
 mod scratch_store;
 mod settings_watch;
 mod source_runner;
 mod stream_runner;
+mod view_check;
 mod wall_clock;
 
 #[cfg(feature = "test-support")]
@@ -23,6 +26,7 @@ pub use backend::{
     Capabilities, PromptOutcome, PutResult, TerminalBackend,
 };
 pub use caller_identity::CallerIdentity;
+pub use change_signal::{ChangeListener, ChangeSignal, Changed};
 pub use cli_sources::{
     CacheState, CatalogEntry, CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue,
     NoCliSources, SourceCatalog, StreamRefusal, StreamSpec, NOT_APPROVED, RUN_MARGIN_MS,
@@ -39,17 +43,27 @@ pub use host_trust::{
     HostTrust, HostTrustSnapshot, LoadedPlugin, NoHostTrust, TrustState, TrustWriteError,
 };
 pub use loader_engine::{
-    LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput, LoaderRequest,
-    LoaderRun, RecentEvent, RecordRefusal, RecordSchema, RunErrorCode, RunFence, StreamRequest,
-    Trace, TraceEntry, TraceKind, TraceOutcome, TriggerContext, ENGINE_CONCURRENCY, LINES_PLACES,
+    LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput, LoaderPreflight,
+    LoaderRequest, LoaderRun, LoaderView, LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict,
+    McpAccess, PageContext, RecentEvent, RecordRefusal, RecordSchema, RunErrorCode, RunFence,
+    ScheduledLoaderRequest, ScheduledLoaderRun, ScheduledViewOutcome, StreamRequest, Trace,
+    TraceEntry, TraceKind, TraceOutcome, TriggerContext, ENGINE_CONCURRENCY, LINES_PLACES,
     LINES_RECORDS_MAX, LINES_TIME_LIMIT_MS, LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES,
     LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES, LOADER_WORKERS, TRACE_MAX_BYTES,
     TRACE_MAX_ENTRIES,
 };
+pub use mcp::{
+    ApprovedMcp, McpAnswer, McpArguments, McpCall, McpCancelHandle, McpCancelSignal, McpExecution,
+    McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult,
+    McpRunner, McpSources, McpSpawnFailure, McpStdioExecution, McpStdioReservation, McpTime,
+    McpTool, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH,
+};
 pub use monotonic::Monotonic;
 pub use project_dirs::{DirRefusal, ProjectDirs};
 pub use scratch_store::{ScratchDir, ScratchListing, ScratchStore};
-pub use settings_watch::{NoSettings, SettingsSnapshot, SettingsState, SettingsWatch};
+pub use settings_watch::{
+    McpDefinition, McpGrant, McpGrants, NoSettings, SettingsSnapshot, SettingsState, SettingsWatch,
+};
 pub use source_runner::{
     CliCommand, CommandDone, CommandEnd, CommandFailure, RunningCommand, SourceRunner,
     CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES,
@@ -58,4 +72,5 @@ pub use stream_runner::{
     reaches_read_max, read_cut, StreamCommand, StreamEnd, StreamLine, StreamRunner, StreamSink,
     STREAM_LINE_READ_MAX_BYTES, STREAM_READ_CHUNK_BYTES,
 };
+pub use view_check::{ViewCheck, ViewCheckError, ViewDiagnostic};
 pub use wall_clock::WallClock;

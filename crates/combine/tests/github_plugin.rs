@@ -29,7 +29,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "github".to_owned(),
-        release: Release::parse("1.1.0").unwrap(),
+        release: Release::parse("2.0.0").unwrap(),
         hash: plugin_hash(&refs),
         at_ms: 1,
     };
@@ -37,7 +37,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         .unwrap_or_else(|refusal| panic!("{}", refusal.reason(&install)));
     assert_eq!(stored.files, files);
     assert_eq!(stored.manifest.name, "github");
-    assert_eq!(stored.manifest.release, Release::parse("1.1.0").unwrap());
+    assert_eq!(stored.manifest.release, Release::parse("2.0.0").unwrap());
     assert_eq!(
         stored.manifest.capabilities,
         [
@@ -59,4 +59,19 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     );
     let types: Vec<&str> = stored.manifest.panels.keys().map(String::as_str).collect();
     assert_eq!(types, ["action-runs", "issues", "pull-requests"]);
+    for (name, kind) in [
+        ("issues", "combine@1/issue-list"),
+        ("pull-requests", "combine@1/pr-list"),
+    ] {
+        let panel = &stored.manifest.panels[name];
+        assert_eq!(panel.kind.as_ref().unwrap().to_string(), kind);
+        assert!(panel.produces.is_none());
+        assert!(panel.columns.is_none());
+        assert!(panel.paging.is_none());
+        assert!(panel.reads.is_none());
+    }
+    let runs = &stored.manifest.panels["action-runs"];
+    assert_eq!(runs.produces.as_deref(), Some("combine/row@1"));
+    assert!(runs.kind.is_none());
+    assert!(runs.paging.is_none());
 }

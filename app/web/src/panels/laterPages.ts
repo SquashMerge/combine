@@ -1,0 +1,176 @@
+import type { DecimalU64 } from '../model/ids';
+import type { ResultAnnouncement } from '../model/panels';
+import type { JsonObject, RecordsResult } from '../model/records';
+import { resolvePointer } from '../renderers/view/binder';
+import { recordCollection } from '../renderers/view/LoadMore';
+import type { DrawnResult } from './dataPanelMachine';
+
+/** How a paged kind joins its pages: `append` keeps every page, `snapshot` shows the latest alone. */
+export interface KindPaging {
+  mode: 'append' | 'snapshot';
+  key: string;
+}
+
+/** The kind definition's `paging`, or null when it has none or it can't be followed. */
+export function kindPaging(definition: JsonObject): KindPaging | null {
+  const paging = definition['paging'];
+  if (paging === null || typeof paging !== 'object' || Array.isArray(paging)) return null;
+  const { mode, key } = paging as Record<string, unknown>;
+  if (mode !== 'append' && mode !== 'snapshot') return null;
+  if (typeof key !== 'string' || (key !== '' && !key.startsWith('/'))) return null;
+  return { mode, key };
+}
+
+/**
+ * The text of a JSON value with object keys sorted at every level and arrays kept in order, so
+ * two equal values have one key. `1` and `1.0` are one key, as JSON parsing makes them one number.
+ */
+export function canonicalKey(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalKey).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([name, item]) => `${JSON.stringify(name)}:${canonicalKey(item)}`);
+    return `{${entries.join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function keyOf(record: JsonObject, pointer: string): string | null {
+  try {
+    const value = resolvePointer(record, pointer);
+    return value === undefined ? null : canonicalKey(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The records the pages draw. A record whose key is already present replaces that record at its first
+ * position; any other is added at the end, and one whose key resolves to nothing is added without a key.
+ * `snapshot` draws the latest page alone.
+ */
+export function mergePages(paging: KindPaging, pages: readonly RecordsResult[]): JsonObject[] {
+  const drawn = paging.mode === 'snapshot' ? pages.slice(-1) : pages;
+  const merged: JsonObject[] = [];
+  const positions = new Map<string, number>();
+  for (const page of drawn) {
+    for (const record of page.records) {
+      const key = keyOf(record, paging.key);
+      const at = key === null ? undefined : positions.get(key);
+      if (at !== undefined) {
+        merged[at] = record;
+      } else {
+        if (key !== null) positions.set(key, merged.length);
+        merged.push(record);
+      }
+    }
+  }
+  return merged;
+}
+
+/** A pulled later page. */
+export interface HeldPage {
+  resultId: DecimalU64;
+  result: RecordsResult;
+}
+
+/** What a paged View panel holds beyond its first page. */
+export interface LaterPages {
+  /** The first page these pages follow. */
+  base: { resultId: DecimalU64; session: number } | null;
+  /** The listed later pages of that first page, as the newest announcement naming it said. */
+  announced: DecimalU64[];
+  held: HeldPage[];
+  /** Listed pages the daemon no longer holds. */
+  gone: DecimalU64[];
+  pulling: { token: number; resultId: DecimalU64 } | null;
+  /** The `request_page` awaiting its answer, made for the first page `base`. */
+  request: { token: number; cursor: string; base: DecimalU64 } | null;
+  /** A page the daemon published that its announcement doesn't list yet. */
+  awaiting: DecimalU64 | null;
+  /** Why the last Load more didn't load; the view says it. */
+  problem: { message: string; alert: boolean } | null;
+}
+
+export function initialLaterPages(): LaterPages {
+  return { base: null, announced: [], held: [], gone: [], pulling: null, request: null, awaiting: null, problem: null };
+}
+
+export function pagesOf(plugin: { pages?: LaterPages }): LaterPages {
+  return plugin.pages ?? initialLaterPages();
+}
+
+/** What the panel draws and says about a paged View panel's pages. */
+export interface LaterPagesView {
+  /** The assembled records. */
+  records: JsonObject[];
+  loaded: number;
+  /** The cursor of the next page, when the drawn pages end with an offer. */
+  offer: string | null;
+  truncated: boolean;
+  /** The drawn pages stop at a listed page the daemon no longer holds. */
+  missing: boolean;
+  /** The drawn pages stop at a listed page not pulled yet. */
+  waiting: boolean;
+  /** A newer first page is announced and not drawn: the drawn pages are frozen. */
+  newer: boolean;
+  control: 'more' | 'loading' | null;
+  /** More records exist than are drawn. */
+  more: boolean;
+  hasTable: boolean;
+  problem: LaterPages['problem'];
+}
+
+export function laterPagesOf(input: {
+  drawn: DrawnResult | null;
+  announcement: ResultAnnouncement | null;
+  pages: LaterPages;
+  session: number;
+  connected: boolean;
+}): LaterPagesView | null {
+  const { drawn, announcement, pages, session, connected } = input;
+  const draw = drawn?.view;
+  if (drawn === null || draw == null) return null;
+  const paging = kindPaging(draw.kind.definition);
+  if (paging === null) return null;
+
+  const first = draw.content.result;
+  const prefix: RecordsResult[] = [first];
+  let missing = false;
+  let waiting = false;
+  for (const id of pages.announced) {
+    const held = pages.held.find((page) => page.resultId === id);
+    if (held !== undefined) {
+      prefix.push(held.result);
+    } else {
+      if (pages.gone.includes(id)) missing = true;
+      else waiting = true;
+      break;
+    }
+  }
+  const records = mergePages(paging, prefix);
+  const end = prefix[prefix.length - 1]?.page ?? null;
+  const truncated = end?.truncated === true;
+  const offer = end !== null && !end.truncated ? end.nextCursor : null;
+  const newer = announcement === null || announcement.resultId !== drawn.resultId || drawn.session !== session;
+  const loading = pages.request !== null || pages.awaiting !== null || waiting;
+  let control: LaterPagesView['control'] = null;
+  if (connected && !newer) {
+    if (loading) control = 'loading';
+    else if (offer !== null && !missing) control = 'more';
+  }
+  return {
+    records,
+    loaded: records.length,
+    offer,
+    truncated,
+    missing,
+    waiting,
+    newer,
+    control,
+    more: offer !== null || waiting || pages.awaiting !== null,
+    hasTable: drawn.hasTable || recordCollection(draw.kind.definition['view'])?.node === 'table',
+    problem: pages.problem,
+  };
+}

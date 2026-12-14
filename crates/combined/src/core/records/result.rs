@@ -8,6 +8,7 @@ use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use super::descriptor::{ColumnType, Descriptor, OwnDescriptor, RunDescriptor, XAxis};
+use super::paging::{check_paging_keys, ResultPage};
 use super::registry::{
     RecordType, RecordTypeRegistry, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES,
 };
@@ -27,6 +28,7 @@ pub const RESULT_MAX_DEPTH: usize = 32;
 pub const RECORD_MAX_BYTES: usize = 8_192;
 pub const TABLE_RECORDS_MAX: usize = 1_000;
 const SERIES_POINTS_MAX: usize = 1_000;
+const DIFF_RECORDS_MAX: usize = 1_000;
 pub const EXT_MAX_BYTES: usize = 4_096;
 pub const CELLS_MAX: usize = 32;
 pub const TAGS_MAX: usize = 16;
@@ -89,12 +91,29 @@ pub enum RunReport {
     Failed(RunFailure),
 }
 
+impl RunReport {
+    fn from_checked(checked: Result<CheckedResult<'_>, RunFailure>) -> Self {
+        match checked {
+            Ok(checked) => Self::Valid(checked.valid),
+            Err(failure) => Self::Failed(failure),
+        }
+    }
+}
+
 /// Reports what a finished run came to.
 pub fn finish_run(
     registry: &RecordTypeRegistry,
     descriptor: &Descriptor,
     run: &LoaderRun,
 ) -> RunReport {
+    RunReport::from_checked(check_registry_run(registry, descriptor, run))
+}
+
+fn check_registry_run<'a>(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    run: &'a LoaderRun,
+) -> Result<CheckedResult<'a>, RunFailure> {
     finish_with(run, |text, finished, default| {
         check_result_as_of(
             registry,
@@ -102,6 +121,7 @@ pub fn finish_run(
             text,
             finished,
             default,
+            true,
         )
     })
 }
@@ -113,8 +133,17 @@ pub fn finish_scheduled_run(
     kind: Option<&Kind>,
     run: &LoaderRun,
 ) -> RunReport {
+    RunReport::from_checked(check_scheduled_run(registry, descriptor, kind, run))
+}
+
+fn check_scheduled_run<'a>(
+    registry: &RecordTypeRegistry,
+    descriptor: &RunDescriptor,
+    kind: Option<&Kind>,
+    run: &'a LoaderRun,
+) -> Result<CheckedResult<'a>, RunFailure> {
     match descriptor {
-        RunDescriptor::Registry(descriptor) => finish_run(registry, descriptor, run),
+        RunDescriptor::Registry(descriptor) => check_registry_run(registry, descriptor, run),
         RunDescriptor::Own(descriptor) => {
             let Some(KindRecord::Own(schema)) = kind.map(Kind::record) else {
                 return finish_with(run, |_, _, _| {
@@ -128,18 +157,19 @@ pub fn finish_scheduled_run(
                     text,
                     finished,
                     default,
+                    false,
                 )
             })
         }
     }
 }
 
-fn finish_with(
-    run: &LoaderRun,
-    check: impl FnOnce(&str, u64, u64) -> Result<ValidResult, InvalidOutput>,
-) -> RunReport {
+fn finish_with<'a>(
+    run: &'a LoaderRun,
+    check: impl FnOnce(&'a str, u64, u64) -> Result<CheckedResult<'a>, InvalidOutput>,
+) -> Result<CheckedResult<'a>, RunFailure> {
     let invalid = |summary: &str| {
-        RunReport::Failed(RunFailure {
+        Err(RunFailure {
             code: RunErrorCode::InvalidOutput,
             summary: summary.to_owned(),
             loader_message: None,
@@ -148,14 +178,14 @@ fn finish_with(
         })
     };
     match &run.output {
-        LoaderOutput::Failed(failure) => RunReport::Failed(RunFailure {
+        LoaderOutput::Failed(failure) => Err(RunFailure {
             code: failure.code,
             summary: failure.summary.clone(),
             loader_message: failure.loader_message.clone(),
             index: None,
             pointer: None,
         }),
-        LoaderOutput::Refused(refused) => RunReport::Failed(RunFailure {
+        LoaderOutput::Refused(refused) => Err(RunFailure {
             code: RunErrorCode::InvalidOutput,
             summary: refused.summary.clone(),
             loader_message: None,
@@ -178,17 +208,56 @@ fn finish_with(
                 .trace
                 .sources_as_of_ms()
                 .map_or(run.finished_ms, |oldest| oldest.min(run.finished_ms));
-            match check(text, run.finished_ms, default_ms) {
-                Ok(valid) => RunReport::Valid(valid),
-                Err(refused) => RunReport::Failed(RunFailure {
-                    code: RunErrorCode::InvalidOutput,
-                    summary: refused.summary,
-                    loader_message: None,
-                    index: refused.index,
-                    pointer: (!refused.pointer.is_empty()).then_some(refused.pointer),
-                }),
-            }
+            let checked = check(text, run.finished_ms, default_ms);
+            checked.map_err(|refused| RunFailure {
+                code: RunErrorCode::InvalidOutput,
+                summary: refused.summary,
+                loader_message: None,
+                index: refused.index,
+                pointer: (!refused.pointer.is_empty()).then_some(refused.pointer),
+            })
         }
+    }
+}
+
+/// Where the checked records are in the original returned JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultShape {
+    BareArray,
+    EnvelopeRecords,
+}
+
+struct CheckedResult<'a> {
+    text: &'a str,
+    shape: ResultShape,
+    valid: ValidResult,
+}
+
+/// The Rust admission verdict, before any further checks on an accepted result.
+pub enum ScheduledPreparation {
+    Refused(ValidatedScheduledCompletion),
+    Admitted(PreparedScheduledResult),
+}
+
+/// A result that passed Rust admission, tied to the dispatch that checked it.
+pub struct PreparedScheduledResult {
+    validation: ScheduledValidation,
+    shape: ResultShape,
+    result: ScheduledResult,
+    refreshed: Option<ValidatedRefresh>,
+    page: Option<ResultPage>,
+}
+
+impl PreparedScheduledResult {
+    pub fn shape(&self) -> ResultShape {
+        self.shape
+    }
+
+    /// Completes the original dispatch without looking at the loader output again.
+    pub fn seal(self) -> ValidatedScheduledCompletion {
+        self.validation
+            .seal(self.result, self.refreshed)
+            .with_page(self.page)
     }
 }
 
@@ -216,8 +285,17 @@ impl ScheduledValidation {
         registry: &RecordTypeRegistry,
         run: &LoaderRun,
     ) -> ValidatedScheduledCompletion {
+        match self.prepare(registry, run) {
+            ScheduledPreparation::Refused(completion) => completion,
+            ScheduledPreparation::Admitted(prepared) => prepared.seal(),
+        }
+    }
+
+    /// Checks the exact returned text with the run's trace and finish time. A refusal is already
+    /// a completion; an admitted result can be held for further checks before it is sealed.
+    pub fn prepare(&self, registry: &RecordTypeRegistry, run: &LoaderRun) -> ScheduledPreparation {
         let failed = |code: &str, message: String| {
-            self.seal(
+            ScheduledPreparation::Refused(self.seal(
                 ScheduledResult {
                     finished_unix_ms: run.finished_ms,
                     outcome: RunOutcome::Failed,
@@ -229,13 +307,14 @@ impl ScheduledValidation {
                     text: None,
                 },
                 None,
-            )
+            ))
         };
         let descriptor = self.descriptor();
-        let valid = match finish_scheduled_run(registry, descriptor, self.kind(), run) {
-            RunReport::Failed(error) => return failed(error.code.as_str(), error.summary),
-            RunReport::Valid(valid) => valid,
-        };
+        let CheckedResult { text, shape, valid } =
+            match check_scheduled_run(registry, descriptor, self.kind(), run) {
+                Ok(checked) => checked,
+                Err(error) => return failed(error.code.as_str(), error.summary),
+            };
         let outcome = match valid.outcome() {
             ResultOutcome::Complete => RunOutcome::Ok,
             ResultOutcome::Partial => RunOutcome::Partial,
@@ -245,9 +324,6 @@ impl ScheduledValidation {
                     empty_with_errors_summary(&valid, &run.trace),
                 );
             }
-        };
-        let LoaderOutput::Returned(text) = &run.output else {
-            return failed("invalid_output", "the loader returned no value".to_owned());
         };
         let as_of_unix_ms = parse_rfc3339_ms(&valid.as_of)
             .and_then(|ms| u64::try_from(ms).ok())
@@ -261,6 +337,7 @@ impl ScheduledValidation {
             _ => None,
         };
         let count = valid.records.len();
+        let page = valid.page.as_ref().and_then(ResultPage::of);
         let refreshed = topic.map(|topic| ValidatedRefresh {
             topic,
             as_of: valid.as_of,
@@ -274,8 +351,10 @@ impl ScheduledValidation {
                 })
                 .collect(),
         });
-        self.seal(
-            ScheduledResult {
+        ScheduledPreparation::Admitted(PreparedScheduledResult {
+            validation: self.clone(),
+            shape,
+            result: ScheduledResult {
                 finished_unix_ms: run.finished_ms,
                 outcome,
                 code: None,
@@ -283,10 +362,11 @@ impl ScheduledValidation {
                 records: Some(count),
                 errors: Some(valid.errors.len()),
                 as_of_unix_ms: Some(as_of_unix_ms),
-                text: Some(Arc::from(text.as_str())),
+                text: Some(Arc::from(text)),
             },
             refreshed,
-        )
+            page,
+        })
     }
 }
 
@@ -508,7 +588,7 @@ fn envelope_violation(violation: Violation) -> InvalidOutput {
     }
 }
 
-fn record_violation(index: usize, violation: Violation) -> InvalidOutput {
+pub(super) fn record_violation(index: usize, violation: Violation) -> InvalidOutput {
     InvalidOutput {
         index: Some(index),
         pointer: cut_pointer(&violation.pointer),
@@ -695,7 +775,9 @@ pub fn check_result(
         text,
         finished_ms,
         finished_ms,
+        false,
     )
+    .map(|checked| checked.valid)
 }
 
 enum Declaration<'a> {
@@ -719,13 +801,14 @@ fn own_envelope(registry: &RecordTypeRegistry) -> Result<&'static Schema, Invali
 /// [`check_result`] with the `as_of` a result gets when the loader names none: `default_ms`,
 /// the oldest source fetch or the finish. A loader's own `as_of` is still bounded by
 /// `finished_ms`.
-fn check_result_as_of(
+fn check_result_as_of<'a>(
     registry: &RecordTypeRegistry,
     declaration: Declaration<'_>,
-    text: &str,
+    text: &'a str,
     finished_ms: u64,
     default_ms: u64,
-) -> Result<ValidResult, InvalidOutput> {
+    allow_empty_detail_with_errors: bool,
+) -> Result<CheckedResult<'a>, InvalidOutput> {
     if text.len() > RESULT_MAX_BYTES {
         return Err(root(format!(
             "the result is {} bytes of JSON; the limit is {RESULT_MAX_BYTES}",
@@ -740,21 +823,27 @@ fn check_result_as_of(
     let value: Value = serde_json::from_str(text).map_err(|_| {
         lone_surrogate(text).unwrap_or_else(|| root("the result isn't valid JSON".to_owned()))
     })?;
-    let (declared, paged, registry_descriptor) = match declaration {
+    let (declared, paged, paging_key, registry_descriptor) = match declaration {
         Declaration::Registry(descriptor) => (
             descriptor.record_type.name(),
             descriptor.paging.is_some(),
+            descriptor.paging.as_ref().map(|paging| paging.key.as_str()),
             Some(descriptor),
         ),
         Declaration::Own(descriptor, schema) => {
             // Keep the isolate's ordering even when the engine hands back unchecked text.
             validate_records(schema, descriptor.name(), &value)?;
-            (descriptor.name(), descriptor.paging().is_some(), None)
+            (
+                descriptor.name(),
+                descriptor.paging().is_some(),
+                descriptor.paging().map(|paging| paging.key.as_str()),
+                None,
+            )
         }
     };
 
     let default_as_of = format_rfc3339_ms(default_ms);
-    let (records, page, as_of, errors) = match value {
+    let (shape, records, page, as_of, errors) = match value {
         Value::Array(records) => {
             if paged {
                 return Err(root(
@@ -762,7 +851,13 @@ fn check_result_as_of(
                         .to_owned(),
                 ));
             }
-            (records, None, default_as_of, Vec::new())
+            (
+                ResultShape::BareArray,
+                records,
+                None,
+                default_as_of,
+                Vec::new(),
+            )
         }
         Value::Object(_) => {
             let schema = if registry_descriptor.is_none() {
@@ -817,7 +912,13 @@ fn check_result_as_of(
                 Some(Value::Array(errors)) => errors,
                 _ => Vec::new(),
             };
-            (records, envelope.remove("page"), as_of, errors)
+            (
+                ResultShape::EnvelopeRecords,
+                records,
+                envelope.remove("page"),
+                as_of,
+                errors,
+            )
         }
         _ => {
             return Err(root(
@@ -847,6 +948,33 @@ fn check_result_as_of(
         )));
     }
 
+    match record_type {
+        Some(RecordType::IssueDetail | RecordType::PullRequestDetail)
+            if records.len() != 1
+                && !(allow_empty_detail_with_errors
+                    && records.is_empty()
+                    && !errors.is_empty()) =>
+        {
+            return Err(envelope_violation(at(
+                "/records",
+                &format!(
+                    "holds {} records; a detail result holds exactly 1",
+                    records.len()
+                ),
+            )));
+        }
+        Some(RecordType::Diff) if records.len() > DIFF_RECORDS_MAX => {
+            return Err(envelope_violation(at(
+                "/records",
+                &format!(
+                    "holds {} records; a diff result holds at most {DIFF_RECORDS_MAX}",
+                    records.len()
+                ),
+            )));
+        }
+        _ => {}
+    }
+
     match registry_descriptor {
         Some(descriptor) => {
             let mut seen = Seen::default();
@@ -860,11 +988,18 @@ fn check_result_as_of(
             }
         }
     }
-    Ok(ValidResult {
-        records,
-        page,
-        as_of,
-        errors,
+    if let Some(key) = paging_key {
+        check_paging_keys(key, &records)?;
+    }
+    Ok(CheckedResult {
+        text,
+        shape,
+        valid: ValidResult {
+            records,
+            page,
+            as_of,
+            errors,
+        },
     })
 }
 
@@ -878,13 +1013,22 @@ struct Seen {
 }
 
 fn check_record_size(index: usize, record: &Value) -> Result<(), InvalidOutput> {
+    check_record_size_at(index, record, RECORD_MAX_BYTES, "")
+}
+
+fn check_record_size_at(
+    index: usize,
+    record: &Value,
+    max_bytes: usize,
+    pointer: &str,
+) -> Result<(), InvalidOutput> {
     let size = serde_json::to_string(record).map_or(0, |text| text.len());
-    if size > RECORD_MAX_BYTES {
+    if size > max_bytes {
         return Err(InvalidOutput {
             index: Some(index),
-            pointer: String::new(),
+            pointer: pointer.to_owned(),
             summary: format!(
-                "record {index} is {size} bytes of JSON; a record holds at most {RECORD_MAX_BYTES}"
+                "record {index} is {size} bytes of JSON; a record holds at most {max_bytes}"
             ),
         });
     }
@@ -898,8 +1042,11 @@ fn check_record(
     record: &Value,
     seen: &mut Seen,
 ) -> Result<(), InvalidOutput> {
-    check_record_size(index, record)?;
     let record_type = descriptor.record_type;
+    let max_bytes = record_type
+        .record_max_bytes_override()
+        .unwrap_or(RECORD_MAX_BYTES);
+    check_record_size_at(index, record, max_bytes, "")?;
     registry
         .schema(record_type)
         .validate(record)
@@ -914,6 +1061,11 @@ fn check_record(
     }
     if let Some(ext) = fields.get("ext") {
         check_ext(descriptor, ext).map_err(fail)?;
+    }
+    match record_type {
+        RecordType::IssueDetail => check_detail(descriptor, index, fields, "issue")?,
+        RecordType::PullRequestDetail => check_detail(descriptor, index, fields, "pull_request")?,
+        _ => {}
     }
     if record_type == RecordType::Row {
         check_cells(descriptor, fields).map_err(fail)?;
@@ -939,6 +1091,42 @@ fn check_record(
         let reference = [part("backend"), part("site"), part("scope"), part("id")];
         if !seen.refs.insert(reference) {
             return Err(fail(at("/ref", "repeats the ref of an earlier record")));
+        }
+    }
+    Ok(())
+}
+
+fn check_detail(
+    descriptor: &Descriptor,
+    index: usize,
+    fields: &Map<String, Value>,
+    list_field: &str,
+) -> Result<(), InvalidOutput> {
+    let Some(record @ Value::Object(list)) = fields.get(list_field) else {
+        return Ok(()); // The schema requires the embedded list record.
+    };
+    let base = child("", list_field);
+    check_record_size_at(index, record, RECORD_MAX_BYTES, &base)?;
+    let nested = |mut violation: Violation| {
+        violation.pointer.insert_str(0, &base);
+        record_violation(index, violation)
+    };
+    check_links(list).map_err(nested)?;
+    if let Some(ext) = list.get("ext") {
+        check_ext(descriptor, ext).map_err(nested)?;
+    }
+    if let (Some(total), Some(comments)) = (
+        fields.get("comments_total").and_then(Value::as_f64),
+        fields.get("comments").and_then(Value::as_array),
+    ) {
+        if total <= comments.len() as f64 {
+            return Err(record_violation(
+                index,
+                at(
+                    "/comments_total",
+                    "must exceed the number of returned comments",
+                ),
+            ));
         }
     }
     Ok(())

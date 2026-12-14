@@ -119,6 +119,20 @@ pub struct LoaderEvents {
     pub through: Option<EventCursor>,
 }
 
+/// `ctx.page` of a `load` run whose panel or descriptor declares paging; `cursor` is null for the
+/// first page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageContext {
+    pub cursor: Option<String>,
+}
+
+/// Only a scheduled load of a trusted plugin can carry its checked MCP declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAccess {
+    Denied,
+    Declared(Arc<[String]>),
+}
+
 /// One loader run to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaderRequest {
@@ -128,9 +142,12 @@ pub struct LoaderRequest {
     /// Scheduled loads expose this snapshot as `ctx.state` and `ctx.selection`.
     /// Standalone and `onLines` runs have no selection context.
     pub selection: Option<SelectionContext>,
+    /// `None` leaves `ctx.page` absent, so reading it throws; `onLines` runs ignore it.
+    pub page: Option<PageContext>,
     /// The CLI source labels the run may call: `None` filters nothing, `Some` answers every
     /// other label as not approved, before the sources hear of it.
     pub allowed_cli: Option<Vec<String>>,
+    pub mcp_access: McpAccess,
     /// What `ctx.event` and `ctx.events` show: the topics the panel declares, the event that
     /// started the run and the ring events before it.
     pub events: LoaderEvents,
@@ -157,7 +174,7 @@ pub enum RunErrorCode {
     TimeLimit,
     /// `memory_limit`: the run needed more than the engine's memory cap and was stopped.
     MemoryLimit,
-    /// `invalid_output`: the result broke the envelope's rules.
+    /// `invalid_output`: the result broke the result rules or refused to bind to its View.
     InvalidOutput,
     /// `not_approved`: the loader asked for something it was not approved to do.
     NotApproved,
@@ -197,9 +214,8 @@ impl fmt::Display for RunErrorCode {
 
 /// A run that did not finish.
 ///
-/// The engine sets only loader_error, time_limit, memory_limit and not_approved; summary is the daemon's text
-/// and loader_message the loader's own, untrusted, at most 1 KiB. A reply's `error.message` is
-/// the summary, never this.
+/// Summary is the daemon's text and loader_message the loader's own, untrusted, at most 1 KiB.
+/// A reply's `error.message` is the summary, never the loader message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaderFailure {
     pub code: RunErrorCode,
@@ -380,6 +396,8 @@ pub struct Trace {
     /// The host refused a CLI call as not approved, whether or not its entry was kept: the
     /// daemon's own fact, never the loader's.
     refused_not_approved: bool,
+    /// Kept separately so an MCP refusal doesn't use the CLI-only result summary.
+    mcp_refused_not_approved: bool,
 }
 
 impl Trace {
@@ -389,11 +407,14 @@ impl Trace {
 
     /// Keeps `entry` while fewer than [`TRACE_MAX_ENTRIES`] are kept and the entries text
     /// stays within [`TRACE_MAX_BYTES`]; otherwise counts it as dropped.
-    /// A CLI call refused as not approved is noted ([`Trace::refused_not_approved`]) even when
-    /// its entry is dropped.
+    /// A call refused as not approved is noted even when its entry is dropped.
     pub fn record(&mut self, entry: TraceEntry) {
-        if entry == TraceEntry::denied(TraceKind::Cli) {
-            self.refused_not_approved = true;
+        if entry.outcome == TraceOutcome::Denied && entry.label == "not approved" {
+            match entry.kind {
+                TraceKind::Cli => self.refused_not_approved = true,
+                TraceKind::Mcp => self.mcp_refused_not_approved = true,
+                _ => {}
+            }
         }
         let len = entry.encoded_len();
         let next = if self.entries.is_empty() {
@@ -418,6 +439,10 @@ impl Trace {
     /// the trace dropped past its caps.
     pub fn refused_not_approved(&self) -> bool {
         self.refused_not_approved
+    }
+
+    pub fn mcp_refused_not_approved(&self) -> bool {
+        self.mcp_refused_not_approved
     }
 
     /// Notes that the run used a source result fetched at `unix_ms`; the oldest is kept.
@@ -468,6 +493,131 @@ pub struct LoaderRun {
     pub finished_ms: u64,
     /// The stream the loader asked for, if any.
     pub stream: Option<StreamRequest>,
+}
+
+/// A scheduled load can carry a sealed View; ordinary and lines runs cannot.
+pub struct ScheduledLoaderRequest {
+    pub loader: LoaderRequest,
+    pub view: Option<LoaderView>,
+}
+
+impl From<LoaderRequest> for ScheduledLoaderRequest {
+    fn from(loader: LoaderRequest) -> Self {
+        Self { loader, view: None }
+    }
+}
+
+/// The shape of the original JSON admitted by Rust, or a refusal held by the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoaderPreflight {
+    Refused,
+    BareArray,
+    EnvelopeRecords,
+}
+
+type Preflight = dyn FnOnce(&LoaderRun) -> LoaderPreflight + Send;
+
+/// The admitted View and Rust preflight for one dispatch. The preflight stores its prepared
+/// state with the caller; only the worker's matching terminal receipt authorizes using it.
+pub struct LoaderView {
+    pub view_json: Arc<str>,
+    pub now_ms: u64,
+    preflight: Box<Preflight>,
+    key: LoaderViewKey,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoaderViewKey(Arc<()>);
+
+impl PartialEq for LoaderViewKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LoaderViewKey {}
+
+impl LoaderView {
+    pub fn new(
+        view_json: Arc<str>,
+        now_ms: u64,
+        preflight: impl FnOnce(&LoaderRun) -> LoaderPreflight + Send + 'static,
+    ) -> (Self, LoaderViewKey) {
+        let key = LoaderViewKey(Arc::new(()));
+        (
+            Self {
+                view_json,
+                now_ms,
+                preflight: Box::new(preflight),
+                key: key.clone(),
+            },
+            key,
+        )
+    }
+
+    /// Runs the one-shot Rust preflight. The returned key stays with this worker answer.
+    pub(crate) fn prepare(self, run: &LoaderRun) -> (LoaderPreflight, LoaderViewKey) {
+        ((self.preflight)(run), self.key)
+    }
+}
+
+/// What the worker completed. A View refusal carries its diagnostic in the run's failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoaderViewVerdict {
+    PreflightRefused,
+    ViewRefused,
+    Passed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaderViewReceipt {
+    key: LoaderViewKey,
+    verdict: LoaderViewVerdict,
+}
+
+impl LoaderViewReceipt {
+    pub(crate) fn new(key: LoaderViewKey, verdict: LoaderViewVerdict) -> Self {
+        Self { key, verdict }
+    }
+
+    pub fn verdict_for(&self, key: &LoaderViewKey) -> Option<LoaderViewVerdict> {
+        (self.key == *key).then_some(self.verdict)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduledViewOutcome {
+    /// No receipt: an ordinary reply, a loader failure, or the watchdog's answer.
+    Unchecked,
+    /// The checker could not return a verdict. The run is kept only for its trace and timing.
+    Unavailable,
+    Checked(LoaderViewReceipt),
+}
+
+/// A scheduled reply. Receipt authority is separate from all loader output, including `trace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledLoaderRun {
+    run: LoaderRun,
+    view: ScheduledViewOutcome,
+}
+
+impl ScheduledLoaderRun {
+    pub fn ordinary(run: LoaderRun) -> Self {
+        Self::new(run, ScheduledViewOutcome::Unchecked)
+    }
+
+    pub(crate) fn new(run: LoaderRun, view: ScheduledViewOutcome) -> Self {
+        Self { run, view }
+    }
+
+    pub fn into_parts(self) -> (LoaderRun, ScheduledViewOutcome) {
+        (self.run, self.view)
+    }
+
+    /// For callers that did not attach a View.
+    pub fn into_run(self) -> LoaderRun {
+        self.run
+    }
 }
 
 /// Why no run was made.
@@ -522,17 +672,20 @@ pub trait LoaderEngine: Send + Sync {
 
     /// A run the scheduler makes, in `space`'s folder, unless `fence` is cancelled before the
     /// run starts. An engine with places of its own for scheduled runs, or a queue, overrides
-    /// this; the default checks `fence` once and is [`LoaderEngine::run_in`].
+    /// this; the default checks `fence` once and calls [`LoaderEngine::run_in`]. It cannot
+    /// issue a View receipt.
     async fn run_scheduled(
         &self,
         space: SpaceId,
-        request: LoaderRequest,
+        request: ScheduledLoaderRequest,
         fence: RunFence,
-    ) -> Result<LoaderRun, LoaderEngineError> {
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
         if !fence.claim_start() {
             return Err(LoaderEngineError::Cancelled);
         }
-        self.run_in(space, request).await
+        self.run_in(space, request.loader)
+            .await
+            .map(ScheduledLoaderRun::ordinary)
     }
 
     /// Maps stream lines to records. `lines` is the JSON text of the `{at,text}` array. The

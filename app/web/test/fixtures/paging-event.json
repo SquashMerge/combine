@@ -1,0 +1,97 @@
+{
+  "pageRequestedPublished": {
+    "kind": "page_requested",
+    "hostId": "host-1",
+    "nativeSession": "1",
+    "request": "31",
+    "space": "/work",
+    "panel": "issues",
+    "outcome": "published",
+    "resultId": "9007199254740993"
+  },
+  "pageRequestedFailed": {
+    "kind": "page_requested",
+    "hostId": "host-1",
+    "nativeSession": "1",
+    "request": "31",
+    "space": "/work",
+    "panel": "issues",
+    "outcome": "failed",
+    "code": "loader_failed",
+    "message": "the loader exited with status 1"
+  },
+  "pageRequestedSuperseded": {
+    "kind": "page_requested",
+    "hostId": "host-1",
+    "nativeSession": "1",
+    "request": "31",
+    "space": "/work",
+    "panel": "issues",
+    "outcome": "superseded"
+  },
+  "pageRequestedRefused": {
+    "kind": "page_requested",
+    "hostId": "host-1",
+    "nativeSession": "1",
+    "request": "31",
+    "space": "/work",
+    "panel": "issues",
+    "outcome": "refused",
+    "code": "not_offered",
+    "message": "the cursor isn't the panel's next page; the list has changed since it was shown"
+  },
+  "pagedList": {
+    "kind": "list",
+    "nativeSession": "1",
+    "hostId": "host-1",
+    "request": null,
+    "list": {
+      "space": "/work",
+      "panels": [
+        {
+          "id": "issues",
+          "title": "Pull requests",
+          "renderer": "records",
+          "revision": "3",
+          "state": "validated",
+          "error": null,
+          "createdBy": {
+            "type": "user"
+          },
+          "lifetime": "persistent",
+          "plugin": {
+            "reference": "gh@1/prs",
+            "kind": null,
+            "refresh": {
+              "policy": "interval",
+              "intervalSecs": 60
+            },
+            "manifestHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "announcement": {
+              "resultId": "9007199254740993",
+              "generation": "4",
+              "targetGeneration": "4",
+              "descriptorHash": "abababababababababababababababababababababababababababababababab",
+              "recordType": "combine/row@1",
+              "bytes": 2048,
+              "records": 12,
+              "errors": 1,
+              "recordsCapped": false,
+              "asOfMs": 1767225600000,
+              "finishedMs": 1767225601500,
+              "mark": "current",
+              "freshPublication": true,
+              "laterPages": [
+                "9007199254740993",
+                "9007199254740995"
+              ]
+            }
+          }
+        }
+      ],
+      "closedPanels": [],
+      "skipped": [],
+      "error": null
+    }
+  }
+}

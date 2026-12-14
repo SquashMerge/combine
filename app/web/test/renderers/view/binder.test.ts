@@ -146,6 +146,51 @@ describe('conformance fixtures', () => {
   });
 });
 
+describe('shipped starter kinds', () => {
+  const kindsDir = resolve(import.meta.dirname, '../../../../../crates/combined/src/core/kinds');
+  const kindIds = [
+    'combine/checks',
+    'combine/diff',
+    'combine/issue-detail',
+    'combine/issue-list',
+    'combine/pr-detail',
+    'combine/pr-list',
+  ];
+  const { inputs, cases } = JSON.parse(readFileSync(
+    resolve(import.meta.dirname, '../../fixtures/starter-kinds.json'), 'utf8',
+  )) as {
+    inputs: BindInputs;
+    cases: {
+      name: string;
+      kind: string;
+      records: unknown[];
+      expected: BoundNode;
+      view_only?: true;
+      page?: { next_cursor: string | null; truncated: boolean };
+    }[];
+  };
+
+  it('covers exactly the six starter kinds with result records and one View-only empty case each', () => {
+    expect([...new Set(cases.map(({ kind }) => kind))].sort()).toEqual(kindIds);
+    expect(new Set(cases.map(({ name }) => name)).size).toBe(cases.length);
+    for (const kind of kindIds) {
+      const fixtures = cases.filter((fixture) => fixture.kind === kind);
+      expect(fixtures.some(({ records, view_only }) => records.length > 0 && !view_only), kind).toBe(true);
+      const empty = fixtures.filter(({ records }) => records.length === 0);
+      expect(empty, kind).toHaveLength(1);
+      expect(empty[0], kind).toHaveProperty('view_only', true);
+      expect(empty[0], kind).not.toHaveProperty('page');
+    }
+  });
+
+  it.each(cases)('$name binds the shipped $kind View', ({ kind, records, expected }) => {
+    expect(kindIds).toContain(kind);
+    const file = `${kind.slice('combine/'.length)}.json`;
+    const { view } = JSON.parse(readFileSync(join(kindsDir, file), 'utf8')) as { view: unknown };
+    expect(bindView(view, records, inputs)).toStrictEqual({ ok: true, tree: expected });
+  });
+});
+
 describe('opt-in relative clock observation', () => {
   type ClockFixture = { name: string; view: unknown; records: unknown[] } &
     ({ relativeUntilMs: number | null } | { errorPointer: string });
@@ -427,11 +472,40 @@ describe('formatters', () => {
     expect(boundText(bindOne(text('{/t:time}'), { t: -62167219200000 - 86400000 }))).toBe('-0001-12-31 00:00');
   });
 
+  it('takes a leap second, whatever its fraction, as the last millisecond of its minute', () => {
+    const last = Date.parse('2016-12-31T23:59:59.999Z');
+    const age = (t: string, now: number): string =>
+      boundText(bindView(text('{/t:relative}'), [{ t }], { now_ms: now, zone: 0 }));
+    const instants = ['2016-12-31T23:59:59.999Z', '2016-12-31T23:59:60Z', '2016-12-31T23:59:60.5Z',
+      '2016-12-31T23:59:60.999Z', '2017-01-01T00:59:60+01:00'];
+    for (const t of instants) {
+      expect({ t, age: age(t, last + 59999) }).toEqual({ t, age: 'just now' });
+      expect({ t, age: age(t, last + 60000) }).toEqual({ t, age: '1 min ago' });
+    }
+    expect(age('2016-12-31T23:59:59.000Z', last + 59999)).toBe('1 min ago');
+  });
+
+  it('takes a leap second where the record checks admit one, shown in its own minute', () => {
+    for (const [leap, shown] of [
+      ['2016-12-31T23:59:60Z', '2016-12-31 23:59'],
+      ['2015-06-30T23:59:60.5Z', '2015-06-30 23:59'],
+      ['2017-01-01T00:59:60+01:00', '2016-12-31 23:59'],
+      ['2016-12-31T18:59:60-05:00', '2016-12-31 23:59'],
+      ['2028-02-29T23:59:60Z', '2028-02-29 23:59'],
+    ]) {
+      expect({ leap, text: boundText(bindOne(text('{/t:time}'), { t: leap })) }).toEqual({ leap, text: shown });
+    }
+    expect(boundText(bindOne(text('{/t:time}'), { t: '2016-12-31T23:59:60.999Z' })))
+      .toBe('2016-12-31 23:59');
+  });
+
   it('refuses times that do not exist', () => {
     for (const bad of [
       '2023-02-29T00:00:00Z', '2026-13-01T00:00:00Z', '2026-12-32T00:00:00Z', '2026-12-06T24:00:00Z',
       '2026-12-06T12:60:00Z', '2026-12-06T12:00:60Z', '2026-12-06T12:00:00', '2026-12-06T12:00:00+24:00',
       '2026-12-06T12:00:00+01:60', '12/06/2026', 'yesterday', true,
+      '2016-12-30T23:59:60Z', '2016-12-31T23:58:60Z', '2016-12-31T23:59:61Z',
+      '2016-12-31T23:59:60+01:00', '2028-02-28T23:59:60Z', '2017-01-01T00:00:60Z',
     ]) {
       expect({ bad, result: bindOne(text('{/t:time}'), { t: bad }) }).toMatchObject({
         result: { ok: false, errors: [{ message: 'must be an RFC 3339 time or epoch milliseconds' }] },

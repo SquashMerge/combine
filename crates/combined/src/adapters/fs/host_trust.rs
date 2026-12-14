@@ -2,9 +2,13 @@
 //!
 //! `<config>/trust.json` is read whole, strictly, through [`parse_trust_file`]. A notify watch on
 //! `<config>` (creations, removals and modifications; never access events, which the re-read's
-//! own open would cause) and a re-read every [`TRUST_REREAD_MS`] on its own deadline notice a
-//! change, including a rename over the file. A file that is invalid or can't be read keeps the
-//! last good installs and approvals; a missing one empties them.
+//! own open would cause), a check of the file's identity every second and a re-read every
+//! [`TRUST_REREAD_MS`] on its own deadline notice a change, including a rename over the file. The
+//! check is what bounds how late an install or approval takes effect: on macOS the watch's events
+//! come through `fseventsd`, which under heavy file activity elsewhere on the host delivers them
+//! minutes late (#329). The loop is the settings watch's ([`super::file_watch`]). A file that is
+//! invalid or can't be read keeps the last good installs and approvals; a missing one empties
+//! them.
 //!
 //! Each install's files are in `<config>/plugins/<plugin hash>/`. The daemon runs only the bytes
 //! it approved, so each file there is opened once (`O_NOFOLLOW`, `O_NONBLOCK`, and a type check
@@ -13,8 +17,9 @@
 //! from a second read. Every re-read compares each loaded plugin's files with their fingerprint
 //! (length, mtime, ctime, device and inode) and loads and hashes again when anything differs,
 //! so a store file changed after the install makes the plugin unavailable. The ctime catches a
-//! same-size write whose mtime was set back. `<config>/plugins` must be a real folder: a
-//! symlink there makes every install unavailable.
+//! same-size write whose mtime was set back. The check every second looks only at trust.json,
+//! so a store file's change is found by the next re-read, at the latest the timed one.
+//! `<config>/plugins` must be a real folder: a symlink there makes every install unavailable.
 //!
 //! A log line holds paths, names, error kinds and counts, and never any of a file's text.
 
@@ -23,22 +28,28 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
+use super::file_watch::{self, Armed};
 use super::safe_write;
-use crate::core::{check_plugin, check_plugin_kinds};
+use crate::core::{
+    check_kind_view, check_plugin, parse_plugin_kinds, Kind, KindViewRefusal, KIND_VIEW_BUDGET,
+};
 use crate::model::{
     check_loader_files, parse_plugin_manifest, parse_trust_file, plugin_hash, valid_plugin_path,
-    ApprovedPlugin, ManifestApproval, PluginInstall, TrustFile, TrustFileError, TrustFileErrorKind,
-    ValueApproval, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
-    TRUST_MAX_BYTES,
+    ApprovedPlugin, ManifestApproval, PluginInstall, PluginManifest, TrustFile, TrustFileError,
+    TrustFileErrorKind, ValueApproval, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX,
+    PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
 };
-use crate::ports::{HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError};
+use crate::ports::{
+    HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError, ViewCheck,
+};
 
 /// How often the file and the store are read again even when the watch reported nothing, and a
 /// watch that failed to arm is tried again.
@@ -51,6 +62,7 @@ const MANIFEST_FILE: &str = "plugin.json";
 
 type Log = Arc<dyn Fn(&str) + Send + Sync>;
 type Hook = Arc<dyn Fn() + Send + Sync>;
+type ViewClock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// What one read of trust.json found, as compared with the read before.
 #[derive(PartialEq, Eq)]
@@ -109,6 +121,7 @@ enum Refusal {
         release: String,
     },
     Io(io::ErrorKind),
+    View(KindViewRefusal),
 }
 
 impl Refusal {
@@ -131,15 +144,19 @@ impl Refusal {
                 install.name, install.release
             ),
             Refusal::Io(kind) => format!("its files can't be read ({kind:?})"),
+            Refusal::View(refusal) => refusal.reason(),
         }
     }
 }
 
-/// An install's files as last loaded.
+type Verdict = Result<Arc<ApprovedPlugin>, Refusal>;
+
+/// An install's checked pass or authored refusal, for these exact files.
+#[derive(Clone)]
 struct Cached {
     install: PluginInstall,
     fingerprint: Fingerprint,
-    approved: Arc<ApprovedPlugin>,
+    verdict: Verdict,
 }
 
 /// What a re-read keeps between calls. One re-read runs at a time.
@@ -149,6 +166,8 @@ struct Work {
     /// A valid trust.json was loaded at some point.
     loaded_once: bool,
     cache: Vec<Cached>,
+    /// The last install for which an uncached view check could start.
+    cursor: Option<PluginInstall>,
     /// The (hash, reason) pairs already logged as unavailable.
     logged: BTreeSet<(String, String)>,
 }
@@ -156,6 +175,8 @@ struct Work {
 struct Inner {
     dir: PathBuf,
     log: Log,
+    checker: Arc<dyn ViewCheck>,
+    view_clock: ViewClock,
     work: Mutex<Work>,
     snapshot: Mutex<HostTrustSnapshot>,
     hooks: Mutex<Vec<Hook>>,
@@ -167,55 +188,94 @@ pub struct FsHostTrust {
 }
 
 impl FsHostTrust {
-    /// Reads `<config_dir>/trust.json` and the store and watches them, logging to stderr.
-    pub fn start(config_dir: impl Into<PathBuf>) -> Arc<FsHostTrust> {
-        FsHostTrust::start_with_log(
-            config_dir,
-            Arc::new(|line: &str| eprintln!("combined: {line}")),
-        )
+    /// Starts watching after the initial read completed on the blocking executor.
+    pub fn watch(&self) {
+        self.spawn_watch(arm, None);
     }
 
-    /// Reads once, so the installs are loaded before this returns, then watches from the
-    /// `combined-trust` thread.
-    pub fn start_with_log(config_dir: impl Into<PathBuf>, log: Log) -> Arc<FsHostTrust> {
-        FsHostTrust::start_with_interval(config_dir, log, Duration::from_millis(TRUST_REREAD_MS))
-    }
-
-    /// As [`FsHostTrust::start_with_log`], with the timed re-read every `reread` instead of
-    /// every [`TRUST_REREAD_MS`], so a test can tell the watch from the timer.
-    pub fn start_with_interval(
+    /// Reads and starts a watch that is armed but never reports an event, as
+    /// when `fseventsd` holds the events back. Returns once the thread has armed it and read the
+    /// file, so a change made after this returns can only be seen by the thread's own checks.
+    #[cfg(feature = "test-support")]
+    pub fn start_without_events(
         config_dir: impl Into<PathBuf>,
         log: Log,
-        reread: Duration,
+        checker: Arc<dyn ViewCheck>,
     ) -> Arc<FsHostTrust> {
-        let trust = FsHostTrust::unwatched(config_dir, log);
-        let weak = Arc::downgrade(&trust.inner);
-        // A thread that won't spawn leaves the trust state as read at start.
-        let _ = thread::Builder::new()
-            .name("combined-trust".to_string())
-            .spawn(move || watch_loop(weak, reread));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let deaf: ArmFn = |_, _| Some(Box::new(()));
+        let trust = Self::unwatched_checked(config_dir, log, checker);
+        trust.spawn_watch(deaf, Some(ready_tx));
+        let _ = ready_rx.recv();
         trust
     }
 
-    /// Reads once and starts no thread: [`FsHostTrust::reread`] is the only way to see a change.
-    pub fn unwatched(config_dir: impl Into<PathBuf>, log: Log) -> Arc<FsHostTrust> {
+    fn spawn_watch(&self, arm: ArmFn, ready: Option<mpsc::Sender<()>>) {
+        let weak = Arc::downgrade(&self.inner);
+        let reread = Duration::from_millis(TRUST_REREAD_MS);
+        // A thread that won't spawn leaves the trust state as read at start.
+        let _ = thread::Builder::new()
+            .name("combined-trust".to_string())
+            .spawn(move || watch_loop(weak, reread, arm, ready));
+    }
+
+    /// Reads once and starts no thread. If stopped, the initial snapshot is not published.
+    pub fn prepare(
+        config_dir: impl Into<PathBuf>,
+        log: Log,
+        checker: Arc<dyn ViewCheck>,
+        stop: &Arc<AtomicBool>,
+    ) -> Arc<FsHostTrust> {
+        Self::prepare_with_view_clock(config_dir, log, checker, stop, Arc::new(Instant::now))
+    }
+
+    fn prepare_with_view_clock(
+        config_dir: impl Into<PathBuf>,
+        log: Log,
+        checker: Arc<dyn ViewCheck>,
+        stop: &Arc<AtomicBool>,
+        view_clock: ViewClock,
+    ) -> Arc<FsHostTrust> {
         let trust = Arc::new(FsHostTrust {
             inner: Arc::new(Inner {
                 dir: config_dir.into(),
                 log,
+                checker,
+                view_clock,
                 work: Mutex::new(Work::default()),
                 snapshot: Mutex::new(HostTrustSnapshot::missing()),
                 hooks: Mutex::new(Vec::new()),
             }),
         });
-        trust.reread();
+        trust.inner.reread(stop);
         trust
+    }
+
+    /// Reads once without a watcher or startup cancellation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unwatched_checked(
+        config_dir: impl Into<PathBuf>,
+        log: Log,
+        checker: Arc<dyn ViewCheck>,
+    ) -> Arc<FsHostTrust> {
+        Self::prepare(config_dir, log, checker, &Arc::default())
+    }
+
+    /// Reads a real store with a test clock for the cooperative ViewCheck budget only.
+    #[cfg(feature = "test-support")]
+    pub fn unwatched_with_view_clock(
+        config_dir: impl Into<PathBuf>,
+        log: Log,
+        checker: Arc<dyn ViewCheck>,
+        view_clock: ViewClock,
+    ) -> Arc<FsHostTrust> {
+        Self::prepare_with_view_clock(config_dir, log, checker, &Arc::default(), view_clock)
     }
 
     /// Reads trust.json again, then checks each loaded plugin's files against their
     /// fingerprint, and applies what changed.
     pub fn reread(&self) {
-        self.inner.reread();
+        self.inner.reread(&Arc::default());
     }
 }
 
@@ -230,13 +290,13 @@ impl HostTrust for FsHostTrust {
 
     fn record(&self, approval: ManifestApproval) -> Result<(), TrustWriteError> {
         let result = self.inner.write_with(|file| file.with_approval(approval));
-        self.inner.reread();
+        self.reread();
         result
     }
 
     fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError> {
         let result = self.inner.write_with(|file| file.with_value(approval));
-        self.inner.reread();
+        self.reread();
         result
     }
 }
@@ -250,7 +310,10 @@ impl Inner {
         self.dir.join(TRUST_FILE)
     }
 
-    fn reread(&self) {
+    fn reread(&self, stop: &Arc<AtomicBool>) {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let mut work = lock(&self.work);
         let previous = lock(&self.snapshot).clone();
         let path = self.trust_path();
@@ -302,29 +365,55 @@ impl Inner {
             applied
         };
 
-        let plugins = self.load_plugins(&mut work, &file);
+        let summary_at = lines.len();
+        let verdicts = self.load_plugins(&mut work, &file, stop);
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut logged = BTreeSet::new();
+        let plugins: Vec<_> = file
+            .plugins()
+            .iter()
+            .zip(verdicts)
+            .map(|(install, verdict)| {
+                let approved = verdict.map_err(|refusal| {
+                    let reason = refusal.reason(install);
+                    let key = (install.hash.clone(), reason.clone());
+                    if !work.logged.contains(&key) {
+                        let detail = match refusal {
+                            Refusal::View(refusal) => {
+                                let (category, kind) = refusal.log_category();
+                                match kind {
+                                    Some(kind) => format!("the kind {kind}: {category}"),
+                                    None => category.to_string(),
+                                }
+                            }
+                            _ => reason.clone(),
+                        };
+                        lines.push(format!(
+                            "plugin {} {} ({}) is unavailable: {detail}",
+                            install.name,
+                            install.release,
+                            install.scope.as_str()
+                        ));
+                    }
+                    logged.insert(key);
+                    reason
+                });
+                LoadedPlugin {
+                    install: install.clone(),
+                    approved,
+                }
+            })
+            .collect();
         let unavailable = plugins.iter().filter(|p| p.approved.is_err()).count();
         if loaded_line {
-            lines.push(format!(
+            // The trust-file summary precedes the per-install diagnostics.
+            lines.insert(summary_at, format!(
                 "{shown} loaded: {} plugin installs ({unavailable} unavailable), {} panel approvals",
                 file.plugins().len(),
                 file.manifests().len()
             ));
-        }
-        let mut logged = BTreeSet::new();
-        for plugin in &plugins {
-            if let Err(reason) = &plugin.approved {
-                let key = (plugin.install.hash.clone(), reason.clone());
-                if !work.logged.contains(&key) {
-                    lines.push(format!(
-                        "plugin {} {} ({}) is unavailable: {reason}",
-                        plugin.install.name,
-                        plugin.install.release,
-                        plugin.install.scope.as_str()
-                    ));
-                }
-                logged.insert(key);
-            }
         }
         work.logged = logged;
 
@@ -361,44 +450,80 @@ impl Inner {
         }
     }
 
-    /// Each install of `file` with its approved copy or the reason it has none. A copy whose
-    /// install record and files are unchanged is kept.
-    fn load_plugins(&self, work: &mut Work, file: &TrustFile) -> Vec<LoadedPlugin> {
+    /// Work starts after the last attempted install, but the snapshot stays in trust-file order.
+    fn load_plugins(
+        &self,
+        work: &mut Work,
+        file: &TrustFile,
+        stop: &Arc<AtomicBool>,
+    ) -> Vec<Verdict> {
         let store = self.dir.join(PLUGINS_DIR);
         let root = check_store_root(&store);
         let old = std::mem::take(&mut work.cache);
-        let mut plugins = Vec::new();
-        for install in file.plugins() {
+        let installs = file.plugins();
+        let start = work.cursor.as_ref().and_then(|cursor| {
+            installs
+                .iter()
+                .position(|install| same_record(cursor, install))
+        });
+        if start.is_none() {
+            work.cursor = None;
+        }
+        let start = start.map_or(0, |at| at + 1);
+        let mut verdicts = vec![Err(Refusal::View(KindViewRefusal::ScanBudget)); installs.len()];
+        let mut remaining = KIND_VIEW_BUDGET;
+        for at in (start..installs.len()).chain(0..start) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let install = &installs[at];
             let folder = store.join(&install.hash);
             let kept = old
                 .iter()
                 .find(|cached| same_record(&cached.install, install));
-            let approved = match (&root, kept) {
+            verdicts[at] = match (&root, kept) {
                 (Err(refusal), _) => Err(refusal.clone()),
                 (Ok(()), Some(cached)) if still_matches(&folder, &cached.fingerprint) => {
-                    Ok(cached.clone_parts())
+                    work.cache.push(cached.clone());
+                    cached.verdict.clone()
                 }
-                (Ok(()), _) => load_plugin(&folder, install),
-            };
-            plugins.push(match approved {
-                Ok((fingerprint, approved)) => {
-                    work.cache.push(Cached {
-                        install: install.clone(),
-                        fingerprint,
-                        approved: approved.clone(),
-                    });
-                    LoadedPlugin {
-                        install: install.clone(),
-                        approved: Ok(approved),
+                (Ok(()), _) => load_plugin(&folder, install).and_then(|(fingerprint, files)| {
+                    let checked = if files.definitions.is_empty() {
+                        Ok(())
+                    } else if remaining.is_zero() || stop.load(Ordering::Relaxed) {
+                        Err(KindViewRefusal::ScanBudget)
+                    } else {
+                        work.cursor = Some(install.clone());
+                        let start = (self.view_clock)();
+                        let deadline = start + remaining;
+                        let now = self.view_clock.clone();
+                        let expired: Arc<dyn Fn() -> bool + Send + Sync> =
+                            Arc::new(move || now() >= deadline);
+                        let checked = files.definitions.iter().try_for_each(|kind| {
+                            check_kind_view(kind, &*self.checker, Arc::clone(&expired), stop)
+                        });
+                        remaining = remaining
+                            .saturating_sub((self.view_clock)().saturating_duration_since(start));
+                        checked
+                    };
+                    let verdict = checked
+                        .map(|()| Arc::new(files.approve(install)))
+                        .map_err(Refusal::View);
+                    if matches!(
+                        verdict,
+                        Ok(_) | Err(Refusal::View(KindViewRefusal::Authored { .. }))
+                    ) {
+                        work.cache.push(Cached {
+                            install: install.clone(),
+                            fingerprint,
+                            verdict: verdict.clone(),
+                        });
                     }
-                }
-                Err(refusal) => LoadedPlugin {
-                    install: install.clone(),
-                    approved: Err(refusal.reason(install)),
-                },
-            });
+                    verdict
+                }),
+            };
         }
-        plugins
+        verdicts
     }
 
     /// Writes the file `edit` makes of the current one, under the file's lock.
@@ -441,12 +566,6 @@ impl Inner {
             return Err(TrustWriteError::Changed);
         }
         staged.commit().map_err(io_error)
-    }
-}
-
-impl Cached {
-    fn clone_parts(&self) -> (Fingerprint, Arc<ApprovedPlugin>) {
-        (self.fingerprint.clone(), self.approved.clone())
     }
 }
 
@@ -558,12 +677,30 @@ fn still_matches(folder: &Path, fingerprint: &Fingerprint) -> bool {
     matches!(walk(folder), Ok(now) if now == *fingerprint)
 }
 
-/// Loads `folder` as the files of `install`: each file once, the hash and the checks over those
-/// buffers, and the approved copy from the same buffers.
+struct VerifiedFiles {
+    manifest: PluginManifest,
+    loaders: BTreeMap<String, Arc<str>>,
+    kinds: BTreeMap<String, Arc<[u8]>>,
+    definitions: Vec<Kind>,
+}
+
+impl VerifiedFiles {
+    fn approve(self, install: &PluginInstall) -> ApprovedPlugin {
+        ApprovedPlugin {
+            manifest: self.manifest,
+            hash: install.hash.clone(),
+            loaders: self.loaders,
+            kinds: self.kinds,
+        }
+    }
+}
+
+/// Loads `folder` as the files of `install`: each file once, with structural checks and the
+/// hash over those buffers. The files aren't eligible until their parsed views pass as well.
 fn load_plugin(
     folder: &Path,
     install: &PluginInstall,
-) -> Result<(Fingerprint, Arc<ApprovedPlugin>), Refusal> {
+) -> Result<(Fingerprint, VerifiedFiles), Refusal> {
     let listed = walk(folder)?;
     let mut fingerprint = Vec::with_capacity(listed.len());
     let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(listed.len());
@@ -614,7 +751,7 @@ fn load_plugin(
     let manifest = parse_plugin_manifest(manifest_bytes).map_err(manifest_error)?;
     check_plugin(&manifest).map_err(manifest_error)?;
     check_loader_files(&manifest, &refs).map_err(manifest_error)?;
-    check_plugin_kinds(&manifest, &refs).map_err(manifest_error)?;
+    let definitions = parse_plugin_kinds(&manifest, &refs).map_err(manifest_error)?;
     if manifest.name != install.name || manifest.release != install.release {
         return Err(Refusal::Names {
             name: manifest.name,
@@ -639,13 +776,13 @@ fn load_plugin(
                 .map(|(_, bytes)| (name.clone(), Arc::<[u8]>::from(*bytes)))
         })
         .collect();
-    let approved = Arc::new(ApprovedPlugin {
+    let verified = VerifiedFiles {
         manifest,
-        hash: install.hash.clone(),
         loaders,
         kinds,
-    });
-    Ok((fingerprint, approved))
+        definitions,
+    };
+    Ok((fingerprint, verified))
 }
 
 /// The events the watch asks for: creations, removals and modifications (renames included).
@@ -680,8 +817,11 @@ impl Wakes {
     }
 }
 
+/// Arms a watch on the config folder whose events go to the [`Wakes`], or None when it can't.
+type ArmFn = fn(&Path, &Wakes) -> Option<Armed>;
+
 /// Arms a non-recursive watch on the config folder, asking only for [`WATCHED`] events.
-fn arm(folder: &Path, events: &Wakes) -> Option<RecommendedWatcher> {
+fn arm(folder: &Path, events: &Wakes) -> Option<Armed> {
     let events = events.clone();
     let mut watcher = RecommendedWatcher::new(
         move |event: notify::Result<notify::Event>| events.notice(&event),
@@ -689,44 +829,47 @@ fn arm(folder: &Path, events: &Wakes) -> Option<RecommendedWatcher> {
     )
     .ok()?;
     watcher.watch(folder, RecursiveMode::NonRecursive).ok()?;
-    Some(watcher)
+    Some(Box::new(watcher))
 }
 
-/// Re-reads on each wake, and on its own deadline every `reread` whatever the wakes, so a
-/// steady stream of events neither starves nor postpones the timed re-read.
-fn watch_loop(inner: Weak<Inner>, reread: Duration) {
+/// Re-reads as [`file_watch::watch_loop`] says, with the timed re-read every `reread`: on each
+/// wake of a watch `arm` arms, when trust.json's identity changed, and on the deadline. `ready`
+/// is told once the first attempt to arm has been made and, when it armed, the file read.
+fn watch_loop(inner: Weak<Inner>, reread: Duration, arm: ArmFn, ready: Option<mpsc::Sender<()>>) {
+    let Some((dir, path)) = inner
+        .upgrade()
+        .map(|inner| (inner.dir.clone(), inner.trust_path()))
+    else {
+        return;
+    };
     let (events_tx, events_rx) = wakes();
-    let mut watcher: Option<RecommendedWatcher> = None;
-    let mut deadline = Instant::now() + reread;
-    loop {
-        if watcher.is_none() {
-            let Some(dir) = inner.upgrade().map(|inner| inner.dir.clone()) else {
-                return;
-            };
-            watcher = arm(&dir, &events_tx);
-            if watcher.is_some() {
-                // Whatever changed before the watch was armed.
-                if let Some(inner) = inner.upgrade() {
-                    inner.reread();
-                }
-            }
-        }
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match events_rx.recv_timeout(wait) {
-            Ok(()) => {}
-            Err(RecvTimeoutError::Timeout) => deadline = Instant::now() + reread,
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
-        inner.reread();
-    }
+    file_watch::watch_loop(
+        inner,
+        &path,
+        reread,
+        &events_rx,
+        || arm(&dir, &events_tx),
+        |inner| inner.reread(&Arc::default()),
+        ready,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoKinds;
+
+    impl ViewCheck for NoKinds {
+        fn check(
+            &self,
+            _: &str,
+            _: Arc<dyn Fn() -> bool + Send + Sync>,
+            _: Arc<AtomicBool>,
+        ) -> Result<Vec<crate::ports::ViewDiagnostic>, crate::ports::ViewCheckError> {
+            panic!("the staging test has no kinds to check")
+        }
+    }
 
     fn approval(hash: &str) -> ManifestApproval {
         ManifestApproval {
@@ -746,7 +889,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(TRUST_FILE);
         fs::write(&path, TrustFile::empty().encode()).unwrap();
-        let trust = FsHostTrust::unwatched(&dir, Arc::new(|_: &str| {}));
+        let trust = FsHostTrust::unwatched_checked(&dir, Arc::new(|_: &str| {}), Arc::new(NoKinds));
         let edited = TrustFile::empty()
             .with_approval(approval(&"b".repeat(64)))
             .encode();

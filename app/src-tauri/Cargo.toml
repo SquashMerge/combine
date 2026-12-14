@@ -25,7 +25,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
 
 [dev-dependencies]
-combined = { path = "../../crates/combined", version = "=0.0.0", features = ["test-support"] }
+combined = { path = "../../crates/combined", version = "=0.1.0", features = ["test-support"] }
 futures = { version = "=0.3.34", default-features = false, features = ["std", "executor"] }
 # The mock runtime, for the terminal commands' argument test. A dev-dependency feature, so the
 # shipped build doesn't have it.

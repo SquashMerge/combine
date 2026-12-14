@@ -196,6 +196,9 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::Kind(kind) => {
                             panel_reply(PanelReply::Kind(kind));
                         }
+                        DaemonMessage::PageRequested(reply) => {
+                            panel_reply(PanelReply::PageRequested(reply));
+                        }
                         DaemonMessage::PanelResultAppend(append) => {
                             registration.notify(|| {
                                 events.session_panels(
@@ -723,6 +726,71 @@ mod tests {
             &events[5].2,
             SessionPanels::Reply(PanelReply::Disconnected)
         ));
+    }
+
+    #[test]
+    fn page_requested_and_its_errors_are_panel_replies() {
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(ScopedEvents(tx)));
+        read_client(&mut rig.daemon);
+        let host = host_id(HOST_A);
+        let page_request = |request| combine_protocol::RequestPage {
+            request,
+            space: "/work".into(),
+            panel: "issues".into(),
+            cursor: "c2".into(),
+        };
+        let first = rig
+            .outbound
+            .send(&host, RequestKind::Panel, |request| {
+                ClientMessage::RequestPage(page_request(request))
+            })
+            .unwrap();
+        assert_eq!(
+            read_client(&mut rig.daemon),
+            ClientMessage::RequestPage(page_request(first))
+        );
+        let answer = combine_protocol::PageRequested {
+            request: first,
+            space: "/work".into(),
+            panel: "issues".into(),
+            outcome: combine_protocol::PageRequestedOutcome::Published { result_id: 9 },
+        };
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::PageRequested(answer.clone()),
+        )
+        .unwrap();
+        let second = rig
+            .outbound
+            .send(&host, RequestKind::Panel, |request| {
+                ClientMessage::RequestPage(page_request(request))
+            })
+            .unwrap();
+        read_client(&mut rig.daemon);
+        write_message(
+            &mut rig.daemon,
+            &error_for(
+                second,
+                ErrorCode::InvalidRequest,
+                "the connection isn't watching that space",
+            ),
+        )
+        .unwrap();
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(&events[0].2, SessionPanels::Reply(PanelReply::PageRequested(reply)) if *reply == answer),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                &events[1].2,
+                SessionPanels::Reply(PanelReply::Error { request, code: ErrorCode::InvalidRequest, .. })
+                    if *request == second
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]

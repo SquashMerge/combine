@@ -1,0 +1,81 @@
+{
+  "name": "diff-list",
+  "description": "One diff per file. The surrounding section, not the diff node, carries the file path.",
+  "view": {
+    "node": "list",
+    "item": {
+      "node": "section",
+      "title": "/path",
+      "children": [{ "node": "diff", "patch": "/patch", "truncated": "/truncated" }]
+    }
+  },
+  "records": [
+    {
+      "path": "<b title=\"file\">src/widget.ts</b>",
+      "status": "Modified",
+      "binary": false,
+      "additions": 1,
+      "deletions": 1,
+      "patch": "@@ -1,5 +1,5 @@ widget\r\n one\r\n two\r\n three\r\n four\r\n-old\r\n+<img src=\"https://example.test/icon\">  ",
+      "truncated": true
+    },
+    {
+      "path": "src/widget.test.ts",
+      "status": "Added",
+      "binary": false,
+      "additions": 1,
+      "deletions": 0,
+      "patch": "@@ -0,0 +1 @@\n+test\n",
+      "truncated": false
+    },
+    {
+      "path": "assets/widget.png",
+      "status": "Modified",
+      "binary": true,
+      "additions": 0,
+      "deletions": 0,
+      "patch": "",
+      "truncated": false
+    }
+  ],
+  "inputs": { "now_ms": 0, "zone": 0 },
+  "expected": {
+    "tree": {
+      "node": "list",
+      "paging": "button",
+      "items": [
+        {
+          "at": "/0",
+          "item": {
+            "node": "section",
+            "title": "<b title=\"file\">src/widget.ts</b>",
+            "collapsible": true,
+            "children": [{
+              "node": "diff",
+              "patch": "@@ -1,5 +1,5 @@ widget\r\n one\r\n two\r\n three\r\n four\r\n-old\r\n+<img src=\"https://example.test/icon\">  ",
+              "truncated": true
+            }]
+          }
+        },
+        {
+          "at": "/1",
+          "item": {
+            "node": "section",
+            "title": "src/widget.test.ts",
+            "collapsible": true,
+            "children": [{ "node": "diff", "patch": "@@ -0,0 +1 @@\n+test\n" }]
+          }
+        },
+        {
+          "at": "/2",
+          "item": {
+            "node": "section",
+            "title": "assets/widget.png",
+            "collapsible": true,
+            "children": [{ "node": "diff", "patch": "" }]
+          }
+        }
+      ]
+    }
+  }
+}

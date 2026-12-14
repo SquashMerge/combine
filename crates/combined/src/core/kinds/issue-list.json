@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "title": "Issues",
+  "record": "combine/issue@1",
+  "selection": {
+    "sets": "selected_issue",
+    "value": "/ref",
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend", "site", "scope", "id"],
+      "properties": {
+        "backend": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[a-z0-9][a-z0-9_.-]*$" },
+        "site": { "type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$" },
+        "scope": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    }
+  },
+  "paging": { "mode": "snapshot", "key": "/ref" },
+  "view": {
+    "node": "table",
+    "paging": "button",
+    "columns": [
+      { "label": "ID", "cell": { "node": "text", "value": "/ref/id" }, "sort": "/ref/id" },
+      { "label": "Title", "cell": { "node": "text", "value": "/title" }, "sort": "/title" },
+      { "label": "State", "cell": { "node": "text", "value": "/state" }, "sort": "/state" },
+      { "label": "Assignees", "cell": { "node": "chips", "value": "/assignees" } },
+      { "label": "Labels", "cell": { "node": "chips", "value": "/labels" } },
+      {
+        "label": "Updated",
+        "cell": { "node": "time", "value": "/updated_at", "format": "datetime" },
+        "sort": "/updated_at"
+      }
+    ],
+    "on": { "click": [{ "type": "select", "value": "/ref" }] },
+    "empty": { "node": "empty", "text": "No issues." }
+  }
+}

@@ -42,6 +42,9 @@ const PROMPT: LayoutTiming = LayoutTiming {
     retry_ms: 3_600_000,
 };
 
+/// A rig whose project is a space with its panels read and served (see
+/// [`PanelRig::wait_panels_served`]). A plugin panel's create can still be told the space is
+/// loading while its lockfile is read again: use [`PanelRig::create_when_loaded`].
 fn loaded_rig() -> PanelRig {
     let rig = PanelRig::with_config(PanelServerConfig {
         layout_timing: PROMPT,
@@ -52,6 +55,7 @@ fn loaded_rig() -> PanelRig {
         wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
+    rig.wait_panels_served();
     rig
 }
 
@@ -412,7 +416,7 @@ fn a_plugin_panel_change_pushes_panels() {
     let mut client = rig.client();
     watch_panels(&mut client, &rig.space, 1);
 
-    let made = rig.create(plugin_create("plug")).unwrap();
+    let made = rig.create_when_loaded(plugin_create("plug")).unwrap();
     let created = next_panels(&client, WAIT).expect("no push for the new panel");
     assert_eq!(listed_ids(&created), ["plug"]);
 
@@ -447,7 +451,7 @@ fn a_plugin_panel_change_pushes_panels() {
 #[test]
 fn a_plugin_panel_appends_no_panel_events() {
     let rig = loaded_rig();
-    rig.create(plugin_create("plug")).unwrap();
+    rig.create_when_loaded(plugin_create("plug")).unwrap();
     rig.store.write_outside(
         &rig.space,
         &json_path("plug"),

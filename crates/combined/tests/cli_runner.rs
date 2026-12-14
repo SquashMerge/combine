@@ -158,6 +158,9 @@ fn shell_metacharacters_reach_the_program_as_literal_words() {
 // The approved program may be a script with no `#!` line: the platform's spawn runs it with
 // /bin/sh, as if it began `#!/bin/sh`. That is the program the user approved, and its argv
 // still reaches it as literal words: no shell ever reads a command line built from them.
+// macOS only: glibc's posix_spawn, which std uses on Linux, has no /bin/sh fallback, so there
+// such a script fails to start (SPEC.md, "Releases and supported platforms").
+#[cfg(target_os = "macos")]
 #[test]
 fn a_script_with_no_interpreter_line_runs_under_sh_with_its_argv_literal() {
     let rig = Rig::new();

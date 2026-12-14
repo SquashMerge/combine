@@ -1,0 +1,141 @@
+#!/usr/bin/env node
+'use strict';
+
+const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+const root = path.join(__dirname, '..');
+const sourceDir = 'app/web/src/renderers/view';
+const sources = ['binder.ts', 'schema.ts', 'validate.ts'];
+const lockPath = 'app/web/package-lock.json';
+const toolPath = 'tools/build-binder';
+const artifact = 'crates/combined/src/adapters/loader/vendor/binder.js';
+const typescriptVersion = '7.0.2';
+const rolldownVersion = '1.4.0';
+const entry = [
+  "export { bindView } from './binder';",
+  "export { validateView, validateBoundInputs } from './validate';",
+  '',
+].join('\n');
+const install = 'Run npm --prefix app/web ci --ignore-scripts to install the locked tools.';
+
+function lockedTool(lock, name, version) {
+  const directory = path.join(root, 'app/web/node_modules', name);
+  const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
+  if (lock.packages?.[`node_modules/${name}`]?.version !== version ||
+      manifest.name !== name || manifest.version !== version) {
+    throw new Error(`expected ${name} ${version} in both the lockfile and app/web/node_modules`);
+  }
+  return { directory, manifest };
+}
+
+async function loadTools(lockBytes) {
+  try {
+    const lock = JSON.parse(lockBytes);
+    const ts = lockedTool(lock, 'typescript', typescriptVersion);
+    const tsc = path.join(ts.directory, ts.manifest.bin.tsc);
+    const version = spawnSync(process.execPath, [tsc, '--version'], { encoding: 'utf8' });
+    if (version.status !== 0 || version.stdout.trim() !== `Version ${typescriptVersion}`) {
+      throw new Error(`expected a working TypeScript ${typescriptVersion} compiler`);
+    }
+    const { directory } = lockedTool(lock, 'rolldown', rolldownVersion);
+    const { VERSION, rolldown } = await import(pathToFileURL(require.resolve(directory)).href);
+    if (VERSION !== rolldownVersion || typeof rolldown !== 'function') {
+      throw new Error(`expected a working Rolldown ${rolldownVersion} bundler`);
+    }
+    return { tsc, rolldown };
+  } catch (error) {
+    throw new Error(`Cannot load the locked binder tools: ${error.message}\n${install}`);
+  }
+}
+
+async function buildBody({ tsc, rolldown }, scratch, inputs) {
+  const files = [...sources, 'entry.ts'];
+  for (const name of sources) {
+    fs.writeFileSync(path.join(scratch, name), inputs.get(`${sourceDir}/${name}`));
+  }
+  fs.writeFileSync(path.join(scratch, 'entry.ts'), entry);
+  const compile = spawnSync(process.execPath, [
+    tsc, '--target', 'es2020', '--module', 'es2020', '--moduleResolution', 'bundler',
+    '--lib', 'es2020', '--typeRoots', './types', '--noResolve', '--strict',
+    '--newLine', 'lf', '--outDir', 'js', ...files,
+  ], { cwd: scratch, encoding: 'utf8' });
+  if (compile.status !== 0) {
+    const detail = compile.error?.message ?? `${compile.stdout}${compile.stderr}`.trim();
+    throw new Error(`TypeScript failed to compile the binder:\n${detail}\n${install}`);
+  }
+
+  const bundle = await rolldown({
+    cwd: scratch,
+    input: 'js/entry.js',
+    platform: 'neutral',
+    transform: { target: 'es2020' },
+    onwarn(warning) { throw new Error(warning.message); },
+  });
+  try {
+    const { output } = await bundle.generate({
+      format: 'iife', name: 'CombineBinder', sourcemap: false, comments: false,
+    });
+    const [chunk] = output;
+    const allowed = new Set(files.map((name) => path.join(scratch, 'js', name.replace(/\.ts$/, '.js'))));
+    if (output.length !== 1 || chunk.type !== 'chunk' || !chunk.isEntry ||
+        !chunk.fileName.endsWith('.js') || chunk.imports.length || chunk.dynamicImports.length ||
+        chunk.map !== null || chunk.moduleIds.some((name) => !allowed.has(name)) ||
+        chunk.exports.slice().sort().join(',') !== 'bindView,validateBoundInputs,validateView') {
+      throw new Error('Expected one self-contained JS chunk with only the binder checker exports.');
+    }
+    if (chunk.code.includes('\r') || !chunk.code.endsWith('\n')) {
+      throw new Error('Expected LF-terminated JavaScript.');
+    }
+    return Buffer.from(chunk.code);
+  } finally {
+    await bundle.close();
+  }
+}
+
+async function main(args) {
+  const check = args.length === 1 && args[0] === '--check';
+  if (args.length && !check) throw new Error('Usage: tools/build-binder [--check]');
+
+  const paths = [...sources.map((name) => `${sourceDir}/${name}`), toolPath, lockPath];
+  const inputs = new Map(paths.map((name) => [name, fs.readFileSync(path.join(root, name))]));
+  const tools = await loadTools(inputs.get(lockPath));
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'combine-binder-')));
+  let body;
+  try {
+    body = await buildBody(tools, scratch, inputs);
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+
+  const header = ['/* Generated by tools/build-binder. Do not edit.'];
+  for (const [name, bytes] of [...inputs, ['body', body]]) {
+    header.push(` * sha256 ${createHash('sha256').update(bytes).digest('hex')} ${name}`);
+  }
+  header.push(' */', '');
+  const generated = Buffer.concat([Buffer.from(header.join('\n')), body]);
+  const destination = path.join(root, artifact);
+  if (check) {
+    let current;
+    try {
+      current = fs.readFileSync(destination);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    if (!current || !generated.equals(current)) {
+      const problem = current ? 'stale' : 'missing';
+      throw new Error(`${artifact} is ${problem}. Regenerate it with ./tools/build-binder.`);
+    }
+  } else {
+    fs.writeFileSync(destination, generated);
+  }
+}
+
+main(process.argv.slice(2)).catch((error) => {
+  console.error(`build-binder: ${error.message}`);
+  process.exitCode = 1;
+});

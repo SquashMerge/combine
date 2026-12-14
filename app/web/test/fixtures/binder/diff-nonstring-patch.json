@@ -1,0 +1,23 @@
+{
+  "name": "diff-nonstring-patch",
+  "description": "Report the first patch error at its resolved record pointer before binding tooltip or actions.",
+  "view": {
+    "node": "list",
+    "item": {
+      "node": "diff",
+      "patch": "/file/patch~1text",
+      "truncated": "/truncated",
+      "tooltip": "/tip",
+      "on": { "click": [{ "type": "copy", "value": "/copy" }] }
+    }
+  },
+  "records": [
+    { "file": { "patch/text": "+first" } },
+    { "file": { "patch/text": 17 }, "truncated": true, "tip": {}, "copy": [] },
+    { "file": { "patch/text": false } }
+  ],
+  "inputs": { "now_ms": 0, "zone": 0 },
+  "expected": {
+    "errors": [{ "at": "result", "pointer": "/1/file/patch~1text", "message": "must be a string or null" }]
+  }
+}

@@ -106,6 +106,25 @@ class GuardTest(unittest.TestCase):
             ("js-engine-only-in-daemon", "app/src-tauri/Cargo.toml"),
         )
 
+    def test_mcp_client_declaration_and_use_are_confined(self):
+        deps = '[dependencies]\nrmcp = "3.13.0"\nhttp_client = { package = "reqwest", version = "0.13.5" }\n'
+        self.assertFlags(
+            {
+                "crates/combine/Cargo.toml": package("combine", '[dependencies]\nrmcp = "3.13.0"\n'),
+                "app/src-tauri/Cargo.toml": package(
+                    "combine-app", '[dependencies]\nhttp_client = { package = "reqwest", version = "0.13.5" }\n'
+                ),
+                "crates/combined/Cargo.toml": package("combined", deps),
+                "crates/combined/src/wiring/sources.rs": "use rmcp::Peer;\n",
+                "crates/combined/src/adapters/loader/engine.rs": "use http_client::Client;\n",
+                "crates/combined/src/adapters/sources/mcp_http.rs": "use http_client::Client;\nuse rmcp::Peer;\n",
+            },
+            ("mcp-client-only-in-daemon", "crates/combine/Cargo.toml"),
+            ("mcp-client-only-in-daemon", "app/src-tauri/Cargo.toml"),
+            ("mcp-client-only-in-sources", "crates/combined/src/wiring/sources.rs"),
+            ("mcp-client-only-in-sources", "crates/combined/src/adapters/loader/engine.rs"),
+        )
+
     def test_path_dependency_on_spike(self):
         self.assertFlags(
             {"crates/combined/Cargo.toml": package("combined", '[dependencies]\nm0 = { path = "../../spike/m0" }\n')},

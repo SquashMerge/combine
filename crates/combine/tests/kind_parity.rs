@@ -445,7 +445,19 @@ fn both_hash_the_same_kind_alike_whatever_its_member_order() {
 #[test]
 fn both_parse_the_built_in_kind_files_alike() {
     let files = daemon::BUILT_IN_KINDS;
-    assert_eq!(files.len(), 2);
+    let dir = format!("{}/../combined/src/core/kinds", env!("CARGO_MANIFEST_DIR"));
+    let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+        .expect("the built-in kinds folder")
+        .map(|entry| entry.expect("a folder entry").file_name())
+        .filter_map(|file| file.to_str()?.strip_suffix(".json").map(str::to_owned))
+        .collect();
+    on_disk.sort();
+    let mut compiled: Vec<String> = files.iter().map(|(name, _)| (*name).to_owned()).collect();
+    compiled.sort();
+    assert_eq!(
+        compiled, on_disk,
+        "every kind file is compiled in, and no other"
+    );
     for (name, text) in files {
         let outcome = alike(name, text.as_bytes());
         assert!(outcome.is_ok(), "{name}: {outcome:?}");
@@ -465,6 +477,13 @@ fn the_cli_record_types_are_the_daemons() {
         .map(|record_type| record_type.name())
         .collect();
     assert_eq!(cli::RECORD_TYPES.to_vec(), daemon_names);
+    for name in [
+        "combine/issue_detail@1",
+        "combine/pull_request_detail@1",
+        "combine/diff@1",
+    ] {
+        alike(name, &bytes(&with("record", json!(name)))).expect("a registry kind");
+    }
 }
 
 #[test]

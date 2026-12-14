@@ -65,6 +65,12 @@ crates = ["rquickjs", "deno_core"]
 packages = ["combined"]
 reason = "Loaders run in the daemon's loader adapter only."
 
+[[crate_scope]]
+id = "mcp-client-only-in-daemon"
+crates = ["rmcp", "reqwest"]
+packages = ["combined"]
+reason = "The outbound MCP client belongs to the daemon's sources adapter."
+
 # --- Rust paths and identifiers in production source.
 # A path rule matches `use` trees (braces expanded, aliases included) and qualified paths
 # in code, after test-gated items are removed. Dependency renames map back to the real
@@ -90,6 +96,13 @@ in = ["**"]
 except = ["crates/combined/src/adapters/loader.rs", "crates/combined/src/adapters/loader/**"]
 forbid = ["rquickjs", "deno_core"]
 reason = "Only the loader adapter may use a JS engine."
+
+[[rust_path]]
+id = "mcp-client-only-in-sources"
+in = ["**"]
+except = ["crates/combined/src/adapters/sources/**"]
+forbid = ["rmcp", "reqwest"]
+reason = "Only the sources adapter may use the outbound MCP client dependencies."
 
 # Listeners and PTYs. A conservative list of prohibited spellings, not proof that none
 # exists: other ways to open a socket or a PTY need review (SPEC.md, architecture table).
@@ -132,6 +145,16 @@ id = "frontend-is-typescript"
 in = ["app/web/src/**"]
 forbid_extensions = [".js", ".jsx", ".mjs", ".cjs"]
 reason = "Frontend sources are TypeScript, so trellis's TypeScript selectors see every import."
+
+[[source_language]]
+id = "daemon-js-is-vendored"
+in = ["crates/combined/src/**"]
+except = [
+  "crates/combined/src/adapters/loader/vendor/pele-1.13.0.global.js",
+  "crates/combined/src/adapters/loader/vendor/binder.js",
+]
+forbid_extensions = [".js", ".jsx", ".mjs", ".cjs"]
+reason = "Only the loader adapter's exact Pele and binder bundles are daemon JavaScript sources."
 
 # --- Production code never reaches spike, test or test-support paths, or the first-party
 # plugins, in any app. Checks Cargo path dependencies, Rust `#[path]` and `include!`-family

@@ -29,7 +29,9 @@ use super::plugins::{
     is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability, LockInput,
     PluginFacts, Resolved,
 };
-use super::records::{Descriptor, RunDescriptor, Schema, TABLE_RECORDS_MAX};
+use super::records::{
+    paging_of, Descriptor, PagingMode, ResultPage, RunDescriptor, Schema, TABLE_RECORDS_MAX,
+};
 use super::scheduler_cache::{
     DependentCache, DependentCacheLimits, RetainedOutcome, RetainedResult,
 };
@@ -50,10 +52,15 @@ use crate::model::{
     SpaceSettings,
 };
 use crate::ports::{
-    HostTrustSnapshot, LoadedPlugin, RecordSchema, StoreError, StoredFile, StreamRequest,
-    ENGINE_CONCURRENCY,
+    HostTrustSnapshot, LoadedPlugin, McpAccess, PageContext, RecordSchema, StoreError, StoredFile,
+    StreamRequest, ENGINE_CONCURRENCY,
 };
 use combine_protocol::{KindDefinition, PanelKind, PanelState};
+
+mod paging;
+
+pub use paging::{KeptPage, PageRefusal, PageRunState, PAGES_MAX};
+use paging::{PendingPage, TargetPages};
 
 /// How many loader runs SPEC.md lets a host run at once.
 pub const SPEC_HOST_RUNS: usize = 8;
@@ -151,7 +158,12 @@ pub struct RunOrder {
     pub params: String,
     /// The CLI labels the plugin declares.
     pub allowed_cli: Vec<String>,
+    /// The selected plugin's exact declaration, sealed with this run's approval.
+    pub mcp_access: McpAccess,
     pub descriptor: RunDescriptor,
+    /// `ctx.page`: `None` for a panel without paging, the first page with a `null` cursor, or a
+    /// later page's cursor.
+    pub page: Option<PageContext>,
     /// The accepted fill at dispatch, not the one the panel may resolve later.
     pub kind: Option<Arc<Kind>>,
     /// The event that started the run, with the envelope captured when it was admitted; `None`
@@ -206,6 +218,7 @@ pub struct ValidatedScheduledCompletion {
     seal: ScheduledValidation,
     result: ScheduledResult,
     refreshed: Option<ValidatedRefresh>,
+    page: Option<ResultPage>,
 }
 
 pub(in crate::core) struct ValidatedRefresh {
@@ -232,7 +245,15 @@ impl ScheduledValidation {
             seal: self.clone(),
             result,
             refreshed,
+            page: None,
         }
+    }
+}
+
+impl ValidatedScheduledCompletion {
+    pub(in crate::core) fn with_page(mut self, page: Option<ResultPage>) -> Self {
+        self.page = page;
+        self
     }
 }
 
@@ -593,6 +614,8 @@ pub struct AnnouncedResult {
     pub stale: bool,
     pub target_generation: Option<u64>,
     pub fresh_publication: bool,
+    /// The IDs of the target's kept later pages, oldest first. Evicted pages stay listed.
+    pub later_pages: Vec<u64>,
 }
 
 /// What a plugin panel's `panels` entry says of the panel, as the scheduler computes it. It shows
@@ -675,8 +698,10 @@ const MANIFEST_INPUTS_READING: &str =
 
 type Key = (SpaceId, String);
 
+/// Whose target a run or a read means: the one shared by every viewer, one connection's, or the
+/// explicit slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Audience {
+pub enum Audience {
     Shared,
     Client(ConnectionId),
     Explicit,
@@ -727,6 +752,8 @@ struct SelectionScheduling {
     connected: BTreeSet<ConnectionId>,
     newest_connection: Option<ConnectionId>,
     cache: DependentCache<LastGood>,
+    /// The later pages of every target.
+    pages: DependentCache<LastGood>,
     next_generation: u64,
 }
 
@@ -768,6 +795,15 @@ impl SpaceSched {
     fn inputs_current(&self) -> bool {
         !self.settings.in_flight && !self.lock.in_flight
     }
+
+    /// Whether what the space's dependent panels show is passing: a selection turn hasn't
+    /// been released yet, or a known change to its files is being read.
+    fn selection_turning(&self) -> bool {
+        matches!(
+            self.selection,
+            SelectionReadiness::Dirty | SelectionReadiness::Accepted(_)
+        ) || !self.inputs_current()
+    }
 }
 
 /// What a create promised: the panel's revision, the plugin it resolved and who made it.
@@ -784,6 +820,7 @@ enum LaunchKind {
     Loader {
         loader: Arc<str>,
         allowed_cli: Vec<String>,
+        mcp_access: McpAccess,
         params_json: String,
     },
     /// The built-in Events panel: reads the ring for `patterns` and keeps the last `keep`.
@@ -820,6 +857,9 @@ struct Evaluation {
     /// Current resolved parameters for rechecking a missing-kind fallback. Present only if
     /// everything we could resolve still matches the last approved dependent manifest.
     fallback_params: Option<Vec<ResolvedParam>>,
+    /// Resolved parameters of a missing external fill's retained result, if its other
+    /// execution inputs still match. Authorization is checked against current trust.
+    shared_fallback_params: Option<Vec<ResolvedParam>>,
     unapproved: Vec<String>,
     problem: Option<Problem>,
     launch: Option<Launch>,
@@ -853,6 +893,7 @@ impl Evaluation {
             fill: None,
             approved: None,
             fallback_params: None,
+            shared_fallback_params: None,
             unapproved: Vec::new(),
             problem: None,
             launch: None,
@@ -872,6 +913,7 @@ impl Evaluation {
             fill: None,
             approved: None,
             fallback_params: None,
+            shared_fallback_params: None,
             unapproved: Vec::new(),
             problem: Some(problem),
             launch: None,
@@ -879,12 +921,12 @@ impl Evaluation {
     }
 }
 
-struct PriorDependentManifest {
+struct PriorManifest {
     manifest: ExecutionManifest,
     hash: String,
 }
 
-impl PriorDependentManifest {
+impl PriorManifest {
     /// Reconstruct the manifest using current facts wherever they can be resolved. Unavailable
     /// kinds are the only facts carried over, and this check never makes the loader runnable.
     fn fallback_params(
@@ -939,12 +981,14 @@ struct PanelSched {
     /// Once K2 identifies a reader, only an agreeing S1 turn can make it shared again.
     dependent: bool,
     /// The last approved manifest, also across a temporary kind resolution failure.
-    approved_manifest: Option<PriorDependentManifest>,
+    approved_manifest: Option<PriorManifest>,
     selection_priority: Priority,
     explicit_incarnation: Option<SelectionIncarnation>,
     clients: BTreeMap<ConnectionId, TargetState>,
     explicit: Option<TargetState>,
     last_good: Option<LastGood>,
+    /// Approval inputs for the retained shared result, not the latest evaluation.
+    last_good_manifest: Option<PriorManifest>,
     prev_runnable_input: Option<String>,
     /// Admission of matching events: the last event run's start and the drops since.
     gate: EventGate,
@@ -981,9 +1025,33 @@ struct TargetState {
     /// The draw predates a selection change or was attached from the cache.
     drawn_selection_stale: bool,
     fresh_result: Option<u64>,
+    pages: TargetPages,
 }
 
 impl TargetState {
+    /// The IDs of the later pages the target keeps under its current input, oldest first.
+    fn later_page_ids(&self) -> Vec<u64> {
+        self.pages
+            .kept(self.effective_input.as_ref())
+            .iter()
+            .map(|entry| entry.result_id)
+            .collect()
+    }
+
+    fn live_page(&self) -> Option<&PendingPage> {
+        self.pages
+            .live(self.generation, self.effective_input.as_ref())
+    }
+
+    /// The generation and input a run must carry to count: a live page run's own, else the
+    /// target's.
+    fn run_fence(&self) -> (u64, Option<&Arc<str>>) {
+        match self.live_page() {
+            Some(page) => (page.generation, Some(&page.input)),
+            None => (self.generation, self.effective_input.as_ref()),
+        }
+    }
+
     fn waiting(&self) -> Option<Priority> {
         self.queued.or(self.deferred)
     }
@@ -1062,6 +1130,7 @@ fn effective_input(
     eval: &Evaluation,
     revision: u64,
     selection: Option<&SelectionContext>,
+    page: Option<&str>,
 ) -> Option<Arc<str>> {
     let manifest = eval.manifest.as_ref()?;
     let kind = eval.fill.as_ref().map(|kind| kind.kind_hash());
@@ -1071,7 +1140,7 @@ fn effective_input(
         ("manifest".to_owned(), json!(eval.hash)),
         ("kind".to_owned(), json!(kind)),
         ("params".to_owned(), json!(manifest.params)),
-        ("page".to_owned(), Value::Null),
+        ("page".to_owned(), json!(page)),
     ]);
     Some(Arc::from(canonical_json(&Value::Object(input))))
 }
@@ -1173,6 +1242,8 @@ struct RunSlot {
     revision: u64,
     incarnation: Option<SelectionIncarnation>,
     effective_input: Option<Arc<str>>,
+    /// The cursor of a later page's run.
+    page: Option<Arc<str>>,
     reply: Option<(Millis, TerminalReply)>,
 }
 
@@ -1242,6 +1313,16 @@ pub struct Scheduler {
     announced: BTreeMap<SpaceId, BTreeMap<String, PanelAnnouncement>>,
     /// The spaces whose announcements changed since `take_wire_changes`.
     wire_changed: BTreeSet<SpaceId>,
+    /// What the last `panels` sent to each connection offered of its space's dependent panels
+    /// (see [`Scheduler::note_offered`]).
+    client_announced: BTreeMap<ConnectionId, (SpaceId, BTreeMap<String, PanelAnnouncement>)>,
+    /// The spaces where what the dependent panels show a selection client may have changed
+    /// since it was last compared: a selection turn was released or closed, or a client target
+    /// changed. `take_wire_changes` compares them.
+    client_checks: BTreeSet<SpaceId>,
+    /// The spaces where a page run ended, or a pending page was dropped, since the last call to
+    /// [`Scheduler::take_page_ends`].
+    page_ends: BTreeSet<SpaceId>,
     /// The spaces whose plugin listing may have changed since `take_listing_changes`.
     listing_changed: BTreeSet<SpaceId>,
     /// The spaces nothing uses now: no terminal is listed in them, no client watches them, no
@@ -1301,6 +1382,10 @@ fn evaluate(
     let policy = Some(resolved.panel_type.refresh.clone());
     let settings = settings_input(&sp.settings);
     let (fill, reads) = resolved.panel_kinds(&space.0, &trust.plugins, &lock, kinds);
+    let view = TrustView {
+        file: &trust.file,
+        overlay,
+    };
     let panel_kinds = match reads {
         Ok(reads) => PanelKinds {
             filled: fill.clone(),
@@ -1310,8 +1395,21 @@ fn evaluate(
             let fallback_params = entry.approved_manifest.as_ref().and_then(|prior| {
                 prior.fallback_params(file, &resolved, settings, &trust.plugins, &lock, kinds)
             });
+            let external_fill_missing = fill.is_none()
+                && resolved.panel_type.kind.as_ref().is_some_and(|reference| {
+                    reference.plugin != resolved.plugin.manifest.name
+                        || reference.major != resolved.plugin.manifest.release.major
+                });
+            let shared_fallback_params = entry
+                .last_good_manifest
+                .as_ref()
+                .filter(|_| external_fill_missing)
+                .and_then(|prior| {
+                    prior.fallback_params(file, &resolved, settings, &trust.plugins, &lock, kinds)
+                });
             let mut stopped = Evaluation::stopped(resolved.facts, policy, problem);
             stopped.fallback_params = fallback_params;
+            stopped.shared_fallback_params = shared_fallback_params;
             stopped.fill = fill;
             return stopped;
         }
@@ -1385,10 +1483,6 @@ fn evaluate(
             ManifestRead::Default { key } | ManifestRead::Reference { key, .. } => key.clone(),
         })
         .collect();
-    let view = TrustView {
-        file: &trust.file,
-        overlay,
-    };
     let approved = approval_of(&view, &execution, &hash, panel, &resolution.params);
     let problem = approved.is_none().then(|| Problem::untrusted(&hash));
     Evaluation {
@@ -1404,12 +1498,14 @@ fn evaluate(
         fill,
         approved,
         fallback_params: None,
+        shared_fallback_params: None,
         problem,
         launch: Some(Launch {
             descriptor,
             kind: LaunchKind::Loader {
                 loader: Arc::clone(loader),
                 allowed_cli: manifest.capabilities.clone(),
+                mcp_access: McpAccess::Declared(manifest.mcp_capabilities.clone().into()),
                 params_json: resolution.json,
             },
             triggers,
@@ -1427,6 +1523,25 @@ fn approval_of(
 ) -> Option<Origin> {
     view.approval(hash)
         .or_else(|| view.value_derived_approval(manifest, panel, params))
+}
+
+fn shared_kind_fallback_approved(
+    view: &TrustView<'_>,
+    panel: &PanelSched,
+    id: &str,
+    eval: &Evaluation,
+) -> bool {
+    let Some(((prior, good), params)) = panel
+        .last_good_manifest
+        .as_ref()
+        .zip(panel.last_good.as_ref())
+        .zip(eval.shared_fallback_params.as_ref())
+    else {
+        return false;
+    };
+    is_kind_missing(eval)
+        && good.manifest_hash == prior.hash
+        && approval_of(view, &prior.manifest, &prior.hash, id, params).is_some()
 }
 
 /// The built-in Events panel: runnable as soon as its params are valid, with no plugin, no
@@ -1493,6 +1608,7 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
         fill: None,
         approved: None,
         fallback_params: None,
+        shared_fallback_params: None,
         unapproved: Vec::new(),
         problem: None,
         launch: Some(Launch {
@@ -1570,6 +1686,9 @@ impl Scheduler {
             projections: BTreeSet::new(),
             announced: BTreeMap::new(),
             wire_changed: BTreeSet::new(),
+            client_announced: BTreeMap::new(),
+            client_checks: BTreeSet::new(),
+            page_ends: BTreeSet::new(),
             listing_changed: BTreeSet::new(),
             inactive: BTreeSet::new(),
             selection: SelectionScheduling {
@@ -1578,6 +1697,7 @@ impl Scheduler {
                 connected: BTreeSet::new(),
                 newest_connection: None,
                 cache: DependentCache::new(client_cache_limits),
+                pages: DependentCache::new(client_cache_limits),
                 next_generation: 1,
             },
         }
@@ -1634,6 +1754,7 @@ impl Scheduler {
     }
 
     pub(super) fn disconnect_selection(&mut self, id: ConnectionId) {
+        self.client_announced.remove(&id);
         self.selection.pending.remove(&id);
         if !self.selection.connected.remove(&id) {
             return;
@@ -1684,6 +1805,7 @@ impl Scheduler {
         if let Some(sp) = self.spaces.get_mut(space) {
             sp.selection = SelectionReadiness::Closed;
         }
+        self.client_checks.insert(space.clone());
         for panel in self.keys_of(space) {
             self.remove_dependent_targets(&panel);
         }
@@ -1797,13 +1919,14 @@ impl Scheduler {
         let Some(target) = panel.target(slot.key.audience) else {
             return false;
         };
+        let (generation, input) = target.run_fence();
         target.running == Some(ticket)
-            && target.generation == slot.generation
+            && generation == slot.generation
             && (panel.revision == slot.revision
                 && panel.eval.as_ref().and_then(|eval| eval.hash.as_deref())
                     == Some(&slot.manifest_hash)
                 && target.incarnation == slot.incarnation
-                && target.effective_input == slot.effective_input)
+                && input == slot.effective_input.as_ref())
     }
 
     fn panel(&self, key: &Key) -> Option<&PanelSched> {
@@ -1846,15 +1969,21 @@ impl Scheduler {
 
     fn fence_target(&mut self, key: &TargetKey) {
         self.unqueue(key);
+        let mut ended = false;
         if let Some(target) = self.target_mut(key) {
             target.running = None;
             target.fresh_result = None;
             target.due = None;
             target.trigger = None;
+            ended = target.pages.cancel_pending();
+        }
+        if ended {
+            self.page_ends.insert(key.panel.0.clone());
         }
     }
 
     fn remove_target(&mut self, key: &TargetKey) {
+        self.drop_pages(key);
         self.fence_target(key);
         if let Some(panel) = self.panel_mut(&key.panel) {
             match key.audience {
@@ -1883,6 +2012,7 @@ impl Scheduler {
     fn purge_dependent(&mut self, key: &Key) {
         let ids = self.selection.cache.purge_panel(&key.0, &key.1);
         self.withdraw_draws(&ids);
+        self.selection.pages.purge_panel(&key.0, &key.1);
     }
 
     fn withdraw_draws(&mut self, ids: &[u64]) {
@@ -2072,13 +2202,6 @@ impl Scheduler {
             self.spaces.get_mut(space)?.selection = SelectionReadiness::Accepted(None);
         }
         self.withdraw_stale();
-        if self
-            .spaces
-            .get(space)
-            .is_some_and(|sp| sp.panels.values().any(|panel| panel.dependent))
-        {
-            self.wire_changed.insert(space.clone());
-        }
         Some((AcceptedSelectionTurn { token }, reports))
     }
 
@@ -2147,6 +2270,7 @@ impl Scheduler {
             }
             None => SelectionReadiness::NotLoaded,
         };
+        self.client_checks.insert(token.space.clone());
         true
     }
 
@@ -2208,23 +2332,22 @@ impl Scheduler {
                 });
             let fallback = matches_revision && fallback_approved;
             let defined = current.then_some(member.incarnation);
-            let keep_explicit =
-                panel.explicit.as_ref().is_some_and(|target| {
-                    let context = target.selection.as_ref().and_then(|context| {
-                        projection.bindings.validate(
-                            &member.follows,
-                            context.state.clone(),
-                            context.last.clone(),
-                        )
-                    });
-                    defined.is_some()
-                        && target.incarnation == defined
-                        && context.as_ref().is_some_and(|context| {
-                            panel.eval.as_ref().and_then(|eval| {
-                                effective_input(eval, member.revision, Some(context))
-                            }) == target.effective_input
-                        })
+            let keep_explicit = panel.explicit.as_ref().is_some_and(|target| {
+                let context = target.selection.as_ref().and_then(|context| {
+                    projection.bindings.validate(
+                        &member.follows,
+                        context.state.clone(),
+                        context.last.clone(),
+                    )
                 });
+                defined.is_some()
+                    && target.incarnation == defined
+                    && context.as_ref().is_some_and(|context| {
+                        panel.eval.as_ref().and_then(|eval| {
+                            effective_input(eval, member.revision, Some(context), None)
+                        }) == target.effective_input
+                    })
+            });
             if !keep_explicit {
                 self.remove_target(&TargetKey {
                     panel: key.clone(),
@@ -2330,7 +2453,7 @@ impl Scheduler {
             entry
                 .eval
                 .as_ref()
-                .and_then(|eval| effective_input(eval, entry.revision, Some(context)))
+                .and_then(|eval| effective_input(eval, entry.revision, Some(context), None))
         } else {
             None
         };
@@ -2368,6 +2491,7 @@ impl Scheduler {
                 self.clear_client_target(&key);
             } else {
                 self.fence_target(&key);
+                self.drop_pages(&key);
             }
             return;
         }
@@ -2379,6 +2503,7 @@ impl Scheduler {
             } else {
                 entry.selection_priority
             };
+            self.drop_pages(&key);
             if !self.admit(&key, priority, Cause::Request) {
                 if let Some(target) = self.target_mut(&key) {
                     // No refresh attempt can mark the previous draw stale.
@@ -2389,6 +2514,7 @@ impl Scheduler {
     }
 
     fn clear_client_target(&mut self, key: &TargetKey) {
+        self.drop_pages(key);
         self.fence_target(key);
         let generation = self
             .target(key)
@@ -2566,7 +2692,7 @@ impl Scheduler {
         let context = bindings
             .validate(&eval.reads, state, last)
             .ok_or(SelectionReadRefusal::InvalidInput)?;
-        let input = effective_input(eval, panel.revision, Some(&context))
+        let input = effective_input(eval, panel.revision, Some(&context), None)
             .ok_or(SelectionReadRefusal::NotReady)?;
         Ok((incarnation, context, input))
     }
@@ -2803,13 +2929,37 @@ impl Scheduler {
         if entry.explicit.as_ref().is_some_and(|target| !target.idle()) {
             return Err(SelectionRefreshRefusal::Busy);
         }
+        // The same input in the same incarnation keeps the slot's later pages until the new
+        // first page publishes (`discard_pages`); one that fails keeps them. Any other input
+        // discards them now.
+        let (same, mut pages) = entry
+            .explicit
+            .take()
+            .map(|target| {
+                let same = target.incarnation == Some(incarnation)
+                    && target.effective_input.as_ref() == Some(&input);
+                (same, target.pages)
+            })
+            .unwrap_or_default();
+        let pending = pages.has_pending();
+        let dropped = if same {
+            pages.cancel_pending();
+            Vec::new()
+        } else {
+            pages.clear()
+        };
         entry.explicit = Some(TargetState {
             eligible: true,
             incarnation: Some(incarnation),
             selection: Some(context),
             effective_input: Some(input),
+            pages,
             ..TargetState::default()
         });
+        self.selection.pages.remove(space, panel, &dropped);
+        if pending {
+            self.page_ends.insert(space.clone());
+        }
         self.request_target(
             TargetKey {
                 panel: key,
@@ -3015,6 +3165,7 @@ impl Scheduler {
                                 clients: BTreeMap::new(),
                                 explicit: None,
                                 last_good: None,
+                                last_good_manifest: None,
                                 prev_runnable_input: None,
                                 gate: EventGate::default(),
                                 projection: ProjectionState::default(),
@@ -3328,7 +3479,8 @@ impl Scheduler {
                         {
                             continue;
                         }
-                        let pending = !panel.shared.idle() || panel.projection.busy();
+                        let pending = (!panel.shared.idle() && panel.shared.live_page().is_none())
+                            || panel.projection.busy();
                         if panel.gate.offer(event.provenance, pending, now) == GateDecision::Admit {
                             panel.shared.trigger = Some(TriggerEvent::of(cursor.epoch, event));
                             admitted.push(id.clone());
@@ -3440,7 +3592,7 @@ impl Scheduler {
                         } else {
                             LastGoodMark::Current
                         };
-                        announced.result = Some(announced_good(
+                        let mut result = announced_good(
                             &good.value,
                             mark,
                             Some(status.generation),
@@ -3449,7 +3601,10 @@ impl Scheduler {
                                     && target.fresh_result == Some(good.result_id)
                                     && good.value.generation == target.generation
                             }),
-                        ));
+                        );
+                        result.later_pages =
+                            target.map(TargetState::later_page_ids).unwrap_or_default();
+                        announced.result = Some(result);
                     }
                 }
                 _ => {}
@@ -3512,9 +3667,21 @@ impl Scheduler {
             .map(|(_, definition)| definition)
     }
 
-    /// The spaces whose announcements changed since the last call.
+    /// The spaces whose announcements changed since the last call: what the space announces,
+    /// or what its dependent panels show a selection client (see [`Scheduler::note_clients`]).
     pub fn take_wire_changes(&mut self) -> Vec<SpaceId> {
+        let mut spaces = std::mem::take(&mut self.client_checks);
+        spaces.extend(self.wire_changed.iter().cloned());
+        for space in &spaces {
+            self.note_clients(space);
+        }
         std::mem::take(&mut self.wire_changed).into_iter().collect()
+    }
+
+    /// The spaces where a page run ended with any outcome, or where a pending page was dropped
+    /// before it ran, since the last call. A page ask in one of them may have its answer.
+    pub fn take_page_ends(&mut self) -> Vec<SpaceId> {
+        std::mem::take(&mut self.page_ends).into_iter().collect()
     }
 
     /// The panel's last good result, if it is the one with `result_id`.
@@ -3637,6 +3804,70 @@ impl Scheduler {
         self.wire_changed.insert(space.clone());
     }
 
+    /// The `panels` just sent to `connection` for `space` carried `announcements`: what its
+    /// dependent panels show there is compared with them until the next one.
+    pub fn note_offered(
+        &mut self,
+        connection: ConnectionId,
+        space: &SpaceId,
+        announcements: &BTreeMap<String, PanelAnnouncement>,
+    ) {
+        let offered = self.dependent_only(space, announcements.clone());
+        self.client_announced
+            .insert(connection, (space.clone(), offered));
+    }
+
+    /// The connection watches no space now, or is about to be answered for another one.
+    pub fn forget_offered(&mut self, connection: ConnectionId) {
+        self.client_announced.remove(&connection);
+    }
+
+    fn dependent_only(
+        &self,
+        space: &SpaceId,
+        mut announcements: BTreeMap<String, PanelAnnouncement>,
+    ) -> BTreeMap<String, PanelAnnouncement> {
+        let panels = self.spaces.get(space).map(|sp| &sp.panels);
+        announcements.retain(|id, _| {
+            panels
+                .and_then(|panels| panels.get(id))
+                .is_some_and(|panel| panel.dependent)
+        });
+        announcements
+    }
+
+    /// Compares what the space's dependent panels show each connection with what its last
+    /// `panels` offered; the space is marked changed when any differs. A space already marked
+    /// is offered anew by that push. During a selection turn nothing is compared: the space is
+    /// checked again once the turn ends, so a view that passes unsent is never pushed.
+    fn note_clients(&mut self, space: &SpaceId) {
+        let Some(sp) = self.spaces.get(space) else {
+            return;
+        };
+        if self.wire_changed.contains(space) {
+            return;
+        }
+        if sp.selection_turning() {
+            self.client_checks.insert(space.clone());
+            return;
+        }
+        let changed = self
+            .client_announced
+            .iter()
+            .filter(|(_, (offered_space, _))| offered_space == space)
+            .any(|(&connection, (_, offered))| {
+                // What a client is shown never depends on the clock, so any instant will do.
+                let shown = self.dependent_only(
+                    space,
+                    self.client_announcements(space, connection, Millis(0)),
+                );
+                &shown != offered
+            });
+        if changed {
+            self.wire_changed.insert(space.clone());
+        }
+    }
+
     fn reevaluate(&mut self, key: &Key, wall: u64) {
         let (space, id) = key;
         let Some(sp) = self.spaces.get(space) else {
@@ -3701,6 +3932,7 @@ impl Scheduler {
             self.effects
                 .push(SchedulerEffect::RecordApproval(approval.clone()));
             self.overlay.insert(approval.hash.clone(), approval);
+            let evicts = self.overlay.len() > APPROVAL_OVERLAY_MAX;
             while self.overlay.len() > APPROVAL_OVERLAY_MAX {
                 let oldest = self
                     .overlay
@@ -3712,14 +3944,52 @@ impl Scheduler {
                     None => break,
                 };
             }
+            // Inserting a newer candidate can also displace a value-derived approval within
+            // this space's bounded search, even if no overlay entry was evicted.
+            self.recheck_shared_kind_fallbacks((!evicts).then_some(space));
         }
         self.apply_evaluation(key, eval);
+    }
+
+    /// Invalidate just the retained draw when overlay changes withdraw its authority.
+    /// There is no new input, run or selection turn.
+    fn recheck_shared_kind_fallbacks(&mut self, only_space: Option<&SpaceId>) {
+        let view = TrustView {
+            file: &self.trust.file,
+            overlay: &self.overlay,
+        };
+        let mut changed = Vec::new();
+        for (space, state) in self
+            .spaces
+            .iter_mut()
+            .filter(|(space, _)| only_space.is_none_or(|only| only == *space))
+        {
+            let mut cleared = false;
+            for (id, panel) in &mut state.panels {
+                if !panel.dependent
+                    && panel.last_good.is_some()
+                    && panel.eval.as_ref().is_some_and(|eval| {
+                        is_kind_missing(eval)
+                            && !shared_kind_fallback_approved(&view, panel, id, eval)
+                    })
+                {
+                    panel.last_good = None;
+                    panel.last_good_manifest = None;
+                    cleared = true;
+                }
+            }
+            if cleared {
+                changed.push(space.clone());
+            }
+        }
+        for space in changed {
+            self.note_space(&space);
+        }
     }
 
     fn apply_evaluation(&mut self, key: &Key, eval: Evaluation) {
         let runnable = eval.runnable();
         let hash = eval.hash.clone();
-        let kind_missing = is_kind_missing(&eval);
         let created = self
             .spaces
             .get(&key.0)
@@ -3728,13 +3998,18 @@ impl Scheduler {
             return;
         };
         let dependent = panel.dependent || !eval.reads.is_empty();
+        let view = TrustView {
+            file: &self.trust.file,
+            overlay: &self.overlay,
+        };
+        let keep_shared = shared_kind_fallback_approved(&view, panel, &key.1, &eval);
         let switched = panel.dependent != dependent;
         let invalid = panel.approved_manifest.as_ref().is_some_and(|approved| {
             !eval.pending
                 && (!runnable || Some(&approved.hash) != hash.as_ref())
                 && !self.kind_fallback_approved(&key.1, panel, &eval)
         });
-        let authoritative_input = effective_input(&eval, panel.revision, None);
+        let authoritative_input = effective_input(&eval, panel.revision, None, None);
         let input = authoritative_input
             .as_ref()
             .map(|input| input.to_string())
@@ -3760,6 +4035,7 @@ impl Scheduler {
                     self.remove_target(&target);
                 } else {
                     self.fence_target(&target);
+                    self.drop_pages(&target);
                     if let Some(target) = self.target_mut(&target) {
                         target.eligible = false;
                         target.fallback = false;
@@ -3772,6 +4048,15 @@ impl Scheduler {
         if switched || invalid {
             self.purge_dependent(key);
         }
+        let shared = TargetKey::shared(key);
+        if !dependent
+            && !switched
+            && self
+                .target(&shared)
+                .is_some_and(|target| !runnable || target.effective_input != authoritative_input)
+        {
+            self.drop_pages(&shared);
+        }
         let generation = advance.then(|| self.allocate_generation()).flatten();
         let Some(panel) = self.panel_mut(key) else {
             return;
@@ -3781,6 +4066,7 @@ impl Scheduler {
             panel.projection = ProjectionState::default();
             panel.gate = EventGate::default();
             panel.last_good = None;
+            panel.last_good_manifest = None;
             panel.prev_runnable_input = None;
         }
         if invalid {
@@ -3796,7 +4082,7 @@ impl Scheduler {
                 .manifest
                 .clone()
                 .zip(hash.clone())
-                .map(|(manifest, hash)| PriorDependentManifest { manifest, hash });
+                .map(|(manifest, hash)| PriorManifest { manifest, hash });
         }
         panel.dependent = dependent;
         panel.eval = Some(eval);
@@ -3811,8 +4097,9 @@ impl Scheduler {
                 panel.shared.running = None;
             }
             panel.shared.due = None;
-            if !kind_missing {
+            if !keep_shared {
                 panel.last_good = None;
+                panel.last_good_manifest = None;
             }
             panel.prev_runnable_input = None;
             panel.shared.trigger = None;
@@ -3827,6 +4114,7 @@ impl Scheduler {
             .is_some_and(|good| Some(&good.manifest_hash) != hash.as_ref())
         {
             panel.last_good = None;
+            panel.last_good_manifest = None;
         }
         let admit = if !panel.shared.ever_admitted {
             Some(if created {
@@ -3935,6 +4223,7 @@ impl Scheduler {
         };
         target.ever_admitted = true;
         target.generation = generation;
+        let page_ended = target.pages.cancel_pending();
         target.fresh_result = None;
         target.due = None;
         let automatic = cause == Cause::Automatic;
@@ -3944,6 +4233,9 @@ impl Scheduler {
             automatic
         };
         if waiting == Some(level) && !was_deferred {
+            if page_ended {
+                self.page_ends.insert(key.panel.0.clone());
+            }
             self.reuse_for_view(key);
             self.note_target(key);
             return true;
@@ -3951,6 +4243,9 @@ impl Scheduler {
         target.queued = Some(level);
         target.deferred = None;
         target.stamp = stamp;
+        if page_ended {
+            self.page_ends.insert(key.panel.0.clone());
+        }
         match waiting {
             Some(_) if was_deferred => {
                 self.deferred.remove(&old);
@@ -4185,6 +4480,7 @@ impl Scheduler {
         let LaunchKind::Loader {
             loader,
             allowed_cli,
+            mcp_access,
             params_json,
         } = &launch.kind
         else {
@@ -4196,9 +4492,15 @@ impl Scheduler {
         let loader = Arc::clone(loader);
         let params = params_json.clone();
         let allowed_cli = allowed_cli.clone();
+        let mcp_access = mcp_access.clone();
         let declared = Arc::clone(&launch.declared);
         let revision = panel.revision;
-        let shared_trigger = (key.audience == Audience::Shared)
+        let paged = paging_of(&launch.descriptor).is_some();
+        let page_run = panel
+            .target(key.audience)
+            .and_then(TargetState::live_page)
+            .cloned();
+        let shared_trigger = (key.audience == Audience::Shared && page_run.is_none())
             .then(|| panel.shared.trigger.take())
             .flatten()
             .map(|mut trigger| {
@@ -4208,7 +4510,26 @@ impl Scheduler {
         let Some(target) = panel.target_mut(key.audience) else {
             return;
         };
-        let trigger = shared_trigger.or_else(|| target.trigger.take());
+        let page_dropped = page_run.is_none() && target.pages.cancel_pending();
+        let trigger = if page_run.is_some() {
+            None
+        } else {
+            shared_trigger.or_else(|| target.trigger.take())
+        };
+        let (generation, effective_input, page) = match &page_run {
+            Some(run) => (
+                run.generation,
+                Some(Arc::clone(&run.input)),
+                Some(PageContext {
+                    cursor: Some(run.cursor.to_string()),
+                }),
+            ),
+            None => (
+                target.generation,
+                target.effective_input.clone(),
+                paged.then(PageContext::default),
+            ),
+        };
         let recent_through = sp.ring_head;
         let s2 = S2RunOrder {
             selection: target.selection.clone().map(Box::new),
@@ -4223,12 +4544,14 @@ impl Scheduler {
             ticket,
             space: key.panel.0.clone(),
             panel: key.panel.1.clone(),
-            generation: target.generation,
+            generation,
             manifest_hash: manifest_hash.clone(),
             loader,
             params,
             allowed_cli,
+            mcp_access,
             descriptor: (*descriptor).clone(),
+            page,
             kind: kind.clone(),
             trigger: trigger.clone().map(Box::new),
             declared,
@@ -4236,7 +4559,6 @@ impl Scheduler {
             s2,
         };
         target.running = Some(ticket);
-        let generation = target.generation;
         let automatic = target.automatic;
         sp.running += 1;
         self.running.insert(
@@ -4255,7 +4577,8 @@ impl Scheduler {
                 automatic,
                 revision,
                 incarnation: target.incarnation,
-                effective_input: target.effective_input.clone(),
+                effective_input,
+                page: page_run.map(|run| run.cursor),
                 reply: None,
             },
         );
@@ -4269,6 +4592,9 @@ impl Scheduler {
                 self.since_initial = self.since_initial.saturating_add(1);
                 self.jumps_since_interval = self.jumps_since_interval.saturating_add(1);
             }
+        }
+        if page_dropped {
+            self.page_ends.insert(key.panel.0.clone());
         }
         self.cursors[priority.index()] = Some(key.panel.0);
         self.effects.push(SchedulerEffect::Run(order));
@@ -4396,6 +4722,8 @@ impl Scheduler {
             }
         }
         if !self.holds(&slot, ticket) || !self.runnable_target(&slot.key) {
+            // Defensive: every path that gets here has already ended the page run.
+            self.drop_page_run(&slot);
             return false;
         }
         match reply {
@@ -4421,6 +4749,25 @@ impl Scheduler {
         true
     }
 
+    /// A page run's reply was dropped, so nothing will finish it: its pending page ends, which
+    /// wakes the page ask waiting on it. A newer page the target has since admitted stays.
+    fn drop_page_run(&mut self, slot: &RunSlot) {
+        if slot.page.is_none() {
+            return;
+        }
+        if let Some(target) = self.target_mut(&slot.key) {
+            if target
+                .pages
+                .pending
+                .as_ref()
+                .is_some_and(|page| page.generation == slot.generation)
+            {
+                target.pages.cancel_pending();
+            }
+        }
+        self.page_ends.insert(slot.key.panel.0.clone());
+    }
+
     fn finish_validated(
         &mut self,
         slot: &RunSlot,
@@ -4430,6 +4777,7 @@ impl Scheduler {
         publication: Option<&mut PublicationContext<'_>>,
     ) {
         let mut result = completion.result;
+        let page = completion.page;
         if result.outcome != RunOutcome::Failed {
             let good = last_good(&slot.ran(), &result, replied_at);
             if !self.publish_validated(
@@ -4437,6 +4785,7 @@ impl Scheduler {
                 good,
                 &result,
                 completion.refreshed.as_ref(),
+                page.as_ref(),
                 now,
                 publication,
             ) {
@@ -4451,6 +4800,15 @@ impl Scheduler {
     }
 
     fn finish_validated_reply(&mut self, slot: &RunSlot, result: ScheduledResult, at: Millis) {
+        if slot.page.is_some() {
+            let last = last_run(&slot.ran(), result);
+            if let Some(target) = self.target_mut(&slot.key) {
+                target.pages.finish(last);
+            }
+            self.page_ends.insert(slot.key.panel.0.clone());
+            self.note_target(&slot.key);
+            return;
+        }
         if let Some(target) = self.target_mut(&slot.key) {
             target.last = Some(last_run(&slot.ran(), result));
         }
@@ -4458,12 +4816,14 @@ impl Scheduler {
         self.arm_interval(&slot.key, at);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_validated(
         &mut self,
         slot: &RunSlot,
         mut good: LastGood,
         result: &ScheduledResult,
         refresh: Option<&ValidatedRefresh>,
+        page: Option<&ResultPage>,
         now: Millis,
         publication: Option<&mut PublicationContext<'_>>,
     ) -> bool {
@@ -4473,6 +4833,9 @@ impl Scheduler {
             return false;
         };
         good.result_id = id;
+        if let Some(cursor) = slot.page.clone() {
+            return self.publish_page(slot, &cursor, good, result, page, next);
+        }
         let key = &slot.key.panel;
         let event = refresh
             .zip(result.records)
@@ -4533,6 +4896,7 @@ impl Scheduler {
             prepared
         };
         self.next_result_id = next;
+        self.discard_pages(&slot.key, slot.effective_input.clone(), page);
         if let Some(target) = self.target_mut(&slot.key) {
             target.fresh_result = Some(id);
         }
@@ -4686,21 +5050,35 @@ impl Scheduler {
 
     fn keep_shared_result(&mut self, key: &Key, good: LastGood, evict: Vec<Key>) {
         if let Some(panel) = self.panel_mut(key) {
+            panel.last_good_manifest = panel.eval.as_ref().and_then(|eval| {
+                let kind = good.kind.as_ref()?;
+                let fill = eval.fill.as_ref()?;
+                if kind.hash != fill.kind_hash() || eval.hash.as_ref()? != &good.manifest_hash {
+                    return None;
+                }
+                Some(PriorManifest {
+                    manifest: eval.manifest.clone()?,
+                    hash: good.manifest_hash.clone(),
+                })
+            });
             panel.last_good = Some(good);
         }
         for key in evict {
             if let Some(panel) = self.panel_mut(&key) {
                 panel.last_good = None;
+                panel.last_good_manifest = None;
             }
             self.note_space(&key.0);
         }
     }
 
+    /// A target changed. A client or explicit target changes only what its dependent panel shows
+    /// a client, so its space is compared, not marked (#332).
     fn note_target(&mut self, key: &TargetKey) {
         if key.audience == Audience::Shared {
             self.note_space(&key.panel.0);
         } else {
-            self.wire_changed.insert(key.panel.0.clone());
+            self.client_checks.insert(key.panel.0.clone());
         }
     }
 
@@ -5056,7 +5434,7 @@ fn run_status(
             || target.last.as_ref().is_some_and(|last| {
                 last.outcome == RunOutcome::Failed && last.generation >= good.generation
             });
-        let stale = !target.idle()
+        let stale = (!target.idle() && target.live_page().is_none())
             || projecting
             || (target.effective_input.is_some()
                 && target.incarnation.is_some()
@@ -5160,7 +5538,7 @@ fn announcement_of(id: &str, panel: &PanelSched, fill: Option<&Kind>) -> PanelAn
         None => None,
     };
     let result = panel.last_good.as_ref().map(|good| {
-        announced_good(
+        let mut announced = announced_good(
             good,
             if eval.is_some_and(is_kind_missing)
                 || failed_last.is_some_and(|last| last.generation >= good.generation)
@@ -5172,7 +5550,9 @@ fn announcement_of(id: &str, panel: &PanelSched, fill: Option<&Kind>) -> PanelAn
             Some(panel.shared.generation),
             panel.shared.fresh_result == Some(good.result_id)
                 && panel.shared.generation == good.generation,
-        )
+        );
+        announced.later_pages = panel.shared.later_page_ids();
+        announced
     });
     PanelAnnouncement {
         panel: id.to_owned(),
@@ -5216,6 +5596,7 @@ fn announced_good(
         stale: mark == LastGoodMark::Stale,
         target_generation,
         fresh_publication,
+        later_pages: Vec::new(),
     }
 }
 

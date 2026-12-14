@@ -224,23 +224,45 @@ both_eras!(reads_and_protocol_methods_write_no_audit_line);
 fn run_loader_states_the_result_caps_and_asks_for_one_page(era: Era) {
     let (_rig, mut wire) = rig_and_wire(era);
     let listed = wire.call("tools/list", json!({}));
-    let description = listed["result"]["tools"]
+    let tool = listed["result"]["tools"]
         .as_array()
         .expect("tools")
         .iter()
         .find(|tool| tool["name"] == "run_loader")
-        .and_then(|tool| tool["description"].as_str())
         .expect("run_loader is listed");
-    assert!(description.contains(
-        "960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points in a series result, across all its series"
-    ));
+    let description = tool["description"].as_str().unwrap();
+    let props = &tool["inputSchema"]["properties"];
+    assert_eq!(
+        props["type"]["enum"],
+        json!(combined::core::RecordType::ALL.map(combined::core::RecordType::name))
+    );
+    for text in [description, props["type"]["description"].as_str().unwrap()] {
+        assert_caps(text);
+        for phrase in [
+            "validated result",
+            "20 whole records and five errors",
+            "64 KiB",
+            "before errors",
+        ] {
+            assert!(text.contains(phrase), "{phrase}");
+        }
+    }
+    assert!(description.contains("table-only"));
+    assert!(props["paging"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("Table-only"));
+    assert_eq!(
+        props["paging"]["properties"]["key"]["enum"],
+        json!(["/key", "/ref"])
+    );
     assert!(description.contains("one page (gh ... --limit, JQL maxResults)"));
     assert!(description.contains("only the fields you show (gh ... --json number,title,...)"));
 }
 
 both_eras!(run_loader_states_the_result_caps_and_asks_for_one_page);
 
-fn run_loader_says_a_result_over_a_cap_may_be_refused(era: Era) {
+fn run_loader_says_a_result_over_a_cap_is_refused(era: Era) {
     let (_rig, mut wire) = rig_and_wire(era);
     let listed = wire.call("tools/list", json!({}));
     let description = listed["result"]["tools"]
@@ -250,12 +272,30 @@ fn run_loader_says_a_result_over_a_cap_may_be_refused(era: Era) {
         .find(|tool| tool["name"] == "run_loader")
         .and_then(|tool| tool["description"].as_str())
         .expect("run_loader is listed");
-    assert!(description
-        .contains("(gh ... --json number,title,...): a result over a cap may be refused."));
-    assert!(!description.contains("or the result is refused"));
+    assert!(
+        description.contains("(gh ... --json number,title,...): a result over a cap is refused.")
+    );
 }
 
-both_eras!(run_loader_says_a_result_over_a_cap_may_be_refused);
+both_eras!(run_loader_says_a_result_over_a_cap_is_refused);
+
+fn assert_caps(text: &str) {
+    for phrase in [
+        "960 KiB per result",
+        "256 KiB per detail or diff record",
+        "8 KiB per other record",
+        "exactly one record",
+        "diff or table result",
+        "1,000 records",
+        "1,000 points",
+        "across all",
+    ] {
+        assert!(
+            text.to_lowercase().contains(&phrase.to_lowercase()),
+            "{phrase}"
+        );
+    }
+}
 
 fn create_panel_states_the_records_form(era: Era) {
     let (_rig, mut wire) = rig_and_wire(era);
@@ -273,7 +313,7 @@ fn create_panel_states_the_records_form(era: Era) {
         "a modal in the app",
         "always scratch",
         "expires 7 days after its last change",
-        "960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points in a series result, across all its series",
+        "no default records view",
         "one page (gh ... --limit, JQL maxResults)",
         "only the fields you show (gh ... --json number,title,...)",
         "takes placement like any panel",
@@ -282,6 +322,20 @@ fn create_panel_states_the_records_form(era: Era) {
     }
     assert!(!description.contains("isn't placed in a tile"));
     let properties = &tool["inputSchema"]["properties"];
+    for text in [
+        description,
+        properties["records"]["description"].as_str().unwrap(),
+    ] {
+        assert_caps(text);
+        assert!(text.contains("no default records view"));
+        for ty in [
+            "combine/issue_detail@1",
+            "combine/pull_request_detail@1",
+            "combine/diff@1",
+        ] {
+            assert!(text.contains(ty), "{ty}");
+        }
+    }
     assert_eq!(
         properties["renderer"]["enum"],
         json!(["mermaid", "markdown", "records"])
@@ -292,6 +346,30 @@ fn create_panel_states_the_records_form(era: Era) {
 }
 
 both_eras!(create_panel_states_the_records_form);
+
+fn create_panel_refuses_an_empty_detail_even_with_source_errors(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
+    let reply = wire.tool(
+        "create_panel",
+        json!({
+            "renderer": "records",
+            "records": {
+                "type": "combine/issue_detail@1",
+                "records": [],
+                "errors": [{"source": "issue", "code": "not_found", "message": "Missing"}],
+            }
+        }),
+    );
+    assert!(reply.is_error);
+    assert_eq!(reply.code(), "invalid_field");
+    assert_eq!(reply.body["error"]["field"], "records");
+    assert!(reply.body["error"]["message"].as_str().unwrap().contains(
+        "/records: the value at the pointer holds 0 records; a detail result holds exactly 1"
+    ));
+    assert!(rig.list_ids().is_empty());
+}
+
+both_eras!(create_panel_refuses_an_empty_detail_even_with_source_errors);
 
 // AC13
 

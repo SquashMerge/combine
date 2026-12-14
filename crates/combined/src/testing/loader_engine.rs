@@ -1,17 +1,21 @@
 #![cfg(feature = "test-support")]
 //! A [`LoaderEngine`] that parks every run until a test finishes it by hand.
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
+use super::FakeWallClock;
 use crate::model::SpaceId;
 use crate::ports::{
-    LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, RunFence, Trace,
+    LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest,
+    LoaderRun, LoaderView, LoaderViewReceipt, LoaderViewVerdict, RunFence, ScheduledLoaderRequest,
+    ScheduledLoaderRun, ScheduledViewOutcome, Trace, TriggerContext,
 };
+use crate::wiring::loader;
 
 /// How long [`HeldLoaderEngine::wait_for_runs`] waits.
 const WAIT: Duration = Duration::from_secs(10);
@@ -30,13 +34,19 @@ struct Slot {
     held: HeldRun,
     /// A scheduled run's fence.
     fence: Option<RunFence>,
-    answer: Option<oneshot::Sender<Result<LoaderRun, LoaderEngineError>>>,
+    answer: Option<oneshot::Sender<Answer>>,
     finished: bool,
+}
+
+struct Answer {
+    run: Result<LoaderRun, LoaderEngineError>,
+    check_view: bool,
 }
 
 struct Shared {
     slots: Mutex<Vec<Slot>>,
     arrived: Condvar,
+    checker: OnceLock<Arc<dyn LoaderEngine>>,
 }
 
 /// An engine whose `run`, `run_in` and `run_scheduled` park until [`HeldLoaderEngine::finish`].
@@ -57,6 +67,7 @@ impl HeldLoaderEngine {
             shared: Arc::new(Shared {
                 slots: Mutex::new(Vec::new()),
                 arrived: Condvar::new(),
+                checker: OnceLock::new(),
             }),
         }
     }
@@ -112,6 +123,27 @@ impl HeldLoaderEngine {
 
     /// Answers the `i`th run. A second answer panics.
     pub fn finish(&self, i: usize, answer: Result<LoaderRun, LoaderEngineError>) {
+        self.answer(
+            i,
+            Answer {
+                run: answer,
+                check_view: true,
+            },
+        );
+    }
+
+    /// Answers without a receipt even if preflight prepared the result.
+    pub fn finish_unchecked(&self, i: usize, run: LoaderRun) {
+        self.answer(
+            i,
+            Answer {
+                run: Ok(run),
+                check_view: false,
+            },
+        );
+    }
+
+    fn answer(&self, i: usize, answer: Answer) {
         let sender = {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(i) else {
@@ -131,7 +163,7 @@ impl HeldLoaderEngine {
         space: Option<SpaceId>,
         request: LoaderRequest,
         fence: Option<RunFence>,
-    ) -> Result<LoaderRun, LoaderEngineError> {
+    ) -> Result<Answer, LoaderEngineError> {
         let scheduled = fence.is_some();
         let (sender, receiver) = oneshot::channel();
         {
@@ -150,14 +182,88 @@ impl HeldLoaderEngine {
         self.shared.arrived.notify_all();
         receiver
             .await
-            .unwrap_or_else(|_| Err(LoaderEngineError::Unavailable("the run was dropped".into())))
+            .map_err(|_| LoaderEngineError::Unavailable("the run was dropped".into()))
+    }
+
+    async fn check_returned(
+        &self,
+        space: SpaceId,
+        mut request: LoaderRequest,
+        view: LoaderView,
+        mut run: LoaderRun,
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
+        let LoaderOutput::Returned(text) = &run.output else {
+            return Ok(ScheduledLoaderRun::ordinary(run));
+        };
+        let view_json = Arc::clone(&view.view_json);
+        let now_ms = view.now_ms;
+        let (shape, key) = view.prepare(&run);
+        let verdict = if shape == LoaderPreflight::Refused {
+            run.stream = None;
+            LoaderViewVerdict::PreflightRefused
+        } else {
+            // Replay the scripted JSON as data through the bounded worker checker. The
+            // scripted run keeps its own exact text, trace, time and provisional stream.
+            request.source = "export default (ctx) => ctx.event.result;".into();
+            request.events = LoaderEvents {
+                trigger: Some(TriggerContext {
+                    topic: "test.replay".into(),
+                    envelope: format!(r#"{{"result":{text}}}"#).into(),
+                    coalesced: 0,
+                }),
+                ..LoaderEvents::default()
+            };
+            request.may_stream = false;
+            let engine = self
+                .shared
+                .checker
+                .get_or_init(|| loader::build(Default::default(), Arc::new(FakeWallClock::new(0))));
+            let (view, replay_key) = LoaderView::new(view_json, now_ms, move |_| shape);
+            let replay = engine
+                .run_scheduled(
+                    space,
+                    ScheduledLoaderRequest {
+                        loader: request,
+                        view: Some(view),
+                    },
+                    RunFence::new(),
+                )
+                .await?;
+            let (checked, outcome) = replay.into_parts();
+            match outcome {
+                ScheduledViewOutcome::Checked(receipt) => match receipt.verdict_for(&replay_key) {
+                    Some(LoaderViewVerdict::Passed) => LoaderViewVerdict::Passed,
+                    Some(LoaderViewVerdict::ViewRefused) => {
+                        run.output = checked.output;
+                        run.stream = None;
+                        LoaderViewVerdict::ViewRefused
+                    }
+                    _ => {
+                        return Ok(ScheduledLoaderRun::new(
+                            run,
+                            ScheduledViewOutcome::Unavailable,
+                        ))
+                    }
+                },
+                other => {
+                    run.output = checked.output;
+                    run.stream = None;
+                    return Ok(ScheduledLoaderRun::new(run, other));
+                }
+            }
+        };
+        let receipt = LoaderViewReceipt::new(key, verdict);
+        Ok(ScheduledLoaderRun::new(
+            run,
+            ScheduledViewOutcome::Checked(receipt),
+        ))
     }
 }
 
 #[async_trait]
 impl LoaderEngine for HeldLoaderEngine {
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
-        self.hold(None, request, None).await
+        self.hold(None, request, None).await?.run
     }
 
     async fn run_in(
@@ -165,16 +271,31 @@ impl LoaderEngine for HeldLoaderEngine {
         space: SpaceId,
         request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.hold(Some(space), request, None).await
+        self.hold(Some(space), request, None).await?.run
     }
 
     async fn run_scheduled(
         &self,
         space: SpaceId,
-        request: LoaderRequest,
+        request: ScheduledLoaderRequest,
         fence: RunFence,
-    ) -> Result<LoaderRun, LoaderEngineError> {
-        self.hold(Some(space), request, Some(fence)).await
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
+        let answer = self
+            .hold(Some(space.clone()), request.loader.clone(), Some(fence))
+            .await?;
+        let run = answer.run?;
+        match request.view {
+            Some(view) if answer.check_view => {
+                self.check_returned(space, request.loader, view, run).await
+            }
+            view => {
+                if let Some(view) = view.filter(|_| matches!(run.output, LoaderOutput::Returned(_)))
+                {
+                    view.prepare(&run);
+                }
+                Ok(ScheduledLoaderRun::ordinary(run))
+            }
+        }
     }
 }
 
@@ -239,9 +360,9 @@ impl LoaderEngine for ScriptedLinesEngine {
     async fn run_scheduled(
         &self,
         _space: SpaceId,
-        _request: LoaderRequest,
+        _request: ScheduledLoaderRequest,
         _fence: RunFence,
-    ) -> Result<LoaderRun, LoaderEngineError> {
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
         Err(LoaderEngineError::Unavailable("a lines-only engine".into()))
     }
 

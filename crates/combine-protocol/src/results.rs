@@ -86,6 +86,29 @@ pub struct ResultAnnouncement {
     /// True only for a current loader publication by this target, not a reused result.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fresh_publication: bool,
+    /// The IDs of the target's kept later pages for this connection, oldest first; at most
+    /// [`LATER_PAGES_MAX`]. Absent on the wire when empty. Evicted pages stay listed.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_later_pages"
+    )]
+    pub later_pages: Vec<u64>,
+}
+
+/// The most later pages one announcement lists.
+pub const LATER_PAGES_MAX: usize = 64;
+
+fn deserialize_later_pages<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u64>, D::Error> {
+    let pages = Vec::<u64>::deserialize(deserializer)?;
+    if pages.len() > LATER_PAGES_MAX {
+        return Err(<D::Error as serde::de::Error>::custom(
+            "later_pages lists more than 64 pages",
+        ));
+    }
+    Ok(pages)
 }
 
 /// A result: one JSON object or array, kept as the exact JSON text it arrived as. It is written

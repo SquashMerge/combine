@@ -91,6 +91,9 @@ pub use image_paste::{
     check_paste_path, check_paste_size, paste_audit_line, paste_file_name, ImageUpload,
     PasteRefusal, Pushed, IMAGE_PASTES_MAX, PASTE_PATH_MAX_BYTES,
 };
+pub(crate) use kinds::{
+    check_kind_view, parse_plugin_kinds, shipped_kinds, KindViewRefusal, KIND_VIEW_BUDGET,
+};
 pub use kinds::{
     check_plugin_kinds, parse_kind, resolve_panel_kinds, Kind, KindError, KindIndex, KindNotFound,
     KindRecord, KindRefusal, KindRegistry, KindSelection, RegisterRefusal, BUILT_IN_KINDS,
@@ -153,9 +156,10 @@ pub use plugins::{
 pub use records::{
     check_result, check_result_records, descriptor_canonical, descriptor_hash,
     empty_with_errors_summary, finish_lines_run, finish_run, finish_scheduled_run,
-    format_rfc3339_ms, parse_rfc3339_ms, valid_url, Column, ColumnSpec, ColumnType, Descriptor,
-    DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode, RecordType,
-    RecordTypeRegistry, ResultOutcome, RunDescriptor, RunFailure, RunReport, Schema, SchemaError,
+    format_rfc3339_ms, paging_of, parse_rfc3339_ms, valid_url, Column, ColumnSpec, ColumnType,
+    Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode,
+    PreparedScheduledResult, RecordType, RecordTypeRegistry, ResultOutcome, ResultPage,
+    ResultShape, RunDescriptor, RunFailure, RunReport, ScheduledPreparation, Schema, SchemaError,
     SchemaRefusal, SchemaRoot, ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES,
     CHECK_STATES, EXT_MAX_BYTES, FIRST_ERROR_CHARS_MAX, ISSUE_STATES, LIMITED_SCHEMA_DEPTH_MAX,
     LIMITED_SCHEMA_ENUM_MAX, LIMITED_SCHEMA_PATTERN_MAX_BYTES, LIMITED_SCHEMA_PROPERTIES_MAX,
@@ -172,15 +176,16 @@ pub use render_status::{
     RENDER_STATUS_MAX_PER_CONNECTION,
 };
 pub use scheduler::{
-    AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, ClientView, CreateRefusal,
-    ExplicitStatus, LastGood, LastGoodMark, LastGoodStatus, LastRun, ManifestRefusal, ManifestView,
-    PanelAnnouncement, PluginPanelStatus, Priority, ProjectOrder, PublicationContext,
-    RefreshRefusal, Refreshed, ResultKind, ResultRefusal, RunDone, RunOrder, RunOutcome, RunStatus,
-    RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
-    SchedulerTiming, SelectedPanelStatus, SelectedStatusRefusal, SelectionReadRefusal,
-    SelectionRefreshRefusal, StatusSelector, TrustStatus, UserApproval,
-    ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS, JUMP_STREAK_MAX,
-    MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, Audience, ClientView, CreateRefusal,
+    ExplicitStatus, KeptPage, LastGood, LastGoodMark, LastGoodStatus, LastRun, ManifestRefusal,
+    ManifestView, PageRefusal, PageRunState, PanelAnnouncement, PluginPanelStatus, Priority,
+    ProjectOrder, PublicationContext, RefreshRefusal, Refreshed, ResultKind, ResultRefusal,
+    RunDone, RunOrder, RunOutcome, RunStatus, RunTicket, ScheduledResult, Scheduler,
+    SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectedPanelStatus,
+    SelectedStatusRefusal, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector,
+    TrustStatus, UserApproval, ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS,
+    JUMP_STREAK_MAX, MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESULTS_MAX_BYTES,
+    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 #[cfg(feature = "test-support")]
 pub use scheduler_cache::{DependentCache, DependentCacheLimits, RetainedOutcome, RetainedResult};
@@ -193,9 +198,10 @@ pub use settings_edit::{
     check_setting, edit_setting, same_setting_value, SaveRefusal, SettingEdit,
 };
 pub use sources::{
-    SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
-    SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES, SOURCE_CACHE_MAX_BYTES,
-    SOURCE_CACHE_MAX_ENTRIES, SOURCE_PERMITS,
+    McpAdmission, McpClock, McpOutcome, McpPending, McpRetire, McpStart, McpTimeoutNotice,
+    McpWaiter, SourceBroker, SourceLimits, SourceParts, WeakSourceBroker, BACKOFF_FIRST_MS,
+    BACKOFF_FORGET_MS, BACKOFF_MAX_MS, SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES,
+    SOURCE_CACHE_MAX_BYTES, SOURCE_CACHE_MAX_ENTRIES, SOURCE_PERMITS,
 };
 pub use spaces::Spaces;
 pub use spawn::{PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT};

@@ -5,19 +5,22 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::model::{
     parse_trust_file, plugin_hash, ManifestApproval, Origin, PluginInstall, Release, Scope,
     TrustFile,
 };
-use combined::ports::{HostTrust, TrustState, TrustWriteError};
+use combined::ports::{
+    HostTrust, TrustState, TrustWriteError, ViewCheck, ViewCheckError, ViewDiagnostic,
+};
 use combined::testing::{wait_until, ShortTempDir};
+use combined::wiring::loader::build_view_check;
 use serde_json::json;
 
-const BOUND: Duration = Duration::from_secs(30);
 const LOADER: &str = "export default async () => [];";
 
 type Lines = Arc<Mutex<Vec<String>>>;
@@ -83,9 +86,10 @@ fn approval(hash: &str, origin: Origin) -> ManifestApproval {
 fn open(dir: &Path) -> (Arc<FsHostTrust>, Lines) {
     let lines: Lines = Arc::default();
     let sink = lines.clone();
-    let trust = FsHostTrust::unwatched(
+    let trust = FsHostTrust::unwatched_checked(
         dir,
         Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_string())),
+        build_view_check(),
     );
     (trust, lines)
 }
@@ -383,15 +387,290 @@ fn an_invalid_trust_file_keeps_the_last_good() {
         .any(|line| line.contains("is gone")));
 }
 
+// #329: under heavy file activity elsewhere on the host, `fseventsd` delivers the watch's events
+// minutes late, so a change to trust.json went unseen until the 30 s re-read. The watch here
+// never reports anything; only the check of the file's identity every second can see the
+// changes within `CHECKED`.
+
+/// How soon a change the watch never reports must be read: the 1 s identity check with slack for
+/// a loaded host, well short of the 30 s re-read.
+const CHECKED: Duration = Duration::from_secs(10);
+
+fn watch_without_events(dir: &Path) -> Arc<FsHostTrust> {
+    FsHostTrust::start_without_events(dir, Arc::new(|_: &str| {}), build_view_check())
+}
+
+struct SlowView {
+    real: Arc<dyn ViewCheck>,
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl ViewCheck for SlowView {
+    fn check(
+        &self,
+        view: &str,
+        expired: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+        if view.contains("slow view") {
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                entered.send(()).unwrap();
+            }
+            while !expired() && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Even a late pass from a checker must not become a verified verdict.
+            return Ok(Vec::new());
+        }
+        self.real.check(view, expired, stop)
+    }
+}
+
+#[test]
+fn v2_scan_budget_rotates_uncached_checks_and_publishes_only_whole_snapshots() {
+    let dir = ShortTempDir::new();
+    let add = |file: TrustFile, name: &str, kind: serde_json::Value| {
+        let hash = store(
+            dir.path(),
+            &[
+                (
+                    "plugin.json".into(),
+                    json!({
+                        "version": 1, "name": name, "release": "1.0.0", "kinds": ["list"]
+                    })
+                    .to_string(),
+                ),
+                ("kinds/list.json".into(), kind.to_string()),
+            ],
+        );
+        file.with_install(install(name, "1.0.0", &hash)).unwrap()
+    };
+    let kind = |view: serde_json::Value| {
+        json!({
+            "version": 1, "title": "List", "record": "combine/issue@1", "view": view
+        })
+    };
+    let valid = kind(json!({}));
+    let initial = add(
+        add(TrustFile::empty(), "y", valid.clone()),
+        "z",
+        valid.clone(),
+    );
+    write_trust(dir.path(), &initial);
+    let (entered, entering) = mpsc::channel();
+    let trust = FsHostTrust::start_without_events(
+        dir.path(),
+        Arc::new(|_| {}),
+        Arc::new(SlowView {
+            real: build_view_check(),
+            entered: Mutex::new(Some(entered)),
+        }),
+    );
+    let before = trust.current();
+    let last = before.plugins[1].approved.clone().unwrap();
+    assert!(before.plugins[0].approved.is_ok());
+    let changed = add(
+        initial,
+        "a",
+        kind(json!({"node": "text", "text": "slow view"})),
+    );
+    let changed = add(changed, "b", valid);
+    let changed = add(changed, "x", json!({"version": 2}));
+
+    // Replace Y with the exact bytes but a new inode. Its old success must not be used.
+    let folder = dir
+        .path()
+        .join("plugins")
+        .join(&before.plugins[0].install.hash)
+        .join("kinds");
+    let path = folder.join("list.json");
+    let replacement = folder.join("replacement");
+    fs::copy(&path, &replacement).unwrap();
+    fs::rename(replacement, path).unwrap();
+
+    let (hook, published) = mpsc::channel();
+    trust.on_change(Box::new(move || {
+        let _ = hook.send(());
+    }));
+    write_trust(dir.path(), &changed);
+    entering.recv_timeout(CHECKED).unwrap();
+    assert_eq!(trust.current().generation, before.generation);
+    assert!(Arc::ptr_eq(&trust.current().plugins, &before.plugins));
+    assert!(published.try_recv().is_err());
+
+    published.recv_timeout(CHECKED).unwrap();
+    let first = trust.current();
+    assert_eq!(first.generation, before.generation + 1);
+    assert_eq!(
+        first
+            .plugins
+            .iter()
+            .map(|p| p.install.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "x", "y", "z"]
+    );
+    let reason = |at: usize| first.plugins[at].approved.as_ref().unwrap_err().as_str();
+    assert_eq!(
+        reason(0),
+        "the kind a/list: the view check could not finish (time limit)"
+    );
+    assert_eq!(
+        reason(1),
+        "its view check could not finish (scan budget exhausted)"
+    );
+    assert!(reason(2).contains("the kind x/list: /version must be 1"));
+    assert_eq!(reason(3), reason(1));
+    assert!(Arc::ptr_eq(
+        &last,
+        first.plugins[4].approved.as_ref().unwrap()
+    ));
+
+    // A later watcher read has a fresh budget; B and Y get a turn ahead of A.
+    fs::write(
+        dir.path().join("trust.json"),
+        format!("{}\n", changed.encode()),
+    )
+    .unwrap();
+    published.recv_timeout(CHECKED).unwrap();
+    let next = trust.current();
+    assert_eq!(next.generation, first.generation + 1);
+    assert_eq!(next.plugins[0].approved.as_ref().unwrap_err(), reason(0));
+    assert!(next.plugins[1].approved.is_ok());
+    assert!(next.plugins[3].approved.is_ok());
+    assert!(Arc::ptr_eq(
+        &last,
+        next.plugins[4].approved.as_ref().unwrap()
+    ));
+}
+
+#[test]
+fn v2_scan_budget_shares_the_remainder_restarts_an_install_and_forgets_a_removed_cursor() {
+    struct ScriptedWork {
+        ms: Arc<AtomicU64>,
+        second_kind_calls: AtomicUsize,
+        seen: Mutex<Vec<String>>,
+        real: Arc<dyn ViewCheck>,
+    }
+
+    impl ViewCheck for ScriptedWork {
+        fn check(
+            &self,
+            view: &str,
+            expired: Arc<dyn Fn() -> bool + Send + Sync>,
+            stop: Arc<AtomicBool>,
+        ) -> Result<Vec<ViewDiagnostic>, ViewCheckError> {
+            let view_json: serde_json::Value = serde_json::from_str(view).unwrap();
+            let marker = view_json["value"].as_str().unwrap();
+            self.seen.lock().unwrap().push(marker.to_owned());
+            assert!(!expired(), "a check was started after expiry: {marker}");
+            let result = self.real.check(view, expired.clone(), stop);
+            let spent = match marker {
+                "a" => 600,
+                "b-first" => 250,
+                "b-second" => {
+                    let first = self.second_kind_calls.fetch_add(1, Ordering::Relaxed) == 0;
+                    self.ms.fetch_add(149, Ordering::Relaxed);
+                    assert!(
+                        !expired(),
+                        "the deadline is inclusive of the last millisecond"
+                    );
+                    self.ms.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(
+                        expired(),
+                        first,
+                        "B inherits A's spent time on the first pass only"
+                    );
+                    0
+                }
+                _ => 0,
+            };
+            self.ms.fetch_add(spent, Ordering::Relaxed);
+            result
+        }
+    }
+
+    let dir = ShortTempDir::new();
+    let put = |name: &str, kinds: &[(&str, &str)]| {
+        let manifest = json!({
+            "version": 1, "name": name, "release": "1.0.0",
+            "kinds": kinds.iter().map(|(name, _)| name).collect::<Vec<_>>()
+        });
+        let mut files = vec![("plugin.json".to_owned(), manifest.to_string())];
+        files.extend(kinds.iter().map(|(name, marker)| {
+            (
+                format!("kinds/{name}.json"),
+                json!({
+                    "version": 1, "title": "View", "record": "combine/issue@1",
+                    "view": {"node": "markdown", "value": marker}
+                })
+                .to_string(),
+            )
+        }));
+        install(name, "1.0.0", &store(dir.path(), &files))
+    };
+    let a = put("a", &[("list", "a")]);
+    let b = put(
+        "b",
+        &[
+            ("first", "b-first"),
+            ("second", "b-second"),
+            ("third", "b-third"),
+        ],
+    );
+    let c = put("c", &[("list", "c")]);
+    let trust_file = |installs: &[&PluginInstall]| {
+        installs.iter().fold(TrustFile::empty(), |file, install| {
+            file.with_install((*install).clone()).unwrap()
+        })
+    };
+    write_trust(dir.path(), &trust_file(&[&a, &b, &c]));
+    let ms = Arc::new(AtomicU64::new(0));
+    let check = Arc::new(ScriptedWork {
+        ms: ms.clone(),
+        second_kind_calls: AtomicUsize::new(0),
+        seen: Mutex::default(),
+        real: build_view_check(),
+    });
+    let origin = Instant::now();
+    let trust = FsHostTrust::unwatched_with_view_clock(
+        dir.path(),
+        Arc::new(|_| {}),
+        check.clone(),
+        Arc::new(move || origin + Duration::from_millis(ms.load(Ordering::Relaxed))),
+    );
+    let take_calls = || std::mem::take(&mut *check.seen.lock().unwrap());
+    let first = trust.current();
+    assert_eq!(take_calls(), ["a", "b-first", "b-second"]);
+    assert!(first.plugins[0].approved.is_ok());
+    assert_eq!(
+        first.plugins[1].approved.as_ref().unwrap_err(),
+        "the kind b/second: the view check could not finish (time limit)"
+    );
+    assert_eq!(
+        first.plugins[2].approved.as_ref().unwrap_err(),
+        "its view check could not finish (scan budget exhausted)"
+    );
+
+    trust.reread();
+    assert_eq!(take_calls(), ["c", "b-first", "b-second", "b-third"]);
+    assert!(trust.current().plugins.iter().all(|p| p.approved.is_ok()));
+
+    // Remove the last attempted identity on a scan that checks nothing. Reintroducing
+    // it must not pick up the old cursor and let the new D go ahead of B.
+    write_trust(dir.path(), &trust_file(&[&a, &c]));
+    trust.reread();
+    assert!(take_calls().is_empty());
+    let d = put("d", &[("list", "d")]);
+    write_trust(dir.path(), &trust_file(&[&a, &b, &c, &d]));
+    trust.reread();
+    assert_eq!(take_calls(), ["b-first", "b-second", "b-third", "d"]);
+    assert!(trust.current().plugins.iter().all(|p| p.approved.is_ok()));
+}
+
 #[test]
 fn a_rename_over_trust_json_is_read() {
     let dir = ShortTempDir::new();
-    // The timed re-read is an hour away, so only the watch can show a change within the bound.
-    let trust = FsHostTrust::start_with_interval(
-        dir.path(),
-        Arc::new(|_: &str| {}),
-        Duration::from_secs(3600),
-    );
+    let trust = watch_without_events(dir.path());
     assert_eq!(trust.current().state, TrustState::Missing);
     let hash = store(dir.path(), &files("jira", "1.2.0"));
     let rename_over = |file: &TrustFile| {
@@ -402,20 +681,70 @@ fn a_rename_over_trust_json_is_read() {
     let first = TrustFile::empty()
         .with_install(install("jira", "1.2.0", &hash))
         .unwrap();
-    // This may land before the watch is armed, when the re-read after arming sees it. Once it
-    // is seen the watch is armed, so the second change can only come from an event.
     rename_over(&first);
     assert!(
-        wait_until(BOUND, || trust.current().state == TrustState::Loaded),
+        wait_until(CHECKED, || trust.current().state == TrustState::Loaded),
         "the first rename was never read"
     );
     let second = first.with_approval(approval(&"c".repeat(64), Origin::User));
     rename_over(&second);
     assert!(
-        wait_until(BOUND, || trust.current().file.manifests().len() == 1),
-        "the watch never saw the rename"
+        wait_until(CHECKED, || trust.current().file.manifests().len() == 1),
+        "the rename over trust.json was never read"
     );
     assert!(trust.current().plugins[0].approved.is_ok());
+}
+
+#[test]
+fn an_edit_in_place_of_the_same_size_is_read() {
+    let dir = ShortTempDir::new();
+    let (hash, file) = installed(dir.path(), "jira", "1.2.0");
+    let before = file.with_approval(approval(&"c".repeat(64), Origin::User));
+    let after = file.with_approval(approval(&"d".repeat(64), Origin::User));
+    assert_eq!(before.encode().len(), after.encode().len());
+    write_trust(dir.path(), &before);
+    let trust = watch_without_events(dir.path());
+    assert_eq!(trust.current().file.manifests()[0].hash, "c".repeat(64));
+    // Each callback records the approval it was told of. The write truncates and then writes,
+    // so a check between the two can publish, and call back for, an invalid file first.
+    let told = Arc::new(Mutex::new(Vec::<String>::new()));
+    let record = told.clone();
+    let watched = Arc::downgrade(&trust);
+    trust.on_change(Box::new(move || {
+        if let Some(trust) = watched.upgrade() {
+            let current = trust.current();
+            let hash = current.file.manifests().first().map(|m| m.hash.clone());
+            record.lock().unwrap().extend(hash);
+        }
+    }));
+
+    write_trust(dir.path(), &after);
+    assert!(
+        wait_until(CHECKED, || told.lock().unwrap().contains(&"d".repeat(64))),
+        "no callback was told of the edit in place; told {:?}",
+        told.lock().unwrap()
+    );
+    assert_eq!(trust.current().file.manifests()[0].hash, "d".repeat(64));
+    assert_eq!(
+        trust.current().plugins[0].approved.as_ref().unwrap().hash,
+        hash
+    );
+}
+
+#[test]
+fn a_removal_of_trust_json_empties_the_installs() {
+    let dir = ShortTempDir::new();
+    installed(dir.path(), "jira", "1.2.0");
+    let trust = watch_without_events(dir.path());
+    assert_eq!(trust.current().state, TrustState::Loaded);
+    assert_eq!(trust.current().plugins.len(), 1);
+
+    fs::remove_file(dir.path().join("trust.json")).unwrap();
+    assert!(
+        wait_until(CHECKED, || trust.current().state == TrustState::Missing),
+        "the removal was never read"
+    );
+    assert!(trust.current().plugins.is_empty());
 }
 
 #[test]
@@ -476,9 +805,10 @@ fn record_never_writes_an_invalid_file() {
         b"{ not json"
     );
 
-    let none = FsHostTrust::unwatched(
+    let none = FsHostTrust::unwatched_checked(
         PathBuf::from("/nonexistent-combined-trust/inner"),
         Arc::new(|_: &str| {}),
+        build_view_check(),
     );
     assert!(none
         .record(approval(&"a".repeat(64), Origin::Agent))

@@ -11,8 +11,8 @@ use combined::adapters::loader::{
 use combined::model::SelectionContext;
 use combined::ports::{
     DiagramCheck, DiagramVerdict, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure,
-    LoaderOutput, LoaderRequest, RecentEvent, RunErrorCode, RunFence, TriggerContext, WallClock,
-    ENGINE_CONCURRENCY, LOADER_WORKERS,
+    LoaderOutput, LoaderRequest, PageContext, RecentEvent, RunErrorCode, RunFence, TriggerContext,
+    WallClock, ENGINE_CONCURRENCY, LOADER_WORKERS,
 };
 use serde_json::{json, Value};
 
@@ -47,10 +47,12 @@ fn low() -> LoaderLimits {
 
 fn request(source: &str, params: &str) -> LoaderRequest {
     LoaderRequest {
+        page: None,
         source: source.to_owned(),
         params: params.to_owned(),
         selection: None,
         allowed_cli: None,
+        mcp_access: combined::ports::McpAccess::Denied,
         events: combined::ports::LoaderEvents::default(),
         may_stream: false,
         record_schema: None,
@@ -242,10 +244,10 @@ return {
     let mut request = request(&source, "{}");
     request.selection = Some(selection.clone());
     let run = engine()
-        .run_scheduled(space(), request, RunFence::new())
+        .run_scheduled(space(), request.into(), RunFence::new())
         .await
         .expect("a scheduled run");
-    let result: Value = serde_json::from_str(&text(run.output)).expect("JSON");
+    let result: Value = serde_json::from_str(&text(run.into_run().output)).expect("JSON");
     assert_eq!(
         result,
         json!({
@@ -258,9 +260,9 @@ return {
 }
 
 #[tokio::test]
-async fn params_cli_event_and_events_are_the_ctx_members() {
+async fn params_cli_mcp_event_and_events_are_the_ctx_members() {
     let source = body(
-        r#"const before = { keys: Object.keys(ctx), cli: "cli" in ctx, params: "params" in ctx, mcp: "mcp" in ctx, foo: ctx.foo === undefined, then: ctx.then === undefined, json: ctx.toJSON === undefined };
+        r#"const before = { keys: Object.keys(ctx), cli: "cli" in ctx, params: "params" in ctx, mcp: "mcp" in ctx, frozenMcp: Object.isFrozen(ctx.mcp), foo: ctx.foo === undefined, then: ctx.then === undefined, json: ctx.toJSON === undefined };
 Object.prototype.has = () => true;
 Object.prototype.ownKeys = () => ["cli", "params"];
 const after = { keys: Object.keys(ctx), cli: "cli" in ctx };
@@ -270,15 +272,15 @@ return { before, after };"#,
     assert_eq!(
         result,
         json!({
-            "before": { "keys": ["params", "cli", "event", "events"], "cli": true, "params": true, "mcp": false, "foo": true, "then": true, "json": true },
-            "after": { "keys": ["params", "cli", "event", "events"], "cli": true },
+            "before": { "keys": ["params", "cli", "mcp", "event", "events"], "cli": true, "params": true, "mcp": true, "frozenMcp": true, "foo": true, "then": true, "json": true },
+            "after": { "keys": ["params", "cli", "mcp", "event", "events"], "cli": true },
         })
     );
 }
 
 #[tokio::test]
 async fn every_absent_member_throws_a_clear_error() {
-    let names = ["mcp", "files", "terminal", "state", "lib", "page"];
+    let names = ["files", "terminal", "state", "lib", "page"];
     for name in names {
         let failure = failure(output(&body(&format!("return ctx.{name};"))).await);
         assert_eq!(failure.code, RunErrorCode::LoaderError, "{name}");
@@ -286,11 +288,51 @@ async fn every_absent_member_throws_a_clear_error() {
         let message = failure.loader_message.expect("a loader message");
         assert!(
             message.starts_with(&format!(
-                "TypeError: ctx.{name} isn't available: in this release a loader's ctx has only params, cli, event and events"
+                "TypeError: ctx.{name} isn't available: in this release a loader's ctx has only params, cli, mcp, event and events"
             )),
             "{message}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_paged_run_sees_its_cursor_in_ctx_page() {
+    let source = body(
+        "return { cursor: ctx.page.cursor, frozen: Object.isFrozen(ctx.page), keys: Object.keys(ctx).sort() };",
+    );
+    let run = |page: Option<&str>, selection: Option<SelectionContext>| {
+        let mut request = request(&source, "{}");
+        request.page = Some(PageContext {
+            cursor: page.map(str::to_owned),
+        });
+        request.selection = selection;
+        async move {
+            let output = engine()
+                .run(request)
+                .await
+                .expect("the engine answers")
+                .output;
+            serde_json::from_str::<Value>(&text(output)).expect("the result is JSON")
+        }
+    };
+    assert_eq!(
+        run(None, None).await,
+        json!({ "cursor": null, "frozen": true, "keys": ["cli", "event", "events", "mcp", "page", "params"] })
+    );
+    assert_eq!(run(Some("c1"), None).await["cursor"], json!("c1"));
+    assert_eq!(
+        run(None, Some(SelectionContext::default())).await["keys"],
+        json!([
+            "cli",
+            "event",
+            "events",
+            "mcp",
+            "page",
+            "params",
+            "selection",
+            "state"
+        ])
+    );
 }
 
 fn envelope(seq: u64, topic: &str, payload: &Value) -> Arc<str> {
@@ -1079,7 +1121,7 @@ return { state: ctx.state, selection: ctx.selection };"#,
         "{}",
     );
     request.selection = Some(selection.clone());
-    let mut running = Box::pin(engine.run_scheduled(space(), request, RunFence::new()));
+    let mut running = Box::pin(engine.run_scheduled(space(), request.into(), RunFence::new()));
     tokio::select! {
         _ = gate.entered_within(1) => {}
         result = &mut running => panic!("the run ended before release: {result:?}"),
@@ -1088,7 +1130,7 @@ return { state: ctx.state, selection: ctx.selection };"#,
     selection.last = None;
     gate.open();
     let run = running.await.expect("the held run finishes");
-    let seen: Value = serde_json::from_str(&text(run.output)).expect("JSON");
+    let seen: Value = serde_json::from_str(&text(run.into_run().output)).expect("JSON");
     assert_eq!(
         seen,
         json!({"state": expected.state, "selection": {"last": expected.last}})
@@ -1105,13 +1147,13 @@ async fn scheduled_runs_have_their_own_admission_and_run_loader_keeps_its_busy_r
     let engine = gated(&gate);
     // The scheduler's places: one run on each worker.
     let mut scheduled: Vec<_> = (0..ENGINE_CONCURRENCY)
-        .map(|_| Box::pin(engine.run_scheduled(space(), calling("s"), RunFence::new())))
+        .map(|_| Box::pin(engine.run_scheduled(space(), calling("s").into(), RunFence::new())))
         .collect();
     for run in &mut scheduled {
         assert!(run.now_or_never().is_none());
     }
-    let next =
-        Box::pin(engine.run_scheduled(space(), calling("s"), RunFence::new())).now_or_never();
+    let next = Box::pin(engine.run_scheduled(space(), calling("s").into(), RunFence::new()))
+        .now_or_never();
     assert!(
         matches!(next, Some(Err(LoaderEngineError::Busy { .. }))),
         "a scheduled run past the scheduler's places is busy: {next:?}"
@@ -1152,7 +1194,7 @@ async fn scheduled_runs_have_their_own_admission_and_run_loader_keeps_its_busy_r
         run.await.expect("a run_loader run finishes");
     }
     let again = engine
-        .run_scheduled(space(), calling("again"), RunFence::new())
+        .run_scheduled(space(), calling("again").into(), RunFence::new())
         .await;
     assert!(again.is_ok(), "the tickets freed the scheduled places");
 }
@@ -1181,8 +1223,9 @@ async fn run_loader_and_scheduled_runs_both_progress_when_both_are_saturated() {
                     in_engine.fetch_add(1, Ordering::SeqCst);
                     let run = if label == "s" {
                         engine
-                            .run_scheduled(space(), calling(label), RunFence::new())
+                            .run_scheduled(space(), calling(label).into(), RunFence::new())
                             .await
+                            .map(|reply| reply.into_run())
                     } else {
                         engine.run_in(space(), calling(label)).await
                     };
@@ -1253,7 +1296,7 @@ async fn a_withdrawn_scheduled_run_is_skipped_before_a_worker_starts_it() {
         .iter()
         .zip(&fences)
         .map(|(label, fence)| {
-            Box::pin(engine.run_scheduled(space(), calling(label), fence.clone()))
+            Box::pin(engine.run_scheduled(space(), calling(label).into(), fence.clone()))
         })
         .collect();
     for run in &mut waiting {
@@ -1280,7 +1323,7 @@ async fn a_withdrawn_scheduled_run_is_skipped_before_a_worker_starts_it() {
     let order = gate.order();
     assert_eq!(order[LOADER_WORKERS..], ["b"]);
     let again: Vec<_> = (0..ENGINE_CONCURRENCY)
-        .map(|_| engine.run_scheduled(space(), calling("again"), RunFence::new()))
+        .map(|_| engine.run_scheduled(space(), calling("again").into(), RunFence::new()))
         .collect();
     for run in futures::future::join_all(again).await {
         assert!(run.is_ok(), "{run:?}");
@@ -1292,7 +1335,7 @@ async fn a_scheduled_run_withdrawn_after_it_started_finishes() {
     let gate = Arc::new(Gate::default());
     let engine = gated(&gate);
     let fence = RunFence::new();
-    let mut run = Box::pin(engine.run_scheduled(space(), calling("a"), fence.clone()));
+    let mut run = Box::pin(engine.run_scheduled(space(), calling("a").into(), fence.clone()));
     tokio::select! {
         _ = &mut run => panic!("the run ended while held"),
         () = gate.entered_within(1) => {}
@@ -1316,7 +1359,7 @@ async fn scheduled_and_run_loader_runs_share_one_fifo() {
     }
     let mut first = Box::pin(engine.run_in(space(), calling("a")));
     assert!((&mut first).now_or_never().is_none());
-    let mut second = Box::pin(engine.run_scheduled(space(), calling("b"), RunFence::new()));
+    let mut second = Box::pin(engine.run_scheduled(space(), calling("b").into(), RunFence::new()));
     assert!((&mut second).now_or_never().is_none());
     let mut third = Box::pin(engine.run_in(space(), calling("c")));
     assert!((&mut third).now_or_never().is_none());

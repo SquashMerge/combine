@@ -107,6 +107,22 @@ describe('parsePanelsChanged', () => {
     expect(independent?.announcement).not.toHaveProperty('targetGeneration');
   });
 
+  it('reads the later pages of an announcement, absent as none', () => {
+    const { plugin, withPlugin } = pluginEvent();
+    const parse = (patch: Record<string, unknown>) => {
+      const list = parsePanelsChanged(withPlugin({ ...plugin, announcement: { ...plugin.announcement, ...patch } }));
+      if (list.kind !== 'list') throw new Error('a list');
+      return list.list.panels[0]?.plugin?.announcement;
+    };
+    expect(parse({})).not.toHaveProperty('laterPages');
+    expect(parse({ laterPages: ['9007199254740993', '2'] })?.laterPages).toEqual(['9007199254740993', '2']);
+    const most = Array.from({ length: 64 }, (_, i) => String(i + 1));
+    expect(parse({ laterPages: most })?.laterPages).toHaveLength(64);
+    for (const laterPages of [[], [...most, '65'], [1], ['x'], 'n', null]) {
+      expect(() => parse({ laterPages })).toThrow();
+    }
+  });
+
   it('rejects malformed selection and publication metadata', () => {
     const { plugin, withPlugin } = pluginEvent();
     const withAnnouncement = (patch: Record<string, unknown>) =>
