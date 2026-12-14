@@ -2,9 +2,10 @@
 //! (SPEC.md, Loader output).
 
 use combined::core::{
-    format_rfc3339_ms, parse_rfc3339_ms, valid_url, ColumnSpec, Descriptor, DescriptorRefusal,
-    DescriptorSpec, PagingMode, RecordType, RecordTypeRegistry, Schema, SchemaRefusal, XAxis,
-    CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES, SCHEMA_KEYWORDS,
+    check_result, format_rfc3339_ms, parse_rfc3339_ms, valid_url, ColumnSpec, Descriptor,
+    DescriptorRefusal, DescriptorSpec, PagingMode, RecordType, RecordTypeRegistry, Schema,
+    SchemaRefusal, XAxis, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES, RECORD_MAX_BYTES,
+    SCHEMA_KEYWORDS,
 };
 use serde_json::{json, Value};
 
@@ -707,6 +708,98 @@ fn embedded_list_schemas_and_detail_links_match_the_shipped_lists() {
             properties["comments"]["items"]["required"],
             json!(["author", "created_at", "body_markdown"])
         );
+    }
+}
+
+#[test]
+fn pull_request_assignees_match_the_issue_property() {
+    let issue = registry().schema(RecordType::Issue).json();
+    let pr = registry().schema(RecordType::PullRequest).json();
+    assert_eq!(
+        pr["properties"]["assignees"],
+        issue["properties"]["assignees"]
+    );
+}
+
+#[test]
+fn pull_request_assignees_are_optional_and_bounded() {
+    let base = json!({
+        "ref": {"backend": "github", "site": "github.com", "scope": "o/r", "id": "1"},
+        "title": "T", "state": "Draft", "author": "ada",
+        "url": "https://github.com/o/r/pull/1", "head": "feature", "base": "main",
+        "updated_at": "2023-11-14T22:13:20Z",
+    });
+    let name_at_limit = "é".repeat(2048);
+    let cases = [
+        ("absent", None, None),
+        ("empty", Some(json!([])), None),
+        ("populated", Some(json!(["ada", "lin"])), None),
+        ("64 items", Some(json!(vec!["ada"; 64])), None),
+        ("4096 bytes", Some(json!([&name_at_limit])), None),
+        (
+            "null",
+            Some(Value::Null),
+            Some(("/assignees", "must be an array")),
+        ),
+        (
+            "non-array",
+            Some(json!("ada")),
+            Some(("/assignees", "must be an array")),
+        ),
+        (
+            "non-string item",
+            Some(json!(["ada", 1])),
+            Some(("/assignees/1", "must be a string")),
+        ),
+        (
+            "null item",
+            Some(json!([null])),
+            Some(("/assignees/0", "must be a string")),
+        ),
+        (
+            "65 items",
+            Some(json!(vec!["ada"; 65])),
+            Some(("/assignees", "holds 65 entries; the limit is 64")),
+        ),
+        (
+            "4097 bytes",
+            Some(json!([format!("{name_at_limit}x")])),
+            Some((
+                "/assignees/0",
+                "is 4097 bytes of JSON text; the limit is 4096",
+            )),
+        ),
+    ];
+    for (case, assignees, refusal) in cases {
+        let mut pr = base.clone();
+        if let Some(assignees) = assignees {
+            pr["assignees"] = assignees;
+        }
+        let detail = json!({"pull_request": pr, "body_markdown": "", "comments": []});
+        for (ty, record, prefix) in [
+            (RecordType::PullRequest, pr, ""),
+            (RecordType::PullRequestDetail, detail, "/pull_request"),
+        ] {
+            let name = ty.name();
+            let case = format!("{name}: {case}");
+            assert!(record.to_string().len() < RECORD_MAX_BYTES, "{case}");
+            let descriptor = Descriptor::check(&spec(name)).expect("a valid descriptor");
+            let envelope = json!({"type": name, "records": [record]}).to_string();
+            let result = check_result(registry(), &descriptor, &envelope, 1_700_000_000_000);
+            if let Some((pointer, message)) = refusal {
+                let error = result.expect_err(&case);
+                assert_eq!(error.index, Some(0), "{case}");
+                assert_eq!(error.pointer, format!("{prefix}{pointer}"), "{case}");
+                assert_eq!(
+                    error.summary,
+                    format!("record 0: the value at the pointer {message}"),
+                    "{case}"
+                );
+            } else {
+                let valid = result.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                assert_eq!(valid.records, [record], "{case}");
+            }
+        }
     }
 }
 
