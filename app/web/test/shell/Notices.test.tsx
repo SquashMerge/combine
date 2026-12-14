@@ -106,6 +106,28 @@ describe('Notices', () => {
     expect(titles()).toEqual(['Blocked: t1', 'Blocked: t2']);
   });
 
+  it('the cards +N more reveals come after it, so forward Tab from it reaches them', () => {
+    render(<Notices notices={named(['t1', 't2', 't3', 't4'])} {...props} />);
+    const toggle = screen.getByRole('button', { name: '+2 more' });
+    fireEvent.click(toggle);
+    const buttons = [...screen.getByRole('status').querySelectorAll('button')].map(
+      (button) => button.getAttribute('aria-label') ?? button.textContent,
+    );
+    expect(buttons).toEqual([
+      'Blocked: t1mac alpha permission',
+      'Dismiss Blocked: t1',
+      'Blocked: t2mac alpha permission',
+      'Dismiss Blocked: t2',
+      'Show fewer',
+      'Blocked: t3mac alpha permission',
+      'Dismiss Blocked: t3',
+      'Blocked: t4mac alpha permission',
+      'Dismiss Blocked: t4',
+    ]);
+    // The toggle keeps its place and its focus.
+    expect(screen.getByRole('button', { name: 'Show fewer' })).toBe(toggle);
+  });
+
   it('an expanded stack folds again once it no longer overflows', () => {
     const five = named(['t1', 't2', 't3', 't4', 't5']);
     const { rerender } = render(<Notices notices={five} {...props} />);

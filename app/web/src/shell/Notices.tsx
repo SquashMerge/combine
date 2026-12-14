@@ -21,32 +21,36 @@ export function Notices({ notices, onOpen, onDismiss }: NoticesProps) {
   useEffect(() => {
     if (hidden === 0) setExpanded(false);
   }, [hidden]);
-  const shown = expanded ? notices : notices.slice(0, notices.length - hidden);
+  // The toggle stays right after the cards that always show, and the cards it reveals come
+  // after it, so forward Tab from the focused toggle reaches them.
+  const always = notices.slice(0, notices.length - hidden);
+  const revealed = expanded ? notices.slice(notices.length - hidden) : [];
+  const card = (notice: AgentNotice) => {
+    const title = `${notice.state === 'blocked' ? 'Blocked' : 'Error'}: ${notice.name}`;
+    const detail = `${notice.hostName} ${folderName(notice.space.path)}${notice.kind === null ? '' : ` ${notice.kind}`}`;
+    return (
+      <div key={notice.key} className="agent-notice" data-state={notice.state}>
+        <button type="button" className="agent-notice-open" onClick={() => onOpen(notice)}>
+          <StateGlyph shape={notice.state === 'blocked' ? 'bang' : 'cross'} />
+          <span className="agent-notice-text">
+            <span className="agent-notice-title">{title}</span>
+            <span className="agent-notice-detail">{detail}</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          className="agent-notice-dismiss"
+          aria-label={`Dismiss ${title}`}
+          onClick={() => onDismiss(notice.key)}
+        >
+          ×
+        </button>
+      </div>
+    );
+  };
   return (
     <div className="agent-notices" role="status" aria-label="Notices">
-      {shown.map((notice) => {
-        const title = `${notice.state === 'blocked' ? 'Blocked' : 'Error'}: ${notice.name}`;
-        const detail = `${notice.hostName} ${folderName(notice.space.path)}${notice.kind === null ? '' : ` ${notice.kind}`}`;
-        return (
-          <div key={notice.key} className="agent-notice" data-state={notice.state}>
-            <button type="button" className="agent-notice-open" onClick={() => onOpen(notice)}>
-              <StateGlyph shape={notice.state === 'blocked' ? 'bang' : 'cross'} />
-              <span className="agent-notice-text">
-                <span className="agent-notice-title">{title}</span>
-                <span className="agent-notice-detail">{detail}</span>
-              </span>
-            </button>
-            <button
-              type="button"
-              className="agent-notice-dismiss"
-              aria-label={`Dismiss ${title}`}
-              onClick={() => onDismiss(notice.key)}
-            >
-              ×
-            </button>
-          </div>
-        );
-      })}
+      {always.map(card)}
       {hidden > 0 && (
         <button
           type="button"
@@ -57,6 +61,7 @@ export function Notices({ notices, onOpen, onDismiss }: NoticesProps) {
           {expanded ? 'Show fewer' : `+${hidden} more`}
         </button>
       )}
+      {revealed.map(card)}
     </div>
   );
 }
