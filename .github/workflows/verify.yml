@@ -78,8 +78,10 @@ jobs:
       # (CARGO_HOME and RUSTUP_HOME default to ~/.cargo and ~/.rustup), where later jobs find it.
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
+          # Use our own rustup in the runner's home, never one found on PATH: Homebrew's rustup
+          # (PATH holds /opt/homebrew/bin for gtimeout) keeps its rustc and cargo proxies off PATH.
           cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
-          if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$cargo_bin/rustup" ]; then
+          if [ ! -x "$cargo_bin/rustup" ]; then
             curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://sh.rustup.rs |
               sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
           fi
