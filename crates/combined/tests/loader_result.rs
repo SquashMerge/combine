@@ -468,7 +468,7 @@ fn k4_starter_records_fit_registry_and_paging() {
             );
         }
     }
-    assert_eq!(admitted, 8, "admitted shared envelopes");
+    assert_eq!(admitted, 9, "admitted shared envelopes");
 }
 
 fn diff(path: &str) -> Value {
