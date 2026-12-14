@@ -121,7 +121,6 @@ fn check_registry_run<'a>(
             text,
             finished,
             default,
-            true,
         )
     })
 }
@@ -157,7 +156,6 @@ fn check_scheduled_run<'a>(
                     text,
                     finished,
                     default,
-                    false,
                 )
             })
         }
@@ -762,22 +760,32 @@ fn lone_surrogate(text: &str) -> Option<InvalidOutput> {
     })
 }
 
-/// Checks the text a loader returned against its declaration.
+/// Checks a static result against its declaration and the static error policy.
 pub fn check_result(
     registry: &RecordTypeRegistry,
     descriptor: &Descriptor,
     text: &str,
     finished_ms: u64,
 ) -> Result<ValidResult, InvalidOutput> {
-    check_result_as_of(
+    let valid = check_result_as_of(
         registry,
         Declaration::Registry(descriptor),
         text,
         finished_ms,
         finished_ms,
-        false,
-    )
-    .map(|checked| checked.valid)
+    )?
+    .valid;
+    if matches!(
+        descriptor.record_type,
+        RecordType::IssueDetail | RecordType::PullRequestDetail
+    ) && valid.outcome() == ResultOutcome::EmptyWithErrors
+    {
+        return Err(envelope_violation(at(
+            "/records",
+            "cannot be empty: a static detail result cannot contain errors without a record",
+        )));
+    }
+    Ok(valid)
 }
 
 enum Declaration<'a> {
@@ -807,7 +815,6 @@ fn check_result_as_of<'a>(
     text: &'a str,
     finished_ms: u64,
     default_ms: u64,
-    allow_empty_detail_with_errors: bool,
 ) -> Result<CheckedResult<'a>, InvalidOutput> {
     if text.len() > RESULT_MAX_BYTES {
         return Err(root(format!(
@@ -949,16 +956,11 @@ fn check_result_as_of<'a>(
     }
 
     match record_type {
-        Some(RecordType::IssueDetail | RecordType::PullRequestDetail)
-            if records.len() != 1
-                && !(allow_empty_detail_with_errors
-                    && records.is_empty()
-                    && !errors.is_empty()) =>
-        {
+        Some(RecordType::IssueDetail | RecordType::PullRequestDetail) if records.len() > 1 => {
             return Err(envelope_violation(at(
                 "/records",
                 &format!(
-                    "holds {} records; a detail result holds exactly 1",
+                    "holds {} records; a detail result holds at most one record",
                     records.len()
                 ),
             )));
