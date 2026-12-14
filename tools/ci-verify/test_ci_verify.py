@@ -3,9 +3,10 @@
     python3 -I -B tools/ci-verify/test_ci_verify.py
 
 Each case runs the real script in a scratch git repository whose committed tools/verify is a
-stand-in: it logs where it ran and with which build directory, prints a line, and exits with the
-status the case asks for (or waits for TERM). The records and checkout roots are scratch
-directories, and HOME points into the scratch too, so nothing outside it is touched. Offline.
+stand-in: it logs where it ran, with which build directory and lease label, prints a line, and
+exits with the status the case asks for (or waits for TERM). The records and checkout roots are
+scratch directories, and HOME points into the scratch too, so nothing outside it is touched.
+Offline.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ SCRIPT = Path(__file__).resolve().parent.parent / "ci_verify.sh"
 STANDIN = """\
 #!/bin/sh
 printf '%s|%s|%s\\n' "$(pwd -P)" "$CARGO_TARGET_DIR" "${COMBINE_VERIFY_COLD_TRELLIS:-}" >>"$STANDIN_CALLS"
+printf '%s\\n' "${MIMIR_HEAVY_LABEL-(unset)}" >>"$STANDIN_CALLS.label"
 echo "stand-in verify ran"
 case ${STANDIN_MODE:-} in
   refuse)
@@ -168,6 +170,19 @@ class CiVerify(unittest.TestCase):
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.runs(), [[str(self.work / "checkout"), str(self.work / "target"), "1"]])
+
+    def labels(self):
+        return Path(f"{self.calls}.label").read_text().splitlines()
+
+    def test_verify_sees_a_lease_label_naming_the_commit(self):
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.labels(), [f"combine factory-verify {self.sha[:12]}"])
+
+    def test_a_lease_label_already_set_is_passed_on(self):
+        result = self.verify(MIMIR_HEAVY_LABEL="gh:run 7")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.labels(), ["gh:run 7"])
 
     def test_a_recorded_pass_is_reused_without_running(self):
         self.assertEqual(self.verify().returncode, 0)
