@@ -36,7 +36,7 @@ interface Site {
   ancestors: Element[];
   pool?: Pool;
   observedAt: number;
-  sampleAt?: number;
+  sample?: IntersectionObserverEntry;
   seenVisible: boolean;
   quietUntil: number;
   requestedQuiet: number;
@@ -80,6 +80,8 @@ export function createViewVisibility(
   let mutations: MutationObserver | undefined;
   let rebuildMutations = false;
   let watchingDetached = false;
+  let mounted = false;
+  let wasEnabled: boolean | undefined;
 
   function queue() {
     if (queued) return;
@@ -116,7 +118,8 @@ export function createViewVisibility(
     lastScroll.set(source, until);
     const affected = source === document || source === window ? sites
       : source instanceof Element ? byAncestor.get(source) : undefined;
-    for (const site of affected ?? []) {
+    if (affected === undefined || affected.size === 0) return;
+    for (const site of affected) {
       if (source !== site.target) site.quietUntil = until;
     }
     queue();
@@ -148,7 +151,7 @@ export function createViewVisibility(
     }
   }
 
-  function start() {
+  function startTracking() {
     if (typeof ResizeObserver !== 'undefined') {
       resize = new ResizeObserver((entries) => {
         for (const { target } of entries) resample(byAncestor.get(target) ?? []);
@@ -159,23 +162,22 @@ export function createViewVisibility(
       if (check.size > 0) queue();
     });
     mutations.observe(document, { childList: true });
-    window?.addEventListener('scroll', onScroll, { capture: true, passive: true });
     window?.addEventListener('resize', onResize);
     document.addEventListener('toggle', onToggle, true);
     document.addEventListener('visibilitychange', onVisibility);
   }
 
-  function stop() {
+  function stopTracking() {
+    for (const pool of pools.values()) pool.observer.disconnect();
+    pools.clear();
     resize?.disconnect();
     mutations?.disconnect();
     resize = undefined;
     mutations = undefined;
     rebuildMutations = watchingDetached = false;
-    window?.removeEventListener('scroll', onScroll, true);
     window?.removeEventListener('resize', onResize);
     document.removeEventListener('toggle', onToggle, true);
     document.removeEventListener('visibilitychange', onVisibility);
-    lastScroll = new WeakMap();
     arm(Infinity);
   }
 
@@ -232,7 +234,7 @@ export function createViewVisibility(
   }
 
   function resetSample(site: Site) {
-    site.sampleAt = undefined;
+    site.sample = undefined;
     for (const phase of Object.values(site.phases)) phase.since = undefined;
   }
 
@@ -240,6 +242,7 @@ export function createViewVisibility(
     leavePool(site);
     resetSample(site);
     site.seenVisible = false;
+    for (const phase of Object.values(site.phases)) phase.fired = false;
   }
 
   function live(site: Site) {
@@ -249,14 +252,14 @@ export function createViewVisibility(
   function sample(pool: Pool, entries: readonly IntersectionObserverEntry[]) {
     for (const entry of entries) {
       for (const site of pool.targets.get(entry.target) ?? []) {
-        if (entry.time < site.observedAt || entry.time < (site.sampleAt ?? -Infinity)) continue;
+        if (entry.time < site.observedAt || entry.time < (site.sample?.time ?? -Infinity)) continue;
         if (!live(site)) {
           suspend(site);
           continue;
         }
         const intersects = entry.isIntersecting && positive(entry.boundingClientRect) && positive(entry.intersectionRect);
         const qualifies = (phase: Phase) => intersects && entry.intersectionRatio >= phase.threshold;
-        site.sampleAt = entry.time;
+        site.sample = entry;
         const appear = site.phases.appear;
         if (appear !== undefined) {
           if (qualifies(appear)) appear.since ??= entry.time;
@@ -318,7 +321,7 @@ export function createViewVisibility(
       for (const site of sites) {
         if (site.pool === undefined) continue;
         if ((site.quietUntil > site.requestedQuiet && site.quietUntil <= time)
-          || (site.sampleAt !== undefined && transitions.some((kind) => deadline(site, site.phases[kind]) <= time))) {
+          || (site.sample !== undefined && transitions.some((kind) => deadline(site, site.phases[kind]) <= time))) {
           fresh.add(site);
           check.add(site);
         }
@@ -329,6 +332,13 @@ export function createViewVisibility(
 
   function flush() {
     queued = false;
+    if (!mounted || sites.size === 0) return;
+    if (mutations === undefined) startTracking();
+    const isEnabled = enabled();
+    if (isEnabled !== wasEnabled) {
+      for (const site of sites) check.add(site);
+      wasEnabled = isEnabled;
+    }
     changed(mutations?.takeRecords() ?? []);
     for (const pool of pools.values()) sample(pool, pool.observer.takeRecords());
     for (const site of check) {
@@ -363,7 +373,7 @@ export function createViewVisibility(
         pool.observer.unobserve(target);
         for (const site of pool.targets.get(target) ?? []) {
           site.observedAt = time;
-          site.sampleAt = undefined;
+          site.sample = undefined;
           if (site.quietUntil <= time) site.requestedQuiet = site.quietUntil;
         }
         pool.observer.observe(target);
@@ -373,15 +383,21 @@ export function createViewVisibility(
     for (const site of sites) {
       if (site.pool === undefined) continue;
       if (site.quietUntil > site.requestedQuiet) next = Math.min(next, site.quietUntil);
+      const sample = site.sample;
+      if (sample === undefined) continue;
       for (const kind of transitions) {
+        // An earlier action can synchronously retire the registration or replace its target.
+        if (!sites.has(site) || site.sample !== sample || fresh.has(site)) break;
         const phase = site.phases[kind];
-        if (phase === undefined || site.sampleAt === undefined) continue;
+        if (phase === undefined) continue;
         const due = deadline(site, phase);
-        if (site.sampleAt < due) {
+        if (sample.time < due) {
           next = Math.min(next, due);
         } else if (live(site)) {
           phase.fired = true;
           site.notify(kind);
+          changed(mutations?.takeRecords() ?? []);
+          if (check.size > 0) queue();
         } else {
           suspend(site);
         }
@@ -396,6 +412,28 @@ export function createViewVisibility(
     arm(sites.size === 0 ? Infinity : next);
   }
 
+  function mount() {
+    if (typeof IntersectionObserver === 'undefined') return;
+    mounted = true;
+    // A scroll can mount a virtual site where there was none at the time of the event.
+    window?.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    if (sites.size > 0) queue();
+    return () => {
+      mounted = false;
+      window?.removeEventListener('scroll', onScroll, true);
+      lastScroll = new WeakMap();
+      wasEnabled = undefined;
+      for (const site of sites) {
+        suspend(site);
+        forgetAncestors(site);
+      }
+      sites.clear();
+      check.clear();
+      fresh.clear();
+      stopTracking();
+    };
+  }
+
   function site(): VisibilitySite {
     let current: Site | undefined;
     function detach(site: Site) {
@@ -404,11 +442,8 @@ export function createViewVisibility(
       forgetAncestors(site);
       check.delete(site);
       fresh.delete(site);
-      if (sites.size === 0) {
-        for (const pool of pools.values()) pool.observer.disconnect();
-        pools.clear();
-        stop();
-      } else queue();
+      if (sites.size === 0) stopTracking();
+      else queue();
     }
     function dispose() {
       if (current !== undefined) detach(current);
@@ -447,7 +482,6 @@ export function createViewVisibility(
           resetSample(current);
           current.target = target;
         }
-        if (sites.size === 0) start();
         sites.add(current);
         current.notify = notify;
         check.add(current);
@@ -456,7 +490,11 @@ export function createViewVisibility(
       dispose,
     };
   }
-  return { site };
+  return {
+    mount, site,
+    // Check after the host commits its latest session, even if no table rows repainted.
+    recheck() { if (sites.size > 0) queue(); },
+  };
 }
 
 export type ViewVisibility = ReturnType<typeof createViewVisibility>;

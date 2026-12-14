@@ -6,9 +6,11 @@ import { installIntersectionObserver } from '../../support/fakeIntersectionObser
 import { FakeResizeObserver } from '../../support/terminalDom';
 
 const liveSites: VisibilitySite[] = [];
+const retireDraws: (() => void)[] = [];
 
 afterEach(() => {
   liveSites.splice(0).forEach((site) => site.dispose());
+  retireDraws.splice(0).forEach((retire) => retire());
   document.body.replaceChildren();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -24,8 +26,10 @@ function setup() {
   const io = installIntersectionObserver();
   const root = document.body.appendChild(document.createElement('main'));
   const visibility = createViewVisibility(document, () => true, viewElementIsLive);
+  const retire = visibility.mount()!;
+  retireDraws.push(retire);
   return {
-    io, root,
+    io, root, retire,
     site(rules: VisibilityRules, parent = root) {
       const target = parent.appendChild(document.createElement('div'));
       const handle = visibility.site();
@@ -47,7 +51,9 @@ async function settle() {
 it('requires positive native target and intersection areas at threshold zero', async () => {
   const io = installIntersectionObserver();
   const target = document.body.appendChild(document.createElement('div'));
-  const site = createViewVisibility(document, () => true, viewElementIsLive).site();
+  const visibility = createViewVisibility(document, () => true, viewElementIsLive);
+  const retire = visibility.mount();
+  const site = visibility.site();
   const fire = vi.fn();
   try {
     site.update(target, { appear: { threshold: 0, dwell_ms: 0 } }, fire);
@@ -71,6 +77,7 @@ it('requires positive native target and intersection areas at threshold zero', a
     expect(fire).toHaveBeenCalledExactlyOnceWith('appear');
   } finally {
     site.dispose();
+    retire?.();
   }
 });
 
@@ -142,6 +149,44 @@ it('moves scroll quiet to the last ancestor scroll even for sites mounted during
   await frame();
   expect(existing.fire).toHaveBeenCalledExactlyOnceWith('appear');
   expect(mounted.fire).toHaveBeenCalledExactlyOnceWith('appear');
+});
+
+it('retains scroll quiet across a last-site to first-site swap, and clears it on draw retirement', async () => {
+  const added = vi.spyOn(window, 'addEventListener');
+  const removed = vi.spyOn(window, 'removeEventListener');
+  const { io, root, site, frame, advance, retire } = setup();
+  const listener = added.mock.calls.find(([type]) => type === 'scroll')?.[1];
+  expect(added).toHaveBeenCalledWith('scroll', expect.any(Function), { capture: true, passive: true });
+  const old = site(appeared(0));
+  await frame();
+  root.dispatchEvent(new Event('scroll'));
+  old.handle.dispose();
+  expect(removed).not.toHaveBeenCalledWith('scroll', listener, true);
+  const replacement = site(appeared(0));
+  io.sample(replacement.target, 1);
+  await frame();
+  await advance(99);
+  await frame();
+  expect(replacement.fire).not.toHaveBeenCalled();
+  await advance(1);
+  expect(replacement.fire).not.toHaveBeenCalled();
+  await frame();
+  expect(replacement.fire).toHaveBeenCalledExactlyOnceWith('appear');
+
+  root.dispatchEvent(new Event('scroll'));
+  await settle();
+  expect(vi.getTimerCount()).toBe(1);
+  retire();
+  expect(removed).toHaveBeenCalledWith('scroll', listener, true);
+  expect(io.isObserved(replacement.target)).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+
+  const nextDraw = createViewVisibility(document, () => true, viewElementIsLive);
+  retireDraws.push(nextDraw.mount()!);
+  const receive = vi.fn();
+  nextDraw.site().update(replacement.target, appeared(0), receive);
+  await frame();
+  expect(receive).toHaveBeenCalledExactlyOnceWith('appear');
 });
 
 it('resamples at the deadline, resets interrupted dwell and latches until a recross', async () => {
@@ -261,7 +306,7 @@ it('requires a previous visible sample at the disappear threshold and never disa
   expect(fire).toHaveBeenCalledTimes(1);
 });
 
-it('parks hidden document and disclosure sites, restarts unfinished dwell, and keeps the fired latch on reveal', async () => {
+it('starts a new appearance with full dwell on known disclosure reveal', async () => {
   const { io, root, site, frame, advance } = setup();
   const details = root.appendChild(document.createElement('details'));
   details.appendChild(document.createElement('summary'));
@@ -292,10 +337,76 @@ it('parks hidden document and disclosure sites, restarts unfinished dwell, and k
   expect(io.isObserved(target)).toBe(false);
   details.open = true;
   await frame();
-  await advance(50);
+  await advance(49);
   await frame();
   expect(fire).toHaveBeenCalledTimes(1);
+  await advance(1);
+  await frame();
+  expect(fire.mock.calls).toEqual([['appear'], ['appear']]);
 });
+
+it('ends an appearance on ancestor hide without sending disappear or bypassing scroll quiet on reveal', async () => {
+  const { io, root, site, frame, advance } = setup();
+  const { target, fire } = site({ ...appeared(0.5, 30), ...disappeared(0.75) });
+  io.sample(target, 1);
+  await frame();
+  await advance(30);
+  await frame();
+  expect(fire).toHaveBeenCalledExactlyOnceWith('appear');
+
+  root.dispatchEvent(new Event('scroll'));
+  root.hidden = true;
+  io.sample(target, 0);
+  await frame();
+  expect(io.isObserved(target)).toBe(false);
+  await advance(20);
+  root.hidden = false;
+  io.sample(target, 1);
+  await frame();
+  await advance(79);
+  await frame();
+  expect(fire).toHaveBeenCalledExactlyOnceWith('appear');
+  await advance(1);
+  expect(fire).toHaveBeenCalledExactlyOnceWith('appear');
+  await frame();
+  expect(fire.mock.calls).toEqual([['appear'], ['appear']]);
+
+  root.classList.add('unrelated-change');
+  window.dispatchEvent(new Event('resize'));
+  await frame();
+  await advance(100);
+  await frame();
+  expect(fire.mock.calls).toEqual([['appear'], ['appear']]);
+});
+
+it.each(['retain', 'dispose', 'rebind'] as const)(
+  'fences a second due phase when the first callback chooses to %s the registration',
+  async (action) => {
+    const { io, site, frame, advance } = setup();
+    const rules = { ...appeared(0.5, 50), ...disappeared(0.9) };
+    const { target, handle, fire } = site(rules);
+    const next = vi.fn();
+    fire.mockImplementationOnce(() => {
+      if (action === 'dispose') handle.dispose();
+      if (action === 'rebind') handle.update(target, rules, next, 'new binding');
+    });
+    io.sample(target, 1);
+    await frame();
+    await advance(50);
+    // The same fresh sample satisfies appearance dwell and crosses below the disappearance threshold.
+    io.sample(target, 0.75);
+    await frame();
+    expect(target.isConnected).toBe(true);
+    expect(fire.mock.calls).toEqual(action === 'retain' ? [['appear'], ['disappear']] : [['appear']]);
+    expect(next).not.toHaveBeenCalled();
+    if (action === 'rebind') {
+      await frame();
+      await advance(50);
+      await frame();
+      expect(next).toHaveBeenCalledExactlyOnceWith('appear');
+    }
+  },
+);
 
 it('retires a detached target’s pending sample and waits for another full dwell once attached', async () => {
   const { io, root, site, frame, advance } = setup();

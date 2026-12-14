@@ -1,5 +1,9 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { parseDecimalU64 } from '../../../src/model/ids';
+import type { KindDraw } from '../../../src/panels/dataPanelMachine';
+import { KindResultView } from '../../../src/panels/KindResultView';
+import type { KindViewActions } from '../../../src/panels/KindResultView';
 import { loadRecordsTable } from '../../../src/renderers/lazy';
 import { View } from '../../../src/renderers/view/View';
 import type { ViewInteraction, ViewVisibilityActions } from '../../../src/renderers/view/viewInteraction';
@@ -90,6 +94,41 @@ it('samples nested list rows and descendants through their native clipping, not 
     ['outer group 30', 'inner child 30', 'piece child 30'].map((value) => [appear, [state(value)]]),
   ));
   expect(send).toHaveBeenCalledTimes(4);
+});
+
+it('keeps scroll quiet when a virtual window mounts the first authored site in a nested list', async () => {
+  const { io, interaction, send, frame, advance } = setup();
+  const view = {
+    node: 'list', item: {
+      node: 'list', items: '/children', on: on('inner {/name}', 0, 0),
+      item: { node: 'text', value: '/name' },
+    },
+  };
+  const records = Array.from({ length: 60 }, (_, index) => ({
+    children: index === 40 ? [{ name: 'visible child' }] : [],
+  }));
+  const { unmount } = render(show(view, records, interaction));
+  await frame();
+  expect(io.observers).toHaveLength(0);
+  const outer = screen.getAllByTestId('view-list')[0]!;
+  expect(within(outer).queryByText('visible child')).toBeNull();
+  outer.scrollTop = 40 * ROW;
+  fireEvent.scroll(outer);
+  await frame();
+  const outerRow = outer.querySelector('[data-view-at="/40"]')!;
+  const childRow = within(outerRow as HTMLElement).getByTestId('view-list-row');
+  expect(io.isObserved(childRow)).toBe(true);
+  io.sample(childRow, 1);
+  await frame();
+  await advance(99);
+  await frame();
+  expect(send).not.toHaveBeenCalled();
+  await advance(1);
+  expect(send).not.toHaveBeenCalled();
+  await frame();
+  expect(send).toHaveBeenCalledExactlyOnceWith(appear, [state('inner visible child')]);
+  unmount();
+  expect(io.isObserved(childRow)).toBe(false);
 });
 
 it('drops old list dwell on rebind and on virtual eviction of the row and its descendant', async () => {
@@ -235,4 +274,91 @@ it('keeps row and cell latches across a clock repaint but retires exact bindings
     ['row next record', 'cell next record'].map((v) => [appear, [state(v)]]),
   ));
   expect(send).toHaveBeenCalledTimes(4);
+});
+
+it('rechecks row and cell eligibility on KindResultView session commits without repainting the table', async () => {
+  await loadRecordsTable();
+  const { io, frame } = setup();
+  const view = {
+    node: 'table', on: on('row {/name}'), columns: [
+      { label: 'Name', cell: { node: 'text', value: '/name', on: on('cell {/name}') } },
+    ],
+  };
+  const records = [{ name: 'stable' }];
+  const zero = parseDecimalU64('0');
+  const draw: KindDraw = {
+    token: 1, kind: { hash: 'kind', definition: { view } },
+    content: {
+      space: '/work', panel: 'panel', resultId: parseDecimalU64('1'),
+      descriptorHash: 'descriptor', kindHash: 'kind',
+      descriptor: { recordType: 'example', columns: null, xAxis: null },
+      result: { records, errors: [], asOf: null }, appended: zero, linesDropped: zero,
+    },
+  };
+  const setState = vi.fn();
+  let connected = false;
+  const actions: KindViewActions = {
+    isShown: () => true, readSession: () => connected ? { setState } : null,
+  };
+  const openUrlPort = { openUrl: vi.fn() };
+  const onPrepared = vi.fn();
+  function kind() {
+    return <KindResultView
+      draw={draw} records={records} preparing={false} visible greyed={!connected}
+      actions={actions} openUrlPort={openUrlPort} onPrepared={onPrepared}
+    />;
+  }
+  const commit = () => act(async () => {});
+  const { rerender } = render(kind());
+  await commit();
+  const row = screen.getByTestId('view-table-row');
+  const cell = within(row).getByTestId('view-piece-text');
+  const expectSites = (observed: boolean) => {
+    expect(screen.getByTestId('view-table-row')).toBe(row);
+    expect(within(row).getByTestId('view-piece-text')).toBe(cell);
+    expect(io.isObserved(row)).toBe(observed);
+    expect(io.isObserved(cell)).toBe(observed);
+  };
+  expectSites(false);
+  io.sample(row, 1);
+  io.sample(cell, 1);
+  await frame();
+  expect(setState).not.toHaveBeenCalled();
+
+  connected = true;
+  rerender(kind());
+  await commit();
+  expectSites(true);
+  expect(setState).not.toHaveBeenCalled();
+  await frame();
+  const firstAppearance = [[key, 'row stable', appear], [key, 'cell stable', appear]];
+  expect(setState.mock.calls).toEqual(expect.arrayContaining(firstAppearance));
+  expect(setState).toHaveBeenCalledTimes(2);
+
+  const previous = io.observers.find(({ targets }) => targets.has(row))!;
+  io.sample(row, 0);
+  io.sample(cell, 0);
+  previous.queueFrame();
+  io.sample(row, 1);
+  io.sample(cell, 1);
+  previous.queueFrame();
+  const late = previous.takeRecords();
+  connected = false;
+  rerender(kind());
+  await commit();
+  expectSites(false);
+  previous.deliver(late);
+  await frame();
+  expect(setState).toHaveBeenCalledTimes(2);
+
+  connected = true;
+  rerender(kind());
+  await commit();
+  expectSites(true);
+  previous.deliver(late);
+  await commit();
+  expect(setState).toHaveBeenCalledTimes(2);
+  await frame();
+  expect(setState.mock.calls.slice(2)).toEqual(expect.arrayContaining(firstAppearance));
+  expect(setState).toHaveBeenCalledTimes(4);
 });

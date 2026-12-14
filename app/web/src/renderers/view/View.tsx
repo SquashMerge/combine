@@ -242,13 +242,16 @@ export function View({
     if (!preparing) onRelativeBoundary?.(relativeUntilMs);
   }, [onRelativeBoundary, preparing, relativeUntilMs]);
 
-  const visibilityActions = preparing ? undefined : interaction?.visibility;
-  const visibility = useMemo(() => visibilityActions === undefined ? undefined
-    : createViewVisibility(document, visibilityActions.enabled, viewElementIsLive), [view, visibilityActions]);
-
-  if (preparing) return null;
   // A live clock batch can fail independently of siblings that have already drawn.
   const liveMarkdownFailure = onRelativeBoundary !== undefined && markdown?.ok === false && table?.ok !== false;
+  const drawsTree = !preparing && tree !== null && (readiness.status !== 'failed' || liveMarkdownFailure);
+  const visibilityActions = drawsTree ? interaction?.visibility : undefined;
+  const visibility = useMemo(() => visibilityActions === undefined ? undefined
+    : createViewVisibility(document, visibilityActions.enabled, viewElementIsLive), [view, visibilityActions]);
+  useLayoutEffect(() => visibility?.mount(), [visibility]);
+  useLayoutEffect(() => { visibility?.recheck(); });
+
+  if (preparing) return null;
   if (readiness.status === 'failed' && !liveMarkdownFailure) return <Alert {...readiness} />;
   const loadMore = paging !== undefined && recordCollection(view) !== null ? <LoadMore paging={paging} /> : null;
   if (tree === null) {
