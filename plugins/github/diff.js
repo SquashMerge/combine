@@ -147,7 +147,8 @@ function section(lines) {
   return { path, old_path, status, mode, binary, additions, deletions, start, end: lines.start };
 }
 
-function headerOnly(status, { index, oldMode }) {
+function headerOnly(status, { index, oldMode, similarity = 100, dissimilarity = 0 }) {
+  if (similarity < 100 || dissimilarity > 0) return false;
   if (status === "Added" || status === "Deleted") {
     const oid = status === "Added" ? index?.after : index?.before;
     return oid !== undefined && EMPTY_BLOBS.some((empty) => empty.startsWith(oid));

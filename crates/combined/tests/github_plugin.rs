@@ -1873,6 +1873,41 @@ async fn github_g3_diff_parses_git_sections() {
         assert_eq!(record["deletions"], 0);
     }
 
+    // Absent an index, the change score alone still requires a body.
+    for (header, markers, status, old_path, path) in [
+        (
+            rename.replace("100%", "90%"),
+            "--- a/old b/side\t\n+++ b/new and space\t\n",
+            "Renamed",
+            Some("old b/side"),
+            "new and space",
+        ),
+        (
+            copy.replace("100%", "90%"),
+            "--- \"a/caf\\303\\251\\\\tab\\t\\\"\"\n+++ \"b/caf\\303\\251-copy\"\n",
+            "Copied",
+            Some("café\\tab\t\""),
+            "café-copy",
+        ),
+        (
+            [mode, "dissimilarity index 60%\n"].concat(),
+            "--- a/file with b/side\t\n+++ b/file with b/side\t\n",
+            "Modified",
+            None,
+            "file with b/side",
+        ),
+    ] {
+        assert_pr_error(&run(&header).await, DIFF, "source_failed", BAD_DIFF);
+        let patch = format!("{header}{markers}@@ -1 +1 @@\n-old\n+new\n");
+        let mut expected = diff_record(path, status, &patch, false, [1, 1]);
+        if let Some(old_path) = old_path {
+            expected["old_path"] = json!(old_path);
+        }
+        let observation = run(&patch).await;
+        assert_eq!(passed(&observation).records, [expected]);
+        assert_pr_page(DIFF, &observation.0);
+    }
+
     let before = added_diff("neighbor", "first");
     let path = "file with b/side";
     let delete = deleted_diff(path, "regular file");
