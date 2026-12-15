@@ -194,8 +194,14 @@ pub fn display_entry(entry: &Entry, state: EntryState) -> String {
             marked(entry.ttl_ms, entry.ttl_ms_or_default()),
         ),
     };
+    let not_found = entry.not_found.as_ref().map_or_else(String::new, |nf| {
+        format!(
+            "  not found: exit status {} doesn't back off while {} has no failure on record\n",
+            nf.status, nf.check
+        )
+    });
     format!(
-        "{label}: {state}\n  {command}\n  cwd: the space directory\n  {details}\n  definition hash: {hash}\n",
+        "{label}: {state}\n  {command}\n  cwd: the space directory\n  {details}\n{not_found}  definition hash: {hash}\n",
         label = entry.label,
         command = words.join(" "),
         hash = entry.definition_hash,

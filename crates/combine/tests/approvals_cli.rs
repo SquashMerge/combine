@@ -687,6 +687,26 @@ fn approving_a_changed_entry_records_the_new_hash() {
 }
 
 #[test]
+fn the_display_shows_a_not_found_exit() {
+    let text = json!({"version": 1, "cli": [
+        {"label": "look", "program": "/usr/bin/look", "args": ["x"], "ttl_ms": 0,
+         "output": "text", "not_found": {"status": 1, "check": "probe"}},
+        {"label": "probe", "program": "/usr/bin/probe"}
+    ]})
+    .to_string();
+    let parsed = settings::parse(&text).unwrap();
+    let look = display_entry(parsed.entry("look").unwrap(), EntryState::Pending);
+    assert!(
+        look.contains(
+            "  output: text; timeout: 8000 ms (default); ttl: 0 ms\n  not found: exit status 1 doesn't back off while probe has no failure on record\n  definition hash: "
+        ),
+        "{look}"
+    );
+    let probe = display_entry(parsed.entry("probe").unwrap(), EntryState::Pending);
+    assert!(!probe.contains("not found:"), "{probe}");
+}
+
+#[test]
 fn a_written_file_is_mode_0600_with_no_temp_file_left() {
     let dir = ShortTempDir::new();
     write_fixture(dir.path());
