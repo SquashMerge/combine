@@ -5,6 +5,7 @@ import type { DecimalU64, HostId } from '../../src/model/ids';
 import { PANELS_LOADING, type PanelList, type PanelsEvent } from '../../src/model/panels';
 import type { SpaceKey } from '../../src/model/space';
 import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
+import { pagedSummary, PANEL } from '../fixtures/paging';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -46,6 +47,33 @@ const settle = () => act(() => Promise.resolve());
 const loading = (path: string): PanelsEvent => listEvent(path, list(path, PANELS_LOADING));
 
 describe('useSpaceLayout after a reconnect', () => {
+  it('retires the old attempt slot before rendering and admits a fresh offer only under the new watch', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    const base = '10' as DecimalU64;
+    const offer = { base, tail: base, cursor: 'next' };
+    const panels = { ...list(ONE.path), panels: [pagedSummary(base)] };
+    act(() => panelPort.emit(listEvent(ONE.path, panels)));
+    const initial = view.result.current.pageAttempts!.get(PANEL)!;
+    expect(initial.canAuto(offer)).toBe(true);
+    act(() => {
+      panelPort.emit({ kind: 'disconnected', hostId: HOST_A, nativeSession: '1' as DecimalU64 });
+      expect(initial.isLive()).toBe(false);
+      expect(initial.canAuto(offer)).toBe(false);
+      initial.record(offer);
+    });
+    await settle();
+    act(() => panelPort.emit(listEvent(ONE.path, panels, HOST_A, '2', '1')));
+    expect(view.result.current.pageAttempts).toBeNull();
+    act(() => panelPort.emit(listEvent(ONE.path, panels, HOST_A, '2', '2')));
+    const replacement = view.result.current.pageAttempts!.get(PANEL)!;
+    expect(replacement).not.toBe(initial);
+    expect(replacement.isLive()).toBe(true);
+    expect(replacement.canAuto(offer)).toBe(true);
+    expect(initial.canAuto(offer)).toBe(false);
+  });
+
   it('a_loading_list_after_a_reconnect_keeps_the_last_list', async () => {
     const panelPort = new MemoryPanelPort();
     const view = mount(new MemoryLayoutPort(), panelPort);

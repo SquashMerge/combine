@@ -168,6 +168,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::SelectionSet(_)
             | DaemonMessage::SelectionCleared(_)
             | DaemonMessage::PageRequested(_)
+            | DaemonMessage::PanelRefreshRequested(_)
             | DaemonMessage::SpacePlugins(_)
             | DaemonMessage::PanelClosed(_)
             | DaemonMessage::PanelPinned(_)
@@ -1337,6 +1338,15 @@ mod tests {
             let decoded = decode(message);
             assert!(IpcTerminalEvent::from_message(&decoded).is_none());
         }
+    }
+
+    #[test]
+    fn v5_refresh_reply_is_not_a_terminal_event() {
+        let message = decode(&json!({
+            "type": "panel_refresh_requested", "request": 9007199254740993u64,
+            "space": "/work", "panel": "issues", "outcome": "ignored"
+        }));
+        assert!(IpcTerminalEvent::from_message(&message).is_none());
     }
 }
 

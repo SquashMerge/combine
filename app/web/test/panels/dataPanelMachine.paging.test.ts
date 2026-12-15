@@ -105,6 +105,19 @@ describe('Load more', () => {
     expect(effectsOf(held.effects, 'requestPage')[0]?.cursor).toBe('c3');
   });
 
+  it.each(['base', 'tail', 'cursor'] as const)('compares the captured %s immediately before requesting a page', (field) => {
+    const listed = withLater(['11']);
+    const token = effectsOf(listed.effects, 'fetchPage')[0]!.token;
+    const { state } = drive(listed.state, { kind: 'pageFetched', token, content: pageContent('11', [issue(3)], 'c3') });
+    const expected = { base: '10' as DecimalU64, tail: '11' as DecimalU64, cursor: 'c3' };
+    const outdated = drive(state, { kind: 'loadMore', expected: { ...expected, [field]: '9' } });
+    expect(outdated.state).toBe(state);
+    expect(effectsOf(outdated.effects, 'requestPage')).toEqual([]);
+    const admitted = drive(state, { kind: 'loadMore', expected });
+    expect(pagesOf(admitted.state.plugin).request).toMatchObject(expected);
+    expect(effectsOf(admitted.effects, 'requestPage')).toEqual([{ kind: 'requestPage', token: expect.any(Number), cursor: 'c3' }]);
+  });
+
   it('is ignored with no offer', () => {
     const drawn = drawnFirstPage('10', pageContent('10', [issue(1)], null));
     expect(drive(drawn.state, { kind: 'loadMore' }).effects).toEqual([]);

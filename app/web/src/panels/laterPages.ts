@@ -1,4 +1,4 @@
-import type { DecimalU64 } from '../model/ids';
+import { compareDecimalU64, type DecimalU64 } from '../model/ids';
 import type { ResultAnnouncement } from '../model/panels';
 import type { JsonObject, RecordsResult } from '../model/records';
 import { resolvePointer } from '../renderers/view/binder';
@@ -75,6 +75,46 @@ export interface HeldPage {
   result: RecordsResult;
 }
 
+export interface PageOffer {
+  base: DecimalU64;
+  tail: DecimalU64;
+  cursor: string;
+}
+
+/** The accepted watch owns this slot, not the tile drawing the panel. */
+export interface PageAttempts {
+  /** Watch lifetime only; the caller must check its own draw and offer. */
+  isLive(): boolean;
+  /** The live watch's accepted first-page offer, whether or not it has a cursor. */
+  currentFirstPage(): Readonly<ResultAnnouncement> | null;
+  canAuto(offer: PageOffer): boolean;
+  record(offer: PageOffer): void;
+}
+
+export function createPageAttempts(
+  isLive: () => boolean,
+  isCurrent: (offer: PageOffer) => boolean,
+  firstPage: () => Readonly<ResultAnnouncement> | null = () => null,
+): PageAttempts {
+  let highest: PageOffer | undefined;
+  return {
+    isLive,
+    currentFirstPage: () => isLive() ? firstPage() : null,
+    canAuto(offer) {
+      if (!isLive() || !isCurrent(offer)) return false;
+      if (highest === undefined) return true;
+      const base = compareDecimalU64(offer.base, highest.base);
+      return base > 0 || (base === 0 && compareDecimalU64(offer.tail, highest.tail) > 0 && offer.cursor !== highest.cursor);
+    },
+    record({ base, tail, cursor }) {
+      if (!isLive()) return;
+      if (highest === undefined || (compareDecimalU64(base, highest.base) || compareDecimalU64(tail, highest.tail)) > 0) {
+        highest = { base, tail, cursor };
+      }
+    },
+  };
+}
+
 /** What a paged View panel holds beyond its first page. */
 export interface LaterPages {
   /** The first page these pages follow. */
@@ -85,8 +125,8 @@ export interface LaterPages {
   /** Listed pages the daemon no longer holds. */
   gone: DecimalU64[];
   pulling: { token: number; resultId: DecimalU64 } | null;
-  /** The `request_page` awaiting its answer, made for the first page `base`. */
-  request: { token: number; cursor: string; base: DecimalU64 } | null;
+  /** The `request_page` awaiting its answer and the accepted first-page announcement it used. */
+  request: (PageOffer & { token: number; session: number; announcement: ResultAnnouncement }) | null;
   /** A page the daemon published that its announcement doesn't list yet. */
   awaiting: DecimalU64 | null;
   /** Why the last Load more didn't load; the view says it. */
@@ -108,6 +148,8 @@ export interface LaterPagesView {
   loaded: number;
   /** The cursor of the next page, when the drawn pages end with an offer. */
   offer: string | null;
+  /** The last result in the drawn prefix (the first page if there is no drawn later page). */
+  tail: DecimalU64;
   truncated: boolean;
   /** The drawn pages stop at a listed page the daemon no longer holds. */
   missing: boolean;
@@ -137,12 +179,14 @@ export function laterPagesOf(input: {
 
   const first = draw.content.result;
   const prefix: RecordsResult[] = [first];
+  let tail = drawn.resultId;
   let missing = false;
   let waiting = false;
   for (const id of pages.announced) {
     const held = pages.held.find((page) => page.resultId === id);
     if (held !== undefined) {
       prefix.push(held.result);
+      tail = held.resultId;
     } else {
       if (pages.gone.includes(id)) missing = true;
       else waiting = true;
@@ -164,6 +208,7 @@ export function laterPagesOf(input: {
     records,
     loaded: records.length,
     offer,
+    tail,
     truncated,
     missing,
     waiting,

@@ -1,0 +1,33 @@
+{
+  "panelRefreshRequestedAdmitted": {
+    "kind": "panel_refresh_requested",
+    "hostId": "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c",
+    "nativeSession": "2",
+    "request": "9007199254740993",
+    "space": "/work",
+    "panel": "issues",
+    "token": "0123456789abcdef0123456789abcdef",
+    "outcome": "admitted"
+  },
+  "panelRefreshRequestedIgnored": {
+    "kind": "panel_refresh_requested",
+    "hostId": "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c",
+    "nativeSession": "2",
+    "request": "9007199254740994",
+    "space": "/work",
+    "panel": "issues",
+    "token": "1123456789abcdef0123456789abcdef",
+    "outcome": "ignored"
+  },
+  "panelRefreshError": {
+    "kind": "panel_refresh_error",
+    "hostId": "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c",
+    "nativeSession": "2",
+    "request": "9007199254740995",
+    "space": "/work",
+    "panel": "issues",
+    "token": "2123456789abcdef0123456789abcdef",
+    "code": "invalid_request",
+    "message": "the connection isn't watching that space"
+  }
+}

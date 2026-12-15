@@ -11,12 +11,13 @@ use combined::core::{
     render, select, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ConnectionId,
     DependentCacheLimits, EventBus, EventLimits, IdSource, LastGoodMark, ManifestRefusal,
     NonNullSelectionValue, PanelFolder, PanelRead, PanelStore, PanelTiming, PluginPanelStatus,
-    ProblemCode, ProjectOrder, RecordTypeRegistry, RefreshRefusal, ResultRefusal, ResultShape,
-    RunDescriptor, RunOrder, RunOutcome, RunTicket, ScheduledPreparation, ScheduledResult,
-    Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming,
-    SelectionOperation, SelectionStore, TriggerEvent, UserApproval, ValidatedScheduledCompletion,
-    APPROVAL_OVERLAY_MAX, EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX,
-    RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    ProblemCode, ProjectOrder, RecordTypeRegistry, RefreshRefusal, Refreshed, ResultRefusal,
+    ResultShape, RunDescriptor, RunOrder, RunOutcome, RunTicket, ScheduledPreparation,
+    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
+    SchedulerTiming, SelectionOperation, SelectionReadRefusal, SelectionRefreshRefusal,
+    SelectionStore, TriggerEvent, UserApproval, ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX,
+    EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
+    SPEC_SPACE_RUNS,
 };
 use combined::model::{
     ContentHash, EventCursor, EventSource, Millis, Origin, PluginPanelFile, PluginRef, Provenance,
@@ -306,6 +307,46 @@ impl SelectionRig {
             .result_id()
     }
 
+    fn view_offer(&self, space: &SpaceId, panel: &str, id: ConnectionId) -> (u64, u64, u64) {
+        let announced = self
+            .rig
+            .sched
+            .client_announcements(space, id, Millis(self.rig.now));
+        let result = announced[panel].result.as_ref().unwrap();
+        (
+            self.panels.get(space, panel).unwrap().0.revision,
+            result.target_generation.unwrap_or(result.generation),
+            result.result_id,
+        )
+    }
+
+    fn request_view_refresh(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        connection: ConnectionId,
+        provenance: Provenance,
+    ) -> Result<Option<Refreshed>, SelectionRefreshRefusal> {
+        let offer = self.view_offer(space, panel, connection);
+        let generation = self.rig.sched.is_dependent(space, panel).then_some(offer.1);
+        self.rig.sched.refresh_from_view(
+            space,
+            panel,
+            connection,
+            (offer.2, generation, provenance),
+            Some(offer),
+            Millis(self.rig.now),
+        )
+    }
+
+    fn finish_issue_loads(&mut self) {
+        while !self.rig.runs.is_empty() {
+            for run in self.rig.take_runs() {
+                self.finish(&run, "[]");
+            }
+        }
+    }
+
     fn only_run(&mut self) -> RunOrder {
         let [run]: [RunOrder; 1] = self.rig.take_runs().try_into().expect("one dispatch");
         run
@@ -580,6 +621,703 @@ fn an_interval_reader_failing_the_same_way_again_marks_no_wire_change() {
         std::slice::from_ref(&space),
         "a result is announced"
     );
+}
+
+#[test]
+fn due_idle_attached_selection_stale_cache_ignores_automatic_refresh() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    assert!(s.rig.sched.connect_selection(B));
+    let space = s.load("/work/attached", &[("prs", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    s.turn(&space, vec![(B, "picked_pr", restore(picked_pr(1)))]);
+    let producer = s.only_run();
+    s.finish(&producer, "[]");
+    let cached = s.result_id(&space, "detail", B).unwrap();
+
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(1)))]);
+    let attempt = s.only_run();
+    assert_eq!(s.result_id(&space, "detail", A), Some(cached));
+    s.fail(&attempt, "the source is down");
+    s.turn(&space, vec![(B, "picked_pr", gesture(Value::Null))]);
+    s.rig.now += 10_000;
+    let now = Millis(s.rig.now);
+    let offer = s.view_offer(&space, "detail", A);
+    assert_eq!(offer.1, attempt.generation);
+    assert_eq!(offer.2, cached);
+    let state = s.rig.sched.client_view(&space, "detail", A, now);
+    let status = state.status().unwrap();
+    assert!(!status.queued && !status.deferred && !status.running);
+    let announced = &s.rig.sched.client_announcements(&space, A, now)["detail"];
+    let result = announced.result.as_ref().unwrap();
+    assert!(result.failed && !result.stale, "the wire mark is failed");
+    assert!(s
+        .rig
+        .sched
+        .retained_client_result(&space, "detail", A, cached)
+        .is_ok());
+    assert_eq!(s.rig.sched.next_deadline(), Some(now));
+    assert_eq!(
+        s.rig.sched.refresh_from_view(
+            &space,
+            "detail",
+            A,
+            (cached, Some(offer.1), Provenance::Automatic),
+            Some(offer),
+            now,
+        ),
+        Ok(None),
+        "the failed mark must not mask the selection-stale draw fence"
+    );
+    assert_eq!(s.rig.sched.client_view(&space, "detail", A, now), state);
+    assert_eq!(s.rig.sched.next_deadline(), Some(now));
+    assert!(s.rig.sched.drain_effects().is_empty());
+    s.rig.sched.queue_consistency().unwrap();
+}
+
+#[test]
+fn view_and_timer_share_one_interval_for_all_viewers_in_either_order() {
+    for view_first in [false, true] {
+        let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+        for connection in [A, B] {
+            assert!(s.rig.sched.connect_selection(connection));
+        }
+        let space = s.load("/work/shared-interval", &[("issues", "list")]);
+        s.finish_issue_loads();
+        s.turn(&space, vec![]);
+        let due = s.rig.sched.next_deadline().unwrap();
+        let head = s.rig.head(&space);
+        let starting = generation(&s.rig, &space, "issues");
+        s.rig.now = due.0 - 1;
+        assert_eq!(
+            s.request_view_refresh(&space, "issues", A, Provenance::Automatic),
+            Ok(None)
+        );
+        assert_eq!(s.rig.sched.next_deadline(), Some(due));
+
+        s.rig.now = due.0;
+        if view_first {
+            assert!(s
+                .request_view_refresh(&space, "issues", A, Provenance::Automatic)
+                .unwrap()
+                .is_some());
+        } else {
+            s.rig.tick(due.0);
+        }
+        for connection in [A, B, A, B] {
+            assert_eq!(
+                s.request_view_refresh(&space, "issues", connection, Provenance::Automatic),
+                Ok(None)
+            );
+        }
+        s.rig.tick(due.0);
+        let run = s.only_run();
+        assert_eq!(run.generation, starting + 1);
+        assert!(run.trigger.is_none());
+        assert!(s.rig.cancels().is_empty());
+        s.finish(&run, "[]");
+        let read = s.rig.bus.read(&space, head);
+        assert_eq!(read.events.len(), 1);
+        assert_eq!(read.events[0].topic, "issue.refreshed");
+        assert_eq!(read.events[0].provenance, Provenance::Automatic);
+        assert!(read.events[0].cause.is_none());
+        assert_eq!(s.rig.sched.next_deadline(), Some(Millis(due.0 + 10_000)));
+        assert!(s.rig.take_runs().is_empty());
+    }
+}
+
+#[test]
+fn view_intervals_run_only_the_due_client_with_its_own_input() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    for connection in [A, B] {
+        assert!(s.rig.sched.connect_selection(connection));
+    }
+    let space = s.load(
+        "/work/client-interval",
+        &[("prs", "prs"), ("detail", "primary")],
+    );
+    s.finish_setters();
+    for (connection, value) in [(A, 1), (B, 2)] {
+        s.turn(
+            &space,
+            vec![(connection, "picked_pr", restore(picked_pr(value)))],
+        );
+        let initial = s.only_run();
+        s.finish(&initial, "[]");
+        s.rig.now += 1_000;
+    }
+    let due_a = s.rig.sched.next_deadline().unwrap();
+    s.rig.now = due_a.0;
+    let offer_a = s.view_offer(&space, "detail", A);
+    let offer_b = s.view_offer(&space, "detail", B);
+    assert_eq!(
+        s.rig.sched.refresh_from_view(
+            &space,
+            "detail",
+            B,
+            (offer_a.2, Some(offer_a.1), Provenance::Automatic),
+            Some(offer_b),
+            due_a,
+        ),
+        Ok(None)
+    );
+    assert!(s
+        .request_view_refresh(&space, "detail", A, Provenance::Automatic)
+        .unwrap()
+        .is_some());
+    s.rig.step();
+    let first = s.only_run();
+    assert_eq!(run_state(&first).0, &pr_state(1));
+    assert_eq!(s.view_offer(&space, "detail", B), offer_b);
+    assert_eq!(
+        s.request_view_refresh(&space, "detail", B, Provenance::Automatic),
+        Ok(None)
+    );
+    let due_b = Millis(due_a.0 + 1_000);
+    assert_eq!(s.rig.sched.next_deadline(), Some(due_b));
+    s.rig.now = due_b.0;
+    assert!(s
+        .request_view_refresh(&space, "detail", B, Provenance::Automatic)
+        .unwrap()
+        .is_some());
+    s.rig.step();
+    let second = s.only_run();
+    assert_eq!(run_state(&second).0, &pr_state(2));
+    assert!(s.rig.sched.has_run_ticket(first.ticket));
+}
+
+#[test]
+fn settled_selection_clear_ignores_the_pre_clear_view_offer() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    assert!(s.rig.sched.connect_selection(B));
+    let space = s.load(
+        "/work/cleared-view",
+        &[("prs", "prs"), ("detail", "primary")],
+    );
+    s.finish_setters();
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(1)))]);
+    let first = s.only_run();
+    s.finish(&first, "[]");
+    let former = s.view_offer(&space, "detail", A);
+    s.offer(&space);
+
+    // The clear has settled, but the connection hasn't received the replacement offer yet.
+    s.turn(&space, vec![(A, "picked_pr", gesture(Value::Null))]);
+    let now = Millis(s.rig.now);
+    let empty = s.rig.sched.client_view(&space, "detail", A, now);
+    assert!(empty.is_empty());
+    assert_ne!(empty.generation(), Some(former.1));
+    let announcements = s.rig.sched.client_announcements(&space, A, now);
+    assert!(announcements["detail"].result.is_none());
+    let deadline = s.rig.sched.next_deadline();
+    let head = s.rig.head(&space);
+    s.rig.sched.take_wire_changes();
+    s.rig.sched.take_page_ends();
+
+    for provenance in [Provenance::Automatic, Provenance::Gesture] {
+        assert_eq!(
+            s.rig.sched.refresh_from_view(
+                &space,
+                "detail",
+                A,
+                (former.2, Some(former.1), provenance),
+                Some(former),
+                now,
+            ),
+            Ok(None)
+        );
+    }
+    // An empty client that never had work and a nonmember aren't cleared draws.
+    for connection in [B, C] {
+        assert_eq!(
+            s.rig.sched.refresh_from_view(
+                &space,
+                "detail",
+                connection,
+                (former.2, Some(former.1), Provenance::Gesture),
+                Some(former),
+                now,
+            ),
+            Err(SelectionRefreshRefusal::Input(SelectionReadRefusal::Gone))
+        );
+    }
+    assert_eq!(s.rig.sched.client_view(&space, "detail", A, now), empty);
+    assert_eq!(
+        s.rig.sched.client_announcements(&space, A, now),
+        announcements
+    );
+    assert_eq!(s.rig.sched.next_deadline(), deadline);
+    assert_eq!(s.rig.head(&space), head);
+    assert!(s.rig.sched.take_wire_changes().is_empty());
+    assert!(s.rig.sched.take_page_ends().is_empty());
+    assert!(s.rig.sched.drain_effects().is_empty());
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.queue_consistency().unwrap();
+
+    s.rig.sched.invalidate_selection(&space);
+    assert_eq!(
+        s.rig.sched.refresh_from_view(
+            &space,
+            "detail",
+            A,
+            (former.2, Some(former.1), Provenance::Gesture),
+            Some(former),
+            now,
+        ),
+        Err(SelectionRefreshRefusal::Input(
+            SelectionReadRefusal::NotReady
+        ))
+    );
+}
+
+#[test]
+fn unchanged_input_failure_allows_fresh_retained_gesture() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    let space = s.load(
+        "/work/retry-gesture",
+        &[("prs", "prs"), ("detail", "primary")],
+    );
+    s.finish_setters();
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(1)))]);
+    let first = s.only_run();
+    s.finish(&first, "[]");
+    let former = s.view_offer(&space, "detail", A);
+    let retry = s.refresh_client(&space, "detail", A);
+    s.fail(&retry, "the source is down");
+    let current = s.view_offer(&space, "detail", A);
+    assert_eq!(current.2, former.2);
+    assert_eq!(current.1, retry.generation);
+    assert_ne!(current.1, former.1);
+    let now = Millis(s.rig.now);
+    for offer in [former, current] {
+        assert_eq!(
+            s.rig.sched.refresh_from_view(
+                &space,
+                "detail",
+                A,
+                (former.2, Some(former.1), Provenance::Gesture),
+                Some(offer),
+                now,
+            ),
+            Ok(None),
+        );
+    }
+    assert!(s.rig.sched.drain_effects().is_empty());
+    let admitted = s
+        .request_view_refresh(&space, "detail", A, Provenance::Gesture)
+        .unwrap()
+        .unwrap();
+    s.rig.step();
+    let fresh = s.only_run();
+    assert_eq!(fresh.generation, admitted.generation);
+    assert_eq!(run_state(&fresh), run_state(&first));
+    s.finish(&fresh, "[]");
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(2)))]);
+    let replacement = s.only_run();
+    s.fail(&replacement, "the source is still down");
+    assert!(
+        s.result_id(&space, "detail", A).is_some(),
+        "the old draw is still visible"
+    );
+    assert_eq!(
+        s.request_view_refresh(&space, "detail", A, Provenance::Gesture),
+        Ok(None)
+    );
+    assert!(s.rig.sched.drain_effects().is_empty());
+}
+
+#[test]
+fn view_refresh_rejects_a_draw_reoffered_after_a_shared_revision_change() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    let space = s.load("/work/shared-seal", &[("manual", "plain")]);
+    s.finish_issue_loads();
+    s.turn(&space, vec![]);
+    let former = s.view_offer(&space, "manual", A);
+    s.read_file(
+        &space,
+        "manual",
+        r#"{"version":1,"title":"Other","plugin":"focus@1/plain"}"#,
+    );
+    s.rig.sched.set_panels(
+        &space,
+        s.panels.plugin_panels(&space),
+        Millis(s.rig.now),
+        s.rig.wall,
+    );
+    s.turn(&space, vec![]);
+    let updated = s.only_run();
+    s.fail(&updated, "the source is down");
+    let current = s.view_offer(&space, "manual", A);
+    assert_ne!(current.0, former.0);
+    assert_eq!(current.1, updated.generation);
+    assert_eq!(current.2, former.2);
+    assert_eq!(
+        s.request_view_refresh(&space, "manual", A, Provenance::Gesture),
+        Ok(None)
+    );
+    assert!(s.rig.sched.drain_effects().is_empty());
+    assert!(s.rig.take_runs().is_empty());
+    let plugin = install_focus(&s.rig.trust, LOADER);
+    s.rig.trust.break_plugin(&plugin, "files changed");
+    s.rig.sync_trust();
+    s.turn(&space, vec![]);
+    assert!(matches!(
+        s.rig.sched.refresh_from_view(
+            &space,
+            "manual",
+            A,
+            (current.2, None, Provenance::Gesture),
+            Some(current),
+            Millis(s.rig.now),
+        ),
+        Err(SelectionRefreshRefusal::Evaluation(
+            RefreshRefusal::PluginUnavailable(_)
+        ))
+    ));
+}
+
+#[test]
+fn view_refresh_ignores_the_former_offer_after_approval_of_a_new_manifest() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    let space = s.load("/work/new-manifest", &[("issues", "list")]);
+    s.finish_issue_loads();
+    s.turn(&space, vec![]);
+    let former = s.view_offer(&space, "issues", A);
+    let prior_hash = s.rig.status(&space, "issues").trust.unwrap().manifest_hash;
+
+    install_focus(
+        &s.rig.trust,
+        "export default function load() { return []; }",
+    );
+    s.rig.sync_trust();
+    s.turn(&space, vec![]);
+    let now = Millis(s.rig.now);
+    assert_eq!(
+        s.rig.sched.refresh_from_view(
+            &space,
+            "issues",
+            A,
+            (former.2, None, Provenance::Gesture),
+            Some(former),
+            now,
+        ),
+        Err(SelectionRefreshRefusal::Evaluation(
+            RefreshRefusal::Untrusted
+        ))
+    );
+    s.rig.approve_all();
+    s.turn(&space, vec![]);
+    let replacement = s.only_run();
+    let approved = s.rig.status(&space, "issues").trust.unwrap();
+    assert!(approved.approved);
+    assert_ne!(prior_hash, approved.manifest_hash);
+    assert_eq!(replacement.manifest_hash, approved.manifest_hash);
+    s.finish(&replacement, "[]");
+    let current = s.view_offer(&space, "issues", A);
+    assert_eq!(former.0, current.0, "the panel file was not edited");
+    assert_ne!(former.2, current.2);
+
+    let due = s.rig.sched.next_deadline().unwrap();
+    s.rig.now = due.0;
+    let status = s.rig.status(&space, "issues");
+    let head = s.rig.head(&space);
+    s.rig.sched.take_wire_changes();
+    for provenance in [Provenance::Gesture, Provenance::Automatic] {
+        assert_eq!(
+            s.rig.sched.refresh_from_view(
+                &space,
+                "issues",
+                A,
+                (former.2, None, provenance),
+                Some(former),
+                due,
+            ),
+            Ok(None)
+        );
+    }
+    assert_eq!(s.rig.status(&space, "issues"), status);
+    assert_eq!(s.view_offer(&space, "issues", A), current);
+    assert_eq!(s.rig.sched.next_deadline(), Some(due));
+    assert_eq!(s.rig.head(&space), head);
+    assert!(s.rig.sched.take_wire_changes().is_empty());
+    assert!(s.rig.sched.drain_effects().is_empty());
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.queue_consistency().unwrap();
+
+    let admitted = s
+        .request_view_refresh(&space, "issues", A, Provenance::Gesture)
+        .unwrap()
+        .unwrap();
+    s.rig.step();
+    let refresh = s.only_run();
+    assert_eq!(refresh.generation, admitted.generation);
+    assert_eq!(refresh.manifest_hash, approved.manifest_hash);
+}
+
+#[test]
+fn automatic_view_refresh_requires_ready_interval_policy() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    let space = s.load(
+        "/work/view-policy",
+        &[("interval", "list"), ("manual", "plain")],
+    );
+    s.finish_issue_loads();
+    s.turn(&space, vec![]);
+    let due = s.rig.sched.next_deadline().unwrap();
+    let base = s.view_offer(&space, "interval", A);
+
+    s.rig.use_only(&[]);
+    s.rig.now = due.0;
+    assert_eq!(
+        s.request_view_refresh(&space, "interval", A, Provenance::Automatic),
+        Ok(None)
+    );
+    assert_eq!(s.rig.sched.next_deadline(), None);
+    s.rig.use_only(&[&space]);
+    assert_eq!(s.rig.sched.next_deadline(), Some(due));
+    s.rig.sched.space_file_changed(&space, SpaceFile::Settings);
+    s.rig.step();
+    assert_eq!(
+        s.request_view_refresh(&space, "interval", A, Provenance::Automatic),
+        Err(SelectionRefreshRefusal::Input(
+            SelectionReadRefusal::NotReady
+        ))
+    );
+    assert_eq!(
+        s.rig.sched.next_deadline(),
+        Some(due),
+        "the legacy shared timer is not fenced by dirty input"
+    );
+    assert!(s.rig.sched.drain_effects().is_empty());
+    s.rig.now = due.0 - 1;
+    s.rig.settings_file(&space, None);
+    s.turn(&space, vec![]);
+    assert_eq!(s.view_offer(&space, "interval", A), base);
+    s.rig.now = due.0;
+    let manual = s.rig.status(&space, "manual");
+    let offer = s.view_offer(&space, "manual", A);
+    let head = s.rig.head(&space);
+    s.rig.sched.take_wire_changes();
+    assert_eq!(
+        s.request_view_refresh(&space, "manual", A, Provenance::Automatic),
+        Ok(None)
+    );
+    assert_eq!(s.rig.status(&space, "manual"), manual);
+    assert_eq!(s.view_offer(&space, "manual", A), offer);
+    assert_eq!(s.rig.sched.next_deadline(), Some(due));
+    assert_eq!(s.rig.head(&space), head);
+    assert!(s.rig.sched.take_wire_changes().is_empty());
+    assert!(s.rig.sched.drain_effects().is_empty());
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.queue_consistency().unwrap();
+    let gesture = s
+        .request_view_refresh(&space, "manual", A, Provenance::Gesture)
+        .unwrap()
+        .unwrap();
+    s.rig.step();
+    let run = s.only_run();
+    assert_eq!(
+        (run.panel.as_str(), run.generation),
+        ("manual", gesture.generation)
+    );
+}
+
+#[test]
+fn automatic_view_refresh_does_not_replace_an_interval_targets_waiting_gesture() {
+    for queue_max in [1, 2] {
+        let mut s = SelectionRig::new(limits(1, 1, queue_max), DependentCacheLimits::default());
+        assert!(s.rig.sched.connect_selection(A));
+        let space = s.load(
+            "/work/held",
+            &[("interval", "list"), ("hold", "plain"), ("other", "plain")],
+        );
+        s.finish_issue_loads();
+        s.turn(&space, vec![]);
+        s.rig.now = s.rig.sched.next_deadline().unwrap().0;
+        s.rig.refresh(&space, "hold").unwrap();
+        let held = s.only_run();
+        let gesture = s
+            .request_view_refresh(&space, "interval", A, Provenance::Gesture)
+            .unwrap()
+            .unwrap();
+        let other_generation = s.rig.refresh(&space, "other").unwrap();
+        let waiting = s.rig.status(&space, "interval").run.unwrap();
+        assert_eq!(
+            (waiting.queued, waiting.deferred),
+            (queue_max == 2, queue_max == 1)
+        );
+
+        assert_eq!(
+            s.request_view_refresh(&space, "interval", A, Provenance::Automatic),
+            Ok(None)
+        );
+        assert_eq!(s.rig.status(&space, "interval").run.unwrap(), waiting);
+        assert!(s.rig.sched.drain_effects().is_empty());
+        s.rig.sched.queue_consistency().unwrap();
+
+        // Explicit work keeps its order in an inactive space; a relabelled run would wait.
+        s.rig.use_only(&[]);
+        assert!(s.rig.cancels().is_empty());
+        s.finish(&held, "[]");
+        let dispatched = s.only_run();
+        assert_eq!(
+            (dispatched.panel.as_str(), dispatched.generation),
+            ("interval", gesture.generation)
+        );
+        assert!(dispatched.trigger.is_none());
+        s.finish(&dispatched, "[]");
+        let following = s.only_run();
+        assert_eq!(
+            (following.panel.as_str(), following.generation),
+            ("other", other_generation)
+        );
+    }
+}
+
+#[test]
+fn a_view_gesture_merging_with_a_deferred_jump_keeps_its_queue_stamp() {
+    let mut s = SelectionRig::new(limits(1, 1, 1), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    let space = s.load(
+        "/work/stamp",
+        &[("interval", "list"), ("hold", "plain"), ("other", "plain")],
+    );
+    s.finish_issue_loads();
+    s.turn(&space, vec![]);
+    s.rig.refresh(&space, "hold").unwrap();
+    s.rig.step();
+    let held = s.only_run();
+    let jump = s
+        .request_view_refresh(&space, "interval", A, Provenance::Gesture)
+        .unwrap()
+        .unwrap();
+    s.rig.refresh(&space, "other").unwrap();
+    assert!(s.rig.status(&space, "interval").run.unwrap().deferred);
+    s.rig.sched.seed_run_counters(0, u64::MAX, 0, 0);
+    let merged = s
+        .request_view_refresh(&space, "interval", A, Provenance::Gesture)
+        .unwrap()
+        .unwrap();
+    assert!(merged.generation > jump.generation);
+    s.finish(&held, "[]");
+    let dispatched = s.only_run();
+    assert_eq!(
+        (dispatched.panel.as_str(), dispatched.generation),
+        ("interval", merged.generation)
+    );
+    assert!(dispatched.trigger.is_none());
+}
+
+#[test]
+fn direct_automatic_on_event_refresh_is_not_counted_as_an_event() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    let space = s.load("/work/event-view", &[("listener", "listen")]);
+    s.finish_issue_loads();
+    s.turn(&space, vec![]);
+    let starting = generation(&s.rig, &space, "listener");
+    assert_eq!(
+        s.request_view_refresh(&space, "listener", A, Provenance::Automatic),
+        Ok(None)
+    );
+    assert_eq!(generation(&s.rig, &space, "listener"), starting);
+    s.rig.finished(&space);
+    s.rig.pull();
+    let first = s.only_run();
+    assert_eq!(first.trigger.as_ref().unwrap().coalesced, 0);
+    s.rig.finished(&space);
+    s.rig.pull();
+    assert_eq!(dropped(&s.rig, &space, "listener"), 1);
+    assert_eq!(
+        s.request_view_refresh(&space, "listener", A, Provenance::Automatic),
+        Ok(None)
+    );
+    assert_eq!(generation(&s.rig, &space, "listener"), first.generation);
+    assert_eq!(dropped(&s.rig, &space, "listener"), 1);
+    assert!(s.rig.sched.drain_effects().is_empty());
+    s.finish(&first, "[]");
+    s.rig.finished(&space);
+    s.rig.pull();
+    assert_eq!(s.only_run().trigger.unwrap().coalesced, 1);
+}
+
+#[test]
+fn direct_automatic_refresh_leaves_the_events_projection_alone() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    let space = s.load("/work/events-view", &[]);
+    s.listing(&space, &[("events", EntryKind::Directory)]);
+    s.read_file(
+        &space,
+        "events",
+        r#"{"version":1,"plugin":"combine@1/events","params":{"topics":"terminal.*"}}"#,
+    );
+    s.rig.sched.set_panels(
+        &space,
+        s.panels.plugin_panels(&space),
+        Millis(s.rig.now),
+        s.rig.wall,
+    );
+    s.turn(&space, vec![]);
+    let [first]: [ProjectOrder; 1] = s.rig.take_projects().try_into().unwrap();
+    s.rig.project(&first);
+    assert!(s
+        .rig
+        .sched
+        .last_good(&space, "events")
+        .unwrap()
+        .effective_input
+        .is_none());
+    assert_eq!(
+        s.request_view_refresh(&space, "events", A, Provenance::Automatic),
+        Ok(None)
+    );
+    assert_eq!(generation(&s.rig, &space, "events"), first.generation);
+    assert_eq!(dropped(&s.rig, &space, "events"), 0);
+    assert!(s.rig.sched.drain_effects().is_empty());
+    s.rig.finished(&space);
+    s.rig.pull();
+    let [matching]: [ProjectOrder; 1] = s.rig.take_projects().try_into().unwrap();
+    assert_eq!(matching.trigger, s.rig.head(&space));
+}
+
+#[test]
+fn view_refresh_counter_exhaustion_refuses_before_admission() {
+    for counter in ["generation", "queue stamp", "ticket"] {
+        let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+        assert!(s.rig.sched.connect_selection(A));
+        let space = s.load("/work/view-exhaustion", &[("issues", "list")]);
+        s.finish_issue_loads();
+        s.turn(&space, vec![]);
+        let due = s.rig.sched.next_deadline().unwrap();
+        s.rig.now = due.0;
+        let status = s.rig.status(&space, "issues");
+        let offer = s.view_offer(&space, "issues", A);
+        s.rig.sched.take_wire_changes();
+        match counter {
+            "generation" => s.rig.sched.seed_selection_counters(&space, 0, u64::MAX),
+            "queue stamp" => s.rig.sched.seed_run_counters(0, u64::MAX, 0, 0),
+            _ => s.rig.sched.seed_run_counters(u64::MAX, 0, 0, 0),
+        }
+        for provenance in [Provenance::Automatic, Provenance::Gesture] {
+            assert_eq!(
+                s.request_view_refresh(&space, "issues", A, provenance),
+                Err(SelectionRefreshRefusal::Exhausted),
+                "{counter}, {provenance:?}"
+            );
+            assert_eq!(s.rig.status(&space, "issues"), status);
+            assert_eq!(s.view_offer(&space, "issues", A), offer);
+            assert_eq!(s.rig.sched.next_deadline(), Some(due));
+            assert!(s.rig.sched.drain_effects().is_empty());
+            assert!(s.rig.sched.take_wire_changes().is_empty());
+            s.rig.sched.queue_consistency().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -1575,7 +2313,7 @@ fn s2_clear_fences_even_if_the_same_turn_restores_the_same_input() {
 #[test]
 fn s2_shared_budget_charges_definitions_and_keeps_oldest_out_order() {
     let mut settings = spec();
-    settings.limits.results_max_bytes = 2 + 64 + SET_PR.len();
+    settings.limits.results_max_bytes = 2 + 64 + SET_PR.len() + shared_base_input_len(101, true);
     let mut s = SelectionRig::new(settings, DependentCacheLimits::default());
     let space = s.load("/work/a", &[("a", "prs"), ("b", "prs")]);
     let runs = s.rig.take_runs();
@@ -1583,6 +2321,10 @@ fn s2_shared_budget_charges_definitions_and_keeps_oldest_out_order() {
     s.finish(&runs[0], "[]");
     let first = s.rig.sched.last_good(&space, &runs[0].panel).unwrap();
     assert_eq!(first.bytes, 2);
+    assert_eq!(
+        first.effective_input.as_ref().unwrap().len(),
+        shared_base_input_len(101, true)
+    );
     assert_eq!(first.kind.as_ref().unwrap().definition.as_str(), SET_PR);
     s.finish(&runs[1], "[ ]");
     assert!(s.rig.sched.last_good(&space, &runs[1].panel).is_none());
@@ -3327,6 +4069,20 @@ fn ok_result(text: &str, finished: u64) -> ScheduledResult {
     }
 }
 
+fn shared_base_input_len(revision: u64, has_kind: bool) -> usize {
+    json!({
+        "kind": has_kind.then(|| "0".repeat(64)),
+        "last": null,
+        "manifest": "0".repeat(64),
+        "page": null,
+        "params": {},
+        "revision": revision,
+        "state": null,
+    })
+    .to_string()
+    .len()
+}
+
 fn failed_result(finished: u64) -> ScheduledResult {
     ScheduledResult {
         finished_unix_ms: finished,
@@ -4990,7 +5746,8 @@ fn the_last_good_is_hidden_when_the_manifest_changes() {
 #[test]
 fn last_good_results_stay_within_256_mib() {
     let mut settings = spec();
-    settings.limits.results_max_bytes = (EMPTY_ISSUES.len() + 40) * 2;
+    settings.limits.results_max_bytes =
+        (EMPTY_ISSUES.len() + 40 + shared_base_input_len(1, false)) * 2;
     let mut rig = Rig::new(settings);
     let a = rig.open("/work/a");
     rig.panels(
@@ -5193,7 +5950,7 @@ fn revocation_a_manifest_change_and_eviction_clear_the_announcement() {
 
     // An eviction clears the evicted panel's announcement, in its space.
     let mut settings = spec();
-    settings.limits.results_max_bytes = EMPTY_ISSUES.len() + 60;
+    settings.limits.results_max_bytes = EMPTY_ISSUES.len() + 60 + shared_base_input_len(1, false);
     let mut rig = Rig::new(settings);
     let b = rig.open("/work/b");
     let c = rig.open("/work/c");
