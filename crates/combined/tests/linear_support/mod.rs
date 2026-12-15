@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use combine_protocol::{
     ApprovePanel, ClientMessage, DaemonMessage, ExecutionManifest, GetExecutionManifest,
     GetPanelResult, PageRequestedOutcome, PanelResult, PanelState, PanelSummary, RequestId,
-    RequestPage,
+    RequestPage, SelectionJson, SelectionReason, SelectionSetOutcome, SetSelection,
 };
 use combined::adapters::fs::{host_trust::FsHostTrust, project_dirs::FsProjectDirs};
 use combined::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
@@ -22,7 +22,7 @@ use combined::adapters::sources::{HttpsFixture, ManagedMcpRunner, McpBroker};
 use combined::core::{LastRun, SourceBroker, SourceParts};
 use combined::model::{
     parse_host_settings, parse_plugin_manifest, plugin_hash, ContentHash, EntryState,
-    PluginInstall, Scope, SpaceId, TrustFile,
+    PluginInstall, Scope, SelectionContext, SpaceId, TrustFile,
 };
 use combined::ports::{
     HostTrust, LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, McpProcess,
@@ -41,6 +41,7 @@ use tokio::runtime::{Builder, Runtime};
 use crate::panel_support::{rewatch_panels, watch_panels, PanelRig, PanelServerConfig, WAIT};
 
 pub const LIST_PANEL: &str = "linear@1/issue-list";
+pub const DETAIL_PANEL: &str = "linear@1/issue-detail";
 pub const BEARER: &str = "combine-linear-fixture-bearer";
 pub const PEER_SECRET: &str = "fixture-private-peer-message";
 const BEARER_ENV: &str = "COMBINE_TEST_LINEAR_BEARER";
@@ -131,6 +132,7 @@ impl McpProcessSpawner for NeverSpawn {
 
 pub enum Answer {
     Result(Value),
+    HeldResult(Value, tokio::sync::watch::Receiver<bool>),
     Http(Reply),
 }
 
@@ -143,7 +145,7 @@ impl From<Value> for Answer {
 struct ObservedEngine {
     engine: QuickJsLoaderEngine,
     dispatches: Arc<AtomicUsize>,
-    done: mpsc::Sender<LoaderRun>,
+    done: mpsc::Sender<(Option<SelectionContext>, LoaderRun)>,
 }
 
 #[async_trait::async_trait]
@@ -159,8 +161,9 @@ impl LoaderEngine for ObservedEngine {
         fence: RunFence,
     ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
         self.dispatches.fetch_add(1, Ordering::Relaxed);
+        let selection = request.loader.selection.clone();
         let run = self.engine.run_scheduled(space, request, fence).await?;
-        let _ = self.done.send(run.clone().into_run());
+        let _ = self.done.send((selection, run.clone().into_run()));
         Ok(run)
     }
 }
@@ -174,7 +177,7 @@ pub struct Rig {
     replies: Arc<Mutex<VecDeque<Answer>>>,
     requests_seen: usize,
     dispatches: Arc<AtomicUsize>,
-    done: mpsc::Receiver<LoaderRun>,
+    done: mpsc::Receiver<(Option<SelectionContext>, LoaderRun)>,
     request: u64,
     _config: ShortTempDir,
     runtime: Runtime,
@@ -197,6 +200,11 @@ impl Rig {
                     Some("notifications/initialized") => Reply::status("202 Accepted"),
                     Some("tools/call") => match queue.lock().unwrap().pop_front() {
                         Some(Answer::Result(value)) => Reply::json(request.respond(value)),
+                        Some(Answer::HeldResult(value, hold)) => {
+                            let mut reply = Reply::json(request.respond(value));
+                            reply.hold = Some(hold);
+                            reply
+                        }
                         Some(Answer::Http(reply)) => reply,
                         None => Reply::status("500 Unexpected tool call"),
                     },
@@ -364,6 +372,15 @@ impl Rig {
     }
 
     pub fn assert_calls(&mut self, expected: &[Value]) {
+        let tools: Vec<_> = expected
+            .iter()
+            .cloned()
+            .map(|args| ("list_issues", args))
+            .collect();
+        self.assert_tool_calls(&tools);
+    }
+
+    pub fn assert_tool_calls(&mut self, expected: &[(&str, Value)]) {
         let requests = self.server.requests();
         let new = &requests[self.requests_seen..];
         if expected.is_empty() {
@@ -391,7 +408,7 @@ impl Rig {
         self.requests_seen = requests.len();
         let expected: Vec<_> = expected
             .iter()
-            .map(|args| json!({"name":"list_issues","arguments":args}))
+            .map(|(name, args)| json!({"name":name,"arguments":args}))
             .collect();
         assert_eq!(tools, expected);
         assert!(
@@ -401,10 +418,16 @@ impl Rig {
     }
 
     pub fn wait_for_tool(&self) {
+        self.wait_for_tools(1);
+    }
+
+    pub fn wait_for_tools(&self, count: usize) {
         self.runtime.block_on(self.server.wait_for(|requests| {
             requests[self.requests_seen.min(requests.len())..]
                 .iter()
-                .any(is_tool)
+                .filter(|request| is_tool(request))
+                .count()
+                >= count
         }));
     }
 
@@ -413,6 +436,10 @@ impl Rig {
     }
 
     pub fn run(&self) -> LoaderRun {
+        self.run_with_selection().1
+    }
+
+    pub fn run_with_selection(&self) -> (Option<SelectionContext>, LoaderRun) {
         self.done
             .recv_timeout(WAIT)
             .expect("a scheduled loader run")
@@ -496,6 +523,29 @@ impl Rig {
         }
     }
 
+    pub fn select(&mut self, value: &Value, reason: SelectionReason, expected: Option<&Value>) {
+        let request = self.next_request();
+        let selection_json = |value: &Value| SelectionJson::new(value.to_string()).unwrap();
+        self.client.send(&ClientMessage::SetSelection(SetSelection {
+            request,
+            space: self.panel.space.0.clone(),
+            key: "selected_issue".to_owned(),
+            value: selection_json(value),
+            reason,
+            expected: expected.map(selection_json),
+        }));
+        let DaemonMessage::SelectionSet(reply) = self.answer(request) else {
+            panic!("selection {reason:?} was not answered");
+        };
+        let SelectionSetOutcome::Applied { value: applied } = reply.outcome else {
+            panic!("selection {reason:?} did not apply: {:?}", reply.outcome);
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(applied.as_str()).unwrap(),
+            *value
+        );
+    }
+
     pub fn next_request(&mut self) -> RequestId {
         self.request += 1;
         RequestId(self.request)
@@ -512,6 +562,8 @@ impl Rig {
                 DaemonMessage::ExecutionManifest(reply) => Some(reply.request),
                 DaemonMessage::PanelApproved(reply) => Some(reply.request),
                 DaemonMessage::PageRequested(reply) => Some(reply.request),
+                DaemonMessage::SelectionSet(reply) => Some(reply.request),
+                DaemonMessage::PanelRefreshRequested(reply) => Some(reply.request),
                 DaemonMessage::PanelResult(reply) => Some(reply.request),
                 DaemonMessage::Kind(reply) => Some(reply.request),
                 DaemonMessage::Error(reply) => reply.request,
