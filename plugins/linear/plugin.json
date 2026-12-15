@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "name": "linear",
+  "release": "1.0.0",
+  "description": "Issues of a Linear team, through the approved Linear MCP server",
+  "capabilities": { "mcp": ["linear/list_issues"] },
+  "panels": {
+    "issue-list": {
+      "title": "Linear issues",
+      "kind": "combine@1/issue-list",
+      "loader": "issue-list.js",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["workspace", "team"],
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "title": "Workspace",
+            "description": "The workspace slug in Linear issue URLs",
+            "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$",
+            "x-combine-setting": "linear.workspace"
+          },
+          "team": {
+            "type": "string",
+            "title": "Team",
+            "description": "The team key at the start of Linear issue identifiers",
+            "pattern": "^[A-Za-z][A-Za-z0-9_]{0,15}$",
+            "x-combine-setting": "linear.team"
+          },
+          "page_size": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "linear_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "linear.page_size" },
+          "shared_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "paging.page_size" }
+        }
+      }
+    }
+  }
+}
