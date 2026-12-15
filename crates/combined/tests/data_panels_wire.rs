@@ -647,7 +647,7 @@ fn kind_controls_follow_terminal_commands_and_precede_data_and_the_exact_pull() 
 
 #[test]
 fn a_same_space_definition_stays_available_until_the_last_result_is_evicted() {
-    let charge = DOTS.len() + 64 + 2;
+    let charge = DOTS.len() + 64 + 2 + shared_base_input_bound(true);
     let mut world = World::holding(2 * charge);
     install_dot_panel(&world, DOTS);
     world.panel("other-dots", "drawing@1/alternate");
@@ -671,7 +671,10 @@ fn a_same_space_definition_stays_available_until_the_last_result_is_evicted() {
             .is_some_and(|kind| kind.hash == new_hash)
     });
     assert!(world.engine.wait_for_runs(4));
-    let pressure = format!("[{}]", " ".repeat(charge - 2));
+    let pressure = format!(
+        "[{}]",
+        " ".repeat(charge - shared_base_input_bound(false) - 2)
+    );
     world.run_to_result("pressure-one", 4, &pressure);
     announced(&world, "pressure-one");
     assert_eq!(world.kind(&old_hash).unwrap().definition.as_str(), DOTS);
@@ -5751,8 +5754,8 @@ fn a_manifest_change_clears_the_announcement() {
 
 #[test]
 fn an_evicted_result_clears_its_announcement() {
-    let one = log_result(2).len();
-    let mut world = World::holding(one + one / 2);
+    let one = log_result(2).len() + shared_base_input_bound(false);
+    let mut world = World::holding(one);
     world.panel("p", "jira@1/log");
     world.watch();
     world.run_to_result("p", 0, &log_result(2));
@@ -5775,6 +5778,21 @@ fn an_evicted_result_clears_its_announcement() {
     let evicted = entry(&panels, "p");
     assert_eq!(evicted.state, PanelState::Validated);
     assert!(evicted.plugin.as_ref().unwrap().announcement.is_none());
+}
+
+/// Room for the sealed input of a fixture's independent first page with no params.
+fn shared_base_input_bound(has_kind: bool) -> usize {
+    json!({
+        "kind": has_kind.then(|| "0".repeat(64)),
+        "last": null,
+        "manifest": "0".repeat(64),
+        "page": null,
+        "params": {},
+        "revision": u64::MAX,
+        "state": null,
+    })
+    .to_string()
+    .len()
 }
 
 #[test]
@@ -6199,6 +6217,7 @@ fn the_largest_result_reply_fits_one_frame() {
         result_id: u64::MAX,
         generation: u64::MAX,
         manifest_hash: "0".repeat(64),
+        effective_input: None,
         finished_unix_ms: u64::MAX,
         finished_at: Millis(0),
         as_of_unix_ms: u64::MAX,

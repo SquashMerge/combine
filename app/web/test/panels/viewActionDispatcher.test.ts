@@ -189,6 +189,14 @@ describe('createViewActionDispatcher', () => {
     expect(effect?.[0] === 'set_state' && effect[3]).toBe(triggers.disappear);
   });
 
+  it.each([triggers.appear, triggers.disappear])('permits only local state and refresh in a mixed $kind list', (trigger) => {
+    const { dispatcher, effects } = recordEffects();
+    dispatcher.dispatch(trigger, [
+      { type: 'open_url', url }, copy, select, state, { type: 'emit', topic: 'example', payload: {} }, refresh,
+    ]);
+    expect(effects).toEqual([['set_state', 'active_tab', '{literal}', trigger], ['refresh', trigger]]);
+  });
+
   it('does not transfer gesture authority to a refresh follow-on, even during the callback', () => {
     const { context, dispatcher, effects } = recordEffects();
     const onRefresh = context.refresh;

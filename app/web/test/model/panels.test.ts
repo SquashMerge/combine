@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import refreshFixture from '../fixtures/refresh-event.json';
 import type { DecimalU64 } from '../../src/model/ids';
 import {
   type PanelList,
@@ -7,12 +8,33 @@ import {
   closedPanelLabel,
   isLoadingList,
   panelEntry,
+  parsePanelRefreshReply,
   parsePanelsChanged,
   tabLabel,
 } from '../../src/model/panels';
 import { loadPanelsEventFixture } from '../support/memoryPanelPort';
 
 const fixture = loadPanelsEventFixture();
+
+describe('parsePanelRefreshReply', () => {
+  it.each(Object.values(refreshFixture))('preserves the native token, scope and lossless request ID ($kind)', (reply) => {
+    expect(parsePanelRefreshReply(reply)).toEqual(reply);
+  });
+
+  it.each([
+    { token: 'AB'.repeat(16) }, { token: 'a'.repeat(31) }, { token: undefined },
+    { nativeSession: 2 }, { request: '09007199254740993' }, { request: '18446744073709551616' },
+    { space: undefined }, { panel: null }, { outcome: 'published' },
+  ])('rejects malformed native reply fields: %j', (bad) => {
+    expect(() => parsePanelRefreshReply({ ...refreshFixture.panelRefreshRequestedAdmitted, ...bad })).toThrow();
+  });
+
+  it('leaves generic errors and paging replies to their existing parser', () => {
+    expect(parsePanelRefreshReply(fixture.error)).toBeNull();
+    expect(parsePanelRefreshReply({ kind: 'page_requested' })).toBeNull();
+    expect(() => parsePanelRefreshReply({ ...refreshFixture.panelRefreshError, code: undefined })).toThrow();
+  });
+});
 
 function summary(overrides: Partial<PanelSummary> = {}): PanelSummary {
   return {

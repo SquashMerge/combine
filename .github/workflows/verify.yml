@@ -1,8 +1,10 @@
-# The full ./tools/verify for every pull request, every push to main, and every push to a
-# qualify/** branch (SPEC.md, "Repository layout and architecture rules"). Feature-factory runs
-# push the commit they verify to qualify/factory-<sha> and wait on its check runs
-# (tools/ci_verify.sh). The herdr-core run (sh tools/verify-herdr-core) needs hc and a real core,
-# so it stays a local run and is not here.
+# The full ./tools/verify on macOS, and the workspace on Linux (SPEC.md, "Repository layout and
+# architecture rules"). Hosted macOS runners aren't available to this repository, so the `verify`
+# job (macos-latest) runs only when the workflow is dispatched by hand; ./tools/verify runs locally
+# instead, on the exact head before a merge and, for feature-factory runs, through
+# tools/ci_verify.sh. The `linux` job runs on every pull request and every push to main. The
+# herdr-core run (sh tools/verify-herdr-core) needs hc and a real core, so it stays a local run
+# and is not here.
 #
 # macos-latest is an arm64 runner. x86_64 macOS is built only by the release workflow
 # (release.yml). The `linux` job builds and tests the workspace on Ubuntu; it isn't a required
@@ -12,15 +14,16 @@ name: verify
 on:
   pull_request:
   push:
-    branches: [main, "qualify/**"]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older run. Runs on main and on qualify branches are
-# never cancelled; each qualify branch is named after its commit, so it has a group of its own.
+# A new push to a pull request cancels its older run. Runs on main and dispatched runs are never
+# cancelled, and a dispatched run has a group of its own, so it doesn't wait behind main's.
 concurrency:
-  group: verify-${{ github.event.pull_request.number || github.ref }}
+  group: verify-${{ github.event_name == 'workflow_dispatch' && 'dispatch-' || '' }}${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -39,6 +42,9 @@ env:
 
 jobs:
   verify:
+    # Manual only: hosted macOS runners aren't available, so on a pull request or push this job
+    # would wait for a runner forever.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     # A cold run builds the whole workspace several ways (clippy, tests with all features, the
     # shipped daemon and app without them) on a three-core runner.
@@ -86,8 +92,9 @@ jobs:
           echo "$dir" >>"$GITHUB_PATH"
           "$dir/trellis" --version
 
-      # Caches are saved only from main, so pull requests and qualify branches don't fill the
-      # repository's cache quota with copies of the build directory; they restore main's.
+      # Caches are saved only from a push to main, which this job doesn't run on while it is
+      # manual-only; dispatched runs restore main's caches and don't fill the repository's cache
+      # quota with copies of the build directory.
       - name: Restore the cargo registry
         id: cargo-registry
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

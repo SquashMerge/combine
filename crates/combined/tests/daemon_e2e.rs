@@ -14,8 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    AttachmentId, ClientMessage, CloseReason, Cursor, DaemonMessage, Detach, ErrorCode, HostId,
-    RequestId, Resume, SelectionJson, SelectionReason, SetSelection, TermId, WatchTerminals,
+    AttachmentId, ClientMessage, CloseReason, Cursor, DaemonMessage, Detach, ErrorCode,
+    ErrorMessage, HostId, RequestId, Resume, SelectionJson, SelectionReason, SetSelection, TermId,
+    WatchTerminals,
 };
 use combined::rpc::ServeOptions;
 use combined::testing::{FakeBackend, FakeConfig};
@@ -175,7 +176,7 @@ fn combined_connect_relays_only_frames_and_exits_0_when_the_daemon_closes() {
     let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
 
     let (mut bridge, welcome) = BridgeClient::open(&scratch, &socket);
-    assert_eq!(welcome.protocol_version, 20);
+    assert_eq!(welcome.protocol_version, 21);
     // An undecodable frame makes the daemon answer and close; stdin stays open.
     bridge.send_bytes(&frame(1, b"not json"));
     match bridge.recv() {
@@ -206,27 +207,28 @@ fn combined_connect_without_a_daemon_fails_on_stderr_only() {
 }
 
 #[test]
-fn v19_client_through_combined_connect_gets_version_mismatch() {
+fn older_clients_through_combined_connect_get_version_mismatch_before_close() {
     let scratch = ShortTempDir::new();
     let (backend, _control) = FakeBackend::new(FakeConfig::default());
     let _server = fake_server(&scratch, "d", backend, HOST, ServeOptions::default());
     let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
 
-    let mut bridge = BridgeClient::spawn(&scratch, &socket);
-    bridge.send(&ClientMessage::Hello(combine_protocol::Hello {
-        protocol_version: 19,
-    }));
-    match bridge.recv() {
-        DaemonMessage::Error(error) => {
-            assert_eq!(error.code, ErrorCode::VersionMismatch);
-            assert_eq!(
-                error.message,
-                "protocol version mismatch: client 19, daemon 20"
-            );
-        }
-        other => panic!("expected an error, got {other:?}"),
+    for older in [19, 20] {
+        let mut bridge = BridgeClient::spawn(&scratch, &socket);
+        bridge.send(&ClientMessage::Hello(combine_protocol::Hello {
+            protocol_version: older,
+        }));
+        assert_eq!(
+            bridge.recv(),
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::VersionMismatch,
+                message: format!("protocol version mismatch: client {older}, daemon 21"),
+                request: None,
+                attachment: None,
+            })
+        );
+        assert_eq!(bridge.wait_exit().code(), Some(0));
     }
-    assert_eq!(bridge.wait_exit().code(), Some(0));
 }
 
 #[test]
