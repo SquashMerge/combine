@@ -1,9 +1,9 @@
 # The full ./tools/verify on macOS, and the workspace on Linux (SPEC.md, "Repository layout and
 # architecture rules"). The `verify` job runs on the repository's self-hosted runner
 # (combine-local-mac: an arm64 Mac, a non-admin user, one job at a time) under the shared heavy-run
-# lease, for pull requests from this repository, pushes to main and dispatched runs. Pull requests
-# from forks never reach that runner: they get only the `linux` job, which runs on every pull
-# request and every push to main. The feature factory's repository verify stays the local mirror
+# lease, for pushes to main and runs dispatched from main only. No pull request reaches that
+# runner: pull requests get only the `linux` job, which runs on every pull request and every push
+# to main, and merges run ./tools/verify locally on the exact head. The feature factory's repository verify stays the local mirror
 # (tools/ci_verify.sh). The herdr-core run (sh tools/verify-herdr-core) needs hc and a real core,
 # so it stays a local run and is not here.
 #
@@ -49,10 +49,12 @@ env:
 
 jobs:
   verify:
-    # Fork pull requests skip this job: the self-hosted runner only takes this repository's own
-    # code. (Fork pull requests also need a maintainer's approval to run at all, and this workflow
-    # never uses pull_request_target.)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Only main reaches the self-hosted runner: pushes to main and runs dispatched from main. A pull
+    # request's workflow is the pull request's own file, which a fork can rewrite (this condition
+    # included), so no pull request runs here; the runner's group also admits only this workflow at
+    # refs/heads/main. Pull requests get the `linux` job, and merges run ./tools/verify locally on
+    # the exact head. This workflow never uses pull_request_target.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: [self-hosted, macOS, ARM64, combine-local]
     # ./tools/verify takes the shared heavy-run lease itself (medium tier) and may queue for it
     # behind other projects' heavy jobs: MIMIR_HEAVY_LOCK_TIMEOUT bounds queueing and running
