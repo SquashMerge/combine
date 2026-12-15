@@ -382,7 +382,10 @@ impl Rig {
                 "wrong or missing fixture bearer"
             );
             if is_tool(request) {
-                tools.push(request.body["params"].clone());
+                let mut params = request.body["params"].clone();
+                // rmcp adds transport metadata beside, not inside, the tool arguments.
+                params.as_object_mut().unwrap().remove("_meta");
+                tools.push(params);
             }
         }
         self.requests_seen = requests.len();
