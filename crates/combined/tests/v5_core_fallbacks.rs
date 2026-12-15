@@ -330,3 +330,26 @@ fn request_page_is_not_available_in_core() {
     );
     assert!(core.take_effects().is_empty());
 }
+
+#[test]
+fn view_refresh_without_panel_wiring_gets_a_correlated_refusal() {
+    let mut core = core();
+    let connection = core.connect();
+    core.client_message(
+        connection,
+        wire::ClientMessage::RequestPanelRefresh(wire::RequestPanelRefresh {
+            request: wire::RequestId(42),
+            space: "/work/repo".to_owned(),
+            panel: "issues".to_owned(),
+            result_id: 7,
+            target_generation: None,
+            provenance: wire::PanelRefreshProvenance::Gesture,
+        }),
+        Millis(0),
+    );
+    assert_eq!(
+        core.pull(connection, usize::MAX, Millis(0)),
+        vec![error("panel refresh is not available", 42)]
+    );
+    assert!(core.take_effects().is_empty());
+}

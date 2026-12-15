@@ -26,6 +26,7 @@
       { "label": "Title", "cell": { "node": "text", "value": "/title" }, "sort": "/title" },
       { "label": "State", "cell": { "node": "text", "value": "/state" }, "sort": "/state" },
       { "label": "Author", "cell": { "node": "text", "value": "/author" }, "sort": "/author" },
+      { "label": "Assignees", "cell": { "node": "chips", "value": "/assignees" } },
       {
         "label": "Checks",
         "cell": { "node": "text", "value": "/checks/state" },

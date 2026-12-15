@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
+import { createPageAttempts } from '../../src/panels/laterPages';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import type { DecimalU64 } from '../../src/model/ids';
@@ -577,7 +578,6 @@ describe('a data panel refreshing', () => {
     const open = new MemoryOpenUrlPort();
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });
-    const onViewRefreshRequest = vi.fn();
     const onViewStateChange = vi.fn();
     const requestSelection = vi.fn(() => 'accepted' as const);
     const selection = (session: number, value: string): NonNullable<DataPanelProps['viewSelection']> => ({
@@ -586,8 +586,12 @@ describe('a data panel refreshing', () => {
       requestSelection,
     });
     const firstEntry = kindEntry('5', HASH_A);
+    let accepted = firstEntry;
+    const watch = () => createPageAttempts(() => true, () => false,
+      () => accepted.kind === 'listed' ? accepted.summary.plugin?.announcement ?? null : null);
     const panel = mount(firstEntry, port, {
-      openUrlPort: open, onViewRefreshRequest, onViewStateChange, viewSelection: selection(1, 'old'),
+      openUrlPort: open, onViewStateChange, viewSelection: selection(1, 'old'),
+      nativeSession: port.nativeSession, pageAttempts: watch(),
     });
     const oldUrl = 'https://example.test/last-good';
     const newUrl = 'https://example.test/reconnected';
@@ -602,6 +606,7 @@ describe('a data panel refreshing', () => {
           { type: 'select', value: '/customer' }, { type: 'refresh' },
           { type: 'set_state', key: 'local', value: '/customer' },
         ],
+        key: { F2: [{ type: 'refresh' }] },
       } }),
       selection: { sets: key, value: '/customer', schema: { type: 'string' } },
     });
@@ -610,7 +615,7 @@ describe('a data panel refreshing', () => {
     const previous = screen.getByTestId('kind-result-view');
     const row = within(previous).getByRole('listitem');
     expect(row.getAttribute('aria-current')).toBe('true');
-    expect(onViewRefreshRequest).not.toHaveBeenCalled();
+    expect(port.refreshRequests).toEqual([]);
 
     panel.rerender({ kind: 'loading' });
     expect(previous.hidden).toBe(true);
@@ -618,12 +623,21 @@ describe('a data panel refreshing', () => {
     fireEvent.keyDown(row, { key: 'Enter' });
     expect(open.urls).toEqual([]);
     expect(writeText).not.toHaveBeenCalled();
-    expect(onViewRefreshRequest).not.toHaveBeenCalled();
+    expect(port.refreshRequests).toEqual([]);
     expect(onViewStateChange).not.toHaveBeenCalled();
     expect(requestSelection).not.toHaveBeenCalled();
 
+    panel.rerender(firstEntry);
+    fireEvent.keyDown(row, { key: 'F2' });
+    const refresh = { hostId: HOST, space: '/work', panel: 'p', resultId: '5', provenance: 'gesture' };
+    expect(port.refreshRequests).toMatchObject([{ ...refresh, nativeSession: '1' }]);
+    const signal = port.refreshRequests[0]?.signal;
+    expect(signal?.aborted).toBe(false);
+
     const candidate = kindEntry('6', HASH_B);
+    accepted = candidate;
     panel.rerender(candidate);
+    expect(signal?.aborted).toBe(true);
     await act(async () => port.resultSends[1]?.resolve(result('6', HASH_B, 'candidate', newUrl)));
     await act(async () => port.kindSends[1]?.resolve(ownDefinition({
       node: 'markdown', value: '**{/customer}**', on: { click: [{ type: 'refresh' }] },
@@ -633,12 +647,12 @@ describe('a data panel refreshing', () => {
     expect(staged.childElementCount).toBe(0);
     fireEvent.click(staged);
     fireEvent.keyDown(staged, { key: 'Enter' });
-    expect(onViewRefreshRequest).not.toHaveBeenCalled();
+    expect(port.refreshRequests).toHaveLength(1);
     expect(requestSelection).not.toHaveBeenCalled();
 
     fireEvent.keyDown(row, { key: 'Enter' });
     const shown = { hostId: HOST, space: '/work', panelId: 'p', session: 1, resultId: '5', kindHash: HASH_A, drawToken: 2 };
-    expect(onViewRefreshRequest).toHaveBeenCalledExactlyOnceWith({ ...shown, trigger: { kind: 'key', key: 'Enter' } });
+    expect(port.refreshRequests).toHaveLength(1);
     expect(onViewStateChange).toHaveBeenCalledExactlyOnceWith({
       key: 'local', value: 'old', trigger: { kind: 'key', key: 'Enter' },
     });
@@ -661,7 +675,11 @@ describe('a data panel refreshing', () => {
     expect(port.resultSends).toHaveLength(2);
 
     const reconnected = kindEntry('5', HASH_C);
-    panel.rerender(reconnected, 2, { viewSelection: selection(2, 'new') });
+    accepted = reconnected;
+    panel.rerender(reconnected, 2, {
+      viewSelection: selection(2, 'new'), nativeSession: port.nativeSession,
+      pageAttempts: watch(),
+    });
     await waitFor(() => expect(port.resultSends).toHaveLength(3));
     await act(async () => port.resultSends[2]?.resolve(result('5', HASH_C, 'new', newUrl)));
     expect(screen.getByTestId('kind-result-view')).toBe(previous);
@@ -670,7 +688,7 @@ describe('a data panel refreshing', () => {
     fireEvent.keyDown(row, { key: 'Enter' });
     expect(open.urls).toEqual([oldUrl, oldUrl, oldUrl, oldUrl]);
     expect(writeText.mock.calls).toEqual([['old'], ['old'], ['old'], ['old']]);
-    expect(onViewRefreshRequest).toHaveBeenCalledOnce();
+    expect(port.refreshRequests).toHaveLength(1);
     expect(onViewStateChange).toHaveBeenCalledOnce();
     expect(requestSelection).toHaveBeenCalledOnce();
 
@@ -681,7 +699,7 @@ describe('a data panel refreshing', () => {
     fireEvent.click(row);
     fireEvent.keyDown(row, { key: 'Enter' });
     fireEvent.click(staged);
-    expect(onViewRefreshRequest).toHaveBeenCalledOnce();
+    expect(port.refreshRequests).toHaveLength(1);
     expect(onViewStateChange).toHaveBeenCalledOnce();
     expect(requestSelection).toHaveBeenCalledOnce();
     expect(open.urls).toHaveLength(4);
@@ -692,7 +710,7 @@ describe('a data panel refreshing', () => {
     expect(live.getAttribute('aria-current')).toBe('true');
     const identity = { ...shown, session: 2, kindHash: HASH_C, drawToken: 6 };
     fireEvent.click(live);
-    expect(onViewRefreshRequest).toHaveBeenNthCalledWith(2, { ...identity, trigger: { kind: 'click' } });
+    expect(port.refreshRequests).toMatchObject([{ ...refresh, nativeSession: '1' }, { ...refresh, nativeSession: '2' }]);
     expect(onViewStateChange).toHaveBeenNthCalledWith(2, { key: 'local', value: 'new', trigger: { kind: 'click' } });
     expect(requestSelection).toHaveBeenNthCalledWith(2, {
       ...identity, key: 'new_customer', value: 'new', reason: 'gesture', applicable: expect.any(Function),
@@ -711,14 +729,16 @@ describe('a data panel refreshing', () => {
     });
     const port = new MemoryPanelPort();
     const requestSelection = vi.fn(() => 'refused' as const);
-    const onViewRefreshRequest = vi.fn();
     const onViewStateChange = vi.fn();
     const viewSelection = {
       scope: { hostId: HOST, space: '/work', session: 1 },
       held: new Map([['selected_customer', 'held']]),
       requestSelection,
     };
-    const panel = mount(kindEntry('5', HASH_A), port, { viewSelection, onViewRefreshRequest, onViewStateChange });
+    const panel = mount(kindEntry('5', HASH_A), port, {
+      viewSelection, onViewStateChange, nativeSession: port.nativeSession,
+      pageAttempts: createPageAttempts(() => true, () => false),
+    });
     const definition = {
       ...ownDefinition({
         node: 'list', item: { node: 'text', value: '/customer' },
@@ -763,7 +783,7 @@ describe('a data panel refreshing', () => {
     expect(port.resultSends).toHaveLength(3);
     expect(port.kindSends).toHaveLength(1);
     expect(requestSelection).not.toHaveBeenCalled();
-    expect(onViewRefreshRequest).not.toHaveBeenCalled();
+    expect(port.refreshRequests).toEqual([]);
     expect(onViewStateChange).not.toHaveBeenCalled();
     unmount();
   });

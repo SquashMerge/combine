@@ -518,6 +518,81 @@ fn a_failed_page_run_answers_failed_and_the_cursor_is_asked_again() {
 }
 
 #[test]
+fn an_error_only_snapshot_keeps_the_draw_and_offer() {
+    let world = pager(&["snaps"]);
+    let mut client = world.rig.client();
+    let first = announced_in(&watch(&world, &mut client, 1), "snaps");
+    assert_eq!(first.mark, ResultMark::Current);
+
+    send_page(&mut client, &world.space, 72, "snaps", "c2");
+    assert!(world.engine.wait_for_runs(2));
+    let snapshot = page_text(&["a", "b", "c"], Some("c3"));
+    world.finish(1, &snapshot);
+    let kept = published(page_answer(&world, &client, 72));
+    let listed = announcement_until(&world, &mut client, "snaps", |a| a.later_pages == [kept]);
+    assert_eq!(
+        listed,
+        ResultAnnouncement {
+            later_pages: vec![kept],
+            ..first
+        }
+    );
+
+    let offered = Some(PageContext {
+        cursor: Some("c3".to_owned()),
+    });
+    send_page(&mut client, &world.space, 73, "snaps", "c3");
+    assert!(world.engine.wait_for_runs(3));
+    assert_eq!(page_of(&world, 2), offered);
+    world.finish(
+        2,
+        r#"{"type":"combine/issue@1","records":[],"page":{"next_cursor":null,"truncated":false},"errors":[{"source":"github-issues","code":"source_failed","message":"fixture gh failure"}]}"#,
+    );
+    assert_eq!(
+        page_answer(&world, &client, 73).unwrap(),
+        PageRequested {
+            request: RequestId(73),
+            space: world.space.0.clone(),
+            panel: "snaps".to_owned(),
+            outcome: PageRequestedOutcome::Failed {
+                code: "empty_with_errors".to_owned(),
+                message: "the loader returned no records and 1 error; the first is source_failed: fixture gh failure".to_owned(),
+            },
+        }
+    );
+    assert_eq!(
+        announced_in(&watch(&world, &mut client, 2), "snaps"),
+        listed
+    );
+    assert_eq!(
+        pull(&world, &mut client, 74, "snaps", kept)
+            .unwrap()
+            .result
+            .as_str(),
+        snapshot
+    );
+
+    send_page(&mut client, &world.space, 75, "snaps", "c3");
+    assert!(world.engine.wait_for_runs(4), "c3 is still on offer");
+    assert_eq!(page_of(&world, 3), offered);
+    let terminal = page_text(&["a", "b", "c", "d"], None);
+    world.finish(3, &terminal);
+    let replacement = published(page_answer(&world, &client, 75));
+    assert_ne!(replacement, kept);
+    let replaced = announcement_until(&world, &mut client, "snaps", |a| {
+        a.later_pages.contains(&replacement)
+    });
+    assert_eq!(replaced.later_pages, [replacement]);
+    assert_eq!(
+        pull(&world, &mut client, 76, "snaps", replacement)
+            .unwrap()
+            .result
+            .as_str(),
+        terminal
+    );
+}
+
+#[test]
 fn a_refresh_supersedes_a_queued_page_run_and_drops_the_pages() {
     let mut world = pager(&["pages"]);
     let first = announcement(&mut world, "pages");

@@ -1,26 +1,31 @@
-# The full ./tools/verify for every pull request, every push to main, and every push to a
-# qualify/** branch (SPEC.md, "Repository layout and architecture rules"). Feature-factory runs
-# push the commit they verify to qualify/factory-<sha> and wait on its check runs
+# The full ./tools/verify on macOS, and the workspace on Linux (SPEC.md, "Repository layout and
+# architecture rules"). The `verify` job runs on the repository's self-hosted runner
+# (combine-local-mac: an arm64 Mac, a non-admin user, one job at a time) under the shared heavy-run
+# lease, for pushes to main and runs dispatched from main only. No pull request reaches that
+# runner: pull requests get only the `linux` job, which runs on every pull request and every push
+# to main, and merges run ./tools/verify locally on the exact head. The feature factory's repository verify stays the local mirror
 # (tools/ci_verify.sh). The herdr-core run (sh tools/verify-herdr-core) needs hc and a real core,
 # so it stays a local run and is not here.
 #
-# macos-latest is an arm64 runner. x86_64 macOS is built only by the release workflow
-# (release.yml). The `linux` job builds and tests the workspace on Ubuntu; it isn't a required
-# check, and `verify` keeps its meaning.
+# x86_64 macOS is built only by the release workflow (release.yml). The `linux` job builds and
+# tests the workspace on Ubuntu; it isn't a required check, and `verify` keeps its meaning.
 name: verify
 
 on:
   pull_request:
   push:
-    branches: [main, "qualify/**"]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older run. Runs on main and on qualify branches are
-# never cancelled; each qualify branch is named after its commit, so it has a group of its own.
+# A new push to a pull request cancels its older run. Runs on main and dispatched runs are never
+# cancelled, and a dispatched run has a group of its own, so it doesn't wait behind main's. A
+# cancelled `verify` job's SIGTERM reaches ./tools/verify's lease wrapper, which stops the run and
+# releases the heavy-run lease, whether it was queued for a slot or holding one.
 concurrency:
-  group: verify-${{ github.event.pull_request.number || github.ref }}
+  group: verify-${{ github.event_name == 'workflow_dispatch' && 'dispatch-' || '' }}${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -28,7 +33,12 @@ env:
   # engines field or .nvmrc.
   RUST_TOOLCHAIN: 1.98.1
   NODE_VERSION: 24.22.1
-  PYTHON_VERSION: "3.13"
+  # The runner's user can't run setup-python's macOS installer (it needs sudo), and the system
+  # /usr/bin/python3 is too old for tools/arch-guard (tomllib), so the job takes a
+  # python-build-standalone release, checked against the SHA-256 that release lists.
+  PYTHON_VERSION: 3.13.18
+  PYTHON_STANDALONE_RELEASE: "20261211"
+  PYTHON_SHA256: 20f92cc152f5aa46ea47acace237833feb7c1b2a538e7845cca186aa69f99041
   # trellis is installed locally from source at the v0.2.2 tag; CI takes the same release's
   # published binary, checked against the SHA-256 the release lists.
   TRELLIS_VERSION: 0.2.2
@@ -39,10 +49,24 @@ env:
 
 jobs:
   verify:
-    runs-on: macos-latest
-    # A cold run builds the whole workspace several ways (clippy, tests with all features, the
-    # shipped daemon and app without them) on a three-core runner.
-    timeout-minutes: 120
+    # Only main reaches the self-hosted runner: pushes to main and runs dispatched from main. A pull
+    # request's workflow is the pull request's own file, which a fork can rewrite (this condition
+    # included), so no pull request runs here. The runner also enforces this itself: a root-owned
+    # job-started hook on the host admits only this workflow at refs/heads/main on a push or
+    # dispatch, and kills the job's worker before any step runs otherwise. Pull requests get the `linux` job, and merges run ./tools/verify locally on
+    # the exact head. This workflow never uses pull_request_target.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, macOS, ARM64, combine-local]
+    # ./tools/verify takes the shared heavy-run lease itself (medium tier) and may queue for it
+    # behind other projects' heavy jobs: MIMIR_HEAVY_LOCK_TIMEOUT bounds queueing and running
+    # together at 4 hours, and the job allows half an hour more for setup and the caches. Only the
+    # ./tools/verify step runs under the lease; the setup steps run outside it.
+    timeout-minutes: 270
+    env:
+      COMBINE_HEAVY_SH: /Users/Shared/heavy-lock/heavy-medium.sh
+      MIMIR_HEAVY_LOCK_FILE: /Users/Shared/mimir-heavy-locks/heavy.lock
+      MIMIR_HEAVY_LOCK_TIMEOUT: "14400"
+      MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }} #${{ github.run_number }}"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,22 +77,45 @@ jobs:
       - name: Set the build directory
         run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/combine-target" >>"$GITHUB_ENV"
 
+      # The runner has no rustup of its own: the first job installs it into the runner user's home
+      # (CARGO_HOME and RUSTUP_HOME default to ~/.cargo and ~/.rustup), where later jobs find it.
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
+          # Use our own rustup in the runner's home, never one found on PATH: Homebrew's rustup
+          # (PATH holds /opt/homebrew/bin for gtimeout) keeps its rustc and cargo proxies off PATH.
+          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          if [ ! -x "$cargo_bin/rustup" ]; then
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://sh.rustup.rs |
+              sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+          fi
+          export PATH="$cargo_bin:$PATH"
+          echo "$cargo_bin" >>"$GITHUB_PATH"
+          # ghrunner serves several repositories with one ~/.rustup, so another job can change the
+          # user-wide default toolchain mid-run; pin ours for every later step, the lease included.
+          echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >>"$GITHUB_ENV"
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
           cargo --version
 
+      # setup-node unpacks Node into the runner's own tool cache; it needs no admin rights.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: app/web/package-lock.json
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install Python ${{ env.PYTHON_VERSION }}
+        run: |
+          dir="$RUNNER_TEMP/python"
+          tarball="cpython-$PYTHON_VERSION+$PYTHON_STANDALONE_RELEASE-aarch64-apple-darwin-install_only_stripped.tar.gz"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/$tarball" \
+            "https://github.com/astral-sh/python-build-standalone/releases/download/$PYTHON_STANDALONE_RELEASE/$tarball"
+          echo "$PYTHON_SHA256  $dir/$tarball" | shasum -a 256 -c -
+          tar -xzf "$dir/$tarball" -C "$dir"
+          echo "$dir/python/bin" >>"$GITHUB_PATH"
+          "$dir/python/bin/python3" --version
 
       - name: Install trellis ${{ env.TRELLIS_VERSION }}
         run: |
@@ -86,8 +133,8 @@ jobs:
           echo "$dir" >>"$GITHUB_PATH"
           "$dir/trellis" --version
 
-      # Caches are saved only from main, so pull requests and qualify branches don't fill the
-      # repository's cache quota with copies of the build directory; they restore main's.
+      # Caches are saved only from a push to main; pull request and dispatched runs restore main's
+      # caches and don't fill the repository's cache quota with copies of the build directory.
       - name: Restore the cargo registry
         id: cargo-registry
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

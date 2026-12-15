@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  NOTICE_CAP,
+  NOTICES_SHOWN,
   NO_BASELINE,
   NO_SEEN,
   type Seen,
@@ -263,15 +263,23 @@ describe('notices', () => {
     return observeAgents(base, mac(Object.fromEntries(ids.map((id) => [id, 'blocked' as const]))), nobody).fired;
   }
 
-  it('stack newest first, one per terminal, at most 3', () => {
+  it('stack newest first, one per terminal, and none is dropped past the shown 3', () => {
     let notices = addNotices([], fire(['t1']));
     notices = addNotices(notices, fire(['t2']));
     expect(notices.map((n) => n.terminalId)).toEqual(['t2', 't1']);
     notices = addNotices(notices, fire(['t1']));
     expect(notices.map((n) => n.terminalId)).toEqual(['t1', 't2']);
     notices = addNotices(notices, fire(['t3', 't4']));
-    expect(notices).toHaveLength(NOTICE_CAP);
-    expect(notices.map((n) => n.terminalId)).toEqual(['t4', 't3', 't1']);
+    expect(notices.length).toBeGreaterThan(NOTICES_SHOWN);
+    expect(notices.map((n) => n.terminalId)).toEqual(['t4', 't3', 't1', 't2']);
+  });
+
+  it('a notice past the shown 3 still leaves when its terminal leaves the state', () => {
+    let notices = addNotices([], fire(['t1']));
+    notices = addNotices(notices, fire(['t2', 't3', 't4']));
+    expect(notices.map((n) => n.terminalId)).toEqual(['t4', 't3', 't2', 't1']);
+    const kept = keepLiveNotices(notices, mac({ t1: 'working', t2: 'blocked', t3: 'blocked', t4: 'blocked' }));
+    expect(kept.map((n) => n.terminalId)).toEqual(['t4', 't3', 't2']);
   });
 
   it('a notice leaves when its terminal leaves the state, is gone, or its host isn’t live', () => {

@@ -11,8 +11,8 @@ import { isLive } from './hosts';
 import type { DecimalU64, HostId, TermId } from './ids';
 import type { SpaceKey } from './space';
 
-/** How many notices stack in the rail (a starting value). */
-export const NOTICE_CAP = 3;
+/** How many places the rail's notices take: all of them up to this many, else one less and `+N more` (a starting value). */
+export const NOTICES_SHOWN = 3;
 
 /** A terminal's identity across hosts. */
 export function terminalKey(hostId: HostId, id: TermId): string {
@@ -280,14 +280,17 @@ export function keepLiveNotices(
   });
 }
 
-/** Newest first, one per terminal, at most [`NOTICE_CAP`]. */
+/**
+ * Newest first, one per terminal. Nothing is dropped here: a notice goes only by
+ * [`keepLiveNotices`], a view or a dismissal, so one past [`NOTICES_SHOWN`] waits under `+N more`.
+ */
 export function addNotices(
   current: readonly AgentNotice[],
   fired: readonly AgentNotice[],
 ): AgentNotice[] {
   const newest = [...fired].reverse();
   const replaced = new Set(newest.map((notice) => notice.key));
-  return [...newest, ...current.filter((notice) => !replaced.has(notice.key))].slice(0, NOTICE_CAP);
+  return [...newest, ...current.filter((notice) => !replaced.has(notice.key))];
 }
 
 export interface BlockedTerminal {

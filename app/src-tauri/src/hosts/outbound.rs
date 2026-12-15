@@ -14,16 +14,20 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use combine_protocol::{ClientMessage, HostId, RequestId, SetSelection, WireMessage};
+use combine_protocol::{
+    ClientMessage, HostId, RequestId, RequestPanelRefresh, SetSelection, WireMessage,
+};
 
 /// How many request kinds a slot remembers. The oldest is evicted first.
 const MAX_KINDS: usize = 1024;
 const MAX_SELECTIONS: usize = 16;
 const SELECTION_DEADLINE: Duration = Duration::from_secs(15);
+const MAX_REFRESHES: usize = 4;
+const REFRESH_DEADLINE: Duration = Duration::from_secs(5);
 
 /// What a request was for, so its reply can be routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +153,7 @@ struct SessionSlot {
     tx: Sender<Outgoing>,
     kinds: BTreeMap<u64, RequestKind>,
     selections: BTreeMap<u64, PendingSelection>,
+    refreshes: BTreeMap<u64, RefreshOwner>,
 }
 
 #[derive(Debug, Clone)]
@@ -159,9 +164,27 @@ pub struct PendingSelection {
     expires: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRefresh {
+    pub request: RequestId,
+    pub native_session: u64,
+    pub space: String,
+    pub panel: String,
+    pub token: String,
+}
+
+struct RefreshOwner {
+    pending: PendingRefresh,
+    expires: Instant,
+}
+
 impl SessionSlot {
     fn expire_selections(&mut self, now: Instant) {
         self.selections.retain(|_, pending| pending.expires > now);
+    }
+
+    fn expire_refreshes(&mut self, now: Instant) {
+        self.refreshes.retain(|_, pending| pending.expires > now);
     }
 }
 
@@ -198,6 +221,7 @@ impl Outbound {
                 tx,
                 kinds: BTreeMap::new(),
                 selections: BTreeMap::new(),
+                refreshes: BTreeMap::new(),
             },
         );
         Registration {
@@ -253,6 +277,73 @@ impl Outbound {
             slot.kinds.pop_first();
         }
         Ok(request)
+    }
+
+    /// Installs a refresh owner and enqueues under the same registration lock. These requests
+    /// don't use the generic kind table: neither kind eviction nor a paging request owns them.
+    pub fn send_refresh(
+        &self,
+        host_id: &HostId,
+        native_session: u64,
+        token: String,
+        build: impl FnOnce(RequestId) -> RequestPanelRefresh,
+    ) -> Result<(), String> {
+        if token.len() != 32
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("the refresh token must be 32 lowercase hex digits".to_owned());
+        }
+        let mut state = self.state();
+        let State {
+            slots,
+            next_requests,
+            ..
+        } = &mut *state;
+        let slot = slots
+            .get_mut(&host_id.0)
+            .filter(|slot| slot.generation == native_session)
+            .ok_or_else(|| SendError::NotConnected.to_string())?;
+        slot.expire_refreshes(Instant::now());
+        if slot
+            .refreshes
+            .values()
+            .any(|owner| owner.pending.token == token)
+        {
+            return Err("that refresh token is already in use".to_owned());
+        }
+        if slot.refreshes.len() >= MAX_REFRESHES {
+            return Err("too many pending panel refresh requests".to_owned());
+        }
+        let request = RequestId(next_requests.get(&host_id.0).copied().unwrap_or(1));
+        let next = request
+            .0
+            .checked_add(1)
+            .ok_or_else(|| "the host has run out of request IDs".to_owned())?;
+        let refresh = build(request);
+        let pending = PendingRefresh {
+            request,
+            native_session,
+            space: refresh.space.clone(),
+            panel: refresh.panel.clone(),
+            token,
+        };
+        let message = ClientMessage::RequestPanelRefresh(refresh);
+        encodable(&message).map_err(|error| error.to_string())?;
+        slot.refreshes.insert(
+            request.0,
+            RefreshOwner {
+                pending,
+                expires: Instant::now() + REFRESH_DEADLINE,
+            },
+        );
+        if slot.tx.send(Outgoing::Message(message)).is_err() {
+            slot.refreshes.remove(&request.0);
+            return Err(SendError::NotConnected.to_string());
+        }
+        next_requests.insert(host_id.0.clone(), next);
+        Ok(())
     }
 
     /// Sends the message `build` makes for a fresh request ID, and remembers its `kind`.
@@ -357,6 +448,13 @@ impl Outbound {
             .get(&host_id.0)
             .and_then(|slot| slot.kinds.get(&request.0).copied())
     }
+
+    #[cfg(test)]
+    pub(super) fn set_next_request(&self, host_id: &HostId, request: RequestId) {
+        self.state()
+            .next_requests
+            .insert(host_id.0.clone(), request.0);
+    }
 }
 
 /// Proof that a session is registered. Dropping it unregisters the session, unless a newer one
@@ -392,6 +490,55 @@ impl Registration {
         if identity.is_none_or(|(space, key)| pending.space == space && pending.key == key) {
             emit(pending);
         }
+    }
+
+    /// A wrong semantic tuple must not consume the live owner. An operational error only
+    /// carries a request ID, so its space and panel come from that owner.
+    pub(super) fn refresh_reply(
+        &self,
+        request: RequestId,
+        identity: Option<(&str, &str)>,
+        emit: impl FnOnce(PendingRefresh),
+    ) -> bool {
+        let mut state = self.outbound.state();
+        let Some(slot) = state
+            .slots
+            .get_mut(&self.host_id.0)
+            .filter(|slot| slot.generation == self.generation)
+        else {
+            return false;
+        };
+        slot.expire_refreshes(Instant::now());
+        let std::collections::btree_map::Entry::Occupied(owner) = slot.refreshes.entry(request.0)
+        else {
+            return false;
+        };
+        let pending = &owner.get().pending;
+        if identity.is_some_and(|(space, panel)| pending.space != space || pending.panel != panel) {
+            return false;
+        }
+        emit(owner.remove().pending);
+        true
+    }
+
+    /// Discards the failed item and everything behind it. Close the queue under the enqueue
+    /// lock: a refresh sent during the failed write is either in this drain or refused by
+    /// `send_refresh`. A reply for an earlier, successfully written request can still arrive.
+    pub(super) fn discard_failed_writes(&self, failed: Outgoing, queue: Receiver<Outgoing>) {
+        let mut state = self.outbound.state();
+        let Some(slot) = state
+            .slots
+            .get_mut(&self.host_id.0)
+            .filter(|slot| slot.generation == self.generation)
+        else {
+            return;
+        };
+        for item in std::iter::once(failed).chain(queue.try_iter()) {
+            if let Outgoing::Message(ClientMessage::RequestPanelRefresh(refresh)) = item {
+                slot.refreshes.remove(&refresh.request.0);
+            }
+        }
+        drop(queue);
     }
 
     fn is_current(&self, state: &State) -> bool {
@@ -772,4 +919,67 @@ mod tests {
         assert_eq!(sent, RequestId(1));
         assert_eq!(rx.try_recv(), Ok(Outgoing::Message(watch(sent))));
     }
+}
+#[test]
+fn v5_refresh_budget_expiry_and_failed_send_do_not_displace_paging() {
+    use combine_protocol::{PanelRefreshProvenance, RequestPage};
+
+    let outbound = Arc::new(Outbound::default());
+    let host = HostId("host".to_owned());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let registration = outbound.register(&host, tx);
+    let page = |request| {
+        ClientMessage::RequestPage(RequestPage {
+            request,
+            space: "/work".to_owned(),
+            panel: "issues".to_owned(),
+            cursor: "c2".to_owned(),
+        })
+    };
+    let paging = outbound.send(&host, RequestKind::Panel, page).unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Outgoing::Message(page(paging)));
+
+    let build = |request| RequestPanelRefresh {
+        request,
+        space: "/work".to_owned(),
+        panel: "issues".to_owned(),
+        result_id: 9,
+        target_generation: None,
+        provenance: PanelRefreshProvenance::Gesture,
+    };
+    let send = |n: u64| {
+        outbound.send_refresh(&host, registration.generation(), format!("{n:032x}"), build)
+    };
+    for n in 2..=5 {
+        send(n).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Outgoing::Message(ClientMessage::RequestPanelRefresh(build(RequestId(n))))
+        );
+    }
+    assert!(send(6).is_err());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(outbound.kind_of(&host, paging), Some(RequestKind::Panel));
+    outbound
+        .state()
+        .slots
+        .get_mut(&host.0)
+        .unwrap()
+        .refreshes
+        .get_mut(&2)
+        .unwrap()
+        .expires = Instant::now();
+    assert!(!registration.refresh_reply(RequestId(2), None, |_| panic!("expired owner")));
+
+    send(2).expect("the expired token and slot can be reused");
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Outgoing::Message(ClientMessage::RequestPanelRefresh(build(RequestId(6))))
+    );
+    assert!(registration.refresh_reply(RequestId(3), Some(("/work", "issues")), |_| {}));
+    drop(rx);
+    assert!(send(7).is_err(), "writer dropped before enqueue");
+    assert!(!registration.refresh_reply(RequestId(7), None, |_| panic!("send failed")));
+    assert_eq!(outbound.kind_of(&host, paging), Some(RequestKind::Panel));
+    assert_eq!(outbound.state().slots[&host.0].refreshes.len(), 3);
 }

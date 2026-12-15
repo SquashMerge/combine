@@ -808,7 +808,19 @@ fn a_kind_log_ring_extends_its_exact_base_but_does_not_own_the_definition() {
 #[test]
 fn a_live_kind_log_ring_cannot_keep_replaced_or_evicted_bases() {
     let mut scheduler = SchedulerSettings::production();
-    scheduler.limits.results_max_bytes = log_result(0).len() + LOG_KIND.len() + 64;
+    // Allow one sealed base, including enough room for any daemon-assigned revision.
+    let seal_bytes = json!({
+        "kind": "0".repeat(64),
+        "last": null,
+        "manifest": "0".repeat(64),
+        "page": null,
+        "params": {},
+        "revision": u64::MAX,
+        "state": null,
+    })
+    .to_string()
+    .len();
+    scheduler.limits.results_max_bytes = log_result(0).len() + LOG_KIND.len() + 64 + seal_bytes;
     let mut rig = Rig::start_with_scheduler(
         &approve_all(ENTRY),
         short_grace(),
