@@ -2,7 +2,9 @@
 //! Records panels: a static panel drawn by the `records` renderer holds `records.json`, a loader
 //! result with its descriptor, checked as a loader's result is. The store and the `panel` reply.
 
-use combine_protocol::{PanelState, Renderer, RequestId, MAX_FRAME_LEN};
+use std::collections::BTreeMap;
+
+use combine_protocol::{PanelState, Renderer, RequestId, ResultDescriptor, MAX_FRAME_LEN};
 use combined::core::{
     check_records_file, panel_reply, records_file, result_descriptor, Descriptor, DescriptorSpec,
     FileWrite, IdSource, PanelApiError, PanelCreate, PanelEffect, PanelFolder, PanelRead,
@@ -11,6 +13,7 @@ use combined::core::{
 };
 use combined::model::{ContentHash, Lifetime, Millis, PanelBody, SpaceId};
 use combined::ports::{ScratchDir, ScratchListing};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 struct Counter(u64);
@@ -280,8 +283,75 @@ fn a_large_static_detail_round_trips_but_an_empty_detail_with_errors_is_refused(
     assert_eq!(refused.code, "invalid_output");
     assert_eq!(
         refused.message,
-        "/records: the value at the pointer holds 0 records; a detail result holds exactly 1"
+        "/records: the value at the pointer cannot be empty: a static detail result cannot contain errors without a record"
     );
+}
+
+#[test]
+fn static_detail_count_and_error_policy_apply_on_create_and_reload() {
+    let fixture: BTreeMap<String, [Value; 2]> =
+        serde_json::from_str(include_str!("fixtures/detail-admission.json")).unwrap();
+    for (ty, items) in fixture {
+        let descriptor = ResultDescriptor {
+            record_type: ty.clone(),
+            columns: None,
+            x_axis: None,
+        };
+        let file_of = |result: &str| {
+            let descriptor = serde_json::to_string(&descriptor).unwrap();
+            format!(r#"{{"descriptor":{descriptor},"result":{result}}}"#)
+        };
+        for count in 0..=1 {
+            let result = json!({"type": ty, "records": items[..count]}).to_string();
+            let file = file_of(&result);
+            let mut rig = Rig::new();
+            assert_eq!(rig.scratch(&file).unwrap().state, PanelState::Validated);
+            let (at, files) = rig.finish_save();
+            assert_eq!(at, PanelFolder::Scratch(scratch_dir()));
+            let saved = files.iter().find(|f| f.file == RECORDS_FILE).unwrap();
+            assert_eq!(saved.bytes, file.as_bytes());
+            let reloaded = rig.disk(found(&saved.bytes));
+            for store in [&rig, &reloaded] {
+                let (view, source) = store.get();
+                assert_eq!(view.state, PanelState::Validated);
+                assert!(view.error.is_none());
+                assert_eq!(source, file);
+                let reply = panel_reply(RequestId(1), &view, &source).unwrap();
+                assert_eq!(reply.descriptor.as_deref(), Some(&descriptor));
+                assert_eq!(reply.result.unwrap().as_str(), result);
+            }
+        }
+        for (result, diagnostic) in [
+            (
+                json!({"type": ty, "records": items}),
+                "/records: the value at the pointer holds 2 records; a detail result holds at most one record",
+            ),
+            (
+                json!({"type": ty, "records": [], "errors": [
+                    {"source": "detail", "code": "not_found", "message": "Missing"}
+                ]}),
+                "/records: the value at the pointer cannot be empty: a static detail result cannot contain errors without a record",
+            ),
+        ] {
+            let assert_failed = |view: &PanelView| {
+                assert_eq!(view.state, PanelState::Failed, "{ty}: {result}");
+                let error = view.error.as_ref().unwrap();
+                assert_eq!(error.code, "invalid_output");
+                assert_eq!(error.message, diagnostic);
+            };
+            let file = file_of(&result.to_string());
+            let mut rig = Rig::new();
+            assert_failed(&rig.scratch(&file).unwrap());
+            let reloaded = rig.disk(found(file.as_bytes()));
+            for store in [rig, reloaded] {
+                let (view, source) = store.get();
+                assert_failed(&view);
+                assert!(source.is_empty());
+                let reply = panel_reply(RequestId(1), &view, &source).unwrap();
+                assert!(reply.result.is_none());
+            }
+        }
+    }
 }
 
 #[test]

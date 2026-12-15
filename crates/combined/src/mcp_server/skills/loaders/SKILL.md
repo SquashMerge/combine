@@ -94,7 +94,7 @@ Return `ok(...)`, or a bare array of records when there is no paging.
 
 - For kind-defined records, the envelope's `type` is `<plugin>/<kind>@<major>`.
 - For registry records, `plugin` names the one `ext` key that records may carry. Without it, records carry no `ext`.
-- Caps: 960 KiB (983,040 bytes) per result, 256 KiB per detail or diff record and 8 KiB per other record. An accepted issue or pull request detail result holds exactly one record. A diff or table result holds at most 1,000 records and a series result at most 1,000 points across all its series. A result over a cap is refused with `invalid_output`.
+- Caps: 960 KiB (983,040 bytes) per result, 256 KiB per detail or diff record and 8 KiB per other record. An issue or pull request detail result holds at most one record; zero records without errors is valid. A diff or table result holds at most 1,000 records and a series result at most 1,000 points across all its series. A result over a cap is refused with `invalid_output`.
 - Ask the source for one page and only the fields the panel shows, such as `gh ... --limit` and `--json number,title`.
 - Every record is checked against its type's schema.
 
@@ -118,7 +118,7 @@ Standalone `run_loader` tests only shipped registry record types. It doesn't acc
 
 It returns `outcome`, `type`, `error`, `counts`, `page`, `as_of`, `trace`, `shown`, `records` and `errors`.
 
-- `outcome` is `ok`, `partial` (records, with source errors) or `failed`.
+- `outcome` is `ok`, `partial` (records, with source errors) or `failed`. Zero records with source errors fails the run with `empty_with_errors`.
 - A failed run's `error` has a code: `loader_error`, `time_limit`, `memory_limit`, `invalid_output` (with the record index and a JSON pointer to the problem), `not_approved` or `empty_with_errors`. It also holds the daemon's message and the loader's own message, at most 1 KiB.
 - `counts` describes the validated result, not the sample. `records` and `errors` show at most the first 20 whole records and five errors, and `shown` counts the sample. The encoded reply has a separate 64 KiB budget: whole records are dropped before errors to fit.
 - `trace` lists source calls with their checked labels and outcomes. A refused `ctx.mcp.call` is traced as `mcp` with label `not approved`.
