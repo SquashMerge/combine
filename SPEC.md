@@ -1,10 +1,15 @@
-# Combine — Spec (rev 127)
+# Combine — Spec (rev 129)
 
 Updated 2026-12-15
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes in rev 129 (LN1 #241: the Linear plugin):**
+
+- **Linear 1.0.0** fills the existing issue list and issue detail kinds through scheduled MCP calls. Both panels bind the workspace slug and team key; only the list sends the team to Linear. Load more rebuilds the current snapshot from up to three provider pages. Detail follows the held issue and publishes comment coverage only when the reply proves it.
+- **Separate approvals.** Both panel execution manifests declare the same three MCP tools, but each tool needs its own host grant when called. Tests use a synthetic HTTPS stand-in; the bearer route was observed, not authenticated tool compatibility. No wire, kind or record schema change.
 
 **Changes from rev 126 (J1 #239: the jira plugin fills the issue list):**
 
@@ -2439,6 +2444,7 @@ A panel kind is a data contract that several services can fill. The kind fixes t
   - `updated_at`, an RFC 3339 time, optional from minor 1 (J1 #239: acli's search can't return it, `docs/m4-j0-acli.md`); a table shows a blank cell and sorts such records last, in load order, and freshness stays the result's `as_of`; `combine/pull_request@1` still requires it;
   - `priority` (`Urgent`, `High`, `Medium`, `Low` or `None`), `native_priority` (independent of `priority`), `links` and `ext`, optional.
 - `combine/issue_detail@1` is `{ issue: <a combine/issue@1 record>, body_markdown, comments: [{ author, created_at, body_markdown }], comments_total?, links?, ext? }` (Loader output, Detail and diff types). The embedded R1 issue requires `updated_at`. Its `links` are record `links`, whose cross-references name a `Ref`. It replaces the earlier `IssueDetail` sketch and its `{ kind, label, url }` links.
+- **Linear issue mapping.** Both loaders take the workspace and issue key from a Linear HTTPS URL at `linear.app` and check them against the configured workspace and team. A present provider `identifier` must agree with the URL key. The `Ref` is `linear`, `linear.app`, the lower-case workspace and upper-case team joined by `/`, and the upper-case issue key. An unknown `statusType` fails the read, rather than guessing from the status name. Priority values 0 to 4 map to `None`, `Urgent`, `High`, `Medium`, `Low`, keeping the original priority name. The loaders always emit `updated_at` from a valid `updatedAt`, even on issue lists where the registry permits omission.
 - Unknown top-level fields are refused. Anything backend-specific goes in `ext.<plugin>`, the producing plugin's own block, which the view can show as optional columns. A column bound to an absent `ext` field shows blank.
 - The loader converts rich text to Markdown. Jira's format, for example, never reaches the client.
 
@@ -2448,7 +2454,7 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 | --- | --- | --- | --- |
 | GitHub issues | open | (none; a label is not a state) | closed (completed or not planned) |
 | Jira | status category To Do (`new`) | status category In Progress (`indeterminate`) | status category Done (`done`); any other category key refuses the snapshot |
-| Linear | backlog, unstarted, triage | started | completed, canceled |
+| Linear | backlog, unstarted, triage | started | completed, canceled, duplicate |
 
 A cancelled, duplicate or won't-do outcome stays in `native_state` (and `ext` if needed). The three normalized states don't grow.
 
@@ -2725,7 +2731,7 @@ Adding a node type, action or animation is a client change. The set is meant to 
 - Issue backends are plugins that fill the same issue kinds (G1 #235, G2 #236, J1 #239, J2 #240, LN1 #241):
   - `github` fills the issue list with the `github-issues` family of CLI entries (G1 #235); its issue detail is G2 #236.
   - `jira` fills the issue list through `acli` (J1 #239: `jira@2/issue-list`); its issue detail is J2 #240.
-  - `linear` fills them through Linear's MCP server, with `ctx.mcp` and a bearer from an environment variable.
+  - `linear` 1.0.0 fills the shared list and detail kinds with **Linear issues** (`linear@1/issue-list`) and **Linear issue detail** (`linear@1/issue-detail`). Detail follows `ctx.state.selected_issue` by the kind's default read, including a restore with no last gesture. It serves only the configured workspace and team at `linear.app`; a foreign or noncanonical selection makes no source call and gives an empty detail if dispatched. Clearing the held value withdraws the draw without dispatching.
 
   Adding another service means writing a plugin whose loaders map that service's data into the kind schema. Neither the client nor the daemon changes.
 - **Placement is unrelated to interaction.** Panels interact wherever they sit: in one tile or in several, side by side or not. Two things connect them, both named by kind or topic and never by plugin:
@@ -2875,6 +2881,13 @@ Only `combine approvals mcp` reads agent configs, and only as proposals. Accepti
 - **Refusals.** `SourceError` has `not_approved`, `bad_args`, `source_failed`, `source_timeout`, `rate_limited` or `auth_required` with the daemon's fixed summary. A tool error is `source_failed`. A genuine uncaught `not_approved` fails the run as `not_approved`. Trace uses `mcp` with the checked `server/tool`, or `not approved` for a denial and `invalid MCP call` before names are checked. Peer diagnostics, launch values, credentials and call arguments do not go into the daemon's summaries, trace or logs.
 - **The client.** The sources adapter uses `rmcp` 3.13.0 and, for HTTPS, `reqwest` 0.13.5 with rustls verification, no proxy, redirects, retries or callbacks. Initialize, send one tool call and never replay it. No discovery, browser flow or listener. The caps guard against bugs and runaway output, not a hostile server. Streamable HTTP caps SSE events and JSON replies at 1 MiB and private diagnostics at 64 KiB; an over-cap reply fails `source_failed`. A fetch owns and joins its HTTP worker, with at most one best-effort close on normal authorized completion and no idle HTTP session.
 - **Stdio lifetime.** The executable shim launches the child in its own process group, with the stored cwd and literal argv, PATH, LANG and HOME plus stored env overrides, and stderr discarded. The sources adapter uses `AsyncRwTransport` with a 1 MiB line cap, including LF. An over-long line drops; a correlated over-cap reply fails `source_timeout` at the deadline. Up to 16 sessions, including those retiring, hold one group each and serialize calls per label; healthy sessions retire after 10 seconds idle. An executing timeout retires the group and fails the old session's waiters with `source_timeout`. A queued caller that times out doesn't retire a group it never used. No replacement starts before cleanup.
+
+**Linear issues (LN1 #241)**
+
+- **Setup.** Both panels require `workspace` and `team`, bound to `linear.workspace` and `linear.team`. The workspace is a 1–63 character ASCII alphanumeric slug with internal hyphens allowed; the team is a 1–16 character ASCII alphanumeric or underscore key starting with a letter. Panel overrides replace only their own bindings. The bearer selects the provider workspace. The workspace is checked against each issue URL, never sent as a tool argument; an empty list cannot prove identity.
+- **List.** The effective size is the first available of `page_size`, `linear_page_size` (`linear.page_size`), `shared_page_size` (`paging.page_size`) and 20, capped at 20. All supplied sizes must be integers from 1 to 200. `linear/list_issues` orders by `updatedAt`, passing the normalized team key, limit, and a provider cursor only after page one. The Combine cursors `null`, `"2"` and `"3"` replay from the beginning and replace the current snapshot with up to one, two or three pages. Refresh starts again at one. A continuing source page must be nonempty with a valid, unused cursor, including at the cap: a valid continuation after page three marks the snapshot truncated without a fourth call. Terminal pages ignore their cursor. Duplicate issue identities or malformed data fail the whole run; a failed Load more keeps the previous draw and offer.
+- **Detail.** `linear/get_issue` takes the selected issue key. Only after the reply validates and its `Ref` matches the held selection does `linear/list_comments` fetch one page of at most 50 comments in `createdAt` order. The first 20 are shown, but all returned items must validate. A terminal page proves the total; a supplied count must equal the received length, and `comments_total` is emitted only when that length exceeds 20. A continuing page needs a valid cursor and a safe integer total greater than the received length; that total is emitted and the cursor isn't followed. A failed source or malformed reply fails the detail instead of publishing partial records or claiming all comments were shown.
+- **Approvals and evidence.** The [plugin README](plugins/linear/README.md) gives the host definition for the official Streamable HTTP `/mcp` endpoint, with the bearer variable name in that definition only. The plugin-wide declarations are `linear/list_issues`, `linear/get_issue` and `linear/list_comments`; the list needs only its own grant, and detail only the two detail grants. Installing, approving the execution manifest and its setting values, and approving the current host definition and its exact tools are separate decisions. The [#222 spike](docs/m4-m0-linear-mcp.md) observed the bearer route but no authenticated tool response. The HTTPS fixture tests are synthetic: the envelope (non-null structured content, otherwise first text as JSON), team-key input, URL-derived key and optional identifier, label and assignee shapes, direct detail object and comment page and coverage shapes remain unconfirmed against live Linear.
 
 **CLI allowlist**
 
@@ -3637,7 +3650,7 @@ An M0 spike proves terminal fidelity first; M2 is where the idea is proven. Each
 
 - [x] Can `rmcp` cap both transports? #224 uses the bounded stdio and streamable HTTP client in `rmcp` 3.13.0 (Data sources).
 - [x] Should the agents' MCP server move to `rmcp`? Decided (rev 103, spike #271): no, it stays hand-written; see Agent integration, The MCP server, and `docs/m4-rmcp-server-spike.md`.
-- [ ] What are Linear's live envelope, issue key and assignee? LN1 #241.
+- [ ] What are Linear's authenticated envelope, team-key input, issue key, assignee and detail/comment response shapes? LN1 #241 pins synthetic fixture assumptions, not live compatibility.
 - [ ] Should a kind be able to name `combine/row@1` or `combine/series@1`? It would need kind-level `columns` or `x_axis`, which would join the kind's contract and its hash. Not in M4 (Panel kinds, Kind references).
 
 **New in rev 79**

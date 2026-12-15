@@ -6,8 +6,9 @@ mod linear_support;
 mod panel_support;
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, GetKind, PageRefusalCode, PageRequestedOutcome, PanelState,
-    ParamSource, ResultAnnouncement,
+    ClientMessage, DaemonMessage, GetKind, PageRefusalCode, PageRequestedOutcome,
+    PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelState, ParamSource,
+    RequestPanelRefresh, ResultAnnouncement, SelectionReason,
 };
 use combined::core::{
     kind_descriptor, resolve, resolve_panel_kinds, KindIndex, LockInput, PagingMode,
@@ -16,14 +17,21 @@ use combined::core::{
 use combined::model::{PluginRef, RefreshPolicy};
 use combined::ports::{HostTrust, LoaderOutput, LoaderRun, RunErrorCode, TraceEntry, TraceKind};
 use linear_support::{
-    shipped_plugins, with_bearer, Answer, Reply, Rig, BEARER, LIST_PANEL, PEER_SECRET,
+    shipped_plugins, with_bearer, Answer, Reply, Rig, BEARER, DETAIL_PANEL, LIST_PANEL, PEER_SECRET,
 };
 use serde_json::{json, Value};
 
 const MALFORMED: &str = "Linear returned a malformed response";
+const DETAIL_TYPE: &str = "combine/issue_detail@1";
 
 fn fixture() -> Value {
     let data: Value = serde_json::from_str(include_str!("fixtures/linear/list.json")).unwrap();
+    assert_eq!(data["provenance"], "synthetic");
+    data
+}
+
+fn detail_fixture() -> Value {
+    let data: Value = serde_json::from_str(include_str!("fixtures/linear/detail.json")).unwrap();
     assert_eq!(data["provenance"], "synthetic");
     data
 }
@@ -868,60 +876,19 @@ fn list_resolves_shared_issue_kind() {
     rig.run();
     let id = head(&mut rig, None);
     let result = rig.pull("list", id);
-    let manifest = rig.manifest("list");
-    assert!(manifest.approved);
-    let execution: Value = serde_json::from_str(&manifest.manifest).unwrap();
-    assert_eq!(
-        execution["capabilities"],
-        json!({"cli":[],"mcp":["linear/list_issues"]})
-    );
+    let execution = linear_execution(&mut rig, "list");
 
     let (_config, trust) = shipped_plugins(&["linear", "github", "jira"]);
     let installed = trust.current();
     let space = rig.panel.space.0.clone();
     let index = KindIndex::new();
     let lock = LockInput::Missing;
-    let mut references = vec![LIST_PANEL.to_owned(), "github@2/issues".to_owned()];
-    let jira = installed
-        .plugins
-        .iter()
-        .find(|p| p.install.name == "jira")
-        .unwrap();
-    if jira.install.release.major == 2 {
-        let panel = jira
-            .approved
-            .as_ref()
-            .unwrap()
-            .manifest
-            .panels
-            .iter()
-            .find(|(_, panel)| {
-                panel
-                    .kind
-                    .as_ref()
-                    .is_some_and(|kind| kind.to_string() == "combine@1/issue-list")
-            })
-            .expect("Jira 2 fills the common issue-list kind")
-            .0;
-        references.push(format!("jira@2/{panel}"));
-    } // Jira 1.x's row table is not a counterpart.
-
     let hash = result.kind_hash.as_deref().unwrap();
-    let request = rig.next_request();
-    rig.client.send(&ClientMessage::GetKind(GetKind {
-        request,
-        hash: hash.to_owned(),
-    }));
-    let DaemonMessage::Kind(wire_kind) = rig.answer(request) else {
-        panic!("the admitted result must reference a pullable View");
-    };
-    assert_eq!(wire_kind.hash, hash);
-    let definition: Value = serde_json::from_str(wire_kind.definition.as_str()).unwrap();
-    assert_ne!(definition["view"], json!({}));
+    let definition = pull_kind(&mut rig, hash);
 
-    for reference in references {
+    for reference in [LIST_PANEL, "github@2/issues", "jira@2/issue-list"] {
         let resolved = resolve(
-            &PluginRef::parse(&reference).unwrap(),
+            &PluginRef::parse(reference).unwrap(),
             &space,
             &installed.plugins,
             &lock,
@@ -967,4 +934,558 @@ fn list_resolves_shared_issue_kind() {
         json!({"record_type":"combine/issue@1","columns":null,"x_axis":null})
     );
     rig.assert_calls(&[args(20, None)]);
+}
+
+fn pull_kind(rig: &mut Rig, hash: &str) -> Value {
+    let request = rig.next_request();
+    rig.client.send(&ClientMessage::GetKind(GetKind {
+        request,
+        hash: hash.to_owned(),
+    }));
+    let DaemonMessage::Kind(wire_kind) = rig.answer(request) else {
+        panic!("the admitted result must reference a pullable View");
+    };
+    assert_eq!(wire_kind.hash, hash);
+    let definition: Value = serde_json::from_str(wire_kind.definition.as_str()).unwrap();
+    assert_ne!(definition["view"], json!({}));
+    definition
+}
+
+fn linear_execution(rig: &mut Rig, panel: &str) -> Value {
+    let manifest = rig.manifest(panel);
+    assert!(manifest.approved);
+    let execution: Value = serde_json::from_str(&manifest.manifest).unwrap();
+    assert_eq!(
+        execution["capabilities"],
+        json!({"cli":[],"mcp":["linear/get_issue","linear/list_comments","linear/list_issues"]})
+    );
+    execution
+}
+
+fn start_list_for_selection(rig: &mut Rig) -> Value {
+    rig.script([page(&[1], None)]);
+    rig.start_list(json!({}));
+    rig.run();
+    let id = head(rig, None);
+    let result = pull(rig, id);
+    rig.assert_calls(&[args(20, None)]);
+    result["records"][0].clone()
+}
+
+fn start_detail(rig: &mut Rig) {
+    rig.write_panel("detail", DETAIL_PANEL, json!({}));
+    rig.summary("detail", |panel| panel.state == PanelState::Untrusted);
+    let manifest = rig.manifest("detail");
+    rig.approve("detail", &manifest.manifest_hash);
+}
+
+fn detail_calls() -> [(&'static str, Value); 2] {
+    [
+        ("get_issue", json!({"id":"ENG-1"})),
+        (
+            "list_comments",
+            json!({"issueId":"ENG-1","limit":50,"orderBy":"createdAt"}),
+        ),
+    ]
+}
+
+fn detail_draw(rig: &mut Rig, previous: Option<u64>) -> ResultAnnouncement {
+    rig.summary("detail", |panel| {
+        panel.state == PanelState::Validated
+            && panel
+                .plugin
+                .as_ref()
+                .and_then(|plugin| plugin.announcement.as_ref())
+                .is_some_and(|result| Some(result.result_id) != previous)
+    })
+    .plugin
+    .unwrap()
+    .announcement
+    .unwrap()
+}
+
+fn comment_page(count: usize) -> Value {
+    let comment = detail_fixture()["comment"].clone();
+    let comments: Vec<_> = (0..count)
+        .map(|i| {
+            let mut comment = comment.clone();
+            comment["body"] = json!(format!("{i}: {}", comment["body"].as_str().unwrap()));
+            comment
+        })
+        .collect();
+    json!({"comments":comments,"hasNextPage":false})
+}
+
+fn refresh_detail(rig: &mut Rig, draw: &ResultAnnouncement) {
+    let request = rig.next_request();
+    rig.client
+        .send(&ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+            request,
+            space: rig.panel.space.0.clone(),
+            panel: "detail".to_owned(),
+            result_id: draw.result_id,
+            target_generation: draw.target_generation,
+            provenance: PanelRefreshProvenance::Gesture,
+        }));
+    let DaemonMessage::PanelRefreshRequested(reply) = rig.answer(request) else {
+        panic!(
+            "refresh of detail {} did not receive an acknowledgement",
+            draw.result_id
+        );
+    };
+    assert_eq!(reply.outcome, PanelRefreshRequestedOutcome::Admitted);
+}
+
+fn pull_detail(rig: &mut Rig, draw: &ResultAnnouncement) -> Value {
+    assert!(draw.later_pages.is_empty());
+    let result = rig.pull("detail", draw.result_id);
+    assert_eq!(result.descriptor.record_type, DETAIL_TYPE);
+    serde_json::from_str(result.result.as_str()).unwrap()
+}
+
+fn assert_detail_record(
+    result: Value,
+    issue: &Value,
+    body: &Value,
+    comments: &Value,
+    total: Option<u64>,
+) {
+    let mut expected = json!({
+        "issue":issue,
+        "body_markdown":body,
+        "comments":comments["comments"].as_array().unwrap().iter().take(20).map(|comment| json!({
+            "author":comment["author"]["name"],
+            "created_at":comment["createdAt"],
+            "body_markdown":comment["body"]
+        })).collect::<Vec<_>>()
+    });
+    if let Some(total) = total {
+        expected["comments_total"] = json!(total);
+    }
+    assert_eq!(result, json!({"type":DETAIL_TYPE,"records":[expected]}));
+}
+
+fn assert_detail_unset(rig: &mut Rig, dispatches: usize) {
+    let panel = rig.summary("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.selection_empty)
+    });
+    assert!(panel.error.is_none());
+    assert!(panel.plugin.unwrap().announcement.is_none());
+    assert_eq!(rig.dispatches(), dispatches);
+    rig.assert_calls(&[]);
+}
+
+#[test]
+fn detail_admits_selection_and_comments() {
+    if !with_bearer("detail_admits_selection_and_comments") {
+        return;
+    }
+    let mut rig = Rig::start(settings());
+    let listed = start_list_for_selection(&mut rig);
+    let dispatches = rig.dispatches();
+    start_detail(&mut rig);
+    assert_detail_unset(&mut rig, dispatches);
+    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+
+    let data = detail_fixture();
+    let selected = &listed["ref"];
+    let mut comments = comment_page(20);
+    comments["cursor"] = json!({"ignored_on_terminal":true});
+    let mut issue_reply = envelope(data["issue"].clone());
+    issue_reply["content"] = text(r#"{"issue":"not the selected payload"}"#)["content"].clone();
+    let mut comments_reply = text(&comments.to_string());
+    comments_reply["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"text","text":"not the selected payload"}));
+    let (release, held) = tokio::sync::watch::channel(false);
+    rig.script([issue_reply.into(), Answer::HeldResult(comments_reply, held)]);
+    rig.select(selected, SelectionReason::Gesture, None);
+    rig.wait_for_tools(2);
+    let in_flight = rig.summary("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| !plugin.selection_empty)
+    });
+    assert!(in_flight.plugin.unwrap().announcement.is_none());
+    release.send_replace(true);
+    rig.run();
+    let mut draw = detail_draw(&mut rig, None);
+    assert_detail_record(
+        pull_detail(&mut rig, &draw),
+        &listed,
+        &data["issue"]["description"],
+        &comments,
+        None,
+    );
+    rig.assert_tool_calls(&detail_calls());
+
+    let mut incompatible = selected.clone();
+    for (field, other) in [
+        ("backend", "github"),
+        ("site", "other.linear.app"),
+        ("scope", "other/ENG"),
+        ("id", "eng-1"),
+    ] {
+        incompatible = selected.clone();
+        incompatible[field] = json!(other);
+        rig.select(&incompatible, SelectionReason::Gesture, None);
+        rig.run();
+        draw = detail_draw(&mut rig, Some(draw.result_id));
+        assert_eq!(
+            pull_detail(&mut rig, &draw),
+            json!({"type":DETAIL_TYPE,"records":[]}),
+            "{field} is incompatible"
+        );
+        rig.assert_calls(&[]);
+    }
+    let dispatches = rig.dispatches();
+    rig.select(&Value::Null, SelectionReason::Cleared, Some(&incompatible));
+    assert_detail_unset(&mut rig, dispatches);
+
+    let mut issue_without_description = data["issue"].clone();
+    issue_without_description["description"] = Value::Null;
+    let comments = comment_page(21);
+    rig.script([
+        envelope(issue_without_description),
+        envelope(comments.clone()),
+    ]);
+    rig.select(selected, SelectionReason::Restore, None);
+    let (context, _) = rig.run_with_selection();
+    let context = context.unwrap();
+    assert_eq!(context.state["selected_issue"], *selected);
+    assert_eq!(context.last, None);
+    draw = detail_draw(&mut rig, Some(draw.result_id));
+    assert_detail_record(
+        pull_detail(&mut rig, &draw),
+        &listed,
+        &json!(""),
+        &comments,
+        Some(21),
+    );
+    rig.assert_tool_calls(&detail_calls());
+
+    let mut continuing = comment_page(1);
+    continuing["hasNextPage"] = json!(true);
+    continuing["cursor"] = json!("opaque next page");
+    continuing["totalCount"] = json!(75);
+    for (comments, total) in [(comment_page(50), 50), (continuing, 75)] {
+        rig.script([envelope(data["issue"].clone()), envelope(comments.clone())]);
+        refresh_detail(&mut rig, &draw);
+        rig.run();
+        draw = detail_draw(&mut rig, Some(draw.result_id));
+        assert_detail_record(
+            pull_detail(&mut rig, &draw),
+            &listed,
+            &data["issue"]["description"],
+            &comments,
+            Some(total),
+        );
+        rig.assert_tool_calls(&detail_calls());
+    }
+}
+
+fn assert_detail_error(run: &LoaderRun, case: &str, source: &str, message: &str) {
+    let LoaderOutput::Returned(ref output) = run.output else {
+        panic!("{case}: expected one source error, got {:?}", run.output);
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(output).unwrap(),
+        json!({
+            "type":DETAIL_TYPE,
+            "records":[],
+            "errors":[{"source":source,"code":"source_failed","message":message}]
+        }),
+        "{case}"
+    );
+}
+
+fn assert_rejected_detail(case: &str, issue_reply: Value, comments_reply: Option<Value>) {
+    let mut rig = Rig::start(settings());
+    let listed = start_list_for_selection(&mut rig);
+    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+    rig.select(&listed["ref"], SelectionReason::Gesture, None);
+    let (source, calls) = if comments_reply.is_some() {
+        ("linear/list_comments", 2)
+    } else {
+        ("linear/get_issue", 1)
+    };
+    rig.script(std::iter::once(issue_reply).chain(comments_reply));
+    start_detail(&mut rig);
+    assert_detail_error(&rig.run(), case, source, MALFORMED);
+    let panel = rig.summary("detail", |panel| panel.state == PanelState::Failed);
+    let error = panel.error.unwrap();
+    assert_eq!(error.code, "empty_with_errors", "{case}");
+    assert_eq!(
+        error.message,
+        error_summary("source_failed", MALFORMED),
+        "{case}"
+    );
+    assert!(panel.plugin.unwrap().announcement.is_none(), "{case}");
+    rig.assert_tool_calls(&detail_calls()[..calls]);
+}
+
+#[test]
+fn detail_rejects_malformed_replies() {
+    if !with_bearer("detail_rejects_malformed_replies") {
+        return;
+    }
+    assert_rejected_detail(
+        "a different issue in the same team",
+        envelope(issue(2)),
+        None,
+    );
+
+    let data = detail_fixture();
+    let issue = &data["issue"];
+    for (field, value) in [
+        ("description", json!({"body":"not Markdown"})),
+        ("updatedAt", json!("2026-04-02T00:59:60+01:00")),
+    ] {
+        let mut malformed = issue.clone();
+        malformed[field] = value;
+        assert_rejected_detail(field, envelope(malformed), None);
+    }
+    let mut oversized = issue.clone();
+    let prefix = "https://linear.app/Acme/issue/ENG-1/";
+    oversized["url"] = json!(format!("{prefix}{}", "x".repeat(4096 - prefix.len())));
+    let long_date = format!("2026-04-01T00:00:00.{}Z", "1".repeat(4075));
+    oversized["updatedAt"] = json!(long_date);
+    assert_rejected_detail("embedded issue over 8 KiB", envelope(oversized), None);
+
+    let mut late_bad_item = comment_page(21);
+    late_bad_item["comments"][20]["createdAt"] = json!("2026-04-02T00:59:60+01:00");
+    let mut late_bad_author = comment_page(21);
+    late_bad_author["comments"][20]["author"]["name"] = json!("");
+    for (case, comments) in [
+        ("invalid timestamp after comment 20", late_bad_item),
+        ("empty author after comment 20", late_bad_author),
+        ("over 50 comments", comment_page(51)),
+    ] {
+        assert_rejected_detail(case, envelope(issue.clone()), Some(envelope(comments)));
+    }
+
+    for (case, has_next, cursor, total) in [
+        ("no total for continuation", true, json!("next"), None),
+        (
+            "continuing total equals count",
+            true,
+            json!("next"),
+            Some(json!(1)),
+        ),
+        ("bad continuation cursor", true, json!({}), Some(json!(2))),
+        (
+            "terminal total differs from count",
+            false,
+            Value::Null,
+            Some(json!(2)),
+        ),
+        (
+            "null is not an omitted total",
+            false,
+            Value::Null,
+            Some(Value::Null),
+        ),
+        ("fractional total", true, json!("next"), Some(json!(2.5))),
+        (
+            "unsafe total",
+            true,
+            json!("next"),
+            Some(json!(9_007_199_254_740_992_u64)),
+        ),
+    ] {
+        let mut comments = comment_page(1);
+        comments["hasNextPage"] = json!(has_next);
+        comments["cursor"] = cursor;
+        if let Some(total) = total {
+            comments["totalCount"] = total;
+        }
+        assert_rejected_detail(case, envelope(issue.clone()), Some(envelope(comments)));
+    }
+
+    let mut issue_with_body = issue.clone();
+    issue_with_body["description"] = json!("b".repeat(32 * 1024));
+    let mut comments = comment_page(20);
+    for comment in comments["comments"].as_array_mut().unwrap() {
+        comment["createdAt"] = json!(long_date);
+        comment["body"] = json!("c".repeat(8 * 1024));
+    }
+    assert!(comments.to_string().len() < 256 * 1024);
+    assert_rejected_detail(
+        "assembled detail over 256 KiB",
+        envelope(issue_with_body),
+        Some(envelope(comments)),
+    );
+
+    // A tool error on a later refresh must leave the last complete detail on offer.
+    let mut rig = Rig::start(settings());
+    let listed = start_list_for_selection(&mut rig);
+    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+    rig.select(&listed["ref"], SelectionReason::Gesture, None);
+    rig.script([envelope(issue.clone()), envelope(comment_page(1))]);
+    start_detail(&mut rig);
+    rig.run();
+    let draw = detail_draw(&mut rig, None);
+    let original = pull_detail(&mut rig, &draw);
+    rig.assert_tool_calls(&detail_calls());
+
+    let mut changed = issue.clone();
+    changed["title"] = json!("This title must not publish");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let tool_error = json!({"isError":true,"content":[{"type":"text","text":PEER_SECRET}]});
+    rig.script([
+        envelope(changed).into(),
+        Answer::HeldResult(tool_error, held),
+    ]);
+    refresh_detail(&mut rig, &draw);
+    rig.wait_for_tools(2);
+    let in_flight = rig.summary("detail", |_| true);
+    assert_eq!(
+        in_flight.plugin.unwrap().announcement.unwrap().result_id,
+        draw.result_id
+    );
+    release.send_replace(true);
+    let run = rig.run();
+    assert_detail_error(
+        &run,
+        "comments tool error",
+        "linear/list_comments",
+        "MCP source failed",
+    );
+    assert!(!run.trace.to_json().contains(PEER_SECRET));
+    let panel = rig.summary("detail", |panel| panel.state == PanelState::Failed);
+    let error = panel.error.unwrap();
+    assert_eq!(error.code, "empty_with_errors");
+    assert_eq!(
+        error.message,
+        error_summary("source_failed", "MCP source failed")
+    );
+    let retained = panel.plugin.unwrap().announcement.unwrap();
+    assert_eq!(retained.result_id, draw.result_id);
+    assert_eq!(pull_detail(&mut rig, &retained), original);
+    rig.assert_tool_calls(&detail_calls());
+}
+
+#[test]
+fn detail_resolves_shared_issue_kind() {
+    if !with_bearer("detail_resolves_shared_issue_kind") {
+        return;
+    }
+    let marker = "// --- Receipt and issue mapping";
+    let list = include_str!("../../../plugins/linear/issue-list.js");
+    let detail = include_str!("../../../plugins/linear/issue-detail.js");
+    assert_eq!(
+        list.split_once(marker).unwrap().1,
+        detail.split_once(marker).unwrap().1
+    );
+
+    let mut rig = Rig::start(settings());
+    let listed = start_list_for_selection(&mut rig);
+    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+    rig.select(&listed["ref"], SelectionReason::Gesture, None);
+    rig.script([
+        envelope(detail_fixture()["issue"].clone()),
+        envelope(comment_page(0)),
+    ]);
+    start_detail(&mut rig);
+    let (context, _) = rig.run_with_selection();
+    let context = context.unwrap();
+    assert_eq!(context.state["selected_issue"], listed["ref"]);
+    assert_eq!(context.last.as_deref(), Some("selected_issue"));
+    let draw = detail_draw(&mut rig, None);
+    let result = rig.pull("detail", draw.result_id);
+    let contents: Value = serde_json::from_str(result.result.as_str()).unwrap();
+    assert_eq!(contents["records"][0]["issue"], listed);
+    let execution = linear_execution(&mut rig, "detail");
+    assert_eq!(execution["plugin"]["release"], "1.0.0");
+    assert_eq!(
+        execution["params"],
+        json!({"workspace":"Acme","team":"eng"})
+    );
+    assert_eq!(
+        execution["reads"],
+        json!([{"key":"selected_issue","kind":null,"schema":null,"value":null}])
+    );
+
+    let (_config, trust) = shipped_plugins(&["linear", "github"]);
+    let installed = trust.current();
+    let linear = installed
+        .plugins
+        .iter()
+        .find(|p| p.install.name == "linear")
+        .unwrap();
+    let linear = linear.approved.as_ref().unwrap();
+    assert_eq!(
+        linear
+            .manifest
+            .panels
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["issue-detail", "issue-list"]
+    );
+    assert_eq!(
+        linear
+            .loaders
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["issue-detail.js", "issue-list.js"]
+    );
+
+    let space = rig.panel.space.0.clone();
+    let index = KindIndex::new();
+    let lock = LockInput::Missing;
+    let hash = result.kind_hash.as_deref().unwrap();
+    let definition = pull_kind(&mut rig, hash);
+    for reference in [DETAIL_PANEL, "github@2/issue-detail"] {
+        let resolved = resolve(
+            &PluginRef::parse(reference).unwrap(),
+            &space,
+            &installed.plugins,
+            &lock,
+        )
+        .unwrap();
+        if reference == DETAIL_PANEL {
+            assert_eq!(resolved.panel_type.title, "Linear issue detail");
+            assert_eq!(resolved.panel_type.refresh, RefreshPolicy::Manual);
+            assert!(resolved.panel_type.reads.is_none());
+        }
+        let kinds =
+            resolve_panel_kinds(&resolved, &space, &installed.plugins, &lock, &index).unwrap();
+        assert_eq!(
+            kinds.reads,
+            [combined::core::ManifestRead::Default {
+                key: "selected_issue".to_owned()
+            }]
+        );
+        let kind = kinds.filled.unwrap();
+        assert_eq!(kind.id().to_string(), "combine/issue-detail");
+        assert_eq!(kind.major(), 1);
+        assert_eq!(kind.kind_hash(), hash);
+        assert_eq!(kind.contract_hash(), execution["kind"]["contract"]);
+        assert_eq!(kind.view(), definition.get("view"));
+        assert_eq!(kind.selection().unwrap().reads(), Some("selected_issue"));
+        assert_eq!(
+            kind.definition()["selection"],
+            execution["kind"]["selection"]
+        );
+        let descriptor = kind_descriptor(&resolved.install.name, &kind);
+        assert_eq!(descriptor.hash(), result.descriptor_hash);
+        let RunDescriptor::Registry(descriptor) = descriptor else {
+            panic!("{reference} must use the registry detail type");
+        };
+        assert_eq!(descriptor.record_type.name(), result.descriptor.record_type);
+        assert!(descriptor.paging.is_none());
+        assert!(descriptor.columns.is_empty() && descriptor.x_axis.is_none());
+    }
+    assert_eq!(
+        serde_json::to_value(&result.descriptor).unwrap(),
+        json!({"record_type":"combine/issue_detail@1","columns":null,"x_axis":null})
+    );
+    rig.assert_tool_calls(&detail_calls());
 }

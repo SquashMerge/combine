@@ -1,0 +1,21 @@
+{
+  "provenance": "synthetic",
+  "issue": {
+    "id": "abcdef12-3456-7890-abcd-000000000001",
+    "url": "https://linear.app/Acme/issue/eng-1",
+    "identifier": "ENG-1",
+    "title": "Check the issue importer",
+    "status": "Needs triage",
+    "statusType": "triage",
+    "updatedAt": "2026-04-01t00:59:60.123456789123+01:00",
+    "labels": ["bug"],
+    "assignee": "Ada",
+    "priority": { "value": 0, "name": "No priority" },
+    "description": "### Reproduce\n\nCheck the `statusType` mapping."
+  },
+  "comment": {
+    "author": { "name": "Ada" },
+    "createdAt": "2026-04-01t00:59:60.123456789123+01:00",
+    "body": "Confirmed in **triage**."
+  }
+}

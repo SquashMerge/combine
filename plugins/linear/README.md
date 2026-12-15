@@ -1,6 +1,6 @@
 # Linear plugin for Combine
 
-**Linear issues** (`linear@1/issue-list`) shows a team's issues in the same issue-list View as GitHub. The issue-detail panel is not part of this install.
+**Linear issues** (`linear@1/issue-list`) shows a team's issues in the same issue-list View as GitHub and Jira. **Linear issue detail** (`linear@1/issue-detail`) follows the selected issue and shows its description and comments in the same detail View as GitHub. Place the panels independently.
 
 ## Install and approve access
 
@@ -18,8 +18,15 @@
    combine approvals mcp approve-tool linear list_issues
    ```
 
-   The definition hash binds the URL, bearer variable name, timeout and TTL, not the variable's value. Changing the definition requires server approval again and clears its tool grants. The plugin's declaration is not a grant, and no other tool is needed for the list.
-3. From a checkout, run `combine plugin install plugins/linear` and review the install. Set the workspace and team as below, then choose **Linear issues** in the panel picker. If the panel is untrusted, choose **Review and approve** in its header, or use `combine trust list` and `combine trust approve <manifest hash>`.
+   For detail, approve these tools separately:
+
+   ```sh
+   combine approvals mcp approve-tool linear get_issue
+   combine approvals mcp approve-tool linear list_comments
+   ```
+
+   The definition hash binds the URL, bearer variable name, timeout and TTL, not the variable's value. Changing the definition requires server approval again and clears its tool grants. Both execution manifests declare all three tools, but declarations and read-only hints are not grants. The list needs only `list_issues`; detail needs only `get_issue` and `list_comments`.
+3. From a checkout, run `combine plugin install plugins/linear` and review the install. Set the workspace and team as below, then choose **Linear issues** or **Linear issue detail** in the panel picker. If a panel is untrusted, choose **Review and approve** in its header, or use `combine trust list` and `combine trust approve <manifest hash>`.
 
    Installing plugin bytes, approving a panel's execution manifest and its space-setting values, and approving the MCP definition and tool are separate decisions. A new or changed setting value read by the panel may require approval even if it loses page-size precedence. Reinstalling changed plugin files also changes the execution manifest.
 
@@ -31,12 +38,18 @@ In the space's `.workspace/settings.json`, set the workspace slug from issue URL
 {"version":1,"settings":{"linear.workspace":"acme","linear.team":"ENG","linear.page_size":20}}
 ```
 
-`workspace` and `team` are required. The slug is 1–63 ASCII letters, digits or hyphens, starting and ending with a letter or digit. The team key is 1–16 ASCII letters, digits or underscores, starting with a letter. A panel's explicit parameter overrides only that parameter's binding. Workspace is compared lowercase and team uppercase. Only the team is sent to Linear. The bearer determines the provider workspace; every returned issue must match the configured workspace and team, and an empty response cannot confirm either.
+`workspace` and `team` are required on both panels. The slug is 1–63 ASCII letters, digits or hyphens, starting and ending with a letter or digit. The team key is 1–16 ASCII letters, digits or underscores, starting with a letter. A panel's explicit parameter overrides only that parameter's binding. Workspace is compared lowercase and team uppercase. Only the list sends the team to Linear; workspace is never a tool argument. The bearer determines the provider workspace; every returned issue must match the configured workspace and team, and an empty list cannot confirm either.
 
 The list uses the first available size: explicit `page_size`, `linear_page_size` (bound to `linear.page_size`), `shared_page_size` (bound to `paging.page_size`), or 20. All supplied sizes must be integers from 1 to 200, even when unused. The effective provider limit is at most 20.
 
 The panel loads initially and on input changes or a manual refresh. **Load more** replays from the start with the same limit and replaces the previous list with the current snapshot, up to three provider pages (60 issues). A refresh starts again at page one. If the third page has a valid continuation, the list is marked truncated. A malformed reply fails the entire read; a failed Load more keeps the last good list and lets you retry. `ttl_ms:0` disables completed-result caching but not in-flight sharing or backoff.
 
-## What has been verified
+## Issue detail
 
-The [Linear MCP spike](../../docs/m4-m0-linear-mcp.md) observed the bearer route, not an authenticated tool response. The list was tested against a synthetic HTTPS stand-in. Team keys as `team` input, key extraction from issue URLs (and matching an optional `identifier`), the response envelope, label strings and assignee display strings are fixture assumptions, not verified live behavior. Unsupported shapes fail visibly rather than appearing as an empty list.
+Select an issue in **Linear issues** to open its detail. The panel follows the held selection, including on restore. An unset, cleared or incompatible selection does not call Linear. For a matching selection, `get_issue` must return the selected issue before `list_comments` runs. A malformed reply or failed comments fetch fails the whole detail read.
+
+The panel shows up to 20 comments from one source page of up to 50, in source order. It never follows a comment cursor. A terminal page proves its count, so the panel shows **All comments shown** when all comments fit, or the exact count when some were left out. A continuing page must provide a valid cursor and a total greater than the number fetched; without both, the loader reports a failure instead of claiming all comments were shown.
+
+## Verification and evidence
+
+The [Linear MCP spike](../../docs/m4-m0-linear-mcp.md) observed the bearer route, not an authenticated tool response. The test suite exercises both panels against a synthetic HTTPS stand-in. Team keys as `team` input, key extraction from issue URLs (and matching an optional `identifier`), the response envelope, label strings, assignee display strings, the direct detail object and the comment page and coverage fields are fixture assumptions, not verified live behavior. Unsupported shapes fail visibly rather than appearing empty.
