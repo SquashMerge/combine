@@ -2401,10 +2401,12 @@ async fn the_detail_fixtures_pass() {
     }
 }
 
+type WorkItemEdit = (&'static str, Box<dyn Fn(&mut Value)>);
+
 #[tokio::test]
 async fn malformed_work_items_are_source_failed() {
     let fixture = Fixture::new();
-    let edits: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+    let edits: Vec<WorkItemEdit> = vec![
         (
             "a missing updated",
             Box::new(|v| {
