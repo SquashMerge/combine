@@ -1,0 +1,17 @@
+{
+  "provenance": "synthetic",
+  "issue": {
+    "id": "ENG-1",
+    "uuid": "abcdef12-3456-7890-abcd-000000000001",
+    "url": "https://linear.app/acme/issue/ENG-1/check-the-issue-importer",
+    "team": "An unrelated display name",
+    "title": "Check the issue importer",
+    "status": "Needs triage",
+    "statusType": "triage",
+    "updatedAt": "2026-11-25T10:30:00.000Z",
+    "labels": ["bug"],
+    "assignee": "Ada",
+    "priority": { "value": 0, "name": "No priority" }
+  },
+  "cursor": "next/α +%?=\"opaque\""
+}
