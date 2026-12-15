@@ -59,6 +59,7 @@ macro_rules! with_commands {
             panels::save_setting,
             panels::set_selection,
             panels::request_page,
+            panels::request_panel_refresh,
             panels::report_render,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
@@ -421,6 +422,112 @@ mod tests {
             outbound.kind_of(&host, RequestId(1)),
             Some(RequestKind::Panel)
         );
+        app.state::<HostsService>().stop();
+    }
+
+    #[test]
+    fn v5_refresh_invoke_validates_token_registration_and_returns_unit() {
+        use combine_protocol::{PanelRefreshProvenance, RequestPanelRefresh, WireMessage};
+
+        let contract = ipc_contract();
+        let fixture = &contract["requestPanelRefreshInvoke"];
+        let args = &fixture["args"];
+        let host = HostId(args["hostId"].as_str().unwrap().to_owned());
+        let data = ShortTempDir::new();
+        let deps = ServiceDeps::system(
+            Arc::new(Ignore),
+            Arc::new(Ignore),
+            Arc::new(TauriTerminalSink::default()),
+        );
+        let service = HostsService::start(data.path(), deps, Arc::new(Ignore));
+        let outbound = service.outbound();
+        let (tx, rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        app.manage(service);
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |args| {
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: contract["commands"]["requestPanelRefresh"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_owned(),
+                },
+            )
+        };
+        for (key, invalid) in [
+            ("token", json!("a".repeat(31))),
+            ("token", json!("A".repeat(32))),
+            ("token", json!("g".repeat(32))),
+            ("nativeSession", json!("01")),
+            ("resultId", json!(9_007_199_254_740_993u64)),
+            ("targetGeneration", json!("18446744073709551616")),
+            ("provenance", json!("agent")),
+        ] {
+            let mut bad = args.clone();
+            bad[key] = invalid;
+            assert!(invoke(bad).is_err(), "{key}");
+            assert!(rx.try_recv().is_err(), "{key} enqueued a frame");
+        }
+        let queued = invoke(args.clone())
+            .unwrap()
+            .deserialize::<Value>()
+            .unwrap();
+        assert_eq!(queued, Value::Null);
+        assert_eq!(queued, fixture["ack"]);
+        let Outgoing::Message(message) = rx.recv_timeout(Duration::from_secs(30)).unwrap() else {
+            panic!("expected a refresh frame");
+        };
+        assert_eq!(
+            message,
+            ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                request: RequestId(1),
+                space: "/work".to_owned(),
+                panel: "issues".to_owned(),
+                result_id: 9_007_199_254_740_993,
+                target_generation: Some(9_007_199_254_740_995),
+                provenance: PanelRefreshProvenance::Automatic,
+            })
+        );
+        assert_eq!(
+            &message.encode().unwrap()[5..],
+            br#"{"type":"request_panel_refresh","request":1,"space":"/work","panel":"issues","result_id":9007199254740993,"target_generation":9007199254740995,"provenance":"automatic"}"#
+        );
+        assert!(invoke(args.clone()).is_err(), "duplicate live token");
+        assert!(rx.try_recv().is_err());
+
+        let (new_tx, new_rx) = mpsc::channel();
+        let current = outbound.register(&host, new_tx);
+        assert!(invoke(args.clone()).is_err(), "retired registration");
+        assert!(new_rx.try_recv().is_err());
+        drop(registration);
+        let mut shared = args.clone();
+        shared["nativeSession"] = json!(current.generation().to_string());
+        shared["provenance"] = json!("gesture");
+        shared.as_object_mut().unwrap().remove("targetGeneration");
+        assert!(invoke(shared).is_ok());
+        assert!(matches!(
+            new_rx.try_recv().unwrap(),
+            Outgoing::Message(ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                request: RequestId(2),
+                target_generation: None,
+                provenance: PanelRefreshProvenance::Gesture,
+                ..
+            }))
+        ));
         app.state::<HostsService>().stop();
     }
 }

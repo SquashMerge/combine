@@ -17,12 +17,12 @@ The panel fills the shared issue-list kind (`combine@1/issue-list`), the kind th
 
 ## Space settings
 
-The panel reads three parameters, each bound to a space setting:
+The panel reads six parameters. These three are bound to space settings; the other three set the page size (see "Page size"):
 
 | Parameter | Setting | Required | Value |
 | --- | --- | --- | --- |
 | `project` | `jira.project` | yes | The project key, such as `PROJ`: an upper-case letter, then 1 to 9 upper-case letters, digits or `_`. |
-| `site` | `jira.site` | yes | The Jira site's host name, such as `your-company.atlassian.net`. It is used only for each row's link: `https://<site>/browse/<key>`. `acli`'s output doesn't name the site (its `self` URLs point at an internal host), so the panel needs it. |
+| `site` | `jira.site` | yes | The Jira site's host name, such as `your-company.atlassian.net`. It makes each row's link, `https://<site>/browse/<key>`, and is part of each record's `ref`, the identity `selected_issue` carries. `acli`'s output doesn't name the site (its `self` URLs point at an internal host), so the panel needs it. |
 | `assignee` | `jira.assignee` | no | Whose work items to show (below). |
 
 The assignee filter runs in Jira's query, so each snapshot is the first N matching work items (see "Page size"):

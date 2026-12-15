@@ -1,11 +1,12 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultClientState, emptySpaceState, type ClientState } from '../../src/model/clientState';
 import type { DecimalU64 } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import type { PanelResultContent, PanelSummary, ResultAnnouncement, SelectionMutation } from '../../src/model/panels';
+import { PanelRequestError, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { App } from '../../src/shell/App';
+import { installIntersectionObserver } from '../support/fakeIntersectionObserver';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -64,7 +65,12 @@ const saved = (): ClientState => ({
   spaces: { [PATH]: emptySpaceState(PATH) },
 });
 
-async function mount() {
+const notes: PanelSummary = {
+  id: 'notes', title: 'Notes', renderer: 'markdown', revision: '1' as DecimalU64,
+  state: 'validated', error: null, createdBy: null, lifetime: 'persistent',
+};
+
+async function mount(withNotes = false) {
   const panels = new MemoryPanelPort();
   const layouts = new MemoryLayoutPort();
   let request = '0' as DecimalU64;
@@ -76,10 +82,16 @@ async function mount() {
   ]))} clientStatePort={new MemoryClientStatePort(new Map([[HOST_A, saved()]]))} layoutPort={layouts} panelPort={panels}
     terminalPort={new MemoryTerminalPort()} createAdapter={fakeXtermFactory().factory} />);
   await waitFor(() => expect(layouts.calls.filter((call) => call.kind === 'watch')).toHaveLength(1));
-  act(() => layouts.push(HOST_A, layout));
+  if (withNotes) {
+    panels.autoAnswer({
+      notes: { id: notes.id, space: PATH, revision: notes.revision, renderer: 'markdown', state: 'validated', source: '# Notes', error: null },
+    });
+  }
+  act(() => layouts.push(HOST_A, withNotes
+    ? { ...layout, root: { type: 'tile', id: 'left', panels: ['a', notes.id], active: 'a' } } : layout));
   const authority = (entries: PanelSummary[], correlated = true) => act(() => panels.emit({
     kind: 'list', hostId: HOST_A, nativeSession: NATIVE, request: correlated ? request : null,
-    list: { space: PATH, panels: entries, closedPanels: [], skipped: [], error: null },
+    list: { space: PATH, panels: withNotes ? [...entries, notes] : entries, closedPanels: [], skipped: [], error: null },
   }));
   const rowOf = (n: number) => within(document.querySelector('section[data-panel-id="a"]') as HTMLElement)
     .getByText(`Issue ${n}`).closest('[role="listitem"]')!;
@@ -97,7 +109,7 @@ async function mount() {
     await waitFor(() => expect(panels.resultSends.some((send) => send.resultId === later)).toBe(true));
     await act(async () => panels.resultSends.find((send) => send.resultId === later)!.resolve(page('a', later, records, nextCursor)));
   };
-  return { panels, authority, rowOf, applied, draw, pullLater, ...rendered };
+  return { panels, layouts, authority, rowOf, applied, draw, pullLater, ...rendered };
 }
 
 const current = (node: Element) => node.getAttribute('aria-current') === 'true';
@@ -152,4 +164,123 @@ describe('App paging and the selection', () => {
     await app.draw('20', [row(2)], null);
     await waitFor(() => expect(app.panels.selections.some((mutation) => mutation.reason === 'cleared')).toBe(true));
   });
+});
+
+async function mountInfinitePaging() {
+  const io = installIntersectionObserver();
+  const { panels, layouts, authority } = await mount(true);
+  const drawPage = async (id: string, issue: number, cursor: string, mode: 'infinite' | 'button' = 'infinite') => {
+    const send = panels.resultSends.at(-1)!;
+    expect(send.resultId).toBe(id);
+    const kinds = panels.kindSends.length;
+    const hash = mode === 'infinite' ? HASH : 'cd'.repeat(32);
+    await act(async () => send.resolve({ ...page('a', id, [row(issue)], cursor), kindHash: hash }));
+    if (panels.kindSends.length > kinds) {
+      expect(panels.kindSends.at(-1)?.hash).toBe(hash);
+      await act(async () => panels.kindSends.at(-1)!.resolve({
+        ...definition, view: { node: 'list', paging: mode, item: { node: 'text', value: '/title' } },
+      }));
+    }
+    expect(screen.getByText(`Issue ${issue}`)).toBeTruthy();
+  };
+  const showEnd = async () => {
+    for (const target of screen.queryAllByTestId('view-page-sentinel')) io.sample(target, 1);
+    await act(async () => io.frame());
+  };
+  const select = (name: string) => fireEvent.click(screen.getByRole('tab', { name }));
+  const hide = () => {
+    const old = screen.getByTestId('kind-result-view');
+    select('Notes');
+    expect(old.isConnected).toBe(false);
+  };
+  const offers = () => panels.pageRequests.map(({ cursor }) => cursor);
+  const retry = () => fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  const superseded = () => act(async () => panels.pageRequests.at(-1)!.resolve({ outcome: 'superseded' }));
+  return { panels, layouts, authority, drawPage, showEnd, select, hide, offers, retry, superseded };
+}
+
+describe('App infinite paging', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('does not count a newer button-only request against an unattempted cached infinite base', async () => {
+    const { layouts, authority, drawPage, showEnd, select, hide, offers, retry, superseded } = await mountInfinitePaging();
+    authority([summary('10')]);
+    await drawPage('10', 1, 'infinite');
+    expect(screen.getByTestId('view-page-sentinel')).toBeTruthy();
+    expect(offers()).toEqual([]);
+
+    authority([summary('20')], false);
+    await drawPage('20', 2, 'button', 'button');
+    expect(screen.queryByTestId('view-page-sentinel')).toBeNull();
+    retry();
+    expect(offers()).toEqual(['button']);
+    await superseded();
+
+    hide();
+    authority([summary('10')], false);
+    select('a');
+    await drawPage('10', 1, 'infinite');
+    await showEnd();
+    expect(offers()).toEqual(['button', 'infinite']);
+    expect(layouts.calls.filter(({ kind }) => kind === 'watch')).toHaveLength(1);
+  });
+
+  it.each(['failed', 'timed out'] as const)(
+    'older_cached_base_never_rearms_after_newer_base_attempt (A %s)',
+    async (outcome) => {
+      // Adjacent bases above the last safe integer, with A's later tail newer than B.
+      const A = '9007199254740992';
+      const B = '9007199254740993';
+      const tailOfA = '9007199254740994';
+      const { panels, layouts, authority, drawPage, showEnd, select, hide, offers, retry, superseded } = await mountInfinitePaging();
+      authority([summary(A)]);
+      await drawPage(A, 1, 'old');
+      await showEnd();
+      expect(offers()).toEqual(['old']);
+      await act(async () => {
+        const request = panels.pageRequests[0]!;
+        if (outcome === 'failed') request.resolve({ outcome: 'failed', code: 'loader_failed', message: 'failed A' });
+        else request.reject(new PanelRequestError(null, 'No reply from the host within 120 s.'));
+      });
+      expect(screen.getByRole('alert').textContent).toMatch(/Couldn't load more/);
+
+      // Reconstruct the failed offer before any progress: remounting isn't a retry.
+      hide();
+      select('a');
+      await drawPage(A, 1, 'old');
+      await showEnd();
+      expect(offers()).toEqual(['old']);
+
+      authority([summary(B)], false);
+      await drawPage(B, 2, 'new');
+      await showEnd();
+      expect(offers()).toEqual(['old', 'new']);
+      await superseded();
+
+      // The same watch restores cached A. Explicit Load more is allowed, even though auto isn't.
+      hide();
+      authority([summary(A)], false);
+      select('a');
+      await drawPage(A, 1, 'old');
+      await showEnd();
+      expect(offers()).toEqual(['old', 'new']);
+      retry();
+      expect(offers()).toEqual(['old', 'new', 'old']);
+      await act(async () => panels.pageRequests[2]!.resolve({ outcome: 'published', resultId: tailOfA as DecimalU64 }));
+      authority([summary(A, [tailOfA])], false);
+      await drawPage(tailOfA, 3, 'old-tail');
+      await showEnd();
+      expect(offers()).toEqual(['old', 'new', 'old']);
+
+      // Even another explicit admission on the older base with a greater tail cannot lower B.
+      retry();
+      expect(offers()).toEqual(['old', 'new', 'old', 'old-tail']);
+      await superseded();
+      authority([summary(B)], false);
+      await drawPage(B, 2, 'new');
+      await showEnd();
+      expect(offers()).toEqual(['old', 'new', 'old', 'old-tail']);
+      expect(layouts.calls.filter(({ kind }) => kind === 'watch')).toHaveLength(1);
+    },
+  );
 });

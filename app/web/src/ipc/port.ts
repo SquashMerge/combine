@@ -8,6 +8,8 @@ import type {
   ExecutionManifest,
   PageOutcome,
   PanelContent,
+  PanelRefreshOutcome,
+  PanelRefreshRequest,
   PanelResultContent,
   PanelsEvent,
   RenderReport,
@@ -145,6 +147,13 @@ export interface PanelPort {
    * A published page also arrives as a later page in the panel's announcement.
    */
   requestPage(hostId: HostId, space: string, panel: string, cursor: string): Promise<PageOutcome>;
+  /** Waits for admission. Abort stops waiting but does not recall work already enqueued. */
+  requestPanelRefresh(
+    request: PanelRefreshRequest,
+    signal: AbortSignal,
+    /** The watch slot can retire before React commits the change and aborts the draw's wait. */
+    isLive?: () => boolean,
+  ): Promise<PanelRefreshOutcome>;
   /** The host's exact kind definition for `hash`; rejects with PanelRequestError. */
   fetchKind(hostId: HostId, hash: string): Promise<JsonObject>;
   /** What approving a plugin panel would approve; rejects with PanelRequestError. */

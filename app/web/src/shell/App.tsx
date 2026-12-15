@@ -1881,6 +1881,7 @@ export function App({
           focusTarget={focusTarget}
           space={selected}
           panels={layout.panels}
+          pageAttempts={layout.pageAttempts}
           offline={offline}
           actionError={panelActionError}
           busyPanels={busyPanels}
