@@ -240,7 +240,7 @@ fn the_shipped_enums_and_required_fields_are_the_proposals() {
     assert_eq!(required(RecordType::Row), "key,cells");
     assert_eq!(
         required(RecordType::Issue),
-        "ref,title,state,native_state,url,assignees,labels,updated_at"
+        "ref,title,state,native_state,url,assignees,labels"
     );
     assert_eq!(
         required(RecordType::PullRequest),
@@ -698,11 +698,18 @@ fn embedded_list_schemas_and_detail_links_match_the_shipped_lists() {
         ),
     ] {
         let properties = &registry().schema(detail).json()["properties"];
-        let expected = registry().schema(list).json();
-        assert_eq!(&properties[field], expected);
+        let list_schema = registry().schema(list).json();
+        let mut expected = list_schema.clone();
+        if field == "issue" {
+            expected["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("updated_at"));
+        }
+        assert_eq!(&properties[field], &expected);
         assert!(texts(&properties[field]["required"]).contains(&"updated_at"));
         for name in ["links", "ext"] {
-            assert_eq!(properties[name], expected["properties"][name]);
+            assert_eq!(properties[name], list_schema["properties"][name]);
         }
         assert_eq!(
             properties["comments"]["items"]["required"],

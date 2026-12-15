@@ -5,7 +5,7 @@ import {
   columnLabel,
   columnName,
   columnOrder,
-  compareCells,
+  compareSorted,
   customName,
   emptyTableView,
   fitWidth,
@@ -976,14 +976,13 @@ export function drawTable(
         order.sort((a, b) => compare(all[a] as TableRow, all[b] as TableRow, descending));
       } else {
         const column = cols.findIndex((c) => c.id === sort?.id);
-        const sign = sort.descending ? -1 : 1;
-        order.sort(
-          (a, b) =>
-            sign *
-            compareCells(
-              (all[a] as TableRow).cells[column] as Cell,
-              (all[b] as TableRow).cells[column] as Cell,
-            ),
+        const { descending } = sort;
+        order.sort((a, b) =>
+          compareSorted(
+            (all[a] as TableRow).cells[column] as Cell,
+            (all[b] as TableRow).cells[column] as Cell,
+            descending,
+          ),
         );
       }
     }

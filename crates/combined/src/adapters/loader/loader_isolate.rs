@@ -2362,11 +2362,8 @@ mod tests {
         }
         assert_eq!(admitted, ids);
         assert_eq!(empty, ids);
-        assert_eq!(
-            nonempty_view_only,
-            [("issue-list-missing-updated-at", "combine/issue-list")]
-        );
-        assert_eq!(names.len(), 16);
+        assert!(nonempty_view_only.is_empty(), "{nonempty_view_only:?}");
+        assert_eq!(names.len(), 17);
     }
 
     #[test]

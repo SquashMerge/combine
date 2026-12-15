@@ -225,8 +225,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
+          # A dependency update rebuilds much of this tree. Keeping the old artifacts
+          # alongside their replacements can exhaust the hosted runner's disk.
           key: cargo-target-${{ runner.os }}-${{ runner.arch }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-target-${{ runner.os }}-${{ runner.arch }}-rust-${{ env.RUST_TOOLCHAIN }}-
 
       - name: "rust: clippy"
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
