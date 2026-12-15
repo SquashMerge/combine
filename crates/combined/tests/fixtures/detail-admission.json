@@ -1,0 +1,62 @@
+{
+  "combine/issue_detail@1": [
+    {
+      "issue": {
+        "ref": { "backend": "github", "site": "github.com", "scope": "acme/widgets", "id": "11" },
+        "title": "First issue",
+        "state": "Open",
+        "native_state": "OPEN",
+        "url": "https://github.com/acme/widgets/issues/11",
+        "assignees": [],
+        "labels": [],
+        "updated_at": "2023-11-14T22:00:00Z"
+      },
+      "body_markdown": "First issue body",
+      "comments": []
+    },
+    {
+      "issue": {
+        "ref": { "backend": "github", "site": "github.com", "scope": "acme/widgets", "id": "12" },
+        "title": "Second issue",
+        "state": "Closed",
+        "native_state": "CLOSED",
+        "url": "https://github.com/acme/widgets/issues/12",
+        "assignees": [],
+        "labels": [],
+        "updated_at": "2023-11-14T22:00:00Z"
+      },
+      "body_markdown": "Second issue body",
+      "comments": []
+    }
+  ],
+  "combine/pull_request_detail@1": [
+    {
+      "pull_request": {
+        "ref": { "backend": "github", "site": "github.com", "scope": "acme/widgets", "id": "21" },
+        "title": "First pull request",
+        "state": "Open",
+        "author": "dev",
+        "url": "https://github.com/acme/widgets/pull/21",
+        "head": "first",
+        "base": "main",
+        "updated_at": "2023-11-14T22:00:00Z"
+      },
+      "body_markdown": "First pull request body",
+      "comments": []
+    },
+    {
+      "pull_request": {
+        "ref": { "backend": "github", "site": "github.com", "scope": "acme/widgets", "id": "22" },
+        "title": "Second pull request",
+        "state": "Merged",
+        "author": "dev",
+        "url": "https://github.com/acme/widgets/pull/22",
+        "head": "second",
+        "base": "main",
+        "updated_at": "2023-11-14T22:00:00Z"
+      },
+      "body_markdown": "Second pull request body",
+      "comments": []
+    }
+  ]
+}

@@ -1,6 +1,8 @@
 //! What the daemon checks in a loader's result: the envelope, each record type's schema and the
 //! Combine rules on top of it, the caps, and the run codes (SPEC.md, Loader output).
 
+use std::collections::BTreeMap;
+
 use combined::core::{
     check_result, empty_with_errors_summary, finish_run, finish_scheduled_run, format_rfc3339_ms,
     kind_descriptor, parse_kind, ColumnSpec, Descriptor, DescriptorSpec, InvalidOutput,
@@ -856,9 +858,11 @@ fn a_detail_checks_links_and_extensions_independently_on_both_objects() {
 }
 
 #[test]
-fn detail_count_allows_empty_with_errors_only_as_a_loader_failure() {
+fn detail_count_and_error_only_policy_are_separate() {
     let source_error = json!({"source": "detail", "code": "not_found", "message": "Missing"});
-    for (name, _, record) in details() {
+    let fixture: BTreeMap<String, [Value; 2]> =
+        serde_json::from_str(include_str!("fixtures/detail-admission.json")).unwrap();
+    for (name, items) in &fixture {
         let descriptor = plain(name);
         let finish = |value: &Value| {
             finish_run(
@@ -867,32 +871,54 @@ fn detail_count_allows_empty_with_errors_only_as_a_loader_failure() {
                 &run_of(LoaderOutput::Returned(value.to_string())),
             )
         };
-        for (count, items) in [(0, vec![]), (2, vec![record.clone(), record.clone()])] {
-            let raw = json!({"type": name, "records": items});
-            let expected = format!(
-                "the value at the pointer holds {count} records; a detail result holds exactly 1"
-            );
-            let error = refusal(check_value(&descriptor, &raw));
-            assert_eq!((error.index, error.pointer.as_str()), (None, "/records"));
-            assert_eq!(error.summary, expected);
-            let error = failure(finish(&raw));
-            assert_eq!(error.pointer.as_deref(), Some("/records"));
-            assert_eq!(error.summary, expected);
+        for count in 0..=1 {
+            let raw = json!({"type": name, "records": items[..count]});
+            let static_result = check_value(&descriptor, &raw).unwrap();
+            assert_eq!(static_result.records, items[..count], "{name}");
+            let RunReport::Valid(valid) = finish(&raw) else {
+                panic!("{name}: {count} records without errors must succeed");
+            };
+            assert_eq!(valid.records, items[..count], "{name}");
+            assert_eq!(valid.outcome(), ResultOutcome::Complete);
         }
+        let raw = json!({"type": name, "records": items});
+        let expected =
+            "the value at the pointer holds 2 records; a detail result holds at most one record";
+        let error = refusal(check_value(&descriptor, &raw));
+        assert_eq!((error.index, error.pointer.as_str()), (None, "/records"));
+        assert_eq!(error.summary, expected);
+        let error = failure(finish(&raw));
+        assert_eq!(error.code, RunErrorCode::InvalidOutput);
+        assert_eq!(
+            (error.index, error.pointer.as_deref()),
+            (None, Some("/records"))
+        );
+        assert_eq!(error.summary, expected);
+
         let raw = json!({"type": name, "records": [], "errors": [source_error.clone()]});
         let RunReport::Valid(valid) = finish(&raw) else {
             panic!("{name}: source errors must reach the loader's outcome policy");
         };
         assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
         assert_eq!(valid.errors.as_slice(), std::slice::from_ref(&source_error));
-        assert_eq!(refusal(check_value(&descriptor, &raw)).pointer, "/records");
+        let error = refusal(check_value(&descriptor, &raw));
+        assert_eq!((error.index, error.pointer.as_str()), (None, "/records"));
+        assert_eq!(
+            error.summary,
+            "the value at the pointer cannot be empty: a static detail result cannot contain errors without a record"
+        );
         let raw = json!({"type": name, "records": [], "errors": [{"source": "detail", "code": "not_found"}]});
+        assert_eq!(
+            refusal(check_value(&descriptor, &raw)).pointer,
+            "/errors/0/message"
+        );
         let error = failure(finish(&raw));
+        assert_eq!(error.code, RunErrorCode::InvalidOutput);
         assert_eq!(error.index, None);
         assert_eq!(error.pointer.as_deref(), Some("/errors/0/message"));
         assert_eq!(error.summary, "the value at the pointer is required");
 
-        let raw = json!({"type": name, "records": [record], "errors": [source_error.clone()]});
+        let raw = json!({"type": name, "records": items[..1], "errors": [source_error.clone()]});
         let RunReport::Valid(valid) = finish(&raw) else {
             panic!("{name}: a detail with source errors may be partial");
         };
