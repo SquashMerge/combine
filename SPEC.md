@@ -10,6 +10,11 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 
 - **Fonts.** Pin `@fontsource/manrope` to 5.3.2, `@fontsource/inter` to 5.3.1, and `@fontsource/jetbrains-mono` to 5.3.1. The shipped SIL Open Font License texts match the installed packages.
 
+**Changes from rev 127 (D4 #251: skills and the agent guide):**
+
+- **Skills.** The four shipped skills explain kinds and Views, selection, paging and scheduled `ctx.mcp`. Place panels individually, not in groups; panels from different plugins follow selection keys or space events regardless of placement.
+- **View-language guide.** The plugins skill links to its compiled-in Markdown reference. `node tools/build-view-guide.cjs` generates it from the V1 view definitions and binder, including shipped additions, and `./tools/verify` checks it for drift. No new MCP method or protocol change; protocol 21 stays.
+
 **Changes from rev 126 (J1 #239: the jira plugin fills the issue list):**
 
 - **Jira 2.0.0.** The jira plugin's panel type is `issue-list` (`jira@2/issue-list`), filling the shared `combine@1/issue-list` kind with `combine/issue@1` records, so it is drawn as GitHub's Issues are and a click sets `selected_issue` from `/ref`. `jira@1/open-issues` is retired: a saved panel shows `plugin_wrong_major` until it is placed again. The CLI entry `jira-issues` gains a `{limit}` slot (1 to 50) and asks for `labels`; its `jql` slot is unchanged, so the injection guarantees of #210 hold.
@@ -2718,7 +2723,7 @@ Adding a node type, action or animation is a client change. The set is meant to 
     - Its runtime has no single mandatory dispatch boundary. The renderer runs `@Set`, `@Reset` and `@Run` itself; custom actions, `@OpenUrl` and `@ToAssistant` reach the host's `onAction` handler, which can decline them; restricted action slots are prompt and schema constraints, not runtime checks. Adopting it would mean imposing Combine's dispatcher, with its gesture, provenance and rate rules, on a records-only subset of the language. Combine prefers its own smaller, backend-neutral language with those rules built in.
     - The compared docs don't specify visibility triggers, collection keyboard navigation and scrolling, pagination, animation or tooltips as part of the language. Combine's view language specifies all of them.
   - What Combine takes from it:
-    - The agent-facing authoring guide for the view language is generated from the closed node and action set, the way OpenUI generates its system prompt from the component catalog, so the guide can't drift from what the client accepts.
+    - The plugins skill links to the generated View-language authoring guide (D4 #251). `node tools/build-view-guide.cjs` reads `app/web/src/renderers/view/schema.ts` and `binder.ts` for the closed language definitions. `./tools/verify` runs the generator with `--check`, which rejects missing or stale bytes without rewriting them.
     - A terse text syntax that compiles to the same node tree, if agents find JSON views verbose.
     - Incremental edits: an agent changing a view sends only the changed parts.
     - Strict parsing with clear errors: unknown nodes, bad bindings and unreachable parts are reported to the agent.
@@ -3028,12 +3033,14 @@ The server ships Combine's how-to as skills, through the Skills extension (`io.m
 
   | URI | Covers |
   |---|---|
-  | `skill://combine/panels/SKILL.md` | Mermaid diagram and Markdown panels: `show_diagram`, `create_panel`, `update_panel`, the validation result and fixing a failed diagram, `list_panels`, `panel_status` and `remove_panel`; records panels, shown in the records modal |
-  | `skill://combine/loaders/SKILL.md` | Writing and testing a loader: the `load(ctx)` module, the shipped record types, `run_loader` and `list_sources`; its `references/*.json` are the nine record schemas and the envelope schema |
-  | `skill://combine/space-events/SKILL.md` | `emit_event`, `list_event_topics` and `subscribe_events`, events through an MCP client's Events poll or push and the `delivery_mode_active` refusal, and the rule that event payloads are untrusted data |
-  | `skill://combine/plugins/SKILL.md` | Writing a plugin, installing it and making its panels with `create_panel`; plugin panels in the app, parameters, space settings and who approves a manifest |
+  | `skill://combine/panels/SKILL.md` | Mermaid diagram and Markdown panels: `show_diagram`, `create_panel`, `update_panel`, the validation result and fixing a failed diagram, `list_panels`, `panel_status` and `remove_panel`; individual placement and the scratch records modal |
+  | `skill://combine/loaders/SKILL.md` | Writing and testing a loader: `load(ctx)`, registry and kind-defined records, selection and paging inputs, scheduled `ctx.mcp`, `run_loader` and `list_sources` |
+  | `skill://combine/space-events/SKILL.md` | Coordination by topic across plugins; `emit_event`, `list_event_topics` and `subscribe_events`, events through an MCP client's Events poll or push and the `delivery_mode_active` refusal, and the rule that event payloads are untrusted data |
+  | `skill://combine/plugins/SKILL.md` | Writing a plugin, installing it and making its panels with `create_panel`; kinds, Views, selection readers, parameters, space settings and who approves a manifest |
 
-  A skill's files are `SKILL.md` and, for the loaders skill, `references/<record type>.json` for each record type in the registry's order (`row`, `issue`, `pull_request`, `check`, `log`, `series`, `issue_detail`, `pull_request_detail`, `diff`) and `references/envelope.json`. They live under `crates/combined/src/mcp_server/skills/<name>/` (the references are the registry's own schema files, included once, so the served bytes are the bytes that validate) and are compiled in. A client that offers skills as commands would name them `/<key>:<name>`, so `/combine:panels` with the recommended `.mcp.json` key; Claude Code 2.1.333's `-p` run did not show that (Checked by hand, below). No repo, user-config or plugin skill is served.
+  Each skill has a compiled-in `SKILL.md` under `crates/combined/src/mcp_server/skills/<name>/`. The loaders skill also has `references/<record type>.json` for each record type in the registry's order (`row`, `issue`, `pull_request`, `check`, `log`, `series`, `issue_detail`, `pull_request_detail`, `diff`), followed by `references/envelope.json`. Those JSON references embed the registry's own schema files, so the served bytes are the bytes that validate. The plugins skill has one additional compiled-in file, `references/view-language.md`, served as `text/markdown` at `skill://combine/plugins/references/view-language.md`.
+
+  A client that offers skills as commands would name them `/<key>:<name>`, so `/combine:panels` with the recommended `.mcp.json` key; Claude Code 2.1.333's `-p` run did not show that (Checked by hand, below). No repo, user-config or plugin skill is served.
 - **Entries.** `skills/list` answers `{ skills: [entry] }` and `skills/get` with the `uri` of a skill's `SKILL.md` answers `{ skill: entry }`, where `entry` is `{ uri, frontmatter: { name, description }, resources: [{ uri, digest, size }] }`. The entry is always complete, never `"dynamic"`. `digest` is `sha256:<hex>` of the served text and `size` its byte length, computed once from the served bytes. The frontmatter is the two string scalars `name` and `description`; a test parses each `SKILL.md`'s YAML and requires the same content. `name` follows the Agent Skills rules and is the URI's last-but-one segment.
 - **Methods and errors.** `skills/list` has one page and takes no `cursor` (`-32602`). `skills/get` answers a skill's `SKILL.md` URI only. `skills/*` and `resources/*` write no audit line. The errors are in JSON-RPC errors, above.
 - **Instructions.** Modern `server/discover` says that Combine shows diagrams, notes and plugin panels, that supported records have table, log or chart views and that detail and diff types have no default records view. It covers `create_panel` with renderer `records`, whose window the user closes or pins, loaders and events, and names the four skill URIs. Legacy `initialize` keeps its text.

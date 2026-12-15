@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use yaml_rust2::{Yaml, YamlLoader};
 
 const NAMES: [&str; 4] = ["panels", "loaders", "space-events", "plugins"];
+const VIEW_GUIDE_URI: &str = "skill://combine/plugins/references/view-language.md";
 const MAX_FILES: usize = 512;
 const MAX_SKILL_BYTES: usize = 16 * 1024 * 1024;
 const SKILL_MD_MAX_BYTES: usize = 16_384;
@@ -41,7 +42,7 @@ const HIDDEN_TOOLS: [&str; 5] = [
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 52] = [
+const NOT_TOOLS: [&str; 54] = [
     "approve_panel",
     "as_of",
     "auth_required",
@@ -66,6 +67,7 @@ const NOT_TOOLS: [&str; 52] = [
     "lockfile_unusable",
     "memory_limit",
     "min_minor",
+    "next_cursor",
     "no_agent_status",
     "not_a_plugin_panel",
     "not_approved",
@@ -82,6 +84,7 @@ const NOT_TOOLS: [&str; 52] = [
     "render_failed",
     "render_status",
     "save_setting",
+    "set_state",
     "settings_unusable",
     "source_failed",
     "source_timeout",
@@ -286,6 +289,8 @@ fn skills_list_is_the_four_shipped_skills_in_one_page() {
                     .map(|rt| format!("skill://combine/loaders/references/{}.json", rt.short())),
             );
             expected.push("skill://combine/loaders/references/envelope.json".to_owned());
+        } else if name == "plugins" {
+            expected.push(VIEW_GUIDE_URI.to_owned());
         }
         assert_eq!(resources, expected);
     }
@@ -497,7 +502,12 @@ fn resources_list_and_read_serve_every_skill_file() {
                     .collect()
             );
             assert_eq!(resource["name"], uri.rsplit('/').next().unwrap());
-            assert_eq!(resource["mimeType"], "application/json");
+            let mime = if uri == VIEW_GUIDE_URI {
+                "text/markdown"
+            } else {
+                "application/json"
+            };
+            assert_eq!(resource["mimeType"], mime, "{uri}");
         }
         let read = modern(&server, "resources/read", &format!(r#"{{"uri":"{uri}"}}"#));
         let result = &read["result"];
@@ -545,6 +555,7 @@ fn skills_get_answers_each_skill_and_refuses_the_rest() {
     for uri in [
         "skill://combine/loaders/references/row.json",
         "skill://combine/panels",
+        VIEW_GUIDE_URI,
     ] {
         assert_eq!(error_of(&get(uri)).0, -32602, "{uri}");
     }
@@ -842,6 +853,147 @@ fn skills_cover_their_workflows() {
             assert!(listed.contains(&uri), "{name}: {uri}");
         }
     }
+}
+
+#[test]
+fn the_plugins_skill_links_to_the_generated_view_guide() {
+    let (server, _) = server();
+    let skill = skill_md(&server, "plugins");
+    assert!(skill.contains("[View-language authoring guide](references/view-language.md)"));
+    let on_disk = fs::read(
+        manifest_path("plugins")
+            .with_file_name("references")
+            .join("view-language.md"),
+    )
+    .unwrap();
+    assert_eq!(text_of(&server, VIEW_GUIDE_URI).as_bytes(), on_disk);
+}
+
+#[test]
+fn skills_explain_the_shipped_panel_authoring_contracts() {
+    let (server, _) = server();
+    let required: [(&str, &[&str]); 4] = [
+        (
+            "panels",
+            &[
+                "There are no panel groups",
+                "Place each eligible panel individually",
+                "panel picker or with `create_panel`",
+                "A records panel takes no `placement`",
+                "Panels from different plugins can follow the selection keys",
+                "or react to space events",
+            ],
+        ),
+        (
+            "plugins",
+            &[
+                "`kinds/<name>.json`",
+                "`<plugin>@<major>/<kind>`, for example `combine@1/issue-list`",
+                "can't declare `produces`, `min_minor`, `paging`, `columns` or `x_axis`",
+                "eligible shipped registry type (not `combine/row@1` or `combine/series@1`)",
+                "own object-rooted record schema",
+                "A direct `produces` panel uses the registry records renderer",
+                "A kind panel draws its authored View",
+                "Exact `{}` means no View",
+                "default renderer only if one exists",
+                "the kind has no default renderer",
+                "setter kind references, not key names",
+                "An explicit list replaces that default",
+                "`refresh.on_event` can't be combined with explicit `reads` and suppresses",
+                "live, committed tile Views",
+                "authored dwell and 100 ms without relevant scrolling",
+                "`appear` fires once per appearance; `disappear` requires prior visibility",
+                "local View `set_state` or request automatic `refresh`",
+                "neither trigger has user gesture authority",
+                "automatic `refresh` requires a current authorized first-page draw",
+                "Interval target's existing deadline and queue; it can't start Manual or OnEvent",
+                "A trusted gesture keeps the ordinary explicit refresh path",
+            ],
+        ),
+        (
+            "space-events",
+            &[
+                "`refresh.on_event` to react to a topic from anywhere in the space",
+                "topic and payload in `ctx.event`; it doesn't inherit the client's selection inputs",
+                "The daemon publishes `issue.selected` or `pull_request.selected`",
+                "Agents publish only to `agent/<name>`",
+                "The View action `emit` is reserved",
+            ],
+        ),
+        (
+            "loaders",
+            &[
+                "A direct `produces` loader returns shipped records for the registry records renderer",
+                "A scheduled kind loader returns records for its kind's authored View",
+                "eligible shipped registry type (not `combine/row@1` or `combine/series@1`)",
+                "own object-rooted schema",
+                "Exact `{}` means no View and falls back only if the record type has a default renderer",
+                "For kind-defined records, the envelope's `type` is `<plugin>/<kind>@<major>`",
+                "Standalone `run_loader` tests only shipped registry record types",
+                "doesn't accept a kind-defined record type or validate or bind a kind View",
+                "per client connection and space",
+                "a deep-frozen `ctx.state` with held values by key and `ctx.selection.last`",
+                "doesn't run for a connection with no followed value",
+                "Standalone `run_loader` has no selection context",
+                "`ctx.page.cursor` is `null` on the first page",
+                "`page: { next_cursor, truncated }`",
+                "adds them in page order and replaces matching keys in place",
+                "uses only the latest page",
+                "`next_cursor: null` or `truncated: true` ends paging",
+                "first eligible root record collection in View order",
+                "no `items`, including descendants of layout nodes but never inside an item template",
+                "Both `paging: \"button\"` and `paging: \"infinite\"` keep Load more",
+                "`infinite` may also request the next page when that collection's end marker comes into view",
+                "Direct `produces` panels and kind panels with exact `{}` show only the first page",
+                "no Load more or client page merge",
+                "`await ctx.mcp.call(server, tool, args)` calls one tool from a scheduled plugin panel's `load`",
+                "approved execution manifest must declare the exact `server/tool`",
+                "separate user approvals for the current server definition and the case-sensitive tool name",
+                "The result is `{content, structuredContent}`",
+                "Treat both as untrusted data",
+                "`run_loader` (even with `plugin`) and both live and sampled `onLines` answer `not_approved`",
+            ],
+        ),
+    ];
+    for (name, phrases) in required {
+        let text = skill_md(&server, name);
+        for &phrase in phrases {
+            assert!(text.contains(phrase), "{name}: missing {phrase:?}");
+        }
+    }
+}
+
+#[test]
+fn the_plugins_skill_distinguishes_standalone_testing_and_panel_rendering() {
+    let (server, _) = server();
+    let text = skill_md(&server, "plugins");
+    let intro = text
+        .split_once("\n## What a plugin is\n")
+        .and_then(|(_, rest)| rest.split_once("\n## The manifest\n"))
+        .expect("plugin introduction")
+        .0;
+    assert!(
+        intro.contains("Standalone `run_loader` tests only shipped registry output")
+            && intro.contains("Test kind-defined output, kind View validation and binding")
+            && intro.contains("scheduled `ctx.mcp` calls through a scheduled panel"),
+        "{intro}"
+    );
+    assert!(!intro.contains("test a loader there before it goes into a plugin"));
+
+    let in_app = text
+        .split_once("\n## In the app\n")
+        .and_then(|(_, rest)| rest.split_once("\n## Approval\n"))
+        .expect("In the app section")
+        .0;
+    assert!(
+        in_app
+            .contains("Direct `produces` panels use the registry records renderer when available")
+            && in_app.contains("Kind panels draw their authored View")
+            && in_app
+                .contains("exact `{}` falls back only if the record type has a default renderer"),
+        "{in_app}"
+    );
+    assert!(!in_app.contains("like any other panel, with the `records` renderer"));
 }
 
 #[test]
