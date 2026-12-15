@@ -950,6 +950,39 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
 }
 
 #[test]
+fn the_plugins_skill_distinguishes_standalone_testing_and_panel_rendering() {
+    let (server, _) = server();
+    let text = skill_md(&server, "plugins");
+    let intro = text
+        .split_once("\n## What a plugin is\n")
+        .and_then(|(_, rest)| rest.split_once("\n## The manifest\n"))
+        .expect("plugin introduction")
+        .0;
+    assert!(
+        intro.contains("Standalone `run_loader` tests only shipped registry output")
+            && intro.contains("Test kind-defined output, kind View validation and binding")
+            && intro.contains("scheduled `ctx.mcp` calls through a scheduled panel"),
+        "{intro}"
+    );
+    assert!(!intro.contains("test a loader there before it goes into a plugin"));
+
+    let in_app = text
+        .split_once("\n## In the app\n")
+        .and_then(|(_, rest)| rest.split_once("\n## Approval\n"))
+        .expect("In the app section")
+        .0;
+    assert!(
+        in_app
+            .contains("Direct `produces` panels use the registry records renderer when available")
+            && in_app.contains("Kind panels draw their authored View")
+            && in_app
+                .contains("exact `{}` falls back only if the record type has a default renderer"),
+        "{in_app}"
+    );
+    assert!(!in_app.contains("like any other panel, with the `records` renderer"));
+}
+
+#[test]
 fn the_plugins_skill_example_manifest_passes_the_daemons_checks() {
     let (server, _) = server();
     let text = skill_md(&server, "plugins");

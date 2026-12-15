@@ -6,7 +6,9 @@ description: Write a Combine plugin (plugin.json, panel types, loaders, paramete
 
 ## What a plugin is
 
-A plugin is a folder with a `plugin.json` and the loader files it names. Each panel type in the manifest makes plugin panels, whose loaders the daemon's scheduler runs. The loader rules are in `skill://combine/loaders/SKILL.md`; test a loader there before it goes into a plugin.
+A plugin is a folder with a `plugin.json` and the loader files it names. Each panel type in the manifest makes plugin panels, whose loaders the daemon's scheduler runs. See `skill://combine/loaders/SKILL.md` for the loader rules.
+
+Standalone `run_loader` tests only shipped registry output. Test kind-defined output, kind View validation and binding, and scheduled `ctx.mcp` calls through a scheduled panel.
 
 ## The manifest
 
@@ -124,7 +126,7 @@ Follow a plugin panel with `panel_status` and `list_panels`. `update_panel` chan
 
 ## In the app
 
-The app draws a plugin panel in a tile like any other panel, with the `records` renderer: a table for rows, issues, pull requests and checks, a log for logs and a chart for series. The panel's header says its state: loading, untrusted, plugin missing, kind missing, failed, current (with its age), stale or last run failed. The user closes and reopens it like any panel.
+The app draws plugin panels in tiles. Direct `produces` panels use the registry records renderer when available: a table for rows, issues, pull requests and checks, a log for logs and a chart for series. Kind panels draw their authored View; exact `{}` falls back only if the record type has a default renderer. The panel's header says its state: loading, untrusted, plugin missing, kind missing, failed, current (with its age), stale or last run failed. The user closes and reopens it like any panel.
 
 ## Approval
 
