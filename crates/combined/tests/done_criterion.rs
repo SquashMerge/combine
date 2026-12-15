@@ -11,8 +11,6 @@ mod mcp_era;
 mod mcp_support;
 mod panel_support;
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,8 +38,7 @@ const LOADER: &str = include_str!("fixtures/plugins/pr-issues/loader.js");
 
 fn write_script(dir: &ShortTempDir, name: &str, body: &str) -> String {
     let path = dir.path().join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("a script");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("executable");
+    combined::testing::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     path.to_str().expect("a UTF-8 path").to_owned()
 }
 
