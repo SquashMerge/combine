@@ -24,7 +24,7 @@ export default async function load(ctx) {
 
   // A Combine page replaces the draw with a whole prefix, so replay from the start.
   const records = [];
-  const ids = new Set();
+  const uuids = new Set();
   const keys = new Set();
   const cursors = new Set();
   let cursor = null;
@@ -38,9 +38,9 @@ export default async function load(ctx) {
         throw new Malformed();
       }
       for (const issue of issues) {
-        const { id, record } = mapIssue(issue, workspace, team);
-        if (ids.has(id) || keys.has(record.ref.id)) throw new Malformed();
-        ids.add(id);
+        const { uuid, record } = mapIssue(issue, workspace, team);
+        if (uuids.has(uuid) || keys.has(record.ref.id)) throw new Malformed();
+        uuids.add(uuid);
         keys.add(record.ref.id);
         records.push(record);
       }
@@ -127,7 +127,7 @@ function payloadOf(reply) {
 
 function mapIssue(value, workspace, team) {
   const issue = object(value);
-  if (!matches(UUID, issue.id)) throw new Malformed();
+  if (!matches(UUID, issue.uuid)) throw new Malformed();
   const identity = issueRef(issue, workspace, team);
   const state = STATES.get(issue.statusType);
   if (state === undefined) throw new Malformed();
@@ -148,7 +148,7 @@ function mapIssue(value, workspace, team) {
     record.native_priority = cut(name, 256, true);
   }
   if (utf8Bytes(JSON.stringify(record)) > ISSUE_MAX) throw new Malformed();
-  return { id: issue.id.toLowerCase(), record };
+  return { uuid: issue.uuid.toLowerCase(), record };
 }
 
 function issueRef(issue, workspace, team) {
@@ -161,15 +161,13 @@ function issueRef(issue, workspace, team) {
   }
   const path = url.slice("https://linear.app/".length).split(/[?#]/, 1)[0].split("/");
   if (path.some((segment) => /^\.{1,2}$/.test(segment.replace(/%2e/gi, ".")))) throw new Malformed();
-  const [slug, kind, identifier] = path;
+  const [slug, kind, urlKey] = path;
   if (!matches(WORKSPACE, slug) || slug.toLowerCase() !== workspace || kind !== "issue"
-      || !matches(KEY, identifier)) {
+      || !matches(KEY, urlKey) || !matches(KEY, issue.id)) {
     throw new Malformed();
   }
-  const key = identifier.toUpperCase();
-  if (key.split("-", 1)[0] !== team
-      || (issue.identifier !== undefined
-        && (!matches(KEY, issue.identifier) || issue.identifier.toUpperCase() !== key))) {
+  const key = issue.id.toUpperCase();
+  if (key !== urlKey.toUpperCase() || key.split("-", 1)[0] !== team) {
     throw new Malformed();
   }
   return ref("linear", "linear.app", workspace + "/" + team, key);

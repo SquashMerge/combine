@@ -42,9 +42,19 @@ fn settings() -> Value {
 
 fn issue(number: u64) -> Value {
     let mut issue = fixture()["issue"].clone();
-    issue["id"] = json!(format!("abcdef12-3456-7890-abcd-{number:012x}"));
-    issue["url"] = json!(format!("https://linear.app/Acme/issue/eng-{number}"));
-    issue["identifier"] = json!(format!("ENG-{number}"));
+    issue["id"] = json!(format!("ENG-{number}"));
+    issue["uuid"] = json!(format!("abcdef12-3456-7890-abcd-{number:012x}"));
+    issue["url"] = json!(format!(
+        "https://linear.app/acme/issue/ENG-{number}/check-the-issue-importer"
+    ));
+    issue
+}
+
+fn old_issue_identity(mut issue: Value) -> Value {
+    let fields = issue.as_object_mut().unwrap();
+    let uuid = fields.remove("uuid").unwrap();
+    let key = fields.insert("id".to_owned(), uuid).unwrap();
+    fields.insert("identifier".to_owned(), key);
     issue
 }
 
@@ -65,11 +75,14 @@ fn envelope(payload: Value) -> Value {
 }
 
 fn page(issues: &[u64], next: Option<&str>) -> Value {
-    envelope(receipt(
-        issues.iter().copied().map(issue).collect(),
-        next.is_some(),
-        json!(next),
-    ))
+    let mut payload = json!({
+        "issues":issues.iter().copied().map(issue).collect::<Vec<_>>(),
+        "hasNextPage":next.is_some()
+    });
+    if let Some(cursor) = next {
+        payload["cursor"] = json!(cursor);
+    }
+    envelope(payload)
 }
 
 fn text(payload: &str) -> Value {
@@ -221,7 +234,7 @@ fn list_envelopes_and_mapping() {
             if index < priorities.len() {
                 issue["priority"] = json!({"value":index,"name":format!("Native {index}")});
             } else if index == 5 {
-                for key in ["priority", "assignee", "labels", "identifier"] {
+                for key in ["priority", "assignee", "labels"] {
                     issue.as_object_mut().unwrap().remove(key);
                 }
             } else {
@@ -233,6 +246,7 @@ fn list_envelopes_and_mapping() {
         })
         .collect();
     issues[1]["url"] = json!("https://linear.app/acme/issue/ENG-2/café/%e2%98%83?view=%22#x");
+    issues[1]["id"] = json!("eng-2");
     issues[1]["updatedAt"] = json!("0000-02-29t12:34:00z");
     issues[1]["title"] = json!("");
     issues[2]["updatedAt"] = json!(format!("2026-12-01T13:04:59.{}-23:59", "1".repeat(4070)));
@@ -245,7 +259,9 @@ fn list_envelopes_and_mapping() {
     issues[3]["labels"] = json!(labels);
 
     let structured = envelope(receipt(issues.clone(), false, json!({"not":"a cursor"})));
-    let mut text_only = text(&structured["structuredContent"].to_string());
+    let mut terminal = structured["structuredContent"].clone();
+    terminal.as_object_mut().unwrap().remove("cursor");
+    let mut text_only = text(&terminal.to_string());
     let content = text_only["content"].as_array_mut().unwrap();
     content.insert(
         0,
@@ -538,7 +554,7 @@ fn list_rejects_malformed_snapshots() {
 
     // Each change spoils one otherwise valid issue, preceded by a valid row in the same page.
     for (case, pointer, value) in [
-        ("bad UUID", "/id", json!("not-a-uuid")),
+        ("bad UUID", "/uuid", json!("not-a-uuid")),
         ("bad title", "/title", Value::Null),
         ("empty native status", "/status", json!("")),
         ("unknown state type", "/statusType", json!("Started")),
@@ -549,8 +565,8 @@ fn list_rejects_malformed_snapshots() {
         ("fractional priority", "/priority/value", json!(0.5)),
         ("unknown priority", "/priority/value", json!(5)),
         ("empty priority name", "/priority/name", json!("")),
-        ("null identifier", "/identifier", Value::Null),
-        ("conflicting identifier", "/identifier", json!("ENG-3")),
+        ("null issue key", "/id", Value::Null),
+        ("issue key differs from URL", "/id", json!("ENG-3")),
     ] {
         let mut bad = issue(2);
         *bad.pointer_mut(pointer).unwrap() = value;
@@ -559,6 +575,9 @@ fn list_rejects_malformed_snapshots() {
             envelope(receipt(vec![issue(1), bad], false, Value::Null)),
         ));
     }
+    let legacy_issues = vec![issue(1), old_issue_identity(issue(2))];
+    let legacy_page = receipt(legacy_issues, false, Value::Null);
+    cases.push(("old layout with UUID in id", text(&legacy_page.to_string())));
     for url in [
         "http://linear.app/acme/issue/ENG-2",
         "https://linear.app.evil.test/acme/issue/ENG-2",
@@ -574,7 +593,6 @@ fn list_rejects_malformed_snapshots() {
         "https://linear.app/acme/issue/ENG-2/a\u{0085}b",
     ] {
         let mut bad = issue(2);
-        bad.as_object_mut().unwrap().remove("identifier");
         bad["url"] = json!(url);
         cases.push((
             url,
@@ -622,9 +640,10 @@ fn list_rejects_malformed_snapshots() {
         envelope(receipt(vec![bad], false, Value::Null)),
     ));
     let mut by_uuid = issue(2);
-    by_uuid["id"] = json!(issue(1)["id"].as_str().unwrap().to_uppercase());
+    by_uuid["uuid"] = json!(issue(1)["uuid"].as_str().unwrap().to_uppercase());
     let mut by_key = issue(1);
-    by_key["id"] = issue(2)["id"].clone();
+    by_key["uuid"] = issue(2)["uuid"].clone();
+    by_key["id"] = json!("eng-1");
     by_key["url"] = json!("https://linear.app/acme/issue/ENG-1/different-slug");
     cases.push((
         "duplicate UUID ignoring case",
@@ -984,7 +1003,7 @@ fn detail_calls() -> [(&'static str, Value); 2] {
         ("get_issue", json!({"id":"ENG-1"})),
         (
             "list_comments",
-            json!({"issueId":"ENG-1","limit":50,"orderBy":"createdAt"}),
+            json!({"issueId":"ENG-1","limit":100,"orderBy":"createdAt"}),
         ),
     ]
 }
@@ -1093,6 +1112,8 @@ fn detail_admits_selection_and_comments() {
     let data = detail_fixture();
     let selected = &listed["ref"];
     let mut comments = comment_page(20);
+    comments["comments"][0]["id"] = json!("abcdef12-3456-7890-abcd-000000000101");
+    comments["comments"][1]["parentId"] = comments["comments"][0]["id"].clone();
     comments["cursor"] = json!({"ignored_on_terminal":true});
     let mut issue_reply = envelope(data["issue"].clone());
     issue_reply["content"] = text(r#"{"issue":"not the selected payload"}"#)["content"].clone();
@@ -1151,8 +1172,8 @@ fn detail_admits_selection_and_comments() {
     issue_without_description["description"] = Value::Null;
     let comments = comment_page(21);
     rig.script([
-        envelope(issue_without_description),
-        envelope(comments.clone()),
+        text(&issue_without_description.to_string()),
+        text(&comments.to_string()),
     ]);
     rig.select(selected, SelectionReason::Restore, None);
     let (context, _) = rig.run_with_selection();
@@ -1169,11 +1190,15 @@ fn detail_admits_selection_and_comments() {
     );
     rig.assert_tool_calls(&detail_calls());
 
-    let mut continuing = comment_page(1);
+    let mut continuing = comment_page(100);
     continuing["hasNextPage"] = json!(true);
     continuing["cursor"] = json!("opaque next page");
-    continuing["totalCount"] = json!(75);
-    for (comments, total) in [(comment_page(50), 50), (continuing, 75)] {
+    continuing["totalCount"] = json!(125);
+    for (comments, total) in [
+        (comment_page(0), None),
+        (comment_page(100), Some(100)),
+        (continuing, Some(125)),
+    ] {
         rig.script([envelope(data["issue"].clone()), envelope(comments.clone())]);
         refresh_detail(&mut rig, &draw);
         rig.run();
@@ -1183,10 +1208,34 @@ fn detail_admits_selection_and_comments() {
             &listed,
             &data["issue"]["description"],
             &comments,
-            Some(total),
+            total,
         );
         rig.assert_tool_calls(&detail_calls());
     }
+
+    // A refresh without a known total must leave the last valid detail on offer.
+    let original = pull_detail(&mut rig, &draw);
+    let mut no_total = comment_page(100);
+    no_total["hasNextPage"] = json!(true);
+    no_total["cursor"] = json!("next");
+    rig.script([envelope(data["issue"].clone()), text(&no_total.to_string())]);
+    refresh_detail(&mut rig, &draw);
+    let message = "Linear has more than 100 comments and did not report a total";
+    assert_detail_error(
+        &rig.run(),
+        "continuing comments without a total",
+        "linear/list_comments",
+        message,
+    );
+    let panel = rig.summary("detail", |panel| panel.state == PanelState::Failed);
+    assert_eq!(
+        panel.error.unwrap().message,
+        error_summary("source_failed", message)
+    );
+    let retained = panel.plugin.unwrap().announcement.unwrap();
+    assert_eq!(retained.result_id, draw.result_id);
+    assert_eq!(pull_detail(&mut rig, &retained), original);
+    rig.assert_tool_calls(&detail_calls());
 }
 
 fn assert_detail_error(run: &LoaderRun, case: &str, source: &str, message: &str) {
@@ -1242,9 +1291,16 @@ fn detail_rejects_malformed_replies() {
 
     let data = detail_fixture();
     let issue = &data["issue"];
+    assert_rejected_detail(
+        "old layout with UUID in id",
+        text(&old_issue_identity(issue.clone()).to_string()),
+        None,
+    );
     for (field, value) in [
         ("description", json!({"body":"not Markdown"})),
         ("updatedAt", json!("2026-04-02T00:59:60+01:00")),
+        ("id", json!("ENG-2")),
+        ("uuid", json!("not-a-uuid")),
     ] {
         let mut malformed = issue.clone();
         malformed[field] = value;
@@ -1264,13 +1320,12 @@ fn detail_rejects_malformed_replies() {
     for (case, comments) in [
         ("invalid timestamp after comment 20", late_bad_item),
         ("empty author after comment 20", late_bad_author),
-        ("over 50 comments", comment_page(51)),
+        ("over 100 comments", comment_page(101)),
     ] {
         assert_rejected_detail(case, envelope(issue.clone()), Some(envelope(comments)));
     }
 
     for (case, has_next, cursor, total) in [
-        ("no total for continuation", true, json!("next"), None),
         (
             "continuing total equals count",
             true,

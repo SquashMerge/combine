@@ -3,7 +3,7 @@ import { ok, ref } from "@combine/loader";
 const TYPE = "combine/issue_detail@1";
 const GET_ISSUE = "get_issue";
 const LIST_COMMENTS = "list_comments";
-const FETCH_COMMENTS = 50;
+const FETCH_COMMENTS = 100;
 const SHOW_COMMENTS = 20;
 const DETAIL_MAX = 256 * 1024;
 
@@ -40,7 +40,13 @@ export default async function load(ctx) {
     const payload = payloadOf(await ctx.mcp.call("linear", LIST_COMMENTS, {
       issueId: selected.id, limit: FETCH_COMMENTS, orderBy: "createdAt",
     }));
-    const detail = { issue, body_markdown, ...commentsOf(payload) };
+    const discussion = commentsOf(payload);
+    // Omitting comments_total would tell the shared View that all comments are shown.
+    if (discussion === null) {
+      return detailError(LIST_COMMENTS, "source_failed",
+        `Linear has more than ${payload.comments.length} comments and did not report a total`);
+    }
+    const detail = { issue, body_markdown, ...discussion };
     if (utf8Bytes(JSON.stringify(detail)) > DETAIL_MAX) throw new Malformed();
     return ok(TYPE, [detail]);
   } catch (error) {
@@ -70,7 +76,7 @@ function commentsOf({ comments, hasNextPage, cursor, totalCount }) {
   }
   if (hasNextPage) {
     boundedString(cursor, 2048);
-    if (count === 0 || !(totalCount > count)) throw new Malformed();
+    if (count === 0 || (totalCount !== undefined && totalCount <= count)) throw new Malformed();
   } else if (totalCount !== undefined && totalCount !== count) {
     throw new Malformed();
   }
@@ -85,6 +91,7 @@ function commentsOf({ comments, hasNextPage, cursor, totalCount }) {
     };
     if (shown.length < SHOW_COMMENTS) shown.push(record);
   }
+  if (hasNextPage && totalCount === undefined) return null;
   if (hasNextPage || count > SHOW_COMMENTS) {
     return { comments: shown, comments_total: hasNextPage ? totalCount : count };
   }
@@ -160,7 +167,7 @@ function payloadOf(reply) {
 
 function mapIssue(value, workspace, team) {
   const issue = object(value);
-  if (!matches(UUID, issue.id)) throw new Malformed();
+  if (!matches(UUID, issue.uuid)) throw new Malformed();
   const identity = issueRef(issue, workspace, team);
   const state = STATES.get(issue.statusType);
   if (state === undefined) throw new Malformed();
@@ -181,7 +188,7 @@ function mapIssue(value, workspace, team) {
     record.native_priority = cut(name, 256, true);
   }
   if (utf8Bytes(JSON.stringify(record)) > ISSUE_MAX) throw new Malformed();
-  return { id: issue.id.toLowerCase(), record };
+  return { uuid: issue.uuid.toLowerCase(), record };
 }
 
 function issueRef(issue, workspace, team) {
@@ -194,15 +201,13 @@ function issueRef(issue, workspace, team) {
   }
   const path = url.slice("https://linear.app/".length).split(/[?#]/, 1)[0].split("/");
   if (path.some((segment) => /^\.{1,2}$/.test(segment.replace(/%2e/gi, ".")))) throw new Malformed();
-  const [slug, kind, identifier] = path;
+  const [slug, kind, urlKey] = path;
   if (!matches(WORKSPACE, slug) || slug.toLowerCase() !== workspace || kind !== "issue"
-      || !matches(KEY, identifier)) {
+      || !matches(KEY, urlKey) || !matches(KEY, issue.id)) {
     throw new Malformed();
   }
-  const key = identifier.toUpperCase();
-  if (key.split("-", 1)[0] !== team
-      || (issue.identifier !== undefined
-        && (!matches(KEY, issue.identifier) || issue.identifier.toUpperCase() !== key))) {
+  const key = issue.id.toUpperCase();
+  if (key !== urlKey.toUpperCase() || key.split("-", 1)[0] !== team) {
     throw new Malformed();
   }
   return ref("linear", "linear.app", workspace + "/" + team, key);
