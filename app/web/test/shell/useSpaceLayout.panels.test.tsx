@@ -6,6 +6,7 @@ import type { LayoutSnapshot } from '../../src/model/layout';
 import { PANELS_LOADING, type PanelList, type PanelsEvent, type SpacePlugins } from '../../src/model/panels';
 import type { SpaceKey } from '../../src/model/space';
 import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
+import { pagedSummary, PANEL } from '../fixtures/paging';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -114,6 +115,35 @@ describe('useSpaceLayout panels', () => {
     act(() => layoutPort.push(HOST_A, layout('/src/one')));
     act(() => panelPort.emit(listEvent('/src/one')));
     expect(view.result.current.panels).toMatchObject({ connected: true, list: { space: '/src/one' } });
+  });
+
+  it('owns attempts only for listed eligible panels, retaining them through partial but not authoritative removal', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    const base = '10' as DecimalU64;
+    const offer = { base, tail: base, cursor: 'next' };
+    const complete = listEvent(ONE.path, { ...list(ONE.path), panels: [...list(ONE.path).panels, pagedSummary(base)] });
+    act(() => panelPort.emit(complete)); // Not yet correlated to an accepted watch.
+    expect(view.result.current.pageAttempts).toBeNull();
+    act(() => panelPort.emit({ ...complete, request: '1' as DecimalU64 }));
+    expect([...view.result.current.pageAttempts!.keys()]).toEqual([PANEL]);
+    const slot = view.result.current.pageAttempts!.get(PANEL)!;
+    expect(slot.canAuto(offer)).toBe(true);
+    slot.record(offer);
+    act(() => panelPort.emit(listEvent(ONE.path, list(ONE.path, 'partial'))));
+    expect(view.result.current.pageAttempts?.get(PANEL)).toBe(slot);
+    act(() => panelPort.emit(complete));
+    expect(slot.canAuto(offer)).toBe(false);
+    expect(view.result.current.pageAttempts?.get(PANEL)).toBe(slot);
+
+    act(() => panelPort.emit(listEvent(ONE.path)));
+    expect(view.result.current.pageAttempts?.has(PANEL)).toBe(false);
+    act(() => panelPort.emit(complete));
+    const replacement = view.result.current.pageAttempts!.get(PANEL)!;
+    expect(replacement).not.toBe(slot);
+    expect(replacement.canAuto(offer)).toBe(true);
+    expect(slot.canAuto({ ...offer, cursor: 'another' })).toBe(false);
   });
 
   it('a_loading_list_counts_as_no_list', async () => {

@@ -18,12 +18,12 @@ use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
     ErrorCode, ExecutionManifest, GetExecutionManifest, GetKind, GetPanel, GetPanelResult, HostId,
     ManifestParam, PageRefusalCode, PageRequestedOutcome, Panel, PanelError, PanelKind,
-    PanelLifetime, PanelRefresh, PanelResult, PanelResultAppend, PanelState, PanelSummary,
-    PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability, PluginEntry,
-    PluginPanel, PluginScope, RecordsJson, RefreshKind, RenderStatus, Renderer, ReopenPanel,
-    ReportRender, RequestPage, ResultAnnouncement, ResultDescriptor, ResultJson, ResultMark,
-    SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel, SkippedPlugin,
-    SpacePlugins, StringFormat,
+    PanelLifetime, PanelRefresh, PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelResult,
+    PanelResultAppend, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType,
+    PinPanel, PluginAvailability, PluginEntry, PluginPanel, PluginScope, RecordsJson, RefreshKind,
+    RenderStatus, Renderer, ReopenPanel, ReportRender, RequestPage, RequestPanelRefresh,
+    ResultAnnouncement, ResultDescriptor, ResultJson, ResultMark, SaveSetting, ScalarValue,
+    SettingsListing, SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -32,7 +32,7 @@ use tauri::{AppHandle, Emitter, Runtime, State};
 use super::spawn::IpcSkippedPanel;
 use crate::hosts::model::DecimalU64;
 use crate::hosts::outbound::{Outbound, RequestKind};
-use crate::hosts::panels::{PanelReply, SelectionOutcome, SessionPanels};
+use crate::hosts::panels::{PanelReply, RefreshOutcome, SelectionOutcome, SessionPanels};
 use crate::hosts::record_bytes::{array_bytes, result_bytes, ResultBytes};
 use crate::hosts::service::HostsService;
 use crate::hosts::text::{display_text, is_blank, panel_error_text};
@@ -663,6 +663,25 @@ pub enum IpcPanelsEvent {
         #[serde(flatten)]
         outcome: IpcPageOutcome,
     },
+    PanelRefreshRequested {
+        host_id: String,
+        native_session: DecimalU64,
+        request: DecimalU64,
+        space: String,
+        panel: String,
+        token: String,
+        outcome: PanelRefreshRequestedOutcome,
+    },
+    PanelRefreshError {
+        host_id: String,
+        native_session: DecimalU64,
+        request: DecimalU64,
+        space: String,
+        panel: String,
+        token: String,
+        code: ErrorCode,
+        message: String,
+    },
 }
 
 /// How a `request_page` ended, tagged by `outcome`.
@@ -912,6 +931,27 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
             space: page.space,
             panel: page.panel,
             outcome: page.outcome.into(),
+        },
+        PanelReply::Refresh { pending, outcome } => match outcome {
+            RefreshOutcome::Semantic(outcome) => IpcPanelsEvent::PanelRefreshRequested {
+                host_id,
+                native_session: DecimalU64(pending.native_session),
+                request: pending.request.into(),
+                space: pending.space,
+                panel: pending.panel,
+                token: pending.token,
+                outcome,
+            },
+            RefreshOutcome::Error { code, message } => IpcPanelsEvent::PanelRefreshError {
+                host_id,
+                native_session: DecimalU64(pending.native_session),
+                request: pending.request.into(),
+                space: pending.space,
+                panel: pending.panel,
+                token: pending.token,
+                code,
+                message,
+            },
         },
         PanelReply::Error {
             request,
@@ -1257,6 +1297,35 @@ pub fn request_page(
         })
         .map(Into::into)
         .map_err(|err| err.to_string())
+}
+
+/// Queues a refresh for the committed draw on this registration. Only `panels-changed`
+/// reports admission or refusal; the invoke result just says the request was queued.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn request_panel_refresh(
+    service: State<'_, HostsService>,
+    host_id: String,
+    native_session: DecimalU64,
+    space: String,
+    panel: String,
+    result_id: DecimalU64,
+    target_generation: Option<DecimalU64>,
+    provenance: PanelRefreshProvenance,
+    token: String,
+) -> Result<(), String> {
+    service
+        .outbound()
+        .send_refresh(&HostId(host_id), native_session.0, token, |request| {
+            RequestPanelRefresh {
+                request,
+                space,
+                panel,
+                result_id: result_id.0,
+                target_generation: target_generation.map(|generation| generation.0),
+                provenance,
+            }
+        })
 }
 
 /// Asks a host for the exact definition of `hash`. The reply arrives as a `panels-changed`
@@ -1760,6 +1829,55 @@ mod tests {
                 "pagedList"
             ]
         );
+    }
+
+    #[test]
+    fn v5_refresh_events_match_the_ipc_fixture() {
+        use crate::hosts::outbound::PendingRefresh;
+
+        let fixture = fixture("refresh-event.json");
+        let host = HostId(
+            fixture["panelRefreshRequestedAdmitted"]["hostId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        for (n, key, outcome) in [
+            (
+                0,
+                "panelRefreshRequestedAdmitted",
+                RefreshOutcome::Semantic(PanelRefreshRequestedOutcome::Admitted),
+            ),
+            (
+                1,
+                "panelRefreshRequestedIgnored",
+                RefreshOutcome::Semantic(PanelRefreshRequestedOutcome::Ignored),
+            ),
+            (
+                2,
+                "panelRefreshError",
+                RefreshOutcome::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: "the connection isn't watching that space".to_owned(),
+                },
+            ),
+        ] {
+            let event = session_event(
+                &host,
+                2,
+                SessionPanels::Reply(PanelReply::Refresh {
+                    pending: PendingRefresh {
+                        request: RequestId(9_007_199_254_740_993 + n),
+                        native_session: 2,
+                        space: "/work".to_owned(),
+                        panel: "issues".to_owned(),
+                        token: format!("{n:x}123456789abcdef0123456789abcdef"),
+                    },
+                    outcome,
+                }),
+            );
+            assert_eq!(serde_json::to_value(event).unwrap(), fixture[key]);
+        }
     }
 
     #[test]
