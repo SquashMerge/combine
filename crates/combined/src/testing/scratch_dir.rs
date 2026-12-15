@@ -125,6 +125,31 @@ pub fn work_dir(scratch: &ShortTempDir) -> PathBuf {
     scratch.path().join("work")
 }
 
+/// Writes `text` to `path` as an executable (mode 0755) without this process ever holding
+/// `path` open for writing. On Linux, `execve` of a file that any process has open for writing
+/// fails with `ETXTBSY`, and a test thread that forks while another holds that descriptor
+/// carries it into its child until the child execs; so a script written in place can fail to
+/// start while parallel tests spawn processes. The text goes to a sibling `.src` file, and
+/// `/usr/bin/install` creates `path` in a process of its own.
+pub fn write_executable(path: &Path, text: &str) {
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".src");
+    let staged = PathBuf::from(staged);
+    fs::write(&staged, text).unwrap();
+    let status = std::process::Command::new("/usr/bin/install")
+        .arg("-m")
+        .arg("755")
+        .arg(&staged)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "install could not create {}",
+        path.display()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,29 +200,4 @@ mod tests {
         fs::create_dir(parent.path().join("t-00000007")).unwrap();
         fresh_dir_from(parent.path(), "t", || 7);
     }
-}
-
-/// Writes `text` to `path` as an executable (mode 0755) without this process ever holding
-/// `path` open for writing. On Linux, `execve` of a file that any process has open for writing
-/// fails with `ETXTBSY`, and a test thread that forks while another holds that descriptor
-/// carries it into its child until the child execs; so a script written in place can fail to
-/// start while parallel tests spawn processes. The text goes to a sibling `.src` file, and
-/// `/usr/bin/install` creates `path` in a process of its own.
-pub fn write_executable(path: &Path, text: &str) {
-    let mut staged = path.as_os_str().to_owned();
-    staged.push(".src");
-    let staged = PathBuf::from(staged);
-    fs::write(&staged, text).unwrap();
-    let status = std::process::Command::new("/usr/bin/install")
-        .arg("-m")
-        .arg("755")
-        .arg(&staged)
-        .arg(path)
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "install could not create {}",
-        path.display()
-    );
 }
