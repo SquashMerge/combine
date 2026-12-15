@@ -8,12 +8,18 @@ description: Emit, list and receive events on this terminal's Combine space even
 
 Each space has one event bus. Agents emit events on it. Three kinds of listener receive events: agents that called `subscribe_events`, plugin panels whose `refresh` has `on_event` triggers (see `skill://combine/plugins/SKILL.md`), and built-in Events panels. A loader reads the event that ran it as `ctx.event` (see `skill://combine/loaders/SKILL.md`). The daemon stamps every event with a `source`, a `provenance` (`agent` for an event you emit) and a `cause` (null). The emitter can't set them.
 
+## Coordinate panels across plugins
+
+Use `refresh.on_event` to react to a topic from anywhere in the space, independently of panel placement or plugin. For a matching event, the loader reads the topic and payload in `ctx.event`; it doesn't inherit the client's selection inputs. The daemon publishes `issue.selected` or `pull_request.selected` when a value changes for a qualifying key whose setters select an issue or pull request `Ref`. The payload is `{key, value}`, where `value` is `null` on a clear. A panel that needs the current selection value instead of an event follows the key using its panel type's `reads` or its kind's default read.
+
+Agents publish only to `agent/<name>` with `emit_event`, not to the daemon's selection topics. The View action `emit` is reserved.
+
 ## Emit
 
 `emit_event` takes `topic` and `payload`.
 
 - `topic` is `agent/<name>` (a malformed one is `invalid_arguments`), where the name is 1 to 64 bytes of a-z, 0-9, `_`, `.` and `-`.
-- Dotted topics (`agent.*`, `terminal.*`, `panel.*`, `layout.*`, `space.*`) belong to the daemon and are refused with `forbidden_topic`. Any other topic that contains a `/` is refused with `unknown_topic`.
+- Dotted topics (`agent.*`, `terminal.*`, `panel.*`, `layout.*`, `space.*`, `issue.*`, `pull_request.*`) belong to the daemon and are refused with `forbidden_topic`. Any other topic that contains a `/` is refused with `unknown_topic`.
 - `payload` is a JSON object of at most 16,384 bytes of JSON text. A larger one is refused whole with `payload_too_large`, never cut.
 - A payload that fails the schema of a panel trigger listening to the topic is refused with `invalid_payload`. An `agent/` topic's entry in `list_event_topics` has `schema` null. Call it with `typescript` true to see the payload type of a listed topic, an intersection of its matching triggers' schemas. A topic only a prefix trigger covers is not listed, so read the trigger's declaration in the plugin for the real constraints.
 - A panel whose trigger matches re-runs. It drops an event while it is already running or queued, and an `agent` or `automatic` event within 2 seconds of the start of its last event run.
