@@ -4,9 +4,9 @@ import { describe, expect, it } from 'vitest';
 import { filesUnder, read, srcRoot, stripComments, webRoot } from './support/css';
 
 const PACKAGES = [
-  ['manrope', 'Manrope'],
-  ['inter', 'Inter'],
-  ['jetbrains-mono', 'JetBrains-Mono'],
+  ['manrope', 'Manrope', '5.3.2'],
+  ['inter', 'Inter', '5.3.1'],
+  ['jetbrains-mono', 'JetBrains-Mono', '5.3.1'],
 ] as const;
 
 const FONT_FILES = [
@@ -23,8 +23,8 @@ const manifest = JSON.parse(read(join(webRoot, 'package.json'))) as {
 };
 
 describe('bundled fonts', () => {
-  it('pins the three font packages at 5.3.0', () => {
-    for (const [pkg] of PACKAGES) expect(manifest.dependencies[`@fontsource/${pkg}`]).toBe('5.3.0');
+  it('pins the three font packages at the bundled versions', () => {
+    for (const [pkg, , version] of PACKAGES) expect(manifest.dependencies[`@fontsource/${pkg}`]).toBe(version);
   });
 
   it('imports exactly the six per-weight stylesheets', () => {

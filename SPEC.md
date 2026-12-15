@@ -1,10 +1,14 @@
-# Combine — Spec (rev 127)
+# Combine — Spec (rev 129)
 
 Updated 2026-12-15
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 128 (#354: bundled font patch updates):**
+
+- **Fonts.** Pin `@fontsource/manrope` to 5.3.2, `@fontsource/inter` to 5.3.1, and `@fontsource/jetbrains-mono` to 5.3.1. The shipped SIL Open Font License texts match the installed packages.
 
 **Changes from rev 126 (J1 #239: the jira plugin fills the issue list):**
 
