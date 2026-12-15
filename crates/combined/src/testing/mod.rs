@@ -40,7 +40,9 @@ pub use loader_engine::{HeldLoaderEngine, HeldRun, ScriptedLinesEngine};
 pub use panel_server::{
     launch, AuditLog, PanelServer, PanelServerConfig, TestDiagramCheck, START_WALL_MS, TEST_TIMING,
 };
-pub use scratch_dir::{check_in_scratch, fresh_dir, wait_until, work_dir, ShortTempDir};
+pub use scratch_dir::{
+    check_in_scratch, fresh_dir, wait_until, work_dir, write_executable, ShortTempDir,
+};
 pub use scratch_store::MemoryScratchStore;
 pub use sources::{
     approve_all, FakeMonotonic, FakeSourceRunner, FakeStreamRunner, FixedSettings, NoMcpRunner,
