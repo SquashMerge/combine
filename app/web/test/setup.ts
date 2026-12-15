@@ -9,4 +9,11 @@ if (typeof HTMLCanvasElement !== 'undefined') {
     null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
 }
 
+// Tests send synthetic pointer events directly to their targets. jsdom doesn't update
+// its input device state for those events, so its capture methods reject synthetic IDs.
+if (typeof Element !== 'undefined') {
+  Element.prototype.setPointerCapture = () => {};
+  Element.prototype.releasePointerCapture = () => {};
+}
+
 afterEach(() => cleanup());
