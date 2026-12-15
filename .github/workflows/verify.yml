@@ -51,8 +51,9 @@ jobs:
   verify:
     # Only main reaches the self-hosted runner: pushes to main and runs dispatched from main. A pull
     # request's workflow is the pull request's own file, which a fork can rewrite (this condition
-    # included), so no pull request runs here; the runner's group also admits only this workflow at
-    # refs/heads/main. Pull requests get the `linux` job, and merges run ./tools/verify locally on
+    # included), so no pull request runs here. The runner also enforces this itself: a root-owned
+    # job-started hook on the host admits only this workflow at refs/heads/main on a push or
+    # dispatch, and kills the job's worker before any step runs otherwise. Pull requests get the `linux` job, and merges run ./tools/verify locally on
     # the exact head. This workflow never uses pull_request_target.
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: [self-hosted, macOS, ARM64, combine-local]
