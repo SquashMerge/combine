@@ -1630,6 +1630,17 @@ async fn fifty_oversized_items_stay_within_the_caps() {
         );
     }
     assert_eq!(record["labels"].as_array().unwrap().len(), 16);
+    // The 64-byte cut is exact: the assignee and every label stay within 64 UTF-8 bytes, and a
+    // 200-byte label is cut to that limit, ellipsis included.
+    let assignee = record["assignees"][0].as_str().unwrap();
+    assert!(assignee.len() <= 64, "assignee is {} bytes", assignee.len());
+    for label in record["labels"].as_array().unwrap() {
+        let label = label.as_str().unwrap();
+        assert!(label.len() <= 64, "label is {} bytes", label.len());
+    }
+    let first = record["labels"][0].as_str().unwrap();
+    assert_eq!(first.len(), 64, "a long label is cut to exactly 64 bytes");
+    assert_eq!(first, format!("{}\u{2026}", "l".repeat(61)));
 }
 
 /// A failed acli call is one error and no records: the daemon reports `empty_with_errors`, and
