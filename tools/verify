@@ -113,7 +113,9 @@ if [ -f app/web/package-lock.json ]; then
   node --test tools/build-binder.test.cjs
   node tools/build-view-guide.cjs --check
   node --test tools/build-view-guide.test.cjs
-  npm run --prefix app/web check
+  # Half the cores for vitest: under the shared medium lease another job can hold the other
+  # slot, and one jsdom worker per core then starves the App suites past their timeouts.
+  npm run --prefix app/web check -- --maxWorkers=50%
 fi
 
 printf '\nverify: all checks passed\n'

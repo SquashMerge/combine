@@ -93,6 +93,41 @@ describe('the table', () => {
     expect(n.getAttribute('aria-sort')).toBe('none');
   });
 
+  it('sorts issues without updated_at last, in load order, in both directions', async () => {
+    const issue = (id: string, updatedAt?: string) => ({
+      ref: { backend: 'jira', site: 'acme.atlassian.net', scope: 'PROJ', id },
+      title: `Work item ${id}`,
+      state: 'Open',
+      native_state: 'To Do',
+      url: `https://acme.atlassian.net/browse/${id}`,
+      assignees: [],
+      labels: [],
+      ...(updatedAt === undefined ? {} : { updated_at: updatedAt }),
+    });
+    const root = await draw(
+      { record_type: 'combine/issue@1' },
+      {
+        type: 'combine/issue@1',
+        records: [
+          issue('PROJ-18'),
+          issue('PROJ-17', '2026-12-01T11:00:00Z'),
+          issue('PROJ-19'),
+          issue('PROJ-20', '2026-12-01T11:30:00Z'),
+        ],
+      },
+    );
+    const updatedCell = (row: Element) => row.querySelectorAll('[role="gridcell"]')[4]?.textContent;
+    expect(rows(root).map(updatedCell)).toEqual(['', '1 h ago', '', '30 min ago']);
+
+    const updated = header(root, 'Updated');
+    updated.click();
+    expect(updated.getAttribute('aria-sort')).toBe('ascending');
+    expect(names(root)).toEqual(['PROJ-17', 'PROJ-20', 'PROJ-18', 'PROJ-19']);
+    updated.click();
+    expect(updated.getAttribute('aria-sort')).toBe('descending');
+    expect(names(root)).toEqual(['PROJ-20', 'PROJ-17', 'PROJ-18', 'PROJ-19']);
+  });
+
   it('sorts a number column as numbers and sorting another column resets the first', async () => {
     const root = await draw(ROW_DESCRIPTOR, result(rowRecord(2), rowRecord(10), rowRecord(1)));
     header(root, 'N').click();

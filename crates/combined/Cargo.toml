@@ -26,8 +26,8 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"]
 rmcp = { version = "=3.13.0", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
 # The JS engine, for the loader adapter only (tools/arch-guard: js-engine-only-in-loader).
 rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip", "raw_value"] }
 sha2 = "=0.11.3"
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 # The WHATWG URL parser, for the record schemas' `uri` format in core: the version the app's

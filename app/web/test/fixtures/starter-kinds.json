@@ -539,7 +539,6 @@
     {
       "name": "issue-list-missing-updated-at",
       "kind": "combine/issue-list",
-      "view_only": true,
       "records": [
         {
           "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "18" },
@@ -580,6 +579,7 @@
           "updated_at": "2026-01-02T03:05:00Z"
         }
       ],
+      "page": { "next_cursor": null, "truncated": false },
       "expected": {
         "node": "table",
         "paging": "button",
@@ -639,6 +639,96 @@
               { "node": "time", "format": "datetime", "text": "2026-01-02 03:05" }
             ],
             "on": { "click": [{ "type": "select", "value": "/3/ref" }] }
+          }
+        ]
+      }
+    },
+    {
+      "name": "issue-list-jira",
+      "kind": "combine/issue-list",
+      "records": [
+        {
+          "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-101" },
+          "title": "Synthetic work item PROJ-101",
+          "state": "Open",
+          "native_state": "Selected for Development",
+          "url": "https://acme.atlassian.net/browse/PROJ-101",
+          "assignees": ["Ada Example"],
+          "labels": ["backend", "ui"],
+          "priority": "High",
+          "native_priority": "High"
+        },
+        {
+          "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-102" },
+          "title": "Synthetic work item PROJ-102",
+          "state": "InProgress",
+          "native_state": "In Progress",
+          "url": "https://acme.atlassian.net/browse/PROJ-102",
+          "assignees": [],
+          "labels": [],
+          "priority": "Medium",
+          "native_priority": "Medium"
+        },
+        {
+          "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-103" },
+          "title": "Synthetic work item PROJ-103",
+          "state": "InProgress",
+          "native_state": "In Review",
+          "url": "https://acme.atlassian.net/browse/PROJ-103",
+          "assignees": ["Grace Sample"],
+          "labels": [],
+          "priority": "None",
+          "native_priority": "None"
+        }
+      ],
+      "page": { "next_cursor": null, "truncated": false },
+      "expected": {
+        "node": "table",
+        "paging": "button",
+        "columns": [
+          { "label": "ID", "filter": false, "sort": "/ref/id" },
+          { "label": "Title", "filter": false, "sort": "/title" },
+          { "label": "State", "filter": false, "sort": "/state" },
+          { "label": "Assignees", "filter": false },
+          { "label": "Labels", "filter": false },
+          { "label": "Updated", "filter": false, "sort": "/updated_at" }
+        ],
+        "rows": [
+          {
+            "at": "/0",
+            "cells": [
+              { "node": "text", "text": "PROJ-101", "tone": "neutral" },
+              { "node": "text", "text": "Synthetic work item PROJ-101", "tone": "neutral" },
+              { "node": "text", "text": "Open", "tone": "neutral" },
+              { "node": "chips", "texts": ["Ada Example"] },
+              { "node": "chips", "texts": ["backend", "ui"] },
+              { "node": "time", "format": "datetime", "text": "" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/0/ref" }] }
+          },
+          {
+            "at": "/1",
+            "cells": [
+              { "node": "text", "text": "PROJ-102", "tone": "neutral" },
+              { "node": "text", "text": "Synthetic work item PROJ-102", "tone": "neutral" },
+              { "node": "text", "text": "InProgress", "tone": "neutral" },
+              { "node": "chips", "texts": [] },
+              { "node": "chips", "texts": [] },
+              { "node": "time", "format": "datetime", "text": "" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/1/ref" }] }
+          },
+          {
+            "at": "/2",
+            "cells": [
+              { "node": "text", "text": "PROJ-103", "tone": "neutral" },
+              { "node": "text", "text": "Synthetic work item PROJ-103", "tone": "neutral" },
+              { "node": "text", "text": "InProgress", "tone": "neutral" },
+              { "node": "chips", "texts": ["Grace Sample"] },
+              { "node": "chips", "texts": [] },
+              { "node": "time", "format": "datetime", "text": "" }
+            ],
+            "on": { "click": [{ "type": "select", "value": "/2/ref" }] }
           }
         ]
       }
