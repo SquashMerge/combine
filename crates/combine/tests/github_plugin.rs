@@ -3,12 +3,21 @@
 //! manifest checks and the plugin hash. tests/github_plugin.rs in `combined` holds the daemon's
 //! side and the loader tests.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
+use combine_cli::approvals::{self, ApprovalsAction, Confirm, ConfirmError};
 use combine_cli::plugin_manifest::{plugin_hash, Release};
 use combine_cli::plugin_store::load_folder;
+use combine_cli::settings::{self, EntryState, Slot};
 use combine_cli::trust_file::{PluginInstall, Scope};
+use combined::testing::ShortTempDir;
+use serde_json::{json, Value};
+
+const DETAIL_SOURCE: &str = "github-issue-detail";
+const OLD_README: &str = include_str!("../../combined/tests/fixtures/github-g1/README.md");
+const README: &str = include_str!("../../../plugins/github/README.md");
 
 #[test]
 fn the_cli_checks_accept_the_shipped_plugin_folder() {
@@ -29,7 +38,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "github".to_owned(),
-        release: Release::parse("2.0.0").unwrap(),
+        release: Release::parse("2.1.0").unwrap(),
         hash: plugin_hash(&refs),
         at_ms: 1,
     };
@@ -37,10 +46,11 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         .unwrap_or_else(|refusal| panic!("{}", refusal.reason(&install)));
     assert_eq!(stored.files, files);
     assert_eq!(stored.manifest.name, "github");
-    assert_eq!(stored.manifest.release, Release::parse("2.0.0").unwrap());
+    assert_eq!(stored.manifest.release, Release::parse("2.1.0").unwrap());
     assert_eq!(
         stored.manifest.capabilities,
         [
+            DETAIL_SOURCE,
             "github-issues",
             "github-issues-assigned",
             "github-issues-assigned-repo",
@@ -58,10 +68,14 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         ]
     );
     let types: Vec<&str> = stored.manifest.panels.keys().map(String::as_str).collect();
-    assert_eq!(types, ["action-runs", "issues", "pull-requests"]);
+    assert_eq!(
+        types,
+        ["action-runs", "issue-detail", "issues", "pull-requests"]
+    );
     for (name, kind) in [
         ("issues", "combine@1/issue-list"),
         ("pull-requests", "combine@1/pr-list"),
+        ("issue-detail", "combine@1/issue-detail"),
     ] {
         let panel = &stored.manifest.panels[name];
         assert_eq!(panel.kind.as_ref().unwrap().to_string(), kind);
@@ -74,4 +88,104 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     assert_eq!(runs.produces.as_deref(), Some("combine/row@1"));
     assert!(runs.kind.is_none());
     assert!(runs.paging.is_none());
+    let detail = &stored.manifest.panels["issue-detail"];
+    assert_eq!(detail.title, "Issue detail");
+    assert_eq!(detail.loader, "issue-detail.js");
+    assert!(detail.params.properties.is_empty() && detail.params.required.is_empty());
+}
+
+fn allowlist(readme: &str) -> &str {
+    let (_, block) = readme.split_once("```json\n").unwrap();
+    block.split_once("```").unwrap().0
+}
+
+struct Answer {
+    approve: bool,
+    shown: Vec<String>,
+}
+
+impl Confirm for Answer {
+    fn confirm(&mut self, shown: &str) -> Result<bool, ConfirmError> {
+        self.shown.push(shown.to_owned());
+        Ok(self.approve)
+    }
+}
+
+#[test]
+fn owner_confirmation_approves_only_the_new_github_cli_definition() {
+    let old = settings::parse(allowlist(OLD_README)).unwrap();
+    let before: BTreeMap<_, _> = old
+        .entries()
+        .iter()
+        .map(|entry| (entry.label.clone(), entry.definition_hash.clone()))
+        .collect();
+    assert_eq!(before.len(), 14);
+    let mut merged: Value = serde_json::from_str(allowlist(README)).unwrap();
+    merged["approvals"] = json!(before);
+    let bytes = serde_json::to_vec_pretty(&merged).unwrap();
+    let current = settings::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(current.entries().len(), 15);
+    for entry in old.entries() {
+        assert_eq!(current.entry(&entry.label), Some(entry));
+        assert_eq!(current.state(entry), EntryState::Approved);
+    }
+    let entry = current.entry(DETAIL_SOURCE).unwrap();
+    assert_eq!(current.state(entry), EntryState::Pending);
+
+    let dir = ShortTempDir::new();
+    let path = dir.path().join("settings.json");
+    fs::write(&path, &bytes).unwrap();
+    let action = ApprovalsAction::Approve(DETAIL_SOURCE.to_owned());
+    let attempt = |approve| {
+        let mut answer = Answer {
+            approve,
+            shown: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = approvals::run(&action, &path, &mut answer, &mut out, &mut err);
+        let [shown] = answer.shown.as_slice() else {
+            panic!("expected one confirmation, got {:?}", answer.shown);
+        };
+        assert!(shown.starts_with("github-issue-detail: pending\n"));
+        assert!(shown
+            .contains("/opt/homebrew/bin/gh issue view {number: integer from 1 to 2147483647}"));
+        assert!(shown
+            .contains("--json number,title,state,assignees,labels,updatedAt,url,body,comments"));
+        let Slot::String(pattern) = &entry.slots["repo"] else {
+            panic!("expected string repo slot");
+        };
+        assert!(shown.contains(&format!(
+            "--repo {{repo: string matching {}}}",
+            approvals::quote_word(pattern.text())
+        )));
+        assert!(shown.contains("output: json; timeout: 8000 ms; ttl: 0 ms"));
+        assert!(shown.contains(&format!("definition hash: {}", entry.definition_hash)));
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+    let (code, out, err) = attempt(false);
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert!(err.contains("settings.json is unchanged"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    let (code, out, err) = attempt(true);
+    assert_eq!(code, 0);
+    assert!(err.is_empty());
+    assert_eq!(
+        out.trim(),
+        format!("approved {DETAIL_SOURCE} ({})", entry.definition_hash)
+    );
+    let after = settings::parse(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(after.entries(), current.entries());
+    for entry in after.entries() {
+        assert_eq!(after.state(entry), EntryState::Approved);
+    }
+    let mut expected = before;
+    expected.insert(DETAIL_SOURCE.to_owned(), entry.definition_hash.clone());
+    assert_eq!(after.approvals(), &expected);
 }

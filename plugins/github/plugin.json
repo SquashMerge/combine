@@ -1,8 +1,8 @@
 {
   "version": 1,
   "name": "github",
-  "release": "2.0.0",
-  "description": "Open issues, open pull requests and recent Actions runs of the space's GitHub repository, through gh; issues and pull requests can be filtered by assignee",
+  "release": "2.1.0",
+  "description": "Open issues, open pull requests, recent Actions runs and the selected GitHub.com issue's details, through gh; issues and pull requests can be filtered by assignee",
   "capabilities": {
     "cli": [
       "github-issues",
@@ -18,7 +18,8 @@
       "github-prs-unassigned",
       "github-prs-unassigned-repo",
       "github-runs",
-      "github-runs-repo"
+      "github-runs-repo",
+      "github-issue-detail"
     ]
   },
   "panels": {
@@ -85,6 +86,12 @@
           "shared_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "paging.page_size" }
         }
       }
+    },
+    "issue-detail": {
+      "title": "Issue detail",
+      "kind": "combine@1/issue-detail",
+      "loader": "issue-detail.js",
+      "refresh": { "interval_secs": 60 }
     },
     "action-runs": {
       "title": "Action runs",

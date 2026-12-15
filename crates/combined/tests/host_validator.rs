@@ -2,17 +2,17 @@
 //! isolate against the run's record schema, a kind's own or a registry type's (SPEC.md, Loader
 //! output, validation pipeline step 1).
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use combined::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
 use combined::core::{
     check_result, finish_run, Descriptor, DescriptorSpec, KindRegistry, RecordType,
-    RecordTypeRegistry, RunReport,
+    RecordTypeRegistry, ResultOutcome, RunReport,
 };
 use combined::model::KindId;
 use combined::ports::{
     LoaderEngine, LoaderEvents, LoaderOutput, LoaderRequest, LoaderRun, RecordRefusal,
-    RecordSchema, WallClock,
+    RecordSchema, RunErrorCode, WallClock,
 };
 use serde_json::{json, Value};
 
@@ -205,6 +205,50 @@ async fn a_valid_result_is_returned_unchanged_with_a_record_schema() {
         with.output,
         LoaderOutput::Returned(r#"[{"at":"2023-11-14T22:00:00Z","text":"hello"}]"#.to_owned())
     );
+}
+
+#[tokio::test]
+async fn detail_count_is_decided_after_isolate_record_checks() {
+    let fixture: BTreeMap<String, [Value; 2]> =
+        serde_json::from_str(include_str!("fixtures/detail-admission.json")).unwrap();
+    let registry = RecordTypeRegistry::shipped().unwrap();
+    let engine = engine();
+    for (name, items) in fixture {
+        let ty = RecordType::from_name(&name).unwrap();
+        let descriptor = Descriptor::of_kind(ty, None, None);
+        let source_error = json!({"source": "detail", "code": "not_found", "message": "Missing"});
+        for (count, errors, outcome) in [
+            (0, vec![], Some(ResultOutcome::Complete)),
+            (1, vec![], Some(ResultOutcome::Complete)),
+            (2, vec![], None),
+            (0, vec![source_error], Some(ResultOutcome::EmptyWithErrors)),
+        ] {
+            let raw =
+                json!({"type": name, "records": items[..count], "errors": errors}).to_string();
+            let done = engine
+                .run(request(&loader(&raw), Some(ty.record_schema())))
+                .await
+                .unwrap();
+            assert_eq!(done.output, LoaderOutput::Returned(raw), "{name}: {count}");
+            match (finish_run(registry, &descriptor, &done), outcome) {
+                (RunReport::Valid(valid), Some(expected)) => {
+                    assert_eq!(valid.outcome(), expected);
+                    assert_eq!(valid.records, items[..count]);
+                    assert_eq!(valid.errors, errors);
+                }
+                (RunReport::Failed(failure), None) => {
+                    assert_eq!(failure.code, RunErrorCode::InvalidOutput);
+                    assert_eq!(failure.index, None);
+                    assert_eq!(failure.pointer.as_deref(), Some("/records"));
+                    assert!(
+                        failure.summary.contains("at most one record"),
+                        "{failure:?}"
+                    );
+                }
+                (report, expected) => panic!("{name}: expected {expected:?}, got {report:?}"),
+            }
+        }
+    }
 }
 
 fn issue_detail(comment_count: usize) -> Value {

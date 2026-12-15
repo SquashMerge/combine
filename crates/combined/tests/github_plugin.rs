@@ -7,32 +7,38 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use combined::adapters::fs::host_trust::FsHostTrust;
+use combined::adapters::fs::{host_trust::FsHostTrust, project_dirs::FsProjectDirs};
 use combined::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
 use combined::core::{
     check_plugin, check_plugin_kinds, check_result, check_value, creation_approval,
     finish_scheduled_run, format_rfc3339_ms, kind_descriptor, panel_descriptor, resolve,
-    resolve_panel_kinds, resolve_params, ExecutionManifest, KindIndex, LockInput, PagingMode,
-    PanelKinds, ParamLevel, ParamResolution, Problem, ProblemCode, RecordTypeRegistry, Resolved,
-    ResultOutcome, RunDescriptor, RunFailure, RunReport, SettingsInput, TrustView, ValidResult,
-    RECORD_MAX_BYTES, RESULT_MAX_BYTES,
+    resolve_panel_kinds, resolve_params, ExecutionManifest, KindIndex, LockInput, ManifestRead,
+    PagingMode, PanelKinds, ParamLevel, ParamResolution, Problem, ProblemCode, RecordTypeRegistry,
+    Resolved, ResultOutcome, RunDescriptor, RunFailure, RunReport, SettingsInput, SourceBroker,
+    SourceParts, TrustView, ValidResult, RECORD_MAX_BYTES, RESULT_MAX_BYTES,
 };
 use combined::model::{
     check_loader_files, parse_host_settings, parse_plugin_lock, parse_plugin_manifest,
     parse_space_settings, plugin_hash, ArgWord, EntryState, Origin, OutputFormat, ParamKind,
-    PluginInstall, PluginManifest, PluginRef, RefreshPolicy, Release, Scope, Slot, SpaceId,
-    TrustFile, ValueApproval,
+    PluginInstall, PluginManifest, PluginRef, RefreshPolicy, Scope, SelectionContext, Slot,
+    SourceMode, SpaceId, TrustFile, ValueApproval,
 };
 use combined::ports::{
     CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, HostTrust, HostTrustSnapshot,
     LoaderEngine, LoaderEvents, LoaderOutput, LoaderRequest, LoaderRun, PageContext, RunErrorCode,
     SourceCatalog, TraceOutcome, WallClock,
 };
-use combined::testing::ShortTempDir;
+use combined::testing::{FakeSourceRunner, FixedSettings, NoMcpRunner, ShortTempDir};
+use combined::wiring::clock::MonotonicClock;
 use serde_json::{json, Value};
 
 const NOW: u64 = 1_800_000_000_000;
 const SPACE: &str = "/work/space";
+const DETAIL_PANEL: &str = "issue-detail";
+const DETAIL_SOURCE: &str = "github-issue-detail";
+const DETAIL_TYPE: &str = "combine/issue_detail@1";
+const DETAIL_FIELDS: &str = "number,title,state,assignees,labels,updatedAt,url,body,comments";
+const G1_README: &str = include_str!("fixtures/github-g1/README.md");
 const ISSUES: List = List {
     panel: "issues",
     label: "github-issues",
@@ -78,11 +84,14 @@ fn file_text(name: &str) -> String {
 }
 
 fn readme_settings() -> String {
-    let readme = file_text("README.md");
+    allowlist(&file_text("README.md")).to_owned()
+}
+
+fn allowlist(readme: &str) -> &str {
     let (_, block) = readme.split_once("```json\n").unwrap();
     let (settings, rest) = block.split_once("```").unwrap();
     assert!(!rest.contains("```json\n"), "one pasteable allowlist");
-    settings.to_owned()
+    settings
 }
 
 const CLI_BASES: [(&str, &str, &[&str]); 3] = [
@@ -106,7 +115,8 @@ const FILTERS: [(&str, &[&str]); 3] = [
 ];
 
 #[test]
-fn the_readme_defines_exactly_the_fourteen_allowlist_entries() {
+fn github_allowlist_preserves_g1_and_resolves_the_detail_entry() {
+    let old = parse_host_settings(allowlist(G1_README)).unwrap();
     let settings = parse_host_settings(&readme_settings()).unwrap();
     let mut found = BTreeSet::new();
     for (panel, base, words) in CLI_BASES {
@@ -117,6 +127,7 @@ fn the_readme_defines_exactly_the_fourteen_allowlist_entries() {
                 let repo_suffix = if with_repo { "-repo" } else { "" };
                 let label = format!("{base}{filter}{repo_suffix}");
                 let entry = settings.entry(&label).unwrap();
+                assert_eq!(Some(entry), old.entry(&label), "{label}");
                 found.insert(label.clone());
                 let mut argv = words.to_vec();
                 argv.extend_from_slice(suffix);
@@ -206,8 +217,10 @@ fn the_readme_defines_exactly_the_fourteen_allowlist_entries() {
             }
         }
     }
-    assert_eq!(settings.entries().len(), 14);
+    assert_eq!(old.entries().len(), 14);
     assert_eq!(found.len(), 14);
+    assert_eq!(settings.entries().len(), 15);
+    found.insert(DETAIL_SOURCE.to_owned());
     assert_eq!(
         found,
         manifest(&plugin_files())
@@ -215,6 +228,87 @@ fn the_readme_defines_exactly_the_fourteen_allowlist_entries() {
             .into_iter()
             .collect::<BTreeSet<_>>()
     );
+    assert_detail_entry(settings.entry(DETAIL_SOURCE).unwrap());
+}
+
+fn assert_detail_entry(entry: &combined::model::CliEntry) {
+    assert_eq!(entry.program, "/opt/homebrew/bin/gh");
+    assert_eq!(
+        entry.args,
+        [
+            ArgWord::Literal("issue".into()),
+            ArgWord::Literal("view".into()),
+            ArgWord::Slot("number".into()),
+            ArgWord::Literal("--json".into()),
+            ArgWord::Literal(DETAIL_FIELDS.into()),
+            ArgWord::Literal("--repo".into()),
+            ArgWord::Slot("repo".into()),
+        ]
+    );
+    assert_eq!(entry.slots.len(), 2);
+    assert_eq!(
+        entry.slots["number"],
+        Slot::Integer {
+            min: 1,
+            max: 2147483647
+        }
+    );
+    let Slot::String(repo) = &entry.slots["repo"] else {
+        panic!("expected string repo slot");
+    };
+    assert_eq!(repo.text(), format!(r"github\.com/{REPO_PATTERN}"));
+    assert_eq!(entry.output, Some(OutputFormat::Json));
+    assert_eq!(entry.timeout_ms, Some(8000));
+    assert_eq!(entry.ttl_ms, Some(0));
+    assert!(entry.mode.is_none() && entry.env.is_empty());
+    assert_eq!(entry.mode_or_default(), SourceMode::Run);
+
+    let resolve = |slots: Value| entry.resolve(Some(&slots.to_string()));
+    for (number, repo) in [
+        (1, "github.com/Acme/Widgets"),
+        (2147483647, "github.com/owner/.github"),
+    ] {
+        assert_eq!(
+            resolve(json!({"number":number, "repo":repo})).unwrap(),
+            [
+                "issue",
+                "view",
+                &number.to_string(),
+                "--json",
+                DETAIL_FIELDS,
+                "--repo",
+                repo
+            ]
+        );
+    }
+    for number in [json!(0), json!(2147483648_i64), json!(1.5), json!("42")] {
+        assert!(resolve(json!({"number":number, "repo":"github.com/owner/repo"})).is_err());
+    }
+    for repo in [
+        "owner/repo",
+        "git.example.org/owner/repo",
+        "github.com/owner/.",
+        "github.com/owner/..",
+        "--repo",
+        "github.com/-owner/repo",
+        "github.com/owner/-repo",
+        "github.com/owner/repo/extra",
+        "github.com/owner/repo ",
+        "github.com/owner/repo\n",
+    ] {
+        assert!(
+            resolve(json!({"number":1, "repo":repo})).is_err(),
+            "{repo:?}"
+        );
+    }
+    for bad in [
+        json!({"number":1}),
+        json!({"repo":"github.com/owner/repo"}),
+        json!({"number":1,"repo":"github.com/owner/repo","extra":1}),
+    ] {
+        assert!(resolve(bad).is_err());
+    }
+    assert!(entry.resolve(None).is_err());
 }
 
 fn plugin_files() -> BTreeMap<String, Vec<u8>> {
@@ -230,6 +324,40 @@ fn plugin_files() -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+fn frozen_g1() -> BTreeMap<String, Vec<u8>> {
+    let files: BTreeMap<_, _> = [
+        ("README.md", G1_README.as_bytes().to_vec()),
+        (
+            "plugin.json",
+            include_bytes!("fixtures/github-g1/plugin.json").to_vec(),
+        ),
+        (
+            "action-runs.js",
+            fs::read(plugin_dir().join("action-runs.js")).unwrap(),
+        ),
+        (
+            "issues.js",
+            fs::read(plugin_dir().join("issues.js")).unwrap(),
+        ),
+        (
+            "pull-requests.js",
+            fs::read(plugin_dir().join("pull-requests.js")).unwrap(),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, bytes)| (name.to_owned(), bytes))
+    .collect();
+    let refs: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    assert_eq!(
+        plugin_hash(&refs),
+        include_str!("fixtures/github-g1/plugin.sha256").trim()
+    );
+    files
+}
+
 fn manifest(files: &BTreeMap<String, Vec<u8>>) -> PluginManifest {
     let refs: Vec<_> = files
         .iter()
@@ -242,8 +370,7 @@ fn manifest(files: &BTreeMap<String, Vec<u8>>) -> PluginManifest {
     manifest
 }
 
-fn install() -> HostTrustSnapshot {
-    let files = plugin_files();
+fn install(files: BTreeMap<String, Vec<u8>>) -> HostTrustSnapshot {
     let manifest = manifest(&files);
     let refs: Vec<_> = files
         .iter()
@@ -259,7 +386,7 @@ fn install() -> HostTrustSnapshot {
     let record = PluginInstall {
         scope: Scope::Host,
         name: "github".to_owned(),
-        release: Release::parse("2.0.0").unwrap(),
+        release: manifest.release,
         hash: hash.clone(),
         at_ms: 1,
     };
@@ -289,7 +416,7 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
     let installed = &fixture.store.plugins[0];
     let manifest = &installed.approved.as_ref().unwrap().manifest;
     assert_eq!(manifest.name, "github");
-    assert_eq!(manifest.release, Release::parse("2.0.0").unwrap());
+    assert_eq!(manifest.release.to_string(), "2.1.0");
     assert!(manifest.kinds.is_empty());
     assert_eq!(
         manifest
@@ -297,7 +424,7 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        PANELS
+        ["action-runs", DETAIL_PANEL, "issues", "pull-requests"]
     );
     assert_eq!(
         installed
@@ -308,7 +435,12 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["action-runs.js", "issues.js", "pull-requests.js"]
+        [
+            "action-runs.js",
+            "issue-detail.js",
+            "issues.js",
+            "pull-requests.js"
+        ]
     );
     for panel in PANELS {
         let (resolved, kinds) = fixture.resolve(panel).unwrap();
@@ -406,8 +538,8 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
         let current = PluginRef::parse(&format!("github@2/{panel}")).unwrap();
         for (release, hash, matches) in [
             ("1.1.0", installed.install.hash.as_str(), false),
-            ("2.0.0", &"0".repeat(64), false),
-            ("2.0.0", installed.install.hash.as_str(), true),
+            ("2.1.0", &"0".repeat(64), false),
+            ("2.1.0", installed.install.hash.as_str(), true),
         ] {
             let pin =
                 json!({"version": 1, "plugins": {"github": {"release": release, "hash": hash}}});
@@ -508,7 +640,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let store = install();
+        let store = install(plugin_files());
         let sources = Arc::new(Scripted::default());
         let engine = QuickJsLoaderEngine::start_with_sources(
             LoaderLimits::default(),
@@ -544,7 +676,7 @@ impl Fixture {
         let (resolved, kinds) = self.resolve(panel)?;
         let params = resolved_params(&resolved, params, settings)?.json;
         Ok(self
-            .execute(&resolved, &kinds, params, cursor, answer)
+            .execute(&resolved, &kinds, params, cursor, None, answer)
             .await)
     }
 
@@ -557,7 +689,7 @@ impl Fixture {
         answer: CliAnswer,
     ) -> Executed {
         let (resolved, kinds) = self.resolve(panel).unwrap();
-        self.execute(&resolved, &kinds, params.to_string(), cursor, answer)
+        self.execute(&resolved, &kinds, params.to_string(), cursor, None, answer)
             .await
     }
 
@@ -567,6 +699,7 @@ impl Fixture {
         kinds: &PanelKinds,
         params: String,
         cursor: Option<&str>,
+        selection: Option<SelectionContext>,
         answer: CliAnswer,
     ) -> Executed {
         let plugin = &resolved.plugin;
@@ -592,7 +725,7 @@ impl Fixture {
                     page,
                     source: plugin.loaders[&panel.loader].to_string(),
                     params,
-                    selection: None,
+                    selection,
                     allowed_cli: Some(plugin.manifest.capabilities.clone()),
                     mcp_access: combined::ports::McpAccess::Denied,
                     events: LoaderEvents::default(),
@@ -624,6 +757,30 @@ impl Fixture {
         )
         .await
         .unwrap()
+    }
+
+    async fn detail(&self, selection: Option<SelectionContext>, answer: CliAnswer) -> Executed {
+        let (resolved, kinds) = self.resolve(DETAIL_PANEL).unwrap();
+        let settings = space_settings(json!({"github.repo": "acme/space-repo"}));
+        let params = resolved_params(&resolved, json!({}), Some(&settings)).unwrap();
+        assert_eq!(params.json, "{}");
+        self.execute(&resolved, &kinds, params.json, None, selection, answer)
+            .await
+    }
+
+    async fn selected_detail(&self, answer: CliAnswer) -> Executed {
+        let result = self
+            .detail(
+                Some(selection(selected_issue(), Some("selected_issue"))),
+                answer,
+            )
+            .await;
+        assert_call(
+            &result,
+            DETAIL_SOURCE,
+            Some(json!({"number":42, "repo":"github.com/other/widgets"})),
+        );
+        result
     }
 }
 
@@ -746,6 +903,246 @@ fn picker_approval_requires_every_read_setting_even_if_it_does_not_affect_the_re
     }
 }
 
+#[tokio::test]
+async fn github_minor_upgrade_preserves_refs_but_changes_pins_and_execution_manifests() {
+    let old = install(frozen_g1());
+    let mut fixture = Fixture::new();
+    let old_install = &old.plugins[0].install;
+    let new_install = &fixture.store.plugins[0].install;
+    assert_eq!(old_install.release.to_string(), "2.0.0");
+    assert_eq!(new_install.release.to_string(), "2.1.0");
+    assert_ne!(old_install.hash, new_install.hash);
+
+    let pin = |install: &PluginInstall| {
+        parse_plugin_lock(
+            json!({"version":1,"plugins":{"github":{"release":install.release.to_string(),"hash":install.hash}}})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap()
+    };
+    let old_pin = pin(old_install);
+    let new_pin = pin(new_install);
+    let overlay = BTreeMap::new();
+    let settings = space_settings(json!({"github.repo":"acme/space-repo"}));
+    let mut old_trust = old.file.as_ref().clone();
+    let mut current = Vec::new();
+    for panel in PANELS {
+        let reference = PluginRef::parse(&format!("github@2/{panel}")).unwrap();
+        let old_resolved = resolve(
+            &reference,
+            SPACE,
+            &old.plugins,
+            &LockInput::Loaded(&old_pin),
+        )
+        .unwrap();
+        let old_kinds = resolve_panel_kinds(
+            &old_resolved,
+            SPACE,
+            &old.plugins,
+            &LockInput::Loaded(&old_pin),
+            &fixture.kinds,
+        )
+        .unwrap();
+        let (resolved, kinds) = fixture.resolve(panel).unwrap();
+        assert_eq!(old_resolved.panel_type, resolved.panel_type);
+        let params = json!({"repo":"acme/panel-repo"});
+        let old_params = resolved_params(&old_resolved, params.clone(), Some(&settings)).unwrap();
+        let new_params = resolved_params(&resolved, params, Some(&settings)).unwrap();
+        let previous =
+            ExecutionManifest::from_resolution(SPACE, &old_resolved, &old_params, &old_kinds);
+        let next = ExecutionManifest::from_resolution(SPACE, &resolved, &new_params, &kinds);
+        assert_ne!(previous.manifest_hash(), next.manifest_hash(), "{panel}");
+        let mut expected = next.clone();
+        expected.plugin_hash.clone_from(&old_install.hash);
+        expected.plugin_release = old_install.release;
+        expected.capabilities.retain(|label| label != DETAIL_SOURCE);
+        assert_eq!(previous, expected, "{panel}");
+        assert_eq!(next.kind.is_none(), panel == "action-runs");
+
+        let approval = creation_approval(
+            &previous,
+            panel,
+            &old_install.hash,
+            Origin::User,
+            NOW,
+            &TrustView {
+                file: &old_trust,
+                overlay: &overlay,
+            },
+        )
+        .unwrap();
+        assert_eq!(approval.hash, previous.manifest_hash());
+        old_trust = old_trust.with_approval(approval);
+        current.push((previous, next));
+
+        assert_eq!(
+            resolve(
+                &reference,
+                SPACE,
+                &fixture.store.plugins,
+                &LockInput::Loaded(&old_pin)
+            )
+            .unwrap_err()
+            .1
+            .code,
+            ProblemCode::LockfileMismatch
+        );
+        let pinned = resolve(
+            &reference,
+            SPACE,
+            &fixture.store.plugins,
+            &LockInput::Loaded(&new_pin),
+        )
+        .unwrap();
+        assert_eq!(pinned.plugin.hash, new_install.hash);
+        assert_eq!(pinned.install.release, new_install.release);
+    }
+
+    let mut trust = old_trust.with_install(new_install.clone()).unwrap();
+    for (previous, next) in current {
+        let view = TrustView {
+            file: &trust,
+            overlay: &overlay,
+        };
+        assert_eq!(view.approval(&previous.manifest_hash()), Some(Origin::User));
+        assert_eq!(
+            view.approval(&next.manifest_hash()),
+            None,
+            "{}",
+            next.panel_type
+        );
+        assert!(creation_approval(
+            &next,
+            &next.panel_type,
+            &old_install.hash,
+            Origin::User,
+            NOW,
+            &view
+        )
+        .is_none());
+        let approval = creation_approval(
+            &next,
+            &next.panel_type,
+            &new_install.hash,
+            Origin::User,
+            NOW,
+            &view,
+        )
+        .unwrap();
+        assert_eq!(approval.hash, next.manifest_hash());
+        trust = trust.with_approval(approval);
+        assert_eq!(
+            (TrustView {
+                file: &trust,
+                overlay: &overlay
+            })
+            .approval(&next.manifest_hash()),
+            Some(Origin::User)
+        );
+    }
+
+    let (detail, kinds) = fixture.resolve(DETAIL_PANEL).unwrap();
+    assert_eq!(detail.panel_type.title, "Issue detail");
+    assert_eq!(detail.panel_type.loader, "issue-detail.js");
+    assert_eq!(
+        detail.panel_type.refresh,
+        RefreshPolicy::Interval { secs: 60 }
+    );
+    assert_eq!(
+        detail.panel_type.kind.as_ref().unwrap().to_string(),
+        "combine@1/issue-detail"
+    );
+    assert!(detail.panel_type.reads.is_none() && detail.panel_type.paging.is_none());
+    assert!(detail.panel_type.produces.is_none() && detail.panel_type.params.properties.is_empty());
+    assert_eq!(
+        kinds.filled.as_ref().unwrap().record_type_name(),
+        DETAIL_TYPE
+    );
+    assert_eq!(
+        kinds.reads,
+        [ManifestRead::Default {
+            key: "selected_issue".to_owned()
+        }]
+    );
+    let params = resolved_params(&detail, json!({}), Some(&settings)).unwrap();
+    assert_eq!(
+        resolved_params(&detail, json!({"repo":"acme/override"}), Some(&settings))
+            .unwrap_err()
+            .code,
+        ProblemCode::InvalidParams
+    );
+    let manifest = ExecutionManifest::from_resolution(SPACE, &detail, &params, &kinds);
+    assert!(manifest.settings.is_empty() && manifest.params.is_empty());
+
+    let mut settings: Value = serde_json::from_str(&readme_settings()).unwrap();
+    let old_cli = parse_host_settings(allowlist(G1_README)).unwrap();
+    settings["approvals"] = json!(old_cli
+        .entries()
+        .iter()
+        .map(|entry| (&entry.label, &entry.definition_hash))
+        .collect::<BTreeMap<_, _>>());
+    let pending = settings.to_string();
+    let cli = parse_host_settings(&pending).unwrap();
+    let entry = cli.entry(DETAIL_SOURCE).unwrap();
+    assert_eq!(cli.state(entry), EntryState::Pending);
+    settings["approvals"][DETAIL_SOURCE] = json!(entry.definition_hash);
+    let approved = parse_host_settings(&settings.to_string()).unwrap();
+    assert_eq!(
+        approved.state(approved.entry(DETAIL_SOURCE).unwrap()),
+        EntryState::Approved
+    );
+    let view = TrustView {
+        file: &trust,
+        overlay: &overlay,
+    };
+    assert_eq!(
+        view.approval(&manifest.manifest_hash()),
+        None,
+        "CLI approval must not grant panel approval"
+    );
+    trust = trust.with_approval(
+        creation_approval(
+            &manifest,
+            DETAIL_PANEL,
+            &new_install.hash,
+            Origin::User,
+            NOW,
+            &view,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        (TrustView {
+            file: &trust,
+            overlay: &overlay
+        })
+        .approval(&manifest.manifest_hash()),
+        Some(Origin::User)
+    );
+
+    // Run the installed loader through the real broker with the CLI source still pending.
+    let runner = Arc::new(FakeSourceRunner::new());
+    let broker = SourceBroker::new(SourceParts {
+        settings: Arc::new(FixedSettings::loaded(&pending)),
+        runner: runner.clone(),
+        mcp_runner: Arc::new(NoMcpRunner),
+        dirs: Arc::new(FsProjectDirs),
+        clock: Arc::new(MonotonicClock::new()),
+        wall: Arc::new(FixedClock),
+    });
+    fixture.engine = QuickJsLoaderEngine::start_with_sources(
+        LoaderLimits::default(),
+        Arc::new(FixedClock),
+        Arc::new(broker),
+    );
+    let refused = fixture
+        .detail(Some(selection(selected_issue(), None)), CliAnswer::denied())
+        .await;
+    assert_failure(&refused, RunErrorCode::NotApproved);
+    assert_eq!(runner.starts(), 0);
+}
+
 fn issue(number: u64) -> Value {
     json!({
         "number": number,
@@ -841,6 +1238,508 @@ fn assert_list_error(result: &Executed, list: List, label: &str, code: &str) -> 
         envelope["errors"].as_array().unwrap().as_slice()
     );
     message.to_owned()
+}
+
+const DETAIL_URL: &str = "https://GitHub.com/Other/Widgets/issues/42";
+const DETAIL_UPDATED: &str = "2024-02-29T10:30:00.123456789+02:00";
+const DETAIL_BODY: &str = "Read the [guide](https://example.org/guide).";
+
+fn selected_issue() -> Value {
+    json!({"backend":"github", "site":"github.com", "scope":"OTHER/Widgets", "id":"42"})
+}
+
+fn selection(value: Value, last: Option<&str>) -> SelectionContext {
+    SelectionContext {
+        state: BTreeMap::from([("selected_issue".to_owned(), value)]),
+        last: last.map(str::to_owned),
+    }
+}
+
+fn gh_detail() -> Value {
+    json!({
+        "number": 42, "title": "The selected issue", "state": "OPEN",
+        "assignees": [{"login":"octocat"}], "labels": [{"name":"bug"}],
+        "updatedAt": DETAIL_UPDATED, "url": DETAIL_URL,
+        "body": DETAIL_BODY, "comments": []
+    })
+}
+
+fn gh_comment(author: &str, created: &str, body: &str) -> Value {
+    json!({"author":{"login":author}, "createdAt":created, "body":body})
+}
+
+fn detail_comment(author: &str, created: &str, body: &str) -> Value {
+    json!({"author":author, "created_at":created, "body_markdown":body})
+}
+
+fn detail_record(result: &Executed) -> &Value {
+    let valid = result.valid();
+    assert_eq!(valid.outcome(), ResultOutcome::Complete);
+    assert!(valid.errors.is_empty() && valid.page.is_none());
+    let [detail] = valid.records.as_slice() else {
+        panic!(
+            "expected one issue detail, got {} records",
+            valid.records.len()
+        );
+    };
+    assert_eq!(result.envelope()["type"], DETAIL_TYPE);
+    detail
+}
+
+#[tokio::test]
+async fn github_issue_detail_for_another_repository() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    data["comments"] = json!([gh_comment("octocat", DETAIL_UPDATED, DETAIL_BODY)]);
+    for (native, state) in [("OPEN", "Open"), ("CLOSED", "Closed"), ("cLoSeD", "Closed")] {
+        data["state"] = json!(native);
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        assert_eq!(
+            detail_record(&result),
+            &json!({
+                "issue": {
+                    "ref": {"backend":"github", "site":"github.com", "scope":"other/widgets", "id":"42"},
+                    "title": "The selected issue", "state": state, "native_state": native,
+                    "url": DETAIL_URL, "assignees": ["octocat"], "labels": ["bug"], "updated_at": DETAIL_UPDATED
+                },
+                "body_markdown": DETAIL_BODY,
+                "comments": [detail_comment("octocat", DETAIL_UPDATED, DETAIL_BODY)]
+            })
+        );
+        assert!(result.envelope().get("as_of").is_none());
+        assert_eq!(result.valid().as_of, format_rfc3339_ms(NOW - 1_000));
+    }
+}
+
+#[tokio::test]
+async fn github_issue_detail_distinguishes_absent_empty_restored_and_incompatible_selection() {
+    let fixture = Fixture::new();
+    let mut snapshots = vec![None, Some(SelectionContext::default())];
+    for (key, value) in [
+        ("backend", "jira"),
+        ("site", "github.example.org"),
+        ("scope", "github.com/other/widgets"),
+        ("scope", "other/.."),
+        ("id", "042"),
+        ("id", "+42"),
+        ("id", "0"),
+        ("id", "2147483648"),
+    ] {
+        let mut invalid = selected_issue();
+        invalid[key] = json!(value);
+        snapshots.push(Some(selection(invalid, Some("selected_issue"))));
+    }
+    for snapshot in snapshots {
+        let result = fixture.detail(snapshot.clone(), CliAnswer::denied()).await;
+        assert!(result.calls.is_empty(), "{snapshot:?}: {:?}", result.calls);
+        assert_eq!(
+            result.envelope(),
+            json!({"type": DETAIL_TYPE, "records":[]}),
+            "{snapshot:?}"
+        );
+        assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+        assert!(result.valid().records.is_empty() && result.valid().errors.is_empty());
+    }
+    let restored = fixture
+        .detail(
+            Some(selection(selected_issue(), None)),
+            gh_json(DETAIL_SOURCE, &gh_detail()),
+        )
+        .await;
+    assert_call(
+        &restored,
+        DETAIL_SOURCE,
+        Some(json!({"number":42,"repo":"github.com/other/widgets"})),
+    );
+    assert_eq!(detail_record(&restored)["issue"]["ref"]["id"], "42");
+
+    let mut upper = selected_issue();
+    upper["backend"] = json!("GitHub");
+    upper["site"] = json!("GITHUB.COM");
+    let mixed = fixture
+        .detail(
+            Some(selection(upper, Some("selected_issue"))),
+            gh_json(DETAIL_SOURCE, &gh_detail()),
+        )
+        .await;
+    assert_eq!(mixed.calls, restored.calls);
+    assert_eq!(detail_record(&mixed), detail_record(&restored));
+}
+
+#[tokio::test]
+async fn github_issue_detail_maps_complete_comments_in_order() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let earlier = "2024-02-28T07:01:00Z";
+    let later = "2024-02-29T18:00:00.1234Z";
+    data["comments"] = json!([
+        gh_comment("octocat", later, DETAIL_BODY),
+        gh_comment("", earlier, "**A deleted account**"),
+        gh_comment("hubot", later, "")
+    ]);
+    data["comments"][0]["isMinimized"] = json!(false);
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let detail = detail_record(&result);
+    assert_eq!(
+        detail["comments"],
+        json!([
+            detail_comment("octocat", later, DETAIL_BODY),
+            detail_comment("Unknown author", earlier, "**A deleted account**"),
+            detail_comment("hubot", later, "")
+        ])
+    );
+    assert!(detail.get("comments_total").is_none());
+}
+
+#[tokio::test]
+async fn github_issue_detail_with_empty_optional_arrays() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    data["body"] = json!("");
+    for empty in [Value::Null, json!([])] {
+        for key in ["assignees", "labels", "comments"] {
+            data[key] = empty.clone();
+        }
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        let detail = detail_record(&result);
+        assert_eq!(detail["issue"]["assignees"], json!([]));
+        assert_eq!(detail["issue"]["labels"], json!([]));
+        assert_eq!(detail["body_markdown"], "");
+        assert_eq!(detail["comments"], json!([]));
+        assert!(detail.get("comments_total").is_none());
+    }
+    data.as_object_mut().unwrap().remove("comments");
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    assert_invalid_detail(&result);
+}
+
+fn assert_invalid_detail(result: &Executed) {
+    assert_detail_error(
+        result,
+        "source_failed",
+        "gh returned invalid issue detail data",
+    );
+}
+
+fn assert_detail_error(result: &Executed, code: &str, message: &str) {
+    let errors = json!([{"source":DETAIL_SOURCE, "code":code, "message":message}]);
+    assert_eq!(
+        result.envelope(),
+        json!({"type":DETAIL_TYPE, "records":[], "errors":errors})
+    );
+    let valid = result.valid();
+    assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
+    assert!(valid.records.is_empty());
+    assert_eq!(&valid.errors, errors.as_array().unwrap());
+}
+
+#[tokio::test]
+async fn github_issue_detail_omits_individually_oversized_comments() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let long_author = "🧪".repeat(1025);
+    let long_body = "\"".repeat(8193);
+    data["comments"] = json!([
+        gh_comment("first", DETAIL_UPDATED, DETAIL_BODY),
+        gh_comment(&long_author, DETAIL_UPDATED, "Body from oversized author"),
+        gh_comment("third", DETAIL_UPDATED, &long_body),
+        gh_comment("last", DETAIL_UPDATED, "Kept whole")
+    ]);
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let detail = detail_record(&result);
+    assert_eq!(detail["comments_total"], 4);
+    assert_eq!(
+        detail["comments"],
+        json!([
+            detail_comment("first", DETAIL_UPDATED, DETAIL_BODY),
+            detail_comment("last", DETAIL_UPDATED, "Kept whole")
+        ])
+    );
+}
+
+#[tokio::test]
+async fn github_issue_detail_omits_comments_at_the_count_cap() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let bodies = (1..=101)
+        .map(|i| format!("Comment {i}"))
+        .collect::<Vec<_>>();
+    data["comments"] = json!(bodies
+        .iter()
+        .map(|body| gh_comment("octocat", DETAIL_UPDATED, body))
+        .collect::<Vec<_>>());
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let detail = detail_record(&result);
+    assert_eq!(detail["comments_total"], 101);
+    assert_eq!(
+        detail["comments"],
+        json!(bodies[..100]
+            .iter()
+            .map(|body| detail_comment("octocat", DETAIL_UPDATED, body))
+            .collect::<Vec<_>>())
+    );
+}
+
+#[tokio::test]
+async fn github_issue_detail_omits_comments_at_the_compact_cap() {
+    const CAP: usize = 262144;
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let escaped = "🧪é\"\\\u{0001}";
+    let body = escaped.repeat(4090);
+    data["body"] = json!(body);
+    let empty = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let mut expected = detail_record(&empty).clone();
+    assert_eq!(expected["body_markdown"], body);
+
+    let mut bodies = (1..=12)
+        .map(|i| format!("Comment {i}: {}", escaped.repeat(938)))
+        .collect::<Vec<_>>();
+    expected["comments"] = json!(bodies
+        .iter()
+        .map(|body| detail_comment("octocat", DETAIL_UPDATED, body))
+        .collect::<Vec<_>>());
+
+    // Make the next intact comment fit exactly with no total, but overflow with the total.
+    let mut with_next = expected.clone();
+    with_next["comments"]
+        .as_array_mut()
+        .unwrap()
+        .push(detail_comment("octocat", DETAIL_UPDATED, ""));
+    let left = CAP - with_next.to_string().len();
+    assert!((1..=16384).contains(&left));
+    let next = "x".repeat(left);
+    with_next["comments"][12]["body_markdown"] = json!(next);
+    assert_eq!(with_next.to_string().len(), CAP);
+    bodies.extend([
+        next,
+        "Small, but after the first comment that cannot fit".to_owned(),
+    ]);
+    data["comments"] = json!(bodies
+        .iter()
+        .map(|body| gh_comment("octocat", DETAIL_UPDATED, body))
+        .collect::<Vec<_>>());
+    expected["comments_total"] = json!(bodies.len());
+    with_next["comments_total"] = expected["comments_total"].clone();
+    assert!(with_next.to_string().len() > CAP);
+
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let detail = detail_record(&result);
+    assert!(detail.to_string().len() <= CAP);
+    assert_eq!(detail, &expected);
+}
+
+#[tokio::test]
+async fn github_issue_detail_rejects_a_malformed_comment_after_the_cap() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let mut comments = vec![gh_comment("octocat", DETAIL_UPDATED, DETAIL_BODY); 100];
+    let mut malformed = gh_comment("octocat", DETAIL_UPDATED, DETAIL_BODY);
+    malformed["body"] = json!(false);
+    comments.push(malformed);
+    data["comments"] = json!(comments);
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    assert_invalid_detail(&result);
+}
+
+#[tokio::test]
+async fn github_issue_detail_clips_issue_text_and_budgets_embedded_tags() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let escaped = "🧪é\"\\\u{0001}";
+    let mixed = format!("{escaped}\n");
+    let text = mixed.repeat(3000);
+    let tag = escaped.repeat(257);
+    let wide = "w".repeat(4096);
+    let label = "l".repeat(3000);
+    data["title"] = json!(text);
+    data["body"] = json!(text);
+    data["assignees"] = json!([{"login":tag}, {"login":wide}, {"login":"would fit"}]);
+    data["labels"] = json!([{"name":label}, {"name":wide}, {"name":"would fit"}]);
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let detail = detail_record(&result);
+    let issue = &detail["issue"];
+    let title = format!("{}🧪é", mixed.repeat(23));
+    let body = format!("{}{escaped}", mixed.repeat(2978));
+    let kept_tag = escaped.repeat(256);
+    assert_eq!(issue["title"], title);
+    assert_eq!(detail["body_markdown"], body);
+    assert_eq!(issue["assignees"], json!([kept_tag]));
+    assert_eq!(issue["labels"], json!([label]));
+    for (raw, prefix, limit) in [
+        (&text, &title, 512),
+        (&text, &body, 65536),
+        (&tag, &kept_tag, 4096),
+    ] {
+        let next = raw.strip_prefix(prefix).unwrap().chars().next().unwrap();
+        assert!(encoded_content_bytes(prefix) <= limit);
+        assert!(encoded_content_bytes(&format!("{prefix}{next}")) > limit);
+    }
+    assert_eq!(
+        issue["ref"],
+        json!({"backend":"github","site":"github.com","scope":"other/widgets","id":"42"})
+    );
+    assert_eq!(issue["state"], "Open");
+    assert_eq!(issue["native_state"], "OPEN");
+    assert_eq!(issue["url"], DETAIL_URL);
+    assert_eq!(issue["updated_at"], DETAIL_UPDATED);
+    assert!(issue.to_string().len() <= RECORD_MAX_BYTES);
+    for key in ["assignees", "labels"] {
+        let mut over = issue.clone();
+        let tags = over[key].as_array_mut().unwrap();
+        tags.push(json!(wide));
+        assert!(over.to_string().len() > RECORD_MAX_BYTES);
+        over[key][1] = json!("would fit");
+        assert!(over.to_string().len() <= RECORD_MAX_BYTES);
+    }
+
+    let mut data = gh_detail();
+    let tags = (1..=65).map(|i| format!("tag-{i}")).collect::<Vec<_>>();
+    data["assignees"] = json!(tags
+        .iter()
+        .map(|tag| json!({"login":tag}))
+        .collect::<Vec<_>>());
+    data["labels"] = json!(tags
+        .iter()
+        .map(|tag| json!({"name":tag}))
+        .collect::<Vec<_>>());
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let issue = &detail_record(&result)["issue"];
+    assert_eq!(issue["assignees"], json!(tags[..64]));
+    assert_eq!(issue["labels"], json!(tags[..64]));
+    assert!(issue.to_string().len() < RECORD_MAX_BYTES);
+}
+
+#[tokio::test]
+async fn github_issue_detail_reports_source_refusal_or_bad_payload() {
+    let fixture = Fixture::new();
+    let denied = fixture.selected_detail(CliAnswer::denied()).await;
+    assert_failure(&denied, RunErrorCode::NotApproved);
+    assert!(matches!(denied.run.output, LoaderOutput::Failed(_)));
+
+    for (error, detail, code, message) in [
+        (
+            CliErrorCode::SourceTimeout,
+            "the command timed out",
+            "source_timeout",
+            "gh didn't answer in time",
+        ),
+        (
+            CliErrorCode::RateLimited,
+            "the source is backing off",
+            "rate_limited",
+            "gh is waiting out its backoff",
+        ),
+        (
+            CliErrorCode::SourceFailed,
+            "the command exited with status 4",
+            "auth_required",
+            "gh isn't signed in to GitHub on this host: run gh auth login",
+        ),
+        (
+            CliErrorCode::SourceFailed,
+            "not found: private/issue",
+            "source_failed",
+            "gh couldn't fetch issue detail",
+        ),
+        (
+            CliErrorCode::SourceFailed,
+            "the output isn't valid JSON",
+            "source_failed",
+            "gh couldn't fetch issue detail",
+        ),
+        (
+            CliErrorCode::BadArgs,
+            "slot repo refused some payload",
+            "source_failed",
+            "gh couldn't fetch issue detail",
+        ),
+    ] {
+        let answer = CliAnswer::refused(DETAIL_SOURCE, error, detail.to_owned());
+        let result = fixture.selected_detail(answer).await;
+        assert_detail_error(&result, code, message);
+    }
+
+    for url in [
+        "https://github.com/Other/Widgets/pull/42",
+        "https://github.example.org/Other/Widgets/issues/42",
+        "https://github.com/Acme/Space-Repo/issues/42",
+        "https://github.com/Other/Widgets/issues/43",
+        "https://github.com/Other/Widgets/issues/042",
+        "https://github.com@elsewhere.test/Other/Widgets/issues/42",
+        "https://octocat@github.com/Other/Widgets/issues/42",
+        "https://github.com:443/Other/Widgets/issues/42",
+        "http://github.com/Other/Widgets/issues/42",
+        "https://github.com/Other/%57idgets/issues/42",
+        "https://github.com/Other/Widgets/issues/42?foo=1",
+        "https://github.com/Other/Widgets/issues/42#foo",
+        "https://github.com/Other/Widgets/issues/42/",
+        "https://github.com/Other/Widgets/issues/42\n",
+    ] {
+        let mut data = gh_detail();
+        data["url"] = json!(url);
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        assert_invalid_detail(&result);
+    }
+    for (key, value) in [
+        ("number", json!(43)),
+        ("number", json!("42")),
+        ("number", json!(42.5)),
+        ("title", json!(false)),
+        ("state", json!("MERGED")),
+        ("assignees", json!([{"login":""}])),
+        ("labels", json!([{"name":12}])),
+        ("updatedAt", json!("2026-02-29T12:30:00Z")),
+        ("updatedAt", json!("0001-01-01T00:00:00Z")),
+        ("updatedAt", json!("2016-12-31T23:59:60Z")),
+        ("updatedAt", json!("2024-02-29T10:30:00.1234567890Z")),
+        ("updatedAt", json!("2024-02-29T10:30:00+24:00")),
+        ("body", Value::Null),
+        ("comments", json!({"nodes":[]})),
+        (
+            "comments",
+            json!([{"author":"octocat","createdAt":DETAIL_UPDATED,"body":"invalid author"}]),
+        ),
+        (
+            "comments",
+            json!([{"author":{"login":null},"createdAt":DETAIL_UPDATED,"body":"invalid login"}]),
+        ),
+        (
+            "comments",
+            json!([gh_comment(
+                "octocat",
+                "2024-02-30T10:30:00Z",
+                "invalid date"
+            )]),
+        ),
+    ] {
+        let mut data = gh_detail();
+        data[key] = value;
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        assert_invalid_detail(&result);
+    }
+    for key in gh_detail().as_object().unwrap().keys() {
+        let mut data = gh_detail();
+        data.as_object_mut().unwrap().remove(key);
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        assert_invalid_detail(&result);
+    }
+    for data in [Value::Null, json!([gh_detail()])] {
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        assert_invalid_detail(&result);
+    }
+
+    // The surrogate lies past the title's retained prefix, but must still be refused.
+    let mut data = gh_detail();
+    data["title"] = json!(format!("{}SURROGATE", "x".repeat(512)));
+    let answer = CliAnswer::value(
+        DETAIL_SOURCE,
+        CliValue::Json(data.to_string().replace("SURROGATE", r"\ud800").into()),
+        NOW - 1000,
+        TraceOutcome::Ok,
+    );
+    let result = fixture.selected_detail(answer).await;
+    assert_invalid_detail(&result);
 }
 
 #[tokio::test]
@@ -2228,15 +3127,14 @@ const HISTORICAL_ENTRIES: [(&str, Option<&str>, &str); 14] = [
 
 #[test]
 fn cli_approvals_keep_replace_or_add_by_label_on_both_upgrades() {
-    let text = readme_settings();
-    let fresh = parse_host_settings(&text).unwrap();
+    let text = allowlist(G1_README);
+    let fresh = parse_host_settings(text).unwrap();
     assert_eq!(fresh.entries().len(), 14);
     for entry in fresh.entries() {
         assert_eq!(fresh.state(entry), EntryState::Pending);
     }
 
-    let readme = file_text("README.md");
-    let (_, upgrade) = readme.split_once("## Upgrading to 2.0.0").unwrap();
+    let (_, upgrade) = G1_README.split_once("## Upgrading to 2.0.0").unwrap();
     let (matrix, history) = upgrade.split_once("### Historical: 1.0.0 → 1.1.0").unwrap();
     let actions: BTreeMap<_, _> = matrix
         .lines()
@@ -2276,7 +3174,7 @@ fn cli_approvals_keep_replace_or_add_by_label_on_both_upgrades() {
 
     for (from_1_0, approvals) in [(true, old_10), (false, old_11)] {
         // Host settings after merging by label: the 2.0.0 definitions and the old approvals.
-        let mut merged: Value = serde_json::from_str(&text).unwrap();
+        let mut merged: Value = serde_json::from_str(text).unwrap();
         merged["approvals"] = json!(approvals);
         let settings = parse_host_settings(&merged.to_string()).unwrap();
         let mut counts = [0; 3];

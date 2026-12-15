@@ -1108,6 +1108,69 @@ fn a_page_run_leaves_the_interval_due_on_schedule() {
     assert_eq!(again.page, Some(PageContext { cursor: None }));
 }
 
+#[test]
+fn due_automatic_view_interval_leaves_live_page_and_deadline_unchanged() {
+    let mut rig = Rig::paged("ticking");
+    let space = rig.space.clone();
+    let panel = "ticking";
+    let audience = Audience::Shared;
+    let base = rig.sched.announcements(&space)[panel]
+        .result
+        .clone()
+        .unwrap();
+    let revision = rig.panels.get(&space, panel).unwrap().0.revision;
+    let offer = (revision, base.target_generation.unwrap(), base.result_id);
+    let due = rig.sched.next_deadline().unwrap();
+    let one = rig.page(panel, "c1");
+    rig.finish_with(&one, &page_text(&["3"], Some("c2"), false));
+    let kept = rig.kept(panel, audience);
+    let two = rig.page(panel, "c2");
+    rig.page_ended();
+    rig.sched.take_wire_changes();
+    rig.now = due.0 + 1;
+    assert_eq!(
+        rig.sched.refresh_from_view(
+            &space,
+            panel,
+            ConnectionId(1),
+            (base.result_id, None, Provenance::Automatic),
+            Some(offer),
+            rig.at(),
+        ),
+        Ok(None)
+    );
+    assert!(rig.sched.drain_effects().is_empty());
+    assert!(!rig.page_ended());
+    assert!(rig.sched.take_wire_changes().is_empty());
+    assert_eq!(
+        rig.page_run(panel, audience, two.generation),
+        PageRunState::Pending
+    );
+    assert_eq!(rig.sched.page_offer(&space, panel, audience), Some("c2"));
+    assert_eq!(rig.kept(panel, audience), kept);
+    assert_eq!(
+        rig.sched.announcements(&space)[panel]
+            .result
+            .as_ref()
+            .unwrap()
+            .target_generation,
+        base.target_generation
+    );
+
+    // Finishing pumps the scheduler, so hold the automatic timer until we can read it again.
+    rig.sched.set_active(&Default::default());
+    rig.finish_with(&two, &page_text(&["4"], None, false));
+    assert!(matches!(
+        rig.page_run(panel, audience, two.generation),
+        PageRunState::Published(_)
+    ));
+    assert_eq!(rig.cursors(panel), ["c1", "c2"]);
+    rig.sched.set_active(&[space].into());
+    assert_eq!(rig.sched.next_deadline(), Some(due));
+    rig.tick(rig.now);
+    assert_eq!(rig.take(panel).page, Some(PageContext { cursor: None }));
+}
+
 impl Rig {
     fn page_run(&self, panel: &str, audience: Audience, generation: u64) -> PageRunState {
         self.sched

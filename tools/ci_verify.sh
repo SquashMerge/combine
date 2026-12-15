@@ -1,7 +1,8 @@
 #!/bin/sh
 # The feature factory's repository `verify` (.factory.json): runs ./tools/verify on this machine
-# for the commit checked out here, in a fresh checkout of its own. It mirrors what CI's macOS job
-# would run; hosted macOS runners aren't available, so that job runs only when dispatched by hand.
+# for the commit checked out here, in a fresh checkout of its own. It mirrors CI's macOS `verify`
+# job, which runs on the repository's self-hosted runner for pull requests and pushes to main; the
+# factory verifies its integrated top before anything is pushed.
 #
 #   sh tools/ci_verify.sh
 #
@@ -46,6 +47,8 @@
 #                                directory each, removed after the run; an absolute path
 #                                (default: $HOME/projects/squashmerge/combine-targets/factory-verify)
 #   RUSTC_WRAPPER                passed on; set to sccache when unset and sccache is on PATH
+#   MIMIR_HEAVY_LABEL            the lease's display label, passed on; set to
+#                                `combine factory-verify <first 12 of sha>` when unset
 #
 # Nothing here uses the network, gh or a push.
 set -u
@@ -269,6 +272,9 @@ fi
 # A fresh checkout starts trellis cold, so tools/verify retries its typed cold-start answers.
 COMBINE_VERIFY_COLD_TRELLIS=1
 export COMBINE_VERIFY_COLD_TRELLIS
+# Names this run in the lease's queue and holder views; display only.
+MIMIR_HEAVY_LABEL=${MIMIR_HEAVY_LABEL:-combine factory-verify $short}
+export MIMIR_HEAVY_LABEL
 
 say "verifying $sha in $checkout; log: $log"
 (cd "$checkout" && exec ./tools/verify) >>"$log" 2>&1 </dev/null &

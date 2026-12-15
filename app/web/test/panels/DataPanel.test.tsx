@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { DataPanel, type DataPanelProps, type DrawRecords, type ViewSelectionChange } from '../../src/panels/DataPanel';
+import { createPageAttempts } from '../../src/panels/laterPages';
 import type { SelectionIntakeResult } from '../../src/panels/viewActionDispatcher';
 import * as viewClock from '../../src/panels/viewClock';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
@@ -18,7 +21,7 @@ import type {
   PluginPanel,
   ResultAnnouncement,
 } from '../../src/model/panels';
-import { parseDescriptor, parseResult } from '../../src/model/records';
+import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import type { RenderOutcome } from '../../src/model/render';
 import * as lazy from '../../src/renderers/lazy';
 
@@ -465,6 +468,80 @@ describe('DataPanel', () => {
       expect(open.urls).toEqual([url, url, url, url, url, url]);
     });
 
+    it('opens the shipped issue detail links and replaces the draw with a fresh empty result', async () => {
+      const kind = JSON.parse(readFileSync(
+        resolve(import.meta.dirname, '../../../../crates/combined/src/core/kinds/issue-detail.json'), 'utf8',
+      )) as JsonObject;
+      const recordType = 'combine/issue_detail@1';
+      const issueUrl = 'https://github.com/acme/widgets/issues/42';
+      const bodyUrl = 'https://docs.example.test/widgets/setup';
+      const commentUrl = 'https://docs.example.test/widgets/workaround';
+      const title = 'Widget setup fails';
+      const at = new Date(NOW - 5_000).toISOString();
+      const records = [{
+        issue: {
+          ref: { backend: 'github', site: 'github.com', scope: 'acme/widgets', id: '42' },
+          title,
+          state: 'Open',
+          native_state: 'OPEN',
+          url: issueUrl,
+          assignees: [],
+          labels: [],
+          updated_at: at,
+        },
+        body_markdown: `[Setup guide](${bodyUrl})`,
+        comments: [{ author: 'octocat', created_at: at, body_markdown: `[Workaround](${commentUrl})` }],
+        comments_total: 3,
+      }];
+      const entry = (resultId: string, generation: DecimalU64, count: number) => pluginEntry(resultId, {
+        plugin: {
+          reference: 'github@2/issue-detail',
+          kind: { id: 'combine/issue-detail', hash: KIND_HASH },
+          selectionEmpty: false,
+        },
+        announce: {
+          recordType, generation, targetGeneration: generation, records: count, freshPublication: true,
+        },
+      });
+      const content = (resultId: string, rows: typeof records): PanelResultContent => ({
+        ...resultContent(resultId, rows.length, [], recordType),
+        kindHash: KIND_HASH,
+        result: parseResult({ type: recordType, records: rows, errors: [], as_of: at })!,
+      });
+      const open = new MemoryOpenUrlPort();
+      const { port, rerender, section } = mount(entry('5', '1' as DecimalU64, 1), { openUrlPort: open });
+      await act(async () => port.resultSends[0]?.resolve(content('5', records)));
+      expect(port.kindSends[0]).toMatchObject({ hostId: HOST, hash: KIND_HASH });
+      await act(async () => port.kindSends[0]?.resolve(kind));
+
+      const primary = await screen.findByRole('link', { name: issueUrl });
+      const body = screen.getByRole('link', { name: 'Setup guide' });
+      const comment = screen.getByRole('link', { name: 'Workaround' });
+      expect(screen.getByText(title)).toBeTruthy();
+      expect(screen.getByText('Comment coverage')).toBeTruthy();
+      expect(screen.getByText('3').matches('.combine-view__badge.combine-view__warning')).toBe(true);
+      expect(body.getAttribute('data-combine-open-url')).toBe(bodyUrl);
+      expect(comment.getAttribute('data-combine-open-url')).toBe(commentUrl);
+      for (const link of [primary, body, comment]) fireEvent.click(link);
+      expect(open.urls).toEqual([issueUrl, bodyUrl, commentUrl]);
+
+      rerender(entry('6', '2' as DecimalU64, 0));
+      await waitFor(() => expect(port.resultSends[1]).toMatchObject({ hostId: HOST, space: '/work', panel: 'p', resultId: '6' }));
+      expect(screen.getByRole('link', { name: issueUrl })).toBe(primary);
+      expect(screen.queryByText('No issue selected.')).toBeNull();
+      await act(async () => port.resultSends[1]?.resolve(content('6', [])));
+
+      const empty = await screen.findByText('No issue selected.');
+      const draw = screen.getByTestId('kind-result-view');
+      expect(draw.contains(empty)).toBe(true);
+      expect(draw.dataset.viewPhase).toBe('drawn');
+      expect(empty.closest('[hidden], [inert]')).toBeNull();
+      expect(state(section())).toBe('current');
+      expect(screen.queryByText(title)).toBeNull();
+      expect(screen.queryByText('Comment coverage')).toBeNull();
+      expect(screen.queryAllByRole('link', { hidden: true })).toEqual([]);
+    });
+
     it('forwards exact gestures and shown data while only the validating owner publishes selection', async () => {
       const entry = pluginEntry('5', fill);
       const port = new MemoryPanelPort();
@@ -485,7 +562,9 @@ describe('DataPanel', () => {
       const validate = vi.fn<(request: ViewSelectionChange) => SelectionIntakeResult>();
       for (const [, outcome] of outcomes) validate.mockReturnValueOnce(outcome);
       const onViewStateChange = vi.fn();
-      const onViewRefreshRequest = vi.fn();
+      const watch = createPageAttempts(() => true, () => false,
+        () => entry.kind === 'listed' ? entry.summary.plugin?.announcement ?? null : null);
+      const refresh = { hostId: HOST, space: '/work', panel: 'p', nativeSession: port.nativeSession, resultId: '5', provenance: 'gesture' };
       const onTableView = vi.fn();
       const writeText = vi.fn().mockResolvedValue(undefined);
       vi.stubGlobal('navigator', { clipboard: { writeText } });
@@ -495,7 +574,7 @@ describe('DataPanel', () => {
         return (
           <DataPanel hostId={HOST} space="/work" panelId="p" session={1} entry={entry} connected focused port={port}
             now={() => NOW} openUrlPort={{ openUrl }} onTableView={onTableView}
-            onViewStateChange={onViewStateChange} onViewRefreshRequest={onViewRefreshRequest}
+            nativeSession={port.nativeSession} pageAttempts={watch} onViewStateChange={onViewStateChange}
             viewSelection={{
               scope, held,
               requestSelection(request) {
@@ -536,7 +615,7 @@ describe('DataPanel', () => {
       const [first, second] = screen.getAllByRole('listitem') as [HTMLElement, HTMLElement];
       expect(screen.getByTestId('kind-result-view').dataset.viewPhase).toBe('drawn');
       expect(validate).not.toHaveBeenCalled();
-      expect(onViewRefreshRequest).not.toHaveBeenCalled();
+      expect(port.refreshRequests).toEqual([]);
       expect(first.getAttribute('aria-current')).toBeNull();
       expect(second.getAttribute('aria-current')).toBeNull();
 
@@ -545,7 +624,7 @@ describe('DataPanel', () => {
       expect(openUrl).toHaveBeenCalledExactlyOnceWith(literalUrl);
       expect(writeText).toHaveBeenCalledExactlyOnceWith(literalCopy);
       expect(onViewStateChange).toHaveBeenCalledExactlyOnceWith({ trigger: { kind: 'click' }, key: 'table', value: 'First' });
-      expect(onViewRefreshRequest).toHaveBeenCalledExactlyOnceWith({ ...identity, trigger: { kind: 'click' } });
+      expect(port.refreshRequests).toMatchObject([refresh]);
       expect(document.activeElement).toBe(first);
       expect(second.getAttribute('aria-current')).toBe('true');
 
@@ -558,7 +637,7 @@ describe('DataPanel', () => {
         expect(gestureOrder, scenario).toBe(1);
       }
       expect(writeText).toHaveBeenLastCalledWith('');
-      expect(onViewRefreshRequest).toHaveBeenLastCalledWith({ ...identity, trigger: { kind: 'key', key: 'Enter' } });
+      expect(port.refreshRequests.at(-1)).toMatchObject(refresh);
       expect(onViewStateChange).toHaveBeenLastCalledWith({
         trigger: { kind: 'key', key: 'Enter' }, key: 'table', value: 'Second',
       });
@@ -572,7 +651,7 @@ describe('DataPanel', () => {
       ]);
       expect(gestureOrder).toBe(3);
       expect(onViewStateChange).toHaveBeenCalledTimes(5);
-      expect(onViewRefreshRequest).toHaveBeenCalledTimes(5);
+      expect(port.refreshRequests).toMatchObject(Array.from({ length: 5 }, () => refresh));
       expect(onTableView).not.toHaveBeenCalled();
       expect(port.resultSends).toHaveLength(1);
       expect(port.kindSends).toHaveLength(1);
@@ -721,10 +800,11 @@ describe('DataPanel', () => {
 
       vi.useFakeTimers();
       vi.setSystemTime(58_500);
-      const onViewRefreshRequest = vi.fn();
       const onViewStateChange = vi.fn();
-      const mounted = mount(pluginEntry('5', fill), { onViewRefreshRequest, onViewStateChange });
-      const { port } = mounted;
+      const port = new MemoryPanelPort();
+      const mounted = mount(pluginEntry('5', fill), {
+        port, nativeSession: port.nativeSession, pageAttempts: createPageAttempts(() => true, () => false), onViewStateChange,
+      });
       await act(async () => port.resultSends[0]?.resolve({
         ...resultContent('5', 1, [], 'jira/customer@1'), kindHash: KIND_HASH, result: parseResult([{ at: 0 }])!,
       }));
@@ -759,7 +839,7 @@ describe('DataPanel', () => {
       await advance(60_000);
       expect(samples).toEqual([60_500]);
       expect(markdown).toHaveBeenCalledTimes(2);
-      expect(onViewRefreshRequest).not.toHaveBeenCalled();
+      expect(port.refreshRequests).toEqual([]);
       expect(onViewStateChange).not.toHaveBeenCalled();
     });
 

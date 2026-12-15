@@ -150,6 +150,62 @@ fn a_matching_event_and_refresh_panel_reproject() {
 }
 
 #[test]
+fn a_direct_automatic_refresh_neither_matches_an_event_nor_counts_a_drop() {
+    use combine_protocol::{
+        ClientMessage, DaemonMessage, PanelRefreshProvenance, PanelRefreshRequested,
+        PanelRefreshRequestedOutcome, RequestId, RequestPanelRefresh,
+    };
+
+    let mut world = World::start();
+    world.watch();
+    let id = world.events_panel(json!({"topics": "agent/build"}));
+    let published = world.entry_until(&id, |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.announcement.is_some())
+    });
+    let result_id = published.plugin.unwrap().announcement.unwrap().result_id;
+    let before = world.status_until(&id, |body| body["run"]["last"].is_object());
+    let request = RequestId(501);
+    world
+        .client
+        .send(&ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+            request,
+            space: world.space.0.clone(),
+            panel: id.clone(),
+            result_id,
+            target_generation: None,
+            provenance: PanelRefreshProvenance::Automatic,
+        }));
+    assert_eq!(
+        world.next(&world.client, WAIT, |message| match message {
+            DaemonMessage::PanelRefreshRequested(answer) if answer.request == request =>
+                Some(answer.clone()),
+            _ => None,
+        }),
+        Some(PanelRefreshRequested {
+            request,
+            space: world.space.0.clone(),
+            panel: id.clone(),
+            outcome: PanelRefreshRequestedOutcome::Ignored,
+        })
+    );
+    let after = world.status_until(&id, |body| body["run"]["last"].is_object());
+    assert_eq!(
+        after["run"], before["run"],
+        "the projection and its drop count did not change"
+    );
+    world.emit("agent/build", json!({"n": 1}));
+    assert_eq!(
+        world.lines(&id, 1).len(),
+        1,
+        "the next matching event still runs"
+    );
+    assert_eq!(world.engine.runs(), 0);
+}
+
+#[test]
 fn create_panel_refuses_bad_topics_or_keep_with_invalid_field_params() {
     let mut world = World::start();
     world.watch();
