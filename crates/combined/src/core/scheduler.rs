@@ -447,6 +447,9 @@ pub struct LastGood {
     pub result_id: u64,
     pub generation: u64,
     pub manifest_hash: String,
+    /// The producing input of a shared first page. Other loader results are keyed by input in
+    /// their cache, and projections have no loader input.
+    pub effective_input: Option<Arc<str>>,
     pub finished_unix_ms: u64,
     pub finished_at: Millis,
     pub as_of_unix_ms: u64,
@@ -474,6 +477,7 @@ pub struct ResultKind {
 impl LastGood {
     fn retained_bytes(&self) -> usize {
         self.bytes
+            + self.effective_input.as_ref().map_or(0, |input| input.len())
             + self
                 .kind
                 .as_ref()
@@ -1217,6 +1221,7 @@ struct SpaceSched {
 struct Ran {
     generation: u64,
     manifest_hash: String,
+    effective_input: Option<Arc<str>>,
     descriptor: Arc<RunDescriptor>,
     kind: Option<Arc<Kind>>,
     event: Option<EventCursor>,
@@ -1252,6 +1257,11 @@ impl RunSlot {
         Ran {
             generation: self.generation,
             manifest_hash: self.manifest_hash.clone(),
+            effective_input: if self.key.audience == Audience::Shared && self.page.is_none() {
+                self.effective_input.clone()
+            } else {
+                None
+            },
             descriptor: Arc::clone(&self.descriptor),
             kind: self.kind.clone(),
             event: self.trigger.as_ref().map(|trigger| trigger.cursor),
@@ -2903,6 +2913,139 @@ impl Scheduler {
         )
     }
 
+    /// Requests a first page from a shown `(result_id, target_generation, provenance)`.
+    /// `offer` is that connection's current first-page `(revision, generation, result_id)`.
+    /// The caller checks the watch and store; the scheduler checks the evaluated input and
+    /// current draw. `Ok(None)` ignores stale draws and policy suppressions without pumping.
+    pub fn refresh_from_view(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        connection: ConnectionId,
+        draw: (u64, Option<u64>, Provenance),
+        offer: Option<(u64, u64, u64)>,
+        now: Millis,
+    ) -> Result<Option<Refreshed>, SelectionRefreshRefusal> {
+        use SelectionRefreshRefusal::{Evaluation, Exhausted, Input};
+
+        let (result_id, target_generation, provenance) = draw;
+        let key = (space.clone(), panel.to_owned());
+        let entry = self.refreshable(&key).map_err(Evaluation)?;
+        if !self.selection_ready(space) {
+            return Err(Input(SelectionReadRefusal::NotReady));
+        }
+        if !self.selection_connected(connection) {
+            return Err(Input(SelectionReadRefusal::Gone));
+        }
+        let eval = entry
+            .eval
+            .as_ref()
+            .filter(|eval| eval.runnable())
+            .ok_or(Input(SelectionReadRefusal::NotReady))?;
+        let (priority, cause) = match provenance {
+            Provenance::Gesture => (Priority::Jump, Cause::Request),
+            Provenance::Automatic => match eval.policy {
+                Some(RefreshPolicy::Interval { .. }) => (Priority::Interval, Cause::Automatic),
+                _ => return Ok(None),
+            },
+            _ => return Err(Input(SelectionReadRefusal::InvalidInput)),
+        };
+        let Some((revision, offered_generation, offered_result)) = offer else {
+            return Ok(None);
+        };
+        if revision != entry.revision || offered_result != result_id {
+            return Ok(None);
+        }
+        let (audience, target) = if entry.dependent {
+            // A settled clear can retire a draw before the connection is sent a new offer.
+            // Other callers still need a nonempty current_client_target.
+            if target_generation == Some(offered_generation)
+                && entry.clients.get(&connection).is_some_and(|target| {
+                    target.eligible
+                        && target.ever_admitted
+                        && target.drawn.is_none()
+                        && target.generation >= offered_generation
+                        && target
+                            .selection
+                            .as_ref()
+                            .is_some_and(|context| context.state.is_empty())
+                })
+            {
+                return Ok(None);
+            }
+            let target = self
+                .current_client_target(space, panel, connection)
+                .map_err(Input)?;
+            if !target.eligible {
+                return Err(Input(SelectionReadRefusal::NotReady));
+            }
+            if target_generation != Some(offered_generation)
+                || offered_generation != target.generation
+                || target.drawn != Some(result_id)
+                || (provenance == Provenance::Automatic && target.drawn_selection_stale)
+            {
+                return Ok(None);
+            }
+            (Audience::Client(connection), target)
+        } else {
+            if target_generation.is_some() {
+                return Ok(None);
+            }
+            (Audience::Shared, &entry.shared)
+        };
+        if !matches!(
+            eval.launch.as_ref().map(|launch| &launch.kind),
+            Some(LaunchKind::Loader { .. })
+        ) {
+            return Err(Input(SelectionReadRefusal::InvalidInput));
+        }
+        let input = effective_input(eval, entry.revision, target.selection.as_ref(), None)
+            .filter(|input| target.effective_input.as_ref() == Some(input))
+            .ok_or(Input(SelectionReadRefusal::NotReady))?;
+        let retained = if entry.dependent {
+            self.retained_client_result(space, panel, connection, result_id)
+                .is_ok()
+        } else {
+            entry.last_good.as_ref().is_some_and(|good| {
+                good.result_id == result_id && good.effective_input.as_ref() == Some(&input)
+            })
+        };
+        if !retained {
+            return Ok(None);
+        }
+        let key = TargetKey {
+            panel: key,
+            audience,
+        };
+        if priority == Priority::Interval
+            && (target.pages.has_pending()
+                || self.interval_deadline(&key).is_none_or(|due| due > now))
+        {
+            return Ok(None);
+        }
+        if !self.can_admit_view(target, priority) {
+            return Err(Exhausted);
+        }
+        match cause {
+            Cause::Request => self
+                .refresh_for_connection(space, panel, connection, now)
+                .map(Some),
+            Cause::Automatic => self.admit_target(key, priority, cause, now).map(Some),
+        }
+    }
+
+    /// `admit` fences work on exhaustion. A View refusal must instead leave all counters,
+    /// pending work and effects alone, including when the existing queue stamp can be reused.
+    fn can_admit_view(&self, target: &TargetState, priority: Priority) -> bool {
+        let mut generation = self.selection.next_generation;
+        let mut ticket = self.next_ticket;
+        let mut stamp = self.next_stamp;
+        checked_id(&mut generation).is_some()
+            && checked_id(&mut ticket).is_some()
+            && (target.waiting().is_some_and(|waiting| waiting >= priority)
+                || checked_id(&mut stamp).is_some())
+    }
+
     pub fn refresh_explicit(
         &mut self,
         space: &SpaceId,
@@ -2974,7 +3117,17 @@ impl Scheduler {
         key: TargetKey,
         now: Millis,
     ) -> Result<Refreshed, SelectionRefreshRefusal> {
-        if !self.admit(&key, Priority::Jump, Cause::Request) {
+        self.admit_target(key, Priority::Jump, Cause::Request, now)
+    }
+
+    fn admit_target(
+        &mut self,
+        key: TargetKey,
+        priority: Priority,
+        cause: Cause,
+        now: Millis,
+    ) -> Result<Refreshed, SelectionRefreshRefusal> {
+        if !self.admit(&key, priority, cause) {
             return Err(SelectionRefreshRefusal::Exhausted);
         }
         self.pump(now);
@@ -5008,6 +5161,7 @@ impl Scheduler {
             let ran = Ran {
                 generation: order.generation,
                 manifest_hash,
+                effective_input: None,
                 descriptor: Arc::new(RunDescriptor::Registry(order.descriptor.clone())),
                 kind: None,
                 event: order.trigger,
@@ -5121,18 +5275,20 @@ impl Scheduler {
     fn timers(&self) -> impl Iterator<Item = (TargetKey, Millis)> + '_ {
         self.all_keys()
             .into_iter()
-            .filter(|key| !self.inactive.contains(&key.0))
             .flat_map(|panel| self.target_keys(&panel))
-            .filter_map(|key| {
-                if key.audience != Audience::Shared
-                    && !self.spaces.get(&key.panel.0)?.inputs_current()
-                {
-                    return None;
-                }
-                let target = self.target(&key)?;
-                let due = target.due?;
-                (target.idle() && self.runnable_target(&key)).then_some((key, due))
-            })
+            .filter_map(|key| self.interval_deadline(&key).map(|due| (key, due)))
+    }
+
+    fn interval_deadline(&self, key: &TargetKey) -> Option<Millis> {
+        if self.inactive.contains(&key.panel.0)
+            || (key.audience != Audience::Shared
+                && !self.spaces.get(&key.panel.0)?.inputs_current())
+        {
+            return None;
+        }
+        let target = self.target(key)?;
+        let due = target.due?;
+        (target.idle() && self.runnable_target(key)).then_some(due)
     }
 
     fn arm_interval(&mut self, key: &TargetKey, now: Millis) {
@@ -5302,6 +5458,7 @@ fn last_good(ran: &Ran, result: &ScheduledResult, now: Millis) -> LastGood {
         result_id: 0,
         generation: ran.generation,
         manifest_hash: ran.manifest_hash.clone(),
+        effective_input: ran.effective_input.clone(),
         finished_unix_ms: result.finished_unix_ms,
         finished_at: now,
         as_of_unix_ms: result.as_of_unix_ms.unwrap_or(result.finished_unix_ms),

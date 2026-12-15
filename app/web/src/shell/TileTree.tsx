@@ -25,6 +25,7 @@ import type { FocusRequest } from '../panels/focusRequest';
 import { goneMarked } from '../panels/panelText';
 import { TerminalPanel } from '../panels/TerminalPanel';
 import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
+import type { PageAttempts } from '../panels/laterPages';
 import { ViewPanel } from '../panels/ViewPanel';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
@@ -75,6 +76,7 @@ interface TileTreeProps {
   createAdapter?: XtermAdapterFactory;
   space?: SpaceKey | null;
   panels?: SpacePanelsView | null;
+  pageAttempts?: ReadonlyMap<string, PageAttempts> | null;
   panelPort?: PanelPort;
   openUrlPort?: OpenUrlPort;
   onCloseTab?: (tile: string, panel: string, opener?: CloseOpener) => void;
@@ -300,6 +302,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     createAdapter,
     space = null,
     panels = null,
+    pageAttempts,
     panelPort,
     openUrlPort,
     onCloseTab,
@@ -481,6 +484,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
         ) : (
           (() => {
             const entry = panelEntry(list, active);
+            const attempts = pageAttempts?.get(active);
             const key = `${space.hostId}/${space.path}/${active}`;
             const common = {
               hostId: space.hostId,
@@ -498,6 +502,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                 key={key}
                 {...common}
                 {...(panels?.nativeSession === undefined ? {} : { nativeSession: panels.nativeSession })}
+                {...(attempts === undefined ? {} : { pageAttempts: attempts })}
                 {...(viewSelection === undefined ? {} : { viewSelection })}
                 {...(onReviewApprove === undefined ? {} : { onReviewApprove })}
                 {...(storedTable === undefined ? {} : { storedTable: storedTable(active) })}

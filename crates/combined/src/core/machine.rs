@@ -561,6 +561,13 @@ impl Core {
                 Some(page.request),
                 None,
             ),
+            ClientMessage::RequestPanelRefresh(refresh) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                "panel refresh is not available",
+                Some(refresh.request),
+                None,
+            ),
             ClientMessage::ClosePanel(close) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

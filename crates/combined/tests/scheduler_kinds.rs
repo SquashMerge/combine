@@ -649,10 +649,25 @@ fn a_definition_lookup_prefers_the_newest_retained_bytes_even_for_the_same_hash(
     );
 }
 
+fn shared_fill_charge(list: &str, revision: u64) -> usize {
+    let seal_bytes = serde_json::json!({
+        "kind": "0".repeat(64),
+        "last": null,
+        "manifest": "0".repeat(64),
+        "page": null,
+        "params": {},
+        "revision": revision,
+        "state": null,
+    })
+    .to_string()
+    .len();
+    list.len() + 64 + EMPTY_ISSUES.len() + seal_bytes
+}
+
 #[test]
 fn shared_admission_charges_exact_definition_and_hash_bytes() {
     let list = base_list();
-    let charge = list.len() + 64 + EMPTY_ISSUES.len();
+    let charge = shared_fill_charge(&list, 101);
     for budget in [charge - 1, charge] {
         let mut rig = Rig::holding(&list, budget);
         rig.panels(&[("p", "jira@2/fills")]);
@@ -671,7 +686,8 @@ fn shared_admission_charges_exact_definition_and_hash_bytes() {
 fn last_owner_release_makes_an_obsolete_hash_unavailable() {
     let list = base_list();
     let initial_hash = kind_hash("acme/list", 1, &list);
-    let mut rig = Rig::holding(&list, 2 * (list.len() + 64 + EMPTY_ISSUES.len()));
+    let budget = shared_fill_charge(&list, 101) + shared_fill_charge(&list, 102);
+    let mut rig = Rig::holding(&list, budget);
     rig.panels(&[("p", "jira@2/fills"), ("q", "jira@2/fills")]);
     rig.approve_all();
     rig.finish_runs();

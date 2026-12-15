@@ -1,4 +1,4 @@
-import type { DecimalU64 } from '../model/ids';
+import { compareDecimalU64, type DecimalU64 } from '../model/ids';
 import type {
   PageOutcome,
   PanelContent,
@@ -11,7 +11,7 @@ import type {
 import { viewKind, type JsonObject, type RecordsDescriptor, type RecordsResult, type ResultError } from '../model/records';
 import type { RenderOutcome } from '../model/render';
 import { recordCollection } from '../renderers/view/LoadMore';
-import { type LaterPages, initialLaterPages, kindPaging, laterPagesOf, pagesOf } from './laterPages';
+import { type LaterPages, type PageOffer, initialLaterPages, kindPaging, laterPagesOf, pagesOf } from './laterPages';
 import {
   type Shown,
   type MachineState as ViewMachineState,
@@ -154,8 +154,8 @@ export type Input =
   /** The log on screen could not take appends: pull the newest drawn result again. */
   | { kind: 'resync' }
   | { kind: 'reportDone'; sent: boolean }
-  /** The user asked for the next page. */
-  | { kind: 'loadMore' }
+  /** An automatic request must still name the offer the sentinel observed. */
+  | { kind: 'loadMore'; expected?: PageOffer | undefined }
   | { kind: 'pageFetched'; token: number; content: PanelResultContent }
   /** A later page's pull failed: `superseded` means a newer pull replaced it, anything else that it can't be had. */
   | { kind: 'pageFetchFailed'; token: number; code: string | null; message: string }
@@ -700,6 +700,11 @@ function sameList<T>(a: readonly T[], b: readonly T[]): boolean {
   return a.length === b.length && a.every((item, i) => item === b[i]);
 }
 
+function reachedPage(announced: readonly DecimalU64[], id: DecimalU64): boolean {
+  const tail = announced.at(-1);
+  return tail !== undefined && compareDecimalU64(tail, id) >= 0;
+}
+
 function samePages(a: LaterPages, b: LaterPages): boolean {
   return a.base?.resultId === b.base?.resultId && a.base?.session === b.base?.session
     && sameList(a.announced, b.announced) && sameList(a.gone, b.gone)
@@ -730,7 +735,7 @@ function settlePages(decision: Decision): Decision {
       announced: sameList(pages.announced, announced) ? pages.announced : [...announced],
       held: pages.held.filter((page) => listed(page.resultId)),
       gone: pages.gone.filter(listed),
-      awaiting: pages.awaiting !== null && listed(pages.awaiting) ? null : pages.awaiting,
+      awaiting: pages.awaiting !== null && reachedPage(announced, pages.awaiting) ? null : pages.awaiting,
     };
   }
   const effects = [...decision.effects];
@@ -785,20 +790,29 @@ function pageFetchFailed(state: DataState, token: number, code: string | null): 
   };
 }
 
-function loadMore(state: DataState): Decision {
+function loadMore(state: DataState, expected: PageOffer | undefined): Decision {
   const { drawn } = state.plugin;
   const pages = pagesOf(state.plugin);
+  const announcement = listedAnnouncement(state);
   const view = laterPagesOf({
-    drawn, announcement: listedAnnouncement(state), pages, session: state.session, connected: state.connected,
+    drawn, announcement, pages, session: state.session, connected: state.connected,
   });
-  if (drawn === null || view === null || view.control !== 'more' || view.offer === null) return { state, effects: [] };
+  if (drawn === null || announcement === null || view === null || view.control !== 'more' || view.offer === null) {
+    return { state, effects: [] };
+  }
+  const offer: PageOffer = { base: drawn.resultId, tail: view.tail, cursor: view.offer };
+  if (expected !== undefined
+    && (expected.base !== offer.base || expected.tail !== offer.tail || expected.cursor !== offer.cursor)) {
+    return { state, effects: [] };
+  }
   const token = state.nextToken;
+  const request = { token, ...offer, session: state.session, announcement };
   return {
     state: {
-      ...withPages(state, { ...pages, problem: null, request: { token, cursor: view.offer, base: drawn.resultId } }),
+      ...withPages(state, { ...pages, problem: null, request }),
       nextToken: token + 1,
     },
-    effects: [{ kind: 'requestPage', token, cursor: view.offer }],
+    effects: [{ kind: 'requestPage', token, cursor: offer.cursor }],
   };
 }
 
@@ -809,7 +823,10 @@ function pageRequested(state: DataState, token: number, outcome: PageOutcome): D
   const answered = { ...pages, request: null };
   switch (outcome.outcome) {
     case 'published': {
-      const fresh = request.base === pages.base?.resultId && !pages.announced.includes(outcome.resultId);
+      const announcement = listedAnnouncement(state);
+      const offered = { resultId: request.base, session: request.session, announcement: request.announcement };
+      const fresh = request.base === pages.base?.resultId && announcement !== null
+        && matchesResultOffer(offered, announcement, state.session) && !reachedPage(pages.announced, outcome.resultId);
       return { state: withPages(state, { ...answered, awaiting: fresh ? outcome.resultId : pages.awaiting }), effects: [] };
     }
     case 'failed':
@@ -838,9 +855,13 @@ function decideInput(state: DataState, input: Input): Decision {
   switch (input.kind) {
     case 'sync': {
       const pages = state.plugin.pages;
-      const cleared = pages === undefined || pages.awaiting === null ? state
-        : withPages(state, { ...pages, awaiting: null });
-      state = cleared;
+      const before = listedAnnouncement(state);
+      const next = input.entry.kind === 'listed' ? input.entry.summary.plugin?.announcement : null;
+      // An unchanged list or a focus change doesn't settle a publication. A replacement first-page offer does.
+      if (pages?.awaiting != null && (before === null || next == null
+        || !matchesResultOffer({ resultId: before.resultId, session: state.session, announcement: before }, next, input.session))) {
+        state = withPages(state, { ...pages, awaiting: null });
+      }
       const live: DataState = { ...state, session: input.session, connected: input.connected };
       const synced = input.session !== state.session || !input.connected ? retirePluginSession(live) : live;
       const { entry } = input;
@@ -890,7 +911,7 @@ function decideInput(state: DataState, input: Input): Decision {
     case 'reportDone':
       return viaView(state, input, null);
     case 'loadMore':
-      return loadMore(state);
+      return loadMore(state, input.expected);
     case 'pageFetched':
       return pageFetched(state, input.token, input.content);
     case 'pageFetchFailed':

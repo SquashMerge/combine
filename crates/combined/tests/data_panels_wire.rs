@@ -47,7 +47,7 @@ use plugin_support::{
     as_of_ms, entry, finished_ms, layout_names, log_result, row_result, settings_text, World,
     QUIET, SETTINGS,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const KIND_PLUGIN: &str = r#"{"version":1,"name":"shapes","release":"1.0.0","kinds":["dot"]}"#;
@@ -647,7 +647,7 @@ fn kind_controls_follow_terminal_commands_and_precede_data_and_the_exact_pull() 
 
 #[test]
 fn a_same_space_definition_stays_available_until_the_last_result_is_evicted() {
-    let charge = DOTS.len() + 64 + 2;
+    let charge = DOTS.len() + 64 + 2 + shared_base_input_bound(true);
     let mut world = World::holding(2 * charge);
     install_dot_panel(&world, DOTS);
     world.panel("other-dots", "drawing@1/alternate");
@@ -671,7 +671,10 @@ fn a_same_space_definition_stays_available_until_the_last_result_is_evicted() {
             .is_some_and(|kind| kind.hash == new_hash)
     });
     assert!(world.engine.wait_for_runs(4));
-    let pressure = format!("[{}]", " ".repeat(charge - 2));
+    let pressure = format!(
+        "[{}]",
+        " ".repeat(charge - shared_base_input_bound(false) - 2)
+    );
     world.run_to_result("pressure-one", 4, &pressure);
     announced(&world, "pressure-one");
     assert_eq!(world.kind(&old_hash).unwrap().definition.as_str(), DOTS);
@@ -3604,6 +3607,336 @@ fn panel_result_on(
     }
 }
 
+fn install_detail_fill(world: &World, output: &str, declaration: &str) {
+    let manifest = json!({
+        "version": 1, "name": "details", "release": "1.0.0",
+        "panels": {"detail": {"title": "Detail", "loader": "l.js", (output): declaration}}
+    })
+    .to_string();
+    world.trust.install(
+        Scope::Host,
+        &[("plugin.json", &manifest), ("l.js", plugin_support::LOADER)],
+    );
+    world.panel("detail", "details@1/detail");
+}
+
+fn detail_run_status(world: &mut World, args: &Value) -> Value {
+    let status = world.mcp.tool("panel_status", args.clone());
+    assert!(!status.is_error, "{status:?}");
+    status.body["run"].clone()
+}
+
+fn completed_detail_run(world: &mut World, args: &Value, generation: u64) -> Value {
+    let mut run = Value::Null;
+    assert!(
+        wait_until(WAIT, || {
+            run = detail_run_status(world, args);
+            run["last"]["generation"] == generation
+        }),
+        "detail generation {generation} did not finish: {run}"
+    );
+    run
+}
+
+fn detail_failures(ty: &str, items: &[Value; 2]) -> [(&'static str, &'static str, Value); 2] {
+    [
+        (
+            "invalid_output",
+            "at most one record",
+            json!({"type": ty, "records": items}),
+        ),
+        (
+            "empty_with_errors",
+            "the first is not_found: Missing",
+            json!({"type": ty, "records": [], "errors": [
+                {"source": "detail", "code": "not_found", "message": "Missing"}
+            ]}),
+        ),
+    ]
+}
+
+fn assert_detail_failure(run: &Value, code: &str, summary: &str) {
+    let last = &run["last"];
+    assert_eq!(last["outcome"], "failed", "{run}");
+    assert_eq!(last["code"], code, "{run}");
+    assert!(last["message"].as_str().unwrap().contains(summary), "{run}");
+}
+
+#[test]
+fn checked_detail_replaces_a_populated_draw_only_on_success() {
+    use combine_protocol::{SelectionReason, SelectionSetOutcome};
+
+    let fixture: BTreeMap<String, [Value; 2]> =
+        serde_json::from_str(include_str!("fixtures/detail-admission.json")).unwrap();
+    for (kind, key, ty, field) in [
+        (
+            "combine@1/issue-detail",
+            "selected_issue",
+            "combine/issue_detail@1",
+            "issue",
+        ),
+        (
+            "combine@1/pr-detail",
+            "selected_pr",
+            "combine/pull_request_detail@1",
+            "pull_request",
+        ),
+    ] {
+        let mut world = World::selection();
+        let old_manifest = world.wait_manifest("detail").manifest_hash;
+        install_detail_fill(&world, "kind", kind);
+        let new_fill = world.watch_entry("detail", |panel| {
+            panel.state == PanelState::Untrusted
+                && panel.plugin.as_ref().is_some_and(|plugin| {
+                    plugin.reference == "details@1/detail" && plugin.kind.is_some()
+                })
+        });
+        let kind_hash = new_fill.plugin.unwrap().kind.unwrap().hash;
+        assert_ne!(world.approve_directly("detail"), old_manifest);
+        world.watch_entry("detail", |panel| {
+            panel
+                .plugin
+                .as_ref()
+                .is_some_and(|plugin| plugin.selection_empty)
+        });
+
+        let first_run = world.engine.runs();
+        let select = |world: &mut World, index, value: &Value| {
+            let request = world.request().0;
+            assert!(
+                matches!(
+                    set_selection(
+                        &world.space,
+                        &mut world.client,
+                        request,
+                        key,
+                        value.clone(),
+                        SelectionReason::Gesture,
+                        None
+                    ),
+                    SelectionSetOutcome::Applied { .. }
+                ),
+                "{key}: {value}"
+            );
+            assert!(world.engine.wait_for_runs(index + 1));
+            let held = world.engine.run(index);
+            assert!(held.scheduled);
+            assert_eq!(
+                held.request.record_schema,
+                Some(RecordSchema::Registry(ty.to_owned()))
+            );
+            let selection = held.request.selection.unwrap();
+            assert_eq!(
+                selection.state,
+                BTreeMap::from([(key.to_owned(), value.clone())])
+            );
+            assert_eq!(selection.last.as_deref(), Some(key));
+        };
+        let items = &fixture[ty];
+        let first_ref = &items[0][field]["ref"];
+        let second_ref = &items[1][field]["ref"];
+        select(&mut world, first_run, first_ref);
+        let populated = json!({"type": ty, "records": items[..1], "errors": []}).to_string();
+        world.finish(first_run, &populated);
+        let request = world.request().0;
+        let base = selection_offer(&world.space, &mut world.client, request);
+        assert_eq!(base.mark, ResultMark::Current);
+        assert!(base.fresh_publication);
+        assert_eq!(base.target_generation, Some(base.generation));
+        assert_eq!((base.records, base.errors), (1, 0));
+        let request = world.request().0;
+        let original =
+            selected_pull(&world.space, &mut world.client, request, base.result_id).unwrap();
+        assert_eq!(original.kind_hash.as_deref(), Some(kind_hash.as_str()));
+        assert_eq!(original.descriptor.record_type, ty);
+        assert_eq!(original.result.as_str(), populated);
+
+        let pending_target = |world: &mut World| {
+            let request = world.request().0;
+            let snapshot = selection_snapshot(&world.space, &mut world.client, request);
+            let detail = entry(&snapshot, "detail").plugin.as_ref().unwrap();
+            assert!(!detail.selection_empty);
+            let draw = detail.announcement.as_ref().unwrap();
+            assert_eq!(
+                (draw.result_id, draw.generation),
+                (base.result_id, base.generation)
+            );
+            assert!(!draw.fresh_publication);
+            draw.target_generation.unwrap()
+        };
+        let mut third_ref = first_ref.clone();
+        third_ref["id"] = json!("99");
+        let mut generation = base.generation;
+        for (offset, ((code, summary, result), reference)) in detail_failures(ty, items)
+            .into_iter()
+            .zip([second_ref, &third_ref])
+            .enumerate()
+        {
+            let index = first_run + offset + 1;
+            select(&mut world, index, reference);
+            let target = pending_target(&mut world);
+            assert!(target > generation);
+            generation = target;
+            world.finish(index, &result.to_string());
+            let args = json!({"panel":"detail","input":{"state":{(key): reference},"last":key}});
+            assert_detail_failure(
+                &completed_detail_run(&mut world, &args, target),
+                code,
+                summary,
+            );
+            message_until(&world.client, |message| {
+                let DaemonMessage::Panels(panels) = message else {
+                    return false;
+                };
+                if panels.space != world.space.0 {
+                    return false;
+                }
+                let panel = entry(panels, "detail");
+                let draw = panel
+                    .plugin
+                    .as_ref()
+                    .unwrap()
+                    .announcement
+                    .as_ref()
+                    .unwrap();
+                assert!(
+                    draw.target_generation != Some(target) || !draw.fresh_publication,
+                    "failure published a draw: {draw:?}"
+                );
+                if draw.target_generation != Some(target) || panel.state != PanelState::Failed {
+                    return false;
+                }
+                assert_eq!(
+                    (draw.result_id, draw.generation),
+                    (base.result_id, base.generation)
+                );
+                true
+            });
+            let request = world.request().0;
+            let kept =
+                selected_pull(&world.space, &mut world.client, request, base.result_id).unwrap();
+            assert_eq!(kept.result_id, original.result_id);
+            assert_eq!(kept.kind_hash, original.kind_hash);
+            assert_eq!(kept.result, original.result);
+        }
+
+        let mut incompatible = first_ref.clone();
+        incompatible["site"] = json!("github.example");
+        select(&mut world, first_run + 3, &incompatible);
+        let target = pending_target(&mut world);
+        assert!(target > generation);
+        let empty = json!({"type": ty, "records": [], "errors": []}).to_string();
+        world.finish(first_run + 3, &empty);
+        let DaemonMessage::Panels(panels) = message_until(&world.client, |message| {
+            matches!(message, DaemonMessage::Panels(panels)
+                if panels.space == world.space.0 && panels.panels.iter().any(|panel|
+                    panel.id == "detail" && panel.plugin.as_ref()
+                        .and_then(|plugin| plugin.announcement.as_ref())
+                        .is_some_and(|draw| draw.fresh_publication
+                            && draw.mark == ResultMark::Current
+                            && draw.generation == target
+                            && draw.target_generation == Some(target)
+                            && draw.result_id != base.result_id)))
+        }) else {
+            unreachable!()
+        };
+        let detail = entry(&panels, "detail").plugin.as_ref().unwrap();
+        assert!(!detail.selection_empty);
+        let replacement = detail.announcement.as_ref().unwrap();
+        assert_eq!((replacement.records, replacement.errors), (0, 0));
+        let request = world.request().0;
+        let result = selected_pull(
+            &world.space,
+            &mut world.client,
+            request,
+            replacement.result_id,
+        )
+        .unwrap();
+        assert_eq!(result.result_id, replacement.result_id);
+        assert_eq!(result.kind_hash, original.kind_hash);
+        assert_eq!(result.descriptor.record_type, ty);
+        assert_eq!(result.result.as_str(), empty);
+    }
+}
+
+#[test]
+fn kindless_registry_details_use_the_same_count_and_outcomes() {
+    let fixture: BTreeMap<String, [Value; 2]> =
+        serde_json::from_str(include_str!("fixtures/detail-admission.json")).unwrap();
+    for (ty, items) in fixture {
+        let mut world = World::start();
+        install_detail_fill(&world, "produces", &ty);
+        world.watch_entry("detail", |panel| panel.state == PanelState::Untrusted);
+        world.approve_directly("detail");
+        let args = json!({"panel": "detail"});
+        let running_generation = |world: &mut World, index| {
+            assert!(world.engine.wait_for_runs(index + 1));
+            let held = world.engine.run(index);
+            assert!(held.scheduled);
+            assert_eq!(
+                held.request.record_schema,
+                Some(RecordSchema::Registry(ty.clone()))
+            );
+            let run = detail_run_status(world, &args);
+            assert_eq!(run["running"], true, "{run}");
+            run["generation"].as_u64().unwrap()
+        };
+        let mut generation = running_generation(&mut world, 0);
+        let populated = json!({"type": ty, "records": items[..1], "errors": []}).to_string();
+        world.finish(0, &populated);
+        let run = completed_detail_run(&mut world, &args, generation);
+        assert_eq!(run["last"]["outcome"], "ok");
+        assert_eq!(run["last"]["records"], 1);
+        let base = announced(&world, "detail");
+        assert_eq!(base.generation, generation);
+        let original = world.result("detail", base.result_id).unwrap();
+        assert!(original.kind_hash.is_none());
+        assert_eq!(original.descriptor.record_type, ty);
+        assert_eq!(original.result.as_str(), populated);
+
+        for (offset, (code, summary, result)) in
+            detail_failures(&ty, &items).into_iter().enumerate()
+        {
+            let index = offset + 1;
+            world.refresh("detail");
+            let running = running_generation(&mut world, index);
+            assert!(running > generation);
+            generation = running;
+            world.finish(index, &result.to_string());
+            let run = completed_detail_run(&mut world, &args, generation);
+            assert_detail_failure(&run, code, summary);
+            assert_eq!(run["last_good"]["result_id"], base.result_id.to_string());
+            assert_eq!(run["last_good"]["generation"], base.generation);
+            let kept = world.result("detail", base.result_id).unwrap();
+            assert_eq!(kept.result_id, original.result_id);
+            assert!(kept.kind_hash.is_none());
+            assert_eq!(kept.result, original.result);
+        }
+
+        world.refresh("detail");
+        let running = running_generation(&mut world, 3);
+        assert!(running > generation);
+        let empty = json!({"type": ty, "records": [], "errors": []}).to_string();
+        world.finish(3, &empty);
+        let run = completed_detail_run(&mut world, &args, running);
+        assert_eq!(run["last"]["outcome"], "ok");
+        assert_eq!(run["last"]["records"], 0);
+        assert_eq!(run["last"]["errors"], 0);
+        assert_eq!(run["last_good"]["generation"], running);
+        let id = run["last_good"]["result_id"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert_ne!(id, base.result_id);
+        let replacement = world.result("detail", id).unwrap();
+        assert_eq!(replacement.result_id, id);
+        assert!(replacement.kind_hash.is_none());
+        assert_eq!(replacement.descriptor.record_type, ty);
+        assert_eq!(replacement.result.as_str(), empty);
+    }
+}
+
 #[test]
 fn distinct_clients_get_only_their_own_checked_detail_and_offers() {
     use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
@@ -3868,7 +4201,9 @@ fn a_refused_watch_keeps_the_existing_watch_offered_its_dependent_results() {
     assert_eq!(world.quiet_panels(), None);
     refused_watch(&mut world.client, 851);
     world.finish(2, &log_result(1));
-    let offered = world.next(&world.client, QUIET, |message| match message {
+    // A positive wait: validation, completion and the push all follow the loader's reply, so
+    // the quiet window is too short for it on a loaded machine.
+    let offered = world.next(&world.client, WAIT, |message| match message {
         DaemonMessage::Panels(panels)
             if panels.request.is_none()
                 && entry(panels, "detail")
@@ -5421,8 +5756,8 @@ fn a_manifest_change_clears_the_announcement() {
 
 #[test]
 fn an_evicted_result_clears_its_announcement() {
-    let one = log_result(2).len();
-    let mut world = World::holding(one + one / 2);
+    let one = log_result(2).len() + shared_base_input_bound(false);
+    let mut world = World::holding(one);
     world.panel("p", "jira@1/log");
     world.watch();
     world.run_to_result("p", 0, &log_result(2));
@@ -5445,6 +5780,21 @@ fn an_evicted_result_clears_its_announcement() {
     let evicted = entry(&panels, "p");
     assert_eq!(evicted.state, PanelState::Validated);
     assert!(evicted.plugin.as_ref().unwrap().announcement.is_none());
+}
+
+/// Room for the sealed input of a fixture's independent first page with no params.
+fn shared_base_input_bound(has_kind: bool) -> usize {
+    json!({
+        "kind": has_kind.then(|| "0".repeat(64)),
+        "last": null,
+        "manifest": "0".repeat(64),
+        "page": null,
+        "params": {},
+        "revision": u64::MAX,
+        "state": null,
+    })
+    .to_string()
+    .len()
 }
 
 #[test]
@@ -5869,6 +6219,7 @@ fn the_largest_result_reply_fits_one_frame() {
         result_id: u64::MAX,
         generation: u64::MAX,
         manifest_hash: "0".repeat(64),
+        effective_input: None,
         finished_unix_ms: u64::MAX,
         finished_at: Millis(0),
         as_of_unix_ms: u64::MAX,

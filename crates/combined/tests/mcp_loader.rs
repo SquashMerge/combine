@@ -2,6 +2,7 @@
 //! argument refusals, the reply for each outcome and failure code, its sampling and 64 KiB cap,
 //! the tool errors and the audit line (SPEC.md, MCP tools and Loader output).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -653,28 +654,61 @@ fn a_valid_large_issue_detail_counts_but_does_not_fit_the_sample(era: Era) {
 
 both_eras!(a_valid_large_issue_detail_counts_but_does_not_fit_the_sample);
 
-fn an_empty_issue_detail_with_source_errors_is_a_failed_run(era: Era) {
+fn run_loader_applies_detail_count_and_outcomes(era: Era) {
     let (server, _) = server();
-    let ty = "combine/issue_detail@1";
-    let error = source_error(0);
-    let raw = json!({"type": ty, "records": [], "errors": [error]}).to_string();
-    let api = LoaderApi::returning(LoaderOutput::Returned(raw));
-    let (reply, is_error) = call(
-        era,
-        &server,
-        &api,
-        &json!({"source": "x", "type": ty}).to_string(),
-    );
-    assert!(!is_error);
-    assert_eq!(reply["outcome"], "failed");
-    assert_eq!(reply["type"], ty);
-    assert_eq!(reply["error"]["code"], "empty_with_errors");
-    assert_eq!(reply["counts"], json!({"records": 0, "errors": 1}));
-    assert_eq!(reply["shown"], json!({"records": 0, "errors": 1}));
-    assert_eq!(reply["errors"], json!([error]));
+    let fixture: BTreeMap<String, [Value; 2]> =
+        serde_json::from_str(include_str!("fixtures/detail-admission.json")).unwrap();
+    for (ty, items) in fixture {
+        let args = json!({"source": "x", "type": ty}).to_string();
+        for (count, errors, code) in [
+            (0, vec![], None),
+            (1, vec![], None),
+            (2, vec![], Some("invalid_output")),
+            (0, vec![source_error(0)], Some("empty_with_errors")),
+        ] {
+            let raw = json!({"type": ty, "records": items[..count], "errors": errors});
+            let api = LoaderApi::returning(LoaderOutput::Returned(raw.to_string()));
+            let (reply, is_error) = call(era, &server, &api, &args);
+            assert!(!is_error, "{reply}");
+            let requests = api.requests();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].selection.is_none());
+            assert_eq!(
+                requests[0].record_schema,
+                Some(RecordSchema::Registry(ty.clone()))
+            );
+            assert_eq!(reply["type"], ty);
+            assert_eq!(
+                reply["outcome"],
+                if code.is_none() { "ok" } else { "failed" }
+            );
+            if let Some(code) = code {
+                assert_eq!(reply["error"]["code"], code);
+            } else {
+                assert_eq!(reply["error"], Value::Null);
+            }
+            if count == 2 {
+                assert_eq!(reply["error"]["pointer"], "/records");
+                assert_eq!(reply["error"]["index"], Value::Null);
+                assert!(reply["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("at most one record"));
+                assert_eq!(reply["counts"], Value::Null);
+                assert_eq!(reply["shown"], json!({"records": 0, "errors": 0}));
+                assert_eq!(reply["records"], json!([]));
+            } else {
+                let counts = json!({"records": count, "errors": errors.len()});
+                assert_eq!(reply["counts"], counts);
+                assert_eq!(reply["shown"], counts);
+                assert_eq!(reply["records"], raw["records"]);
+            }
+            assert_eq!(reply["errors"], raw["errors"]);
+        }
+    }
 }
 
-both_eras!(an_empty_issue_detail_with_source_errors_is_a_failed_run);
+both_eras!(run_loader_applies_detail_count_and_outcomes);
 
 fn a_reply_at_every_cap_still_fits(era: Era) {
     let (server, _) = server();

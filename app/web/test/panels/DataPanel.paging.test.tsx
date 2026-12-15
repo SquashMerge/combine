@@ -6,18 +6,23 @@ import { parseDescriptor } from '../../src/model/records';
 import { DataPanel } from '../../src/panels/DataPanel';
 import { LOADED_ROWS_COPY } from '../../src/panels/dataPanelView';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
-import { PAGED_LIST_KIND, PAGED_TABLE_KIND, PANEL, SPACE, issue, pageContent, pagedEntry } from '../fixtures/paging';
+import { PAGED_LIST_KIND, PAGED_TABLE_KIND, PANEL, SPACE, issue, pageContent, pagedAnnouncement, pagedSummary } from '../fixtures/paging';
 
 const HOST = 'host-1' as HostId;
 
 function mount(first = pageContent('10', [issue(1, 'a'), issue(2, 'b'), issue(3, 'c old')], 'c2'), later: string[] = []) {
   const port = new MemoryPanelPort();
-  const props = (laterPages: string[], resultId = '10') => ({
-    hostId: HOST, space: SPACE, panelId: PANEL, focused: false, session: 1, connected: true, port,
-    entry: pagedEntry(resultId, laterPages),
-  });
+  const props = (laterPages: string[], resultId = '10', targetGeneration = '1' as DecimalU64) => {
+    const summary = pagedSummary(resultId, laterPages);
+    const announcement = { ...pagedAnnouncement(resultId, laterPages), targetGeneration };
+    return {
+      hostId: HOST, space: SPACE, panelId: PANEL, focused: false, session: 1, connected: true, port,
+      entry: { kind: 'listed' as const, summary: { ...summary, plugin: { ...summary.plugin!, announcement } } },
+    };
+  };
   const view = render(<DataPanel {...props(later)} />);
-  const announce = (laterPages: string[], resultId = '10') => view.rerender(<DataPanel {...props(laterPages, resultId)} />);
+  const announce = (laterPages: string[], resultId = '10', targetGeneration = '1' as DecimalU64) =>
+    view.rerender(<DataPanel {...props(laterPages, resultId, targetGeneration)} />);
   const draw = async () => {
     await waitFor(() => expect(port.resultSends).toHaveLength(1));
     await act(async () => port.resultSends[0]!.resolve(first));
@@ -72,6 +77,32 @@ describe('DataPanel paging', () => {
     expect(items()).toEqual(['a', 'b', 'c old', 'd']);
     expect(screen.queryByRole('button')).toBeNull();
     expect(status()).not.toContain('Showing the first 4 records.');
+  });
+
+  it('does not await an old publication after the same cached base is re-offered to a new target', async () => {
+    const panel = mount();
+    await panel.draw();
+    const button = screen.getByRole('button', { name: 'Load more' });
+    button.focus();
+    fireEvent.click(button);
+    act(() => panel.announce([], '10', '2' as DecimalU64));
+    expect(panel.port.resultSends).toHaveLength(1);
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(document.activeElement).toBe(button);
+    await act(async () => panel.port.pageRequests[0]!.resolve({ outcome: 'published', resultId: '11' as DecimalU64 }));
+
+    expect(button.textContent).toBe('Load more');
+    expect(button.hasAttribute('aria-busy')).toBe(false);
+    expect(button.hasAttribute('aria-disabled')).toBe(false);
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    expect(panel.port.pageRequests.map(({ cursor }) => cursor)).toEqual(['c2', 'c2']);
+    await act(async () => panel.port.pageRequests[1]!.resolve({ outcome: 'published', resultId: '12' as DecimalU64 }));
+    expect(button.textContent).toBe('Loading…');
+    act(() => panel.announce(['12'], '10', '2' as DecimalU64));
+    expect(panel.port.resultSends.map(({ resultId }) => resultId)).toEqual(['10', '12']);
+    await act(async () => panel.port.resultSends[1]!.resolve(pageContent('12', [issue(4, 'new target page')], null)));
+    expect(items()).toEqual(['a', 'b', 'c old', 'new target page']);
   });
 
   it('shows a record that shifted between pages once, at its first position, with the later value', async () => {

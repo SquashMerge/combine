@@ -5,7 +5,7 @@ import {
   columnLabel,
   columnName,
   columnOrder,
-  compareCells,
+  compareSorted,
   customName,
   emptyTableView,
   fitWidth,
@@ -81,6 +81,10 @@ export interface TablePresentation {
     textColumn(shown: readonly Column[]): string | undefined;
     matchesSelection(site: CollectionSite): boolean;
     typeAhead: ReturnType<typeof createTypeAhead>;
+    /** Runs after placement, including retained rows whose bound actions may have changed. */
+    rowPainted?(rowId: string, element: HTMLElement, shownAt: readonly number[]): void;
+    /** A missing row, not a visual replacement at the same slot. */
+    rowRetired?(rowId: string): void;
   };
 }
 
@@ -116,6 +120,7 @@ interface TableInvalidations {
 /** A drawn table, which a newer result can update in place. */
 export interface LiveTable extends TableHandle {
   readonly root: HTMLElement;
+  readonly scroller: HTMLElement;
   /** Hooked tables can retire state lost between draws before laying out the new result. */
   update(draw: TableDraw, invalidations?: TableInvalidations): void;
   /** Repaint using the current layout and controls, including after attachment. */
@@ -805,9 +810,16 @@ export function drawTable(
     }
     const next = new Map<string, { node: HTMLElement; shows: string }>();
     const nodes = positions.map((position) => rowElement(position, next));
+    const previous = rowNodes;
     rowNodes = next;
     if (collection === undefined) place(nodes);
     else place(nodes, body, nodes.find((node) => node.contains(focused)) ?? null);
+    if (collection?.rowRetired !== undefined) {
+      for (const id of previous.keys()) if (!next.has(id)) collection.rowRetired(id);
+    }
+    if (collection?.rowPainted !== undefined) {
+      for (const [id, { node }] of next) collection.rowPainted(id, node, shownAt);
+    }
     if (!restoreFocus || !hadFocus || inactive()) return;
     if (collection !== undefined && (body.contains(focused) || document.activeElement !== document.body)) return;
     // With no row left to hold it, the focus goes to the free-text box, still inside the table.
@@ -964,14 +976,13 @@ export function drawTable(
         order.sort((a, b) => compare(all[a] as TableRow, all[b] as TableRow, descending));
       } else {
         const column = cols.findIndex((c) => c.id === sort?.id);
-        const sign = sort.descending ? -1 : 1;
-        order.sort(
-          (a, b) =>
-            sign *
-            compareCells(
-              (all[a] as TableRow).cells[column] as Cell,
-              (all[b] as TableRow).cells[column] as Cell,
-            ),
+        const { descending } = sort;
+        order.sort((a, b) =>
+          compareSorted(
+            (all[a] as TableRow).cells[column] as Cell,
+            (all[b] as TableRow).cells[column] as Cell,
+            descending,
+          ),
         );
       }
     }
@@ -1191,6 +1202,7 @@ export function drawTable(
 
   const live: LiveTable = {
     root,
+    scroller,
     get attached() {
       return root.isConnected;
     },
@@ -1210,6 +1222,9 @@ export function drawTable(
       if (presentation !== undefined) {
         if (disposed) return;
         disposed = true;
+        if (collection?.rowRetired !== undefined) {
+          for (const id of rowNodes.keys()) collection.rowRetired(id);
+        }
         rowNodes.clear();
       }
       scrollportObserver?.disconnect();

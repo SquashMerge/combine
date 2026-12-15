@@ -72,8 +72,10 @@ python3 -I -B tools/arch-guard/check.py
 
 step "architecture: trellis rules check"
 python3 -I -B tools/trellis-check/test_ci_check.py
-if command -v trellis >/dev/null 2>&1 && [ "${CI:-}" = true ]; then
-  # A cold daemon on a runner can answer index_not_ready or deadline_exceeded at first;
+if command -v trellis >/dev/null 2>&1 &&
+  { [ "${CI:-}" = true ] || [ "${COMBINE_VERIFY_COLD_TRELLIS:-}" = 1 ]; }; then
+  # A cold daemon (a CI runner, or the factory verify's fresh checkout, which sets
+  # COMBINE_VERIFY_COLD_TRELLIS=1) can answer index_not_ready or deadline_exceeded at first;
   # ci-check.sh retries exactly those, and fails at once on anything else.
   sh tools/trellis-check/ci-check.sh
 elif command -v trellis >/dev/null 2>&1; then
@@ -94,8 +96,9 @@ else
   exit 1
 fi
 
-# The factory's verify on CI (.factory.json); its tests replay GitHub with stand-ins, offline.
-step "tools: ci_verify.sh"
+# The factory's verify, a local ./tools/verify on a fresh checkout (.factory.json); its tests run
+# it against a scratch repository with a stand-in verify, offline.
+step "tools: ci_verify.sh (factory verify)"
 python3 -I -B tools/ci-verify/test_ci_verify.py
 
 # The sequential runner the factory's evidence entries use: a regression that exits 0 after a
@@ -108,7 +111,9 @@ if [ -f app/web/package-lock.json ]; then
   npm ci --prefix app/web --ignore-scripts
   ./tools/build-binder --check
   node --test tools/build-binder.test.cjs
-  npm run --prefix app/web check
+  # Half the cores for vitest: under the shared medium lease another job can hold the other
+  # slot, and one jsdom worker per core then starves the App suites past their timeouts.
+  npm run --prefix app/web check -- --maxWorkers=50%
 fi
 
 printf '\nverify: all checks passed\n'

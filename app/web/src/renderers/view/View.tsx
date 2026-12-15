@@ -6,13 +6,16 @@ import { bindView, errorText } from './binder';
 import type { BoundNode, ViewError, Zone } from './binder';
 import { Markdown, useMarkdown } from './markdown';
 import type { MarkdownInput } from './markdown';
-import { LoadMore, recordCollection } from './LoadMore';
-import type { ViewPaging } from './LoadMore';
+import { LoadMore, PageSentinel, recordCollection } from './LoadMore';
+import type { RecordCollection, ViewPaging } from './LoadMore';
 import { isPiece, Piece } from './pieces';
 import { validateView } from './validate';
 import { useViewTooltip, useViewTooltipLayer, useViewTooltipOn } from './tooltip';
-import { useViewActions, useViewBoundary, ViewInteractionContext } from './viewEvents';
+import {
+  useViewActions, useViewBoundary, viewElementIsLive, ViewBindingContext, ViewInteractionContext, ViewVisibilityContext,
+} from './viewEvents';
 import type { ViewInteraction } from './viewInteraction';
+import { createViewVisibility } from './viewVisibility';
 import { ViewDiff } from './ViewDiff';
 import { ViewList } from './ViewList';
 import { ViewTable } from './ViewTable';
@@ -78,7 +81,10 @@ interface Drawing {
   factory: RecordsTableFactory | null;
   fragments?: ReadonlyMap<string, DocumentFragment>;
   markdownFailed: boolean;
+  pageEnd: { collection: RecordCollection; marker: ReactElement } | null;
 }
+
+const visible = () => true;
 
 function Empty({ text, tooltip }: { text: string; tooltip?: string | undefined }) {
   const ref = useViewBoundary<HTMLSpanElement>();
@@ -99,6 +105,8 @@ function DrawNode({ node, path, drawing }: {
   const interaction = useContext(ViewInteractionContext);
   const site = useViewActions<HTMLElement>('on' in node ? node.on : undefined, interaction);
   const ref = useViewTooltip<HTMLElement>(() => node.tooltip ?? '', site.ref);
+  const pageEnd = drawing.pageEnd?.collection.path === path && drawing.pageEnd.collection.node === node.node
+    ? drawing.pageEnd.marker : null;
   function children(nodes: readonly BoundNode[]) {
     return nodes.map((child, i) => (
       <DrawNode key={i} node={child} path={`${path}/children/${i}`} drawing={drawing} />
@@ -106,17 +114,17 @@ function DrawNode({ node, path, drawing }: {
   }
   switch (node.node) {
     case 'stack':
-      return <div className="combine-view__stack" ref={ref} tabIndex={site.tabIndex}>{children(node.children)}</div>;
+      return <div className="combine-view__stack" data-testid="view-stack" ref={ref} tabIndex={site.tabIndex}>{children(node.children)}</div>;
     case 'row':
-      return <div className="combine-view__row" ref={ref} tabIndex={site.tabIndex}>{children(node.children)}</div>;
+      return <div className="combine-view__row" data-testid="view-row" ref={ref} tabIndex={site.tabIndex}>{children(node.children)}</div>;
     case 'section':
       return node.collapsible ? (
-        <details className="combine-view__section" open ref={ref} tabIndex={site.tabIndex}>
+        <details className="combine-view__section" data-testid="view-section" open ref={ref} tabIndex={site.tabIndex}>
           <summary className="combine-view__title">{node.title}</summary>
           <div className="combine-view__stack">{children(node.children)}</div>
         </details>
       ) : (
-        <section className="combine-view__section" ref={ref} tabIndex={site.tabIndex}>
+        <section className="combine-view__section" data-testid="view-section" ref={ref} tabIndex={site.tabIndex}>
           <h2 className="combine-view__title">{node.title}</h2>
           <div className="combine-view__stack">{children(node.children)}</div>
         </section>
@@ -125,13 +133,13 @@ function DrawNode({ node, path, drawing }: {
       return <Empty text={node.text} tooltip={node.tooltip} />;
     case 'list':
       return (
-        <ViewList items={node.items} tooltip={node.tooltip} records={drawing.records} drawItem={(item, index) => (
+        <ViewList items={node.items} tooltip={node.tooltip} records={drawing.records} pageEnd={pageEnd} drawItem={(item, index) => (
           <DrawNode node={item} path={`${path}/items/${index}/item`} drawing={drawing} />
         )} />
       );
     case 'fields':
       return (
-        <dl className="combine-view__fields" ref={ref} tabIndex={site.tabIndex}>
+        <dl className="combine-view__fields" data-testid="view-fields" ref={ref} tabIndex={site.tabIndex}>
           {node.fields.map(({ label, value }, i) => (
             <Fragment key={i}>
               <dt>{label}</dt>
@@ -144,7 +152,7 @@ function DrawNode({ node, path, drawing }: {
         </dl>
       );
     case 'table': {
-      const table = <ViewTable node={node} records={drawing.records} factory={drawing.factory} />;
+      const table = <ViewTable node={node} records={drawing.records} factory={drawing.factory} pageEnd={pageEnd} />;
       return interaction === undefined ? table : <ActionBoundary>{table}</ActionBoundary>;
     }
     case 'markdown':
@@ -239,11 +247,27 @@ export function View({
     if (!preparing) onRelativeBoundary?.(relativeUntilMs);
   }, [onRelativeBoundary, preparing, relativeUntilMs]);
 
-  if (preparing) return null;
   // A live clock batch can fail independently of siblings that have already drawn.
   const liveMarkdownFailure = onRelativeBoundary !== undefined && markdown?.ok === false && table?.ok !== false;
+  const drawsTree = !preparing && tree !== null && (readiness.status !== 'failed' || liveMarkdownFailure);
+  const pageControl = paging !== undefined;
+  const collection = useMemo(() => pageControl && errors.length === 0 ? recordCollection(view) : null,
+    [pageControl, errors, view]);
+  const sentinel = drawsTree && collection?.paging === 'infinite' && paging?.state === 'more'
+    && typeof IntersectionObserver !== 'undefined' ? paging.sentinel : undefined;
+  const visibilityActions = drawsTree ? interaction?.visibility : undefined;
+  const sentinelOnly = visibilityActions === undefined && sentinel !== undefined;
+  const visibility = useMemo(
+    () => visibilityActions === undefined && !sentinelOnly ? undefined
+      : createViewVisibility(document, visibilityActions?.enabled ?? visible, viewElementIsLive),
+    [view, visibilityActions, sentinelOnly],
+  );
+  useLayoutEffect(() => visibility?.mount(), [visibility]);
+  useLayoutEffect(() => { visibility?.recheck(); });
+
+  if (preparing) return null;
   if (readiness.status === 'failed' && !liveMarkdownFailure) return <Alert {...readiness} />;
-  const loadMore = paging !== undefined && recordCollection(view) !== null ? <LoadMore paging={paging} /> : null;
+  const loadMore = paging !== undefined && collection !== null ? <LoadMore paging={paging} /> : null;
   if (tree === null) {
     const empty = interaction === undefined || fallback == null ? fallback ?? null
       : <ActionBoundary>{fallback}</ActionBoundary>;
@@ -254,12 +278,18 @@ export function View({
     factory: table?.ok ? table.factory : null,
     fragments: markdown?.ok ? markdown.fragments : undefined,
     markdownFailed: liveMarkdownFailure,
+    pageEnd: sentinel !== undefined && collection !== null
+      ? { collection, marker: <PageSentinel binding={sentinel} /> } : null,
   };
   return (
     <ViewInteractionContext.Provider value={interaction}>
-      <DrawNode node={tree} path="" drawing={drawing} />
-      {loadMore}
-      {readiness.status === 'failed' && <Alert {...readiness} />}
+      <ViewVisibilityContext.Provider value={visibility}>
+        <ViewBindingContext.Provider value={records[0]}>
+          <DrawNode node={tree} path="" drawing={drawing} />
+        </ViewBindingContext.Provider>
+        {loadMore}
+        {readiness.status === 'failed' && <Alert {...readiness} />}
+      </ViewVisibilityContext.Provider>
     </ViewInteractionContext.Provider>
   );
 }
