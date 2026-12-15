@@ -6,7 +6,9 @@ description: Write a Combine plugin (plugin.json, panel types, loaders, paramete
 
 ## What a plugin is
 
-A plugin is a folder with a `plugin.json` and the loader files it names. Each panel type in the manifest makes plugin panels, whose loaders the daemon's scheduler runs. The loader rules are in `skill://combine/loaders/SKILL.md`; test a loader there before it goes into a plugin.
+A plugin is a folder with a `plugin.json` and the loader files it names. Each panel type in the manifest makes plugin panels, whose loaders the daemon's scheduler runs. See `skill://combine/loaders/SKILL.md` for the loader rules.
+
+Standalone `run_loader` tests only shipped registry output. Test kind-defined output, kind View validation and binding, and scheduled `ctx.mcp` calls through a scheduled panel.
 
 ## The manifest
 
@@ -42,8 +44,24 @@ Rules:
 - `name` is `[a-z][a-z0-9-]{0,31}`. `release` is `MAJOR.MINOR.PATCH`.
 - A plugin has 0 to 16 panel types and 0 to 16 kinds (`kinds/<name>.json`), at least one of either, and at most 64 CLI and MCP capabilities combined.
 - A plugin has at most 64 files of at most 204,800 bytes each, 1 MiB in all. Paths are 1 to 512 bytes, at most 8 segments deep, of `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`, and none starts with a dot.
-- `produces` is a shipped record type. `min_minor` is optional and only 0 is accepted. A panel type that fills a kind has `kind` (`<plugin>@<major>/<kind>`) instead of `produces`, and may follow 1 to 4 keys with `reads`.
+- For a direct `produces` panel type, `produces` is a shipped record type and `min_minor` is optional (only 0 is accepted).
 - A repeated key in an object is refused, and nesting is at most 32 levels.
+
+## Kinds and Views
+
+A kind defines a shared record contract and View, with optional selection and paging. To ship your own, list its name in the top-level `kinds` array and add `kinds/<name>.json` with `version` (1), `title`, `record` and `view`, and optionally `description`, `selection` and `paging`. The `record` can name an eligible shipped registry type (not `combine/row@1` or `combine/series@1`) or define the kind's own object-rooted record schema.
+
+To fill a kind, set the panel type's `kind` to `<plugin>@<major>/<kind>`, for example `combine@1/issue-list`. You can fill a built-in kind or one shipped by an installed plugin, including your own at its major. A panel type with `kind` can't declare `produces`, `min_minor`, `paging`, `columns` or `x_axis`.
+
+A direct `produces` panel uses the registry records renderer for its type, when available. A kind panel draws its authored View. Exact `{}` means no View: it falls back to the record type's default renderer only if one exists; otherwise the panel reports that the kind has no default renderer. See the [View-language authoring guide](references/view-language.md) for nodes, bindings and actions.
+
+On live, committed tile Views, `appear` and `disappear` require both the authored dwell and 100 ms without relevant scrolling. `appear` fires once per appearance; `disappear` requires prior visibility. They can only run local View `set_state` or request automatic `refresh`; neither trigger has user gesture authority.
+
+## Follow a selection
+
+A kind may set a selection key with `selection.sets`, `selection.value` (the record pointer) and `selection.schema`. A kind panel can follow keys set by panels of any plugin, independently of where those panels are placed. In the reader's panel type, explicit `reads` lists 1 to 4 setter kind references, not key names: `["combine@1/issue-list"]` follows the key that kind sets.
+
+With no explicit `reads`, a kind panel follows its kind's default `selection.reads`, if it has one. An explicit list replaces that default. `refresh.on_event` can't be combined with explicit `reads` and suppresses the kind's default read; use the loader's event payload instead of selection input. See `skill://combine/loaders/SKILL.md` and `skill://combine/space-events/SKILL.md`.
 
 ## Capabilities
 
@@ -78,7 +96,7 @@ A panel type's `params` declares the values a panel may give its loader. It is a
 
 ## Refresh
 
-Every runnable panel's loader runs once after the daemon starts, and again at once when its execution manifest changes or is approved. Without `refresh`, it has no periodic run after that and refreshes only on request. `refresh` holds exactly one of two keys:
+Every runnable panel's loader runs once after the daemon starts, and again at once when its execution manifest changes or is approved. Without `refresh`, it has no periodic run. `refresh` holds exactly one of two keys:
 
 - `interval_secs`, 10 to 86,400: the loader also runs on that period.
 - `on_event`: a list of 1 to 16 triggers, `{ "topic": "agent/review", "schema": {...} }`. The loader runs when a space event matches a trigger. A `topic` is a built-in topic or an `agent/<name>` topic, or a prefix ending in `.*` or `/*`. An `agent/` trigger needs a `schema`; a built-in topic takes none. The schema has `"type": "object"` at the root and uses only these keywords: `type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `default`, `title`, `description`, `minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format`, `items`, `minItems` and `maxItems`. Any other keyword, `$ref` included, is refused at install. `emit_event` refuses a payload that fails the schema with `invalid_payload`. The loader reads the event as `ctx.event` and `ctx.events`: see `skill://combine/loaders/SKILL.md`.
@@ -86,6 +104,8 @@ Every runnable panel's loader runs once after the daemon starts, and again at on
 A matching event is dropped, not queued, while the panel has a run queued or running or is reloading. A run for a later page doesn't count: the event starts a first-page run that replaces it, and the panel's later pages are discarded once that first page's result arrives. An `agent` or `automatic` event (`panel.rendered` and `panel.render_failed` are automatic) is also dropped within 2 seconds of the start of the panel's last event run. The next event run's `ctx.event.coalesced` counts the drops; a run that an ordinary refresh starts has no `ctx.event`.
 
 `refresh_panel` with `panel` asks for a run at high priority; it can still wait in the queue behind running loaders. It answers at once with `panel`, `revision` and `generation`. Follow the run with `panel_status`. It is refused with `not_a_plugin_panel`, `space_loading`, `untrusted`, `plugin_unavailable` or `invalid_params`.
+
+A View's automatic `refresh` requires a current authorized first-page draw. It can use only an Interval target's existing deadline and queue; it can't start Manual or OnEvent work. A trusted gesture keeps the ordinary explicit refresh path.
 
 ## Install
 
@@ -106,7 +126,7 @@ Follow a plugin panel with `panel_status` and `list_panels`. `update_panel` chan
 
 ## In the app
 
-The app draws a plugin panel in a tile like any other panel, with the `records` renderer: a table for rows, issues, pull requests and checks, a log for logs and a chart for series. The panel's header says its state: loading, untrusted, plugin missing, kind missing, failed, current (with its age), stale or last run failed. The user closes and reopens it like any panel.
+The app draws plugin panels in tiles. Direct `produces` panels use the registry records renderer when available: a table for rows, issues, pull requests and checks, a log for logs and a chart for series. Kind panels draw their authored View; exact `{}` falls back only if the record type has a default renderer. The panel's header says its state: loading, untrusted, plugin missing, kind missing, failed, current (with its age), stale or last run failed. The user closes and reopens it like any panel.
 
 ## Approval
 

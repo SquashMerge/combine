@@ -11,7 +11,6 @@ mod mcp_support;
 mod panel_support;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -573,8 +572,7 @@ both_eras!(an_api_without_sources_lists_none);
 
 fn write_script(dir: &ShortTempDir, name: &str, body: &str) -> String {
     let path = dir.path().join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("a script");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("executable");
+    combined::testing::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     path.to_str().expect("a UTF-8 path").to_owned()
 }
 

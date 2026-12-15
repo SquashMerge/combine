@@ -4,12 +4,14 @@ mod shim_support;
 
 use std::time::Duration;
 
+use combined::core::RecordType;
 use combined::rpc::ServeOptions;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck};
 
 const SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
+const VIEW_GUIDE_URI: &str = "skill://combine/plugins/references/view-language.md";
 
 /// A server with a terminal in its project folder, whose space the daemon already lists.
 fn server() -> PanelServer {
@@ -59,25 +61,55 @@ fn skills_are_listed_got_read_and_verified_through_the_shim() {
 
     let listed = shim.request_modern("skills/list", json!({}));
     let skills = listed["result"]["skills"].as_array().expect("skills");
-    assert_eq!(skills.len(), 4, "{listed}");
+    let names = ["panels", "loaders", "space-events", "plugins"];
+    assert_eq!(skills.len(), names.len(), "{listed}");
 
-    for entry in skills {
+    let mut all_uris = Vec::new();
+    for (entry, name) in skills.iter().zip(names) {
         let uri = entry["uri"].as_str().expect("skill uri");
+        assert_eq!(uri, format!("skill://combine/{name}/SKILL.md"));
         let got = shim.request_modern("skills/get", json!({"uri": uri}));
         assert_eq!(&got["result"]["skill"], entry, "{got}");
 
-        for resource in entry["resources"].as_array().expect("resources") {
-            let uri = resource["uri"].as_str().expect("resource uri");
+        let mut expected = vec![uri.to_owned()];
+        if name == "loaders" {
+            expected.extend(
+                RecordType::ALL
+                    .iter()
+                    .map(|rt| format!("skill://combine/loaders/references/{}.json", rt.short())),
+            );
+            expected.push("skill://combine/loaders/references/envelope.json".to_owned());
+        } else if name == "plugins" {
+            expected.push(VIEW_GUIDE_URI.to_owned());
+        }
+        let resources = entry["resources"].as_array().expect("resources");
+        let uris: Vec<&str> = resources
+            .iter()
+            .map(|resource| resource["uri"].as_str().expect("resource uri"))
+            .collect();
+        assert_eq!(uris, expected, "{name}");
+        all_uris.extend(expected);
+
+        for (resource, uri) in resources.iter().zip(uris) {
             let read = shim.request_modern("resources/read", json!({"uri": uri}));
             let content = &read["result"]["contents"][0];
             let text = content["text"].as_str().unwrap_or_else(|| panic!("{read}"));
+            assert_eq!(content["uri"], uri);
             assert_eq!(
                 resource["digest"],
                 Value::String(format!("sha256:{}", sha256_hex(text))),
                 "{uri}"
             );
             assert_eq!(resource["size"].as_u64(), Some(text.len() as u64), "{uri}");
-            let mime = if uri.ends_with("/SKILL.md") {
+            let mime = if uri == VIEW_GUIDE_URI {
+                assert_eq!(
+                    text.as_bytes(),
+                    include_bytes!(
+                        "../../combined/src/mcp_server/skills/plugins/references/view-language.md"
+                    )
+                );
+                "text/markdown"
+            } else if uri.ends_with("/SKILL.md") {
                 "text/markdown"
             } else {
                 "application/json"
@@ -85,6 +117,15 @@ fn skills_are_listed_got_read_and_verified_through_the_shim() {
             assert_eq!(content["mimeType"], mime, "{uri}");
         }
     }
+
+    let listed = shim.request_modern("resources/list", json!({}));
+    let uris: Vec<&str> = listed["result"]["resources"]
+        .as_array()
+        .expect("resources")
+        .iter()
+        .map(|resource| resource["uri"].as_str().expect("resource uri"))
+        .collect();
+    assert_eq!(uris, all_uris, "{listed}");
 }
 
 // AC15

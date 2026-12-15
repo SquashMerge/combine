@@ -6,13 +6,13 @@ description: Show Mermaid diagrams and Markdown notes as Combine panels next to 
 
 ## What a panel is
 
-A panel is a tab beside this terminal in the Combine app. It belongs to this terminal's space, which is fixed when the MCP connection opens. Three renderers draw static content:
+Most panels are tabs beside this terminal in the Combine app. A panel belongs to this terminal's space, which is fixed when the MCP connection opens. Three renderers take static input:
 
 - `mermaid`: Mermaid 12.1.0 syntax, checked by Pele 1.13.0, the renderer the app uses.
 - `markdown`: CommonMark without raw HTML.
 - `records`: records you pass in, drawn as a table, a log or a chart for supported types. It opens in a window over the app rather than in a tab: see Show records.
 
-Another kind, the plugin panel, runs a loader and has no content, and the built-in Events panel shows space events. See `skill://combine/plugins/SKILL.md`.
+A plugin panel runs a loader instead of taking static content, and the built-in Events panel shows space events. See `skill://combine/plugins/SKILL.md`.
 
 ## Draw and repair a diagram
 
@@ -72,7 +72,11 @@ Give `create_panel` or `show_diagram` an `idempotency_key` of 1 to 256 bytes whe
 
 ## Placement
 
+There are no panel groups, group definitions, or group placement. Place each eligible panel individually, from the app's panel picker or with `create_panel`.
+
 `placement` is the ID of a layout tile, a hint. The new panel becomes a tab, the active one, in that tile, or in the first tile when none is named or the named tile is gone from the layout. It never makes a new tile. A records panel takes no `placement`.
+
+Panels from different plugins can follow the selection keys their panel types read or react to space events. That works wherever the panels sit; putting them together in a tile doesn't link them. See `skill://combine/plugins/SKILL.md` and `skill://combine/space-events/SKILL.md`.
 
 ## IDs, titles and updates
 

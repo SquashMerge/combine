@@ -89,11 +89,18 @@ static SPACE_EVENTS: [SkillFile; 1] = [SkillFile {
     text: include_str!("skills/space-events/SKILL.md"),
 }];
 
-static PLUGINS: [SkillFile; 1] = [SkillFile {
-    path: "SKILL.md",
-    mime_type: MARKDOWN,
-    text: include_str!("skills/plugins/SKILL.md"),
-}];
+static PLUGINS: [SkillFile; 2] = [
+    SkillFile {
+        path: "SKILL.md",
+        mime_type: MARKDOWN,
+        text: include_str!("skills/plugins/SKILL.md"),
+    },
+    SkillFile {
+        path: "references/view-language.md",
+        mime_type: MARKDOWN,
+        text: include_str!("skills/plugins/references/view-language.md"),
+    },
+];
 
 /// The shipped skills, in catalog order.
 static SKILLS: [Skill; 4] = [
