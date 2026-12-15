@@ -80,6 +80,7 @@ jobs:
       # user's home, outside the checkout (so trellis never indexes build output) and outside
       # RUNNER_TEMP (wiped after every job), keeps incremental builds warm between runs. Only this
       # job uses it, one job at a time; the host's cleanup hook prunes it under disk pressure.
+      # ghrunner also runs mimir's first-party runners: one trust domain by owner decision (SPEC.md).
       - name: Set the build directory
         run: echo "CARGO_TARGET_DIR=$HOME/ci-targets/combine" >>"$GITHUB_ENV"
 
