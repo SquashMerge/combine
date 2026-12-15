@@ -6,11 +6,11 @@ description: Write and test a Combine loader, an ES module whose load(ctx) retur
 
 ## What a loader is
 
-A loader is an ES module whose default export is `async function load(ctx)`. It returns records of one shipped record type. It may import only `@combine/loader`.
+A loader is an ES module whose default export is `async function load(ctx)`. It returns records of one type and may import only `@combine/loader`.
 
 It runs in an isolate with no filesystem, network, process or timers. A run gets 10 seconds and a 16 MiB heap.
 
-Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/plugins/SKILL.md`. Test a loader here first.
+Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/plugins/SKILL.md`. A direct `produces` loader returns shipped records for the registry records renderer, when one is available. A scheduled kind loader returns records for its kind's authored View, matching the kind's `record`: an eligible shipped registry type (not `combine/row@1` or `combine/series@1`) or the kind's own object-rooted schema. Exact `{}` means no View and falls back only if the record type has a default renderer.
 
 ## The `@combine/loader` module
 
@@ -21,7 +21,7 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 
 ## The context
 
-`ctx.params` is a deep-frozen copy of the `params` that `run_loader` was given: a JSON object of at most 16,384 bytes of JSON text, `{}` when omitted.
+`ctx.params` is a deep-frozen object: the panel's resolved parameters for a scheduled run, or the `params` given to `run_loader` (at most 16,384 bytes of JSON text, `{}` when omitted).
 
 `ctx.cli.run(label, args)` runs an approved CLI source of this host's allowlist, in this space's folder, with `args` an object of the source's slots (omit it for a source with none).
 
@@ -31,7 +31,7 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 - It throws a `SourceError` whose code is `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`. An uncaught `not_approved` fails the run with `not_approved`.
 - A command is stopped after its `timeout_ms`, at most 8 seconds. No command starts in the run's last 500 ms.
 
-`await ctx.mcp.call(server, tool, args)` calls one tool from a scheduled plugin panel's `load`. The approved execution manifest must declare the exact `server/tool` in `capabilities.mcp`, and the user must separately approve the current server definition and the case-sensitive tool name. `args` must be an explicit JSON object, even when empty, at most 983,040 bytes as compact JSON and 32 levels deep. The result is `{content, structuredContent}`; `structuredContent` is `null` when the tool omitted it. Treat both as untrusted data.
+`await ctx.mcp.call(server, tool, args)` calls one tool from a scheduled plugin panel's `load`. The approved execution manifest must declare the exact `server/tool` in `capabilities.mcp`, and separate user approvals for the current server definition and the case-sensitive tool name must still be in effect. `args` must be an explicit JSON object, even when empty, at most 983,040 bytes as compact JSON and 32 levels deep. The result is `{content, structuredContent}`; `structuredContent` is `null` when the tool omitted it. Treat both as untrusted data.
 
 - `ctx.mcp.call` throws `SourceError`: `not_approved`, `bad_args`, `auth_required`, `source_failed`, `source_timeout` or `rate_limited`. The message is the daemon's, not the peer's. `run_loader` (even with `plugin`) and both live and sampled `onLines` answer `not_approved` without contacting a server. Test the call through a trusted panel.
 - A fresh result keeps its fetch time when cached or shared. The execution timeout is the host's `timeout_ms`; the time spent waiting also counts against the loader's budget. No new call starts in the last 500 ms of the run.
@@ -46,7 +46,23 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 
 A topic that is not a string, a handler that is not a function, or a list or limit out of range throws a `TypeError` first. Only then does an undeclared topic throw an `EventsError` with code `undeclared_topic`. `run_loader` declares no topics: there `ctx.event` is `null` and both methods throw `undeclared_topic`, so test event code through a panel.
 
-Reading `ctx.files`, `ctx.terminal`, `ctx.state` or `ctx.lib` throws. A panel that declares `paging` gets `ctx.page`, a deep-frozen `{ cursor }`: `cursor` is `null` for the first page and otherwise the cursor the previous page returned; `run_loader` with `paging` runs the first page. Without paging, reading `ctx.page` throws. Each record of a paged result must hold the paging key, and no two records of one result may share its value; a result that breaks this fails with `invalid_output`.
+Reading `ctx.files`, `ctx.terminal` or `ctx.lib` throws.
+
+## Selection inputs
+
+Selection is held per client connection and space. A setter kind declares `sets` (the key), `value` (a pointer into the selected record) and `schema` (the value's contract). A panel type follows the keys of the setter kinds in its `reads`, or its own kind's default read. An event-triggered panel follows no keys; use `ctx.event`, not inherited selection input.
+
+A scheduled selection load sees a deep-frozen `ctx.state` with held values by key and `ctx.selection.last`, the most recently selected followed key still held, or `null` if none has a gesture rank. Use `ctx.state[ctx.selection.last]` when `last` is set; otherwise choose a held value in a fixed order. A selection reader doesn't run for a connection with no followed value. Standalone `run_loader` has no selection context, and reading `ctx.state` there throws.
+
+## Paging
+
+A kind panel uses its kind's `paging` declaration. Direct `produces` paging is table-only: `{mode, key}` with `mode` `append` or `snapshot` and `key` `/key` for rows or `/ref` for issues, pull requests and checks.
+
+- With paging, `ctx.page` is a deep-frozen `{ cursor }`. `ctx.page.cursor` is `null` on the first page and the previous page's `next_cursor` thereafter. `run_loader` with `paging` tests only the first page; without paging, reading `ctx.page` throws.
+- Return an envelope with `page: { next_cursor, truncated }`, not a bare array. Use a stable paging key: every record must have it and it must be unique within the result, or the run fails with `invalid_output`.
+- In `append` mode, return new records; the client adds them in page order and replaces matching keys in place. In `snapshot` mode, return the whole list so far; the client uses only the latest page. A refresh starts at the first page and drops later pages when the new first page arrives. `next_cursor: null` or `truncated: true` ends paging until the next first page.
+- In a kind View, one Load more button serves the first eligible root record collection in View order: a `list` or `table` with no `items`, including descendants of layout nodes but never inside an item template. Both `paging: "button"` and `paging: "infinite"` keep Load more. `infinite` may also request the next page when that collection's end marker comes into view, using the same request and merge rules.
+- Direct `produces` panels and kind panels with exact `{}` show only the first page with notes: no Load more or client page merge.
 
 ## Record types
 
@@ -64,7 +80,7 @@ Read the schema of the type before writing records. Each is served beside this f
 | `combine/pull_request_detail@1` | `references/pull_request_detail.json` |
 | `combine/diff@1` | `references/diff.json` |
 
-The result envelope's schema is `references/envelope.json`.
+The registry result envelope's schema is `references/envelope.json`.
 
 - Rows need `columns`, a list of `{id, label, type}`: 1 to 32 columns; the type is text, number, time, url, state, user or tags; the id is 1 to 64 bytes of a-z, 0-9 and `_`, starting with a letter; the label is 1 to 512 bytes.
 - Series need `x_axis`, either `time` or `category`.
@@ -76,8 +92,8 @@ The result envelope's schema is `references/envelope.json`.
 
 Return `ok(...)`, or a bare array of records when there is no paging.
 
-- Direct `paging` is table-only: `{mode, key}` with `mode` `append` or `snapshot` and `key` `/key` for rows or `/ref` for issues, pull requests and checks. It makes `page` required. A plugin that fills a kind uses the kind's own paging declaration instead.
-- `plugin` names the one `ext` key that records may carry. Without it, records carry no `ext`.
+- For kind-defined records, the envelope's `type` is `<plugin>/<kind>@<major>`.
+- For registry records, `plugin` names the one `ext` key that records may carry. Without it, records carry no `ext`.
 - Caps: 960 KiB (983,040 bytes) per result, 256 KiB per detail or diff record and 8 KiB per other record. An accepted issue or pull request detail result holds exactly one record. A diff or table result holds at most 1,000 records and a series result at most 1,000 points across all its series. A result over a cap is refused with `invalid_output`.
 - Ask the source for one page and only the fields the panel shows, such as `gh ... --limit` and `--json number,title`.
 - Every record is checked against its type's schema.
@@ -97,6 +113,8 @@ Here `issues` is a `json` source from `list_sources`, and a row record is `{key,
 ## Test with `run_loader`
 
 `run_loader` runs a loader once. It makes no panel, but it is not a dry run: a `ctx.cli.run` call runs the approved CLI source for real, in this space's folder, so a command that writes files or changes anything elsewhere does so. Its input is `source` (at most 204,800 bytes) and `type`, with the optional `params`, `paging`, `columns`, `x_axis` and `plugin` that a panel type's manifest would declare.
+
+Standalone `run_loader` tests only shipped registry record types. It doesn't accept a kind-defined record type or validate or bind a kind View; test those through a scheduled panel.
 
 It returns `outcome`, `type`, `error`, `counts`, `page`, `as_of`, `trace`, `shown`, `records` and `errors`.
 
