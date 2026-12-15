@@ -17,9 +17,15 @@ export type ViewGestureRequest =
   | { kind: 'actions'; trigger: ViewGesture; actions: readonly BoundAction[] }
   | { kind: 'clear_selection'; trigger: { kind: 'key'; key: 'Escape' } };
 
+export interface ViewVisibilityActions {
+  enabled(): boolean;
+  send(trigger: { kind: 'appear' | 'disappear' }, actions: readonly BoundAction[]): void;
+}
+
 export interface ViewInteraction {
   enabled(): boolean;
   send(request: ViewGestureRequest): void;
+  visibility?: ViewVisibilityActions;
   selection?: { pointer: string; held?: SelectionValue; canClear(): boolean };
 }
 
