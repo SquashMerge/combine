@@ -35,7 +35,7 @@ This machine runs several projects' builds and test suites. Heavy work is serial
 Pick by how long the job can take: light work runs directly, a short check on an already-built target dir goes small, anything cold, long or workspace-wide goes medium, and measurements go large.
 
 - **Light work runs directly:** `cargo check` and `cargo fmt`, including `cargo fmt --all --check`. Don't queue it as medium, where it waits behind whole builds.
-- **Small (`heavy-small.sh`)** has its own queue and slot (one by default, `MIMIR_HEAVY_SMALL_SLOTS`), apart from the two main slots, so it never waits behind a medium or large job. Use it for short, bounded checks on a target dir that's already built:
+- **Small (`heavy-small.sh`)** has its own queue and two slots, apart from the two main slots, so it never waits behind a medium or large job. `heavy-small.sh` sets `MIMIR_HEAVY_SMALL_SLOTS=2`; anything that takes the small tier another way must set it too, or it waits for slot 1 while slot 2 sits idle. Use it for short, bounded checks on a target dir that's already built:
   - one test binary or a few targeted tests: `cargo test -p combined --test ports -- --test-threads=4`;
   - `cargo clippy` or a build of one crate.
 
