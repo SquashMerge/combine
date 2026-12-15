@@ -95,7 +95,7 @@ function pullOf(data, scope, id) {
   if (![additions, deletions].every((n) => Number.isSafeInteger(n) && n >= 0)) throw new Malformed();
   const display = {
     title: clip(nonempty(data.title), 512),
-    author: clip(authorOf(data.author), 4096),
+    author: clip(pullAuthorOf(data.author), 4096),
     head: clip(nonempty(data.headRefName), 4096),
     base: clip(nonempty(data.baseRefName), 4096),
   };
@@ -175,6 +175,11 @@ function checksOf(rollup) {
   }
   const total = checks.length;
   return { state: failed ? "Failing" : pending ? "Pending" : total ? "Passing" : "None", total, failed };
+}
+
+function pullAuthorOf(actor) {
+  // gh marshals a missing PR actor as an app with an empty login suffix.
+  return actor?.is_bot === true && actor.login === "app/" ? "ghost" : authorOf(actor);
 }
 
 function authorOf(actor) {

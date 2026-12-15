@@ -1431,12 +1431,34 @@ async fn github_g3_pr_detail_maps_and_bounds_export() {
     data["comments"] = json!([
         gh_comment("octocat", DETAIL_UPDATED, "first"),
         {"author":null, "createdAt":DETAIL_UPDATED, "body":"second"},
-        gh_comment("", DETAIL_UPDATED, "third")
+        gh_comment("", DETAIL_UPDATED, "third"),
+        gh_comment("app/", DETAIL_UPDATED, "fourth")
     ]);
     for (native, draft, mapped, actor, author) in [
         ("oPeN", true, "Draft", json!({"login":"octocat"}), "octocat"),
         ("ClOsEd", true, "Closed", Value::Null, "ghost"),
         ("MERGED", false, "Merged", json!({"login":""}), "ghost"),
+        (
+            "OPEN",
+            false,
+            "Open",
+            json!({"is_bot":true, "login":"app/"}),
+            "ghost",
+        ),
+        (
+            "OPEN",
+            false,
+            "Open",
+            json!({"is_bot":true, "login":"app/dependabot"}),
+            "app/dependabot",
+        ),
+        (
+            "OPEN",
+            false,
+            "Open",
+            json!({"is_bot":false, "login":"app/"}),
+            "app/",
+        ),
     ] {
         data["state"] = json!(native);
         data["isDraft"] = json!(draft);
@@ -1460,7 +1482,8 @@ async fn github_g3_pr_detail_maps_and_bounds_export() {
             json!([
                 detail_comment("octocat", DETAIL_UPDATED, "first"),
                 detail_comment("ghost", DETAIL_UPDATED, "second"),
-                detail_comment("ghost", DETAIL_UPDATED, "third")
+                detail_comment("ghost", DETAIL_UPDATED, "third"),
+                detail_comment("app/", DETAIL_UPDATED, "fourth")
             ])
         );
         assert!(detail.get("comments_total").is_none());
@@ -1770,6 +1793,15 @@ async fn github_g3_diff_parses_git_sections() {
         " keep\r\n---data\r\n+++data\r\n keep too\r\n@@ -7 +7 @@\r\n-old\r\n",
         "\\ No newline at end of file\r\n+new\r\n\\ No newline at end of file",
     );
+    let adjacent = concat!(
+        "diff --git a/adjacent b/adjacent\n--- a/adjacent\n+++ b/adjacent\n",
+        "@@ -1 +1 @@\n-old\n+new\n@@ -2 +2 @@\n-before\n+after\n",
+    );
+    let anchored = concat!(
+        "diff --git a/anchored b/anchored\n--- a/anchored\n+++ b/anchored\n",
+        "@@ -0,0 +1 @@\n+intro\n@@ -1 +2 @@\n-old\n+new\n",
+        "@@ -2 +2,0 @@\n-removed\n@@ -2,0 +3 @@\n+tail\n",
+    );
     let mut renamed = diff_record("new and space", "Renamed", rename, false, [0, 0]);
     renamed["old_path"] = json!("old b/side");
     let mut copied = diff_record("café-copy", "Copied", copy, false, [0, 0]);
@@ -1783,6 +1815,8 @@ async fn github_g3_diff_parses_git_sections() {
         binary,
         binary_space,
         binary_blocks,
+        adjacent,
+        anchored,
         edited,
     ]
     .concat())
@@ -1798,6 +1832,8 @@ async fn github_g3_diff_parses_git_sections() {
             diff_record("bin", "Modified", binary, true, [0, 0]),
             diff_record("bin and /dev/null", "Modified", binary_space, true, [0, 0]),
             diff_record("data", "Modified", binary_blocks, true, [0, 0]),
+            diff_record("adjacent", "Modified", adjacent, false, [2, 2]),
+            diff_record("anchored", "Modified", anchored, false, [3, 2]),
             diff_record("é with space", "Modified", edited, false, [2, 2]),
         ]
     );
@@ -1805,6 +1841,37 @@ async fn github_g3_diff_parses_git_sections() {
     let observation = run("").await;
     assert!(passed(&observation).records.is_empty());
     assert_pr_page(DIFF, &observation.0);
+
+    let sha256 = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813";
+    let sha256_add = empty_add.replace("e69de29", &sha256[..7]);
+    let sha256_delete = empty_delete
+        .replace("0000000", &"0".repeat(64))
+        .replace("e69de29", sha256);
+    let observation = run(&[sha256_add.as_str(), &sha256_delete].concat()).await;
+    assert_eq!(
+        passed(&observation).records,
+        [
+            diff_record("empty", "Added", &sha256_add, false, [0, 0]),
+            diff_record("gone", "Deleted", &sha256_delete, false, [0, 0]),
+        ]
+    );
+    let same_index = "index abcd123..abcd123\n";
+    let same_mode = [mode, same_index].concat();
+    let same_rename = [rename, same_index].concat();
+    let same_copy = [copy, same_index].concat();
+    let observation = run(&[same_mode.as_str(), &same_rename, &same_copy].concat()).await;
+    let records = &passed(&observation).records;
+    assert_eq!(records.len(), 3);
+    for (record, (status, patch)) in records.iter().zip([
+        ("Modified", &same_mode),
+        ("Renamed", &same_rename),
+        ("Copied", &same_copy),
+    ]) {
+        assert_eq!(record["status"], status);
+        assert_eq!(record["patch"], patch.as_str());
+        assert_eq!(record["additions"], 0);
+        assert_eq!(record["deletions"], 0);
+    }
 
     let before = added_diff("neighbor", "first");
     let path = "file with b/side";
@@ -1847,6 +1914,12 @@ async fn github_g3_diff_parses_git_sections() {
         "preamble\n".to_owned() + mode,
         edited.replace("diff --git", "diff --cc"),
         edited.replace("@@ -1,3", "@@ -1,4"),
+        adjacent.replace("@@ -2 +2 @@", "@@ -2 +1 @@"),
+        adjacent.replace("@@ -2 +2 @@", "@@ -1 +2 @@"),
+        adjacent.replace("@@ -1 +1 @@", "@@ -3 +1 @@"),
+        adjacent.replace("@@ -1 +1 @@", "@@ -1 +3 @@"),
+        anchored.replace("@@ -2,0 +3 @@", "@@ -1,0 +3 @@"),
+        anchored.replace("@@ -2 +2,0 @@", "@@ -2 +1,0 @@"),
         edited.replace("@@ -7", "@@ -9007199254740992"),
         edited.replace("\\ No newline at end of file", "\\ No newline"),
         edited.replace("+++ b/é with space", "+++ b/wrong"),
@@ -1857,6 +1930,15 @@ async fn github_g3_diff_parses_git_sections() {
         mode.replace("new mode 100755", "new file mode 100755"),
         mode.replace("old mode 100644\n", ""),
         mode.replace("new mode 100755", "new mode 100644"),
+        empty_add.replace("e69de29", "abcd123"),
+        empty_delete.replace("e69de29", "abcd123"),
+        empty_add.replace("e69de29", "e69"),
+        empty_delete.replace("e69de29", "e69de29f"),
+        sha256_add.replace("473a0f4", "473a0f5"),
+        empty_add.replace("index 0000000..e69de29\n", ""),
+        same_mode.replace("..abcd123", "..abcd124"),
+        same_rename.replace("..abcd123", "..abcd124"),
+        same_copy.replace("..abcd123", "..abcd124"),
         copy.replace("\\303\\251", "\\377"),
         copy.replace("\\303\\251", "\\000"),
         copy.replace("\\303\\251", "\\q"),

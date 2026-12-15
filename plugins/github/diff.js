@@ -9,6 +9,11 @@ const PATCH_BYTES = 196608;
 const RECORD_BYTES = 262144;
 const RESULT_BYTES = 983040;
 const MAX_FILES = 1000;
+// Git's SHA-1 and SHA-256 object IDs for the empty blob.
+const EMPTY_BLOBS = [
+  "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+  "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+];
 
 export default async function load(ctx) {
   const selected = selectionOf(ctx);
@@ -137,9 +142,18 @@ function section(lines) {
     [additions, deletions] = hunks(lines, status);
   }
   requireDiff(!hasMarkers || hasHunks);
-  requireDiff(binary || hasHunks || status !== "Modified" || meta.oldMode !== undefined);
+  requireDiff(binary || hasHunks || headerOnly(status, meta));
   requireDiff(lines.done || lines.starts(HEADER));
   return { path, old_path, status, mode, binary, additions, deletions, start, end: lines.start };
+}
+
+function headerOnly(status, { index, oldMode }) {
+  if (status === "Added" || status === "Deleted") {
+    const oid = status === "Added" ? index?.after : index?.before;
+    return oid !== undefined && EMPTY_BLOBS.some((empty) => empty.startsWith(oid));
+  }
+  return (status !== "Modified" || oldMode !== undefined) &&
+    (index === undefined || index.before === index.after);
 }
 
 function metadata(lines) {
@@ -152,8 +166,8 @@ function metadata(lines) {
       const key = { "old mode": "oldMode", "new mode": "newMode",
         "new file mode": "created", "deleted file mode": "deleted" }[match[1]];
       once(meta, key, parseInt(match[2], 8));
-    } else if ((match = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: ([0-7]{6}))?$/.exec(line))) {
-      once(meta, "index", { before: /^0+$/.test(match[1]), after: /^0+$/.test(match[2]),
+    } else if ((match = /^index ([0-9a-f]{4,64})\.\.([0-9a-f]{4,64})(?: ([0-7]{6}))?$/.exec(line))) {
+      once(meta, "index", { before: match[1], after: match[2],
         mode: match[3] === undefined ? null : parseInt(match[3], 8) });
     } else if ((match = /^(similarity|dissimilarity) index (100|[0-9]{1,2})%$/.exec(line))) {
       once(meta, match[1], Number(match[2]));
@@ -190,7 +204,7 @@ function identity([oldPath, path], meta) {
   requireDiff(!(added && removed) && (!(added || removed) || (!modes && !move)));
   if (before !== undefined) requireDiff((before === null) === added && (after === null) === removed);
   if (index !== undefined) {
-    requireDiff(index.before === added && index.after === removed);
+    requireDiff(/^0+$/.test(index.before) === added && /^0+$/.test(index.after) === removed);
     requireDiff(index.mode === null || (!modes && index.mode === (created ?? deleted ?? index.mode)));
   }
   if (move) {
@@ -290,6 +304,8 @@ function hunks(lines, status) {
   let deletions = 0;
   let oldEnded = false;
   let newEnded = false;
+  let oldThrough = 0;
+  let newThrough = 0;
   while (lines.starts("@@ ")) {
     const match = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: [\s\S]*)?$/.exec(lines.short());
     requireDiff(match !== null);
@@ -298,6 +314,12 @@ function hunks(lines, status) {
     let old = Number(match[2] ?? 1);
     let fresh = Number(match[4] ?? 1);
     requireDiff(validRange(oldStart, old) && validRange(newStart, fresh) && (old || fresh));
+    // Nonempty ranges start on a line; empty ranges are anchored after that line.
+    const oldAt = old ? oldStart - 1 : oldStart;
+    const newAt = fresh ? newStart - 1 : newStart;
+    requireDiff(oldAt >= oldThrough && newAt >= newThrough);
+    oldThrough = oldAt + old;
+    newThrough = newAt + fresh;
     requireDiff(status !== "Added" || (oldStart === 0 && old === 0));
     requireDiff(status !== "Deleted" || (newStart === 0 && fresh === 0));
     lines.advance();
