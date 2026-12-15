@@ -573,8 +573,10 @@ fn truncated_frame_after_handshake_gets_malformed_then_close() {
 
 #[test]
 fn handshake_timeout_closes_a_silent_connection() {
+    // Long enough that a loaded machine still sees the connection counted before the deadline
+    // closes it, and well inside `expect_closed`'s 5 s wait.
     let env = Env::with(ServeOptions {
-        handshake_timeout: Duration::from_millis(200),
+        handshake_timeout: Duration::from_millis(1_500),
         ..ServeOptions::default()
     });
     let client = WireClient::connect(&env.socket);

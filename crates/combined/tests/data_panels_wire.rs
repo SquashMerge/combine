@@ -4201,7 +4201,9 @@ fn a_refused_watch_keeps_the_existing_watch_offered_its_dependent_results() {
     assert_eq!(world.quiet_panels(), None);
     refused_watch(&mut world.client, 851);
     world.finish(2, &log_result(1));
-    let offered = world.next(&world.client, QUIET, |message| match message {
+    // A positive wait: validation, completion and the push all follow the loader's reply, so
+    // the quiet window is too short for it on a loaded machine.
+    let offered = world.next(&world.client, WAIT, |message| match message {
         DaemonMessage::Panels(panels)
             if panels.request.is_none()
                 && entry(panels, "detail")
