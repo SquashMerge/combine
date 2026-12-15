@@ -311,6 +311,20 @@ export function compareCells(a: Cell, b: Cell): number {
   return a.text.localeCompare(b.text, undefined, { numeric: true, sensitivity: 'base' });
 }
 
+/**
+ * The order of two cells in a sorted column. A time cell without a time sorts after every timed
+ * cell in either direction, and two of them compare equal so the sort keeps their load order.
+ */
+export function compareSorted(a: Cell, b: Cell, descending: boolean): number {
+  if (a.kind === 'time') {
+    const aMissing = a.time === null;
+    const bMissing = b.time === null;
+    if (aMissing && bMissing) return 0;
+    if (aMissing !== bMissing) return aMissing ? 1 : -1;
+  }
+  return (descending ? -1 : 1) * compareCells(a, b);
+}
+
 /** The value a cell is filtered on: a state's word, else the shown text; empty when blank. */
 export function filterValue(cell: Cell, shown: string): string {
   const value = cell.state !== null ? cell.state.word : shown;
