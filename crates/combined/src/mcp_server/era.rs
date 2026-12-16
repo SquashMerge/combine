@@ -1,5 +1,5 @@
 //! The two protocol eras. A request is modern when its `params._meta` holds the protocol version
-//! key, and legacy otherwise; the era is read per request and nothing about it is stored.
+//! key, and legacy otherwise. Channel enrollment for list changes doesn't change this choice.
 //!
 //! Nothing here builds a JSON tree. `_meta` is read through typed probes into borrowed `RawValue`
 //! slices, so a client's `clientInfo` or any other member is skipped, never copied or logged.
@@ -184,7 +184,7 @@ pub(super) fn read(id: &str, params: Option<&RawValue>) -> EraRead {
 pub(super) fn discover_result(id: &str, instructions: &str) -> JsonRpcMessage {
     let supported: Vec<String> = MODERN_VERSIONS.iter().map(|v| quoted(v)).collect();
     let body = format!(
-        r#"{{"supportedVersions":[{}],"capabilities":{{"tools":{{}},"resources":{{}},"extensions":{{"io.modelcontextprotocol/skills":{{}},"io.modelcontextprotocol/events":{{}}}}}},"instructions":{}}}"#,
+        r#"{{"supportedVersions":[{}],"capabilities":{{"tools":{{}},"resources":{{}},"extensions":{{"io.modelcontextprotocol/skills":{{}},"io.modelcontextprotocol/events":{{"listChanged":true}}}}}},"instructions":{}}}"#,
         supported.join(","),
         quoted(instructions)
     );

@@ -7,13 +7,15 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use combine_protocol::{CreatedBy, PanelError, PanelState, RenderStatus, Renderer};
+use combine_protocol::{CreatedBy, JsonRpcMessage, PanelError, PanelState, RenderStatus, Renderer};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::api::PanelApi;
 use super::era::{Caching, Era};
-use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
+use super::jsonrpc::{
+    clip, error_reply, fits, present, quoted, result_reply, INTERNAL_ERROR, SERDE_TEXT_MAX,
+};
 use super::{tool_error_code, McpServer};
 use crate::core::{
     check_mcp_emit, check_patterns, finish_lines_run, finish_run, records_file, topics_dts_typed,
@@ -1104,24 +1106,25 @@ impl McpServer {
         closed: &AtomicBool,
         id: &str,
         era: Era,
-    ) -> Option<String> {
+    ) -> Option<JsonRpcMessage> {
+        let answer = |result: String| result_reply(Some(id), &result);
         let (reply, entry) = match tool {
             Tool::Create => self.create(arguments, api, closed),
             Tool::Update => self.update(arguments, api, closed),
             Tool::Show => self.show(arguments, api, closed),
             Tool::Remove => self.remove(arguments, api, closed),
-            Tool::Status => return Some(self.status(arguments, api).result(era)),
-            Tool::List => return Some(self.list(arguments, api, id, era)),
-            Tool::Emit => return Some(self.emit_event(arguments, api, era)),
+            Tool::Status => return Some(answer(self.status(arguments, api).result(era))),
+            Tool::List => return Some(answer(self.list(arguments, api, id, era))),
+            Tool::Emit => return Some(answer(self.emit_event(arguments, api, era))),
             Tool::ListTopics => return Some(self.list_event_topics(arguments, api, id, era)),
-            Tool::RunLoader => return Some(self.run_loader(arguments, api, era)),
-            Tool::ListSources => return Some(self.list_sources(arguments, api, id, era)),
-            Tool::Subscribe => return Some(self.subscribe_events(arguments, api, era)),
-            Tool::Unsubscribe => return Some(self.unsubscribe_events(arguments, api, era)),
+            Tool::RunLoader => return Some(answer(self.run_loader(arguments, api, era))),
+            Tool::ListSources => return Some(answer(self.list_sources(arguments, api, id, era))),
+            Tool::Subscribe => return Some(answer(self.subscribe_events(arguments, api, era))),
+            Tool::Unsubscribe => return Some(answer(self.unsubscribe_events(arguments, api, era))),
             Tool::RefreshPanel => self.refresh_panel(arguments, api),
         };
         self.audit_call(tool, &entry);
-        reply.map(|reply| reply.result(era))
+        reply.map(|reply| answer(reply.result(era)))
     }
 
     fn audit_call(&self, tool: Tool, entry: &Entry) {
@@ -2058,26 +2061,49 @@ impl McpServer {
         result
     }
 
-    /// The result JSON of `list_event_topics`: the built-in topics and the largest prefix of the
-    /// listened `agent/` topics whose encoded result stays under the cap and fits one frame.
+    /// The built-ins and the largest prefix of plugin and listened `agent/` topics whose
+    /// encoded result stays under the cap and fits one frame.
     fn list_event_topics(
         &self,
         arguments: Option<&RawValue>,
         api: &dyn PanelApi,
         id: &str,
         era: Era,
-    ) -> String {
+    ) -> JsonRpcMessage {
         let args: ListTopicsArgs = match parse_args(arguments) {
             Ok(args) => args,
-            Err(error) => return error.reply().result(era),
+            Err(error) => return result_reply(Some(id), &error.reply().result(era)),
         };
         let list = match api.list_topics() {
             Ok(list) => list,
-            Err(error) => return ToolError::api(&error).reply().result(era),
+            Err(error) => {
+                return result_reply(Some(id), &ToolError::api(&error).reply().result(era))
+            }
         };
         let typescript = args.typescript == Some(true);
-        let entries: Vec<String> = list.topics.iter().map(topic_json).collect();
-        let count = entries.len();
+        let count = list.topics.len();
+        let minimum = BUILT_IN_TOPICS.len().min(count);
+        let cap = self.events.list_topics_max;
+        let mut raw_bytes = 0;
+        let entries: Vec<_> = list
+            .topics
+            .iter()
+            .map(topic_json)
+            .take_while(|row| {
+                raw_bytes += row.len();
+                raw_bytes < cap
+            })
+            .collect();
+        let overflow = || {
+            error_reply(
+                Some(id),
+                INTERNAL_ERROR,
+                "Internal error: built-in event topics cannot fit in the result",
+            )
+        };
+        if entries.len() < minimum {
+            return overflow();
+        }
         let result_of = |kept: usize| {
             let mut text = format!(
                 r#"{{"space":{},"topics":[{}],"truncated":{}"#,
@@ -2098,22 +2124,29 @@ impl McpServer {
             }
             .result(era)
         };
-        let ok =
-            |result: &str| result.len() < self.events.list_topics_max && fits(Some(id), result);
-        let full = result_of(count);
-        if ok(&full) {
-            return full;
+        let ok = |result: &str| result.len() < cap && fits(Some(id), result);
+        // The raw rows are a lower bound. Search their best prefix using the actual era wrapper
+        // and the generated types, which can both add considerable escaping overhead.
+        let largest = result_of(entries.len());
+        if ok(&largest) {
+            return result_reply(Some(id), &largest);
         }
-        let (mut fitting, mut over) = (BUILT_IN_TOPICS.len().min(count), count);
+        let (mut fitting, mut over) = (minimum, entries.len());
+        let mut best = result_of(fitting);
+        if !ok(&best) {
+            return overflow();
+        }
         while over - fitting > 1 {
             let middle = fitting + (over - fitting) / 2;
-            if ok(&result_of(middle)) {
+            let result = result_of(middle);
+            if ok(&result) {
                 fitting = middle;
+                best = result;
             } else {
                 over = middle;
             }
         }
-        result_of(fitting)
+        result_reply(Some(id), &best)
     }
 }
 

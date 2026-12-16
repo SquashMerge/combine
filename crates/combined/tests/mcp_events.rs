@@ -17,9 +17,9 @@ mod panel_support;
 use combine_protocol::{HostId, TermId};
 use combined::core::{
     format_rfc3339_ms, topic_list, unverified_app_message, AppendTime, BuiltIn, BuiltInNote,
-    CallerMatch, EmitRefusal, EventBus, EventLimits, EventPoll, IdSource, ListenedTopic, Listeners,
-    PanelApiError, PatternRefusal, ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
-    TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES, VERIFIED_APPS,
+    CallerMatch, EmitRefusal, EventBus, EventLimits, EventPoll, EventType, IdSource, ListenedTopic,
+    Listeners, PanelApiError, PatternRefusal, ResolvedCaller, SubscribeRefusal, Subscribed,
+    TopicList, TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES, VERIFIED_APPS,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{EventCursor, Millis, SpaceId};
@@ -35,11 +35,663 @@ mod framed {
         wait_until, FakeConfig, FixedHostTrust, HeldLoaderEngine, PanelServer, PanelServerConfig,
     };
     use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, STREAM_WAIT};
-    use panel_support::settled_read_count;
+    use panel_support::{settled_read_count, PanelRig};
 
     const PLUGIN: &str = "plugin/build/ready";
     const AGENT: &str = "agent/ready";
     const PAYLOAD: &str = r#"{ "k" : "\u0061-CANCEL-SECRET" }"#;
+    const LOCK: &str = "plugins.lock.json";
+    const CHANGED: &str = "notifications/events/list_changed";
+
+    fn install(
+        trust: &FixedHostTrust,
+        scope: Scope,
+        name: &str,
+        release: &str,
+        events: Value,
+    ) -> String {
+        trust.install(scope, &[("plugin.json", &json!({
+            "version": 1,
+            "name": name,
+            "release": release,
+            "panels": {"card": {"title": "Build", "produces": "combine/log@1", "loader": "card.js"}},
+            "events": events
+        }).to_string())])
+    }
+
+    fn install_ready(trust: &FixedHostTrust, scope: Scope, release: &str, schema: Value) -> String {
+        install(
+            trust,
+            scope,
+            "build",
+            release,
+            json!({
+                "ready": {"description": "Build is ready", "schema": schema, "emitters": ["agent"]}
+            }),
+        )
+    }
+
+    fn expect_idle_change(wire: &McpWire) {
+        assert_eq!(
+            wire.recv_within(STREAM_WAIT),
+            Some(json!({"jsonrpc": "2.0", "method": CHANGED})),
+            "the idle channel must receive one bare catalogue change"
+        );
+    }
+
+    #[test]
+    fn first_modern_request_before_first_lock_read_enrolls_an_idle_channel() {
+        let trust = Arc::new(FixedHostTrust::new());
+        install_ready(&trust, Scope::Host, "1.0.0", json!({"type": "object"}));
+        let (rig, store) = PanelRig::stalling_with(PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            options: wire_options(),
+            ..PanelServerConfig::default()
+        });
+        let first = store.stall(&rig.space, LOCK);
+        rig.spawn_terminal();
+        let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Modern);
+        assert!(wait_until(STREAM_WAIT, || store.entered()));
+        let cold = wire.call("events/list", json!({}));
+        let names = cold["result"]["events"].as_array().unwrap();
+        assert!(names.iter().all(|event| event["name"] != PLUGIN));
+
+        // No more requests are needed to flush either accepted change.
+        first.release();
+        expect_idle_change(&wire);
+        trust.uninstall(&Scope::Host, "build");
+        expect_idle_change(&wire);
+    }
+
+    #[test]
+    fn first_modern_request_after_held_lock_read_uses_accepted_baseline() {
+        let trust = Arc::new(FixedHostTrust::new());
+        let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}});
+        install_ready(&trust, Scope::Host, "1.0.0", schema.clone());
+        let (rig, store) = PanelRig::stalling_with(PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            options: wire_options(),
+            ..PanelServerConfig::default()
+        });
+        let first = store.stall(&rig.space, LOCK);
+        rig.spawn_terminal();
+        let mut modern = McpWire::open(&rig, cwd_caller(&rig), Era::Modern);
+        let mut legacy = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+        assert!(wait_until(STREAM_WAIT, || store.entered()));
+        first.release();
+        let reads = settled_read_count(&rig.store, &rig.space, LOCK, 2);
+        let visible = legacy.tool("list_event_topics", json!({}));
+        assert!(names(&visible.body).contains(&PLUGIN));
+
+        let first = modern.call("events/list", json!({}));
+        assert_eq!(
+            first["result"]["events"][BUILT_IN_TOPICS.len()]["name"],
+            PLUGIN
+        );
+        assert!(modern.barrier().is_empty(), "no initial notice");
+
+        // Pin the replacement, then emit through it to confirm the verified snapshot and
+        // lock result are both accepted. A new release/hash alone isn't a catalogue change.
+        let hash = install_ready(&trust, Scope::Host, "1.1.0", schema);
+        rig.store.write_outside(
+            &rig.space,
+            LOCK,
+            json!({"version":1,"plugins":{"build":{"release":"1.1.0","hash":hash}}})
+                .to_string()
+                .into_bytes(),
+        );
+        settled_read_count(&rig.store, &rig.space, LOCK, reads + 1);
+        assert!(
+            !legacy
+                .tool("emit_event", json!({"topic":PLUGIN,"payload":{"n":1}}))
+                .is_error
+        );
+        assert!(
+            modern.barrier().is_empty(),
+            "equivalent accepted declaration"
+        );
+        trust.uninstall(&Scope::Host, "build");
+        expect_idle_change(&modern);
+        assert!(legacy.barrier().is_empty(), "legacy calls never enrolled");
+    }
+
+    #[test]
+    fn invalid_modern_messages_and_legacy_requests_do_not_enroll() {
+        let trust = Arc::new(FixedHostTrust::new());
+        let rig = PanelServer::start(PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            options: wire_options(),
+            ..PanelServerConfig::default()
+        });
+        rig.spawn_terminal();
+        let mut unqualified = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+        let mut witness = McpWire::open(&rig, cwd_caller(&rig), Era::Modern);
+        settled_read_count(&rig.store, &rig.space, LOCK, 2);
+        assert_eq!(
+            witness.call("unknown/method", json!({}))["error"]["code"],
+            -32601
+        );
+
+        let metadata = mcp_era::modern_meta();
+        unqualified
+            .send(&json!({"jsonrpc":"2.0","method":"events/list","params":{"_meta":metadata}}));
+        unqualified.send(
+            &json!({"jsonrpc":"2.0","id":"s-client","result":{},"params":{"_meta":metadata}}),
+        );
+        for (id, version, meta, expected) in [
+            (json!(false), "2.0", metadata.clone(), -32600),
+            (json!("s-protocol"), "1.0", metadata.clone(), -32600),
+            (
+                json!("s-meta"),
+                "2.0",
+                json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28"}),
+                -32602,
+            ),
+        ] {
+            unqualified.send(
+                &json!({"jsonrpc":version,"method":"events/list","id":id,"params":{"_meta":meta}}),
+            );
+            assert_eq!(unqualified.recv()["error"]["code"], expected);
+        }
+        for member in ["result", "error"] {
+            unqualified.send(&json!({
+                "jsonrpc":"2.0", "id":"s-mixed", "method":"events/list",
+                "params":{"_meta":metadata}, (member):null
+            }));
+            let refusal = unqualified.recv();
+            assert_eq!(refusal["id"], "s-mixed");
+            assert_eq!(refusal["error"]["code"], -32600, "modern {member}:null");
+
+            unqualified.send(&json!({"jsonrpc":"2.0","id":"s-methodless",(member):null}));
+            let refusal = unqualified.recv();
+            assert_eq!(refusal["id"], "s-methodless");
+            assert_eq!(refusal["error"]["code"], -32600);
+
+            unqualified
+                .send(&json!({"jsonrpc":"2.0","id":"s-legacy","method":"ping",(member):null}));
+            let legacy = unqualified.recv();
+            assert_eq!(legacy["id"], "s-legacy");
+            assert_eq!(legacy["result"], json!({}));
+        }
+        assert!(unqualified.barrier().is_empty());
+        install_ready(&trust, Scope::Host, "1.0.0", json!({"type":"object"}));
+        expect_idle_change(&witness);
+        assert!(
+            unqualified.barrier().is_empty(),
+            "no invalid message qualified the channel"
+        );
+        assert!(unqualified.call("tools/list", json!({}))["result"]
+            .get("resultType")
+            .is_none());
+    }
+
+    #[test]
+    fn live_terminal_move_notifies_but_a_started_list_and_cwd_stay_pinned() {
+        let trust = Arc::new(FixedHostTrust::new());
+        let home = json!({"type":"object","properties":{"home":{"const":true}}});
+        install_ready(&trust, Scope::Host, "1.0.0", home.clone());
+        let rig = PanelServer::start(PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            options: wire_options(),
+            ..PanelServerConfig::default()
+        });
+        let away = rig.dir.path().join("away");
+        std::fs::create_dir_all(away.join(".git")).unwrap();
+        let destination = json!({"type":"object","properties":{"away":{"const":true}}});
+        install_ready(
+            &trust,
+            Scope::Project(away.to_str().unwrap().into()),
+            "2.0.0",
+            destination.clone(),
+        );
+        rig.spawn_terminal_in(&away);
+        let terminal = rig.spawn_terminal();
+        rig.control.set_group(
+            &terminal,
+            Some(TermGroup {
+                key: "moving-catalogue".to_owned(),
+                space_name: None,
+                tab_name: None,
+            }),
+        );
+        let mut moving = McpWire::open(&rig, terminal_caller(&rig, &terminal), Era::Modern);
+        let mut cwd = McpWire::open(&rig, cwd_caller(&rig), Era::Modern);
+        settled_read_count(&rig.store, &SpaceId(away.to_str().unwrap().into()), LOCK, 2);
+        settled_read_count(&rig.store, &rig.space, LOCK, 2);
+        let schema = |reply: Value| {
+            reply["result"]["events"][BUILT_IN_TOPICS.len()]["payloadSchema"].clone()
+        };
+        assert_eq!(schema(cwd.call("events/list", json!({}))), home);
+        assert_eq!(schema(moving.call("events/list", json!({}))), home);
+
+        let (entered, release) = rig.panels.hold_mcp_handoff().unwrap();
+        moving.send_with_id(json!("s-pinned"), "events/list", json!({}));
+        entered.recv_timeout(STREAM_WAIT).unwrap();
+        rig.control.set_foreground_cwd(&terminal, away.to_str());
+        expect_idle_change(&moving);
+        drop(release);
+        let reply = moving.recv();
+        assert_eq!(reply["id"], "s-pinned");
+        assert_eq!(schema(reply), home);
+        assert_eq!(schema(moving.call("events/list", json!({}))), destination);
+        assert!(cwd.barrier().is_empty(), "cwd must not follow the terminal");
+        assert_eq!(schema(cwd.call("events/list", json!({}))), home);
+
+        // Move during the first modern request, before its enrollment gets to the loop.
+        // Its reply still describes away, but its notification baseline is already home.
+        let mut first = McpWire::open(&rig, terminal_caller(&rig, &terminal), Era::Modern);
+        let (entered, release) = rig.panels.hold_mcp_handoff().unwrap();
+        first.send_with_id(json!("s-first-pinned"), "events/list", json!({}));
+        entered.recv_timeout(STREAM_WAIT).unwrap();
+        rig.control
+            .set_foreground_cwd(&terminal, Some(&rig.space.0));
+        expect_idle_change(&moving);
+        drop(release);
+        let reply = first.recv();
+        assert_eq!(reply["id"], "s-first-pinned");
+        assert_eq!(schema(reply), destination);
+        assert!(
+            first.barrier().is_empty(),
+            "the enrollment uses the live binding"
+        );
+        assert_eq!(schema(first.call("events/list", json!({}))), home);
+    }
+
+    fn emit_raw(wire: &mut McpWire, topic: &str, payload: &str) -> Value {
+        wire.send_raw(&format!(r#"{{"jsonrpc":"2.0","id":"s-produce","method":"tools/call","params":{{"name":"emit_event","arguments":{{"topic":{},"payload":{payload}}}}}}}"#, json!(topic)));
+        let reply = wire.recv();
+        assert_eq!(reply["id"], "s-produce");
+        let produced = mcp_support::tool_result(&reply);
+        assert!(!produced.is_error, "{produced:?}");
+        produced.body
+    }
+
+    #[test]
+    fn plugin_poll_skips_replaced_schemas_and_can_explicitly_read_restored_history() {
+        let trust = Arc::new(FixedHostTrust::new());
+        let a = json!({"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}});
+        let b = json!({"type":"object","required":["s"],"properties":{"s":{"type":"string"}}});
+        install_ready(&trust, Scope::Host, "1.0.0", a.clone());
+        let rig = PanelServer::start(PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            options: wire_options(),
+            ..PanelServerConfig::default()
+        });
+        rig.spawn_terminal();
+        let mut producer = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+        let mut reader = McpWire::open(&rig, cwd_caller(&rig), Era::Modern);
+        settled_read_count(&rig.store, &rig.space, LOCK, 2);
+        assert_eq!(
+            producer.call("events/poll", json!({"name":PLUGIN}))["error"]["code"],
+            -32601
+        );
+        let initial = reader.call("events/poll", json!({"name":PLUGIN,"input":null}));
+        let cursor = initial["result"]["cursor"].as_str().unwrap();
+        let old_raw = "{\n  \"n\" : 7,\r\n  \"text\" : \"\\u0061\"\n}";
+        let old = emit_raw(&mut producer, PLUGIN, old_raw);
+        install_ready(&trust, Scope::Host, "1.1.0", b);
+        expect_idle_change(&reader);
+        let newer = emit_raw(&mut producer, PLUGIN, r#"{"s":"new"}"#);
+        let poll = reader.call(
+            "events/poll",
+            json!({"name":PLUGIN,"input":{"ignored":true},"cursor":cursor,"maxEvents":1}),
+        );
+        let result = &poll["result"];
+        assert_eq!(result["events"].as_array().unwrap().len(), 1);
+        assert_eq!(result["events"][0]["data"], json!({"s":"new"}));
+        assert_eq!(result["hasMore"], false);
+        assert_eq!(result["truncated"], false);
+
+        trust.uninstall(&Scope::Host, "build");
+        expect_idle_change(&reader);
+        for method in ["events/poll", "events/stream"] {
+            for params in [
+                json!({"name":PLUGIN,"cursor":cursor}),
+                json!({"name":PLUGIN,"input":[],"cursor":"no"}),
+            ] {
+                let refused = reader.call(method, params);
+                assert_eq!(refused["error"]["code"], -32023);
+                assert_eq!(refused["error"]["data"], json!({"kind":"event"}));
+            }
+        }
+        install_ready(&trust, Scope::Host, "1.2.0", a);
+        expect_idle_change(&reader);
+        reader.send_with_id(
+            json!("s-restored"),
+            "events/poll",
+            json!({"name":PLUGIN,"cursor":cursor,"maxEvents":1}),
+        );
+        let text = reader.recv_raw();
+        assert!(text.contains(&format!(r#""data":{old_raw}"#)));
+        let restored: Value = serde_json::from_str(&text).unwrap();
+        let result = &restored["result"];
+        let first = &result["events"][0];
+        assert_eq!(first["name"], PLUGIN);
+        assert_eq!(
+            first["eventId"],
+            format!("{}:{}", old["cursor"]["epoch"], old["cursor"]["seq"])
+        );
+        assert_eq!(
+            first["_meta"]["com.squashmerge.combine/event"],
+            json!({"source":{"type":"agent","terminal":null},"provenance":"agent"})
+        );
+        assert_eq!(result["events"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            result["cursor"],
+            format!("{}.{}", newer["cursor"]["epoch"], newer["cursor"]["seq"])
+        );
+        assert_eq!(
+            result["hasMore"], false,
+            "the incompatible tail is consumed, not more output"
+        );
+        assert_eq!(result["truncated"], false);
+        let continued = reader.call(
+            "events/poll",
+            json!({"name":PLUGIN,"cursor":result["cursor"]}),
+        );
+        assert_eq!(continued["result"]["events"], json!([]));
+    }
+
+    fn large_events() -> Value {
+        let schema = json!({
+            "type":"object",
+            "properties":{"escaped":{"const":"\\\"".repeat(3_900)}},
+        });
+        Value::Object((0..4).map(|index| (format!("event{index}"), json!({
+            "description":"Large declared event", "schema":schema, "emitters":["loader","agent"],
+        }))).collect())
+    }
+
+    fn install_large_catalogue(trust: &FixedHostTrust) -> Vec<String> {
+        (0..13)
+            .flat_map(|index| {
+                let plugin = format!("catalogue{index:02}");
+                install(trust, Scope::Host, &plugin, "1.0.0", large_events());
+                (0..4).map(move |event| format!("plugin/{plugin}/event{event}"))
+            })
+            .collect()
+    }
+
+    fn raw_page(wire: &mut McpWire, cursor: Value) -> (usize, Value) {
+        wire.send_with_id(
+            json!(1),
+            "events/list",
+            json!({"cursor": cursor, "ignored": "anything"}),
+        );
+        let text = wire.recv_raw();
+        let result = result_text(&text);
+        let page = serde_json::from_str(result).unwrap();
+        (result.len(), page)
+    }
+
+    #[test]
+    fn framed_event_catalogue_pages_at_encoded_cap_and_binds_canonical_cursor() {
+        let trust = Arc::new(FixedHostTrust::new());
+        let expected = install_large_catalogue(&trust);
+        let rig = PanelServer::start(PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            options: wire_options(),
+            ..PanelServerConfig::default()
+        });
+        rig.spawn_terminal();
+        let mut home = McpWire::open(&rig, cwd_caller(&rig), Era::Modern);
+        let away_path = rig.dir.path().join("other");
+        std::fs::create_dir_all(away_path.join(".git")).unwrap();
+        rig.spawn_terminal_in(&away_path);
+        let away = SpaceId(away_path.to_str().unwrap().into());
+        let mut another = McpWire::open(
+            &rig,
+            combine_protocol::McpCaller {
+                cwd: Some(away.0.clone()),
+                ..cwd_caller(&rig)
+            },
+            Era::Modern,
+        );
+        settled_read_count(&rig.store, &rig.space, LOCK, 2);
+        settled_read_count(&rig.store, &away, LOCK, 2);
+
+        let (first_bytes, first) = raw_page(&mut home, Value::Null);
+        assert!(first_bytes < CAP);
+        assert_eq!(first["resultType"], "complete");
+        assert_eq!(
+            first["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "combine"
+        );
+        assert!(first.get("ttlMs").is_none() && first.get("cacheScope").is_none());
+        let rows = first["events"].as_array().unwrap();
+        let next = first["nextCursor"].as_str().unwrap();
+        let parts: Vec<_> = next.split('.').collect();
+        assert_eq!(parts[0], "e4");
+        assert_eq!(parts[1], combined::core::sha256_hex(&rig.space.0));
+        assert_eq!(parts[2].len(), 64);
+        assert!(parts[2]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(parts[3], rows.len().to_string());
+        assert!(next.len() <= 160);
+        let (last_bytes, last) = raw_page(&mut home, json!(next));
+        assert!(last_bytes < CAP);
+        assert!(last.get("nextCursor").is_none());
+        let rest = last["events"].as_array().unwrap();
+        assert!(rest.len() > 1);
+        assert!(first_bytes + 1 + serde_json::to_string(&rest[0]).unwrap().len() >= CAP);
+        let actual: Vec<_> = rows
+            .iter()
+            .chain(rest)
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert!(actual[..BUILT_IN_TOPICS.len()]
+            .iter()
+            .copied()
+            .eq(BUILT_IN_TOPICS.iter().map(|row| row.topic)));
+        assert_eq!(&actual[BUILT_IN_TOPICS.len()..actual.len() - 1], expected);
+        assert_eq!(actual.last(), Some(&"space.agent_events"));
+        let plugin = &rows[BUILT_IN_TOPICS.len()];
+        assert_eq!(plugin["delivery"], json!(["poll", "push"]));
+        assert_eq!(
+            plugin["inputSchema"],
+            json!({"type":"object","properties":{}})
+        );
+        assert_eq!(plugin["payloadSchema"], large_events()["event0"]["schema"]);
+        assert_eq!(
+            another.call("events/list", json!({"cursor":next}))["error"]["code"],
+            -32602
+        );
+
+        let prefix = next.rsplit_once('.').unwrap().0;
+        for cursor in [
+            json!(true),
+            json!("1.2"),
+            json!("x".repeat(161)),
+            json!(format!("{prefix}.0")),
+            json!(format!("{prefix}.0{}", rows.len())),
+            json!(format!("{prefix}.{}", actual.len())),
+            json!(next.to_uppercase()),
+        ] {
+            let reply = home.call("events/list", json!({"cursor":cursor}));
+            assert_eq!(reply["error"]["code"], -32602);
+        }
+        home.send_raw(&request_in(
+            Era::Modern,
+            800,
+            "events/list",
+            &format!(r#"{{"cursor":null,"cursor":{}}}"#, json!(next)),
+        ));
+        assert_eq!(home.recv()["error"]["code"], -32602);
+
+        // A freshly verified release with the same canonical catalogue preserves the cursor.
+        install(&trust, Scope::Host, "catalogue00", "1.1.0", large_events());
+        assert_eq!(raw_page(&mut home, json!(next)).1, last);
+        trust.uninstall(&Scope::Host, "catalogue00");
+        expect_idle_change(&home);
+        assert_eq!(
+            home.call("events/list", json!({"cursor":next}))["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            home.call("events/list", json!({}))["result"]["events"][BUILT_IN_TOPICS.len()]["name"],
+            "plugin/catalogue01/event0"
+        );
+    }
+
+    #[test]
+    fn framed_topic_tool_drops_exact_agent_rows_before_plugin_rows_in_each_era() {
+        let trust = Arc::new(FixedHostTrust::new());
+        install_ready(&trust, Scope::Host, "1.0.0", json!({"type":"object"}));
+        let mut backend = FakeConfig::default();
+        backend.capabilities.agent_state = true;
+        backend.capabilities.prompt_delivery = true;
+        let rig = PanelServer::start_with_backend(
+            PanelServerConfig {
+                host_trust: Some(trust.clone()),
+                options: ServeOptions {
+                    extra_verified_apps: vec!["combinetest".into()],
+                    write_timeout: std::time::Duration::from_secs(30),
+                    ..wire_options()
+                },
+                ..PanelServerConfig::default()
+            },
+            backend,
+        );
+        let terminal = rig.spawn_terminal();
+        let mut subscriber = McpWire::open(&rig, terminal_caller(&rig, &terminal), Era::Legacy);
+        rig.control.set_agent(
+            &terminal,
+            Some(AgentStatus {
+                app: Some("combinetest".into()),
+                ..AgentStatus::new(AgentState::Idle)
+            }),
+        );
+        rig.wait_events(&rig.space, |events| {
+            events.iter().any(|event| event.topic == "agent.status")
+        });
+        settled_read_count(&rig.store, &rig.space, LOCK, 2);
+        let agent_topics = ["agent/overflow-a", "agent/overflow-z"];
+        let subscribed = subscriber.tool("subscribe_events", json!({"topics":agent_topics}));
+        assert!(!subscribed.is_error, "{subscribed:?}");
+
+        // Prove these exact subscriptions actually contribute rows to this space's listing
+        // in both eras, before increasing the size of the same catalogue.
+        for era in [Era::Legacy, Era::Modern] {
+            let mut wire = McpWire::open(&rig, cwd_caller(&rig), era);
+            let listed = wire
+                .tool("list_event_topics", json!({"typescript":true}))
+                .body;
+            assert_eq!(listed["truncated"], false);
+            let tail = &listed["topics"].as_array().unwrap()[BUILT_IN_TOPICS.len()..];
+            assert_eq!(
+                names(&listed)[BUILT_IN_TOPICS.len()..],
+                [PLUGIN, agent_topics[0], agent_topics[1]]
+            );
+            for row in &tail[1..] {
+                assert_eq!(
+                    row["listeners"]["agents"],
+                    json!([subscribed.body["terminal"]])
+                );
+            }
+            let types = listed["types"].as_str().unwrap();
+            for name in agent_topics {
+                assert!(types.contains(&format!(r#""{name}": unknown;"#)));
+            }
+        }
+
+        let mut expected = vec![PLUGIN.to_owned()];
+        expected.extend(install_large_catalogue(&trust));
+        let late = expected.last().unwrap();
+        assert!(
+            wait_until(STREAM_WAIT, || {
+                let result = subscriber.tool("emit_event", json!({"topic":late,"payload":{}}));
+                if result.is_error {
+                    assert!(
+                        matches!(result.code(), "unknown_topic" | "space_loading"),
+                        "{result:?}"
+                    );
+                }
+                !result.is_error
+            }),
+            "the last install never became writable"
+        );
+
+        for era in [Era::Legacy, Era::Modern] {
+            use combine_protocol::{ClientMessage, DaemonMessage, JsonRpcMessage, Mcp};
+            use combined::core::TYPES_END;
+
+            let mut client = McpWire::open(&rig, cwd_caller(&rig), era).into_client();
+            let mut without_types = 0;
+            for typescript in [false, true] {
+                let params =
+                    json!({"name":"list_event_topics","arguments":{"typescript":typescript}});
+                let message =
+                    JsonRpcMessage::new(request_in(era, 1, "tools/call", &params.to_string()))
+                        .unwrap();
+                client.send(&ClientMessage::Mcp(Mcp { message }));
+                let DaemonMessage::Mcp(reply) =
+                    client.recv_waiting(std::time::Duration::from_secs(30))
+                else {
+                    panic!("expected the encoded tool result");
+                };
+                let text = reply.message.as_str();
+                let bytes = result_text(text).len();
+                assert!((CAP - 80_000..CAP).contains(&bytes), "{era:?}: {bytes}");
+                let reply = serde_json::from_str(text).unwrap();
+                assert_era(era, &reply);
+                let list = mcp_support::tool_result(&reply);
+                assert_eq!(list.body["truncated"], true);
+                let names = names(&list.body);
+                assert!(names[..BUILT_IN_TOPICS.len()]
+                    .iter()
+                    .copied()
+                    .eq(BUILT_IN_TOPICS.iter().map(|topic| topic.topic)));
+                assert!(
+                    !names.iter().any(|name| agent_topics.contains(name)),
+                    "{era:?}, typescript={typescript}: agent rows must go before plugin rows"
+                );
+                let plugin_names = &names[BUILT_IN_TOPICS.len()..];
+                assert_eq!(plugin_names, &expected[..plugin_names.len()]);
+                assert!(plugin_names.len() < expected.len());
+                if !typescript {
+                    without_types = plugin_names.len();
+                    assert!(list.body.get("types").is_none());
+                } else {
+                    assert!(plugin_names.len() < without_types);
+                    let types = list.body["types"].as_str().unwrap();
+                    let (topics, context) = types
+                        .strip_prefix(BUILT_IN_TYPES)
+                        .unwrap()
+                        .split_once(TYPES_END)
+                        .unwrap();
+                    let declared_names: Vec<_> = topics
+                        .lines()
+                        .map(|line| {
+                            line.trim_start()
+                                .split_once(": ")
+                                .unwrap()
+                                .0
+                                .trim_matches('"')
+                        })
+                        .collect();
+                    assert_eq!(
+                        declared_names, plugin_names,
+                        "payload types match the retained rows only"
+                    );
+                    let loader_topics = context
+                        .strip_prefix("export interface LoaderTopics {\n")
+                        .unwrap()
+                        .split_once("}\n")
+                        .unwrap()
+                        .0;
+                    assert_eq!(
+                        loader_topics,
+                        plugin_names[1..]
+                            .iter()
+                            .map(|name| { format!("  \"{name}\": Topics[\"{name}\"];\n") })
+                            .collect::<String>()
+                    );
+                    assert!(context.ends_with(CTX_TYPES));
+                }
+            }
+        }
+    }
 
     fn server() -> PanelServer {
         let trust = Arc::new(FixedHostTrust::new());
@@ -1851,26 +2503,29 @@ impl PanelApi for BusApi {
         ))
     }
 
-    fn poll_events(&self, after: Option<EventCursor>) -> Result<EventPoll, PanelApiError> {
+    fn poll_events(
+        &self,
+        kind: &EventType,
+        after: Option<EventCursor>,
+    ) -> Result<Option<EventPoll>, PanelApiError> {
+        if matches!(kind, EventType::Plugin(_)) {
+            return Ok(None);
+        }
         let space = SpaceId(SPACE.to_owned());
         let at = self.at();
         let mut bus = self.bus.lock().unwrap();
         let head = bus.head_cursor(&space, at, &mut *self.ids.lock().unwrap());
         let read = after.map(|cursor| bus.read(&space, Some(cursor)));
-        Ok(match read {
-            Some(read) => EventPoll {
-                head,
-                events: read.events,
-                missed: read.missed,
-                now_ms: at.time_ms,
-            },
+        Ok(Some(match read {
+            Some(read) => EventPoll::from_read(head, read, at.time_ms),
             None => EventPoll {
                 head,
                 events: Vec::new(),
                 missed: false,
                 now_ms: at.time_ms,
+                schema_digest: None,
             },
-        })
+        }))
     }
 }
 
@@ -1955,7 +2610,7 @@ fn the_events_methods_are_modern_only() {
     }
     let discover = modern_text(&server, &api, "server/discover", "{}");
     assert!(discover.contains(
-        r#""extensions":{"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{}}"#
+        r#""extensions":{"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{"listChanged":true}}"#
     ));
     let initialize = server
         .handle(&request(2, "initialize", "{}"), &api, &closed)
@@ -2011,12 +2666,12 @@ fn events_list_is_each_built_in_topic_then_space_agent_events() {
 }
 
 #[test]
-fn events_list_carries_public_caching_hints_and_no_next_cursor() {
+fn one_page_of_events_list_has_no_cache_hints_or_next_cursor() {
     let (server, _) = server();
     let reply = modern(&server, &BusApi::new(), "events/list", "{}");
     let result = ok(&reply);
-    assert_eq!(result["ttlMs"], 3_600_000);
-    assert_eq!(result["cacheScope"], "public");
+    assert!(result.get("ttlMs").is_none());
+    assert!(result.get("cacheScope").is_none());
     assert!(result.get("nextCursor").is_none());
     let text = modern_text(&server, &BusApi::new(), "events/list", "{}");
     assert!(!text.contains("list_changed"));

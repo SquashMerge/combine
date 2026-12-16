@@ -8,10 +8,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
     ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal,
-    EventStreamSpec, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus, SelectedStatusRefusal,
-    SelectionContext, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed,
-    TopicList,
+    EventStreamSpec, EventType, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus,
+    SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal, StatusSelector,
+    SubscribeRefusal, Subscribed, TopicList,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
@@ -100,12 +100,26 @@ pub enum PanelCall {
         space: SpaceId,
         reply: oneshot::Sender<Result<TopicList, PanelApiError>>,
     },
+    EnrollEvents {
+        conn: ConnectionId,
+        reply: oneshot::Sender<Result<(), PanelApiError>>,
+    },
+    EventCatalogue {
+        space: SpaceId,
+        reply: oneshot::Sender<Result<PluginEventTopics, PanelApiError>>,
+    },
+    PluginEventKnown {
+        space: SpaceId,
+        name: String,
+        reply: oneshot::Sender<Result<bool, PanelApiError>>,
+    },
     /// Reads the space's bus for an `events/poll`: its head, creating the bus when it has none,
     /// and the events after `after`.
     PollEvents {
         space: SpaceId,
+        event_type: EventType,
         after: Option<EventCursor>,
-        reply: oneshot::Sender<Result<EventPoll, PanelApiError>>,
+        reply: oneshot::Sender<Result<Option<EventPoll>, PanelApiError>>,
     },
     /// Opens an `events/stream` of the space for the MCP channel of `conn`, as the request `key`
     /// whose id is `id_text`. The outer error is the call failing, the inner one the loop
@@ -408,14 +422,42 @@ impl PanelHandle {
         })
     }
 
+    pub(super) fn enroll_events(&self, conn: ConnectionId) -> Result<(), PanelApiError> {
+        self.call(|reply| PanelCall::EnrollEvents { conn, reply })
+    }
+
+    pub(super) fn event_catalogue(
+        &self,
+        space: &SpaceId,
+    ) -> Result<PluginEventTopics, PanelApiError> {
+        self.call(|reply| PanelCall::EventCatalogue {
+            space: space.clone(),
+            reply,
+        })
+    }
+
+    pub(super) fn plugin_event_known(
+        &self,
+        space: &SpaceId,
+        name: &str,
+    ) -> Result<bool, PanelApiError> {
+        self.call(|reply| PanelCall::PluginEventKnown {
+            space: space.clone(),
+            name: name.to_owned(),
+            reply,
+        })
+    }
+
     /// Reads the space's bus for an `events/poll`.
     pub fn poll_events(
         &self,
         space: &SpaceId,
+        event_type: &EventType,
         after: Option<EventCursor>,
-    ) -> Result<EventPoll, PanelApiError> {
+    ) -> Result<Option<EventPoll>, PanelApiError> {
         self.call(|reply| PanelCall::PollEvents {
             space: space.clone(),
+            event_type: event_type.clone(),
             after,
             reply,
         })

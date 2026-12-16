@@ -931,6 +931,13 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
                 "A request cancelled while queued does not run or use the budget",
                 "only its reply is suppressed",
                 "skill://combine/plugins/references/view-language.md",
+                "A prefix matches topics but never registers one",
+                "the last `agent/` topics are dropped first, then the last plugin topics",
+                "Types describe the listing; they don't grant permission to emit",
+                "events/list is uncached and pages under 768 KiB",
+                "notifications/events/list_changed with no params",
+                "keeps advancing its cursor and sending heartbeats even while the name is absent",
+                "an explicit older ring cursor can still read compatible retained events",
             ],
         ),
         (
