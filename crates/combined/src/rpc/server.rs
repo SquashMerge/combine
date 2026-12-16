@@ -10,9 +10,9 @@ use std::io;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc as thread_channel, Arc, Mutex, Weak};
+use std::time::{Duration, Instant as WorkerInstant};
 
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EndTerminal,
@@ -65,16 +65,19 @@ use crate::core::{
 };
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
-    EventCursor, EventEmitter, EventSource, LayoutRevision, Lifetime, Millis, PanelBody, PanelId,
-    Provenance, SpaceFile, SpaceId, TermEvent, TermInfo, TileId,
+    EventCause, EventCursor, EventEmitter, EventSource, LayoutRevision, Lifetime, Millis,
+    PanelBody, PanelId, Provenance, SpaceFile, SpaceId, TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
-    LoaderPreflight, LoaderRequest, LoaderRun, LoaderView, LoaderViewKey, LoaderViewReceipt,
-    LoaderViewVerdict, PromptOutcome, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome,
-    StoreError, TerminalBackend, Trace, TrustWriteError, WallClock,
+    FileMark, HostTrust, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError,
+    LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
+    LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, PromptOutcome, RunFence,
+    ScheduledLoaderRequest, ScheduledViewOutcome, StoreError, TerminalBackend, Trace,
+    TrustWriteError, WallClock,
 };
+#[cfg(feature = "test-support")]
+use crate::ports::{LoaderEmitProbe, LoaderMailbox};
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
 use image_paste::{ImagePaste, ImagePutDone, ImagePuts};
@@ -327,6 +330,7 @@ enum Wake {
     ImagePut(ImagePutDone),
     /// A scheduled loader run ended, or the engine had no place for it.
     RunDone(RunDone),
+    LoaderEmit(LoaderEmitIntent),
     /// A stream's process, inbox or lines run reported.
     Stream(StreamWake),
     /// The earliest stream deadline came.
@@ -346,6 +350,101 @@ enum Wake {
     SetupDone(Result<WatchSetup, JoinError>),
     Housekeeping,
     WatchRetry,
+}
+
+/// One synchronous host call from a loader worker. Timeout can abandon the intent
+/// until the loop takes the final commit fence, even if preparation has started.
+struct LoaderEmitIntent {
+    ticket: RunTicket,
+    topic: String,
+    payload: String,
+    deadline: WorkerInstant,
+    run: Weak<()>,
+    state: Arc<AtomicU8>,
+    reply: thread_channel::Sender<Result<EventCursor, LoaderEmitError>>,
+}
+
+const EMIT_PENDING: u8 = 0;
+const EMIT_CLAIMED: u8 = 1;
+const EMIT_COMMITTING: u8 = 2;
+const EMIT_ABANDONED: u8 = 3;
+
+struct AbandonIntent(Arc<AtomicU8>);
+
+impl Drop for AbandonIntent {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state < EMIT_COMMITTING).then_some(EMIT_ABANDONED)
+            });
+    }
+}
+
+#[derive(Clone)]
+struct LoaderEmitMailbox {
+    sender: mpsc::Sender<LoaderEmitIntent>,
+    #[cfg(feature = "test-support")]
+    probe: Option<Arc<dyn LoaderEmitProbe>>,
+}
+
+impl LoaderEmitMailbox {
+    fn send(
+        &self,
+        ticket: RunTicket,
+        topic: String,
+        payload: String,
+        deadline: WorkerInstant,
+        run: Weak<()>,
+    ) -> Result<EventCursor, LoaderEmitError> {
+        use LoaderEmitError::*;
+        if run.strong_count() == 0 || WorkerInstant::now() >= deadline {
+            return Err(StaleRun);
+        }
+        let waiting = AbandonIntent(Arc::new(AtomicU8::new(EMIT_PENDING)));
+        let (reply, answer) = thread_channel::channel();
+        self.sender
+            .try_send(LoaderEmitIntent {
+                ticket,
+                topic,
+                payload,
+                deadline,
+                run,
+                state: Arc::clone(&waiting.0),
+                reply,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => RateLimited,
+                mpsc::error::TrySendError::Closed(_) => Stopped,
+            })?;
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &self.probe {
+            probe.queued();
+        }
+        match answer.recv_timeout(deadline.saturating_duration_since(WorkerInstant::now())) {
+            Ok(result) => result,
+            Err(thread_channel::RecvTimeoutError::Timeout) => Err(StaleRun),
+            Err(thread_channel::RecvTimeoutError::Disconnected) => Err(Stopped),
+        }
+    }
+
+    fn deadline_time(&self, _intent: &LoaderEmitIntent, _committing: bool) -> WorkerInstant {
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &self.probe {
+            return probe.deadline_time(_intent.deadline, _committing);
+        }
+        WorkerInstant::now()
+    }
+}
+
+impl LoaderEmitIntent {
+    fn advance(&self, from: u8, to: u8, now: impl FnOnce() -> WorkerInstant) -> bool {
+        self.state
+            .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            && self.run.strong_count() != 0
+            && now() < self.deadline
+    }
 }
 
 /// An Events panel's projection, made off the loop: `through` is the ring head it was read at.
@@ -576,6 +675,8 @@ struct Server {
     /// How a spawned loader run reports back; the loop keeps a sender so the receiver stays open.
     runs_tx: mpsc::UnboundedSender<RunDone>,
     runs: mpsc::UnboundedReceiver<RunDone>,
+    loader_emit_tx: LoaderEmitMailbox,
+    loader_emits: Option<mpsc::Receiver<LoaderEmitIntent>>,
     /// The streams this server runs; `None` when the server was given none.
     stream_host: Option<StreamHost>,
     /// How the streams' threads report back; the loop keeps the sender so the receiver stays open.
@@ -766,6 +867,12 @@ pub async fn serve_watched(
         let _ = trust_tx.try_send(());
     }));
     let (runs_tx, runs) = mpsc::unbounded_channel();
+    let (loader_emit_tx, loader_emits) = mpsc::channel(4);
+    let loader_emit_tx = LoaderEmitMailbox {
+        sender: loader_emit_tx,
+        #[cfg(feature = "test-support")]
+        probe: loader_engine.emit_probe(),
+    };
     let (projections_tx, projections) = mpsc::unbounded_channel();
     let (stream_tx, stream_rx) = mpsc::unbounded_channel();
     let stream_host = streams.map(|parts| {
@@ -829,6 +936,8 @@ pub async fn serve_watched(
         accepted_selections: BTreeMap::new(),
         runs_tx,
         runs,
+        loader_emit_tx,
+        loader_emits: Some(loader_emits),
         stream_host,
         _stream_tx: stream_tx,
         stream_rx,
@@ -902,6 +1011,7 @@ pub async fn serve_watched(
         Some(Err(error)) => Err(error),
         Some(Ok(())) => server.run(shutdown.as_mut()).await,
     };
+    drop(server.loader_emits.take());
     // The panel file work in flight is awaited, so nothing is left running on a blocking
     // thread. Nothing more starts.
     if let Some(running) = server.panel_running.take() {
@@ -1015,6 +1125,7 @@ async fn run_order(
     order: RunOrder,
     events: LoaderEvents,
     fence: RunFence,
+    emit: Option<LoaderEmitMailbox>,
 ) -> RunDone {
     let record_schema = order.record_schema();
     let RunOrder {
@@ -1072,11 +1183,25 @@ async fn run_order(
             }
             None => (None, None),
         };
+    let live = Arc::new(());
+    let emission = emit.map(|sender| {
+        if order.client_dependent {
+            LoaderEmission::ClientDependent
+        } else {
+            let run = Arc::downgrade(&live);
+            LoaderEmission::Shared(Box::new(move |topic, payload, deadline| {
+                sender.send(ticket, topic, payload, deadline, run.clone())
+            }))
+        }
+    });
     let request = ScheduledLoaderRequest {
         loader: request,
         view,
+        emission,
     };
-    match engine.run_scheduled(space.clone(), request, fence).await {
+    let reply = engine.run_scheduled(space.clone(), request, fence).await;
+    drop(live);
+    match reply {
         Ok(reply) => {
             let (run, view) = reply.into_parts();
             let unavailable = || s2.validation.unavailable(run.finished_ms);
@@ -1531,6 +1656,7 @@ impl Server {
         tokio::pin!(shutdown);
         let clock = self.clock;
         loop {
+            let loader_mailbox_ready = self.loader_mailbox_ready();
             let wake = tokio::select! {
                 () = &mut shutdown => Wake::Shutdown,
                 accepted = self.listener.accept() => Wake::Accept(accepted.map(|(stream, _)| stream)),
@@ -1547,6 +1673,7 @@ impl Server {
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
                 Some(done) = self.image_puts.next(), if !self.image_puts.is_empty() => Wake::ImagePut(done),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
+                Some(intent) = async { self.loader_emits.as_mut()?.recv().await }, if loader_mailbox_ready => Wake::LoaderEmit(intent),
                 Some(wake) = self.stream_rx.recv() => Wake::Stream(wake),
                 () = &mut self.stream_timer, if self.stream_armed => Wake::StreamTimer,
                 Some(done) = self.projections.recv() => Wake::Projected(done),
@@ -1655,6 +1782,7 @@ impl Server {
                     }
                 }
                 Wake::ImagePut(done) => self.image_put_done(done),
+                Wake::LoaderEmit(intent) => self.loader_emit(intent),
                 Wake::RunDone(done) => {
                     let now = self.clock.now();
                     match done {
@@ -3602,6 +3730,7 @@ impl Server {
                     let dispatched_ms = wall.now_unix_ms();
                     let done = self.runs_tx.clone();
                     let fence = fence_for(&mut self.run_fences, order.ticket);
+                    let emit = self.loader_emit_tx.clone();
                     let events = loader_events(
                         &self.bus,
                         &order.space,
@@ -3611,7 +3740,16 @@ impl Server {
                     );
                     tokio::spawn(async move {
                         let _ = done.send(
-                            run_order(&*engine, &*wall, dispatched_ms, order, events, fence).await,
+                            run_order(
+                                &*engine,
+                                &*wall,
+                                dispatched_ms,
+                                order,
+                                events,
+                                fence,
+                                Some(emit),
+                            )
+                            .await,
                         );
                     });
                 }
@@ -3700,6 +3838,98 @@ impl Server {
             self.panels.add_space(&space, now);
             self.scheduler.add_space(&space);
         }
+    }
+
+    fn loader_emit(&mut self, intent: LoaderEmitIntent) {
+        use LoaderEmitError::*;
+        let result = (|| {
+            if !intent.advance(EMIT_PENDING, EMIT_CLAIMED, || {
+                self.loader_emit_tx.deadline_time(&intent, false)
+            }) {
+                return Err(StaleRun);
+            }
+            let at = self.append_time();
+            let panel_time = at.now;
+            #[cfg(feature = "test-support")]
+            let panel_time = self
+                .loader_emit_tx
+                .probe
+                .as_ref()
+                .and_then(|probe| probe.panel_time())
+                .unwrap_or(panel_time);
+            let emission =
+                self.scheduler
+                    .authorize_loader_event(intent.ticket, &intent.topic, panel_time)?;
+            let event = CheckedPluginEvent::check(
+                &emission.declaration,
+                &intent.payload,
+                self.bus.limits(),
+            )
+            .map_err(|_| InvalidPayload)?;
+            let cause = emission
+                .parent
+                .as_ref()
+                .map(|parent| {
+                    EventCause::from_parent(parent.cause.as_ref(), parent.cursor.seq, &parent.topic)
+                        .map_err(|_| {
+                            self.scheduler.log_event_loop_drop(
+                                &emission.space,
+                                &intent.topic,
+                                parent,
+                            );
+                            LoopLimit
+                        })
+                })
+                .transpose()?;
+            let append = self
+                .bus
+                .prepare_plugin(
+                    &emission.space,
+                    event,
+                    EventAttribution {
+                        source: EventSource::Loader {
+                            panel: emission.panel,
+                        },
+                        provenance: Provenance::Automatic,
+                        cause,
+                    },
+                    at,
+                    self.driver.core_mut(),
+                )
+                .map_err(|_| RateLimited)?;
+            // Preparation leaves the ring untouched. The final fence races the worker's
+            // abandonment and samples the deadline immediately before the append.
+            if !intent.advance(EMIT_CLAIMED, EMIT_COMMITTING, || {
+                self.loader_emit_tx.deadline_time(&intent, true)
+            }) {
+                return Err(StaleRun);
+            }
+            Ok(append.commit())
+        })();
+        // The loop owns admission, not delivery of the receipt. A committed append stands.
+        #[cfg(feature = "test-support")]
+        if result.is_ok()
+            && self
+                .loader_emit_tx
+                .probe
+                .as_ref()
+                .is_some_and(|probe| !probe.deliver_receipt())
+        {
+            return;
+        }
+        let _ = intent.reply.send(result);
+    }
+
+    fn loader_mailbox_ready(&mut self) -> bool {
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &self.loader_emit_tx.probe {
+            match probe.mailbox() {
+                LoaderMailbox::Read => {}
+                LoaderMailbox::Hold => return false,
+                LoaderMailbox::Close => drop(self.loader_emits.take()),
+            }
+        }
+        self.loader_emits.is_some()
     }
 
     fn emit_event(
@@ -7922,6 +8152,7 @@ mod tests {
             order(1),
             LoaderEvents::default(),
             RunFence::new(),
+            None,
         ));
         assert!((&mut running).now_or_never().is_none());
         let held = engine.run(0);

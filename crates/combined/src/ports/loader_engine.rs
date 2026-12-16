@@ -4,6 +4,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 
@@ -495,15 +496,89 @@ pub struct LoaderRun {
     pub stream: Option<StreamRequest>,
 }
 
-/// A scheduled load can carry a sealed View; ordinary and lines runs cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoaderEmitError {
+    NotApproved,
+    ClientDependent,
+    InvalidArguments,
+    InvalidPayload,
+    PayloadTooLarge,
+    UnknownTopic,
+    ForbiddenTopic,
+    RateLimited,
+    StaleRun,
+    Stopped,
+    LoopLimit,
+}
+
+impl LoaderEmitError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotApproved => "not_approved",
+            Self::ClientDependent => "client_dependent",
+            Self::InvalidArguments => "invalid_arguments",
+            Self::InvalidPayload => "invalid_payload",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::UnknownTopic => "unknown_topic",
+            Self::ForbiddenTopic => "forbidden_topic",
+            Self::RateLimited => "rate_limited",
+            Self::StaleRun => "stale_run",
+            Self::Stopped => "stopped",
+            Self::LoopLimit => "loop_limit",
+        }
+    }
+}
+
+/// A capability issued for one dispatched load, independent of its event read snapshot.
+pub enum LoaderEmission {
+    ClientDependent,
+    Shared(Box<dyn Fn(String, String, Instant) -> Result<EventCursor, LoaderEmitError> + Send>),
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy)]
+pub enum LoaderMailbox {
+    Read,
+    Hold,
+    Close,
+}
+
+/// Test-only controls for the real loop handoff. They are independent of loader content.
+#[cfg(feature = "test-support")]
+pub trait LoaderEmitProbe: Send + Sync {
+    fn mailbox(&self) -> LoaderMailbox {
+        LoaderMailbox::Read
+    }
+
+    fn queued(&self) {}
+
+    fn deadline_time(&self, _deadline: Instant, _committing: bool) -> Instant {
+        Instant::now()
+    }
+
+    fn panel_time(&self) -> Option<crate::model::Millis> {
+        None
+    }
+
+    fn deliver_receipt(&self) -> bool {
+        true
+    }
+}
+
+/// A scheduled load can carry a sealed View and emission authority; ordinary and lines runs cannot.
 pub struct ScheduledLoaderRequest {
     pub loader: LoaderRequest,
     pub view: Option<LoaderView>,
+    pub emission: Option<LoaderEmission>,
 }
 
 impl From<LoaderRequest> for ScheduledLoaderRequest {
     fn from(loader: LoaderRequest) -> Self {
-        Self { loader, view: None }
+        Self {
+            loader,
+            view: None,
+            emission: None,
+        }
     }
 }
 
@@ -659,6 +734,11 @@ impl std::error::Error for LoaderEngineError {}
 /// runs elsewhere and the future waits for it.
 #[async_trait]
 pub trait LoaderEngine: Send + Sync {
+    #[cfg(feature = "test-support")]
+    fn emit_probe(&self) -> Option<Arc<dyn LoaderEmitProbe>> {
+        None
+    }
+
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError>;
 
     /// A run whose CLI sources run in `space`'s folder.

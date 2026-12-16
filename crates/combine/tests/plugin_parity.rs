@@ -2258,7 +2258,7 @@ fn event_rows() -> Vec<EventRow> {
         format!("{}.topic must be 1 to 128 bytes of a-z, 0-9, _, ., - and /, starting with a letter or digit: an exact topic, or a prefix ending in .* or /*", at(i))
     };
     let names_none = |i: usize| {
-        format!("{}.topic names no topic: give a built-in topic, an agent/<name> topic, or a prefix of them ending in .* or /*", at(i))
+        format!("{}.topic names no topic: give a built-in, agent/<name> or plugin/<plugin>/<name> topic, or a prefix of them ending in .* or /*", at(i))
     };
     let ob = || json!({ "type": "object" });
     vec![
@@ -2276,6 +2276,10 @@ fn event_rows() -> Vec<EventRow> {
         event_ok("exact agent/build.", json!([{ "topic": "agent/build.", "schema": ob() }])),
         event_ok("agent/*", json!([{ "topic": "agent/*", "schema": ob() }])),
         event_ok("agent/build.*", json!([{ "topic": "agent/build.*", "schema": ob() }])),
+        event_ok("an undeclared plugin topic", json!([{ "topic": "plugin/x/y." }])),
+        event_ok("plugin topic prefixes", json!([
+            { "topic": "plugin/*" }, { "topic": "plugin/x/*" }, { "topic": "plugin/x/build.*" }
+        ])),
         event_ok(
             "16 entries",
             json!((0..16).map(|i| json!({ "topic": format!("agent/t{i}"), "schema": ob() })).collect::<Vec<_>>()),
@@ -2345,7 +2349,10 @@ fn event_rows() -> Vec<EventRow> {
         event_no("an exact name cut short", json!([{ "topic": "terminal.cr" }]), names_none(0)),
         event_no("foo.bar", json!([{ "topic": "foo.bar" }]), names_none(0)),
         event_no("space.*", json!([{ "topic": "space.*" }]), names_none(0)),
-        event_no("plugin/x/y", json!([{ "topic": "plugin/x/y" }]), names_none(0)),
+        event_no("an extra plugin topic segment", json!([{ "topic": "plugin/x/y/z" }]), names_none(0)),
+        event_no("a prefix of no valid plugin topic", json!([{ "topic": "plugin/x/y/*" }]), names_none(0)),
+        event_no("a plugin prefix with a schema", json!([{ "topic": "plugin/x/*", "schema": ob() }]),
+            format!("{} listens to plugin/ topics, whose owning plugins supply the schemas, so it must not give a schema", at(0))),
         event_no("foo/*", json!([{ "topic": "foo/*" }]), names_none(0)),
         event_no("a built-in name with a tail", json!([{ "topic": "agent.status.x.*" }]), names_none(0)),
         event_no("the whole of a built-in as a prefix", json!([{ "topic": "agent.status.*" }]), names_none(0)),

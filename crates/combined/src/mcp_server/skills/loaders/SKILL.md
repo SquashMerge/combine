@@ -37,14 +37,18 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 - A fresh result keeps its fetch time when cached or shared. The execution timeout is the host's `timeout_ms`; the time spent waiting also counts against the loader's budget. No new call starts in the last 500 ms of the run.
 - `list_sources` only shows stored metadata and effective approved tool names; it doesn't query a live catalog. `ctx.mcp` has only `call`. Live `tools/list` and `readOnlyHint` suggestions are deferred to #340.
 
-`ctx.event` is the space event that triggered the run, or `null`. It is the bus's event (`seq`, `topic`, `source`, `provenance`, `payload` as an object and so on) plus `coalesced`, the number of matching events dropped since the last event run. Its payload is untrusted data.
+`ctx.event` is the untrusted trigger envelope plus `coalesced` (drops since the last event run), or `null`.
 
-`ctx.events` has two methods, and both take only topics the panel type declares in `refresh.on_event`, or ones a declared pattern covers:
+- `ctx.events.on(topic, handler)` returns `handler(ctx.event)` on a match, else `undefined`.
+- `ctx.events.recent(topics, limit)` snapshots retained history at run start, including topics since changed. Pass 1 to 16 topics and a limit of 1 to 200 (default 50); results are oldest first.
 
-- `ctx.events.on(topic, handler)` returns `handler(ctx.event)` when the run's event matches `topic`, else `undefined`.
-- `ctx.events.recent(topics, limit)` takes a list of 1 to 16 topics and returns the last `limit` (1 to 200, default 50) matching events, oldest first, from a snapshot taken when the run started.
+Both readers take only topics covered by `refresh.on_event`. Bad arguments throw `TypeError`; an undeclared topic throws `EventsError` (`undeclared_topic`). `run_loader` declares no triggers.
 
-A topic that is not a string, a handler that is not a function, or a list or limit out of range throws a `TypeError` first. Only then does an undeclared topic throw an `EventsError` with code `undeclared_topic`. `run_loader` declares no topics: there `ctx.event` is `null` and both methods throw `undeclared_topic`, so test event code through a panel.
+`await ctx.events.emit(topic, payload)` needs an exact `plugin/<plugin>/<name>` declared by the panel's verified, effective install with `loader` in `emitters`. It runs in approved shared `load`, first or later page. Dependent loads reject with `client_dependent`; `run_loader` (even with `plugin`), live and sampled `onLines` reject with `not_approved`.
+
+Pass a schema-valid JSON object (16,384 UTF-8 bytes, 32 levels), with no getters or `toJSON`. The Promise resolves with `{epoch, seq}` after append. Source is the loader's panel, provenance is `automatic`, and cause follows the captured trigger. The loader's own panel won't refresh. A later loader failure does not undo the append.
+
+`EventsError` codes include `invalid_arguments`, `unknown_topic`, `forbidden_topic`, `invalid_payload` and `payload_too_large`. Limits: 16 attempts per run, 1/s per panel (burst 5), shared space and mailbox caps (`rate_limited`), and 4 causal hops (`loop_limit`). A withdrawn or expired run is `stale_run`; closure is `stopped`.
 
 Reading `ctx.files`, `ctx.terminal` or `ctx.lib` throws.
 

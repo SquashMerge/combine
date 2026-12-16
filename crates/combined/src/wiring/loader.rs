@@ -134,6 +134,7 @@ mod tests {
                 ..request("export default () => [];")
             },
             view: Some(view),
+            emission: None,
         };
         let reply =
             block_on(engine.run_scheduled(SpaceId("/work".into()), request, RunFence::new()))
