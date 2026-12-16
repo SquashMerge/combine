@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-//! The MCP server's JSON-RPC bounds, its thirteen tools, the wait, the remove read-back and the
+//! The MCP server's JSON-RPC bounds, its fifteen tools, the wait, the remove read-back and the
 //! audit line, over a fake panel API and a recording audit.
 
 use std::fs;
@@ -230,7 +230,7 @@ fn fits_one_frame(reply: &str) -> bool {
     DaemonMessage::Mcp(Mcp { message }).encode().is_ok()
 }
 
-fn tools_list_is_the_thirteen_tools_in_order_with_closed_schemas(era: Era) {
+fn tools_list_is_the_fifteen_tools_in_order_with_closed_schemas(era: Era) {
     let (server, _) = server();
     let reply = send(
         &server,
@@ -256,6 +256,8 @@ fn tools_list_is_the_thirteen_tools_in_order_with_closed_schemas(era: Era) {
             "subscribe_events",
             "unsubscribe_events",
             "refresh_panel",
+            "list_kinds",
+            "get_kind",
         ]
     );
     assert_eq!(names, TOOL_NAMES);
@@ -268,7 +270,7 @@ fn tools_list_is_the_thirteen_tools_in_order_with_closed_schemas(era: Era) {
     }
 }
 
-both_eras!(tools_list_is_the_thirteen_tools_in_order_with_closed_schemas);
+both_eras!(tools_list_is_the_fifteen_tools_in_order_with_closed_schemas);
 
 fn selected_refresh_refusals_keep_the_existing_error_envelope(era: Era) {
     use combined::core::{SelectionReadRefusal, SelectionRefreshRefusal};
@@ -1718,7 +1720,7 @@ fn modern_tools_list_carries_result_type_ttl_and_cache_scope() {
     )
     .unwrap();
     let result = json(&reply)["result"].clone();
-    assert_eq!(result["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(result["tools"].as_array().unwrap().len(), 15);
     assert_eq!(result["ttlMs"], 3_600_000);
     assert_eq!(result["cacheScope"], "public");
     assert_era(Era::Modern, &result);

@@ -363,6 +363,23 @@ impl McpWire {
         }
     }
 
+    /// Waits until the caller's space has read its plugin lockfile: before that, `list_kinds`
+    /// answers `space_loading`.
+    pub fn wait_kinds_loaded(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let listed = self.tool("list_kinds", json!({}));
+            if !listed.is_error || listed.code() != "space_loading" {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the space never read its plugin lockfile: {listed:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// The connection, for a test that closes it or reads other frames.
     pub fn into_client(self) -> WireClient {
         self.client

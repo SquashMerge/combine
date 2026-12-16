@@ -2,12 +2,13 @@
 //! each with its panel types, parameters and availability (SPEC.md, Plugins). Pure: no I/O.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::kinds::{find_kind, KindIndex};
+use super::kinds::{find_kind, Kind, KindIndex};
 use super::plugins::{chosen_install, usable_install, Availability, LockInput};
-use crate::model::{ParamSchema, Release, Scope};
+use crate::model::{KindRef, ParamSchema, Release, Scope};
 use crate::ports::LoadedPlugin;
 
 /// Whether a space can place a plugin's panels now.
@@ -182,4 +183,57 @@ pub fn list_plugins(
             }
         })
         .collect()
+}
+
+/// One kind a space can fill, as `list_kinds` lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedKind {
+    /// `<plugin>@<major>/<kind>`.
+    pub reference: KindRef,
+    pub kind: Arc<Kind>,
+    /// The plugin's availability as `list_plugins` gives it; `None` for a built-in kind.
+    pub availability: Option<ListedAvailability>,
+}
+
+/// The kinds a panel type in `space` can fill: the built-in kinds, then the kinds of each plugin
+/// `list_plugins` lists, each part sorted by reference. A plugin whose files can't be used lists
+/// no kinds.
+pub fn list_kinds(
+    space: &str,
+    plugins: &[LoadedPlugin],
+    lock: &LockInput<'_>,
+    kinds: &KindIndex,
+) -> Vec<ListedKind> {
+    let listed_kind = |kind: &Arc<Kind>, availability| ListedKind {
+        reference: KindRef {
+            plugin: kind.id().plugin().to_owned(),
+            major: kind.major(),
+            kind: kind.id().kind().to_owned(),
+        },
+        kind: Arc::clone(kind),
+        availability,
+    };
+    let mut listed: Vec<ListedKind> = kinds
+        .built_ins()
+        .iter()
+        .map(|kind| listed_kind(kind, None))
+        .collect();
+    listed.sort_by_cached_key(|entry| entry.reference.to_string());
+    let mut plugin_kinds = Vec::new();
+    for plugin in list_plugins(space, plugins, lock, kinds) {
+        let Some(loaded) = chosen_install(&plugin.name, plugin.major, space, plugins) else {
+            continue;
+        };
+        let Ok(approved) = &loaded.approved else {
+            continue;
+        };
+        plugin_kinds.extend(
+            kinds
+                .plugin_kinds(&approved.hash)
+                .map(|kind| listed_kind(kind, Some(plugin.availability))),
+        );
+    }
+    plugin_kinds.sort_by_cached_key(|entry| entry.reference.to_string());
+    listed.append(&mut plugin_kinds);
+    listed
 }

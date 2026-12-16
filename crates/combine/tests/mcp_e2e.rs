@@ -89,7 +89,7 @@ fn status_of(shim: &mut Shim, panel: &str) -> Value {
 // AC1
 
 #[test]
-fn tools_list_through_the_shim_is_exactly_thirteen() {
+fn tools_list_through_the_shim_is_exactly_fifteen() {
     let server = server();
     let mut shim = shim_for(&server);
     let reply = shim.request("tools/list", json!({}));
@@ -114,7 +114,9 @@ fn tools_list_through_the_shim_is_exactly_thirteen() {
             "list_sources",
             "subscribe_events",
             "unsubscribe_events",
-            "refresh_panel"
+            "refresh_panel",
+            "list_kinds",
+            "get_kind"
         ]
     );
     for tool in reply["result"]["tools"].as_array().unwrap().iter().skip(6) {
@@ -141,7 +143,7 @@ fn a_dual_era_client_probes_server_discover_and_works_in_the_modern_era() {
 
     let listed = shim.request_modern("tools/list", json!({}));
     assert_eq!(listed["result"]["resultType"], "complete", "{listed}");
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 15);
 
     // A cancel for an id the server doesn't know gets no reply and doesn't disturb the channel.
     shim.send(&json!({
@@ -181,7 +183,7 @@ fn a_dual_era_client_retries_after_32022() {
     meta["io.modelcontextprotocol/protocolVersion"] = supported[0].clone();
     let retried = shim.request("tools/list", json!({"_meta": meta}));
     assert_eq!(retried["result"]["resultType"], "complete", "{retried}");
-    assert_eq!(retried["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(retried["result"]["tools"].as_array().unwrap().len(), 15);
 }
 
 #[test]
@@ -203,7 +205,7 @@ fn a_legacy_client_still_works() {
 
     let listed = shim.request("tools/list", json!({}));
     assert!(listed["result"].get("resultType").is_none(), "{listed}");
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 15);
 
     let created = shim.request(
         "tools/call",
