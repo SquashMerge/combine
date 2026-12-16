@@ -1,6 +1,6 @@
 # Combine — Spec (rev 132)
 
-Updated 2026-12-15
+Updated 2026-12-16
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
