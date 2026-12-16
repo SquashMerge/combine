@@ -11,13 +11,12 @@ mod panel_support;
 
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
 
 use combine_protocol::{DaemonMessage, ErrorCode, TermId};
 use combined::core::{prompt_header, ConnectionId, DeliveryLimits, DeliveryView};
 use combined::model::{AgentState, AgentStatus, BusEvent, SpaceId};
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeConfig, FakePromptEnd, FakeSendAnswer, WireClient};
+use combined::testing::{FakeConfig, FakePromptEnd, FakeSendAnswer, WireClient, ANSWER_WAIT};
 use daemon_support::{
     combined_command, wait_until, write_daemon_config, DaemonPaths, ShortTempDir,
 };
@@ -286,7 +285,7 @@ fn an_agent_that_stops_being_a_verified_one_ends_the_subscription_and_its_send()
         result_of("cancelled")(line) && line.contains(&format!("terminal={:?}", term.0))
     });
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        wait_until(ANSWER_WAIT, || {
             server.control.prompts()[0].end == FakePromptEnd::Cancelled
         }),
         "the send was never cancelled"
@@ -385,7 +384,7 @@ fn a_replacing_subscription_waits_for_the_one_send_in_flight() {
     let mut second = subscriber(&server, &term);
     let replaced = subscribe(&mut second, json!(["agent/*"]));
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        wait_until(ANSWER_WAIT, || {
             server.control.prompts()[0].end == FakePromptEnd::Cancelled
         }),
         "the replaced subscription's send was never cancelled"
@@ -431,7 +430,7 @@ fn unsubscribe_and_channel_close_cancel_the_send_in_flight() {
         result_of("cancelled")(line) && line.contains(&format!("terminal={:?}", by_close.0))
     });
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        wait_until(ANSWER_WAIT, || {
             server.control.prompts()[1].end == FakePromptEnd::Cancelled
         }),
         "the closed channel's send was never cancelled"
@@ -467,7 +466,7 @@ fn no_delivery_line_holds_a_payload_msg_or_title() {
         "agent/note",
         json!({"x": "SECRET-PAYLOAD-163"}),
     );
-    wait_until(Duration::from_secs(10), || {
+    wait_until(ANSWER_WAIT, || {
         server
             .control
             .prompts()
@@ -522,7 +521,7 @@ fn a_malformed_frame_on_the_subscribers_connection_ends_it() {
     // A control frame (length 4, kind 1) whose payload isn't JSON.
     client.send_bytes(b"\x00\x00\x00\x04\x01{x}");
     loop {
-        match client.recv_waiting(Duration::from_secs(10)) {
+        match client.recv_waiting(ANSWER_WAIT) {
             DaemonMessage::Error(error) => {
                 assert_eq!(error.code, ErrorCode::Malformed);
                 break;

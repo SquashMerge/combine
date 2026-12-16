@@ -23,6 +23,45 @@ export interface TableHandle {
   dispose(): void;
 }
 
+/** A table's sort: the column it is sorted by, and which way. */
+export interface TableSort {
+  id: string;
+  descending: boolean;
+}
+
+/** Where a table's scroller is scrolled to, in CSS pixels. */
+export interface TableScroll {
+  top: number;
+  left: number;
+}
+
+/**
+ * What a View table keeps across the draws of one panel, outside the drawn table: its view state
+ * (column filters, order, hidden columns, widths and names), its sort, its free-text box and its
+ * scroll position (null until it is scrolled).
+ */
+export interface ViewTableMemory {
+  view: TableViewState;
+  sort: TableSort | null;
+  query: string;
+  scroll: TableScroll | null;
+}
+
+/** Where a View table reads what it keeps when it is drawn, and writes each change to it. */
+export interface ViewTableMemoryAccess {
+  read(): ViewTableMemory | undefined;
+  write(memory: ViewTableMemory): void;
+}
+
+/**
+ * A place on a table's toolbar line, right after its row count, that the panel showing the table
+ * fills with its own status. The table attaches its slot when it is drawn and detaches it, with the
+ * returned function, when it is disposed.
+ */
+export interface TableToolbarSlot {
+  attach(slot: HTMLElement): () => void;
+}
+
 interface Drawn {
   handle: TableHandle;
   draw: TableDraw;
@@ -102,6 +141,17 @@ export class TableSession<T> {
     this.live?.dispose();
     this.live = drawn.handle;
     return false;
+  }
+
+  /**
+   * A drawn result that will never be shown, such as one a newer draw superseded: its table is
+   * disposed, unless it is the live one.
+   */
+  discard(payload: T): void {
+    const drawn = typeof payload === 'object' && payload !== null ? this.bound.get(payload) : undefined;
+    if (drawn === undefined || drawn.handle === this.live) return;
+    this.bound.delete(payload as T & object);
+    drawn.handle.dispose();
   }
 
   /** What was shown is gone. */

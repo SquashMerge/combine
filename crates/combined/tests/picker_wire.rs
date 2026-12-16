@@ -24,7 +24,7 @@ use combined::rpc::ServeOptions;
 use combined::testing::MemoryFileStore;
 use daemon_support::wait_until;
 use panel_support::{
-    watch_panels, PanelServerConfig, Race, RacingStore, StallingStore, StoreOp, WAIT,
+    watch_panels, PanelServerConfig, Race, RacingStore, StallingStore, StoreOp, ANSWER_WAIT,
 };
 use picker_support::{Outside, Picker, LOADER, QUIET, SETTINGS, TWO_TILES};
 use serde_json::json;
@@ -65,7 +65,7 @@ fn picker_prospective_guard_checks_fill_and_explicit_reads_before_any_create() {
                 tile: Some("main".to_owned()),
             }));
         let error = world
-            .next(&world.client, WAIT, |message| match message {
+            .next(&world.client, ANSWER_WAIT, |message| match message {
                 DaemonMessage::Error(error) if error.request == Some(request) => {
                     Some(error.clone())
                 }
@@ -89,7 +89,7 @@ fn picker_prospective_guard_waits_for_the_winning_lock_read() {
     let mut world = plugin_support::World::selection_in(base);
     let stall = store.stall(&world.space, "plugins.lock.json");
     world.write("plugins.lock.json", r#"{"version":1,"plugins":{}}"#);
-    assert!(wait_until(WAIT, || store.entered()));
+    assert!(wait_until(ANSWER_WAIT, || store.entered()));
     let request = RequestId(810);
     world
         .client
@@ -102,7 +102,7 @@ fn picker_prospective_guard_waits_for_the_winning_lock_read() {
             tile: None,
         }));
     let error = world
-        .next(&world.client, WAIT, |message| match message {
+        .next(&world.client, ANSWER_WAIT, |message| match message {
             DaemonMessage::Error(error) if error.request == Some(request) => Some(error.clone()),
             _ => None,
         })
@@ -113,7 +113,7 @@ fn picker_prospective_guard_waits_for_the_winning_lock_read() {
         "the space's selection bindings are still loading; try again"
     );
     stall.release();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let request = world.request();
         world
@@ -127,7 +127,7 @@ fn picker_prospective_guard_waits_for_the_winning_lock_read() {
                 tile: None,
             }));
         let answer = world
-            .next(&world.client, WAIT, |message| match message {
+            .next(&world.client, ANSWER_WAIT, |message| match message {
                 DaemonMessage::PanelCreated(created) if created.request == request => {
                     Some(Ok(created.panel.clone()))
                 }
@@ -167,7 +167,7 @@ fn ready_with(setup: impl FnOnce(&Outside)) -> Picker {
 
 /// Reads listings until one satisfies `until`.
 fn listing_until(picker: &Picker, until: impl Fn(&SpacePlugins) -> bool) -> SpacePlugins {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let listing = picker
@@ -408,10 +408,10 @@ fn space_plugins_follows_panels_and_is_pushed_on_install_and_settings_change_onl
 
     // The first reads land: a push, never an answer.
     let mut latest = answer;
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while latest.settings.state == SettingsState::Loading {
         assert!(Instant::now() < deadline, "the settings were never read");
-        if let Some(DaemonMessage::SpacePlugins(push)) = client.recv_within(WAIT) {
+        if let Some(DaemonMessage::SpacePlugins(push)) = client.recv_within(ANSWER_WAIT) {
             assert_eq!(push.request, None);
             latest = push;
         }
@@ -428,7 +428,7 @@ fn space_plugins_follows_panels_and_is_pushed_on_install_and_settings_change_onl
     picker
         .trust
         .install(Scope::Host, &[("plugin.json", other), ("l.js", LOADER)]);
-    let push = next_listing(&client, WAIT).expect("no push for the install");
+    let push = next_listing(&client, ANSWER_WAIT).expect("no push for the install");
     assert_eq!(push.request, None);
     assert_eq!(
         push.plugins
@@ -442,7 +442,7 @@ fn space_plugins_follows_panels_and_is_pushed_on_install_and_settings_change_onl
         SETTINGS,
         &picker_support::settings_text(json!({"jira.project": "A"})),
     );
-    let push = next_listing(&client, WAIT).expect("no push for the settings");
+    let push = next_listing(&client, ANSWER_WAIT).expect("no push for the settings");
     assert_eq!(push.settings.state, SettingsState::Loaded);
 
     // The same settings written again change nothing the client is shown.
@@ -510,11 +510,11 @@ fn settings_and_lock_edited_before_the_space_is_first_watched_are_read_once_it_i
             held = Some(stalling.stall_watch(space));
         });
     assert!(
-        wait_until(WAIT, || stalling.entered()),
+        wait_until(ANSWER_WAIT, || stalling.entered()),
         "the space's first watch never started"
     );
     assert!(
-        wait_until(WAIT, || reads_of(&stalling, SETTINGS) >= 1
+        wait_until(ANSWER_WAIT, || reads_of(&stalling, SETTINGS) >= 1
             && reads_of(&stalling, LOCK) >= 1),
         "the space's first reads never ran"
     );
@@ -571,7 +571,7 @@ fn a_watch_that_recovers_and_finds_the_settings_and_lock_unchanged_pushes_nothin
 
     memory.fail_watch(&picker.space, None);
     assert!(
-        wait_until(WAIT, || reads_of(&stalling, SETTINGS) > settings
+        wait_until(ANSWER_WAIT, || reads_of(&stalling, SETTINGS) > settings
             && reads_of(&stalling, LOCK) > lock),
         "the settings and the lock were never read again once the watch recovered"
     );
@@ -601,7 +601,7 @@ fn a_create_whose_write_fails_is_refused_and_approves_nothing() {
     let error = picker.create("jira@1/log", json!({}), None).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert!(error.message.starts_with("the panel wasn't created"));
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while !picker.rig.list_ids().is_empty() {
         assert!(Instant::now() < deadline, "the refused panel stayed");
         std::thread::sleep(Duration::from_millis(10));
@@ -625,7 +625,7 @@ fn a_create_whose_write_fails_after_its_client_left_is_still_withdrawn() {
     let panel = "panels/panel-1/panel.json";
     let hold = stalling.stall(&picker.space, panel);
     picker.send_create("jira@1/log", json!({}), None, None);
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while !stalling.entered() {
         assert!(Instant::now() < deadline, "the create never read");
         std::thread::sleep(Duration::from_millis(10));
@@ -641,7 +641,7 @@ fn a_create_whose_write_fails_after_its_client_left_is_still_withdrawn() {
     std::thread::sleep(Duration::from_millis(300));
     memory.fail_next_write(&space, StoreError::Unavailable("disk full".to_owned()));
     hold.release();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while !rig.list_ids().is_empty() {
         assert!(Instant::now() < deadline, "the refused panel stayed");
         std::thread::sleep(Duration::from_millis(10));

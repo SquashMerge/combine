@@ -18,7 +18,8 @@ import type { ViewInteraction } from './viewInteraction';
 import { createViewVisibility } from './viewVisibility';
 import { ViewDiff } from './ViewDiff';
 import { ViewList } from './ViewList';
-import { ViewTable } from './ViewTable';
+import { ViewTable, ViewTablesContext } from './ViewTable';
+import type { ViewTables } from './ViewTable';
 import './view.css';
 
 export interface ViewProps {
@@ -33,6 +34,8 @@ export interface ViewProps {
   interaction?: ViewInteraction;
   /** Draws Load more after the view when it has a root list or table of the panel's records. */
   paging?: ViewPaging;
+  /** What the panel keeps for the View's tables across its draws. */
+  tables?: ViewTables;
 }
 
 function inputsOf(tree: BoundNode | null) {
@@ -152,7 +155,7 @@ function DrawNode({ node, path, drawing }: {
         </dl>
       );
     case 'table': {
-      const table = <ViewTable node={node} records={drawing.records} factory={drawing.factory} pageEnd={pageEnd} />;
+      const table = <ViewTable node={node} path={path} records={drawing.records} factory={drawing.factory} pageEnd={pageEnd} />;
       return interaction === undefined ? table : <ActionBoundary>{table}</ActionBoundary>;
     }
     case 'markdown':
@@ -202,7 +205,7 @@ function diagnostic(error: ViewError): Diagnostic {
 }
 
 export function View({
-  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging,
+  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, tables,
 }: ViewProps) {
   useViewTooltipLayer();
   const errors = useMemo(() => validateView(view), [view]);
@@ -263,6 +266,11 @@ export function View({
     [view, visibilityActions, sentinelOnly],
   );
   useLayoutEffect(() => visibility?.mount(), [visibility]);
+  const tableContext = useMemo(() => {
+    if (tables === undefined) return undefined;
+    const root = errors.length === 0 ? recordCollection(view) : null;
+    return { tables, records: root?.node === 'table' ? root.path : null };
+  }, [tables, errors, view]);
   useLayoutEffect(() => { visibility?.recheck(); });
 
   if (preparing) return null;
@@ -285,7 +293,9 @@ export function View({
     <ViewInteractionContext.Provider value={interaction}>
       <ViewVisibilityContext.Provider value={visibility}>
         <ViewBindingContext.Provider value={records[0]}>
-          <DrawNode node={tree} path="" drawing={drawing} />
+          <ViewTablesContext.Provider value={tableContext}>
+            <DrawNode node={tree} path="" drawing={drawing} />
+          </ViewTablesContext.Provider>
         </ViewBindingContext.Provider>
         {loadMore}
         {readiness.status === 'failed' && <Alert {...readiness} />}

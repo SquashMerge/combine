@@ -213,7 +213,10 @@ const table = (section: HTMLElement) => section.querySelector('.records-table') 
 const names = (root: Element) =>
   [...root.querySelectorAll('[role="row"][data-position]')].map((row) => row.querySelector('[role="gridcell"]')?.textContent);
 const template = (root: HTMLElement) => root.style.getPropertyValue('--records-template');
-const pendingNote = (section: HTMLElement) => section.querySelector('.data-panel-header .data-panel-pending');
+/** A table panel's status sits on the table's toolbar line, right after the row count. */
+const toolbarStatus = (section: HTMLElement) =>
+  section.querySelector('.records-toolbar .records-count + .records-status .data-panel-toolbar-status');
+const pendingNote = (section: HTMLElement) => toolbarStatus(section)?.querySelector('.data-panel-pending') ?? null;
 const PENDING = '· loading newer…';
 
 async function shownPlugin(first: PanelResultContent, extra: Extra = {}, times?: RunTimes) {
@@ -490,13 +493,15 @@ describe('a table panel refreshing on its interval', () => {
     throw new Error(`timed out waiting for ${what}`);
   }
 
-  it('a_plugin_refresh_adds_or_removes_nothing_ahead_of_the_table_and_says_pending_in_the_header', async () => {
+  it('a_plugin_refresh_adds_or_removes_nothing_ahead_of_the_table_and_says_pending_on_the_toolbar_line', async () => {
     const mounted = await shownPlugin(resultContent('5', many(40)));
     const section = mounted.section();
     const before = table(section);
-    const header = section.querySelector('.data-panel-header');
+    // No line above the table: the status is on its toolbar line.
+    expect(section.querySelector('.data-panel-header')).toBeNull();
     const note = pendingNote(section);
     expect(note?.getAttribute('role')).toBe('status');
+    expect(note?.getAttribute('aria-live')).toBe('polite');
     expect(note?.textContent).toBe('');
     const moved = aheadOfContent(section);
     mounted.rerender(pluginEntry('6'));
@@ -505,21 +510,27 @@ describe('a table panel refreshing on its interval', () => {
     act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', many(40))));
     await waitFor(() => expect(note?.textContent).toBe(''));
     expect(moved.stop()).toEqual([]);
-    expect(section.querySelector('.data-panel-header')).toBe(header);
+    expect(section.querySelector('.data-panel-header')).toBeNull();
     expect(pendingNote(section)).toBe(note);
     expect(table(section)).toBe(before);
   });
 
-  it('the_header_keeps_the_word_age_and_note_in_one_line_box_and_an_idle_note_is_empty', async () => {
+  it('the_toolbar_keeps_the_count_word_age_and_note_in_one_line_box_and_an_idle_note_is_empty', async () => {
     const mounted = await shownPlugin(resultContent('5', many(3)));
     const section = mounted.section();
-    const header = section.querySelector('.data-panel-header') as HTMLElement;
+    const tally = section.querySelector('.records-toolbar > .records-tally') as HTMLElement;
     const classes = (node: Element) => [...node.children].map((child) => child.getAttribute('class'));
-    const summary = header.querySelector(':scope > .data-panel-summary') as HTMLElement;
-    // The glyph and one summary are the header's only flex items: the note adds no flex gap.
-    expect(classes(header)).toEqual([header.firstElementChild?.getAttribute('class'), 'data-panel-summary']);
-    expect(header.firstElementChild?.tagName.toLowerCase()).toBe('svg');
-    expect(classes(summary)).toEqual(['data-panel-word', 'data-panel-detail', 'data-panel-pending']);
+    // The count and the status share one inline box, which the toolbar cuts with `…`.
+    expect(classes(tally)).toEqual(['records-count', 'records-status']);
+    expect(tally.querySelector('.records-count')?.textContent).toBe('3 rows');
+    // Every row is loaded, so the count has no paging part.
+    expect((tally.querySelector('.data-panel-loaded') as HTMLElement).hidden).toBe(true);
+    const summary = toolbarStatus(section) as HTMLElement;
+    expect(summary.querySelector('svg')?.getAttribute('data-glyph')).toBe('check');
+    expect(classes(summary)).toEqual([
+      'data-panel-separator', 'state-glyph', 'data-panel-word', 'data-panel-detail', 'data-panel-pending',
+    ]);
+    expect(summary.textContent).toBe('· Current· updated just now');
     const note = pendingNote(section) as HTMLElement;
     // Idle, the note has no child at all, so `:empty` takes its margin away.
     expect(note.childNodes).toHaveLength(0);
@@ -528,16 +539,18 @@ describe('a table panel refreshing on its interval', () => {
     await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
     expect(note.matches(':empty')).toBe(false);
     expect(note.firstElementChild?.getAttribute('aria-hidden')).toBe('true');
-    expect(classes(summary)).toEqual(['data-panel-word', 'data-panel-detail', 'data-panel-pending']);
+    expect(classes(summary)).toEqual([
+      'data-panel-separator', 'state-glyph', 'data-panel-word', 'data-panel-detail', 'data-panel-pending',
+    ]);
     act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', many(3))));
     await waitFor(() => expect(note.matches(':empty')).toBe(true));
-    expect(header.querySelector(':scope > .data-panel-summary')).toBe(summary);
+    expect(toolbarStatus(section)).toBe(summary);
   });
 
-  it('a_static_revision_adds_or_removes_nothing_ahead_of_the_table_and_says_pending_in_the_header', async () => {
+  it('a_static_revision_adds_or_removes_nothing_ahead_of_the_table_and_says_pending_on_the_toolbar_line', async () => {
     const mounted = await shownStatic(staticContent('3', many(40)));
     const section = mounted.section();
-    const header = section.querySelector('.data-panel-header');
+    expect(section.querySelector('.data-panel-header')).toBeNull();
     const note = pendingNote(section);
     const moved = aheadOfContent(section);
     mounted.rerender(staticEntry('4'));
@@ -547,7 +560,7 @@ describe('a table panel refreshing on its interval', () => {
     await waitFor(() => expect(names(table(section)).length).toBeGreaterThan(0));
     await waitFor(() => expect(note?.textContent).toBe(''));
     expect(moved.stop()).toEqual([]);
-    expect(section.querySelector('.data-panel-header')).toBe(header);
+    expect(section.querySelector('.data-panel-header')).toBeNull();
     expect(pendingNote(section)).toBe(note);
   });
 

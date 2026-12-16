@@ -14,7 +14,7 @@ use combine_protocol::{
 };
 use combined::core::{PanelUpdate, PANELS_LOADING};
 use daemon_support::{wait_until, WireClient};
-use panel_support::{markdown, next_panels, watch_panels, PanelRig, WAIT};
+use panel_support::{markdown, next_panels, watch_panels, PanelRig, ANSWER_WAIT};
 
 /// How long a test waits to be sure nothing is sent.
 const QUIET: Duration = Duration::from_millis(300);
@@ -30,7 +30,7 @@ fn loaded_rig() -> PanelRig {
     let rig = PanelRig::new();
     rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
     rig.wait_panels_served();
@@ -44,7 +44,7 @@ fn listed<'a>(panels: &'a Panels, id: &str) -> Option<&'a PanelSummary> {
 /// The first push that `wanted` accepts. Every push before it must be one too: no request.
 fn pushed_until(client: &WireClient, what: &str, wanted: impl Fn(&Panels) -> bool) -> Panels {
     loop {
-        let Some(panels) = next_panels(client, WAIT) else {
+        let Some(panels) = next_panels(client, ANSWER_WAIT) else {
             panic!("no panels push for: {what}");
         };
         assert_eq!(panels.request, None, "a push answers no request");
@@ -180,7 +180,7 @@ fn a_loading_space_gets_an_empty_list_then_a_push() {
 
     let (_, loading) = watch_panels(&mut client, &rig.space, 3);
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the listing never started"
     );
     assert_eq!(loading.request, Some(RequestId(3)));
@@ -222,7 +222,7 @@ fn a_hundred_worst_case_panels_fit_one_frame() {
     }
     rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
     let mut client = rig.client();
@@ -273,7 +273,7 @@ fn a_list_larger_than_one_frame_is_trimmed_on_the_wire() {
     }
     rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             rig.panels.list(&rig.space).is_ok_and(|list| {
                 list.panels.len() == 100
                     && list.panels.iter().all(|p| p.state == PanelState::Failed)

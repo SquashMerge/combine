@@ -19,7 +19,7 @@ use combined::model::{Origin, Scope, SpaceId};
 use combined::ports::{
     LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRun, PageContext, RunErrorCode, Trace,
 };
-use combined::testing::{FixedHostTrust, HeldLoaderEngine};
+use combined::testing::{FixedHostTrust, HeldLoaderEngine, ANSWER_WAIT};
 use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire, ToolResult};
 use panel_support::{PanelRig, PanelServerConfig, StallingStore, START_WALL_MS};
@@ -41,7 +41,6 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
 const LOADER: &str = "export default function load(ctx) { return []; }";
 const SETTINGS: &str = "settings.json";
 const LOCK: &str = "plugins.lock.json";
-const WAIT: Duration = Duration::from_secs(5);
 
 fn panel_json(plugin: &str) -> String {
     json!({"version": 1, "plugin": plugin, "title": "Issues"}).to_string()
@@ -63,9 +62,9 @@ fn lock_text(release: &str, hash: &str) -> String {
     json!({"version": 1, "plugins": {"jira": {"release": release, "hash": hash}}}).to_string()
 }
 
-/// Polls until `found` has something, for at most [`WAIT`].
+/// Polls until `found` has something, for at most [`ANSWER_WAIT`].
 fn poll<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         if let Some(value) = found() {
             return value;
@@ -140,7 +139,7 @@ impl World {
 
     /// The `panel_status` result once `until` holds of it.
     fn wait_status(&mut self, id: &str, until: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let status = self.status(id);
             if !status.is_error && until(&status.body) {
@@ -234,7 +233,7 @@ fn default_selection_status_never_borrows_a_client_run(era: Era) {
             expected: None,
         }));
     world
-        .next(&world.client, WAIT, |message| match message {
+        .next(&world.client, ANSWER_WAIT, |message| match message {
             DaemonMessage::SelectionSet(reply) if reply.request == RequestId(800) => {
                 Some(reply.clone())
             }
@@ -524,7 +523,7 @@ fn select_issue(world: &mut plugin_support::World, id: Option<&str>, request: u6
             expected: None,
         }));
     world
-        .next(&world.client, WAIT, |message| match message {
+        .next(&world.client, ANSWER_WAIT, |message| match message {
             DaemonMessage::SelectionSet(reply) if reply.request == RequestId(request) => {
                 Some(reply.clone())
             }
@@ -1240,7 +1239,7 @@ fn prospective_selection_create_waits_for_the_winning_lock_then_lands_once(era: 
     );
     assert_eq!(world.rig.list_ids(), before);
     winning.release();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let retry = wire.tool("create_panel", args.clone());
         if !retry.is_error {

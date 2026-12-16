@@ -18,7 +18,9 @@ use combine_protocol::{
 use combined::core::DeliveryLimits;
 use combined::model::{AgentState, AgentStatus};
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeConfig, FakePromptEnd, FakeSendAnswer, ShortTempDir, WireClient};
+use combined::testing::{
+    FakeConfig, FakePromptEnd, FakeSendAnswer, ShortTempDir, WireClient, ANSWER_WAIT,
+};
 use daemon_support::wait_until;
 use mcp_era::Era;
 use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire};
@@ -408,7 +410,7 @@ fn end_subscription_cancels_the_send_in_flight() {
     client.end_subscription(RequestId(67), &server.space.0, term.clone());
     expect_ended(&client, 67, &server.space.0, &term, true);
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        wait_until(ANSWER_WAIT, || {
             server.control.prompts()[0].end == FakePromptEnd::Cancelled
         }),
         "the send was never cancelled"

@@ -18,6 +18,7 @@ use combine_protocol::{
 use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{parse_layout, LayoutTiming, LAYOUT_FILE};
 use combined::model::{SpaceId, SplitNode};
+use combined::testing::ANSWER_WAIT;
 use daemon_support::{
     layout_server, refuse_default_herdr_core, seed_project_terminal, wait_until, ShortTempDir,
     WireClient,
@@ -29,20 +30,11 @@ const HOUR: LayoutTiming = LayoutTiming {
     retry_ms: 3_600_000,
 };
 
-/// FSEvents can be slow, so a push caused by an outside edit gets the bound `fs_watcher.rs` uses.
-const PUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// How long a test waits for the answer to a request, or for a flush to reach the file: longer
-/// than `RECV_TIMEOUT`. Answers wait for the layout lane's file work queued ahead of them, and a
-/// flush's write runs on that lane after the answer that caused it. Under load (32 of these test
-/// binaries running at once, #88) file work took past 5 s.
-const REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// The next message, skipping the `panels` frames a client that watches a space is sent. Use it
 /// only on a client that has sent `watch_layout`.
 fn recv_skipping_panels(client: &WireClient) -> DaemonMessage {
     loop {
-        match client.recv_waiting(REPLY_WAIT) {
+        match client.recv_waiting(ANSWER_WAIT) {
             DaemonMessage::Panels(_) => {}
             other => return other,
         }
@@ -68,8 +60,8 @@ fn recv_within_skipping_panels(
 fn layout_reply(client: &WireClient, request: Option<u64>) -> LayoutSnapshot {
     let message = match request {
         Some(_) => recv_skipping_panels(client),
-        None => recv_within_skipping_panels(client, PUSH_WAIT)
-            .unwrap_or_else(|| panic!("no push within {PUSH_WAIT:?}")),
+        None => recv_within_skipping_panels(client, ANSWER_WAIT)
+            .unwrap_or_else(|| panic!("no push within {ANSWER_WAIT:?}")),
     };
     match message {
         DaemonMessage::Layout(layout) => {
@@ -156,12 +148,12 @@ fn stored_ratio(work: &Path) -> f64 {
     }
 }
 
-/// Waits, up to `REPLY_WAIT`, until `layout.json` exists and holds a split at `ratio`. A flush
+/// Waits, up to `ANSWER_WAIT`, until `layout.json` exists and holds a split at `ratio`. A flush
 /// runs on the layout lane, so an answer sent after it can arrive before its write lands. The
 /// write is a rename, so the file is never seen half written.
 fn wait_for_stored_ratio(work: &Path, ratio: f64) {
     let file = work.join(".workspace").join(LAYOUT_FILE);
-    let deadline = std::time::Instant::now() + REPLY_WAIT;
+    let deadline = std::time::Instant::now() + ANSWER_WAIT;
     while !(file.exists() && stored_ratio(work) == ratio) {
         assert!(
             std::time::Instant::now() < deadline,
@@ -338,7 +330,7 @@ fn normal_connection_close_flushes_pending_layout() {
     drop(client);
 
     assert!(
-        wait_until(std::time::Duration::from_secs(10), || layout_path.exists()),
+        wait_until(ANSWER_WAIT, || layout_path.exists()),
         "closing the connection did not flush the pending layout"
     );
     assert_eq!(stored_ratio(&server.work), 0.5);
@@ -380,7 +372,7 @@ fn spawn_in(backend: &Arc<combined::testing::FakeBackend>, cwd: &Path) {
 /// The answer to `request`, skipping any pushes before it.
 fn answer(client: &WireClient, request: u64) -> LayoutSnapshot {
     loop {
-        match client.recv_waiting(REPLY_WAIT) {
+        match client.recv_waiting(ANSWER_WAIT) {
             DaemonMessage::Panels(_) => continue,
             DaemonMessage::Layout(layout) if layout.request.is_none() => continue,
             DaemonMessage::Layout(layout) => {
@@ -558,7 +550,7 @@ fn held_change_is_written_once_the_file_can_be_read() {
         &server.work,
         r#"{"version":1,"root":{"type":"tile","id":"main","panels":[],"active":null},"groups":[]}"#,
     );
-    let deadline = std::time::Instant::now() + PUSH_WAIT;
+    let deadline = std::time::Instant::now() + ANSWER_WAIT;
     let push = loop {
         let push = layout_reply(&client, None);
         if push.error.is_none() || std::time::Instant::now() >= deadline {

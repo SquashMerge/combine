@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
@@ -7,11 +7,12 @@ import {
 import { LogPause } from '../model/logPause';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
 import type { RenderOutcome } from '../model/render';
-import { TABLE_VIEW_SAVE_MS, TableSession } from '../model/tableSession';
+import { TABLE_VIEW_SAVE_MS, TableSession, type TableToolbarSlot } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
 import { STATE_KEY } from '../renderers/view/schema';
+import type { ViewTables } from '../renderers/view/ViewTable';
 import { isViewGesture, type SelectionValue, type ViewTrigger } from '../renderers/view/viewInteraction';
 import { KindResultView, type KindViewActions } from './KindResultView';
 import { MarkedTextView } from './MarkedTextView';
@@ -27,8 +28,10 @@ import {
 } from './dataPanelMachine';
 import { PENDING_COPY, dataView } from './dataPanelView';
 import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
+import { TableStatusHost, type ToolbarStatus } from './tableStatus';
 import { useNow } from './useNow';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
+import { forgetViewTables, viewTableMemory } from './viewTableMemory';
 import { INERT_OPEN_URL } from './ViewPanel';
 import './dataPanel.css';
 
@@ -40,6 +43,7 @@ export type DrawRecords = (
     nowMs: number;
     logPause?: LogPause<DocumentFragment>;
     table?: TableSession<DocumentFragment>;
+    status?: TableToolbarSlot;
   },
 ) => Promise<RenderOutcome>;
 
@@ -184,6 +188,18 @@ function DataPanelInstance({
       saveTimer.current = setTimeout(() => flushSave.current(), TABLE_VIEW_SAVE_MS);
     });
   }
+  // A table panel's status sits on its table's toolbar line, right after the row count, whenever a
+  // drawn table shows it; else on the header line. The slots tell when a table comes or goes.
+  const [, slotsChanged] = useReducer((count: number) => count + 1, 0);
+  const shownSlot = useRef(false);
+  const statusHost = useRef<TableStatusHost | null>(null);
+  if (statusHost.current === null) {
+    const host = new TableStatusHost(() => {
+      if (host.shown !== shownSlot.current) slotsChanged();
+    });
+    statusHost.current = host;
+  }
+  const viewTables = useRef(new Map<string, ViewTables>());
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
@@ -395,10 +411,15 @@ function DataPanelInstance({
                   nowMs: now(),
                   ...(logPause.current === null ? {} : { logPause: logPause.current }),
                   ...(tables.current === null ? {} : { table: tables.current }),
+                  ...(statusHost.current === null ? {} : { status: statusHost.current }),
                 });
           void drawn.then((outcome) => {
             if (current.current.plugin.rendering?.token !== effect.token &&
-                current.current.view.rendering?.token !== effect.token) return;
+                current.current.view.rendering?.token !== effect.token) {
+              // Superseded: never shown, so its table and toolbar slot go now.
+              if (outcome.ok) tables.current?.discard(outcome.fragment);
+              return;
+            }
             const presented = (): void => dispatch({ kind: 'rendered', token: effect.token, outcome });
             if (outcome.ok) {
               logPause.current?.stamp(
@@ -554,6 +575,33 @@ function DataPanelInstance({
 
   const view = dataView(state, entry, panelId, nowMs, pages);
   const shown = drawn?.view;
+  const host = statusHost.current;
+  shownSlot.current = host.shown;
+  const onTable = view.content && shownSlot.current;
+  const toolbarStatus: ToolbarStatus | null = view.word === null ? null : {
+    glyph: view.glyph, word: view.word, detail: view.detail, pending: view.pending, loaded: view.showing?.count ?? null,
+  };
+  // The routine paging notes fold into the table's count; every other notice stays a line.
+  const showing = onTable ? view.showing : null;
+  const notices = showing === null ? view.notices : view.notices.filter((notice) => !showing.notes.includes(notice));
+  useLayoutEffect(() => {
+    host.show(toolbarStatus);
+    // A table drawn in this commit: move the status before the frame is painted.
+    if (host.shown !== shownSlot.current) slotsChanged();
+  });
+  // A View table keeps its layout for the panel and the kind it was drawn with (SPEC.md, Refresh in
+  // place). A committed draw of another kind, through its View or the default renderer, or of no
+  // kind drops it: a kindless plugin result, or a static revision when the panel's body turned
+  // static. A fetch or draw that isn't committed yet keeps it.
+  const committedKind = drawn !== null ? (drawn.kind?.hash ?? null) : state.view.drawn !== null ? null : undefined;
+  useEffect(() => {
+    if (committedKind === null) forgetViewTables(hostId, space, panelId);
+    else if (committedKind !== undefined) forgetViewTables(hostId, space, panelId, committedKind);
+  }, [hostId, space, panelId, committedKind]);
+  const removed = entry.kind === 'missing';
+  useEffect(() => {
+    if (removed) forgetViewTables(hostId, space, panelId);
+  }, [hostId, space, panelId, removed]);
   let viewActions: KindViewActions | undefined;
   if (drawn !== null && shown != null && view.content) {
     const identity: ViewDrawIdentity = {
@@ -660,9 +708,20 @@ function DataPanelInstance({
     ? rendering.preparing
     : undefined;
   const views = [shown, preparing].flatMap((draw) => draw == null ? [] : [draw]);
+  const tablesOf = (hash: string): ViewTables => {
+    let tables = viewTables.current.get(hash);
+    if (tables === undefined) {
+      tables = { memory: viewTableMemory(hostId, space, panelId, hash), status: host };
+      viewTables.current.set(hash, tables);
+    }
+    return tables;
+  };
+  for (const hash of viewTables.current.keys()) {
+    if (!views.some((draw) => draw.kind.hash === hash)) viewTables.current.delete(hash);
+  }
   return (
     <section className="data-panel" data-panel-id={panelId} data-view-state={view.state}>
-      {view.word !== null && (
+      {view.word !== null && !onTable && (
         <p className="data-panel-header">
           <StateGlyph shape={view.glyph} />
           {/* The word, the age and the pending note share one line, cut with `…` when it is too
@@ -703,7 +762,7 @@ function DataPanelInstance({
           <MarkedTextView text={line.text} />
         </p>
       ))}
-      {view.notices.map((notice) => (
+      {notices.map((notice) => (
         <p key={notice} className="data-panel-status" role="status">
           {notice}
         </p>
@@ -721,6 +780,7 @@ function DataPanelInstance({
           records={draw === shown ? pages?.records : undefined}
           paging={draw === shown && pages?.control != null && (view.state === 'current' || view.state === 'stale')
             ? { state: pages.control, onLoadMore: loadMore, sentinel: view.content ? armed : undefined } : undefined}
+          tables={tablesOf(draw.kind.hash)}
         />
       ))}
       <div

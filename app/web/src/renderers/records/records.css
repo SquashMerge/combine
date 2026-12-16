@@ -45,6 +45,23 @@
   color: var(--text-muted);
 }
 
+/*
+ * The row count and, right after it, the status of the panel showing the table: one line, cut with
+ * an ellipsis when it is too narrow, so a longer count or status never wraps the toolbar.
+ */
+.records-tally {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* Empty, it takes no room. */
+.records-status:not(:empty) {
+  margin-left: 8px;
+}
+
 .records-scroller {
   flex: 1 1 auto;
   min-height: 0;

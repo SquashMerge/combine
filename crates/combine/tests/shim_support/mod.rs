@@ -10,13 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use combined::testing::check_in_scratch;
+use combined::testing::{check_in_scratch, ANSWER_WAIT};
 use serde_json::{json, Value};
 
 pub use combined::testing::{PanelServer, PanelServerConfig, TestDiagramCheck};
-
-/// How long a test waits for a reply the daemon gives by itself, past the tool wait.
-pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A modern request's `_meta`: the protocol version, empty client capabilities and a client info.
 pub const MODERN_META: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"combine-tests","version":"0"}}"#;
@@ -268,7 +265,7 @@ impl Shim {
     /// Sends a request and returns its reply.
     pub fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.send_request(method, params);
-        self.reply(id, REPLY_TIMEOUT)
+        self.reply(id, ANSWER_WAIT)
             .unwrap_or_else(|| panic!("no reply to {method}; stderr: {}", self.stderr()))
     }
 
@@ -323,7 +320,7 @@ impl Shim {
     pub fn call_tool(&mut self, tool: &str, arguments: Value) -> ToolReply {
         let id = self.start_call(tool, arguments);
         let reply = self
-            .reply(id, REPLY_TIMEOUT)
+            .reply(id, ANSWER_WAIT)
             .unwrap_or_else(|| panic!("no reply to {tool}; stderr: {}", self.stderr()));
         tool_reply(&reply)
     }
@@ -331,7 +328,7 @@ impl Shim {
     /// Waits until the caller's space has read its panels: before that, `list_panels` answers
     /// `space_loading`. Returns the answer of the first `list_panels` that worked.
     pub fn wait_loaded(&mut self) -> ToolReply {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let listed = self.call_tool("list_panels", json!({}));
             if !listed.is_error {

@@ -70,7 +70,9 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
     <input class="records-filter" type="search" placeholder="Filter" aria-label="Filter rows" data-focus-id="table-filter">
     <button class="records-columns-button" type="button" title="Show, hide, move and rename columns" data-focus-id="table-columns" aria-haspopup="dialog" aria-expanded="false">Columns</button>
     <button class="records-clear" type="button" data-focus-id="table-clear" hidden="">Clear filters</button>
+    <span class="records-tally">
     <span class="records-count" role="status">2 rows</span>
+    </span>
     </div>
     <div class="records-scroller">
     <div class="records-grid" role="grid" aria-colcount="3" aria-rowcount="3">

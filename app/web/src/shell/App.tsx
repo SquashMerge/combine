@@ -37,6 +37,7 @@ import type { JsonObject } from '../model/records';
 import { TABLE_VIEW_KEY } from '../model/tableView';
 import { FocusRequest } from '../panels/focusRequest';
 import { TerminalLookContext } from '../panels/terminalLookContext';
+import { keepViewTables } from '../panels/viewTableMemory';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
 import { type HostsSnapshot, type SpaceView, type TerminalSummary, isConnected, isLive } from '../model/hosts';
@@ -879,6 +880,12 @@ export function App({
   }, [layout.snapshot, layout.panels, selectedId]);
   const viewStateKeepRef = useRef(viewStateKeep);
   viewStateKeepRef.current = viewStateKeep;
+  // A removed panel's View tables lose the layout they kept in memory this session.
+  useEffect(() => {
+    if (viewStateKeep !== null && selected !== null && viewStateKeep.space === spaceKeyId(selected)) {
+      keepViewTables(selected.hostId, selected.path, viewStateKeep.ids);
+    }
+  }, [viewStateKeep, selected]);
 
   const changeSpaceState = useCallback(
     (space: SpaceKey, change: (state: ClientSpaceState) => ClientSpaceState) => {

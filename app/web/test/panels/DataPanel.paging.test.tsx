@@ -229,7 +229,11 @@ describe('DataPanel paging', () => {
       record: 'combine/issue@1', paging: { mode: 'append', key: '/ref/id' }, view: {},
     }));
     expect(await screen.findByText('only issue')).toBeTruthy();
-    expect(status()).toContain('Showing the first 1 records.');
+    // The default renderer draws a table, so its notes fold into the count on the toolbar line.
+    expect(status()).not.toContain('Showing the first 1 records.');
+    const loaded = document.querySelector('.records-toolbar .records-count + .records-status .data-panel-loaded');
+    expect(loaded?.textContent).toBe('· first 1 loaded');
+    expect(loaded?.getAttribute('title')).toBe(LOADED_ROWS_COPY);
     expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
     expect(viewState(panel)).toBe('current');
   });

@@ -764,13 +764,19 @@ describe('DataPanel', () => {
         record: { type: 'object', properties: { customer: { type: 'string' } } }, view,
       }));
       if (hasTable) {
+        // The table folds the cap into its count, with the loaded-rows copy as the part's title.
         expect(await screen.findByRole('grid')).toBeTruthy();
-        expect(screen.getByText('Filters and sort apply to the loaded rows only.')).toBeTruthy();
+        await waitFor(() => expect(document.querySelector('.records-status .data-panel-loaded')?.textContent)
+          .toBe('· first 1,000 loaded'));
+        expect(document.querySelector('.records-status .data-panel-loaded')?.getAttribute('title'))
+          .toBe('Filters and sort apply to the loaded rows only.');
+        expect(screen.queryByText('Showing the first 1,000 records.')).toBeNull();
+        expect(screen.queryByText('Filters and sort apply to the loaded rows only.')).toBeNull();
       } else {
         expect(screen.getByText('This kind has no default renderer.')).toBeTruthy();
         expect(screen.queryByText('Filters and sort apply to the loaded rows only.')).toBeNull();
+        expect(screen.getByText('Showing the first 1,000 records.')).toBeTruthy();
       }
-      expect(screen.getByText('Showing the first 1,000 records.')).toBeTruthy();
     });
 
     it('reveals the prepared relative snapshot before sampling a fresh clock and unsubscribes when retired', async () => {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use combine_protocol::{ClientMessage, DaemonMessage, RequestId, WatchLayout};
 use combined::core::LAYOUT_FILE;
 use combined::ports::FileStore;
-use combined::testing::MemoryFileStore;
+use combined::testing::{MemoryFileStore, ANSWER_WAIT};
 use daemon_support::{server_on, DaemonPaths, WireClient};
 use layout_support::{bytes_of, layout, split, tile};
 use spawn_support::*;
@@ -79,9 +79,9 @@ fn counts(store: &MemoryFileStore, rig: &Rig) -> (u64, u64, u64) {
 
 /// The counts once both templates have been read and nothing has changed for a second, twice
 /// the panel store's debounce: its own listing and reads (it reads each template to tell it
-/// from a view panel) are done by then. Polls every 50 ms and panics after 10 s.
+/// from a view panel) are done by then. Polls every 50 ms and panics after [`ANSWER_WAIT`].
 fn settled_counts(store: &MemoryFileStore, rig: &Rig) -> (u64, u64, u64) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + ANSWER_WAIT;
     let mut last = counts(store, rig);
     let mut since = Instant::now();
     loop {

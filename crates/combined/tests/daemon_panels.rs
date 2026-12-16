@@ -21,7 +21,7 @@ use combined::ports::{DiagramFailure, DiagramVerdict, FailureCode, ScratchDir, S
 use daemon_support::wait_until;
 use panel_support::{
     attach, markdown, mermaid, named, read_until_tail, scratch, settled_read_count, PanelRig, Race,
-    TEST_TIMING, WAIT,
+    ANSWER_WAIT, TEST_TIMING,
 };
 use spawn_support::{expect_templates, hash_hex, terminal_panel_json};
 
@@ -55,7 +55,7 @@ fn wait_for(
     ready: impl Fn(&PanelView, &str) -> bool,
 ) -> (PanelView, String) {
     let mut last = None;
-    let held = wait_until(WAIT, || {
+    let held = wait_until(ANSWER_WAIT, || {
         last = Some(rig.get(id));
         matches!(&last, Some(Ok((view, source))) if ready(view, source))
     });
@@ -68,7 +68,7 @@ fn create_retrying_loading(
     rig: &PanelRig,
     create: combined::core::PanelCreate,
 ) -> Result<PanelView, PanelApiError> {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         match rig.create(create.clone()) {
             Err(PanelApiError::SpaceLoading) if Instant::now() < deadline => {
@@ -169,7 +169,7 @@ fn a_held_check_released_after_an_update_never_wins() {
     rig.check.answer(s1, Ok(failure(FailureCode::Syntax, 1, 1)));
     let hold = rig.check.hold(s1);
     rig.create(named("d", mermaid(s1))).unwrap();
-    assert!(wait_until(WAIT, || rig.check.calls() == [s1]));
+    assert!(wait_until(ANSWER_WAIT, || rig.check.calls() == [s1]));
 
     rig.panels
         .update(&rig.space, "d", update_content(s2))
@@ -377,7 +377,7 @@ fn an_outside_folder_is_not_admitted_past_100_scratch_panels() {
     rig.store
         .write_quiet(&rig.space, &content_path("outside"), b"theirs".to_vec());
     rig.store.notify_outside(&rig.space, "panels");
-    let skipped = wait_until(WAIT, || {
+    let skipped = wait_until(ANSWER_WAIT, || {
         let list = rig.panels.list(&rig.space).unwrap();
         list.skipped.iter().any(|skip| skip.panel == "outside")
     });
@@ -458,7 +458,7 @@ fn scratch_panel_survives_a_restart_and_expires_after_7_days() {
 
     rig.wall.advance(SCRATCH_TTL_MS + 1);
     assert!(
-        wait_until(WAIT, || rig.scratch.dirs().is_empty()),
+        wait_until(ANSWER_WAIT, || rig.scratch.dirs().is_empty()),
         "the expired scratch panel was never swept"
     );
     let (gone, source) = rig.get("s").unwrap();
@@ -520,7 +520,8 @@ fn spaces_from_the_terminal_list_are_watched_without_a_client() {
 
     rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.store.list_count(&rig.space, "panels") >= 1),
+        wait_until(ANSWER_WAIT, || rig.store.list_count(&rig.space, "panels")
+            >= 1),
         "the terminal's space was never listed"
     );
     rig.store.write_outside(
@@ -547,12 +548,12 @@ fn a_held_check_does_not_stall_terminal_output() {
     let source = "graph TD; A-->B";
     let hold = rig.check.hold(source);
     rig.create(named("d", mermaid(source))).unwrap();
-    assert!(wait_until(WAIT, || rig.check.in_flight() == 1));
+    assert!(wait_until(ANSWER_WAIT, || rig.check.in_flight() == 1));
 
     let mut client = rig.client();
     let attachment = attach(&mut client, &term);
     rig.control.emit(&term, b"HELLO");
-    let seen = read_until_tail(&mut client, attachment, b"HELLO", WAIT);
+    let seen = read_until_tail(&mut client, attachment, b"HELLO", ANSWER_WAIT);
     assert!(seen.is_some(), "no output while the check was held");
     assert_eq!(rig.check.in_flight(), 1);
 
@@ -569,7 +570,7 @@ fn no_more_than_two_checks_run_at_once() {
         rig.create(named(&format!("d{n}"), mermaid(source)))
             .unwrap();
     }
-    assert!(wait_until(WAIT, || rig.check.in_flight() == 2));
+    assert!(wait_until(ANSWER_WAIT, || rig.check.in_flight() == 2));
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(rig.check.in_flight(), 2);
     assert_eq!(rig.check.peak_in_flight(), 2);
@@ -635,7 +636,7 @@ fn terminal_templates_are_not_written_or_cached_by_the_panel_store() {
     rig.store
         .write_outside(&rig.space, &file_path("agent"), first.clone());
     rig.spawn_terminal();
-    assert!(wait_until(WAIT, || rig
+    assert!(wait_until(ANSWER_WAIT, || rig
         .store
         .read_count(&rig.space, &file_path("agent"))
         >= 1));

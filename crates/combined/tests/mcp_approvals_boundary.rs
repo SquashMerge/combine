@@ -30,7 +30,7 @@ use combined::testing::{
 };
 use mcp_era::{assert_era, Era};
 use mcp_support::{terminal_caller, wire_options, McpWire};
-use panel_support::{watch_panels, PanelRig, PanelServerConfig, START_WALL_MS, WAIT};
+use panel_support::{watch_panels, PanelRig, PanelServerConfig, ANSWER_WAIT, START_WALL_MS};
 use serde_json::{json, Value};
 
 const LOG_LOADER: &str = r#"import { ok } from "@combine/loader";
@@ -114,7 +114,7 @@ impl Approvals<'_> {
 fn events_generation(rig: &PanelRig, matches: impl Fn(u64) -> bool) -> u64 {
     let mut generation = None;
     assert!(
-        wait_until(WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             generation = rig
                 .panels
                 .plugin_panels(&rig.space)
@@ -376,7 +376,7 @@ fn tools_cannot_change_mcp_approvals(era: Era) {
     );
     let mut wire = McpWire::open(&rig, terminal_caller(&rig, &terminal), era);
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the caller's space never loaded"
     );
     let mut client = rig.client();
