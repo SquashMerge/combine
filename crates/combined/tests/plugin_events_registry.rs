@@ -10,12 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use combined::core::EventLimits;
-use combined::model::{EventSource, Provenance, Scope};
+use combined::model::{EventSource, Provenance, Scope, SpaceId, TermGroup};
 use combined::ports::StoreError;
 use combined::rpc::ServeOptions;
 use combined::testing::{wait_until, FixedHostTrust};
 use mcp_era::Era;
-use mcp_support::{cwd_caller, tool_result, McpWire, ToolResult, STREAM_WAIT};
+use mcp_support::{cwd_caller, terminal_caller, tool_result, McpWire, ToolResult, STREAM_WAIT};
 use panel_support::{settled_read_count, PanelRig, PanelServer, PanelServerConfig};
 use serde_json::{json, Value};
 
@@ -60,6 +60,139 @@ fn emit(wire: &mut McpWire, topic: &str, payload: &str) -> ToolResult {
     let reply = wire.read_until(STREAM_WAIT, |frame| frame["id"] == id);
     assert_eq!(reply.len(), 1, "{reply:?}");
     tool_result(&reply[0])
+}
+
+fn bootstrap_with_panel_watch_held(rebind: bool) {
+    let trust = Arc::new(FixedHostTrust::new());
+    install(
+        &trust,
+        Scope::Host,
+        "1.0.0",
+        json!({"ready": declaration(ready_schema(), &["agent"])}),
+    );
+    let (server, store) = PanelRig::stalling_with(PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        ..PanelServerConfig::default()
+    });
+    let home = rebind.then(|| {
+        let terminal = server.spawn_terminal();
+        server.control.set_group(
+            &terminal,
+            Some(TermGroup {
+                key: "build-agent".into(),
+                space_name: None,
+                tab_name: None,
+            }),
+        );
+        let mut wire = McpWire::open(&server, terminal_caller(&server, &terminal), Era::Legacy);
+        await_emit_in(&mut wire, &server.space, r#"{"ok":true}"#);
+        (wire, terminal)
+    });
+
+    let blocker = server.dir.path().join("blocker");
+    std::fs::create_dir_all(blocker.join(".git")).unwrap();
+    let blocker_id = SpaceId(blocker.to_str().unwrap().into());
+    let hold = store.stall_watch(&blocker_id);
+    server.spawn_terminal_in(&blocker);
+    assert!(
+        wait_until(STREAM_WAIT, || store.entered()),
+        "panel lane never reached the held watch"
+    );
+
+    // While the panel lane is held, terminal-list changes defer ordinary scheduler
+    // enrollment and panel watch setup. Only MCP can start the destination's file work.
+    let destination = server.dir.path().join("destination");
+    std::fs::create_dir_all(destination.join(".git")).unwrap();
+    let space = SpaceId(destination.to_str().unwrap().into());
+    let schema = json!({"type":"object","required":["destination"],"properties":{"destination":{"const":true}}});
+    let hash = install(
+        &trust,
+        Scope::Project(space.0.clone()),
+        "2.0.0",
+        json!({
+            "ready": declaration(schema, &["agent"])
+        }),
+    );
+    server.store.write_quiet(
+        &space,
+        LOCK,
+        json!({"version":1,"plugins":{"build":{"release":"2.0.0","hash":hash}}})
+            .to_string()
+            .into_bytes(),
+    );
+
+    assert_eq!(server.store.read_count(&space, LOCK), 0);
+    assert_eq!(server.store.watch_count(&space), 0);
+    let (mut wire, terminal) = if let Some((wire, terminal)) = home {
+        server
+            .control
+            .set_foreground_cwd(&terminal, destination.to_str());
+        server.wait_terminal_in_space(&terminal, &space);
+        (wire, terminal)
+    } else {
+        let terminal = server.spawn_terminal_in(&destination);
+        server.wait_terminal_in_space(&terminal, &space);
+        assert_eq!(server.store.read_count(&space, LOCK), 0);
+        assert_eq!(server.store.watch_count(&space), 0);
+        let wire = McpWire::open(&server, terminal_caller(&server, &terminal), Era::Legacy);
+        assert_eq!(wire.space, space.0);
+        (wire, terminal)
+    };
+    assert!(
+        wait_until(STREAM_WAIT, || server.store.read_count(&space, LOCK) > 0),
+        "MCP did not start the destination's first lock read while the panel lane was held"
+    );
+    assert!(
+        wait_until(STREAM_WAIT, || server.store.watch_count(&space) > 0),
+        "MCP did not start the destination's watch while the panel lane was held"
+    );
+    assert!(
+        wait_until(STREAM_WAIT, || server.store.read_count(&space, LOCK) >= 2),
+        "the first watch did not cause a lock reread"
+    );
+    assert_eq!(server.store.list_count(&space, "panels"), 0);
+    hold.release();
+
+    let raw = r#"{ "destination" : true }"#;
+    await_emit_in(&mut wire, &space, raw);
+    let events = server.events(&space, None).events;
+    let event = events.iter().find(|event| event.topic == TOPIC).unwrap();
+    assert_eq!(event.payload, raw);
+    assert_eq!(
+        event.source,
+        EventSource::Agent {
+            terminal: Some(terminal)
+        }
+    );
+}
+
+fn await_emit_in(wire: &mut McpWire, space: &SpaceId, raw: &str) {
+    assert!(
+        wait_until(STREAM_WAIT, || {
+            let result = emit(wire, TOPIC, raw);
+            if result.is_error {
+                assert!(
+                    matches!(result.code(), "unknown_topic" | "space_loading"),
+                    "{result:?}"
+                );
+                return false;
+            }
+            assert_eq!(result.body["space"], space.0);
+            true
+        }),
+        "the channel never emitted under the accepted lock in {}",
+        space.0
+    );
+}
+
+#[test]
+fn mcp_open_starts_lock_and_watch_before_terminal_space_enrollment() {
+    bootstrap_with_panel_watch_held(false);
+}
+
+#[test]
+fn mcp_rebind_starts_lock_and_watch_without_another_channel() {
+    bootstrap_with_panel_watch_held(true);
 }
 
 #[test]

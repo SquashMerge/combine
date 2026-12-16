@@ -271,20 +271,27 @@ pub(crate) fn check_mcp_emit(
     limits: &EventLimits,
 ) -> Result<(), EmitRefusal> {
     check_emit_object(payload, limits)?;
-    let Some(path) = topic.strip_prefix("plugin/") else {
+    if !topic.starts_with("plugin/") {
         return classify_topic(topic).map_err(EmitRefusal::Topic);
-    };
-    if topic.len() <= TOPIC_MAX_BYTES
-        && path.split_once('/').is_some_and(|(plugin, name)| {
-            valid_plugin_name(plugin)
-                && (1..=TOPIC_NAME_MAX_BYTES).contains(&name.len())
-                && name.chars().all(name_char)
-        })
-    {
+    }
+    if is_plugin_topic(topic) {
         Ok(())
     } else {
         Err(EmitRefusal::InvalidPluginTopic)
     }
+}
+
+/// The spelling of an exact plugin topic, independent of any space's declarations.
+pub(super) fn is_plugin_topic(topic: &str) -> bool {
+    topic.len() <= TOPIC_MAX_BYTES
+        && topic
+            .strip_prefix("plugin/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(plugin, name)| {
+                valid_plugin_name(plugin)
+                    && (1..=TOPIC_NAME_MAX_BYTES).contains(&name.len())
+                    && name.chars().all(name_char)
+            })
 }
 
 fn check_emit_object(payload: &str, limits: &EventLimits) -> Result<(), EmitRefusal> {

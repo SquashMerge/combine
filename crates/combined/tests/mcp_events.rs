@@ -29,9 +29,11 @@ use serde_json::{json, Value};
 #[cfg(feature = "test-support")]
 mod framed {
     use super::*;
-    use combined::model::{EventSource, Provenance, Scope, TermGroup};
+    use combined::model::{AgentState, AgentStatus, EventSource, Provenance, Scope, TermGroup};
     use combined::rpc::ServeOptions;
-    use combined::testing::{FixedHostTrust, PanelServer, PanelServerConfig};
+    use combined::testing::{
+        wait_until, FakeConfig, FixedHostTrust, HeldLoaderEngine, PanelServer, PanelServerConfig,
+    };
     use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, STREAM_WAIT};
     use panel_support::settled_read_count;
 
@@ -199,8 +201,8 @@ mod framed {
         let moved = server.dir.path().join("moved");
         std::fs::create_dir_all(moved.join(".git")).unwrap();
         server.control.set_foreground_cwd(&terminal, moved.to_str());
-        server.wait_listed(&moved);
         let moved = SpaceId(moved.to_str().unwrap().to_owned());
+        server.wait_terminal_in_space(&terminal, &moved);
         settled_read_count(&server.store, &moved, "plugins.lock.json", 2);
         drop(release);
 
@@ -250,6 +252,192 @@ mod framed {
             == EventSource::Agent {
                 terminal: Some(terminal.clone())
             }));
+    }
+
+    #[test]
+    fn exact_trailing_dot_plugin_subscription_delivers_only_its_matching_append() {
+        let trust = Arc::new(FixedHostTrust::new());
+        trust.install(Scope::Host, &[("plugin.json", r#"{
+            "version":1,"name":"build","release":"1.0.0",
+            "panels":{"card":{"title":"Build","produces":"combine/log@1","loader":"card.js"}},
+            "events":{
+                "ready.":{"description":"Ready","schema":{"type":"object"},"emitters":["agent"]},
+                "ready.near":{"description":"Similar name","schema":{"type":"object"},"emitters":["agent"]}
+            }
+        }"#)]);
+        let mut backend = FakeConfig::default();
+        backend.capabilities.agent_state = true;
+        backend.capabilities.prompt_delivery = true;
+        let server = PanelServer::start_with_backend(
+            PanelServerConfig {
+                host_trust: Some(trust),
+                options: ServeOptions {
+                    extra_verified_apps: vec!["combinetest".into()],
+                    ..wire_options()
+                },
+                ..PanelServerConfig::default()
+            },
+            backend,
+        );
+        let terminal = server.spawn_terminal();
+        let mut listener = McpWire::open(&server, terminal_caller(&server, &terminal), Era::Legacy);
+        server.control.set_agent(
+            &terminal,
+            Some(AgentStatus {
+                app: Some("combinetest".into()),
+                ..AgentStatus::new(AgentState::Idle)
+            }),
+        );
+        server.wait_events(&server.space, |events| {
+            events.iter().any(|event| event.topic == "agent.status")
+        });
+        let topic = "plugin/build/ready.";
+        let absent = "plugin/build/undeclared.";
+        let patterns = json!([topic, absent]);
+        let subscribed = listener.tool("subscribe_events", json!({"topics":patterns}));
+        assert!(!subscribed.is_error, "{subscribed:?}");
+        assert_eq!(subscribed.body["topics"], patterns);
+        let mut emitter = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
+        let call = |wire: &mut McpWire, topic, data| {
+            wire.tool("emit_event", json!({"topic":topic,"payload":data}))
+        };
+        assert_eq!(
+            call(&mut emitter, absent, json!({})).code(),
+            "unknown_topic"
+        );
+        assert!(
+            wait_until(STREAM_WAIT, || {
+                let near = call(
+                    &mut emitter,
+                    "plugin/build/ready.near",
+                    json!({"matched":false}),
+                );
+                if near.is_error {
+                    assert!(
+                        matches!(near.code(), "unknown_topic" | "space_loading"),
+                        "{near:?}"
+                    );
+                }
+                !near.is_error
+            }),
+            "the plugin topic never became writable"
+        );
+        let matched = call(&mut emitter, topic, json!({"matched":true}));
+        assert!(!matched.is_error, "{matched:?}");
+        let seq = matched.body["cursor"]["seq"].as_u64().unwrap();
+        let prompts = server.wait_prompts(1);
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert_eq!(prompts[0].term, terminal);
+        assert_eq!(
+            prompts[0].text.lines().skip(1).collect::<Vec<_>>(),
+            [format!(
+                r#"[combine event] #{seq} {topic} from agent (no terminal), provenance agent: {{"matched":true}}"#
+            )]
+        );
+        assert!(server
+            .events(&server.space, None)
+            .events
+            .iter()
+            .any(|event| event.seq == seq && event.topic == topic));
+    }
+
+    #[test]
+    fn legacy_trigger_refusal_spends_channel_token_before_next_schema_check() {
+        let trust = Arc::new(FixedHostTrust::new());
+        trust.install(
+            Scope::Host,
+            &[
+                (
+                    "plugin.json",
+                    r#"{
+                "version":1,"name":"build","release":"1.0.0",
+                "panels":{"card":{"title":"Build","produces":"combine/log@1","loader":"card.js",
+                    "refresh":{"on_event":[{"topic":"agent/ready","schema":{
+                        "type":"object","required":["n"],"properties":{"n":{"type":"integer"}}
+                    }}]}}}
+            }"#,
+                ),
+                ("card.js", "export default function load() { return []; }"),
+            ],
+        );
+        let engine = HeldLoaderEngine::new();
+        let server = PanelServer::start(PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            loader_engine: Some(Arc::new(engine.clone())),
+            options: ServeOptions {
+                events: EventLimits {
+                    emit_per_sec: 0,
+                    emit_burst: 2,
+                    ..EventLimits::default()
+                },
+                ..wire_options()
+            },
+            ..PanelServerConfig::default()
+        });
+        server.spawn_terminal();
+        let mut wire = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
+        wire.wait_loaded();
+        server.store.write_outside(
+            &server.space,
+            "panels/build/panel.json",
+            json!({"version":1,"plugin":"build@1/card","title":"Build"})
+                .to_string()
+                .into_bytes(),
+        );
+        let mut manifest = None;
+        assert!(
+            wait_until(STREAM_WAIT, || {
+                let status = wire.tool("panel_status", json!({"panel":"build"}));
+                manifest = status.body["trust"]["manifest_hash"]
+                    .as_str()
+                    .map(str::to_owned);
+                manifest.is_some()
+            }),
+            "the trigger panel never resolved"
+        );
+        trust.approve(
+            &manifest.unwrap(),
+            &server.space.0,
+            "build",
+            Default::default(),
+        );
+        assert!(
+            engine.wait_for_runs(1),
+            "the approved trigger never became runnable"
+        );
+
+        let call = |wire: &mut McpWire, topic, data| {
+            wire.tool("emit_event", json!({"topic":topic,"payload":data}))
+        };
+        let before = server.events(&server.space, None).events;
+        let refused = call(&mut wire, AGENT, json!({"n":"secret"}));
+        assert!(
+            refused.is_error,
+            "invalid trigger payload appended: {refused:?}"
+        );
+        assert_eq!(refused.code(), "invalid_payload");
+        assert_eq!(
+            refused.body["error"]["message"],
+            r#"the payload fails panel "build"'s trigger on agent/ready: /n must be an integer"#
+        );
+        assert_eq!(server.events(&server.space, None).events, before);
+
+        let accepted = call(&mut wire, AGENT, json!({"n":7}));
+        assert!(!accepted.is_error, "{accepted:?}");
+        let after = server.events(&server.space, None).events;
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(
+            after.last().unwrap().seq,
+            before.last().map_or(1, |event| event.seq + 1)
+        );
+        assert_eq!(after.last().unwrap().payload, r#"{"n":7}"#);
+        let exhausted = call(&mut wire, AGENT, json!({"n":"secret"}));
+        assert_eq!(exhausted.code(), "rate_limited", "{exhausted:?}");
+        assert_eq!(
+            exhausted.body["error"]["message"],
+            "more than 0 emit_event calls a second (burst 2) on this connection; try again later"
+        );
+        assert_eq!(server.events(&server.space, None).events, after);
     }
 }
 
@@ -585,6 +773,21 @@ fn s1_emit_tools_list_contract() {
                 ),
             "{era:?}: {description}"
         );
+        for text in [
+            "topic is agent/<name> or plugin/<plugin>/<name>",
+            "no readable declaration in the space's selected install means unknown_topic",
+            "A readable declaration that omits agent from emitters means forbidden_topic",
+            "the call fails with space_loading",
+            "Those refusals do not spend the connection budget",
+            "After topic admission and the connection debit",
+            "burst 20 shared by both topic classes even when the terminal moves",
+        ] {
+            assert!(description.contains(text), "{era:?}: missing {text}");
+        }
+        assert!(
+            !description.contains("milestone M4"),
+            "{era:?}: {description}"
+        );
         assert_eq!(
             emit["inputSchema"],
             json!({
@@ -592,11 +795,11 @@ fn s1_emit_tools_list_contract() {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "description": "agent/<name>, where <name> is 1 to 64 bytes of a-z, 0-9, _, . and -."
+                        "description": "agent/<name> or a declared plugin/<plugin>/<name> that permits agents; <name> is 1 to 64 bytes of a-z, 0-9, _, . and -."
                     },
                     "payload": {
                         "type": "object",
-                        "description": "A JSON object of at most 16,384 bytes of JSON text."
+                        "description": "A JSON object of at most 16,384 bytes of JSON text. A plugin payload must pass the declared schema and have no duplicate keys or nesting beyond 32 levels."
                     }
                 },
                 "required": ["topic", "payload"],
