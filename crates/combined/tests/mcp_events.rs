@@ -729,6 +729,7 @@ fn the_event_tool_descriptions_state_their_limits_and_that_payloads_are_untruste
         "forbidden_topic",
         "payload_too_large",
         "invalid_payload naming the panel",
+        "A successful agent/ emit can re-run a panel's loader when its trigger matches and the scheduling rules allow it.",
     ] {
         assert!(emit.contains(needle), "{needle}");
     }
