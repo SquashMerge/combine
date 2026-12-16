@@ -17,12 +17,14 @@ use serde_json::{Map, Number, Value};
 
 use crate::approvals::{quote_word, Confirm, ConfirmError};
 use crate::host_files;
-use crate::kinds::{check_kinds, Kind, KindRecord, KindSelection, Paging, PagingMode};
+use crate::kinds::{
+    canonical_json, check_kinds, Kind, KindRecord, KindSelection, Paging, PagingMode,
+};
 use crate::plugin_manifest::{
     check_loader_files, check_plugin, parse_plugin_manifest, plugin_hash, sha256_hex,
     valid_plugin_segment, PanelType, ParamFormat, ParamKind, ParamProperty, ParamSchema,
-    PluginManifest, RefreshPolicy, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX,
-    PLUGIN_FILE_MAX_BYTES, PLUGIN_PATH_MAX_BYTES,
+    PluginEvent, PluginManifest, RefreshPolicy, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX,
+    PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, PLUGIN_PATH_MAX_BYTES,
 };
 use crate::plugin_store::{self, PLUGINS_DIR};
 use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
@@ -473,6 +475,65 @@ fn capabilities_diff(before: Option<&PluginManifest>, now: &PluginManifest) -> S
     }
 }
 
+fn event_text(event: &PluginEvent) -> String {
+    let emitters: Vec<_> = event
+        .emitters
+        .iter()
+        .map(|emitter| emitter.as_str())
+        .collect();
+    format!(
+        "description {}; emitters {}; schema {}",
+        quote_word(&event.description),
+        emitters.join(", "),
+        quote_word(&canonical_json(&event.schema)),
+    )
+}
+
+fn events_section(events: &BTreeMap<String, PluginEvent>) -> String {
+    if events.is_empty() {
+        return String::new();
+    }
+    let mut text = "  events:\n".to_owned();
+    for (topic, event) in events {
+        text.push_str(&format!("    {topic}: {}\n", event_text(event)));
+    }
+    text
+}
+
+fn events_diff(before: Option<&PluginManifest>, now: &PluginManifest) -> String {
+    let empty = BTreeMap::new();
+    let was = before.map_or(&empty, |manifest| &manifest.events);
+    let now = &now.events;
+    let topics: BTreeSet<_> = was.keys().chain(now.keys()).collect();
+    if topics.is_empty() {
+        return String::new();
+    }
+    let mut text = String::new();
+    for topic in topics {
+        match (was.get(topic), now.get(topic)) {
+            (None, Some(new)) => text.push_str(&format!("    + {topic}: {}\n", event_text(new))),
+            (Some(old), None) => text.push_str(&format!("    - {topic}: {}\n", event_text(old))),
+            (Some(old), Some(new))
+                if old.description != new.description
+                    || old.emitters != new.emitters
+                    || canonical_json(&old.schema) != canonical_json(&new.schema) =>
+            {
+                text.push_str(&format!(
+                    "    {topic} changed\n      was: {}\n      now: {}\n",
+                    event_text(old),
+                    event_text(new)
+                ));
+            }
+            _ => {}
+        }
+    }
+    if text.is_empty() {
+        "  events: unchanged\n".to_owned()
+    } else {
+        format!("  events:\n{text}")
+    }
+}
+
 /// What a first install shows.
 fn fresh_display(scope: &Scope, new: &Checked, tree: &Tree) -> String {
     let manifest = &new.manifest;
@@ -500,6 +561,7 @@ fn fresh_display(scope: &Scope, new: &Checked, tree: &Tree) -> String {
         ));
     }
     text.push_str(&kinds_section(&new.kinds));
+    text.push_str(&events_section(&manifest.events));
     text.push_str(&format!(
         "  capabilities: {}\n  plugin hash: {}\n",
         capabilities_text(manifest),
@@ -699,6 +761,10 @@ fn reinstall_display(
     text.push_str(&kinds_diff(
         before.map_or(&BTreeMap::new(), |before| &before.kinds),
         &new.kinds,
+    ));
+    text.push_str(&events_diff(
+        before.map(|installed| &installed.manifest),
+        manifest,
     ));
     text.push_str(&format!("  capabilities: {caps}\n"));
     text.push_str(&format!("  plugin hash: {} -> {}\n", old.hash, new.hash));

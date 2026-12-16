@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 
+use crate::adapters::fs::host_trust::check_event_schema;
 use crate::model::{
-    parse_plugin_manifest, plugin_hash, ApprovedPlugin, ManifestApproval, Origin, PluginInstall,
-    Scope, TrustFile, ValueApproval,
+    parse_plugin_manifest_with_events, plugin_hash, ApprovedPlugin, ManifestApproval, Origin,
+    PluginInstall, Scope, TrustFile, ValueApproval,
 };
 use crate::ports::{HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError};
 
@@ -71,8 +72,8 @@ impl FixedHostTrust {
         });
     }
 
-    /// Installs a plugin from `files` (path and text), parsing `plugin.json` only as the model
-    /// does. Returns the plugin hash.
+    /// Installs a plugin from `files` (path and text), checking the manifest but not its kind
+    /// files or loaders. Returns the plugin hash.
     pub fn install(&self, scope: Scope, files: &[(&str, &str)]) -> String {
         let refs: Vec<(&str, &[u8])> = files
             .iter()
@@ -84,8 +85,9 @@ impl FixedHostTrust {
             .find(|(path, _)| *path == "plugin.json")
             .map(|(_, text)| *text)
             .unwrap_or_default();
-        let manifest = parse_plugin_manifest(manifest_text.as_bytes())
-            .unwrap_or_else(|error| panic!("the test plugin.json is refused: {error}"));
+        let manifest =
+            parse_plugin_manifest_with_events(manifest_text.as_bytes(), check_event_schema)
+                .unwrap_or_else(|error| panic!("the test plugin.json is refused: {error}"));
         let loaders = manifest
             .panels
             .values()

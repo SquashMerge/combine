@@ -1827,8 +1827,7 @@ fn store_cases() -> Vec<StoreCase> {
     ]
 }
 
-#[test]
-fn both_accept_and_refuse_the_same_store_folders() {
+fn shared_store_outcome(case: &StoreCase) -> Result<(), String> {
     use std::fs;
     use std::sync::Arc;
 
@@ -1836,39 +1835,45 @@ fn both_accept_and_refuse_the_same_store_folders() {
     use combined::adapters::fs::host_trust::FsHostTrust;
     use combined::ports::HostTrust;
 
-    for case in store_cases() {
-        let dir = combined::testing::ShortTempDir::new();
-        let cfg = dir.path().join("cfg");
-        let hash = case.hash.clone().unwrap_or_else(|| files_hash(&case.files));
-        let folder = cfg.join("plugins").join(&hash);
-        for (path, bytes) in &case.files {
-            let target = folder.join(path);
-            fs::create_dir_all(target.parent().unwrap()).unwrap();
-            fs::write(target, bytes).unwrap();
-        }
-        let install = cli_trust::PluginInstall {
-            scope: cli_trust::Scope::Host,
-            name: "jira".to_owned(),
-            release: cli::Release::parse(case.release).unwrap(),
-            hash,
-            at_ms: 1,
-        };
-        let file = cli_trust::TrustFile::empty()
-            .with_install(install.clone())
-            .unwrap();
-        fs::write(cfg.join("trust.json"), file.encode()).unwrap();
-        (case.after)(&cfg, &folder);
+    let dir = combined::testing::ShortTempDir::new();
+    let cfg = dir.path().join("cfg");
+    let hash = case.hash.clone().unwrap_or_else(|| files_hash(&case.files));
+    let folder = cfg.join("plugins").join(&hash);
+    for (path, bytes) in &case.files {
+        let target = folder.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, bytes).unwrap();
+    }
+    let install = cli_trust::PluginInstall {
+        scope: cli_trust::Scope::Host,
+        name: "jira".to_owned(),
+        release: cli::Release::parse(case.release).unwrap(),
+        hash,
+        at_ms: 1,
+    };
+    let file = cli_trust::TrustFile::empty()
+        .with_install(install.clone())
+        .unwrap();
+    fs::write(cfg.join("trust.json"), file.encode()).unwrap();
+    (case.after)(&cfg, &folder);
 
-        let trust = FsHostTrust::unwatched(&cfg, Arc::new(|_: &str| {}));
-        let daemon = trust.current().plugins[0]
-            .approved
-            .as_ref()
-            .map(|_| ())
-            .map_err(String::clone);
-        let cli = plugin_store::load(&cfg, &install)
-            .map(|_| ())
-            .map_err(|refusal| refusal.reason(&install));
-        assert_eq!(cli, daemon, "{}", case.what);
+    let trust = FsHostTrust::unwatched(&cfg, Arc::new(|_: &str| {}));
+    let daemon = trust.current().plugins[0]
+        .approved
+        .as_ref()
+        .map(|_| ())
+        .map_err(String::clone);
+    let cli = plugin_store::load(&cfg, &install)
+        .map(|_| ())
+        .map_err(|refusal| refusal.reason(&install));
+    assert_eq!(cli, daemon, "{}", case.what);
+    daemon
+}
+
+#[test]
+fn both_accept_and_refuse_the_same_store_folders() {
+    for case in store_cases() {
+        let daemon = shared_store_outcome(&case);
         match case.reason {
             None => assert_eq!(daemon, Ok(()), "{}", case.what),
             Some(reason) => {
@@ -1877,6 +1882,318 @@ fn both_accept_and_refuse_the_same_store_folders() {
             }
         }
     }
+}
+
+fn check_event_store(what: &'static str, events: &str, expected: Result<(), (&str, &str)>) {
+    let base = store_manifest("1.2.0");
+    let manifest = format!("{},\"events\":{events}}}", base.strip_suffix('}').unwrap());
+    check_manifest_in_store(what, &manifest, expected);
+}
+
+fn check_manifest_in_store(what: &'static str, manifest: &str, expected: Result<(), (&str, &str)>) {
+    let case = store_case(
+        what,
+        with_file("plugin.json", manifest.as_bytes()),
+        |_, _| {},
+        None,
+    );
+    let got = shared_store_outcome(&case);
+    match expected {
+        Ok(()) => assert_eq!(got, Ok(()), "{what}"),
+        Err((kind, detail)) => {
+            let reason = got.expect_err(what);
+            assert!(
+                reason.starts_with(&format!("its plugin.json can't be used ({kind}): "))
+                    && reason.contains(detail),
+                "{what}: {reason}"
+            );
+        }
+    }
+}
+
+fn event_declaration(schema: Value) -> Value {
+    json!({"description":"Changed","emitters":["loader","view","agent"],"schema":schema})
+}
+
+#[test]
+fn both_stores_enforce_the_closed_declaration_and_utf8_limits() {
+    let entry = event_declaration(json!({"type":"object"}));
+    let rows = [
+        ("null events", json!(null), "events must be an object"),
+        ("empty events", json!({}), "events must be an object"),
+        ("event list", json!([entry]), "events must be an object"),
+        ("bad name", json!({"oops/no":entry}), "events has a name"),
+        (
+            "long name",
+            json!({"x".repeat(65):entry}),
+            "events has a name",
+        ),
+        (
+            "null entry",
+            json!({"x":null}),
+            "events.x must be an object",
+        ),
+        (
+            "missing schema",
+            json!({"x":{"description":"X","emitters":["agent"]}}),
+            "exactly description, emitters and schema",
+        ),
+        (
+            "unknown field",
+            json!({"x":{"description":"","emitters":[],"schema":null,"to":"space"}}),
+            "exactly description, emitters and schema",
+        ),
+        (
+            "long description",
+            json!({"x":{"description":"é".repeat(257),"emitters":[],"schema":null}}),
+            "events.x.description",
+        ),
+        (
+            "empty description",
+            json!({"x":{"description":"","emitters":[],"schema":null}}),
+            "events.x.description",
+        ),
+    ];
+    for (what, value, detail) in rows {
+        check_event_store(what, &value.to_string(), Err(("events", detail)));
+    }
+    for emitters in [
+        json!(null),
+        json!([]),
+        json!(["agent", "agent"]),
+        json!(["Loader"]),
+        json!([0]),
+    ] {
+        let mut invalid = entry.clone();
+        invalid["emitters"] = emitters;
+        invalid["schema"] = Value::Null;
+        check_event_store(
+            "bad emitters before bad schema",
+            &json!({"x":invalid}).to_string(),
+            Err(("events", "events.x.emitters")),
+        );
+    }
+
+    let mut entry = entry;
+    entry["description"] = json!("é".repeat(256));
+    let max_name = format!("0._-{}", "x".repeat(60));
+    let mut events = json!({max_name:entry});
+    for index in 1..16 {
+        events[format!("event{index}")] = entry.clone();
+    }
+    check_event_store(
+        "sixteen events at the name and description caps",
+        &events.to_string(),
+        Ok(()),
+    );
+    events["one-too-many"] = entry;
+    check_event_store(
+        "seventeen events",
+        &events.to_string(),
+        Err(("events", "1 to 16 entries")),
+    );
+}
+
+#[test]
+fn both_stores_apply_structural_and_schema_depth_independently() {
+    let check = |what, schema, expected| {
+        check_event_store(
+            what,
+            &json!({"x":event_declaration(schema)}).to_string(),
+            expected,
+        );
+    };
+    let properties = |levels| {
+        (1..levels).fold(
+            json!({"type":"object"}),
+            |child, _| json!({"type":"object","properties":{"x":child}}),
+        )
+    };
+    check(
+        "properties level 15, structural depth 32",
+        properties(15),
+        Ok(()),
+    );
+    check(
+        "properties level 16 exceeds structural depth",
+        properties(16),
+        Err(("json", "deeper than 32")),
+    );
+    check(
+        "another container in the same depth budget",
+        {
+            let mut schema = json!({"type":["object","null"]});
+            for _ in 1..15 {
+                schema = json!({"type":"object","properties":{"x":schema}});
+            }
+            schema
+        },
+        Err(("json", "deeper than 32")),
+    );
+
+    let items = |levels| {
+        let array = (2..levels).fold(
+            json!({"type":"string"}),
+            |child, _| json!({"type":"array","items":child}),
+        );
+        json!({"type":"object","properties":{"x":array}})
+    };
+    check(
+        "items reach schema level 16 inside structural bound",
+        items(16),
+        Ok(()),
+    );
+    check(
+        "items reach schema level 17 inside structural bound",
+        items(17),
+        Err(("events", "subschemas deeper than 16")),
+    );
+
+    let enum_value = |depth| (0..depth).fold(json!(0), |child, _| json!([child]));
+    check(
+        "enum containers at structural depth 32",
+        json!({"type":"object","enum":[enum_value(27)]}),
+        Ok(()),
+    );
+    check(
+        "enum containers at structural depth 33",
+        json!({"type":"object","enum":[enum_value(28)]}),
+        Err(("json", "deeper than 32")),
+    );
+}
+
+#[test]
+fn both_stores_enforce_the_other_kind_schema_limits_for_events() {
+    let check = |what, schema, expected| {
+        check_event_store(
+            what,
+            &json!({"x":event_declaration(schema)}).to_string(),
+            expected,
+        );
+    };
+    let schema_of_size = |bytes| {
+        let mut schema = json!({"type":"object","description":""});
+        schema["description"] = json!("x".repeat(bytes - schema.to_string().len()));
+        schema
+    };
+    let properties = |n| {
+        let values: serde_json::Map<String, Value> = (0..n)
+            .map(|i| (format!("p{i}"), json!({"type":"string"})))
+            .collect();
+        json!({"type":"object","properties":values})
+    };
+    let enumeration =
+        |n| json!({"type":"object","properties":{"x":{"enum":(0..n).collect::<Vec<_>>()}}});
+    let pattern = |suffix: &str| json!({"type":"object","properties":{"x":{"pattern":format!("{}{suffix}", "é".repeat(512))}}});
+    for (what, schema, expected) in [
+        ("schema at compact cap", schema_of_size(16384), Ok(())),
+        (
+            "over compact cap",
+            schema_of_size(16385),
+            Err(("events", "16385 bytes of compact JSON text")),
+        ),
+        ("64 properties", properties(64), Ok(())),
+        (
+            "65 properties",
+            properties(65),
+            Err(("events", "has 65 properties")),
+        ),
+        ("64 enum values", enumeration(64), Ok(())),
+        (
+            "65 enum values",
+            enumeration(65),
+            Err(("events", "lists 65 enum values")),
+        ),
+        ("1024 pattern bytes", pattern(""), Ok(())),
+        (
+            "1025 pattern bytes",
+            pattern("a"),
+            Err(("events", "pattern is 1025 bytes")),
+        ),
+        (
+            "unsupported pattern",
+            json!({"type":"object","properties":{"x":{"pattern":"(?=x)"}}}),
+            Err((
+                "events",
+                "look-around, including look-ahead and look-behind, is not supported",
+            )),
+        ),
+        (
+            "non-object root",
+            json!({"type":"array"}),
+            Err(("events", "must have type object at its root")),
+        ),
+        (
+            "forbidden subset keyword",
+            json!({"type":"object","anyOf":[]}),
+            Err(("events", r"anyOf isn\'t in the schema subset")),
+        ),
+    ] {
+        check(what, schema, expected);
+    }
+}
+
+#[test]
+fn structural_errors_and_manifest_phases_keep_their_order_in_both_stores() {
+    check_event_store(
+        "duplicate keys before declaration checks",
+        r#"{"x":{"description":"","emitters":[],"schema":{"type":"object","type":"array"}}}"#,
+        Err(("duplicate_key", "repeats a key")),
+    );
+    check_event_store(
+        "validate the earliest entry all the way through its schema",
+        r#"{"z":null,"a":{"description":"A","emitters":["view"],"schema":{"type":"array"}}}"#,
+        Err((
+            "events",
+            "events.a.schema: must have type object at its root",
+        )),
+    );
+    let mut manifest: Value = serde_json::from_str(&store_manifest("1.2.0")).unwrap();
+    manifest["capabilities"] = json!({"events":[]});
+    manifest["events"] = json!(null);
+    check_manifest_in_store(
+        "no events capability",
+        &manifest.to_string(),
+        Err(("capabilities", "field other than cli or mcp")),
+    );
+    manifest["capabilities"] = json!({});
+    let panel = &mut manifest["panels"]["issue-list"];
+    panel["loader"] = json!("missing.js");
+    panel["produces"] = json!("combine/nope@1");
+    panel["params"] = json!(false);
+    manifest["kinds"] = json!(["absent"]);
+    check_manifest_in_store(
+        "panel manifest shape before declarations",
+        &manifest.to_string(),
+        Err(("params", "panels.issue-list.params")),
+    );
+    manifest["panels"]["issue-list"]
+        .as_object_mut()
+        .unwrap()
+        .remove("params");
+    check_manifest_in_store(
+        "declarations before registry, loader and kind files",
+        &manifest.to_string(),
+        Err(("events", "events must be an object")),
+    );
+    manifest["events"] = json!({"x":event_declaration(json!({"type":"object"}))});
+    check_manifest_in_store(
+        "registry before files",
+        &manifest.to_string(),
+        Err(("panel", "panels.issue-list.produces")),
+    );
+    manifest["panels"]["issue-list"]["produces"] = json!("combine/issue@1");
+    check_manifest_in_store(
+        "loader before kind files",
+        &manifest.to_string(),
+        Err(("files", "loader names no file")),
+    );
+    manifest["panels"]["issue-list"]["loader"] = json!("l.js");
+    check_manifest_in_store(
+        "missing kind file",
+        &manifest.to_string(),
+        Err(("files", "kinds/absent.json")),
+    );
 }
 
 fn daemon_on_event(text: &str) -> Outcome {
