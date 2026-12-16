@@ -1433,8 +1433,8 @@ impl EventDelivery {
         self.listened_with(space, &BTreeSet::new())
     }
 
-    /// [`Self::listened`], also looking up the terminals of every valid topic in `extra`, the
-    /// topics other listeners introduce, so a prefix pattern is matched against them too.
+    /// [`Self::listened`], also looking up listeners for `extra`: agent topics other listeners
+    /// introduce and plugin topics already declared in the space. Patterns never add plugin names.
     pub fn listened_with(&self, space: &SpaceId, extra: &BTreeSet<String>) -> Vec<ListenedTopic> {
         let subs: Vec<&Sub> = self
             .subs
@@ -1448,7 +1448,7 @@ impl EventDelivery {
         topics.extend(
             extra
                 .iter()
-                .filter(|topic| classify_topic(topic).is_ok())
+                .filter(|topic| classify_topic(topic).is_ok() || is_plugin_topic(topic))
                 .cloned(),
         );
         for sub in &subs {

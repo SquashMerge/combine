@@ -155,6 +155,7 @@ struct PageAsk {
 
 struct ConnState {
     writer: mpsc::Sender<WriterCmd>,
+    batches_unwritten: Arc<AtomicUsize>,
     socket: StdUnixStream,
     watching: bool,
     answers: VecDeque<RequestId>,
@@ -1923,6 +1924,7 @@ impl Server {
         let conn = self.driver.core_mut().connect();
         let (writer, commands) = mpsc::channel(WRITER_QUEUE);
         let results_unwritten = Arc::new(AtomicUsize::new(0));
+        let batches_unwritten = Arc::new(AtomicUsize::new(0));
         let started = connection::spawn(connection::Spawn {
             conn,
             stream,
@@ -1932,6 +1934,7 @@ impl Server {
             handshake_timeout: self.options.handshake_timeout,
             admitted,
             results_unwritten: Arc::clone(&results_unwritten),
+            batches_unwritten: Arc::clone(&batches_unwritten),
         });
         if let Err(error) = started {
             eprintln!("combined: cannot start a connection thread: {error}");
@@ -1942,6 +1945,7 @@ impl Server {
             conn,
             ConnState {
                 writer,
+                batches_unwritten,
                 socket,
                 watching: false,
                 answers: VecDeque::new(),
@@ -3263,8 +3267,7 @@ impl Server {
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || (state.plugins_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
-                || (state.writer.capacity() == state.writer.max_capacity()
-                    && Self::events_list_changed(state, &self.scheduler).is_some())
+                || Self::events_list_changed(state, &self.scheduler).is_some()
                 || (!state.stream_appends.is_empty() && state.watch_unanswered.is_none())
                 || (!state.closing && self.event_streams.pending(*conn, &self.bus, now))
         })
@@ -4903,12 +4906,16 @@ impl Server {
         }
     }
 
-    /// The digest a changed catalogue would advertise to this channel, if enrolled and live.
+    /// The digest a changed catalogue would advertise to an enrolled channel with an idle
+    /// writer. A busy writer is checked again at housekeeping, not on a new flush timer.
     fn events_list_changed(
         state: &ConnState,
         scheduler: &Scheduler,
     ) -> Option<Option<ContentHash>> {
-        let link = state.mcp.as_ref().filter(|_| !state.closing)?;
+        let link = state
+            .mcp
+            .as_ref()
+            .filter(|_| !state.closing && state.batches_unwritten.load(Ordering::SeqCst) == 0)?;
         let baseline = link.events_baseline?;
         let current = scheduler
             .plugin_events(&link.space())
@@ -5204,7 +5211,9 @@ impl Server {
                 messages: batch,
                 results,
             };
+            state.batches_unwritten.fetch_add(1, Ordering::SeqCst);
             if state.writer.try_send(command).is_err() {
+                state.batches_unwritten.fetch_sub(1, Ordering::SeqCst);
                 let _ = state.socket.shutdown(Shutdown::Both);
             } else if let (Some(link), Some(digest)) = (&mut state.mcp, list_changed) {
                 link.events_baseline = Some(digest);

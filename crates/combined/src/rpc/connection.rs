@@ -59,6 +59,9 @@ pub(super) struct Spawn {
     /// The connection's result answers the server has handed the writer and the writer hasn't
     /// written yet. They count as unanswered until their frames are on the socket.
     pub results_unwritten: Arc<AtomicUsize>,
+    /// Batches accepted by the writer but not yet flushed to the socket, including any batch
+    /// it has taken off the queue and is still writing.
+    pub batches_unwritten: Arc<AtomicUsize>,
 }
 
 pub(super) fn spawn(parts: Spawn) -> std::io::Result<()> {
@@ -113,6 +116,7 @@ fn read_side(parts: Spawn) {
         handshake_timeout,
         admitted,
         results_unwritten,
+        batches_unwritten,
     } = parts;
     let Ok(mut write_half) = stream.try_clone() else {
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -153,7 +157,14 @@ fn read_side(parts: Spawn) {
     let spawned = thread::Builder::new()
         .name(format!("combined-write-{}", conn.0))
         .spawn(move || {
-            write_side(conn, write_half, commands, writer_inbox, &results_unwritten);
+            write_side(
+                conn,
+                write_half,
+                commands,
+                writer_inbox,
+                &results_unwritten,
+                &batches_unwritten,
+            );
         });
     if spawned.is_err() {
         let _ = stream.shutdown(Shutdown::Both);
@@ -233,6 +244,7 @@ fn write_side(
     mut commands: mpsc::Receiver<WriterCmd>,
     inbox: mpsc::Sender<ConnEvent>,
     results_unwritten: &AtomicUsize,
+    batches_unwritten: &AtomicUsize,
 ) {
     let Ok(socket) = stream.try_clone() else {
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -248,6 +260,7 @@ fn write_side(
                 .map(|()| {
                     // Only now are the batch's result frames on the socket, answered.
                     results_unwritten.fetch_sub(results, Ordering::SeqCst);
+                    batches_unwritten.fetch_sub(1, Ordering::SeqCst);
                 }),
             Some(WriterCmd::Close(message)) => {
                 if let Some(message) = message {
@@ -320,6 +333,7 @@ mod tests {
             handshake_timeout: timeout,
             admitted: Instant::now(),
             results_unwritten: Arc::new(AtomicUsize::new(0)),
+            batches_unwritten: Arc::new(AtomicUsize::new(0)),
         })
         .unwrap();
         client_handshake(&mut reader, &mut client).unwrap();
