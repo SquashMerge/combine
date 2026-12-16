@@ -591,8 +591,9 @@ function DataPanelInstance({
   });
   // A View table keeps its layout for the panel and the kind it was drawn with (SPEC.md, Refresh in
   // place). A committed draw of another kind, through its View or the default renderer, or of no
-  // kind drops it; a fetch or draw that isn't committed yet keeps it.
-  const committedKind = drawn === null ? undefined : (drawn.kind?.hash ?? null);
+  // kind drops it: a kindless plugin result, or a static revision when the panel's body turned
+  // static. A fetch or draw that isn't committed yet keeps it.
+  const committedKind = drawn !== null ? (drawn.kind?.hash ?? null) : state.view.drawn !== null ? null : undefined;
   useEffect(() => {
     if (committedKind === null) forgetViewTables(hostId, space, panelId);
     else if (committedKind !== undefined) forgetViewTables(hostId, space, panelId, committedKind);

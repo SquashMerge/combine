@@ -3,10 +3,11 @@ import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { PanelEntry, PanelResultContent, ResultAnnouncement } from '../../src/model/panels';
+import type { PanelContent, PanelEntry, PanelResultContent, ResultAnnouncement } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
 import { forgetViewTables } from '../../src/panels/viewTableMemory';
+import { ViewPanel } from '../../src/panels/ViewPanel';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 // The built-in kinds the github plugin's Issues and Issue detail panels fill, as the daemon ships them.
@@ -126,7 +127,31 @@ async function drawn(panel: Panel, first: JsonObject[]) {
     act(async () => port.resultSends.at(-1)!.resolve(content(filling, resultId, records)));
   /** The panel's list now says it is gone. */
   const remove = () => view.rerender(<DataPanel {...props('5')} entry={{ kind: 'missing' }} />);
-  return { port, section, announce, deliver, remove, unmount: () => view.unmount() };
+  /** The panel's list now lists this body under the same panel ID. */
+  const show = (next: PanelEntry) => view.rerender(<DataPanel {...props('5')} entry={next} />);
+  return { port, section, announce, deliver, remove, show, unmount: () => view.unmount() };
+}
+
+/** The same panel ID with a static body: `records` drawn from the panel itself, or Markdown. */
+function staticEntry(renderer: 'records' | 'markdown'): PanelEntry {
+  return {
+    kind: 'listed',
+    summary: {
+      id: 'p', title: null, renderer, revision: '9' as DecimalU64, state: 'validated', error: null,
+      createdBy: { type: 'agent', slot: null }, lifetime: 'scratch', plugin: null,
+    },
+  };
+}
+
+function staticContent(renderer: 'records' | 'markdown'): PanelContent {
+  const base = {
+    space: '/work', id: 'p', revision: '9' as DecimalU64, renderer, state: 'validated' as const, error: null,
+  };
+  if (renderer === 'markdown') return { ...base, source: 'Static **notes**', descriptor: null, result: null };
+  const descriptor = parseDescriptor({ record_type: 'combine/row@1', columns: [{ id: 'name', label: 'Name', type: 'text' }] });
+  const result = parseResult({ records: [{ key: 'k1', cells: { name: 'static row' } }] });
+  if (descriptor === null || result === null) throw new Error('bad fixture');
+  return { ...base, source: '', descriptor, result };
 }
 
 const grid = () => within(screen.getByRole('grid'));
@@ -290,6 +315,66 @@ describe('the layout a kind View table keeps for its panel', () => {
     await waitFor(() => expect(screen.getByTestId('kind-result-view').dataset.viewPhase).toBe('drawn'));
     await waitFor(() => expect(screen.getAllByRole('grid')).toHaveLength(1));
     fresh();
+  });
+
+  it('is_dropped_when_the_panel_body_turns_static_records_and_its_revision_is_drawn', async () => {
+    const panel = await drawn(ISSUES, rows());
+    arrange();
+    panel.show(staticEntry('records'));
+    await waitFor(() => expect(panel.port.sends).toHaveLength(1));
+    await act(async () => panel.port.sends[0]!.resolve(staticContent('records')));
+    await waitFor(() => expect(screen.getByText('static row')).toBeTruthy());
+    expect(screen.queryByTestId('kind-result-view')).toBeNull();
+
+    // Back to the plugin body and kind A: its View table starts fresh.
+    await panel.announce('7');
+    await panel.deliver('7', rows());
+    if (panel.port.kindSends.length === 2) {
+      await act(async () => panel.port.kindSends[1]!.resolve(builtInKind('issue-list')));
+    }
+    await waitFor(() => expect(screen.getByTestId('kind-result-view').dataset.viewPhase).toBe('drawn'));
+    await waitFor(() => expect(screen.getAllByRole('grid')).toHaveLength(1));
+    fresh();
+  });
+
+  it('is_dropped_when_the_panel_body_turns_markdown_and_its_revision_is_drawn', async () => {
+    const panel = await drawn(ISSUES, rows());
+    arrange();
+    // A Markdown body is drawn by a view panel in the same tile.
+    panel.unmount();
+    document.body.replaceChildren();
+    const port = new MemoryPanelPort();
+    const fragment = () => {
+      const drawnText = document.createDocumentFragment();
+      drawnText.append('Static notes');
+      return drawnText;
+    };
+    const notes = render(
+      <ViewPanel
+        hostId={HOST} space="/work" panelId="p" focused={false} entry={staticEntry('markdown')} session={1}
+        connected port={port} render={async () => ({ ok: true, fragment: fragment() })}
+      />,
+    );
+    await waitFor(() => expect(port.sends).toHaveLength(1));
+    await act(async () => port.sends[0]!.resolve(staticContent('markdown')));
+    await waitFor(() => expect(screen.getByText('Static notes')).toBeTruthy());
+    notes.unmount();
+    document.body.replaceChildren();
+
+    await drawn(ISSUES, rows());
+    fresh();
+  });
+
+  it('is_kept_while_a_static_body_is_only_being_fetched', async () => {
+    const panel = await drawn(ISSUES, rows());
+    arrange();
+    panel.show(staticEntry('records'));
+    await waitFor(() => expect(panel.port.sends).toHaveLength(1));
+    // The static revision never arrives: nothing else was committed, so the layout stays.
+    panel.unmount();
+    document.body.replaceChildren();
+    await drawn(ISSUES, rows());
+    arranged();
   });
 
   it('is_dropped_when_the_panel_is_removed', async () => {
