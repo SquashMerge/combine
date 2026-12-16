@@ -478,6 +478,105 @@ impl RequestPanelRefresh {
     }
 }
 
+/// Maximum raw JSON bytes in an `emit_event` payload.
+pub const MAX_EVENT_PAYLOAD_BYTES: usize = 16_384;
+
+const EVENT_PAYLOAD_TOO_LARGE: &str = "event payload exceeds 16384 bytes";
+
+/// Syntactically valid, unparsed event payload. Object shape and schema are checked at admission.
+#[derive(Clone)]
+pub struct EventPayload(Option<Box<RawValue>>);
+
+impl EventPayload {
+    /// Builds an outgoing payload from one JSON value, discarding whitespace outside the value.
+    pub fn new(json: &str) -> Result<Self, DecodeError> {
+        let payload = Self::from_raw(parse(json)?);
+        if payload.0.is_none() {
+            return Err(bad_json(&EVENT_PAYLOAD_TOO_LARGE));
+        }
+        Ok(payload)
+    }
+
+    /// The exact JSON value span, or `None` when the incoming span exceeded the byte limit.
+    pub fn as_str(&self) -> Option<&str> {
+        self.0.as_deref().map(RawValue::get)
+    }
+
+    fn from_raw(raw: &RawValue) -> Self {
+        Self((raw.get().len() <= MAX_EVENT_PAYLOAD_BYTES).then(|| raw.to_owned()))
+    }
+}
+
+impl fmt::Debug for EventPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.as_str() {
+            Some(raw) => write!(f, "EventPayload({} bytes)", raw.len()),
+            None => f.write_str("EventPayload(over limit)"),
+        }
+    }
+}
+
+impl PartialEq for EventPayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for EventPayload {}
+
+impl Serialize for EventPayload {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0
+            .as_deref()
+            .ok_or_else(|| serde::ser::Error::custom(EVENT_PAYLOAD_TOO_LARGE))?
+            .serialize(serializer)
+    }
+}
+
+/// Asks to emit an event from a displayed panel result. Operational refusals use `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EmitEvent {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub result_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_generation: Option<u64>,
+    pub topic: String,
+    pub payload: EventPayload,
+}
+
+impl EmitEvent {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame<'a> {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            request: RequestId,
+            space: String,
+            panel: String,
+            result_id: u64,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            target_generation: Option<u64>,
+            topic: String,
+            #[serde(borrow)]
+            payload: &'a RawValue,
+        }
+
+        let frame: Frame<'_> = parse(text)?;
+        Ok(Self {
+            request: frame.request,
+            space: frame.space,
+            panel: frame.panel,
+            result_id: frame.result_id,
+            target_generation: frame.target_generation,
+            topic: frame.topic,
+            payload: EventPayload::from_raw(frame.payload),
+        })
+    }
+}
+
 /// The source of a selection change proposed by the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -746,6 +845,7 @@ pub enum ClientMessage {
     SetSelection(SetSelection),
     RequestPage(RequestPage),
     RequestPanelRefresh(RequestPanelRefresh),
+    EmitEvent(EmitEvent),
     ReportRender(ReportRender),
     ClosePanel(ClosePanel),
     PinPanel(PinPanel),
@@ -796,6 +896,7 @@ impl ClientMessage {
             Self::SetSelection(_) => "set_selection",
             Self::RequestPage(_) => "request_page",
             Self::RequestPanelRefresh(_) => "request_panel_refresh",
+            Self::EmitEvent(_) => "emit_event",
             Self::ReportRender(_) => "report_render",
             Self::ClosePanel(_) => "close_panel",
             Self::PinPanel(_) => "pin_panel",

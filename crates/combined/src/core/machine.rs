@@ -568,6 +568,13 @@ impl Core {
                 Some(refresh.request),
                 None,
             ),
+            ClientMessage::EmitEvent(emit) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                "panel event emission is not available",
+                Some(emit.request),
+                None,
+            ),
             ClientMessage::ClosePanel(close) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,
@@ -1506,5 +1513,52 @@ impl Core {
             attachment: owner,
             ownership,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use combine_protocol::{EmitEvent, EventPayload, WireMessage};
+
+    use super::*;
+
+    #[test]
+    fn e4_emit_wire_core_refuses_without_a_server() {
+        let capabilities = Capabilities {
+            ordered_attach: true,
+            byte_credit: false,
+            initial_credit: 0,
+            display_queries: true,
+            automatic_replies: true,
+            resync_signal: true,
+            agent_state: false,
+            prompt_delivery: false,
+            submit_guard: false,
+            file_put: false,
+        };
+        let mut core = Core::new(CoreConfig::default(), capabilities).unwrap();
+        let conn = core.connect();
+        let request = RequestId(53);
+        let emit = ClientMessage::EmitEvent(EmitEvent {
+            request,
+            space: "/work".into(),
+            panel: "issues".into(),
+            result_id: 7,
+            target_generation: None,
+            topic: "plugin/issues/chosen".into(),
+            payload: EventPayload::new(r#"{"id":7}"#).unwrap(),
+        });
+        let (message, _) = ClientMessage::decode(&emit.encode().unwrap()).unwrap();
+        core.client_message(conn, message, Millis(0));
+        assert_eq!(
+            core.pull(conn, usize::MAX, Millis(0)),
+            vec![error(
+                ErrorCode::InvalidRequest,
+                "panel event emission is not available",
+                Some(request),
+                None,
+            )]
+        );
+        assert!(core.take_effects().is_empty());
     }
 }

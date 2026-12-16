@@ -1916,6 +1916,13 @@ impl Server {
                     ClientMessage::RequestPanelRefresh(refresh) => {
                         self.request_panel_refresh(conn, refresh, now)
                     }
+                    ClientMessage::EmitEvent(emit) => self.queue_panel_out(
+                        conn,
+                        PanelOut::Error(invalid_request(
+                            emit.request,
+                            "panel event emission is not available".to_owned(),
+                        )),
+                    ),
                     ClientMessage::GetExecutionManifest(get) => {
                         self.get_execution_manifest(conn, get)
                     }

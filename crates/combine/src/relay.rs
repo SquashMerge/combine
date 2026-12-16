@@ -182,6 +182,13 @@ fn one_line(message: &str) -> Cow<'_, str> {
     }
 }
 
+fn mcp_line(message: &DaemonMessage) -> Option<Cow<'_, str>> {
+    match message {
+        DaemonMessage::Mcp(Mcp { message }) => Some(one_line(message.as_str())),
+        _ => None,
+    }
+}
+
 /// Writes one line to stdout under the stdout lock, so no other write can split it.
 fn write_stdout_line(line: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
@@ -430,17 +437,18 @@ fn skip_to_newline(stdin: &mut impl BufRead) {
 fn relay_daemon(reader: &mut BufReader<UnixStream>) -> ! {
     loop {
         match read_message::<DaemonMessage, _>(reader) {
-            Ok(Some(DaemonMessage::Mcp(Mcp { message }))) => {
-                if write_stdout_line(&one_line(message.as_str())).is_err() {
-                    finish(0, None);
-                }
-            }
             Ok(Some(DaemonMessage::Error(e))) if e.request.is_none() => eprintln!(
                 "combine: the daemon reported {}: {}",
                 code_text(e.code),
                 e.trimmed_message()
             ),
-            Ok(Some(_)) => {}
+            Ok(Some(message)) => {
+                if let Some(line) = mcp_line(&message) {
+                    if write_stdout_line(&line).is_err() {
+                        finish(0, None);
+                    }
+                }
+            }
             Ok(None) => finish(1, Some(CLOSED)),
             Err(e) => finish(1, Some(&read_failure(&e))),
         }
@@ -449,7 +457,40 @@ fn relay_daemon(reader: &mut BufReader<UnixStream>) -> ! {
 
 #[cfg(test)]
 mod tests {
+    use combine_protocol::{EventCursor, EventEmitted, JsonRpcMessage};
+
     use super::*;
+
+    #[test]
+    fn e4_emit_wire_control_frames_do_not_cross_mcp_stdio() {
+        let receipt = DaemonMessage::EventEmitted(EventEmitted {
+            request: RequestId(4),
+            space: "/work".into(),
+            cursor: EventCursor { epoch: 2, seq: 3 },
+        });
+        let frame = receipt.encode().unwrap();
+        let (message, _) = DaemonMessage::decode(&frame).unwrap();
+        assert!(mcp_line(&message).is_none());
+
+        let json_rpc = DaemonMessage::Mcp(Mcp {
+            message: JsonRpcMessage::new("{\r\n\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}".into())
+                .unwrap(),
+        });
+        assert_eq!(
+            mcp_line(&json_rpc).as_deref(),
+            Some(r#"{  "jsonrpc":"2.0","id":4,"result":{}}"#)
+        );
+
+        let text = br#"{"type":"emit_event","request":4,"space":"/work","panel":"issues","result_id":1,"topic":"plugin/issues/chosen","payload":{}}"#;
+        let Line::Frame(frame) = classify_line(text) else {
+            panic!("expected an opaque MCP frame");
+        };
+        let (ClientMessage::Mcp(Mcp { message }), _) = ClientMessage::decode(&frame).unwrap()
+        else {
+            panic!("stdio must not create an emit_event control frame");
+        };
+        assert_eq!(message.as_str().as_bytes(), text);
+    }
 
     fn reply(line: Line) -> String {
         match line {
