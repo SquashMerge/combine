@@ -281,6 +281,45 @@ describe('the layout a kind View table keeps for its panel', () => {
 
 });
 
+describe('the scroll position a kind View table keeps for its panel', () => {
+  const scroller = () => document.querySelector('.records-scroller') as HTMLElement;
+  /** jsdom lays nothing out: every element says it holds this much content. */
+  const contentHeight = (px: number) => vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(px);
+  const many = (n: number) => Array.from({ length: n }, (_, i) => issue(i + 1, `Issue ${String(i + 1).padStart(3, '0')}`));
+
+  it('keeps_the_scroll_position_across_an_automatic_refresh_of_the_same_panel', async () => {
+    contentHeight(60 * 28);
+    const panel = await drawn(ISSUES, many(60));
+    const first = scroller();
+    first.scrollTop = 336;
+    fireEvent.scroll(first);
+
+    await panel.announce('6');
+    await panel.deliver('6', [...many(60), issue(99, 'Issue 099b')]);
+    await waitFor(() => expect(document.querySelector('.records-count')?.textContent).toBe('61 rows'));
+    expect(scroller()).not.toBe(first);
+    expect(scroller().scrollTop).toBe(336);
+    // The rows drawn are the ones at that scroll position, not the top of the list (the active
+    // first row is always kept drawn, for the focus).
+    expect(document.querySelector('[data-position="30"]')).not.toBeNull();
+    expect(document.querySelector('[data-position="1"]')).toBeNull();
+  });
+
+  it('clamps_a_kept_scroll_position_to_a_shorter_newer_draw', async () => {
+    const height = contentHeight(60 * 28);
+    const panel = await drawn(ISSUES, many(60));
+    scroller().scrollTop = 1_200;
+    fireEvent.scroll(scroller());
+
+    // The newer draw holds 20 rows: 560 px of content in a 400 px scroller.
+    height.mockReturnValue(20 * 28);
+    await panel.announce('6');
+    await panel.deliver('6', many(20));
+    await waitFor(() => expect(grid().getAllByRole('row')).toHaveLength(21));
+    expect(scroller().scrollTop).toBe(20 * 28 - 400);
+  });
+});
+
 describe('where a kind View says its status', () => {
   it('the_issue_list_says_it_on_its_table_toolbar_through_every_refresh_with_nothing_above_the_table', async () => {
     const panel = await drawn(ISSUES, [issue(1, 'Alpha'), issue(2, 'Bravo')]);

@@ -1,6 +1,6 @@
 import type { Cell, Column, TableRow } from '../../model/records';
 import type {
-  TableDraw, TableHandle, TableSession, TableSort, TableToolbarSlot, ViewTableMemoryAccess,
+  TableDraw, TableHandle, TableScroll, TableSession, TableSort, TableToolbarSlot, ViewTableMemoryAccess,
 } from '../../model/tableSession';
 import {
   anyFiltered,
@@ -140,6 +140,11 @@ export interface LiveTable extends TableHandle {
   setView(view?: TableViewState): void;
   /** Update the hooked collection's held selection and retained cell interactions. */
   syncSelection(reveal?: boolean): void;
+  /**
+   * Scrolls to where the table's memory says the last draw was scrolled, clamped to this draw's
+   * content. Call it once, when the drawn table first has its geometry, before `setView`.
+   */
+  restoreScroll(): void;
 }
 
 interface Header {
@@ -211,6 +216,9 @@ export function drawTable(
 
   let sort: TableSort | null = kept?.sort ?? null;
   if (kept !== undefined) filter.value = kept.query;
+  // Only a scroll of this table, once it is drawn, changes what it keeps: never a detached read.
+  let scrolled: TableScroll | null = kept?.scroll ?? null;
+  const remember = (): void => memory?.write({ view: ownView, sort, query: filter.value, scroll: scrolled });
   let order: number[] = [];
   let active = 0;
   let activeKey: string | null = null;
@@ -1030,7 +1038,7 @@ export function drawTable(
     clear.hidden = !anyFiltered(v, cols) && filter.value.trim() === '';
     if (cause === 'user' && collection === undefined) scroller.scrollTop = 0;
     // Every change reaches here: a view change, a sort, the free-text box, and an update's pruning.
-    memory?.write({ view: ownView, sort, query: filter.value });
+    remember();
     refreshCollection(cause);
     refreshPopover();
     paint(true);
@@ -1054,6 +1062,11 @@ export function drawTable(
     if (inside && !inactive()) filter.focus(NO_SCROLL);
   });
   scroller.addEventListener('scroll', () => {
+    // A browser sends at most one scroll event a frame, so this writes at most once a frame.
+    if (memory !== undefined && !inactive() && scroller.isConnected) {
+      scrolled = { top: scroller.scrollTop, left: scroller.scrollLeft };
+      remember();
+    }
     if (collection?.enabled() === false) return;
     if (keyboardReveal?.top !== scroller.scrollTop) keyboardReveal = null;
     paint(false);
@@ -1234,6 +1247,14 @@ export function drawTable(
       if (inactive()) return;
       layout();
       refresh('update');
+    },
+    restoreScroll() {
+      if (inactive() || scrolled === null) return;
+      const top = Math.max(0, Math.min(scrolled.top, scroller.scrollHeight - scroller.clientHeight));
+      const left = Math.max(0, Math.min(scrolled.left, scroller.scrollWidth - scroller.clientWidth));
+      if (scroller.scrollTop !== top) scroller.scrollTop = top;
+      if (scroller.scrollLeft !== left) scroller.scrollLeft = left;
+      paint(false);
     },
     syncSelection(reveal = true) {
       if (inactive() || collection === undefined) return;

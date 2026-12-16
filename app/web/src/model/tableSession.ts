@@ -29,14 +29,22 @@ export interface TableSort {
   descending: boolean;
 }
 
+/** Where a table's scroller is scrolled to, in CSS pixels. */
+export interface TableScroll {
+  top: number;
+  left: number;
+}
+
 /**
  * What a View table keeps across the draws of one panel, outside the drawn table: its view state
- * (column filters, order, hidden columns, widths and names), its sort and its free-text box.
+ * (column filters, order, hidden columns, widths and names), its sort, its free-text box and its
+ * scroll position (null until it is scrolled).
  */
 export interface ViewTableMemory {
   view: TableViewState;
   sort: TableSort | null;
   query: string;
+  scroll: TableScroll | null;
 }
 
 /** Where a View table reads what it keeps when it is drawn, and writes each change to it. */

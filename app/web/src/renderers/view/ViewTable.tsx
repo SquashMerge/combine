@@ -363,6 +363,8 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
         const { columns, rows, keys, nowMs } = next.draw;
         table = factory(columns, rows, { keys, nowMs, presentation, onOpen: () => {}, ...kept.current });
         host.append(table.root);
+        // In the commit that draws it, before the frame is painted: where the last draw was scrolled.
+        table.live.restoreScroll();
         setScroller(table.live.scroller);
         table.live.setView();
       } else if (invalidations !== undefined || displayed?.key !== next.key) {
