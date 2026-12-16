@@ -52,6 +52,8 @@ pub use loader_engine::{
     LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES,
     LOADER_WORKERS, TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
 };
+#[cfg(feature = "test-support")]
+pub use loader_engine::{LoaderEmitProbe, LoaderMailbox};
 pub use mcp::{
     ApprovedMcp, McpAnswer, McpArguments, McpCall, McpCancelHandle, McpCancelSignal, McpExecution,
     McpFailure, McpProcess, McpProcessGroup, McpProcessLaunch, McpProcessSpawner, McpResult,

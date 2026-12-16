@@ -535,6 +535,36 @@ pub enum LoaderEmission {
     Shared(Box<dyn Fn(String, String, Instant) -> Result<EventCursor, LoaderEmitError> + Send>),
 }
 
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy)]
+pub enum LoaderMailbox {
+    Read,
+    Hold,
+    Close,
+}
+
+/// Test-only controls for the real loop handoff. They are independent of loader content.
+#[cfg(feature = "test-support")]
+pub trait LoaderEmitProbe: Send + Sync {
+    fn mailbox(&self) -> LoaderMailbox {
+        LoaderMailbox::Read
+    }
+
+    fn queued(&self) {}
+
+    fn deadline_time(&self, _deadline: Instant, _committing: bool) -> Instant {
+        Instant::now()
+    }
+
+    fn panel_time(&self) -> Option<crate::model::Millis> {
+        None
+    }
+
+    fn deliver_receipt(&self) -> bool {
+        true
+    }
+}
+
 /// A scheduled load can carry a sealed View and emission authority; ordinary and lines runs cannot.
 pub struct ScheduledLoaderRequest {
     pub loader: LoaderRequest,
@@ -704,6 +734,11 @@ impl std::error::Error for LoaderEngineError {}
 /// runs elsewhere and the future waits for it.
 #[async_trait]
 pub trait LoaderEngine: Send + Sync {
+    #[cfg(feature = "test-support")]
+    fn emit_probe(&self) -> Option<Arc<dyn LoaderEmitProbe>> {
+        None
+    }
+
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError>;
 
     /// A run whose CLI sources run in `space`'s folder.

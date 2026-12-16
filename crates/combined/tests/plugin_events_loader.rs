@@ -9,23 +9,27 @@ mod panel_support;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::{mpsc, Arc};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, GetPanelResult, PageRequestedOutcome, RequestId, RequestPage,
 };
 use combined::adapters::fs::project_dirs::FsProjectDirs;
+use combined::adapters::loader::{EngineShape, QuickJsLoaderEngine};
 use combined::core::{
-    event_from, event_line, EventLimits, PluginPanelStatus, SourceBroker, SourceParts,
-    StatusSelector,
+    event_from, event_line, EventLimits, PluginPanelStatus, SchedulerSettings, SourceBroker,
+    SourceParts, StatusSelector,
 };
 use combined::model::{
     AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Provenance, Scope,
     SelectionContext, SpaceId, TermGroup, TrustFile,
 };
 use combined::ports::{
-    CliAnswer, CliCall, CliSources, CliValue, SourceCatalog, StreamLine, TraceOutcome,
+    CliAnswer, CliCall, CliSources, CliValue, LoaderEmitProbe, LoaderEngine, LoaderEngineError,
+    LoaderMailbox, LoaderRequest, LoaderRun, Monotonic, NoCliSources, RunFence,
+    ScheduledLoaderRequest, ScheduledLoaderRun, SourceCatalog, StreamLine, TraceOutcome,
 };
 use combined::rpc::ServeOptions;
 use combined::testing::{
@@ -177,6 +181,472 @@ fn plugin_events(rig: &PanelRig) -> Vec<BusEvent> {
         .into_iter()
         .filter(|e| e.topic.starts_with("plugin/"))
         .collect()
+}
+
+#[derive(Clone, Copy, Default)]
+enum ExpireAt {
+    #[default]
+    Never,
+    Claim,
+    Commit,
+}
+
+struct BridgeProbe {
+    mailbox: Mutex<LoaderMailbox>,
+    queued: AtomicUsize,
+    expire: Mutex<ExpireAt>,
+    lose_receipt: AtomicBool,
+    clock: FakeMonotonic,
+}
+
+impl Default for BridgeProbe {
+    fn default() -> Self {
+        Self {
+            mailbox: Mutex::new(LoaderMailbox::Read),
+            queued: AtomicUsize::new(0),
+            expire: Mutex::new(ExpireAt::Never),
+            lose_receipt: AtomicBool::new(false),
+            clock: FakeMonotonic::new(0),
+        }
+    }
+}
+
+impl LoaderEmitProbe for BridgeProbe {
+    fn mailbox(&self) -> LoaderMailbox {
+        *self.mailbox.lock().unwrap()
+    }
+
+    fn queued(&self) {
+        self.queued.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn deadline_time(&self, deadline: Instant, committing: bool) -> Instant {
+        match (*self.expire.lock().unwrap(), committing) {
+            (ExpireAt::Claim, _) | (ExpireAt::Commit, true) => deadline,
+            (ExpireAt::Commit, false) => deadline - Duration::from_nanos(1),
+            (ExpireAt::Never, _) => Instant::now(),
+        }
+    }
+
+    fn panel_time(&self) -> Option<combined::model::Millis> {
+        Some(self.clock.now())
+    }
+
+    fn deliver_receipt(&self) -> bool {
+        !self.lose_receipt.load(Ordering::SeqCst)
+    }
+}
+
+struct ProbedEngine(QuickJsLoaderEngine, Arc<BridgeProbe>);
+
+#[async_trait::async_trait]
+impl LoaderEngine for ProbedEngine {
+    fn emit_probe(&self) -> Option<Arc<dyn LoaderEmitProbe>> {
+        Some(self.1.clone())
+    }
+
+    async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        self.0.run(request).await
+    }
+
+    async fn run_scheduled(
+        &self,
+        space: SpaceId,
+        request: ScheduledLoaderRequest,
+        fence: RunFence,
+    ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
+        self.0.run_scheduled(space, request, fence).await
+    }
+}
+
+fn probed_rig(
+    trust: &Arc<FixedHostTrust>,
+    probe: &Arc<BridgeProbe>,
+    events: EventLimits,
+    workers: usize,
+    sources: Arc<dyn CliSources>,
+) -> PanelRig {
+    let engine = QuickJsLoaderEngine::start_with_shape(
+        EngineShape {
+            workers,
+            scheduled_places: workers,
+            ..EngineShape::loaders()
+        },
+        Arc::new(FakeWallClock::new(START_WALL_MS)),
+        sources,
+    );
+    let mut scheduler = SchedulerSettings::production();
+    scheduler.limits.host_permits = workers;
+    scheduler.limits.space_permits = workers;
+    let rig = PanelRig::with_config(PanelServerConfig {
+        options: ServeOptions {
+            events,
+            ..wire_options()
+        },
+        host_trust: Some(trust.clone()),
+        loader_engine: Some(Arc::new(ProbedEngine(engine, probe.clone()))),
+        scheduler: Some(scheduler),
+        ..Default::default()
+    });
+    rig.spawn_terminal();
+    rig.wait_listed(Path::new(&rig.space.0));
+    rig
+}
+
+const EMIT_OUTCOME: &str = r#"export default async ctx => {
+    let text = "ok";
+    try { await ctx.events.emit("plugin/build/ready", {}); }
+    catch (e) { text = e.code; }
+    return {type:"combine/log@1",records:[{at:"2023-11-14T22:13:20.000Z",text}]};
+}"#;
+
+fn bridge_plugin(trust: &FixedHostTrust, script: &str) {
+    install(
+        trust,
+        &manifest(
+            "build",
+            "log",
+            panel(None),
+            json!({"ready":topic(json!({"type":"object"}), &["loader"])}),
+        ),
+        script,
+    );
+}
+
+#[test]
+fn a_claim_just_before_the_deadline_cannot_append_at_the_deadline() {
+    let trust = Arc::new(FixedHostTrust::new());
+    bridge_plugin(&trust, EMIT_OUTCOME);
+    let probe = Arc::new(BridgeProbe::default());
+    *probe.expire.lock().unwrap() = ExpireAt::Commit;
+    let rig = probed_rig(
+        &trust,
+        &probe,
+        EventLimits::default(),
+        1,
+        Arc::new(NoCliSources),
+    );
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    create(&rig, &trust, "producer", "build@1/log");
+    let draw = result(&rig, &mut client, 2, "producer", last_id(&rig, "producer"));
+    assert_eq!(draw["records"][0]["text"], "stale_run");
+    assert_eq!(probe.queued.load(Ordering::SeqCst), 1);
+    assert!(plugin_events(&rig).is_empty());
+}
+
+fn check_outcome(
+    rig: &PanelRig,
+    client: &mut WireClient,
+    request: u64,
+    id: &str,
+    result_id: u64,
+    expected: &str,
+) {
+    let draw = result(rig, client, request, id, result_id);
+    assert_eq!(draw["records"][0]["text"], expected, "{id}: {draw}");
+}
+
+fn refresh_id(rig: &PanelRig, id: &str) -> u64 {
+    let refresh = rig.panels.refresh(&rig.space, id).unwrap();
+    status(rig, id, |p| {
+        p.run
+            .as_ref()
+            .and_then(|run| run.last_good.as_ref())
+            .is_some_and(|good| good.generation == refresh.generation)
+    })
+    .run
+    .unwrap()
+    .last_good
+    .unwrap()
+    .result_id
+}
+
+#[test]
+fn held_mailbox_expiry_and_close_do_not_consume_a_ring_cursor() {
+    for (mode, expected) in [
+        (LoaderMailbox::Read, "stale_run"),
+        (LoaderMailbox::Close, "stopped"),
+    ] {
+        let trust = Arc::new(FixedHostTrust::new());
+        bridge_plugin(&trust, EMIT_OUTCOME);
+        let probe = Arc::new(BridgeProbe::default());
+        *probe.mailbox.lock().unwrap() = LoaderMailbox::Hold;
+        *probe.expire.lock().unwrap() = ExpireAt::Claim;
+        let rig = probed_rig(
+            &trust,
+            &probe,
+            EventLimits::default(),
+            1,
+            Arc::new(NoCliSources),
+        );
+        let mut client = rig.client();
+        watch_panels(&mut client, &rig.space, 1);
+        let seed = rig
+            .panels
+            .emit(&rig.space, "agent/seed", "{}", None)
+            .unwrap()
+            .unwrap();
+        create(&rig, &trust, "producer", "build@1/log");
+        assert!(wait_until(WAIT, || probe.queued.load(Ordering::SeqCst) == 1));
+        *probe.mailbox.lock().unwrap() = mode;
+        check_outcome(
+            &rig,
+            &mut client,
+            2,
+            "producer",
+            last_id(&rig, "producer"),
+            expected,
+        );
+        assert!(rig.events(&rig.space, Some(seed)).events.is_empty());
+        if matches!(mode, LoaderMailbox::Close) {
+            let id = refresh_id(&rig, "producer");
+            check_outcome(&rig, &mut client, 3, "producer", id, "stopped");
+            assert_eq!(
+                probe.queued.load(Ordering::SeqCst),
+                1,
+                "closed mailbox took no new intent"
+            );
+            assert!(rig.events(&rig.space, Some(seed)).events.is_empty());
+        } else {
+            *probe.expire.lock().unwrap() = ExpireAt::Never;
+            let id = refresh_id(&rig, "producer");
+            check_outcome(&rig, &mut client, 3, "producer", id, "ok");
+            let events = rig.events(&rig.space, Some(seed)).events;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].seq, seed.seq + 1);
+        }
+    }
+}
+
+#[test]
+fn the_fifth_live_worker_gets_mailbox_backpressure_without_appending() {
+    let trust = Arc::new(FixedHostTrust::new());
+    bridge_plugin(&trust, EMIT_OUTCOME);
+    let probe = Arc::new(BridgeProbe::default());
+    *probe.mailbox.lock().unwrap() = LoaderMailbox::Hold;
+    let rig = probed_rig(
+        &trust,
+        &probe,
+        EventLimits::default(),
+        5,
+        Arc::new(NoCliSources),
+    );
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    let seed = rig
+        .panels
+        .emit(&rig.space, "agent/seed", "{}", None)
+        .unwrap()
+        .unwrap();
+    for index in 1..=4 {
+        create(&rig, &trust, &format!("queued-{index}"), "build@1/log");
+        assert!(wait_until(WAIT, || probe.queued.load(Ordering::SeqCst) == index));
+    }
+    create(&rig, &trust, "overflow", "build@1/log");
+    check_outcome(
+        &rig,
+        &mut client,
+        2,
+        "overflow",
+        last_id(&rig, "overflow"),
+        "rate_limited",
+    );
+    assert!(rig.events(&rig.space, Some(seed)).events.is_empty());
+    assert_eq!(probe.queued.load(Ordering::SeqCst), 4);
+    *probe.mailbox.lock().unwrap() = LoaderMailbox::Read;
+    for index in 1..=4 {
+        let panel = format!("queued-{index}");
+        check_outcome(
+            &rig,
+            &mut client,
+            index + 2,
+            &panel,
+            last_id(&rig, &panel),
+            "ok",
+        );
+    }
+    let events = rig.events(&rig.space, Some(seed)).events;
+    assert_eq!(events.len(), 4);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.seq, seed.seq + index as u64 + 1);
+        assert_eq!(
+            event.source,
+            EventSource::Loader {
+                panel: format!("queued-{}", index + 1)
+            }
+        );
+    }
+}
+
+#[test]
+fn dropping_the_reply_after_commit_keeps_the_event_without_retrying_it() {
+    let trust = Arc::new(FixedHostTrust::new());
+    bridge_plugin(&trust, EMIT_OUTCOME);
+    let probe = Arc::new(BridgeProbe::default());
+    probe.lose_receipt.store(true, Ordering::SeqCst);
+    let rig = probed_rig(
+        &trust,
+        &probe,
+        EventLimits::default(),
+        1,
+        Arc::new(NoCliSources),
+    );
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    create(&rig, &trust, "producer", "build@1/log");
+    check_outcome(
+        &rig,
+        &mut client,
+        2,
+        "producer",
+        last_id(&rig, "producer"),
+        "stopped",
+    );
+    let first = plugin_events(&rig);
+    assert_eq!(first.len(), 1);
+    assert_eq!(probe.queued.load(Ordering::SeqCst), 1);
+    probe.lose_receipt.store(false, Ordering::SeqCst);
+    check_outcome(
+        &rig,
+        &mut client,
+        3,
+        "producer",
+        refresh_id(&rig, "producer"),
+        "ok",
+    );
+    let events = plugin_events(&rig);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], first[0]);
+    assert_eq!(events[1].seq, first[0].seq + 1);
+    assert_eq!(probe.queued.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_panel_bucket_persists_across_runs_refills_and_retires_on_removal() {
+    let trust = Arc::new(FixedHostTrust::new());
+    bridge_plugin(
+        &trust,
+        r#"export default async ctx => {
+        const result = [];
+        for (let n = 0; n < 5; n++) {
+            try { await ctx.events.emit("plugin/build/ready", {n}); result.push("ok"); }
+            catch (e) { result.push(e.code); }
+        }
+        return {type:"combine/log@1",records:[{at:"2023-11-14T22:13:20.000Z",text:result.join(",")}]};
+    }"#,
+    );
+    let probe = Arc::new(BridgeProbe::default());
+    let rig = probed_rig(
+        &trust,
+        &probe,
+        EventLimits::default(),
+        1,
+        Arc::new(NoCliSources),
+    );
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    create(&rig, &trust, "producer", "build@1/log");
+    check_outcome(
+        &rig,
+        &mut client,
+        2,
+        "producer",
+        last_id(&rig, "producer"),
+        "ok,ok,ok,ok,ok",
+    );
+    let first = plugin_events(&rig);
+    assert_eq!(first.len(), 5);
+    check_outcome(
+        &rig,
+        &mut client,
+        3,
+        "producer",
+        refresh_id(&rig, "producer"),
+        "rate_limited,rate_limited,rate_limited,rate_limited,rate_limited",
+    );
+    assert_eq!(plugin_events(&rig), first);
+
+    probe.clock.advance(1_000);
+    check_outcome(
+        &rig,
+        &mut client,
+        4,
+        "producer",
+        refresh_id(&rig, "producer"),
+        "ok,rate_limited,rate_limited,rate_limited,rate_limited",
+    );
+    assert_eq!(plugin_events(&rig).len(), 6);
+    rig.panels.remove(&rig.space, "producer").unwrap();
+    assert!(!rig
+        .panels
+        .plugin_panels(&rig.space)
+        .unwrap()
+        .iter()
+        .any(|p| p.panel == "producer"));
+
+    create(&rig, &trust, "producer", "build@1/log");
+    check_outcome(
+        &rig,
+        &mut client,
+        5,
+        "producer",
+        last_id(&rig, "producer"),
+        "ok,ok,ok,ok,ok",
+    );
+    assert_eq!(plugin_events(&rig).len(), 11);
+}
+
+#[test]
+fn a_loader_cannot_append_when_the_common_space_bucket_is_exhausted() {
+    let trust = Arc::new(FixedHostTrust::new());
+    bridge_plugin(&trust, EMIT_OUTCOME);
+    let probe = Arc::new(BridgeProbe::default());
+    let rig = probed_rig(
+        &trust,
+        &probe,
+        EventLimits {
+            appends_per_sec: 0,
+            append_burst: 3,
+            ..EventLimits::default()
+        },
+        1,
+        Arc::new(NoCliSources),
+    );
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    assert!(rig
+        .panels
+        .emit(&rig.space, "agent/seed", "{}", None)
+        .unwrap()
+        .is_ok());
+    for _ in 0..3 {
+        if rig
+            .panels
+            .emit(&rig.space, "agent/seed", "{}", None)
+            .unwrap()
+            .is_err()
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        rig.panels
+            .emit(&rig.space, "agent/seed", "{}", None)
+            .unwrap(),
+        Err(combined::core::EmitRefusal::RateLimited)
+    );
+    let before = rig.events(&rig.space, None);
+    create(&rig, &trust, "producer", "build@1/log");
+    check_outcome(
+        &rig,
+        &mut client,
+        2,
+        "producer",
+        last_id(&rig, "producer"),
+        "rate_limited",
+    );
+    assert_eq!(rig.events(&rig.space, None), before);
 }
 
 #[test]
@@ -963,8 +1433,10 @@ fn captured_cause_survives_eviction_and_hop_five_is_refused_without_undoing_appe
 #[derive(Debug, Clone, Copy)]
 enum Revoke {
     Approval,
+    Install,
     Supersede,
     EqualLock,
+    PendingSettings,
 }
 
 fn revoke_before_emit(revoke: Revoke) {
@@ -987,7 +1459,7 @@ fn revoke_before_emit(revoke: Revoke) {
     "#,
     );
     let (entries, at_hold) = mpsc::channel();
-    let rig = PanelRig::with_config(PanelServerConfig {
+    let (rig, store) = PanelRig::stalling_with(PanelServerConfig {
         host_trust: Some(trust.clone()),
         sources: Some(Arc::new(HoldSource(entries))),
         ..Default::default()
@@ -1003,6 +1475,7 @@ fn revoke_before_emit(revoke: Revoke) {
     let first = at_hold.recv_timeout(WAIT).unwrap();
     assert_eq!(first.args.as_deref(), Some(r#"{"stage":"start"}"#));
 
+    let mut pending_settings = None;
     match revoke {
         Revoke::Approval => {
             let snapshot = trust.current();
@@ -1017,10 +1490,24 @@ fn revoke_before_emit(revoke: Revoke) {
         Revoke::Supersede => {
             rig.panels.refresh(&rig.space, "producer").unwrap();
         }
+        Revoke::Install => {
+            trust.uninstall(&Scope::Host, "build");
+            status(&rig, "producer", |p| p.plugin.hash.is_none());
+        }
         Revoke::EqualLock => {
             rig.store
                 .write_outside(&rig.space, LOCK, br#"{"version":1,"plugins":{}}"#.to_vec());
             settled_read_count(&rig.store, &rig.space, LOCK, reads + 1);
+        }
+        Revoke::PendingSettings => {
+            let file = "settings.json";
+            pending_settings = Some(store.stall(&rig.space, file));
+            rig.store
+                .write_outside(&rig.space, file, br#"{"version":1,"settings":{}}"#.to_vec());
+            assert!(
+                wait_until(WAIT, || store.entered()),
+                "the settings read never started"
+            );
         }
     }
     first.release.send(()).unwrap();
@@ -1045,13 +1532,146 @@ fn revoke_before_emit(revoke: Revoke) {
     assert!(plugin_events(&rig).is_empty());
     outcome.release.send(()).unwrap();
     drop(replacement);
+    drop(pending_settings);
 }
 
 #[test]
-fn held_quickjs_callbacks_cannot_emit_after_revocation_supersession_or_an_equal_lock_read() {
-    for revoke in [Revoke::Approval, Revoke::Supersede, Revoke::EqualLock] {
+fn held_quickjs_callbacks_cannot_emit_after_revocation_or_known_input_changes() {
+    for revoke in [
+        Revoke::Approval,
+        Revoke::Install,
+        Revoke::Supersede,
+        Revoke::EqualLock,
+        Revoke::PendingSettings,
+    ] {
         revoke_before_emit(revoke);
     }
+}
+
+#[test]
+fn removing_a_panel_with_an_intent_queued_refuses_that_live_worker() {
+    let trust = Arc::new(FixedHostTrust::new());
+    install(
+        &trust,
+        &emitter(json!({"type":"object"})),
+        r#"
+        export default async ctx => {
+            let result = "ok";
+            try { await ctx.events.emit("plugin/build/ready", {}); }
+            catch (e) { result = e.code; }
+            await ctx.cli.run("hold", {result});
+            return [];
+        }
+    "#,
+    );
+    let probe = Arc::new(BridgeProbe::default());
+    *probe.mailbox.lock().unwrap() = LoaderMailbox::Hold;
+    let (entries, at_hold) = mpsc::channel();
+    let rig = probed_rig(
+        &trust,
+        &probe,
+        EventLimits::default(),
+        1,
+        Arc::new(HoldSource(entries)),
+    );
+    create(&rig, &trust, "producer", "build@1/log");
+    assert!(wait_until(WAIT, || probe.queued.load(Ordering::SeqCst) == 1));
+    rig.panels.remove(&rig.space, "producer").unwrap();
+    *probe.mailbox.lock().unwrap() = LoaderMailbox::Read;
+    let after = at_hold.recv_timeout(WAIT).unwrap();
+    assert_eq!(after.args.as_deref(), Some(r#"{"result":"stale_run"}"#));
+    assert!(plugin_events(&rig).is_empty());
+    after.release.send(()).unwrap();
+}
+
+#[test]
+fn an_admitted_consumer_sees_its_captured_trigger_after_the_declaration_is_removed() {
+    let trust = Arc::new(FixedHostTrust::new());
+    install(
+        &trust,
+        &manifest(
+            "build",
+            "log",
+            panel(None),
+            json!({"ready":topic(json!({"type":"object","required":["n"]}), &["agent"])}),
+        ),
+        "export default () => [];",
+    );
+    let mut subscriber = manifest("sink", "log", panel(Some(TOPIC)), Value::Null);
+    subscriber["capabilities"] = json!({"cli":["hold"]});
+    subscriber["panels"]["blocker"] = panel(None);
+    subscriber["panels"]["blocker"]["loader"] = json!("hold.js");
+    trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", &subscriber.to_string()),
+            (
+                "hold.js",
+                "export default async ctx => { await ctx.cli.run('hold'); return []; };",
+            ),
+            (
+                "load.js",
+                r#"export default ctx => {
+            if (ctx.event === null) return [];
+            const event = ctx.event;
+            const text = ctx.events.on("plugin/build/ready", actual =>
+                JSON.stringify({same:actual === event, seq:actual.seq, payload:actual.payload}));
+            return {type:"combine/log@1",records:[{at:"2023-11-14T22:13:20.000Z",text}]};
+        }"#,
+            ),
+        ],
+    );
+    let (entries, at_hold) = mpsc::channel();
+    let rig = probed_rig(
+        &trust,
+        &Arc::new(BridgeProbe::default()),
+        EventLimits::default(),
+        1,
+        Arc::new(HoldSource(entries)),
+    );
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    create(&rig, &trust, "sink", "sink@1/log");
+    last_id(&rig, "sink");
+    create(&rig, &trust, "blocker", "sink@1/blocker");
+    let blocker = at_hold.recv_timeout(WAIT).unwrap();
+    let mut mcp = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+    let emit = mcp.tool("emit_event", json!({"topic":TOPIC,"payload":{"n":42}}));
+    assert!(!emit.is_error, "{:?}", emit.body);
+    let seq = emit.body["cursor"]["seq"].as_u64().unwrap();
+    let admitted = status(&rig, "sink", |p| p.run.as_ref().is_some_and(|r| r.queued))
+        .run
+        .unwrap();
+    assert!(!admitted.running);
+
+    trust.uninstall(&Scope::Host, "build");
+    assert!(wait_until(WAIT, || {
+        // Until the uninstall lands this probe fails schema validation without appending.
+        let refused = mcp.tool("emit_event", json!({"topic":TOPIC,"payload":{}}));
+        refused.is_error && refused.code() == "unknown_topic"
+    }));
+    let held = status(&rig, "sink", |_| true).run.unwrap();
+    assert!(held.queued && held.generation == admitted.generation);
+    blocker.release.send(()).unwrap();
+    let landed = status(&rig, "sink", |p| {
+        p.run
+            .as_ref()
+            .and_then(|r| r.last_good.as_ref())
+            .and_then(|g| g.event)
+            .is_some_and(|c| c.seq == seq)
+    })
+    .run
+    .unwrap();
+    assert_eq!(landed.generation, held.generation);
+    let result_id = landed.last_good.unwrap().result_id;
+    let draw = result(&rig, &mut client, 2, "sink", result_id);
+    assert!(
+        draw["records"][0]["text"].is_string(),
+        "the captured trigger did not reach QuickJS: {draw}"
+    );
+    let captured: Value =
+        serde_json::from_str(draw["records"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(captured, json!({"same":true,"seq":seq,"payload":{"n":42}}));
 }
 
 #[test]

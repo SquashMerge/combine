@@ -1043,7 +1043,21 @@ impl EventBus {
         at: AppendTime,
         ids: &mut dyn IdSource,
     ) -> Result<EventCursor, EmitRefusal> {
-        self.append_external(space, at, ids, || NewEvent {
+        self.prepare_plugin(space, event, attribution, at, ids)
+            .map(PreparedAppend::commit)
+    }
+
+    /// Checks append capacity without spending a space token or changing the ring. A
+    /// scheduled emitter can still withdraw this prepared append at its deadline.
+    pub(crate) fn prepare_plugin(
+        &mut self,
+        space: &SpaceId,
+        event: CheckedPluginEvent<'_>,
+        attribution: EventAttribution,
+        at: AppendTime,
+        ids: &mut dyn IdSource,
+    ) -> Result<PreparedAppend<'_>, EmitRefusal> {
+        self.prepare_external(space, at, ids, || NewEvent {
             topic: event.declaration.topic.clone(),
             source: attribution.source,
             provenance: attribution.provenance,
@@ -1060,6 +1074,17 @@ impl EventBus {
         ids: &mut dyn IdSource,
         event: impl FnOnce() -> NewEvent,
     ) -> Result<EventCursor, EmitRefusal> {
+        self.prepare_external(space, at, ids, event)
+            .map(PreparedAppend::commit)
+    }
+
+    fn prepare_external(
+        &mut self,
+        space: &SpaceId,
+        at: AppendTime,
+        ids: &mut dyn IdSource,
+        event: impl FnOnce() -> NewEvent,
+    ) -> Result<PreparedAppend<'_>, EmitRefusal> {
         let has_token = match self.spaces.get(space) {
             Some(bus) => bus.bucket.available(at.now),
             None => self.limits.append_burst > 0,
@@ -1067,10 +1092,8 @@ impl EventBus {
         if !has_token {
             return Err(EmitRefusal::RateLimited);
         }
-        let append = self
-            .prepare_append(space, event(), at, |_| Ok(ids.take_id()))
-            .map_err(|_| EmitRefusal::RateLimited)?;
-        Ok(append.commit())
+        self.prepare_append(space, event(), at, |_| Ok(ids.take_id()))
+            .map_err(|_| EmitRefusal::RateLimited)
     }
 
     /// Prepares the daemon's event for one qualifying publication. Anchor the space's
