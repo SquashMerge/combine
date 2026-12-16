@@ -6,19 +6,19 @@ use serde::{Deserialize, Deserializer};
 
 use crate::client::{
     validate_selection_key, Ack, ApprovePanel, Attach, AutomaticReply, ClientMessage, ClosePanel,
-    CreateAndPlace, Detach, EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetKind,
-    GetPanel, GetPanelResult, Hello, ImageData, Input, ListTemplates, McpOpen, MutateLayout,
-    PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, RequestPage,
-    RequestPanelRefresh, Resize, Resume, SaveSetting, SendPrompt, SetDisplay, SetSelection,
-    SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    CreateAndPlace, Detach, EmitEvent, EndSubscription, EndTerminal, Focus, GetExecutionManifest,
+    GetKind, GetPanel, GetPanelResult, Hello, ImageData, Input, ListTemplates, McpOpen,
+    MutateLayout, PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
+    RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume, SaveSetting, SendPrompt,
+    SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 use crate::daemon::{
-    Attached, Closed, DaemonMessage, Data, ErrorMessage, ExecutionManifest, Facts, Gap,
-    ImagePasted, Kind, Layout, Lost, McpOpened, Ownership, PageRequested, Panel, PanelApproved,
-    PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequested, PanelReopened, PanelResult,
-    PanelResultAppend, Panels, PromptSent, Resized, Resumed, Resynced, SelectionCleared,
-    SelectionSet, SettingSaved, Spawned, Started, SubscriptionEnded, Templates, TerminalEnded,
-    TerminalRemoved, Terminals, Welcome,
+    Attached, Closed, DaemonMessage, Data, ErrorMessage, EventEmitted, ExecutionManifest, Facts,
+    Gap, ImagePasted, Kind, Layout, Lost, McpOpened, Ownership, PageRequested, Panel,
+    PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequested, PanelReopened,
+    PanelResult, PanelResultAppend, Panels, PromptSent, Resized, Resumed, Resynced,
+    SelectionCleared, SelectionSet, SettingSaved, Spawned, Started, SubscriptionEnded, Templates,
+    TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
@@ -250,6 +250,7 @@ impl sealed::Sealed for ClientMessage {
                     "request_panel_refresh" => {
                         Self::RequestPanelRefresh(RequestPanelRefresh::decode(text)?)
                     }
+                    "emit_event" => Self::EmitEvent(EmitEvent::decode(text)?),
                     "report_render" => Self::ReportRender(parse::<ReportRender>(text)?),
                     "close_panel" => Self::ClosePanel(parse::<ClosePanel>(text)?),
                     "pin_panel" => Self::PinPanel(parse::<PinPanel>(text)?),
@@ -348,6 +349,7 @@ impl sealed::Sealed for DaemonMessage {
                     "panel_refresh_requested" => {
                         Self::PanelRefreshRequested(PanelRefreshRequested::decode(text)?)
                     }
+                    "event_emitted" => Self::EventEmitted(EventEmitted::decode(text)?),
                     "space_plugins" => Self::SpacePlugins(parse::<SpacePlugins>(text)?),
                     "panel_closed" => Self::PanelClosed(parse::<PanelClosed>(text)?),
                     "panel_pinned" => Self::PanelPinned(parse::<PanelPinned>(text)?),
