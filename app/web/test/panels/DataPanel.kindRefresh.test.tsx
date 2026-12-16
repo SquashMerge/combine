@@ -6,6 +6,7 @@ import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { PanelEntry, PanelResultContent, ResultAnnouncement } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
+import { forgetViewTables } from '../../src/panels/viewTableMemory';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 // The built-in kinds the github plugin's Issues and Issue detail panels fill, as the daemon ships them.
@@ -123,7 +124,9 @@ async function drawn(panel: Panel, first: JsonObject[]) {
   };
   const deliver = (resultId: string, records: JsonObject[]) =>
     act(async () => port.resultSends.at(-1)!.resolve(content(panel, resultId, records)));
-  return { port, section, announce, deliver };
+  /** The panel's list now says it is gone. */
+  const remove = () => view.rerender(<DataPanel {...props('5')} entry={{ kind: 'missing' }} />);
+  return { port, section, announce, deliver, remove, unmount: () => view.unmount() };
 }
 
 const grid = () => within(screen.getByRole('grid'));
@@ -151,6 +154,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.body.replaceChildren();
+  forgetViewTables(HOST, '/work', 'p');
 });
 
 describe('a kind View table refreshing on its interval', () => {
@@ -166,7 +170,6 @@ describe('a kind View table refreshing on its interval', () => {
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Columns' })).getByRole('checkbox', { name: 'Labels' }));
     fireEvent.keyDown(screen.getByRole('dialog', { name: 'Columns' }), { key: 'Escape' });
     const layout = { headers: headerNames(), template: template() };
-    const table = document.querySelector('.records-table');
     expect(layout.headers.some((name) => name?.startsWith('Labels'))).toBe(false);
     expect(titles()).toEqual(['Alpha', 'Bravo', 'Charlie']);
 
@@ -181,8 +184,9 @@ describe('a kind View table refreshing on its interval', () => {
     expect.soft(titles()).toEqual(['Alpha', 'Bravo', 'Charlie', 'Delta']);
     expect.soft(headerNames()).toEqual(layout.headers);
     expect.soft(template()).toBe(layout.template);
-    // The refresh takes the newer rows in place, as a records table does (Refresh in place).
-    expect.soft(document.querySelector('.records-table')).toBe(table);
+    // Each draw of a kind View draws its table anew, from the layout the panel keeps for it
+    // (Refresh in place): one table, with no second one left behind.
+    expect.soft(document.querySelectorAll('.records-table')).toHaveLength(1);
   });
 });
 
@@ -213,5 +217,103 @@ describe('a kind View refreshing on its interval', () => {
     look();
 
     expect(greyed).toEqual([]);
+  });
+});
+
+describe('the layout a kind View table keeps for its panel', () => {
+  const rows = () => [issue(3, 'Charlie'), issue(1, 'Alpha'), issue(2, 'Bravo')];
+  const freeText = () => screen.getByRole('searchbox', { name: 'Filter rows' }) as HTMLInputElement;
+  /** The owner's layout: sorted by Title, filtered to titles with an `r`, Labels hidden. */
+  const arrange = () => {
+    fireEvent.click(columnHeader('Title'));
+    fireEvent.input(freeText(), { target: { value: 'r' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Columns' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Columns' })).getByRole('checkbox', { name: 'Labels' }));
+    fireEvent.keyDown(screen.getByRole('dialog', { name: 'Columns' }), { key: 'Escape' });
+  };
+  const arranged = (shown = ['Bravo', 'Charlie']) => {
+    expect(columnHeader('Title').getAttribute('aria-sort')).toBe('ascending');
+    expect(freeText().value).toBe('r');
+    expect(titles()).toEqual(shown);
+    expect(headerNames().some((name) => name?.startsWith('Labels'))).toBe(false);
+  };
+  const fresh = () => {
+    expect(columnHeader('Title').getAttribute('aria-sort')).toBe('none');
+    expect(freeText().value).toBe('');
+    expect(titles()).toEqual(['Charlie', 'Alpha', 'Bravo']);
+    expect(headerNames().some((name) => name?.startsWith('Labels'))).toBe(true);
+  };
+
+  it('keeps_its_free_text_box_across_a_refresh_and_outlives_the_tile_so_a_space_switch_shows_it_again', async () => {
+    const first = await drawn(ISSUES, rows());
+    arrange();
+    arranged();
+    await first.announce('6');
+    await first.deliver('6', [issue(9, 'Sierra'), ...rows()]);
+    await waitFor(() => expect(titles()).toContain('Sierra'));
+    arranged(['Bravo', 'Charlie', 'Sierra']);
+
+    // Switching spaces unmounts the panel's tile; showing the space again draws it anew.
+    first.unmount();
+    document.body.replaceChildren();
+    await drawn(ISSUES, rows());
+    arranged();
+  });
+
+  it('is_dropped_when_the_panel_is_drawn_with_another_kind', async () => {
+    const first = await drawn(ISSUES, rows());
+    arrange();
+    first.unmount();
+    document.body.replaceChildren();
+    await drawn({ ...ISSUES, hash: 'b2'.repeat(32) }, rows());
+    fresh();
+  });
+
+  it('is_dropped_when_the_panel_is_removed', async () => {
+    const first = await drawn(ISSUES, rows());
+    arrange();
+    first.remove();
+    first.unmount();
+    document.body.replaceChildren();
+    await drawn(ISSUES, rows());
+    fresh();
+  });
+
+});
+
+describe('where a kind View says its status', () => {
+  it('the_issue_list_says_it_on_its_table_toolbar_through_every_refresh_with_nothing_above_the_table', async () => {
+    const panel = await drawn(ISSUES, [issue(1, 'Alpha'), issue(2, 'Bravo')]);
+    const tally = () => panel.section.querySelector('.records-toolbar > .records-tally');
+    expect(panel.section.querySelector('.data-panel-header')).toBeNull();
+    expect(tally()?.querySelector('.records-count + .records-status .data-panel-word')?.textContent).toBe('Current');
+
+    // Each draw of the View draws a new table: the status moves with it, and no line above the
+    // table comes or goes on the way.
+    const above: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of [...record.addedNodes, ...record.removedNodes]) {
+          if (node instanceof Element && node.tagName.toLowerCase() === 'p') above.push(node.className);
+        }
+      }
+    });
+    observer.observe(panel.section, { childList: true });
+    await panel.announce('6');
+    expect(tally()?.querySelector('.data-panel-pending')?.textContent).toBe('· loading newer…');
+    await panel.deliver('6', [issue(1, 'Alpha'), issue(2, 'Bravo'), issue(3, 'Charlie')]);
+    await waitFor(() => expect(grid().getAllByRole('row')).toHaveLength(4));
+    observer.disconnect();
+    expect(above).toEqual([]);
+    expect(panel.section.querySelectorAll('.records-status')).toHaveLength(1);
+    expect(tally()?.querySelector('.data-panel-word')?.textContent).toBe('Current');
+    expect(tally()?.querySelector('.data-panel-pending')?.textContent).toBe('');
+  });
+
+  it('the_issue_detail_has_no_table_and_keeps_it_on_the_line_above_its_content', async () => {
+    const panel = await drawn(DETAIL, [detail('Save draft', 'Issue **body**')]);
+    const header = panel.section.querySelector(':scope > .data-panel-header');
+    expect(header?.querySelector('.data-panel-word')?.textContent).toBe('Current');
+    expect(panel.section.querySelector('.records-status')).toBeNull();
   });
 });

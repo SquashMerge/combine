@@ -23,6 +23,37 @@ export interface TableHandle {
   dispose(): void;
 }
 
+/** A table's sort: the column it is sorted by, and which way. */
+export interface TableSort {
+  id: string;
+  descending: boolean;
+}
+
+/**
+ * What a View table keeps across the draws of one panel, outside the drawn table: its view state
+ * (column filters, order, hidden columns, widths and names), its sort and its free-text box.
+ */
+export interface ViewTableMemory {
+  view: TableViewState;
+  sort: TableSort | null;
+  query: string;
+}
+
+/** Where a View table reads what it keeps when it is drawn, and writes each change to it. */
+export interface ViewTableMemoryAccess {
+  read(): ViewTableMemory | undefined;
+  write(memory: ViewTableMemory): void;
+}
+
+/**
+ * A place on a table's toolbar line, right after its row count, that the panel showing the table
+ * fills with its own status. The table attaches its slot when it is drawn and detaches it, with the
+ * returned function, when it is disposed.
+ */
+export interface TableToolbarSlot {
+  attach(slot: HTMLElement): () => void;
+}
+
 interface Drawn {
   handle: TableHandle;
   draw: TableDraw;

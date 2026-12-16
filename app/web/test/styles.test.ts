@@ -462,6 +462,23 @@ describe('the data panel header', () => {
     }
   });
 
+  it('keeps a table panel status on the toolbar line with the row count, cut with an ellipsis', () => {
+    expect(declarations('.records-tally')).toMatchObject({
+      'min-width': '0',
+      overflow: 'hidden',
+      'white-space': 'nowrap',
+      'text-overflow': 'ellipsis',
+    });
+    expect(declarations('.records-toolbar')['flex-wrap']).toBeUndefined();
+    // Nothing on that line can turn wrapping back on.
+    for (const part of ['.records-count', '.records-status', '.data-panel-loaded', '.data-panel-toolbar-status']) {
+      expect(declarations(part)['white-space'], part).toBeUndefined();
+      expect(declarations(part).display, part).toBeUndefined();
+    }
+    // Empty, the slot adds no room.
+    expect(declarations('.records-status')).toEqual({});
+  });
+
   it('gives the pending note room only when it has text: empty, it adds no gap and no width', () => {
     const empty = declarations('.data-panel-pending');
     for (const property of ['margin', 'margin-left', 'margin-inline-start', 'padding', 'padding-left', 'width', 'min-width', 'flex', 'gap']) {
