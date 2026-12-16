@@ -17,7 +17,7 @@ use combined::rpc::ServeOptions;
 use daemon_support::{wait_until, WireClient};
 use panel_support::{
     attach, markdown, read_until_tail, settled_read_count, watch_panels, PanelRig,
-    PanelServerConfig, StallingStore, StoreOp, WAIT,
+    PanelServerConfig, StallingStore, StoreOp, ANSWER_WAIT,
 };
 use std::sync::Arc;
 
@@ -47,7 +47,7 @@ fn rig() -> (PanelRig, Arc<StallingStore>, TermId, WireClient) {
     });
     let term = rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()
             && rig.store.watch_count(&rig.space) >= 1),
         "the space's panels were never read"
     );
@@ -58,7 +58,7 @@ fn rig() -> (PanelRig, Arc<StallingStore>, TermId, WireClient) {
     let mut client = rig.client();
     watch_panels(&mut client, &rig.space, 1);
     assert!(
-        wait_until(WAIT, || rig.store.watch_count(&rig.space) >= 2),
+        wait_until(ANSWER_WAIT, || rig.store.watch_count(&rig.space) >= 2),
         "the layout was never watched"
     );
     settled_read_count(&rig.store, &rig.space, LAYOUT_FILE, 2);
@@ -93,7 +93,7 @@ fn assert_output_flows(
 
 fn expect_push_with_ratio(client: &WireClient, ratio: f64) {
     loop {
-        match client.recv_within(WAIT) {
+        match client.recv_within(ANSWER_WAIT) {
             Some(DaemonMessage::Layout(push))
                 if push.request.is_none()
                     && matches!(&push.layout.root,
@@ -130,7 +130,7 @@ fn a_held_panel_read_and_a_held_layout_read_each_finish_on_their_own() {
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, OUTSIDE.as_bytes().to_vec());
     assert!(
-        wait_until(WAIT, || reads_of(&store, CONTENT) > panel_before
+        wait_until(ANSWER_WAIT, || reads_of(&store, CONTENT) > panel_before
             && reads_of(&store, LAYOUT_FILE) > layout_before),
         "both reads were never held at once"
     );
@@ -155,7 +155,7 @@ fn a_held_panel_read_and_a_held_layout_read_each_finish_on_their_own() {
 
     panel_stall.release();
     assert!(
-        wait_until(WAIT, || panel_source(&rig) == "outside"),
+        wait_until(ANSWER_WAIT, || panel_source(&rig) == "outside"),
         "the outside panel edit was never applied after its read was released"
     );
 }
@@ -177,14 +177,14 @@ fn releasing_the_panel_read_first_leaves_the_layout_read_held() {
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, OUTSIDE.as_bytes().to_vec());
     assert!(
-        wait_until(WAIT, || reads_of(&store, CONTENT) > panel_before
+        wait_until(ANSWER_WAIT, || reads_of(&store, CONTENT) > panel_before
             && reads_of(&store, LAYOUT_FILE) > layout_before),
         "both reads were never held at once"
     );
 
     panel_stall.release();
     assert!(
-        wait_until(WAIT, || panel_source(&rig) == "outside"),
+        wait_until(ANSWER_WAIT, || panel_source(&rig) == "outside"),
         "the panel lane never finished while the layout read was held"
     );
     // The layout read is still held: no layout push has arrived.
@@ -221,7 +221,7 @@ fn a_held_watch_setup_does_not_hold_the_panel_lane() {
     });
     let term = rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()
             && rig.store.watch_count(&rig.space) >= 1),
         "the space's panels were never read"
     );
@@ -232,7 +232,7 @@ fn a_held_watch_setup_does_not_hold_the_panel_lane() {
     let watch_stall = store.stall_watch(&rig.space);
     watch_panels(&mut client, &rig.space, 1);
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled watch setup never started"
     );
     let watches = rig.store.watch_count(&rig.space);
@@ -245,7 +245,7 @@ fn a_held_watch_setup_does_not_hold_the_panel_lane() {
     rig.store
         .write_outside(&rig.space, CONTENT, b"outside".to_vec());
     assert!(
-        wait_until(WAIT, || panel_source(&rig) == "outside"),
+        wait_until(ANSWER_WAIT, || panel_source(&rig) == "outside"),
         "the panel lane was held by a stalled layout watch setup"
     );
     assert_eq!(
@@ -263,7 +263,7 @@ fn a_held_watch_setup_does_not_hold_the_panel_lane() {
 
     watch_stall.release();
     assert!(
-        wait_until(WAIT, || rig.store.watch_count(&rig.space) > watches),
+        wait_until(ANSWER_WAIT, || rig.store.watch_count(&rig.space) > watches),
         "the layout was never watched after the release"
     );
 }

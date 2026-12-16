@@ -20,7 +20,7 @@ use combined::model::{
 use combined::rpc::ServeOptions;
 use combined::testing::{FakeConfig, PanelServer, PanelServerConfig, WireClient, START_WALL_MS};
 use daemon_support::wait_until;
-use panel_support::{markdown, mermaid, named, scratch, watch_panels, WAIT};
+use panel_support::{markdown, mermaid, named, scratch, watch_panels, ANSWER_WAIT};
 use serde_json::{json, Value};
 
 fn agent_config() -> FakeConfig {
@@ -233,7 +233,10 @@ fn panel_render_and_layout_events_are_appended() {
     let server = serving(PanelServer::start(PanelServerConfig::default()));
     let space = server.space.clone();
     server.spawn_terminal();
-    assert!(wait_until(WAIT, || server.panels.list(&space).is_ok()));
+    assert!(wait_until(ANSWER_WAIT, || server
+        .panels
+        .list(&space)
+        .is_ok()));
     let notes = server
         .panels
         .create(&space, named("notes", markdown("one")))
@@ -366,7 +369,10 @@ fn a_restart_appends_nothing_for_existing_panels() {
     let mut server = serving(PanelServer::start(PanelServerConfig::default()));
     let space = server.space.clone();
     server.spawn_terminal();
-    assert!(wait_until(WAIT, || server.panels.list(&space).is_ok()));
+    assert!(wait_until(ANSWER_WAIT, || server
+        .panels
+        .list(&space)
+        .is_ok()));
     server
         .panels
         .create(&space, named("notes", markdown("one")))
@@ -376,7 +382,7 @@ fn a_restart_appends_nothing_for_existing_panels() {
         .create(&space, named("d", mermaid("graph TD; A-->B")))
         .unwrap();
     let settled = |server: &PanelServer, id: &str| {
-        wait_until(WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             matches!(
                 server.panels.status(&space, id),
                 Ok(view) if view.state != PanelState::Validating

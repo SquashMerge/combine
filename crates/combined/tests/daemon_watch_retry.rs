@@ -12,13 +12,12 @@ use combined::core::LAYOUT_FILE;
 use combined::model::SpaceId;
 use combined::ports::StoreError;
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeBackend, FakeConfig, MemoryFileStore};
+use combined::testing::{FakeBackend, FakeConfig, MemoryFileStore, ANSWER_WAIT};
 use daemon_support::{
     refuse_default_herdr_core, seed_project_terminal, server_on_with, wait_until, DaemonPaths,
     ShortTempDir, WireClient,
 };
 
-const WAIT: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_millis(50);
 
 #[test]
@@ -54,7 +53,7 @@ fn a_refused_watch_is_retried_until_it_succeeds_and_then_reread() {
     }));
     assert!(matches!(client.recv(), DaemonMessage::Layout(_)));
     assert!(
-        wait_until(WAIT, || store.watch_count(&space) >= 3),
+        wait_until(ANSWER_WAIT, || store.watch_count(&space) >= 3),
         "the refused watch was tried {} times",
         store.watch_count(&space)
     );
@@ -62,7 +61,8 @@ fn a_refused_watch_is_retried_until_it_succeeds_and_then_reread() {
     let reads = store.read_count(&space, LAYOUT_FILE);
     store.fail_watch(&space, None);
     assert!(
-        wait_until(WAIT, || store.read_count(&space, LAYOUT_FILE) > reads),
+        wait_until(ANSWER_WAIT, || store.read_count(&space, LAYOUT_FILE)
+            > reads),
         "the layout was not read again once the watch took hold"
     );
     let tried = store.watch_count(&space);

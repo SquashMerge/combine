@@ -14,7 +14,7 @@ use combine_cli::approvals::{
     ConfirmError, McpAction,
 };
 use combine_cli::settings::{self, EntryState};
-use combined::testing::ShortTempDir;
+use combined::testing::{ShortTempDir, ANSWER_WAIT};
 use serde_json::{json, Value};
 
 const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -511,7 +511,7 @@ fn terminal_approval(
     };
     drop(command);
     let mut shown = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + ANSWER_WAIT;
     while !shown.ends_with(b"Approve? [y/N] ") {
         if Instant::now() >= deadline {
             panic!("no terminal prompt before the deadline");
@@ -541,7 +541,7 @@ fn terminal_approval(
     }
     during(&shown);
     child.master.as_mut().unwrap().write_all(answer).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + ANSWER_WAIT;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             let _ = child.kill();

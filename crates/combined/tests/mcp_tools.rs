@@ -20,6 +20,7 @@ use combine_protocol::{
 use combined::core::{panel_reply, LayoutTiming, LAYOUT_FILE, SCRATCH_TTL_MS};
 use combined::model::{Lifetime, ACTIVE_TERMINAL_TAB};
 use combined::ports::{ScratchDir, StoreError};
+use combined::testing::ANSWER_WAIT;
 use daemon_support::wait_until;
 use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
@@ -106,7 +107,7 @@ fn tile_panels(rig: &PanelRig, id: &str) -> Option<Vec<String>> {
 
 fn wait_tile(rig: &PanelRig, id: &str, expected: &[&str]) {
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(ANSWER_WAIT, || {
             tile_panels(rig, id).is_some_and(|panels| panels == expected)
         }),
         "tile {id} never held {expected:?}; it holds {:?}",
@@ -131,7 +132,7 @@ fn a_repeated_key_makes_a_new_panel_after_a_scratch_expiry(era: Era) {
 
     rig.wall.advance(SCRATCH_TTL_MS + 1);
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(ANSWER_WAIT, || {
             matches!(rig.panels.status(&rig.space, &id), Ok(view) if view.state == PanelState::Removed)
         }),
         "the scratch panel never expired"
@@ -728,8 +729,7 @@ fn list_panels_reports_dropped_until_the_next_mutation(era: Era) {
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, OVERLAPPING.as_bytes().to_vec());
     assert!(
-        wait_until(Duration::from_secs(5), || dropped_of(&mut wire)
-            != Value::Null),
+        wait_until(ANSWER_WAIT, || dropped_of(&mut wire) != Value::Null),
         "the dropped placement was never reported"
     );
     let dropped = dropped_of(&mut wire);
@@ -812,7 +812,7 @@ fn a_title_update_while_panel_json_is_invalid_is_panel_file_invalid(era: Era) {
     rig.store
         .write_outside(&rig.space, &file_path("p"), b"{not json".to_vec());
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(ANSWER_WAIT, || {
             matches!(rig.panels.status(&rig.space, "p"), Ok(view) if view.file_error.is_some())
         }),
         "the invalid panel.json was never seen"

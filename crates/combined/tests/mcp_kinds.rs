@@ -24,6 +24,7 @@ use combined::core::{
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{KindId, KindRef, Scope, SpaceId};
+use combined::testing::ANSWER_WAIT;
 use mcp_era::{assert_era, params_in, Era};
 use mcp_support::{cwd_caller, McpWire, ToolResult};
 use plugin_support::World;
@@ -716,9 +717,9 @@ fn world_with_acme(era: Era) -> (World, McpWire) {
     (world, wire)
 }
 
-/// Polls `list_kinds` until `found` holds of its result, for at most five seconds.
+/// Polls `list_kinds` until `found` holds of its result, for at most [`ANSWER_WAIT`].
 fn list_until(wire: &mut McpWire, what: &str, found: impl Fn(&Value) -> bool) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let listed: ToolResult = wire.tool("list_kinds", json!({}));
         if !listed.is_error && found(&listed.body) {

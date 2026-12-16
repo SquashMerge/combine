@@ -30,13 +30,10 @@ use futures::stream::{BoxStream, StreamExt};
 #[allow(unused_imports)]
 pub use combined::testing::{
     attach, launch, read_until_tail, AuditLog, PanelServer, PanelServerConfig, TestDiagramCheck,
-    START_WALL_MS, TEST_TIMING,
+    ANSWER_WAIT, START_WALL_MS, TEST_TIMING,
 };
 
 use crate::daemon_support::{wait_until, WireClient};
-
-/// How long a test waits for something the server does by itself.
-pub const WAIT: Duration = Duration::from_secs(5);
 
 /// When a [`RacingStore`] hook fires relative to the read it hangs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,7 +556,7 @@ impl PanelRig {
     /// Waits for the panel to be in `state` and returns it with its source.
     pub fn wait_state(&self, id: &str, state: PanelState) -> (PanelView, String) {
         let mut last = None;
-        let reached = wait_until(WAIT, || {
+        let reached = wait_until(ANSWER_WAIT, || {
             last = Some(self.get(id));
             matches!(&last, Some(Ok((view, _))) if view.state == state)
         });
@@ -600,7 +597,8 @@ impl PanelRig {
         let mut client = self.client();
         let (_, mut panels) = watch_panels(&mut client, &self.space, 1);
         while panels.error.as_deref() == Some(PANELS_LOADING) {
-            panels = next_panels(&client, WAIT).expect("the space's panels were never served");
+            panels =
+                next_panels(&client, ANSWER_WAIT).expect("the space's panels were never served");
         }
         assert_eq!(panels.error, None, "{panels:?}");
     }
@@ -611,7 +609,7 @@ impl PanelRig {
     /// so again once the space has loaded (SPEC.md, MCP errors, `space_loading`). Both refuse
     /// before applying the create and ask the caller to try again.
     pub fn create_when_loaded(&self, create: PanelCreate) -> Result<PanelView, PanelApiError> {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             match self.create(create.clone()) {
                 Err(PanelApiError::SpaceLoading | PanelApiError::SelectionLoading)
@@ -663,10 +661,10 @@ pub fn scratch(create: PanelCreate) -> PanelCreate {
 
 /// The read count of `path` once it is at least `min` and has not changed for
 /// 4 x TEST_TIMING.max_wait_ms (320 ms). Polls every 10 ms, as `wait_until` does, so it never
-/// blocks the runtime driving the server under test; panics after 5 s, naming the path.
+/// blocks the runtime driving the server under test; panics after [`ANSWER_WAIT`], naming the path.
 pub fn settled_read_count(store: &MemoryFileStore, space: &SpaceId, path: &str, min: u64) -> u64 {
     let quiet = Duration::from_millis(4 * TEST_TIMING.max_wait_ms);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + ANSWER_WAIT;
     let mut last = store.read_count(space, path);
     let mut since = Instant::now();
     loop {
@@ -691,7 +689,7 @@ pub fn settled_read_count(store: &MemoryFileStore, space: &SpaceId, path: &str, 
 /// `space_plugins`) queued ahead of the answer; they are skipped, since SPEC orders only the
 /// answer's own pair (Version 5 messages, `panels`).
 pub fn watch_panels(client: &mut WireClient, space: &SpaceId, request: u64) -> (Layout, Panels) {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     let send = |client: &mut WireClient| {
         client.send(&ClientMessage::WatchLayout(WatchLayout {
             request: RequestId(request),
@@ -731,7 +729,7 @@ pub fn rewatch_panels(client: &mut WireClient, space: &SpaceId, request: u64) ->
         request,
         space: space.0.clone(),
     }));
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     let layout = loop {
         match client
             .recv_within(deadline.saturating_duration_since(Instant::now()))

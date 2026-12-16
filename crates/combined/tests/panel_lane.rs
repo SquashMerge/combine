@@ -23,7 +23,7 @@ use combined::model::SpaceId;
 use daemon_support::{wait_until, WireClient};
 use panel_support::{
     attach, markdown, mermaid, next_panels, read_until_tail, settled_read_count, watch_panels,
-    PanelRig, StallingStore, StoreOp, WAIT,
+    PanelRig, StallingStore, StoreOp, ANSWER_WAIT,
 };
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ fn rig_with_p() -> (PanelRig, Arc<StallingStore>, TermId) {
     let (rig, store) = PanelRig::stalling();
     let term = rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
     rig.create(panel_support::named("p", markdown("base")))
@@ -100,7 +100,7 @@ fn a_stalled_panel_read_leaves_terminal_frames_flowing() {
     rig.store
         .write_outside(&rig.space, CONTENT, b"outside".to_vec());
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled read never started"
     );
 
@@ -122,7 +122,7 @@ fn a_stalled_panel_read_leaves_terminal_frames_flowing() {
 
     stall.release();
     assert!(
-        wait_until(WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             matches!(rig.get("p"), Ok((view, source))
                 if view.revision > before.revision && view.state == PanelState::Validated && source == "outside")
         }),
@@ -142,7 +142,7 @@ fn a_close_waiting_for_lane_work_is_refused_when_that_work_changes_the_revision(
     rig.store
         .write_outside(&rig.space, CONTENT, b"outside".to_vec());
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled read never started"
     );
 
@@ -256,12 +256,12 @@ fn a_connection_with_too_many_panel_calls_waiting_is_disconnected_when_it_sends_
     let q_revision = rig.get("q").unwrap().0.revision;
     let mut greedy = rig.client();
     let mut other = rig.client();
-    assert!(wait_until(WAIT, || rig.connections() == 2));
+    assert!(wait_until(ANSWER_WAIT, || rig.connections() == 2));
     let stall = store.stall(&rig.space, CONTENT);
     rig.store
         .write_outside(&rig.space, CONTENT, b"outside".to_vec());
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled read never started"
     );
 
@@ -279,7 +279,7 @@ fn a_connection_with_too_many_panel_calls_waiting_is_disconnected_when_it_sends_
     close_of(&mut greedy, &rig, 17, "missing", 0);
 
     assert!(
-        wait_until(WAIT, || rig.connections() == 1),
+        wait_until(ANSWER_WAIT, || rig.connections() == 1),
         "the connection was not disconnected while the lane was busy"
     );
     stall.release();
@@ -311,7 +311,7 @@ fn calls_wait_while_panel_file_work_runs() {
     let stall = store.stall(&rig.space, CONTENT);
     let (a, a_answer) = update_on_a_thread(&rig, "p", "u1");
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the first update never reached its comparing read"
     );
     let before_b = store.log().len();
@@ -354,10 +354,10 @@ fn calls_wait_while_panel_file_work_runs() {
 
     stall.release();
     let first = a_answer
-        .recv_timeout(WAIT)
+        .recv_timeout(ANSWER_WAIT)
         .expect("no answer to the first update");
     let second = b_answer
-        .recv_timeout(WAIT)
+        .recv_timeout(ANSWER_WAIT)
         .expect("no answer to the second update");
     a.join().unwrap();
     b.join().unwrap();
@@ -405,7 +405,7 @@ fn check_results_wait_while_panel_file_work_runs() {
     let stall = store.stall(&rig.space, CONTENT);
     let (a, a_answer) = update_on_a_thread(&rig, "p", "u1");
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the update never stalled"
     );
     hold.release();
@@ -419,7 +419,7 @@ fn check_results_wait_while_panel_file_work_runs() {
 
     stall.release();
     a_answer
-        .recv_timeout(WAIT)
+        .recv_timeout(ANSWER_WAIT)
         .expect("no answer to the update")
         .unwrap();
     a.join().unwrap();
@@ -432,7 +432,7 @@ fn an_answer_is_not_held_behind_deferred_work() {
     let first = store.stall(&rig.space, CONTENT);
     let (a, a_answer) = update_on_a_thread(&rig, "p", "u1");
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the update never stalled"
     );
 
@@ -445,16 +445,19 @@ fn an_answer_is_not_held_behind_deferred_work() {
     first.release();
 
     let answer = a_answer
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(ANSWER_WAIT)
         .expect("the update's answer waited behind the new space's listing");
     answer.unwrap();
     a.join().unwrap();
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the new space's listing never started"
     );
     second.release();
-    assert!(wait_until(WAIT, || rig.panels.list(&w2_space).is_ok()));
+    assert!(wait_until(ANSWER_WAIT, || rig
+        .panels
+        .list(&w2_space)
+        .is_ok()));
 }
 
 #[test]
@@ -466,7 +469,7 @@ fn a_create_in_a_new_space_waits_for_its_listing() {
     let held = store.stall_list(&w2_space, "panels");
     rig.spawn_terminal_in(&w2);
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the listing never started"
     );
 
@@ -484,7 +487,7 @@ fn a_create_in_a_new_space_waits_for_its_listing() {
 
     held.release();
     let made = created
-        .recv_timeout(WAIT)
+        .recv_timeout(ANSWER_WAIT)
         .expect("the create never ran")
         .expect("the create found its space loading");
     thread.join().unwrap();
@@ -496,7 +499,7 @@ fn async_handle_methods_work_inside_a_runtime() {
     let rig = PanelRig::new();
     rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
     let runtime = tokio::runtime::Builder::new_current_thread()

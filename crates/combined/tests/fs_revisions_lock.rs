@@ -8,15 +8,13 @@ use std::fs;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use combined::adapters::fs::file_store::FsFileStore;
 use combined::model::SpaceId;
 use combined::ports::{FileStore, StoreRevision};
+use combined::testing::ANSWER_WAIT;
 use daemon_support::ShortTempDir;
 use futures::executor::block_on;
-
-const WAIT: Duration = Duration::from_secs(10);
 
 #[test]
 fn a_held_read_holds_no_other_call() {
@@ -49,7 +47,9 @@ fn a_held_read_holds_no_other_call() {
             read
         })
     };
-    entered_rx.recv_timeout(WAIT).expect("the read is held");
+    entered_rx
+        .recv_timeout(ANSWER_WAIT)
+        .expect("the read is held");
 
     let (b_done_tx, b_done_rx) = mpsc::channel();
     let b = {
@@ -76,7 +76,7 @@ fn a_held_read_holds_no_other_call() {
     };
     for call in ["read", "write", "write_project", "revision"] {
         assert_eq!(
-            b_done_rx.recv_timeout(WAIT),
+            b_done_rx.recv_timeout(ANSWER_WAIT),
             Ok(call),
             "{call} finishes while another read is held"
         );
@@ -85,7 +85,9 @@ fn a_held_read_holds_no_other_call() {
     b.join().unwrap();
 
     drop(release_tx);
-    a_done_rx.recv_timeout(WAIT).expect("the read is released");
+    a_done_rx
+        .recv_timeout(ANSWER_WAIT)
+        .expect("the read is released");
     let file = a.join().unwrap().unwrap().expect("layout.json exists");
     assert_eq!(file.revision, StoreRevision(0));
     assert_eq!(block_on(store.revision(&space)), Ok(StoreRevision(2)));
