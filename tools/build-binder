@@ -15,7 +15,7 @@ const lockPath = 'app/web/package-lock.json';
 const toolPath = 'tools/build-binder';
 const artifact = 'crates/combined/src/adapters/loader/vendor/binder.js';
 const typescriptVersion = '7.0.2';
-const rolldownVersion = '1.4.0';
+const rolldownVersion = '1.5.0';
 const entry = [
   "export { bindView } from './binder';",
   "export { validateView, validateBoundInputs } from './validate';",

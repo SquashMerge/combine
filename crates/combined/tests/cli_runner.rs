@@ -13,7 +13,7 @@ use combined::adapters::sources::CliRunner;
 use combined::ports::{
     CliCommand, CommandEnd, CommandFailure, RunningCommand, SourceRunner, CLI_OUTPUT_MAX_BYTES,
 };
-use combined::testing::{wait_until, ShortTempDir};
+use combined::testing::{wait_until, write_executable, ShortTempDir};
 
 /// How long a test waits for the runner to report or for a process to be gone. It only matters
 /// when something is wrong.
@@ -36,8 +36,7 @@ impl Rig {
     /// Writes an executable script outside the folder commands run in.
     fn script(&self, name: &str, body: &str) -> String {
         let path = self.scratch.path().join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path.to_str().unwrap().to_string()
     }
 
@@ -165,12 +164,10 @@ fn shell_metacharacters_reach_the_program_as_literal_words() {
 fn a_script_with_no_interpreter_line_runs_under_sh_with_its_argv_literal() {
     let rig = Rig::new();
     let path = rig.scratch.path().join("bare");
-    fs::write(
+    write_executable(
         &path,
         "printf 'bare\\n'\nfor word in \"$@\"; do printf '%s\\n' \"$word\"; done\n",
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let words = ["$(touch pwned)", "; touch pwned", "a b", "*"];
     let end = run(
         &runner(),

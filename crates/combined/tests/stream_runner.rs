@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +18,7 @@ use combined::ports::{
     DirRefusal, ProjectDirs, RunningCommand, StreamCommand, StreamEnd, StreamLine, StreamRunner,
     StreamSink, STREAM_LINE_READ_MAX_BYTES,
 };
-use combined::testing::{wait_until, ShortTempDir};
+use combined::testing::{wait_until, write_executable, ShortTempDir};
 use serde_json::Value;
 
 /// How long a test waits for the runner to report or for a process to be gone. It only matters
@@ -67,8 +66,7 @@ impl Rig {
 
     fn script(&self, name: &str, body: &str) -> String {
         let path = self.scratch.path().join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path.to_str().unwrap().to_string()
     }
 
@@ -779,15 +777,13 @@ fn kill_now_then_exit() {
     fs::create_dir_all(&cwd).unwrap();
     let pid = dir.join("pid");
     let program = dir.join("quiet.sh");
-    fs::write(
+    write_executable(
         &program,
-        format!(
+        &format!(
             "#!/bin/sh\necho $$ > {p}.tmp; mv {p}.tmp {p}\necho ready\nexec /bin/sleep 300\n",
             p = pid.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let (tx, rx) = mpsc::channel();
     let running = runner().start(
         SpaceId(cwd.to_str().unwrap().to_string()),
