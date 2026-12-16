@@ -306,7 +306,9 @@ fn a_closed_connections_queued_calls_never_run_and_its_slot_frees(era: Era) {
     drop(wire.into_client());
 
     assert!(
-        wait_until(ANSWER_WAIT, || stats.mcp_channels() == 0),
+        // Tight on purpose: the call's 30 s wait would also free the slot, so a long bound
+        // couldn't tell a prompt release on close from one at the call's deadline.
+        wait_until(Duration::from_secs(1), || stats.mcp_channels() == 0),
         "the closed connection's tool thread kept its slot"
     );
     for id in ["q2", "q3", "q4"] {
@@ -637,7 +639,8 @@ fn a_closing_mcp_connection_keeps_its_slot_until_its_socket_closes() {
     // Draining the old socket lets the writer finish and close it, which frees the slot.
     while let Ok(Some(_)) = combine_protocol::read_message::<DaemonMessage, _>(&mut reader) {}
     assert!(
-        wait_until(ANSWER_WAIT, || stats.mcp_channels() == 0),
+        // Under the daemon's 10 s write timeout, which would also free the slot.
+        wait_until(Duration::from_secs(5), || stats.mcp_channels() == 0),
         "the closed socket's slot was never freed"
     );
     replacement
