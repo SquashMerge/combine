@@ -17,7 +17,7 @@ use combine_protocol::{
     ClientMessage, DaemonMessage, GetPanelResult, PageRequestedOutcome, RequestId, RequestPage,
 };
 use combined::adapters::fs::project_dirs::FsProjectDirs;
-use combined::adapters::loader::{EngineShape, QuickJsLoaderEngine};
+use combined::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
 use combined::core::{
     event_from, event_line, EventLimits, PluginPanelStatus, SchedulerSettings, SourceBroker,
     SourceParts, StatusSelector,
@@ -266,18 +266,34 @@ fn probed_rig(
     workers: usize,
     sources: Arc<dyn CliSources>,
 ) -> PanelRig {
-    let engine = QuickJsLoaderEngine::start_with_shape(
+    probed_rig_with_shape(
+        trust,
+        probe,
+        events,
         EngineShape {
             workers,
             scheduled_places: workers,
             ..EngineShape::loaders()
         },
+        sources,
+    )
+}
+
+fn probed_rig_with_shape(
+    trust: &Arc<FixedHostTrust>,
+    probe: &Arc<BridgeProbe>,
+    events: EventLimits,
+    shape: EngineShape,
+    sources: Arc<dyn CliSources>,
+) -> PanelRig {
+    let engine = QuickJsLoaderEngine::start_with_shape(
+        shape,
         Arc::new(FakeWallClock::new(START_WALL_MS)),
         sources,
     );
     let mut scheduler = SchedulerSettings::production();
-    scheduler.limits.host_permits = workers;
-    scheduler.limits.space_permits = workers;
+    scheduler.limits.host_permits = shape.workers;
+    scheduler.limits.space_permits = shape.workers;
     let rig = PanelRig::with_config(PanelServerConfig {
         options: ServeOptions {
             events,
@@ -1153,6 +1169,184 @@ fn restoring_the_same_schema_before_scan_can_still_refresh_paused_panels() {
     paused_catalogue_change(
         Some(json!({"type":"object","properties":{"n":{"type":"string"}}})),
         true,
+    );
+}
+
+#[test]
+fn scheduled_emit_uses_reported_data_descriptors_and_checks_the_detached_schema() {
+    let trust = Arc::new(FixedHostTrust::new());
+    install(
+        &trust,
+        &emitter(json!({
+            "type":"object",
+            "properties":{"s":{"type":"string"}},
+            "required":["s"],
+            "additionalProperties":false,
+        })),
+        r#"
+        export default async ctx => {
+            const topic = "plugin/build/ready";
+            const map = Object.setPrototypeOf(new Map([["entry", "not own data"]]), null);
+            map.s = "own map field";
+            function reported(s) {
+                return new Proxy({s:"target", hidden:true}, {
+                    getPrototypeOf() { return null; },
+                    ownKeys() { return ["s"]; },
+                    getOwnPropertyDescriptor() {
+                        return {value:s, enumerable:true, configurable:true};
+                    },
+                    get() { throw Error("the payload was read directly"); },
+                });
+            }
+            async function verdict(payload) {
+                try { return await ctx.events.emit(topic, payload); }
+                catch (e) { return e.code; }
+            }
+            const answers = [
+                await verdict(map),
+                await verdict(reported("reported field")),
+                await verdict(reported(42)),
+                await verdict(Object.setPrototypeOf(new Map([["s", "internal"]]), null)),
+            ];
+            return {type:"combine/log@1",records:[{at:"2023-11-14T22:13:20.000Z",text:JSON.stringify(answers)}]};
+        }
+        "#,
+    );
+    let probe = Arc::new(BridgeProbe::default());
+    let rig = probed_rig(
+        &trust,
+        &probe,
+        EventLimits::default(),
+        1,
+        Arc::new(NoCliSources),
+    );
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    let seed = rig
+        .panels
+        .emit(&rig.space, "agent/seed", "{}", None)
+        .unwrap()
+        .unwrap();
+    create(&rig, &trust, "producer", "build@1/log");
+    let draw = result(&rig, &mut client, 2, "producer", last_id(&rig, "producer"));
+    let answers: Value =
+        serde_json::from_str(draw["records"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        answers,
+        json!([
+            {"epoch":seed.epoch,"seq":seed.seq + 1},
+            {"epoch":seed.epoch,"seq":seed.seq + 2},
+            "invalid_payload",
+            "invalid_payload"
+        ])
+    );
+    assert_eq!(
+        probe.queued.load(Ordering::SeqCst),
+        4,
+        "both schema refusals reached the daemon"
+    );
+    let events = rig.events(&rig.space, Some(seed)).events;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].payload.as_str(), r#"{"s":"own map field"}"#);
+    assert_eq!(events[1].payload.as_str(), r#"{"s":"reported field"}"#);
+}
+
+fn assert_reflection_stopped(trap: &str, limits: LoaderLimits, code: &str, message: &str) {
+    let trust = Arc::new(FixedHostTrust::new());
+    let mut plugin = emitter(json!({"type":"object"}));
+    plugin["panels"]["next"] = panel(None);
+    plugin["panels"]["next"]["loader"] = json!("next.js");
+    let script = format!(
+        r#"export default async ctx => {{
+            const payload = new Proxy({{s:"valid if reflection finishes"}}, {{
+                ownKeys() {{
+                    {trap}
+                    return ["s"];
+                }},
+            }});
+            await ctx.events.emit("plugin/build/ready", payload);
+            return [];
+        }}"#
+    );
+    trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", &plugin.to_string()),
+            ("load.js", &script),
+            ("next.js", EMIT_OUTCOME),
+        ],
+    );
+    let probe = Arc::new(BridgeProbe::default());
+    let rig = probed_rig_with_shape(
+        &trust,
+        &probe,
+        EventLimits::default(),
+        EngineShape {
+            workers: 1,
+            scheduled_places: 1,
+            ..EngineShape::loaders_with(limits)
+        },
+        Arc::new(NoCliSources),
+    );
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    let seed = rig
+        .panels
+        .emit(&rig.space, "agent/seed", "{}", None)
+        .unwrap()
+        .unwrap();
+    create(&rig, &trust, "producer", "build@1/log");
+    let run = status(&rig, "producer", |p| {
+        p.run.as_ref().is_some_and(|run| run.last.is_some())
+    })
+    .run
+    .unwrap();
+    let last = run.last.unwrap();
+    assert_eq!(last.code.as_deref(), Some(code), "{last:?}");
+    assert_eq!(last.message.as_deref(), Some(message));
+    assert!(run.last_good.is_none());
+    assert_eq!(probe.queued.load(Ordering::SeqCst), 0);
+    assert!(rig.events(&rig.space, Some(seed)).events.is_empty());
+
+    create(&rig, &trust, "next", "build@1/next");
+    check_outcome(&rig, &mut client, 2, "next", last_id(&rig, "next"), "ok");
+    let events = rig.events(&rig.space, Some(seed)).events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].seq, seed.seq + 1);
+    assert_eq!(
+        events[0].source,
+        EventSource::Loader {
+            panel: "next".into()
+        }
+    );
+    assert_eq!(probe.queued.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_loader_deadline_interrupts_proxy_reflection_without_appending() {
+    // Finish eventually even without the VM interrupt, but after the watchdog's grace.
+    assert_reflection_stopped(
+        "const until = Date.now() + 2500; while (Date.now() < until) {}",
+        LoaderLimits {
+            time_limit: Duration::from_millis(500),
+            ..LoaderLimits::default()
+        },
+        "time_limit",
+        "the loader ran past the time limit (500ms) and was stopped",
+    );
+}
+
+#[test]
+fn the_loader_heap_cap_stops_proxy_reflection_without_appending() {
+    assert_reflection_stopped(
+        "const retained = []; for (let i = 0; i < 12; i++) retained.push(new Array(100000).fill(i));",
+        LoaderLimits {
+            time_limit: Duration::from_secs(5),
+            memory_limit: 8 * 1024 * 1024,
+            ..LoaderLimits::default()
+        },
+        "memory_limit",
+        "the loader needed more than the 8388608-byte memory limit and was stopped",
     );
 }
 

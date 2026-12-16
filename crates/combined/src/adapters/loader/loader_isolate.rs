@@ -410,10 +410,11 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
-  // Copy only JSON data, without calling getters or letting toJSON, sparse arrays, coercion
-  // or prototype changes silently replace values. Event mode distinguishes budget refusal
-  // (null) from invalid data (undefined); MCP keeps its existing single refusal.
-  function copyArgs(args, maxBytes, maxDepth, event) {
+  // MCP and emit share the same descriptor walk. The reported prototype gates the shape,
+  // not the object brand, and Proxy reflection runs under the loader's own limits.
+  // Only the detached copy is stringified. Event mode distinguishes budget refusal (null)
+  // from invalid data (undefined); MCP keeps its existing single refusal.
+  function copyJsonArgs(args, maxBytes, maxDepth, event) {
     const invalid = {};
     const tooLarge = {};
     let remaining = maxBytes;
@@ -494,7 +495,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
     }
   }
   function mcpArgs(args, maxBytes, maxDepth) {
-    return copyArgs(args, maxBytes, maxDepth, false);
+    return copyJsonArgs(args, maxBytes, maxDepth, false);
   }
   function mcpOf(mcpHost) {
     return freeze({
@@ -523,7 +524,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       copying = true;
       reentered = false;
       try {
-        const text = copyArgs(payload, maxBytes, maxDepth, true);
+        const text = copyJsonArgs(payload, maxBytes, maxDepth, true);
         return reentered ? undefined : text;
       } finally {
         copying = false;
