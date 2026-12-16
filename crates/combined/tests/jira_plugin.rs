@@ -2256,7 +2256,7 @@ async fn the_converter_fixtures_pass() {
     let fixture = Fixture::new();
     let cases: Value = serde_json::from_str(ADF_CASES).unwrap();
     let cases = cases["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 83);
+    assert_eq!(cases.len(), 84);
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let body = body_of(&fixture, case["adf"].clone()).await;

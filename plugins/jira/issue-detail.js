@@ -353,7 +353,7 @@ function paramOf(params, name, pattern, max, required) {
 
 // `value` with each lone surrogate replaced by U+FFFD, in one pass over its UTF-16 units.
 function wellFormed(value) {
-  let out = null;
+  const parts = [];
   let from = 0;
   const n = value.length;
   for (let i = 0; i < n; i += 1) {
@@ -366,10 +366,12 @@ function wellFormed(value) {
         continue;
       }
     }
-    out = (out ?? "") + value.slice(from, i) + "�";
+    parts.push(value.slice(from, i), "�");
     from = i + 1;
   }
-  return out === null ? value : out + value.slice(from);
+  if (parts.length === 0) return value;
+  parts.push(value.slice(from));
+  return parts.join("");
 }
 
 // Every string read from acli or gh goes through here, so no lone surrogate is ever counted or
@@ -794,6 +796,7 @@ function codeOf(node, depth, walk) {
   let code = "";
   for (const child of Array.isArray(node.content) ? node.content : []) {
     if (!visit(walk)) break;
+    if (!inDepth(depth + 1, walk)) continue;
     if (typeOf(child) === "text") code += str(child.text);
   }
   code = code.replace(/\r\n?/g, "\n");

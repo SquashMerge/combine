@@ -240,8 +240,7 @@ impl CliEntry {
     /// The definition as compact JSON with fixed key order: `args`, `env`, `label`, `mode`,
     /// `not_found`, `output`, `program`, `slots`, `timeout_ms`, `ttl_ms`. `args`, `env` and `slots`
     /// are always written; `mode`, `not_found`, `output`, `timeout_ms` and `ttl_ms` only when the
-    /// file sets them. The
-    /// hash is taken over these bytes.
+    /// file sets them. The hash is taken over these bytes.
     pub fn canonical_json(&self) -> String {
         let words = self
             .args
