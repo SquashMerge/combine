@@ -636,7 +636,12 @@ fn a_closing_mcp_connection_keeps_its_slot_until_its_socket_closes() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // Draining the old socket lets the writer finish and close it, which frees the slot.
+    // Draining the old socket lets the writer finish and close it, which frees the slot. The
+    // drain's reads stay tight (as on main): a socket left open well past the drain would
+    // otherwise pass on the long read timeout before the slot check even starts.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     while let Ok(Some(_)) = combine_protocol::read_message::<DaemonMessage, _>(&mut reader) {}
     assert!(
         // Under the daemon's 10 s write timeout, which would also free the slot.
