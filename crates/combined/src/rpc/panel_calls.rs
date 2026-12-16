@@ -1,19 +1,21 @@
 //! The panel API's seam: calls queued to the server loop, answered from it.
 
+use std::sync::Arc;
+
 use combine_protocol::{DroppedNotice, TermId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
     ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal,
-    EventStreamSpec, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus, SelectedStatusRefusal,
-    SelectionContext, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed,
-    TopicList,
+    EventStreamSpec, Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate,
+    PanelView, PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus,
+    SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal, StatusSelector,
+    SubscribeRefusal, Subscribed, TopicList,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
 use crate::mcp_server::CancelKey;
-use crate::model::{EventCursor, SpaceId};
+use crate::model::{EventCursor, KindRef, SpaceId};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
 /// and sends the answer after the call's file work has run.
@@ -134,6 +136,18 @@ pub enum PanelCall {
     PluginPanels {
         space: SpaceId,
         reply: oneshot::Sender<Result<Vec<PluginPanelStatus>, PanelApiError>>,
+    },
+    /// Answers with the kinds the space can fill; SpaceLoading until its first reads.
+    ListKinds {
+        space: SpaceId,
+        reply: oneshot::Sender<Result<Vec<ListedKind>, PanelApiError>>,
+    },
+    /// Answers with the kind a reference names in the space. The outer error is the call
+    /// failing, the inner one why the reference doesn't resolve.
+    SpaceKind {
+        space: SpaceId,
+        reference: KindRef,
+        reply: oneshot::Sender<Result<Result<Arc<Kind>, String>, PanelApiError>>,
     },
     /// Asks the scheduler to run a plugin panel's loader now. The outer error is the call
     /// failing, the inner one the scheduler or the store refusing the request.
@@ -391,6 +405,28 @@ impl PanelHandle {
     pub fn plugin_panels(&self, space: &SpaceId) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
         self.call(|reply| PanelCall::PluginPanels {
             space: space.clone(),
+            reply,
+        })
+    }
+
+    /// The kinds the space can fill.
+    pub fn list_kinds(&self, space: &SpaceId) -> Result<Vec<ListedKind>, PanelApiError> {
+        self.call(|reply| PanelCall::ListKinds {
+            space: space.clone(),
+            reply,
+        })
+    }
+
+    /// `reference` as a panel type naming it would fill it in the space. The outer error is the
+    /// call failing, the inner one why the reference doesn't resolve.
+    pub fn space_kind(
+        &self,
+        space: &SpaceId,
+        reference: &KindRef,
+    ) -> Result<Result<Arc<Kind>, String>, PanelApiError> {
+        self.call(|reply| PanelCall::SpaceKind {
+            space: space.clone(),
+            reference: reference.clone(),
             reply,
         })
     }

@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use combined::core::{
-    check_plugin, check_plugin_kinds, input_hash, kind_descriptor, resolve, resolve_panel_kinds,
-    resolve_params, Descriptor, ExecutionManifest, KindIndex, KindRegistry, LockInput,
-    ManifestRead, PanelKinds, ProblemCode, SettingsInput,
+    check_plugin, check_plugin_kinds, input_hash, kind_descriptor, list_kinds, resolve,
+    resolve_panel_kinds, resolve_params, space_kind, Descriptor, ExecutionManifest, KindIndex,
+    KindRegistry, ListedAvailability, ListedKind, LockInput, ManifestRead, PanelKinds, ProblemCode,
+    SettingsInput,
 };
 use combined::model::{
-    parse_plugin_manifest, ApprovedPlugin, KindId, ParamSchema, PluginInstall, PluginRef, Release,
-    Scope,
+    parse_plugin_manifest, ApprovedPlugin, KindId, KindRef, ParamSchema, PluginInstall, PluginRef,
+    Release, Scope,
 };
 use combined::ports::LoadedPlugin;
 
@@ -639,4 +640,236 @@ fn an_own_record_schema_kind_gets_its_own_descriptor() {
     assert_eq!(descriptor.name(), "acme/own@1");
     assert!(descriptor.is_table());
     assert!(matches!(descriptor, combined::core::RunDescriptor::Own(_)));
+}
+
+fn references(listed: &[ListedKind]) -> Vec<String> {
+    listed
+        .iter()
+        .map(|entry| entry.reference.to_string())
+        .collect()
+}
+
+fn reference(text: &str) -> KindRef {
+    KindRef::parse(text).unwrap()
+}
+
+fn pin_to_another_release() -> combined::model::PluginLock {
+    combined::model::parse_plugin_lock(
+        serde_json::json!({"version": 1, "plugins": {"acme": {"release": "1.0.0", "hash": "f".repeat(64)}}})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap()
+}
+
+/// `acme` 1.1.0 installed in `SPACE` alone, with the one kind `list`.
+fn project_acme(hash: char, major_one: bool) -> LoadedPlugin {
+    let (release, manifest_release) = if major_one {
+        ("1.1.0", "1.1.0")
+    } else {
+        ("2.0.0", "2.0.0")
+    };
+    installed(
+        Scope::Project(SPACE.to_owned()),
+        release,
+        hash,
+        &format!(
+            r#"{{"version":1,"name":"acme","release":"{manifest_release}","kinds":["list"],
+"panels":{{"issues":{{"title":"Issues","produces":"combine/issue@1","loader":"l.js"}}}}}}"#
+        ),
+        &[("list", &TWIN.replace("Twin", "Project list"))],
+    )
+}
+
+#[test]
+fn the_index_lists_the_built_ins_and_each_plugins_kinds_in_name_order() {
+    let list = setter("selected_issue", r#"{"type":"object"}"#);
+    let index = indexed(&[acme('a', &list)]);
+    let built_ins = index.built_ins();
+    assert_eq!(built_ins.len(), 6);
+    assert!(built_ins
+        .iter()
+        .all(|kind| kind.id().plugin() == "combine" && kind.major() == 1));
+    let names: Vec<String> = index
+        .plugin_kinds(&"a".repeat(64))
+        .map(|kind| kind.id().kind().to_owned())
+        .collect();
+    assert_eq!(names, ["detail", "list", "prs"]);
+    assert_eq!(index.plugin_kinds(&"c".repeat(64)).count(), 0);
+}
+
+#[test]
+fn list_kinds_lists_the_built_ins_first_then_plugin_kinds_by_reference() {
+    let list = setter("selected_issue", r#"{"type":"object"}"#);
+    let plugins = [acme('a', &list), jira(FILLS_ACME, &[("seed", LIST)])];
+    let index = indexed(&plugins);
+    let listed = list_kinds(SPACE, &plugins, &LockInput::Missing, &index);
+    let names = references(&listed);
+    assert_eq!(listed.len(), 10);
+    let (built_ins, plugin_kinds) = names.split_at(6);
+    assert!(built_ins.iter().all(|name| name.starts_with("combine@1/")));
+    let mut sorted = built_ins.to_vec();
+    sorted.sort();
+    assert_eq!(built_ins, sorted);
+    assert_eq!(
+        plugin_kinds,
+        ["acme@1/detail", "acme@1/list", "acme@1/prs", "jira@2/seed"]
+    );
+    assert!(listed[..6].iter().all(|entry| entry.availability.is_none()));
+    assert!(listed[6..]
+        .iter()
+        .all(|entry| entry.availability == Some(ListedAvailability::Available)));
+    assert_eq!(listed[7].kind.id().to_string(), "acme/list");
+}
+
+#[test]
+fn a_project_install_hides_the_host_install_at_the_same_major() {
+    let list = setter("selected_issue", r#"{"type":"object"}"#);
+    let (host, project) = (acme('a', &list), project_acme('d', true));
+    let plugins = [host, project];
+    let index = indexed(&plugins);
+    let here = list_kinds(SPACE, &plugins, &LockInput::Missing, &index);
+    assert_eq!(&references(&here)[6..], ["acme@1/list"]);
+    assert_eq!(here[6].kind.title(), "Project list");
+    let chosen = space_kind(
+        &reference("acme@1/list"),
+        SPACE,
+        &plugins,
+        &LockInput::Missing,
+        &index,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&chosen, &here[6].kind));
+    let elsewhere = list_kinds("/work/other", &plugins, &LockInput::Missing, &index);
+    assert_eq!(
+        &references(&elsewhere)[6..],
+        ["acme@1/detail", "acme@1/list", "acme@1/prs"]
+    );
+    assert_eq!(elsewhere[7].kind.title(), "Sets selected_issue");
+
+    let other_major = [acme('a', &list), project_acme('e', false)];
+    let index = indexed(&other_major);
+    let both = list_kinds(SPACE, &other_major, &LockInput::Missing, &index);
+    assert_eq!(
+        &references(&both)[6..],
+        ["acme@1/detail", "acme@1/list", "acme@1/prs", "acme@2/list"]
+    );
+}
+
+#[test]
+fn a_lockfile_mismatch_lists_its_kinds_and_space_kind_refuses_them() {
+    let list = setter("selected_issue", r#"{"type":"object"}"#);
+    let plugins = [acme('a', &list)];
+    let index = indexed(&plugins);
+    let lock = pin_to_another_release();
+    let lock = LockInput::Loaded(&lock);
+    let listed = list_kinds(SPACE, &plugins, &lock, &index);
+    assert_eq!(listed.len(), 9);
+    assert!(listed[6..]
+        .iter()
+        .all(|entry| entry.availability == Some(ListedAvailability::LockfileMismatch)));
+    let refusal =
+        space_kind(&reference("acme@1/list"), SPACE, &plugins, &lock, &index).unwrap_err();
+    assert!(refusal.contains("acme"), "{refusal}");
+    assert!(!refusal.contains("has no kind"), "{refusal}");
+    assert!(space_kind(
+        &reference("combine@1/issue-list"),
+        SPACE,
+        &plugins,
+        &lock,
+        &index
+    )
+    .is_ok());
+}
+
+#[test]
+fn an_unusable_lockfile_lists_plugin_kinds_and_space_kind_refuses_all_but_built_ins() {
+    let list = setter("selected_issue", r#"{"type":"object"}"#);
+    let plugins = [acme('a', &list)];
+    let index = indexed(&plugins);
+    let lock = LockInput::Unusable("it isn't JSON");
+    let listed = list_kinds(SPACE, &plugins, &lock, &index);
+    assert_eq!(listed.len(), 9);
+    assert!(listed[6..]
+        .iter()
+        .all(|entry| entry.availability == Some(ListedAvailability::LockfileUnusable)));
+    assert_eq!(
+        space_kind(&reference("acme@1/list"), SPACE, &plugins, &lock, &index).unwrap_err(),
+        "the plugin lockfile can't be used: it isn't JSON"
+    );
+    assert_eq!(
+        space_kind(&reference("nope@1/x"), SPACE, &plugins, &lock, &index).unwrap_err(),
+        "the plugin lockfile can't be used: it isn't JSON"
+    );
+    assert!(space_kind(
+        &reference("combine@1/issue-list"),
+        SPACE,
+        &plugins,
+        &lock,
+        &index
+    )
+    .is_ok());
+}
+
+#[test]
+fn an_unusable_install_lists_no_kinds_and_space_kind_gives_its_reason() {
+    let list = setter("selected_issue", r#"{"type":"object"}"#);
+    let mut broken = acme('a', &list);
+    broken.approved = Err("its files changed".to_owned());
+    let plugins = [broken];
+    let index = indexed(&plugins);
+    let listed = list_kinds(SPACE, &plugins, &LockInput::Missing, &index);
+    assert_eq!(listed.len(), 6);
+    assert!(listed.iter().all(|entry| entry.availability.is_none()));
+    assert_eq!(
+        space_kind(
+            &reference("acme@1/list"),
+            SPACE,
+            &plugins,
+            &LockInput::Missing,
+            &index
+        )
+        .unwrap_err(),
+        "acme 1.0.0 (for this host) can't be used: its files changed"
+    );
+}
+
+#[test]
+fn space_kind_gives_the_resolvers_reasons() {
+    let list = setter("selected_issue", r#"{"type":"object"}"#);
+    let plugins = [acme('a', &list), jira(FILLS_ACME, &[("seed", "{")])];
+    let index = indexed(&plugins);
+    let reason = |text: &str| {
+        space_kind(
+            &reference(text),
+            SPACE,
+            &plugins,
+            &LockInput::Missing,
+            &index,
+        )
+        .unwrap_err()
+    };
+    assert_eq!(reason("nope@1/x"), "the plugin nope isn't installed");
+    assert_eq!(
+        reason("acme@2/list"),
+        "this host has acme 1.0.0 for this host"
+    );
+    assert_eq!(
+        reason("combine@2/issue-list"),
+        "Combine's built-in kinds are at major 1"
+    );
+    assert_eq!(
+        reason("combine@1/nothing"),
+        "Combine has no built-in kind combine/nothing"
+    );
+    assert_eq!(
+        reason("acme@1/missing"),
+        "acme 1.0.0 (for this host) has no kind missing"
+    );
+    assert_eq!(
+        reason("jira@2/seed"),
+        "jira 2.0.0 (for this host) has no kind seed"
+    );
+    let listed = list_kinds(SPACE, &plugins, &LockInput::Missing, &index);
+    assert!(!references(&listed).contains(&"jira@2/seed".to_owned()));
 }
