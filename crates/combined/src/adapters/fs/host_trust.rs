@@ -35,17 +35,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+use serde_json::Value;
 
 use super::file_watch::{self, Armed};
 use super::safe_write;
 use crate::core::{
-    check_kind_view, check_plugin, parse_plugin_kinds, Kind, KindViewRefusal, KIND_VIEW_BUDGET,
+    check_kind_view, check_plugin, parse_plugin_kinds, Kind, KindViewRefusal, Schema, SchemaRoot,
+    KIND_VIEW_BUDGET,
 };
 use crate::model::{
-    check_loader_files, parse_plugin_manifest, parse_trust_file, plugin_hash, valid_plugin_path,
-    ApprovedPlugin, ManifestApproval, PluginInstall, PluginManifest, TrustFile, TrustFileError,
-    TrustFileErrorKind, ValueApproval, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX,
-    PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
+    check_loader_files, parse_plugin_manifest_with_events, parse_trust_file, plugin_hash,
+    valid_plugin_path, ApprovedPlugin, ManifestApproval, PluginInstall, PluginManifest, TrustFile,
+    TrustFileError, TrustFileErrorKind, ValueApproval, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX,
+    PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
 };
 use crate::ports::{
     HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError, ViewCheck,
@@ -63,6 +65,13 @@ const MANIFEST_FILE: &str = "plugin.json";
 type Log = Arc<dyn Fn(&str) + Send + Sync>;
 type Hook = Arc<dyn Fn() + Send + Sync>;
 type ViewClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+type EventSchemaCheck = fn(&Value) -> Result<(), String>;
+
+pub(crate) fn check_event_schema(schema: &Value) -> Result<(), String> {
+    Schema::from_value_limited(schema.clone(), SchemaRoot::Object)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
 
 /// What one read of trust.json found, as compared with the read before.
 #[derive(PartialEq, Eq)]
@@ -176,6 +185,7 @@ struct Inner {
     dir: PathBuf,
     log: Log,
     checker: Arc<dyn ViewCheck>,
+    event_schema_check: EventSchemaCheck,
     view_clock: ViewClock,
     work: Mutex<Work>,
     snapshot: Mutex<HostTrustSnapshot>,
@@ -220,19 +230,28 @@ impl FsHostTrust {
     }
 
     /// Reads once and starts no thread. If stopped, the initial snapshot is not published.
-    pub fn prepare(
+    pub(crate) fn prepare(
         config_dir: impl Into<PathBuf>,
         log: Log,
         checker: Arc<dyn ViewCheck>,
+        event_schema_check: EventSchemaCheck,
         stop: &Arc<AtomicBool>,
     ) -> Arc<FsHostTrust> {
-        Self::prepare_with_view_clock(config_dir, log, checker, stop, Arc::new(Instant::now))
+        Self::prepare_with_view_clock(
+            config_dir,
+            log,
+            checker,
+            event_schema_check,
+            stop,
+            Arc::new(Instant::now),
+        )
     }
 
     fn prepare_with_view_clock(
         config_dir: impl Into<PathBuf>,
         log: Log,
         checker: Arc<dyn ViewCheck>,
+        event_schema_check: EventSchemaCheck,
         stop: &Arc<AtomicBool>,
         view_clock: ViewClock,
     ) -> Arc<FsHostTrust> {
@@ -241,6 +260,7 @@ impl FsHostTrust {
                 dir: config_dir.into(),
                 log,
                 checker,
+                event_schema_check,
                 view_clock,
                 work: Mutex::new(Work::default()),
                 snapshot: Mutex::new(HostTrustSnapshot::missing()),
@@ -258,7 +278,13 @@ impl FsHostTrust {
         log: Log,
         checker: Arc<dyn ViewCheck>,
     ) -> Arc<FsHostTrust> {
-        Self::prepare(config_dir, log, checker, &Arc::default())
+        Self::prepare(
+            config_dir,
+            log,
+            checker,
+            check_event_schema,
+            &Arc::default(),
+        )
     }
 
     /// Reads a real store with a test clock for the cooperative ViewCheck budget only.
@@ -269,7 +295,14 @@ impl FsHostTrust {
         checker: Arc<dyn ViewCheck>,
         view_clock: ViewClock,
     ) -> Arc<FsHostTrust> {
-        Self::prepare_with_view_clock(config_dir, log, checker, &Arc::default(), view_clock)
+        Self::prepare_with_view_clock(
+            config_dir,
+            log,
+            checker,
+            check_event_schema,
+            &Arc::default(),
+            view_clock,
+        )
     }
 
     /// Reads trust.json again, then checks each loaded plugin's files against their
@@ -472,6 +505,7 @@ impl Inner {
         let start = start.map_or(0, |at| at + 1);
         let mut verdicts = vec![Err(Refusal::View(KindViewRefusal::ScanBudget)); installs.len()];
         let mut remaining = KIND_VIEW_BUDGET;
+        let load = |folder: &Path, install| load_plugin(folder, install, self.event_schema_check);
         for at in (start..installs.len()).chain(0..start) {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -487,7 +521,7 @@ impl Inner {
                     work.cache.push(cached.clone());
                     cached.verdict.clone()
                 }
-                (Ok(()), _) => load_plugin(&folder, install).and_then(|(fingerprint, files)| {
+                (Ok(()), _) => load(&folder, install).and_then(|(fingerprint, files)| {
                     let checked = if files.definitions.is_empty() {
                         Ok(())
                     } else if remaining.is_zero() || stop.load(Ordering::Relaxed) {
@@ -700,6 +734,7 @@ impl VerifiedFiles {
 fn load_plugin(
     folder: &Path,
     install: &PluginInstall,
+    check_event_schema: EventSchemaCheck,
 ) -> Result<(Fingerprint, VerifiedFiles), Refusal> {
     let listed = walk(folder)?;
     let mut fingerprint = Vec::with_capacity(listed.len());
@@ -748,7 +783,8 @@ fn load_plugin(
         kind: error.kind.as_str(),
         detail: error.detail,
     };
-    let manifest = parse_plugin_manifest(manifest_bytes).map_err(manifest_error)?;
+    let manifest = parse_plugin_manifest_with_events(manifest_bytes, check_event_schema)
+        .map_err(manifest_error)?;
     check_plugin(&manifest).map_err(manifest_error)?;
     check_loader_files(&manifest, &refs).map_err(manifest_error)?;
     let definitions = parse_plugin_kinds(&manifest, &refs).map_err(manifest_error)?;

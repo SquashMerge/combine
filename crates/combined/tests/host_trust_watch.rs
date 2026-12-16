@@ -144,6 +144,59 @@ fn an_install_loads_its_approved_copy() {
 }
 
 #[test]
+fn last_good_trust_keeps_only_hash_verified_event_declarations() {
+    let dir = ShortTempDir::new();
+    let mut files = files("jira", "1.2.0");
+    let mut plugin: serde_json::Value = serde_json::from_str(&files[0].1).unwrap();
+    let schema = json!({"type":"object","required":["key"],"properties":{"key":{"type":"string"}}});
+    plugin["events"] = json!({
+        "changed": {"description":"Changed","schema":schema,"emitters":["loader"]},
+    });
+    files[0].1 = plugin.to_string();
+    let hash = store(dir.path(), &files);
+    let file = TrustFile::empty()
+        .with_install(install("jira", "1.2.0", &hash))
+        .unwrap();
+    write_trust(dir.path(), &file);
+    let (trust, _) = open(dir.path());
+    let accepted = trust.current();
+    assert_eq!(
+        accepted.plugins[0]
+            .approved
+            .as_ref()
+            .unwrap()
+            .manifest
+            .events["plugin/jira/changed"]
+            .schema,
+        schema
+    );
+
+    fs::write(dir.path().join("trust.json"), b"{ broken").unwrap();
+    trust.reread();
+    let invalid = trust.current();
+    assert!(matches!(invalid.state, TrustState::Invalid(_)));
+    assert_eq!(invalid.file, accepted.file);
+    assert_eq!(invalid.plugins, accepted.plugins);
+
+    plugin["events"]["changed"]["schema"] = json!({"type":"array"});
+    files[0].1 = plugin.to_string();
+    let new_hash = store(dir.path(), &files);
+    write_trust(
+        dir.path(),
+        &file
+            .with_install(install("jira", "1.2.0", &new_hash))
+            .unwrap(),
+    );
+    trust.reread();
+    assert_eq!(trust.current().state, TrustState::Loaded);
+    assert_eq!(trust.current().plugins[0].install.hash, new_hash);
+    assert_eq!(
+        reason(&trust),
+        "its plugin.json can't be used (events): events.changed.schema: must have type object at its root"
+    );
+}
+
+#[test]
 fn files_changed_after_install_make_the_plugin_unavailable() {
     let dir = ShortTempDir::new();
     let (hash, _) = installed(dir.path(), "jira", "1.2.0");
