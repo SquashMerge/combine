@@ -174,8 +174,10 @@ fn exercise_registry(
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 13, "live registry: {names:?}");
+    assert_eq!(tools.len(), 15, "live registry: {names:?}");
     approvals.unchanged("tools/list");
+    wire.wait_kinds_loaded();
+    approvals.unchanged("list_kinds poll");
 
     let mut covered = BTreeSet::new();
     let mut call = |name: &'static str, args| {
@@ -290,6 +292,27 @@ fn exercise_registry(
         json!({"panel": "events", "revision": events["revision"], "generation": generation})
     );
     events_generation(rig, |current| current == generation);
+
+    let kinds = call("list_kinds", json!({}));
+    assert_eq!(kinds["space"], rig.space.0);
+    assert_eq!(kinds["truncated"], false);
+    let listed = kinds["kinds"].as_array().unwrap();
+    for entry in &listed[..6] {
+        assert_eq!(entry["availability"], "built_in", "{entry}");
+        assert_eq!(entry["plugin"], "combine", "{entry}");
+    }
+    let issue_list = listed
+        .iter()
+        .find(|entry| entry["kind"] == "combine@1/issue-list")
+        .expect("combine@1/issue-list is listed");
+    let kind = call("get_kind", json!({"kind": "combine@1/issue-list"}));
+    assert_eq!(kind["kind"], "combine@1/issue-list");
+    assert_eq!(kind["plugin"], "combine");
+    assert_eq!(kind["major"], 1);
+    assert_eq!(kind["record_type"], "combine/issue@1");
+    assert_eq!(kind["selection"]["sets"], "selected_issue");
+    assert!(kind["definition"].is_object());
+    assert_eq!(kind["kind_hash"], issue_list["kind_hash"]);
 
     assert_eq!(covered, names);
     assert_no_approval_routes(wire, approvals);

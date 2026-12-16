@@ -20,10 +20,10 @@ use super::event_triggers::{
     check_payload, compile_triggers, payload_passes, trigger_listeners, CompiledTrigger, EventGate,
     GateDecision, TableEntry, TriggerCursor, TriggerEvent, TriggerListeners, TriggerRejection,
 };
-use super::kinds::{find_kind, resolve_panel_kinds, Kind, KindIndex};
+use super::kinds::{find_kind, resolve_panel_kinds, space_kind, Kind, KindIndex};
 use super::panel_store::{PanelApiError, PluginPanelEntry, SelectionIncarnation};
 use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
-use super::plugin_listing::{list_plugins, SettingsView, SpaceListing};
+use super::plugin_listing::{list_kinds, list_plugins, ListedKind, SettingsView, SpaceListing};
 use super::plugins::{
     events_descriptor, events_facts, events_param_schema, events_params_digest,
     is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability, LockInput,
@@ -46,7 +46,7 @@ use super::trust::{
 use crate::model::EventTrigger;
 pub use crate::model::SelectionContext;
 use crate::model::{
-    parse_plugin_lock, parse_space_settings, ContentHash, EventAncestor, EventCursor,
+    parse_plugin_lock, parse_space_settings, ContentHash, EventAncestor, EventCursor, KindRef,
     ManifestApproval, Millis, Origin, PluginLock, PluginPanelFile, Provenance,
     RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, SpaceFile, SpaceId,
     SpaceSettings,
@@ -5878,6 +5878,40 @@ impl Scheduler {
             plugins: list_plugins(&space.0, &self.trust.plugins, &lock, &self.kinds),
             settings,
         }
+    }
+
+    /// The kinds a panel type in `space` can fill (`list_kinds`), or `None` until the host's
+    /// trust snapshot is accepted and the space's plugin lockfile has had its first read.
+    pub fn kind_listing(&self, space: &SpaceId) -> Option<Vec<ListedKind>> {
+        let lock = self.kinds_lock(space)?;
+        Some(list_kinds(
+            &space.0,
+            &self.trust.plugins,
+            &lock,
+            &self.kinds,
+        ))
+    }
+
+    /// `reference` as a panel type of another plugin naming it would fill it in `space`
+    /// (`get_kind`); `None` as for `kind_listing`.
+    pub fn space_kind(
+        &self,
+        space: &SpaceId,
+        reference: &KindRef,
+    ) -> Option<Result<Arc<Kind>, String>> {
+        let lock = self.kinds_lock(space)?;
+        Some(space_kind(
+            reference,
+            &space.0,
+            &self.trust.plugins,
+            &lock,
+            &self.kinds,
+        ))
+    }
+
+    fn kinds_lock(&self, space: &SpaceId) -> Option<LockInput<'_>> {
+        let sp = self.spaces.get(space)?;
+        (self.trust_accepted && !sp.lock.unread()).then(|| lock_input(&sp.lock))
     }
 
     /// The spaces whose plugin listing may have changed since the last call.

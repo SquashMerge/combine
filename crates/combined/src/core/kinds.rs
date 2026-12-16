@@ -1,6 +1,6 @@
 //! Panel kinds: the kind file's metamodel checks and hashes, the built-in `combine/` kinds
-//! compiled into the daemon, and the registry that resolves a `KindId` (SPEC.md, Panel kinds).
-//! Pure: no I/O; the built-in kinds are files compiled in.
+//! compiled into the daemon, the registry that resolves a `KindId`, and the lookup that lists
+//! and resolves them for a space (SPEC.md, Panel kinds). Pure: no I/O; the built-in kinds are files compiled in.
 
 mod built_in;
 mod definition;
@@ -15,8 +15,8 @@ pub use definition::{
 pub use installed::{check_plugin_kinds, KindIndex};
 pub(crate) use installed::{parse_plugin_kinds, shipped_kinds};
 pub use registry::{KindNotFound, KindRegistry, RegisterRefusal};
-pub use resolve::resolve_panel_kinds;
 pub(crate) use resolve::{find_kind, resolve_selection_kinds, SelectionKinds};
+pub use resolve::{resolve_panel_kinds, space_kind};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
