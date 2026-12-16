@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use combine_protocol::TermId;
 use combined::model::{AgentState, AgentStatus, Scope, SpaceId};
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeConfig, FixedHostTrust, HeldLoaderEngine};
+use combined::testing::{FakeConfig, FixedHostTrust, HeldLoaderEngine, ANSWER_WAIT};
 use mcp_era::Era;
 use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, ToolResult};
 use panel_support::{PanelRig, PanelServerConfig, START_WALL_MS};
@@ -34,7 +34,6 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
   {"topic":"issue.*"},{"topic":"pull_request.refreshed"}]}},
  "plain":{"title":"Plain","produces":"combine/log@1","loader":"l.js"}}}"#;
 const LOADER: &str = "export default function load(ctx) { return []; }";
-const WAIT: Duration = Duration::from_secs(5);
 const APP: &str = "combinetest";
 const MARKER: &str = "zq7-marker-4471";
 
@@ -97,7 +96,7 @@ impl World {
     }
 
     fn status(&mut self, id: &str, until: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let status = self.wire.tool("panel_status", json!({"panel": id}));
             if !status.is_error && until(&status.body) {

@@ -16,14 +16,13 @@ use combine_protocol::{
 };
 use combined::core::{parse_layout, LayoutTiming, LAYOUT_FILE};
 use combined::model::{SpaceId, SplitNode};
-use combined::testing::MemoryFileStore;
+use combined::testing::{MemoryFileStore, ANSWER_WAIT};
 use daemon_support::{
     layout_server, refuse_default_herdr_core, seed_project_terminal, wait_until, LayoutServer,
     ShortTempDir, WireClient,
 };
 use panel_support::{markdown, named, settled_read_count, Race, RacingStore};
 
-const WAIT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(400);
 
 /// The next message, skipping the `panels` frames a client that watches a space is sent. Use it
@@ -97,7 +96,7 @@ impl Env {
             panel: None,
         }];
         assert_eq!(env.mutate(&mut client, 2, 0, split).layout_revision, 1);
-        assert!(wait_until(WAIT, || env.writes() == 1));
+        assert!(wait_until(ANSWER_WAIT, || env.writes() == 1));
         settled_read_count(&env.memory, &env.space, LAYOUT_FILE, 1);
         (env, client)
     }
@@ -178,11 +177,11 @@ fn an_outside_edit_before_the_comparing_read_is_not_overwritten() {
     env.mutate(&mut client, 3, 1, set_ratio(0.7));
 
     assert!(
-        wait_until(WAIT, || !env.racing.armed()),
+        wait_until(ANSWER_WAIT, || !env.racing.armed()),
         "the write never compared the file"
     );
     let push = loop {
-        match client.recv_within(WAIT) {
+        match client.recv_within(ANSWER_WAIT) {
             Some(DaemonMessage::Layout(push)) if push.request.is_none() => {
                 if ratio_of(&push.layout.root) == 0.3 {
                     break push;
@@ -212,7 +211,10 @@ fn the_window_after_the_comparing_read_overwrites() {
     );
     env.mutate(&mut client, 3, 1, set_ratio(0.7));
 
-    assert!(wait_until(WAIT, || env.writes() == 2), "no second write");
+    assert!(
+        wait_until(ANSWER_WAIT, || env.writes() == 2),
+        "no second write"
+    );
     assert!(!env.racing.armed());
     assert_eq!(env.stored_ratio(), 0.7);
     assert_ne!(
@@ -271,12 +273,12 @@ fn a_placement_write_finds_an_outside_edit_and_does_not_overwrite_it() {
         .unwrap();
 
     assert!(
-        wait_until(WAIT, || !racing.armed()),
+        wait_until(ANSWER_WAIT, || !racing.armed()),
         "the placement write never compared the file"
     );
     // The outside edit is kept, and the placement is applied to it and written once.
     assert!(
-        wait_until(WAIT, || memory.write_count(&space, LAYOUT_FILE) == 1),
+        wait_until(ANSWER_WAIT, || memory.write_count(&space, LAYOUT_FILE) == 1),
         "the placement was never written over the outside edit's layout"
     );
     std::thread::sleep(QUIET);

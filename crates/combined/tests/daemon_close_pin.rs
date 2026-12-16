@@ -27,7 +27,7 @@ use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{
     markdown, mermaid, named, scratch, settled_read_count, watch_panels, PanelRig,
-    PanelServerConfig, StoreOp, WAIT,
+    PanelServerConfig, StoreOp, ANSWER_WAIT,
 };
 use serde_json::{json, Value};
 
@@ -54,7 +54,7 @@ fn config() -> PanelServerConfig {
 fn ready(rig: PanelRig) -> PanelRig {
     rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
     rig
@@ -147,7 +147,8 @@ fn stored_names(rig: &PanelRig) -> Option<Vec<String>> {
 fn wait_stored(rig: &PanelRig, expected: &[&str]) {
     let expected: Vec<String> = expected.iter().map(|id| id.to_string()).collect();
     assert!(
-        wait_until(WAIT, || stored_names(rig).as_ref() == Some(&expected)),
+        wait_until(ANSWER_WAIT, || stored_names(rig).as_ref()
+            == Some(&expected)),
         "the stored layout never named {expected:?}; it names {:?}",
         stored_names(rig)
     );
@@ -369,7 +370,7 @@ fn one_close_makes_one_layout_push_and_settle_returns() {
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
         request: RequestId(3),
     }));
-    let answered = wait_until(Duration::from_secs(1), || {
+    let answered = wait_until(ANSWER_WAIT, || {
         matches!(
             client.recv_within(Duration::from_millis(50)),
             Some(DaemonMessage::Terminals(_))
@@ -530,7 +531,7 @@ fn close_during_validation_then_recreate_runs_one_check_per_id() {
     let hold = rig.check.hold(held);
     let first = wire.send_call("show_diagram", json!({"id": "d", "source": held}));
     assert!(
-        wait_until(WAIT, || rig.check.in_flight() == 1),
+        wait_until(ANSWER_WAIT, || rig.check.in_flight() == 1),
         "the first check never started"
     );
     let (mut client, _) = watcher(&rig);
@@ -621,7 +622,7 @@ fn pin_into_a_taken_folder_is_refused_and_stays_scratch() {
     rig.store
         .write_outside(&rig.space, &content_path("x"), b"theirs".to_vec());
     assert!(
-        wait_until(WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             rig.panels
                 .list(&rig.space)
                 .is_ok_and(|list| list.skipped.iter().any(|skip| skip.panel == "x"))
@@ -1182,7 +1183,7 @@ fn scratch_and_mcp_removed_panels_are_never_listed_as_closed() {
     until_answered(&client, 2);
     let removed = wire.tool("remove_panel", json!({"panel": "p"}));
     assert!(!removed.is_error, "{removed:?}");
-    assert!(wait_until(WAIT, || rig
+    assert!(wait_until(ANSWER_WAIT, || rig
         .bytes("panels/p/panel.json")
         .is_none()));
 
@@ -1286,7 +1287,7 @@ fn an_old_close_never_deletes_a_scratch_panel_that_replaced_a_removed_persistent
     let old = revision(&rig, "x");
     let removed = wire.tool("remove_panel", json!({"panel": "x"}));
     assert!(!removed.is_error, "{removed:?}");
-    assert!(wait_until(WAIT, || rig
+    assert!(wait_until(ANSWER_WAIT, || rig
         .bytes("panels/x/panel.json")
         .is_none()));
     rig.create(named("x", scratch(markdown("new")))).unwrap();
@@ -1320,10 +1321,10 @@ fn an_old_close_is_refused_after_the_same_id_is_made_again() {
         let removed = wire.tool("remove_panel", json!({"panel": id}));
         assert!(!removed.is_error, "{removed:?}");
     }
-    assert!(wait_until(WAIT, || rig
+    assert!(wait_until(ANSWER_WAIT, || rig
         .bytes("panels/x/panel.json")
         .is_none()));
-    assert!(wait_until(WAIT, || rig.scratch.dirs().is_empty()));
+    assert!(wait_until(ANSWER_WAIT, || rig.scratch.dirs().is_empty()));
     rig.create(named("x", markdown("new"))).unwrap();
     rig.create(named("y", scratch(markdown("new")))).unwrap();
     rig.wait_state("x", PanelState::Validated);

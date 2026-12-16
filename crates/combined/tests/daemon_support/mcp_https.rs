@@ -7,6 +7,8 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use combined::testing::ANSWER_WAIT;
+
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,7 +21,9 @@ use tokio_rustls::TlsAcceptor;
 pub const CA_PEM: &[u8] = include_bytes!("mcp_tls/ca.pem");
 pub const LEAF_PEM: &[u8] = include_bytes!("mcp_tls/leaf.pem");
 pub const LEAF_KEY: &[u8] = include_bytes!("mcp_tls/leaf-key.pem");
-const WAIT: Duration = Duration::from_secs(8);
+/// The longest a held reply waits for its release before it is sent anyway: a fallback so the
+/// fixture never holds a connection forever, not a wait for something a test expects.
+const HOLD: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
 pub struct Request {
@@ -154,7 +158,7 @@ impl HttpsServer {
     }
 
     pub async fn wait_for(&self, predicate: impl Fn(&[Request]) -> bool) {
-        tokio::time::timeout(WAIT, async {
+        tokio::time::timeout(ANSWER_WAIT, async {
             loop {
                 let changed = self.changed.notified();
                 if predicate(&self.requests.lock().unwrap()) {
@@ -247,7 +251,7 @@ where
     socket.write_all(&response).await?;
     socket.flush().await?;
     if let Some(release) = &mut reply.hold {
-        let _ = tokio::time::timeout(WAIT, release.wait_for(|released| *released)).await;
+        let _ = tokio::time::timeout(HOLD, release.wait_for(|released| *released)).await;
     }
     if reply.chunked {
         for chunk in reply.body.chunks(8192) {

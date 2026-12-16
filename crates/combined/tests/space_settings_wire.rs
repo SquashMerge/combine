@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use combine_protocol::{ClientMessage, ErrorCode, SaveSetting, SettingsState, SpacePlugins};
 use combined::model::{encode_space_settings, parse_space_settings, Scope};
-use panel_support::{watch_panels, PanelServerConfig, WAIT};
+use panel_support::{watch_panels, PanelServerConfig, ANSWER_WAIT};
 use picker_support::{scalar, settings_text, Outside, Picker, JIRA, LOADER, QUIET, SETTINGS};
 use serde_json::json;
 
@@ -29,7 +29,7 @@ fn ready() -> Picker {
 }
 
 fn listing_until(picker: &Picker, until: impl Fn(&SpacePlugins) -> bool) -> SpacePlugins {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let listing = picker

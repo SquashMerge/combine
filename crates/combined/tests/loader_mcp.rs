@@ -30,7 +30,7 @@ use combined::testing::{
 };
 use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
-use panel_support::{rewatch_panels, watch_panels, PanelRig, PanelServerConfig, WAIT};
+use panel_support::{rewatch_panels, watch_panels, PanelRig, PanelServerConfig, ANSWER_WAIT};
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
 
@@ -272,7 +272,7 @@ impl Rig {
                 title: None,
                 tile: None,
             }));
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             match self
                 .client
@@ -291,7 +291,9 @@ impl Rig {
     }
 
     fn run(&self) -> LoaderRun {
-        self.done.recv_timeout(WAIT).expect("a scheduled run")
+        self.done
+            .recv_timeout(ANSWER_WAIT)
+            .expect("a scheduled run")
     }
 
     fn recorded_approval(&self, panel: &str, hash: &str) -> bool {
@@ -306,7 +308,7 @@ impl Rig {
         self.trust.on_change(Box::new(move || {
             let _ = wake.try_send(());
         }));
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         while !self.recorded_approval(panel, hash) {
             let now = Instant::now();
             assert!(
@@ -324,7 +326,7 @@ impl Rig {
     }
 
     fn wait_status(&mut self, id: &str, ready: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let status = self.status(id);
             if ready(&status) {
@@ -354,7 +356,7 @@ fn wait_for_plugin_listing(
     scope: PluginScope,
     mut next: impl FnMut(Duration) -> Option<SpacePlugins>,
 ) -> Option<SpacePlugins> {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         let listing = next(left)?;
         if listing.space == space
@@ -754,7 +756,7 @@ fn shared_and_cached_mcp_calls_keep_the_original_fetch_time() {
     rig.place_variant(1);
     let mut waits = rig.waits.clone();
     rig.runtime.block_on(async {
-        tokio::time::timeout(WAIT, waits.wait_for(|&n| n >= 2))
+        tokio::time::timeout(ANSWER_WAIT, waits.wait_for(|&n| n >= 2))
             .await
             .unwrap()
             .unwrap();

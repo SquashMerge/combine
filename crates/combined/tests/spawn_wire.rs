@@ -10,8 +10,6 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 
-use std::time::Duration;
-
 use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorCode, ListTemplates, RequestId, SpawnSource, WatchTerminals,
 };
@@ -20,13 +18,10 @@ use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{PANELS_DIR, PANEL_MAX_BYTES};
 use combined::model::{SpawnSpec, TermGroup, GROUP_KEY_MAX_BYTES};
 use combined::ports::TerminalBackend;
-use combined::testing::{FakeCall, FakeControl};
+use combined::testing::{FakeCall, FakeControl, ANSWER_WAIT};
 use daemon_support::{make_fifo, release_fifo, work_dir, WireClient};
 use serde_json::json;
 use spawn_support::*;
-
-/// Long enough for any reply from a daemon that isn't blocked.
-const PROMPTLY: Duration = Duration::from_secs(3);
 
 fn spawn_calls(control: &FakeControl) -> usize {
     control
@@ -593,11 +588,11 @@ fn fifo_panel_file_is_skipped_without_blocking_the_daemon() {
         request: RequestId(1),
         space: rig.name(),
     }));
-    let listed = lister.recv_within(PROMPTLY);
+    let listed = lister.recv_within(ANSWER_WAIT);
     other.send(&ClientMessage::WatchTerminals(WatchTerminals {
         request: RequestId(2),
     }));
-    let watched = other.recv_within(PROMPTLY);
+    let watched = other.recv_within(ANSWER_WAIT);
     // Frees a daemon stuck on the FIFO, so a regression fails below instead of hanging.
     release_fifo(&fifo, &terminal_panel_json(&["echo", "late"], None));
 
@@ -625,7 +620,7 @@ fn fifo_panel_file_is_skipped_without_blocking_the_daemon() {
     // A spawn naming it is refused the same way, and starts nothing.
     let before = spawn_attempts(&rig.control);
     rig.spawn_template(&mut lister, 3, "agent", NO_HASH);
-    let error = lister.recv_within(PROMPTLY);
+    let error = lister.recv_within(ANSWER_WAIT);
     release_fifo(&fifo, b"");
     let Some(DaemonMessage::Error(error)) = error else {
         panic!("no reply to a spawn of the FIFO panel: {error:?}");

@@ -38,7 +38,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Builder, Runtime};
 
-use crate::panel_support::{rewatch_panels, watch_panels, PanelRig, PanelServerConfig, WAIT};
+use crate::panel_support::{
+    rewatch_panels, watch_panels, PanelRig, PanelServerConfig, ANSWER_WAIT,
+};
 
 pub const LIST_PANEL: &str = "linear@1/issue-list";
 pub const DETAIL_PANEL: &str = "linear@1/issue-detail";
@@ -441,12 +443,12 @@ impl Rig {
 
     pub fn run_with_selection(&self) -> (Option<SelectionContext>, LoaderRun) {
         self.done
-            .recv_timeout(WAIT)
+            .recv_timeout(ANSWER_WAIT)
             .expect("a scheduled loader run")
     }
 
     pub fn summary(&mut self, id: &str, ready: impl Fn(&PanelSummary) -> bool) -> PanelSummary {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let request = self.next_request();
             let panels = rewatch_panels(&mut self.client, &self.panel.space, request.0).1;
@@ -486,7 +488,7 @@ impl Rig {
     }
 
     pub fn last_run(&self, panel: &str, generation: Option<u64>) -> LastRun {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let status = self
                 .panel
@@ -552,7 +554,7 @@ impl Rig {
     }
 
     pub fn answer(&self, request: RequestId) -> DaemonMessage {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let message = self
                 .client

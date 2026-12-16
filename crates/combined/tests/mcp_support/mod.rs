@@ -15,7 +15,7 @@ use combine_protocol::{
 use combined::rpc::ServeOptions;
 use serde_json::{json, Value};
 
-use crate::daemon_support::WireClient;
+use crate::daemon_support::{WireClient, ANSWER_WAIT};
 use crate::mcp_era::{assert_era, modern_meta, Era};
 use crate::panel_support::PanelServer;
 
@@ -65,9 +65,6 @@ impl ToolResult {
     }
 }
 
-/// How long a test waits for a frame it expects.
-pub const STREAM_WAIT: Duration = Duration::from_secs(5);
-
 /// A connection whose MCP channel is open.
 pub struct McpWire {
     client: WireClient,
@@ -82,7 +79,7 @@ impl McpWire {
     /// caller's space: a terminal that just started is listed a moment later. The requests the
     /// wire builds speak `era`: a modern one carries the protocol `_meta` in its params.
     pub fn open(server: &PanelServer, caller: McpCaller, era: Era) -> McpWire {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + ANSWER_WAIT;
         let (client, _) = WireClient::open(&server.socket);
         let mut wire = McpWire {
             client,
@@ -191,7 +188,7 @@ impl McpWire {
     /// reply, and every other frame read on the way.
     pub fn call_with_id(&mut self, id: Value, method: &str, params: Value) -> (Value, Vec<Value>) {
         self.send_with_id(id.clone(), method, params);
-        let mut frames = self.read_until(STREAM_WAIT, |frame| frame["id"] == id);
+        let mut frames = self.read_until(ANSWER_WAIT, |frame| frame["id"] == id);
         let reply = frames.pop().unwrap();
         (reply, frames)
     }
@@ -349,7 +346,7 @@ impl McpWire {
     /// Waits until the caller's space has read its panels: before that, `list_panels` answers
     /// `space_loading`.
     pub fn wait_loaded(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let listed = self.tool("list_panels", json!({}));
             if !listed.is_error {
@@ -366,7 +363,7 @@ impl McpWire {
     /// Waits until the caller's space has read its plugin lockfile: before that, `list_kinds`
     /// answers `space_loading`.
     pub fn wait_kinds_loaded(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let listed = self.tool("list_kinds", json!({}));
             if !listed.is_error || listed.code() != "space_loading" {
@@ -409,7 +406,7 @@ impl RawMcp {
     /// Connects and handshakes, on a socket that has no reader thread.
     pub fn connect(socket: &Path) -> RawMcp {
         let stream = crate::daemon_support::connect_and_never_read(socket);
-        stream.set_read_timeout(Some(STREAM_WAIT * 2)).unwrap();
+        stream.set_read_timeout(Some(ANSWER_WAIT * 2)).unwrap();
         let reader = BufReader::new(stream.try_clone().unwrap());
         RawMcp {
             stream,
@@ -421,7 +418,7 @@ impl RawMcp {
     /// Opens the channel for `caller`, trying again while the server has not yet listed the
     /// caller's space, as [`McpWire::open`] does. Any other refusal panics.
     pub fn open(&mut self, caller: McpCaller) -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             self.next_request += 1;
             let request = RequestId(self.next_request);
