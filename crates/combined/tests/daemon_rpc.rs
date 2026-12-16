@@ -36,7 +36,7 @@ use combined::testing::{FakeBackend, FakeConfig, FakeControl, ANSWER_WAIT};
 use common::{request_options, spawn_spec};
 use daemon_support::{
     connect_and_never_read, fake_server, wait_until, work_dir, DaemonPaths, ShortTempDir,
-    WireClient, BEFORE_WRITE_TIMEOUT,
+    WireClient, BEFORE_HANDSHAKE_TIMEOUT, BEFORE_WRITE_TIMEOUT,
 };
 use futures::executor::block_on;
 use futures::stream::BoxStream;
@@ -497,7 +497,7 @@ fn first_frame_gets_malformed_then_close(bytes: &[u8], half_close: bool) -> Stri
         client.shutdown_write();
     }
     let message = expect_error(&client, ErrorCode::Malformed);
-    client.expect_closed();
+    client.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     env.wait_connections(0);
     message
 }
@@ -541,7 +541,7 @@ fn non_hello_first_message_gets_invalid_request_then_close() {
     }));
     let message = expect_error(&client, ErrorCode::InvalidRequest);
     assert_eq!(message, "expected hello, got watch_terminals");
-    client.expect_closed();
+    client.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     env.wait_connections(0);
 }
 
@@ -584,7 +584,7 @@ fn handshake_timeout_closes_a_silent_connection() {
     });
     let client = WireClient::connect(&env.socket);
     env.wait_connections(1);
-    client.expect_closed();
+    client.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     env.wait_connections(0);
 }
 
@@ -615,7 +615,7 @@ fn handshake_deadline_is_absolute_not_per_read() {
         closed_after < Duration::from_millis(900),
         "closed after {closed_after:?}"
     );
-    client.expect_closed();
+    client.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     env.wait_connections(0);
 }
 
@@ -663,7 +663,7 @@ fn connections_over_the_limit_are_closed() {
     env.wait_connections(2);
 
     let third = WireClient::connect(&env.socket);
-    third.expect_closed();
+    third.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     assert_eq!(env.stats().connections(), 2);
 
     first.send(&ClientMessage::WatchTerminals(WatchTerminals {
@@ -699,7 +699,7 @@ fn a_closing_connection_still_counts_toward_the_limit_until_its_writer_is_done()
     let mut refused = 0;
     while malformed_at.elapsed() < WRITE_TIMEOUT / 2 {
         assert_eq!(env.stats().connections(), 1);
-        WireClient::connect(&env.socket).expect_closed();
+        WireClient::connect(&env.socket).expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
         refused += 1;
     }
     assert!(refused >= 1);
@@ -760,7 +760,7 @@ fn v1_hello_gets_version_mismatch_then_close() {
         message,
         format!("protocol version mismatch: client 1, daemon {PROTOCOL_VERSION}")
     );
-    client.expect_closed();
+    client.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     env.wait_connections(0);
 }
 

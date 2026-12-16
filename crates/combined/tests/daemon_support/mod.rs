@@ -38,6 +38,12 @@ use combined::wiring::{server_parts, server_parts_with};
 /// isn't raised to [`ANSWER_WAIT`].
 pub const BEFORE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a test waits for the daemon to close a connection that has not finished its
+/// handshake, when the close must come from a refusal or a configured deadline and not from the
+/// default handshake deadline. It stays under `ServeOptions::default().handshake_timeout` (10 s),
+/// which would close the connection anyway, so it isn't raised to [`ANSWER_WAIT`].
+pub const BEFORE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Panics on a path outside the scratch dir and on herdr-core's default socket for the
 /// process's own environment.
 pub fn refuse_default_herdr_core(path: &Path, scratch: &ShortTempDir) {

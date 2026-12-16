@@ -196,7 +196,12 @@ impl WireClient {
     /// Panics unless the daemon closes the connection, with nothing more to read, within
     /// [`ANSWER_WAIT`].
     pub fn expect_closed(&self) {
-        match self.frames.recv_timeout(ANSWER_WAIT) {
+        self.expect_closed_within(ANSWER_WAIT);
+    }
+
+    /// [`WireClient::expect_closed`] with its own bound.
+    pub fn expect_closed_within(&self, bound: Duration) {
+        match self.frames.recv_timeout(bound) {
             Err(RecvTimeoutError::Disconnected) => {}
             Err(RecvTimeoutError::Timeout) => panic!("the daemon did not close the connection"),
             Ok((_, message)) => panic!("expected the close, got {message:?}"),

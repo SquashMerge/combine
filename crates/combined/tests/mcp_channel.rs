@@ -19,7 +19,7 @@ use combine_protocol::{
 use combined::core::PanelApiError;
 use combined::rpc::ServeOptions;
 use combined::testing::ANSWER_WAIT;
-use daemon_support::{wait_until, WireClient};
+use daemon_support::{wait_until, WireClient, BEFORE_HANDSHAKE_TIMEOUT};
 use mcp_era::Era;
 use mcp_support::{cwd_caller, tool_result, wire_options, McpWire};
 use panel_support::{PanelServer, PanelServerConfig};
@@ -181,7 +181,7 @@ fn a_closed_channel_frees_its_slot_within_1s() {
 
     drop(first.into_client());
     assert!(
-        wait_until(ANSWER_WAIT, || stats.mcp_channels() == 1),
+        wait_until(Duration::from_secs(1), || stats.mcp_channels() == 1),
         "the closed channel kept its slot"
     );
     let mut again = McpWire::unopened(WireClient::open(&server.socket).0);
@@ -204,7 +204,7 @@ fn mcp_connections_take_no_client_slot() {
     assert!(matches!(client.recv(), DaemonMessage::Terminals(_)));
 
     let third = WireClient::connect(&server.socket);
-    third.expect_closed();
+    third.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
 }
 
 fn a_connection_that_queues_more_than_16_requests_is_disconnected(era: Era) {
