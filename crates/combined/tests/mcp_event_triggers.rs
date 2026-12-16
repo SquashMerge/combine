@@ -500,6 +500,7 @@ fn plugin_declarations_add_typed_rows_but_prefixes_never_register_names(era: Era
         "panels":{"card":{"title":"Card","produces":"combine/log@1","loader":"l.js"}},
         "events":{
             "z-last":{"description":"Last topic","schema":{"type":"object"},"emitters":["agent"]},
+            "a-first.near":{"description":"Similar topic","schema":{"type":"object"},"emitters":["agent"]},
             "a-first":{"description":"First topic","schema":{"type":"object","additionalProperties":false,
                 "required":["id"],"properties":{"id":{"type":"integer"}}},"emitters":["agent","view","loader"]}
         }
@@ -510,7 +511,7 @@ fn plugin_declarations_add_typed_rows_but_prefixes_never_register_names(era: Era
             .wire
             .tool_streaming("list_event_topics", json!({"typescript":true}));
         body = result.body;
-        body["topics"].as_array().unwrap().len() == combined::core::BUILT_IN_TOPICS.len() + 3
+        body["topics"].as_array().unwrap().len() == combined::core::BUILT_IN_TOPICS.len() + 4
     }));
     let tail = &body["topics"].as_array().unwrap()[combined::core::BUILT_IN_TOPICS.len()..];
     assert_eq!(
@@ -519,6 +520,7 @@ fn plugin_declarations_add_typed_rows_but_prefixes_never_register_names(era: Era
             .collect::<Vec<_>>(),
         [
             "plugin/publisher/a-first",
+            "plugin/publisher/a-first.near",
             "plugin/publisher/z-last",
             "agent/exact"
         ]
@@ -544,6 +546,28 @@ fn plugin_declarations_add_typed_rows_but_prefixes_never_register_names(era: Era
     assert!(!types.contains(r#""plugin/publisher/z-last": Topics["#));
     assert!(types.contains(r#"{ type: "loader"; panel: string }"#));
     assert!(types.contains(r#"{ type: "panel"; panel: string; connection: number }"#));
+
+    // Replace the prefix subscription with exact names, one of which isn't declared.
+    let exact = subscriber.tool(
+        "subscribe_events",
+        json!({"topics":["plugin/publisher/a-first","plugin/publisher/undeclared","agent/exact"]}),
+    );
+    assert!(!exact.is_error, "{exact:?}");
+    let (listed, _) = world.wire.tool_streaming("list_event_topics", json!({}));
+    let listed = listed.body;
+    let topics = listed["topics"].as_array().unwrap();
+    assert_eq!(topics.len(), combined::core::BUILT_IN_TOPICS.len() + 4);
+    let tail = &topics[combined::core::BUILT_IN_TOPICS.len()..];
+    assert_eq!(tail[0]["topic"], "plugin/publisher/a-first");
+    assert_eq!(
+        tail[0]["listeners"],
+        json!({"panels":["watcher"],"loaders":["listener@1/watch"],"agents":[exact.body["terminal"]]})
+    );
+    assert_eq!(tail[1]["topic"], "plugin/publisher/a-first.near");
+    assert_eq!(tail[1]["listeners"]["agents"], json!([]));
+    assert_eq!(tail[2]["topic"], "plugin/publisher/z-last");
+    assert_eq!(tail[2]["listeners"]["agents"], json!([]));
+    assert_eq!(tail[3]["topic"], "agent/exact");
 }
 
 both_eras!(plugin_declarations_add_typed_rows_but_prefixes_never_register_names);

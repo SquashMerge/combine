@@ -96,6 +96,10 @@ fn plugin_stream_keeps_opening_space_and_advances_through_replacement_and_remova
         reply.body["cursor"]["seq"].as_u64().unwrap()
     };
     let obsolete = emit(&mut producer, PLUGIN, json!({"a":1}));
+    install(&home_scope, "1.0.1", "c");
+    assert_eq!(observer.recv()["method"], CHANGED);
+    let retained_c = emit(&mut producer, PLUGIN, json!({"c":1}));
+    assert!(obsolete < retained_c);
     install(&home_scope, "1.1.0", "b");
     assert_eq!(observer.recv()["method"], CHANGED);
     let id = json!("s-plugin");
@@ -107,12 +111,12 @@ fn plugin_stream_keeps_opening_space_and_advances_through_replacement_and_remova
     let progress = gather(&mut moving, pending, |frames| {
         frames
             .iter()
-            .any(|frame| on(frame, &id, HEARTBEAT) && cursor_seq(frame) >= obsolete)
+            .any(|frame| on(frame, &id, HEARTBEAT) && cursor_seq(frame) >= retained_c)
     });
     assert_eq!(
         count(&progress, &id, EVENT),
         0,
-        "retained A is obsolete under B"
+        "retained A and C are obsolete under B"
     );
     assert_eq!(progress[0]["method"], ACTIVE);
     assert_eq!(progress[0]["params"]["truncated"], false);
@@ -127,6 +131,27 @@ fn plugin_stream_keeps_opening_space_and_advances_through_replacement_and_remova
     let delivered = moving.read_until(STREAM_WAIT, |frame| on(frame, &id, EVENT));
     assert_eq!(event_seq(delivered.last().unwrap()), on_b);
     assert_eq!(delivered.last().unwrap()["params"]["data"], json!({"b":2}));
+
+    // The name remains declared, and the channel is already elsewhere. The pinned stream
+    // must use C immediately, but must not replay the compatible C it passed under B.
+    install(&home_scope, "1.1.1", "c");
+    assert_eq!(observer.recv()["method"], CHANGED);
+    let on_c = emit(&mut producer, PLUGIN, json!({"c":3}));
+    assert!(on_b < on_c);
+    let replacement = moving.read_until(STREAM_WAIT, |frame| on(frame, &id, EVENT));
+    let delivered = replacement.last().unwrap();
+    assert_eq!(
+        event_seq(delivered),
+        on_c,
+        "direct replacement replayed history"
+    );
+    assert_eq!(delivered["params"]["data"], json!({"c":3}));
+    assert_eq!(
+        count(&replacement, &id, ACTIVE),
+        0,
+        "replacement reset the stream"
+    );
+    assert!(replacement.iter().all(|frame| frame["method"] != CHANGED));
 
     trust.uninstall(&home_scope, "build");
     assert_eq!(observer.recv()["method"], CHANGED);

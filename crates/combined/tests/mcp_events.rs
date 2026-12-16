@@ -193,6 +193,26 @@ mod framed {
             );
             assert_eq!(unqualified.recv()["error"]["code"], expected);
         }
+        for member in ["result", "error"] {
+            unqualified.send(&json!({
+                "jsonrpc":"2.0", "id":"s-mixed", "method":"events/list",
+                "params":{"_meta":metadata}, (member):null
+            }));
+            let refusal = unqualified.recv();
+            assert_eq!(refusal["id"], "s-mixed");
+            assert_eq!(refusal["error"]["code"], -32600, "modern {member}:null");
+
+            unqualified.send(&json!({"jsonrpc":"2.0","id":"s-methodless",(member):null}));
+            let refusal = unqualified.recv();
+            assert_eq!(refusal["id"], "s-methodless");
+            assert_eq!(refusal["error"]["code"], -32600);
+
+            unqualified
+                .send(&json!({"jsonrpc":"2.0","id":"s-legacy","method":"ping",(member):null}));
+            let legacy = unqualified.recv();
+            assert_eq!(legacy["id"], "s-legacy");
+            assert_eq!(legacy["result"], json!({}));
+        }
         assert!(unqualified.barrier().is_empty());
         install_ready(&trust, Scope::Host, "1.0.0", json!({"type":"object"}));
         expect_idle_change(&witness);
@@ -515,21 +535,87 @@ mod framed {
     }
 
     #[test]
-    fn framed_topic_tool_truncates_real_plugin_rows_and_types_in_each_era() {
+    fn framed_topic_tool_drops_exact_agent_rows_before_plugin_rows_in_each_era() {
         let trust = Arc::new(FixedHostTrust::new());
-        let expected = install_large_catalogue(&trust);
-        let rig = PanelServer::start(PanelServerConfig {
-            host_trust: Some(trust),
-            options: ServeOptions {
-                write_timeout: std::time::Duration::from_secs(30),
-                ..wire_options()
+        install_ready(&trust, Scope::Host, "1.0.0", json!({"type":"object"}));
+        let mut backend = FakeConfig::default();
+        backend.capabilities.agent_state = true;
+        backend.capabilities.prompt_delivery = true;
+        let rig = PanelServer::start_with_backend(
+            PanelServerConfig {
+                host_trust: Some(trust.clone()),
+                options: ServeOptions {
+                    extra_verified_apps: vec!["combinetest".into()],
+                    write_timeout: std::time::Duration::from_secs(30),
+                    ..wire_options()
+                },
+                ..PanelServerConfig::default()
             },
-            ..PanelServerConfig::default()
+            backend,
+        );
+        let terminal = rig.spawn_terminal();
+        let mut subscriber = McpWire::open(&rig, terminal_caller(&rig, &terminal), Era::Legacy);
+        rig.control.set_agent(
+            &terminal,
+            Some(AgentStatus {
+                app: Some("combinetest".into()),
+                ..AgentStatus::new(AgentState::Idle)
+            }),
+        );
+        rig.wait_events(&rig.space, |events| {
+            events.iter().any(|event| event.topic == "agent.status")
         });
-        rig.spawn_terminal();
         settled_read_count(&rig.store, &rig.space, LOCK, 2);
+        let agent_topics = ["agent/overflow-a", "agent/overflow-z"];
+        let subscribed = subscriber.tool("subscribe_events", json!({"topics":agent_topics}));
+        assert!(!subscribed.is_error, "{subscribed:?}");
+
+        // Prove these exact subscriptions actually contribute rows to this space's listing
+        // in both eras, before increasing the size of the same catalogue.
+        for era in [Era::Legacy, Era::Modern] {
+            let mut wire = McpWire::open(&rig, cwd_caller(&rig), era);
+            let listed = wire
+                .tool("list_event_topics", json!({"typescript":true}))
+                .body;
+            assert_eq!(listed["truncated"], false);
+            let tail = &listed["topics"].as_array().unwrap()[BUILT_IN_TOPICS.len()..];
+            assert_eq!(
+                names(&listed)[BUILT_IN_TOPICS.len()..],
+                [PLUGIN, agent_topics[0], agent_topics[1]]
+            );
+            for row in &tail[1..] {
+                assert_eq!(
+                    row["listeners"]["agents"],
+                    json!([subscribed.body["terminal"]])
+                );
+            }
+            let types = listed["types"].as_str().unwrap();
+            for name in agent_topics {
+                assert!(types.contains(&format!(r#""{name}": unknown;"#)));
+            }
+        }
+
+        let mut expected = vec![PLUGIN.to_owned()];
+        expected.extend(install_large_catalogue(&trust));
+        let late = expected.last().unwrap();
+        assert!(
+            wait_until(STREAM_WAIT, || {
+                let result = subscriber.tool("emit_event", json!({"topic":late,"payload":{}}));
+                if result.is_error {
+                    assert!(
+                        matches!(result.code(), "unknown_topic" | "space_loading"),
+                        "{result:?}"
+                    );
+                }
+                !result.is_error
+            }),
+            "the last install never became writable"
+        );
+
         for era in [Era::Legacy, Era::Modern] {
             use combine_protocol::{ClientMessage, DaemonMessage, JsonRpcMessage, Mcp};
+            use combined::core::TYPES_END;
+
             let mut client = McpWire::open(&rig, cwd_caller(&rig), era).into_client();
             let mut without_types = 0;
             for typescript in [false, true] {
@@ -552,6 +638,14 @@ mod framed {
                 let list = mcp_support::tool_result(&reply);
                 assert_eq!(list.body["truncated"], true);
                 let names = names(&list.body);
+                assert!(names[..BUILT_IN_TOPICS.len()]
+                    .iter()
+                    .copied()
+                    .eq(BUILT_IN_TOPICS.iter().map(|topic| topic.topic)));
+                assert!(
+                    !names.iter().any(|name| agent_topics.contains(name)),
+                    "{era:?}, typescript={typescript}: agent rows must go before plugin rows"
+                );
                 let plugin_names = &names[BUILT_IN_TOPICS.len()..];
                 assert_eq!(plugin_names, &expected[..plugin_names.len()]);
                 assert!(plugin_names.len() < expected.len());
@@ -561,11 +655,39 @@ mod framed {
                 } else {
                     assert!(plugin_names.len() < without_types);
                     let types = list.body["types"].as_str().unwrap();
-                    assert!(types.contains(&format!(
-                        r#""{}": Topics["{}"]"#,
-                        plugin_names[0], plugin_names[0]
-                    )));
-                    assert!(!types.contains(&expected[plugin_names.len()]));
+                    let (topics, context) = types
+                        .strip_prefix(BUILT_IN_TYPES)
+                        .unwrap()
+                        .split_once(TYPES_END)
+                        .unwrap();
+                    let declared_names: Vec<_> = topics
+                        .lines()
+                        .map(|line| {
+                            line.trim_start()
+                                .split_once(": ")
+                                .unwrap()
+                                .0
+                                .trim_matches('"')
+                        })
+                        .collect();
+                    assert_eq!(
+                        declared_names, plugin_names,
+                        "payload types match the retained rows only"
+                    );
+                    let loader_topics = context
+                        .strip_prefix("export interface LoaderTopics {\n")
+                        .unwrap()
+                        .split_once("}\n")
+                        .unwrap()
+                        .0;
+                    assert_eq!(
+                        loader_topics,
+                        plugin_names[1..]
+                            .iter()
+                            .map(|name| { format!("  \"{name}\": Topics[\"{name}\"];\n") })
+                            .collect::<String>()
+                    );
+                    assert!(context.ends_with(CTX_TYPES));
                 }
             }
         }

@@ -234,7 +234,12 @@ impl McpServer {
                 ));
             }
         };
-        if envelope.method.is_none() && (envelope.result.is_some() || envelope.error.is_some()) {
+        // Keep the existing methodless classification: only non-null replies are ignored.
+        if envelope.method.is_none()
+            && [envelope.result, envelope.error]
+                .into_iter()
+                .any(|field| field.is_some_and(|raw| raw.get() != "null"))
+        {
             return None;
         }
         let Some(raw_id) = envelope.id else {

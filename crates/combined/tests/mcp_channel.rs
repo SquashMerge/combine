@@ -48,6 +48,15 @@ fn ping() -> serde_json::Value {
 
 #[test]
 fn a_blocked_writer_coalesces_a_catalogue_reversion_without_queueing_notices() {
+    blocked_writer_catalogue(false);
+}
+
+#[test]
+fn a_blocked_writer_sends_one_surviving_catalogue_notice_when_drained_without_requests() {
+    blocked_writer_catalogue(true);
+}
+
+fn blocked_writer_catalogue(survives: bool) {
     const CHANGED: &str = "notifications/events/list_changed";
     let trust = Arc::new(FixedHostTrust::new());
     let install = |name: &str, events: serde_json::Value| {
@@ -111,14 +120,21 @@ fn a_blocked_writer_coalesces_a_catalogue_reversion_without_queueing_notices() {
     let length = u32::from_be_bytes(header) as usize;
     assert!(length > buffers + header.len(), "the list frame ({length}) must still be in progress after the header is read ({buffers} socket buffer bytes)");
 
-    // The witness proves both changes were accepted on separate loop turns while the first
-    // reply was still blocking the slow channel's writer. The slow channel sends no requests.
+    // The witness proves each change was accepted while the first reply was still blocking
+    // the slow channel's writer. The slow channel sends no requests.
     install(
         "pulse",
         json!({"ready":{"description":"Pulse","schema":{"type":"object"},"emitters":["agent"]}}),
     );
     assert_eq!(witness.recv()["method"], CHANGED);
-    trust.uninstall(&Scope::Host, "pulse");
+    if survives {
+        install(
+            "pulse",
+            json!({"later":{"description":"Final pulse","schema":{"type":"object"},"emitters":["agent"]}}),
+        );
+    } else {
+        trust.uninstall(&Scope::Host, "pulse");
+    }
     assert_eq!(witness.recv()["method"], CHANGED);
 
     let read = |input: &mut dyn Read| {
@@ -130,6 +146,19 @@ fn a_blocked_writer_coalesces_a_catalogue_reversion_without_queueing_notices() {
         serde_json::from_str::<serde_json::Value>(frame.message.as_str()).unwrap()
     };
     assert_eq!(read(&mut Cursor::new(header).chain(&mut socket))["id"], 11);
+    if survives {
+        assert_eq!(read(&mut socket), json!({"jsonrpc":"2.0","method":CHANGED}));
+        // Allow several housekeeping turns without any new frame or registry update.
+        socket
+            .set_read_timeout(Some(ServeOptions::default().housekeeping * 4))
+            .unwrap();
+        let error = socket.read(&mut [0]).expect_err("no second notice or EOF");
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        return;
+    }
     for id in [12, 13] {
         send(&mut socket, id, "tools/list");
         assert_eq!(
