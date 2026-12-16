@@ -145,6 +145,14 @@ impl EntryState {
     }
 }
 
+/// A not-found exit: the entry's exit status that doesn't back off while the `check` entry has no
+/// failure on record (SPEC "Refresh and cache").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotFoundExit {
+    pub status: u8,
+    pub check: String,
+}
+
 /// One allowlisted command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliEntry {
@@ -157,6 +165,7 @@ pub struct CliEntry {
     pub ttl_ms: Option<u64>,
     pub output: Option<OutputFormat>,
     pub mode: Option<SourceMode>,
+    pub not_found: Option<NotFoundExit>,
     /// The lowercase hex SHA-256 of [`CliEntry::canonical_json`].
     pub definition_hash: String,
 }
@@ -183,12 +192,20 @@ enum CanonicalSlot<'a> {
 }
 
 #[derive(Serialize)]
+struct CanonicalNotFound<'a> {
+    check: &'a str,
+    status: u8,
+}
+
+#[derive(Serialize)]
 struct Canonical<'a> {
     args: Vec<&'a str>,
     env: &'a BTreeMap<String, String>,
     label: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<SourceMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_found: Option<CanonicalNotFound<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<OutputFormat>,
     program: &'a str,
@@ -221,9 +238,9 @@ impl CliEntry {
     }
 
     /// The definition as compact JSON with fixed key order: `args`, `env`, `label`, `mode`,
-    /// `output`, `program`, `slots`, `timeout_ms`, `ttl_ms`. `args`, `env` and `slots` are always
-    /// written; `mode`, `output`, `timeout_ms` and `ttl_ms` only when the file sets them. The
-    /// hash is taken over these bytes.
+    /// `not_found`, `output`, `program`, `slots`, `timeout_ms`, `ttl_ms`. `args`, `env` and `slots`
+    /// are always written; `mode`, `not_found`, `output`, `timeout_ms` and `ttl_ms` only when the
+    /// file sets them. The hash is taken over these bytes.
     pub fn canonical_json(&self) -> String {
         let words = self
             .args
@@ -260,6 +277,10 @@ impl CliEntry {
             env: &self.env,
             label: &self.label,
             mode: self.mode,
+            not_found: self.not_found.as_ref().map(|nf| CanonicalNotFound {
+                check: &nf.check,
+                status: nf.status,
+            }),
             output: self.output,
             program: &self.program,
             slots,
@@ -482,6 +503,14 @@ struct RawEntry {
     ttl_ms: Option<u64>,
     output: Option<OutputFormat>,
     mode: Option<SourceMode>,
+    not_found: Option<McpObject<RawNotFound>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNotFound {
+    status: u64,
+    check: String,
 }
 
 #[derive(Deserialize)]
@@ -559,6 +588,7 @@ pub fn parse_host_settings(text: &str) -> Result<HostSettings, SettingsError> {
             .map_err(|detail| refuse(SettingsErrorKind::Entry, detail))?;
         entries.push(entry);
     }
+    check_not_found_checks(&entries).map_err(|detail| refuse(SettingsErrorKind::Entry, detail))?;
     let servers = check_mcp_servers(raw.mcp.0.servers)?;
     if raw.approvals.values().any(|hash| !is_hash(hash)) {
         return Err(refuse(
@@ -571,6 +601,27 @@ pub fn parse_host_settings(text: &str) -> Result<HostSettings, SettingsError> {
         approvals: raw.approvals,
         mcp: check_mcp_approvals(servers, raw.mcp.0.approvals)?,
     })
+}
+
+fn check_not_found_checks(entries: &[CliEntry]) -> Result<(), String> {
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(nf) = &entry.not_found else {
+            continue;
+        };
+        let names_a_plain_run_entry = entries.iter().any(|other| {
+            other.label == nf.check
+                && other.label != entry.label
+                && other.slots.is_empty()
+                && other.mode_or_default() == SourceMode::Run
+                && other.not_found.is_none()
+        });
+        if !names_a_plain_run_entry {
+            return Err(format!(
+                "cli[{i}].not_found.check must name another run entry with no slots and no not_found"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_hash(text: &str) -> bool {
@@ -775,6 +826,22 @@ fn check_entry(i: usize, raw: RawEntry, before: &[CliEntry]) -> Result<CliEntry,
             "cli[{i}]: a stream entry takes no output, timeout_ms or ttl_ms"
         ));
     }
+    if raw.mode == Some(SourceMode::Stream) && raw.not_found.is_some() {
+        return Err(format!("cli[{i}]: a stream entry takes no not_found"));
+    }
+    let not_found = match raw.not_found {
+        Some(McpObject(nf)) => {
+            let status = u8::try_from(nf.status)
+                .ok()
+                .filter(|status| *status != 0)
+                .ok_or_else(|| format!("cli[{i}].not_found.status must be from 1 to 255"))?;
+            Some(NotFoundExit {
+                status,
+                check: nf.check,
+            })
+        }
+        None => None,
+    };
     let mut entry = CliEntry {
         label: raw.label,
         program: raw.program,
@@ -785,6 +852,7 @@ fn check_entry(i: usize, raw: RawEntry, before: &[CliEntry]) -> Result<CliEntry,
         ttl_ms: raw.ttl_ms,
         output: raw.output,
         mode: raw.mode,
+        not_found,
         definition_hash: String::new(),
     };
     entry.definition_hash = hex_sha256(entry.canonical_json().as_bytes());

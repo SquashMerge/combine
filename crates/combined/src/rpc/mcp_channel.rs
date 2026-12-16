@@ -19,12 +19,12 @@ use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
     sample_lines_json, CallerMatch, ClientRender, ConnectionId, EmitRefusal, EventLimits,
-    EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, PanelApiError, PanelCreate,
-    PanelList, PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed,
-    ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
+    EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, Kind, ListedKind,
+    PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginPanelStatus,
+    RefreshRefusal, Refreshed, ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
-use crate::model::{EventCursor, SpaceId};
+use crate::model::{EventCursor, KindRef, SpaceId};
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
 };
@@ -496,6 +496,14 @@ impl PanelApi for SpacePanels {
 
     fn plugin_panels(&self) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
         self.handle.plugin_panels(&self.space.get())
+    }
+
+    fn list_kinds(&self) -> Result<Vec<ListedKind>, PanelApiError> {
+        self.handle.list_kinds(&self.space.get())
+    }
+
+    fn space_kind(&self, reference: &KindRef) -> Result<Result<Arc<Kind>, String>, PanelApiError> {
+        self.handle.space_kind(&self.space.get(), reference)
     }
 
     fn refresh(&self, panel: &str) -> Result<Refreshed, RefreshRefusal> {

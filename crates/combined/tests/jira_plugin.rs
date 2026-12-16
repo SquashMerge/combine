@@ -10,38 +10,47 @@
 //! `acli`. The acli output below is synthetic, shaped like `acli jira workitem search --json`'s
 //! (1.3.17 and 1.3.42 alike).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
 use combined::core::{
     check_plugin, check_plugin_kinds, check_value, finish_scheduled_run, kind_descriptor, resolve,
-    resolve_panel_kinds, resolve_params, KindIndex, KindRegistry, LockInput, PagingMode,
-    PanelKinds, ParamLevel, Problem, ProblemCode, RecordTypeRegistry, Resolved, ResultOutcome,
-    RunFailure, RunReport, SettingsInput, ValidResult, RECORD_MAX_BYTES, RESULT_MAX_BYTES,
-    TABLE_RECORDS_MAX,
+    resolve_panel_kinds, resolve_params, KindIndex, KindRegistry, LockInput, ManifestRead,
+    PagingMode, PanelKinds, ParamLevel, Problem, ProblemCode, RecordTypeRegistry, Resolved,
+    ResultOutcome, RunFailure, RunReport, SettingsInput, SourceBroker, SourceParts, ValidResult,
+    RECORD_MAX_BYTES, RESULT_MAX_BYTES, TABLE_RECORDS_MAX,
 };
 use combined::model::{
     check_loader_files, parse_host_settings, parse_plugin_lock, parse_plugin_manifest,
     parse_space_settings, plugin_hash, valid_plugin_path, ArgWord, CliEntry, EntryState, KindId,
-    OutputFormat, ParamKind, ParamProperty, PluginInstall, PluginManifest, PluginRef,
-    RefreshPolicy, Release, Scope, Slot, SlotPattern, SpaceId, TrustFile, PLUGIN_BYTES_MAX,
-    PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
+    NotFoundExit, OutputFormat, ParamKind, ParamProperty, PluginInstall, PluginManifest, PluginRef,
+    RefreshPolicy, Release, Scope, SelectionContext, Slot, SlotPattern, SpaceId, TrustFile,
+    PLUGIN_BYTES_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
 };
 use combined::ports::{
-    CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, HostTrust, HostTrustSnapshot,
-    LoaderEngine, LoaderEvents, LoaderOutput, LoaderRequest, LoaderRun, PageContext, RunErrorCode,
-    SourceCatalog, TraceOutcome, WallClock,
+    CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, CommandEnd, CommandFailure, DirRefusal,
+    HostTrust, HostTrustSnapshot, LoaderEngine, LoaderEvents, LoaderOutput, LoaderRequest,
+    LoaderRun, PageContext, ProjectDirs, RunErrorCode, SourceCatalog, TraceOutcome, WallClock,
 };
-use combined::testing::ShortTempDir;
+use combined::testing::{
+    approve_all, FakeMonotonic, FakeSourceRunner, FakeWallClock, FixedSettings, NoMcpRunner,
+    ShortTempDir,
+};
 use serde_json::{json, Value};
 
 const NOW: u64 = 1_800_000_000_000;
 const LABEL: &str = "jira-issues";
 const PANEL: &str = "issue-list";
+const DETAIL: &str = "issue-detail";
+const DETAIL_LOADER: &str = "issue-detail.js";
+const LOOKUP: &str = "jira-issue-detail";
+const SIGN_IN: &str = "jira-auth-status";
+const PR_READ: &str = "jira-pr-view";
 const LOADER: &str = "issue-list.js";
 const SPACE: &str = "/work/space";
 const PAGE_PARAMS: [(&str, Option<&str>); 3] = [
@@ -149,14 +158,22 @@ fn the_daemon_accepts_the_shipped_manifest() {
     }
     assert!(total <= PLUGIN_BYTES_MAX);
     let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["README.md", "issue-list.js", "plugin.json"]);
+    assert_eq!(
+        names,
+        [
+            "README.md",
+            "issue-detail.js",
+            "issue-list.js",
+            "plugin.json"
+        ]
+    );
 
     let manifest = manifest();
     assert_eq!(manifest.name, "jira");
-    assert_eq!(manifest.release, Release::parse("2.0.0").unwrap());
-    assert_eq!(manifest.capabilities, [LABEL]);
+    assert_eq!(manifest.release, Release::parse("2.1.0").unwrap());
+    assert_eq!(manifest.capabilities, [SIGN_IN, LOOKUP, LABEL, PR_READ]);
     let types: Vec<&str> = manifest.panels.keys().map(String::as_str).collect();
-    assert_eq!(types, [PANEL]);
+    assert_eq!(types, [DETAIL, PANEL]);
     let panel = &manifest.panels[PANEL];
     assert_eq!(panel.title, "Open issues");
     assert_eq!(
@@ -350,7 +367,7 @@ fn the_daemon_loads_the_installed_copy_from_its_store() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "jira".to_owned(),
-        release: Release::parse("2.0.0").unwrap(),
+        release: Release::parse("2.1.0").unwrap(),
         hash: hash.clone(),
         at_ms: 1,
     };
@@ -370,7 +387,7 @@ fn the_daemon_loads_the_installed_copy_from_its_store() {
     assert_eq!(approved.hash, hash);
     assert_eq!(approved.manifest, manifest());
     let loaders: Vec<&str> = approved.loaders.keys().map(String::as_str).collect();
-    assert_eq!(loaders, [LOADER]);
+    assert_eq!(loaders, [DETAIL_LOADER, LOADER]);
 }
 
 // --- Running the loader.
@@ -450,7 +467,7 @@ fn install() -> HostTrustSnapshot {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "jira".to_owned(),
-        release: Release::parse("2.0.0").unwrap(),
+        release: Release::parse("2.1.0").unwrap(),
         hash,
         at_ms: 1,
     };
@@ -497,10 +514,16 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let sources = Arc::new(Scripted::default());
+        Self::over(sources.clone(), sources)
+    }
+
+    /// A fixture whose loaders call `cli`. `sources` is the script the tests answer from; it
+    /// stays empty when `cli` is something else.
+    fn over(sources: Arc<Scripted>, cli: Arc<dyn CliSources>) -> Self {
         let engine = QuickJsLoaderEngine::start_with_sources(
             LoaderLimits::default(),
             Arc::new(FixedClock),
-            sources.clone(),
+            cli,
         );
         Self {
             store: install(),
@@ -1212,8 +1235,8 @@ async fn the_list_fills_the_shared_issue_kind_and_selects_by_ref() {
     let current = PluginRef::parse(&format!("jira@2/{PANEL}")).unwrap();
     for (release, hash, matches) in [
         ("1.0.0", installed.install.hash.as_str(), false),
-        ("2.0.0", &"0".repeat(64), false),
-        ("2.0.0", installed.install.hash.as_str(), true),
+        ("2.1.0", &"0".repeat(64), false),
+        ("2.1.0", installed.install.hash.as_str(), true),
     ] {
         let pin = json!({"version": 1, "plugins": {"jira": {"release": release, "hash": hash}}});
         let lock = parse_plugin_lock(pin.to_string().as_bytes()).unwrap();
@@ -1729,17 +1752,23 @@ fn readme_settings() -> String {
     readme[start..end].to_owned()
 }
 
-fn readme_entry() -> CliEntry {
-    let settings = parse_host_settings(&readme_settings())
-        .expect("the README's entry parses as settings.json");
-    let [entry] = settings.entries() else {
-        panic!("the README has one entry");
-    };
-    entry.clone()
+/// The README's entries, in the order the block lists them.
+fn readme_entries() -> Vec<CliEntry> {
+    parse_host_settings(&readme_settings())
+        .expect("the README's entries parse as settings.json")
+        .entries()
+        .to_vec()
+}
+
+fn readme_entry_by(label: &str) -> CliEntry {
+    readme_entries()
+        .into_iter()
+        .find(|entry| entry.label == label)
+        .unwrap_or_else(|| panic!("the README has an entry {label}"))
 }
 
 fn readme_jql_slot() -> SlotPattern {
-    match readme_entry().slots.get("jql") {
+    match readme_entry_by(LABEL).slots.get("jql") {
         Some(Slot::String(pattern)) => pattern.clone(),
         other => panic!("a string jql slot, got {other:?}"),
     }
@@ -1748,9 +1777,13 @@ fn readme_jql_slot() -> SlotPattern {
 #[test]
 fn the_readme_allowlist_entry_parses_and_matches_the_manifest() {
     let manifest = manifest();
-    let entry = readme_entry();
+    let entry = readme_entry_by(LABEL);
     assert_eq!(entry.label, LABEL);
-    assert_eq!(manifest.capabilities, std::slice::from_ref(&entry.label));
+    let mut labels: Vec<String> = readme_entries().into_iter().map(|e| e.label).collect();
+    labels.sort();
+    let mut capabilities = manifest.capabilities.clone();
+    capabilities.sort();
+    assert_eq!(capabilities, labels);
     assert_eq!(entry.program, "/opt/homebrew/bin/acli");
     assert_eq!(entry.output, Some(OutputFormat::Json));
     assert_eq!(entry.timeout_ms, Some(8_000));
@@ -1840,7 +1873,7 @@ fn the_jql_slot_refuses_any_other_query() {
 /// The limit slot is a number the entry bounds, so the argument can't carry anything else.
 #[test]
 fn the_limit_slot_takes_only_1_to_50() {
-    let entry = readme_entry();
+    let entry = readme_entry_by(LABEL);
     let jql = format!("project = \"PROJ\" AND {TAIL}");
     let resolves = |slots: &Value| entry.resolve(Some(&slots.to_string()));
     let expected = |limit: u64| -> Vec<String> {
@@ -1934,6 +1967,1692 @@ fn the_readme_has_migration_notes_from_1x_to_2_0_0() {
     entries.push(entries[0].clone());
     assert_eq!(
         parse_host_settings(&merged.to_string()).unwrap_err().detail,
-        "cli[1].label repeats the label of cli[0]"
+        "cli[4].label repeats the label of cli[0]"
     );
+}
+
+// --- The Issue detail panel.
+
+const ADF_CASES: &str = include_str!("fixtures/jira/adf-markdown.json");
+const DETAIL_CASES: &str = include_str!("fixtures/jira/issue-detail.json");
+const MARKER: &str = "\n\n… (truncated)";
+
+fn json_answer(label: &str, value: &Value) -> CliAnswer {
+    CliAnswer::value(
+        label,
+        CliValue::Json(value.to_string().into()),
+        NOW - 1_000,
+        TraceOutcome::Ok,
+    )
+}
+
+fn text_answer(label: &str, text: &str) -> CliAnswer {
+    CliAnswer::value(
+        label,
+        CliValue::Text(text.into()),
+        NOW - 1_000,
+        TraceOutcome::Ok,
+    )
+}
+
+/// A failure of the entry `label` as the broker words it: `<label>: <message>`.
+fn refused_by(label: &str, code: CliErrorCode, message: &str) -> CliAnswer {
+    CliAnswer::refused(label, code, format!("{label}: {message}"))
+}
+
+fn exit1(label: &str) -> CliAnswer {
+    exit_with(label, 1)
+}
+
+fn exit_with(label: &str, status: i32) -> CliAnswer {
+    refused_by(
+        label,
+        CliErrorCode::SourceFailed,
+        &format!("the command exited with status {status}"),
+    )
+}
+
+fn auth_ok() -> CliAnswer {
+    text_answer(SIGN_IN, "✓ Authenticated")
+}
+
+/// The ref of a Jira issue of the panel's site: its scope is the key's project.
+fn issue_ref(key: &str) -> Value {
+    let project = key.split('-').next().unwrap();
+    json!({"backend": "jira", "site": SITE, "scope": project, "id": key})
+}
+
+fn pr_ref(scope: &str, id: &str) -> Value {
+    json!({"backend": "github", "site": "github.com", "scope": scope, "id": id})
+}
+
+fn selection(pairs: &[(&str, &Value)], last: Option<&str>) -> SelectionContext {
+    SelectionContext {
+        state: pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).clone()))
+            .collect::<BTreeMap<_, _>>(),
+        last: last.map(str::to_owned),
+    }
+}
+
+fn selected_issue(key: &str) -> Option<SelectionContext> {
+    Some(selection(
+        &[("selected_issue", &issue_ref(key))],
+        Some("selected_issue"),
+    ))
+}
+
+fn selected_pr() -> Option<SelectionContext> {
+    Some(selection(
+        &[("selected_pr", &pr_ref("acme/widgets", "7"))],
+        Some("selected_pr"),
+    ))
+}
+
+/// What `gh pr view` gives for pull request 7.
+fn gh_pr(title: &str, branch: &str, body: Option<&str>) -> CliAnswer {
+    json_answer(
+        PR_READ,
+        &json!({"number": 7, "title": title, "headRefName": branch, "body": body}),
+    )
+}
+
+/// The lookup's answer for `key`, with only the fields the entry asks for.
+fn detail_view(key: &str) -> Value {
+    json!({
+        "key": key,
+        "id": "10045",
+        "fields": {
+            "summary": format!("Synthetic work item {key}"),
+            "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}},
+            "assignee": null,
+            "priority": null,
+            "labels": [],
+            "description": null,
+            "updated": "2026-03-03T17:05:06.123+0530"
+        }
+    })
+}
+
+fn detail_params() -> Value {
+    json!({"site": SITE})
+}
+
+fn call(label: &str, args: Option<Value>) -> (String, Option<Value>) {
+    (label.to_owned(), args)
+}
+
+fn sign_in_call() -> (String, Option<Value>) {
+    call(SIGN_IN, None)
+}
+
+fn lookup_call(key: &str) -> (String, Option<Value>) {
+    call(LOOKUP, Some(json!({ "key": key })))
+}
+
+fn pr_call() -> (String, Option<Value>) {
+    call(
+        PR_READ,
+        Some(json!({"number": 7, "repo": "github.com/acme/widgets"})),
+    )
+}
+
+impl Fixture {
+    /// A run of the detail panel with the scripted `answers`, over the parameter resolver.
+    async fn detail(
+        &self,
+        params: Value,
+        selection: Option<SelectionContext>,
+        answers: Vec<CliAnswer>,
+    ) -> Executed {
+        *self.sources.answers.lock().unwrap() = VecDeque::from(answers);
+        self.detail_run(params, selection, true).await
+    }
+
+    /// The same, over the raw loader: the parameters aren't resolved first.
+    async fn detail_raw(
+        &self,
+        params: Value,
+        selection: Option<SelectionContext>,
+        answers: Vec<CliAnswer>,
+    ) -> Executed {
+        *self.sources.answers.lock().unwrap() = VecDeque::from(answers);
+        self.detail_run(params, selection, false).await
+    }
+
+    /// One run of the detail panel, answered by whatever the fixture's engine calls.
+    async fn detail_run(
+        &self,
+        params: Value,
+        selection: Option<SelectionContext>,
+        resolve_first: bool,
+    ) -> Executed {
+        let (resolved, kinds) = self.resolve_ref(&format!("jira@2/{DETAIL}")).unwrap();
+        let params = if resolve_first {
+            resolved_params(&resolved, params, None).unwrap().json
+        } else {
+            params.to_string()
+        };
+        let plugin = &resolved.plugin;
+        let kind = kinds.filled.as_deref().expect("the panel fills a kind");
+        let descriptor = kind_descriptor(&plugin.manifest.name, kind);
+        let run = self
+            .engine
+            .run_in(
+                SpaceId(SPACE.to_owned()),
+                LoaderRequest {
+                    page: None,
+                    source: plugin.loaders[&resolved.panel_type.loader].to_string(),
+                    params,
+                    selection,
+                    allowed_cli: Some(plugin.manifest.capabilities.clone()),
+                    mcp_access: combined::ports::McpAccess::Denied,
+                    events: LoaderEvents::default(),
+                    may_stream: false,
+                    record_schema: Some(kind.record_schema()),
+                },
+            )
+            .await
+            .expect("the engine answers");
+        let registry = RecordTypeRegistry::shipped().expect("the shipped schemas load");
+        let report = finish_scheduled_run(registry, &descriptor, Some(kind), &run);
+        Executed {
+            run,
+            report,
+            calls: self.sources.take_calls(),
+        }
+    }
+}
+
+impl Executed {
+    fn record(&self) -> &Value {
+        let [record] = self.valid().records.as_slice() else {
+            panic!("expected one record, got {:?}", self.report);
+        };
+        record
+    }
+
+    fn assert_empty(&self) {
+        let valid = self.valid();
+        assert!(valid.records.is_empty(), "{:?}", valid.records);
+        assert!(valid.errors.is_empty(), "{:?}", valid.errors);
+    }
+
+    /// The one error of a run that shows nothing else, as (source, code, message).
+    fn error(&self) -> (String, String, String) {
+        let valid = self.valid();
+        assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
+        let [error] = valid.errors.as_slice() else {
+            panic!("expected one error, got {:?}", valid.errors);
+        };
+        let text = |name: &str| error[name].as_str().unwrap().to_owned();
+        (text("source"), text("code"), text("message"))
+    }
+}
+
+/// The bytes of `text` as the loader counts them: its JSON text between the quotes.
+fn escaped_bytes(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '"' | '\\' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum()
+}
+
+fn adf_text(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+fn adf_paragraph(content: Vec<Value>) -> Value {
+    json!({"type": "paragraph", "content": content})
+}
+
+fn adf_doc(content: Vec<Value>) -> Value {
+    json!({"type": "doc", "version": 1, "content": content})
+}
+
+/// The detail of PROJ-45 whose description is `adf`.
+async fn body_of(fixture: &Fixture, adf: Value) -> String {
+    let mut view = detail_view("PROJ-45");
+    view["fields"]["description"] = adf;
+    let result = fixture
+        .detail(
+            detail_params(),
+            selected_issue("PROJ-45"),
+            vec![auth_ok(), json_answer(LOOKUP, &view)],
+        )
+        .await;
+    result.record()["body_markdown"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The detail of PROJ-45 with one comment whose body is `adf`.
+async fn comment_body_of(fixture: &Fixture, adf: Value) -> String {
+    let mut view = detail_view("PROJ-45");
+    view["fields"]["comment"] = json!({
+        "total": 1,
+        "comments": [{"author": null, "created": "2026-03-03T17:05:06Z", "body": adf}]
+    });
+    let result = fixture
+        .detail(
+            detail_params(),
+            selected_issue("PROJ-45"),
+            vec![auth_ok(), json_answer(LOOKUP, &view)],
+        )
+        .await;
+    result.record()["comments"][0]["body_markdown"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn the_converter_fixtures_pass() {
+    let fixture = Fixture::new();
+    let cases: Value = serde_json::from_str(ADF_CASES).unwrap();
+    let cases = cases["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 84);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let body = body_of(&fixture, case["adf"].clone()).await;
+        assert_eq!(body, case["markdown"].as_str().unwrap(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn the_converter_holds_its_bounds() {
+    let fixture = Fixture::new();
+
+    let long = "a".repeat(70_000);
+    let body = body_of(
+        &fixture,
+        adf_doc(vec![adf_paragraph(vec![adf_text(&long)])]),
+    )
+    .await;
+    assert!(
+        escaped_bytes(&body) <= 65_536,
+        "{} bytes",
+        escaped_bytes(&body)
+    );
+    let kept = body
+        .strip_suffix(MARKER)
+        .expect("it ends with the cut marker");
+    assert!(!kept.is_empty() && long.starts_with(kept));
+
+    let mut nested = adf_paragraph(vec![adf_text("deep")]);
+    for _ in 0..40 {
+        nested = json!({"type": "blockquote", "content": [nested]});
+    }
+    assert_eq!(
+        body_of(&fixture, adf_doc(vec![nested])).await,
+        "… (truncated)"
+    );
+
+    // 10,500 text nodes: the walk stops at the 10,000th node, the paragraph itself being one.
+    let nodes: Vec<Value> = (0..10_500).map(|i| adf_text(&format!("n{i} "))).collect();
+    let body = body_of(&fixture, adf_doc(vec![adf_paragraph(nodes)])).await;
+    assert!(
+        body.ends_with(&format!("n9998{MARKER}")),
+        "{}",
+        &body[body.len() - 40..]
+    );
+    assert!(!body.contains("n9999") && body.contains("n9997 n9998"));
+    assert!(escaped_bytes(&body) <= 65_536);
+
+    // 6,000 paragraphs: the line breaks between them take 6 bytes each, so the size cut comes first.
+    let paragraphs: Vec<Value> = (1..=6_000)
+        .map(|i| adf_paragraph(vec![adf_text(&format!("p{i}"))]))
+        .collect();
+    let body = body_of(&fixture, adf_doc(paragraphs)).await;
+    assert!(body.starts_with("p1\n\np2\n\n") && body.ends_with(MARKER));
+    assert!(!body.contains("p6000") && escaped_bytes(&body) <= 65_536);
+
+    let comment = comment_body_of(
+        &fixture,
+        adf_doc(vec![adf_paragraph(vec![adf_text(&"c".repeat(20_000))])]),
+    )
+    .await;
+    assert!(comment.ends_with(MARKER) && escaped_bytes(&comment) <= 16_384);
+
+    let prefix = "https://example.org/";
+    let exact = format!("{prefix}{}", "a".repeat(2_048 - prefix.len()));
+    let over = format!("{exact}a");
+    let link = |href: &str| {
+        adf_doc(vec![adf_paragraph(vec![json!({
+            "type": "text", "text": "x",
+            "marks": [{"type": "link", "attrs": {"href": href}}]
+        })])])
+    };
+    assert_eq!(
+        body_of(&fixture, link(&exact)).await,
+        format!("[x]({exact})")
+    );
+    assert_eq!(body_of(&fixture, link(&over)).await, "x");
+
+    let marked = adf_doc(vec![adf_paragraph(vec![
+        json!({"type": "text", "text": "bold", "marks": [{"type": "strong"}]}),
+        adf_text(" and "),
+        json!({
+            "type": "text", "text": "link",
+            "marks": [{"type": "link", "attrs": {"href": "https://example.org/c"}}]
+        }),
+    ])]);
+    assert_eq!(
+        comment_body_of(&fixture, marked).await,
+        "**bold** and [link](https://example.org/c)"
+    );
+}
+
+/// A lone surrogate can't sit in the fixture files or in a Rust string, so this answer is raw
+/// JSON text with the escapes in it.
+#[tokio::test]
+async fn lone_surrogates_become_replacement_characters() {
+    let raw = r#"{"key":"PROJ-45","fields":{"summary":"T\ud800",
+        "status":{"name":"Open","statusCategory":{"key":"new"}},
+        "updated":"2026-03-03T17:05:06Z",
+        "description":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[
+            {"type":"text","text":"a\ud800b\udc00c😀"}]}]},
+        "comment":{"total":1,"comments":[{"author":{"displayName":"A\udc00"},
+            "created":"2026-03-03T17:05:06Z","body":null}]}}}"#;
+    let answer = CliAnswer::value(
+        LOOKUP,
+        CliValue::Json(raw.into()),
+        NOW - 1_000,
+        TraceOutcome::Ok,
+    );
+    let result = Fixture::new()
+        .detail(
+            detail_params(),
+            selected_issue("PROJ-45"),
+            vec![auth_ok(), answer],
+        )
+        .await;
+    let record = result.record();
+    assert_eq!(record["body_markdown"], "a\u{FFFD}b\u{FFFD}c😀");
+    assert_eq!(record["issue"]["title"], "T\u{FFFD}");
+    assert_eq!(record["comments"][0]["author"], "A\u{FFFD}");
+}
+
+#[tokio::test]
+async fn the_detail_fixtures_pass() {
+    let fixture = Fixture::new();
+    let file: Value = serde_json::from_str(DETAIL_CASES).unwrap();
+    assert_eq!(file["site"], SITE);
+    let cases = file["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 7);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let key = case["key"].as_str().unwrap();
+        let result = fixture
+            .detail(
+                detail_params(),
+                selected_issue(key),
+                vec![auth_ok(), json_answer(LOOKUP, &case["view"])],
+            )
+            .await;
+        assert_eq!(result.calls, [sign_in_call(), lookup_call(key)], "{name}");
+        assert_eq!(result.record(), &case["detail"], "{name}");
+        assert_eq!(result.valid().outcome(), ResultOutcome::Complete, "{name}");
+    }
+}
+
+type WorkItemEdit = (&'static str, Box<dyn Fn(&mut Value)>);
+
+#[tokio::test]
+async fn malformed_work_items_are_source_failed() {
+    let fixture = Fixture::new();
+    let edits: Vec<WorkItemEdit> = vec![
+        (
+            "a missing updated",
+            Box::new(|v| {
+                v["fields"].as_object_mut().unwrap().remove("updated");
+            }),
+        ),
+        (
+            "an invalid updated",
+            Box::new(|v| v["fields"]["updated"] = json!("yesterday")),
+        ),
+        (
+            "an impossible date",
+            Box::new(|v| v["fields"]["updated"] = json!("2026-02-30T10:00:00Z")),
+        ),
+        (
+            "an offset without minutes",
+            Box::new(|v| v["fields"]["updated"] = json!("2026-03-03T10:00:00+05")),
+        ),
+        (
+            "an unknown status category",
+            Box::new(|v| {
+                v["fields"]["status"]["statusCategory"]["key"] = json!("undefined");
+            }),
+        ),
+        (
+            "a non-string summary",
+            Box::new(|v| v["fields"]["summary"] = json!(7)),
+        ),
+        (
+            "a total below the page length",
+            Box::new(|v| {
+                v["fields"]["comment"] = json!({"total": 1, "comments": [
+                {"author": null, "created": "2026-03-03T10:00:00Z", "body": null},
+                {"author": null, "created": "2026-03-03T10:00:00Z", "body": null}]});
+            }),
+        ),
+        (
+            "an invalid comment time",
+            Box::new(|v| {
+                v["fields"]["comment"] = json!({"total": 1, "comments": [
+                {"author": null, "created": "2026-03-03", "body": null}]});
+            }),
+        ),
+        (
+            "a string description",
+            Box::new(|v| v["fields"]["description"] = json!("plain text")),
+        ),
+        (
+            "a non-string author name",
+            Box::new(|v| {
+                v["fields"]["comment"] = json!({"total": 1, "comments": [
+                {"author": {"displayName": 5}, "created": "2026-03-03T10:00:00Z", "body": null}]});
+            }),
+        ),
+        ("an invalid key", Box::new(|v| v["key"] = json!("proj-45"))),
+    ];
+    for (name, edit) in edits {
+        let mut view = detail_view("PROJ-45");
+        edit(&mut view);
+        let result = fixture
+            .detail(
+                detail_params(),
+                selected_issue("PROJ-45"),
+                vec![auth_ok(), json_answer(LOOKUP, &view)],
+            )
+            .await;
+        let (source, code, message) = result.error();
+        assert_eq!(
+            (source.as_str(), code.as_str()),
+            (LOOKUP, "source_failed"),
+            "{name}"
+        );
+        assert!(
+            message.starts_with("acli returned an invalid work item"),
+            "{name}: {message}"
+        );
+    }
+    let result = fixture
+        .detail(
+            detail_params(),
+            selected_issue("PROJ-45"),
+            vec![
+                auth_ok(),
+                json_answer(LOOKUP, &json!(["not", "an", "object"])),
+            ],
+        )
+        .await;
+    assert_eq!(result.error().1, "source_failed");
+}
+
+#[tokio::test]
+async fn comments_past_the_caps_are_counted_not_shown() {
+    let fixture = Fixture::new();
+    let comment = |body: &str| {
+        json!({
+            "author": {"displayName": "Ada Example"},
+            "created": "2026-03-03T10:00:00Z",
+            "body": adf_doc(vec![adf_paragraph(vec![adf_text(body)])])
+        })
+    };
+    let run = |view: Value| {
+        fixture.detail(
+            detail_params(),
+            selected_issue("PROJ-45"),
+            vec![auth_ok(), json_answer(LOOKUP, &view)],
+        )
+    };
+
+    let mut view = detail_view("PROJ-45");
+    view["fields"]["comment"] = json!({
+        "total": 150,
+        "comments": (0..150).map(|i| comment(&format!("note {i}"))).collect::<Vec<_>>()
+    });
+    let result = run(view).await;
+    let record = result.record();
+    assert_eq!(record["comments"].as_array().unwrap().len(), 100);
+    assert_eq!(record["comments_total"], 150);
+    assert_eq!(record["comments"][99]["body_markdown"], "note 99");
+
+    let mut view = detail_view("PROJ-45");
+    view["fields"]["comment"] = json!({
+        "total": 30,
+        "comments": (0..30).map(|_| comment(&"b".repeat(15_000))).collect::<Vec<_>>()
+    });
+    let result = run(view).await;
+    let record = result.record();
+    let kept = record["comments"].as_array().unwrap().len();
+    assert!((1..30).contains(&kept), "{kept} comments kept");
+    assert_eq!(record["comments_total"], 30);
+    assert!(record.to_string().len() <= 262_144);
+
+    let mut view = detail_view("PROJ-45");
+    view["fields"]["summary"] = json!("t".repeat(1_000));
+    view["fields"]["labels"] = json!((0..30).map(|i| format!("label-{i}")).collect::<Vec<_>>());
+    view["fields"]["comment"] = json!({
+        "total": 1,
+        "comments": [{
+            "author": {"displayName": "n".repeat(300)},
+            "created": "2026-03-03T10:00:00Z", "body": null
+        }]
+    });
+    let result = run(view).await;
+    let record = result.record();
+    let title = record["issue"]["title"].as_str().unwrap();
+    assert_eq!(title.len(), 512);
+    assert!(title.ends_with('…'));
+    assert_eq!(record["issue"]["labels"].as_array().unwrap().len(), 16);
+    let author = record["comments"][0]["author"].as_str().unwrap();
+    assert_eq!(author.len(), 256);
+    assert!(record.get("comments_total").is_none());
+}
+
+#[tokio::test]
+async fn a_pull_request_key_in_its_title_branch_or_body_shows_that_issue() {
+    let fixture = Fixture::new();
+    for (title, branch, body) in [
+        ("PROJ-45: fix it", "fix", "text"),
+        ("Fix it", "PROJ-45-fix", "text"),
+        ("Fix it", "fix", "Closes PROJ-45."),
+    ] {
+        let result = fixture
+            .detail(
+                detail_params(),
+                selected_pr(),
+                vec![
+                    gh_pr(title, branch, Some(body)),
+                    auth_ok(),
+                    json_answer(LOOKUP, &detail_view("PROJ-45")),
+                ],
+            )
+            .await;
+        assert_eq!(
+            result.calls,
+            [pr_call(), sign_in_call(), lookup_call("PROJ-45")],
+            "{title} / {branch} / {body}"
+        );
+        assert_eq!(result.record()["issue"]["ref"]["id"], "PROJ-45");
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_without_a_key_shows_empty() {
+    let fixture = Fixture::new();
+    for body in [None, Some(""), Some("no key here, proj-45 or P-1")] {
+        let result = fixture
+            .detail(
+                detail_params(),
+                selected_pr(),
+                vec![gh_pr("Fix it", "fix", body)],
+            )
+            .await;
+        assert_eq!(result.calls, [pr_call()]);
+        result.assert_empty();
+        assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+    }
+}
+
+#[tokio::test]
+async fn with_several_keys_the_first_of_the_project_wins_else_the_first() {
+    let fixture = Fixture::new();
+    let with = |project: Option<&str>| {
+        let mut params = detail_params();
+        if let Some(project) = project {
+            params["project"] = json!(project);
+        }
+        params
+    };
+    for (project, title, branch, body, key) in [
+        (
+            Some("PROJ"),
+            "UTF-8 fix",
+            "OPS-3-x",
+            "PROJ-9 PROJ-10",
+            "PROJ-9",
+        ),
+        (None, "OPS-1", "PROJ-2", "", "OPS-1"),
+        (None, "PROJ-3 and PROJ-2", "fix", "", "PROJ-3"),
+        (Some("PROJ"), "OPS-1", "fix", "PROJ-2", "PROJ-2"),
+        (None, "UTF-8 fix", "fix", "PROJ-2", "UTF-8"),
+    ] {
+        let result = fixture
+            .detail(
+                with(project),
+                selected_pr(),
+                vec![
+                    gh_pr(title, branch, Some(body)),
+                    auth_ok(),
+                    json_answer(LOOKUP, &detail_view(key)),
+                ],
+            )
+            .await;
+        assert_eq!(
+            result.calls,
+            [pr_call(), sign_in_call(), lookup_call(key)],
+            "{project:?} {title} {branch} {body}"
+        );
+    }
+
+    // D-AC3: with a project set and none of its keys in the text, nothing is shown.
+    let result = fixture
+        .detail(
+            with(Some("PROJ")),
+            selected_pr(),
+            vec![gh_pr("UTF-8 fix", "fix", Some("OPS-7"))],
+        )
+        .await;
+    assert_eq!(result.calls, [pr_call()]);
+    result.assert_empty();
+}
+
+#[tokio::test]
+async fn the_key_scan_follows_the_story_pattern_in_linear_time() {
+    let fixture = Fixture::new();
+    let long = format!("{} PROJ-5", "A".repeat(1_000_000));
+    let cases: Vec<(Option<&str>, String, Option<&str>)> = vec![
+        (None, "aPROJ-1".to_owned(), Some("PROJ-1")),
+        (Some("PROJ"), "XPROJ-1".to_owned(), None),
+        (None, "PROJ-12abc".to_owned(), Some("PROJ-12")),
+        (None, "A-1 AB-2".to_owned(), Some("AB-2")),
+        (None, "AB- x".to_owned(), None),
+        (None, "proj-45".to_owned(), None),
+        (None, "ABCDEFGHIJK-1".to_owned(), None),
+        (None, "PROJ-007".to_owned(), None),
+        (None, "AB_C-9".to_owned(), Some("AB_C-9")),
+        (None, long, Some("PROJ-5")),
+    ];
+    for (project, text, key) in cases {
+        let mut params = detail_params();
+        if let Some(project) = project {
+            params["project"] = json!(project);
+        }
+        let mut answers = vec![gh_pr(&text, "fix", None)];
+        let mut calls = vec![pr_call()];
+        if let Some(key) = key {
+            answers.push(auth_ok());
+            answers.push(json_answer(LOOKUP, &detail_view(key)));
+            calls.extend([sign_in_call(), lookup_call(key)]);
+        }
+        let result = fixture.detail(params, selected_pr(), answers).await;
+        assert_eq!(
+            result.calls,
+            calls,
+            "{}",
+            &text[text.len().saturating_sub(40)..]
+        );
+        if key.is_none() {
+            result.assert_empty();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_off_github_com_shows_empty_without_a_call() {
+    let fixture = Fixture::new();
+    let refs = [
+        json!({"backend": "github", "site": "ghe.example.com", "scope": "acme/widgets", "id": "7"}),
+        json!({"backend": "gitlab", "site": "github.com", "scope": "acme/widgets", "id": "7"}),
+        pr_ref("acme", "7"),
+        pr_ref("acme/widgets", "0"),
+        pr_ref("acme/widgets", "07"),
+        pr_ref("acme/widgets", "2147483648"),
+        pr_ref("acme/widgets", "7 --web"),
+    ];
+    for value in refs {
+        let selection = selection(&[("selected_pr", &value)], Some("selected_pr"));
+        let result = fixture
+            .detail(detail_params(), Some(selection), vec![])
+            .await;
+        assert!(result.calls.is_empty(), "{value}");
+        result.assert_empty();
+    }
+}
+
+#[tokio::test]
+async fn pull_request_read_failures_are_errors() {
+    let fixture = Fixture::new();
+    let cases = [
+        (exit_with(PR_READ, 4), "auth_required"),
+        (exit1(PR_READ), "source_failed"),
+        (
+            refused_by(
+                PR_READ,
+                CliErrorCode::SourceFailed,
+                "the command couldn't be started",
+            ),
+            "source_failed",
+        ),
+        (
+            refused_by(
+                PR_READ,
+                CliErrorCode::BadArgs,
+                "number doesn't match its range",
+            ),
+            "source_failed",
+        ),
+        (
+            refused_by(
+                PR_READ,
+                CliErrorCode::SourceTimeout,
+                "the command ran past its limit",
+            ),
+            "source_timeout",
+        ),
+        (
+            refused_by(
+                PR_READ,
+                CliErrorCode::RateLimited,
+                "the source is backing off",
+            ),
+            "rate_limited",
+        ),
+        (
+            json_answer(
+                PR_READ,
+                &json!({"number": 8, "title": "PROJ-1", "headRefName": "x", "body": null}),
+            ),
+            "source_failed",
+        ),
+        (
+            json_answer(
+                PR_READ,
+                &json!({"number": 7, "title": 1, "headRefName": "x"}),
+            ),
+            "source_failed",
+        ),
+        (json_answer(PR_READ, &json!([])), "source_failed"),
+    ];
+    for (answer, expected) in cases {
+        let result = fixture
+            .detail(
+                detail_params(),
+                selected_pr(),
+                vec![
+                    answer,
+                    auth_ok(),
+                    json_answer(LOOKUP, &detail_view("PROJ-1")),
+                ],
+            )
+            .await;
+        assert_eq!(result.calls, [pr_call()], "{expected}");
+        let (source, code, _) = result.error();
+        assert_eq!((source.as_str(), code.as_str()), (PR_READ, expected));
+    }
+}
+
+#[tokio::test]
+async fn a_key_the_site_does_not_hold_shows_empty() {
+    let fixture = Fixture::new();
+    let result = fixture
+        .detail(
+            detail_params(),
+            selected_issue("PROJ-404"),
+            vec![auth_ok(), exit1(LOOKUP)],
+        )
+        .await;
+    assert_eq!(result.calls, [sign_in_call(), lookup_call("PROJ-404")]);
+    result.assert_empty();
+    assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+
+    let result = fixture
+        .detail(
+            detail_params(),
+            selected_pr(),
+            vec![gh_pr("UTF-8", "fix", None), auth_ok(), exit1(LOOKUP)],
+        )
+        .await;
+    assert_eq!(
+        result.calls,
+        [pr_call(), sign_in_call(), lookup_call("UTF-8")]
+    );
+    result.assert_empty();
+}
+
+#[tokio::test]
+async fn a_failed_sign_in_check_is_an_error_and_skips_the_lookup() {
+    let fixture = Fixture::new();
+    let cases = [
+        (exit1(SIGN_IN), "source_failed", "acli jira auth status"),
+        (
+            refused_by(
+                SIGN_IN,
+                CliErrorCode::SourceTimeout,
+                "the command ran past its limit",
+            ),
+            "source_timeout",
+            "didn't answer in time",
+        ),
+        (
+            refused_by(
+                SIGN_IN,
+                CliErrorCode::RateLimited,
+                "the source is backing off",
+            ),
+            "rate_limited",
+            "backoff",
+        ),
+        (
+            refused_by(SIGN_IN, CliErrorCode::BadArgs, "no slots"),
+            "source_failed",
+            "takes no slots",
+        ),
+        (
+            refused_by(
+                SIGN_IN,
+                CliErrorCode::SourceFailed,
+                "the command couldn't be started",
+            ),
+            "source_failed",
+            "acli couldn't be started",
+        ),
+    ];
+    for (answer, expected, phrase) in cases {
+        let result = fixture
+            .detail(
+                detail_params(),
+                selected_issue("PROJ-45"),
+                vec![answer, json_answer(LOOKUP, &detail_view("PROJ-45"))],
+            )
+            .await;
+        assert_eq!(result.calls, [sign_in_call()], "{expected}");
+        let (source, code, message) = result.error();
+        assert_eq!((source.as_str(), code.as_str()), (SIGN_IN, expected));
+        assert!(message.contains(phrase), "{message}");
+        assert!(
+            message.contains("PROJ-45") || expected == "source_failed",
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn other_lookup_failures_are_errors() {
+    let fixture = Fixture::new();
+    let cases = [
+        (
+            refused_by(
+                LOOKUP,
+                CliErrorCode::SourceTimeout,
+                "the command ran past its limit",
+            ),
+            "source_timeout",
+            "didn't answer in time",
+        ),
+        (
+            refused_by(
+                LOOKUP,
+                CliErrorCode::RateLimited,
+                "the source is backing off",
+            ),
+            "rate_limited",
+            "waits out its backoff",
+        ),
+        (
+            refused_by(
+                LOOKUP,
+                CliErrorCode::BadArgs,
+                "key doesn't match its pattern",
+            ),
+            "source_failed",
+            "refused the work item key",
+        ),
+        (
+            refused_by(
+                LOOKUP,
+                CliErrorCode::SourceFailed,
+                "the command couldn't be started",
+            ),
+            "source_failed",
+            "acli couldn't be started",
+        ),
+        (
+            exit_with(LOOKUP, 2),
+            "source_failed",
+            "acli couldn't read PROJ-45",
+        ),
+        (
+            refused_by(
+                LOOKUP,
+                CliErrorCode::SourceFailed,
+                "the output isn't valid JSON",
+            ),
+            "source_failed",
+            "acli couldn't read PROJ-45",
+        ),
+    ];
+    for (answer, expected, phrase) in cases {
+        let result = fixture
+            .detail(
+                detail_params(),
+                selected_issue("PROJ-45"),
+                vec![auth_ok(), answer],
+            )
+            .await;
+        assert_eq!(
+            result.calls,
+            [sign_in_call(), lookup_call("PROJ-45")],
+            "{expected}"
+        );
+        let (source, code, message) = result.error();
+        assert_eq!((source.as_str(), code.as_str()), (LOOKUP, expected));
+        assert!(message.contains(phrase), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_selected_issue_of_another_site_or_backend_shows_empty() {
+    let fixture = Fixture::new();
+    let refs = [
+        json!({"backend": "jira", "site": "other.atlassian.net", "scope": "PROJ", "id": "PROJ-45"}),
+        json!({"backend": "github", "site": "github.com", "scope": "acme/widgets", "id": "45"}),
+        json!({"backend": "linear", "site": SITE, "scope": "PROJ", "id": "PROJ-45"}),
+        json!({"backend": "jira", "site": SITE, "scope": "PROJ", "id": "proj-45"}),
+        json!({"backend": "jira", "site": SITE, "scope": "PROJ", "id": "PROJ-0"}),
+        json!({"backend": "jira", "site": SITE, "scope": "OPS", "id": "PROJ-45"}),
+        json!("PROJ-45"),
+    ];
+    for value in refs {
+        let selection = selection(&[("selected_issue", &value)], Some("selected_issue"));
+        let result = fixture
+            .detail(detail_params(), Some(selection), vec![])
+            .await;
+        assert!(result.calls.is_empty(), "{value}");
+        result.assert_empty();
+    }
+    // The site is compared without regard to ASCII case, as a ref's site is.
+    let mut value = issue_ref("PROJ-45");
+    value["site"] = json!("ACME.atlassian.net");
+    let selection = selection(&[("selected_issue", &value)], Some("selected_issue"));
+    let result = fixture
+        .detail(
+            detail_params(),
+            Some(selection),
+            vec![auth_ok(), json_answer(LOOKUP, &detail_view("PROJ-45"))],
+        )
+        .await;
+    assert_eq!(result.calls, [sign_in_call(), lookup_call("PROJ-45")]);
+}
+
+/// A folder check that accepts every space.
+struct AnyDir;
+
+impl ProjectDirs for AnyDir {
+    fn check_dir(&self, _: &SpaceId, _: &str) -> Result<(), DirRefusal> {
+        Ok(())
+    }
+}
+
+/// When a test fails inside a thread scope, moves the fake clock past every deadline so the
+/// callers still blocked leave: a broken behaviour fails the test and never hangs the binary.
+struct Unstick<'a>(&'a FakeMonotonic, &'a SourceBroker);
+
+impl Drop for Unstick<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.set(u64::MAX);
+            self.1.recheck();
+        }
+    }
+}
+
+/// The real broker over the README's allowlist and a fake process runner: acli and gh are
+/// never started.
+struct BrokerRig {
+    broker: Arc<SourceBroker>,
+    runner: Arc<FakeSourceRunner>,
+    clock: Arc<FakeMonotonic>,
+    fixture: Fixture,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl BrokerRig {
+    fn new() -> Self {
+        let runner = Arc::new(FakeSourceRunner::new());
+        let clock = Arc::new(FakeMonotonic::new(0));
+        let broker = Arc::new(SourceBroker::new(SourceParts {
+            settings: Arc::new(FixedSettings::loaded(&approve_all(&readme_settings()))),
+            runner: runner.clone(),
+            mcp_runner: Arc::new(NoMcpRunner),
+            dirs: Arc::new(AnyDir),
+            clock: clock.clone(),
+            wall: Arc::new(FakeWallClock::new(NOW)),
+        }));
+        let sources: Arc<dyn CliSources> = broker.clone();
+        Self {
+            broker,
+            runner,
+            clock,
+            fixture: Fixture::over(Arc::new(Scripted::default()), sources),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        }
+    }
+
+    /// A run of the detail panel with `selection`, whose commands end as `ends` says, one after
+    /// the other. It checks each start as it comes, so a run that starts fewer or more
+    /// commands than `ends` has fails.
+    fn run(&self, selection: Option<SelectionContext>, ends: Vec<CommandEnd>) -> Executed {
+        let first = self.runner.starts();
+        let count = ends.len();
+        let result = thread::scope(|scope| {
+            let _unstick = Unstick(&self.clock, &self.broker);
+            let handle = scope.spawn(|| {
+                self.runtime
+                    .block_on(self.fixture.detail_run(detail_params(), selection, true))
+            });
+            for (i, end) in ends.into_iter().enumerate() {
+                assert!(self.runner.wait_for_starts(first + i + 1));
+                self.runner.finish(first + i, end);
+            }
+            handle.join().unwrap()
+        });
+        assert_eq!(
+            self.runner.starts(),
+            first + count,
+            "the commands the run started"
+        );
+        result
+    }
+
+    fn lookup(&self, key: &str) -> Executed {
+        self.run(
+            selected_issue(key),
+            vec![
+                CommandEnd::Exited {
+                    stdout: b"\xE2\x9C\x93 Authenticated".to_vec(),
+                },
+                CommandEnd::Failed(CommandFailure::Status(1)),
+            ],
+        )
+    }
+}
+
+fn exited(value: &Value) -> CommandEnd {
+    CommandEnd::Exited {
+        stdout: value.to_string().into_bytes(),
+    }
+}
+
+fn signed_in() -> CommandEnd {
+    CommandEnd::Exited {
+        stdout: "✓ Authenticated".as_bytes().to_vec(),
+    }
+}
+
+/// AC4 and AC7 through the real broker: a key the site doesn't hold shows empty on every refresh
+/// and every quick re-selection, and a failing check or a timed-out lookup still backs off.
+#[test]
+fn a_key_the_site_does_not_hold_stays_empty_across_refreshes_and_reselection() {
+    let rig = BrokerRig::new();
+
+    for i in 0..12 {
+        rig.clock.set(i * 60_000);
+        let result = rig.lookup("PROJ-404");
+        result.assert_empty();
+        assert_eq!(
+            result.valid().outcome(),
+            ResultOutcome::Complete,
+            "refresh {i}"
+        );
+    }
+
+    // Quick re-selection: the same instant, so no backoff has elapsed.
+    for _ in 0..3 {
+        rig.lookup("PROJ-404").assert_empty();
+    }
+
+    // Switching between a held key and a missing one at the same instant.
+    let held = || {
+        rig.run(
+            selected_issue("PROJ-45"),
+            vec![signed_in(), exited(&detail_view("PROJ-45"))],
+        )
+    };
+    assert_eq!(held().record()["issue"]["ref"]["id"], "PROJ-45");
+    rig.lookup("PROJ-404").assert_empty();
+    assert_eq!(held().record()["issue"]["ref"]["id"], "PROJ-45");
+
+    // An issue and then a pull request at the same instant: the panel shows what was selected last.
+    let both = |last: &str| {
+        let issue = issue_ref("PROJ-45");
+        let pr = pr_ref("acme/widgets", "7");
+        selection(
+            &[("selected_issue", &issue), ("selected_pr", &pr)],
+            Some(last),
+        )
+    };
+    let from_pr = rig.run(
+        Some(both("selected_pr")),
+        vec![
+            exited(&json!({"number": 7, "title": "OPS-7 fix", "headRefName": "x", "body": ""})),
+            signed_in(),
+            exited(&detail_view("OPS-7")),
+        ],
+    );
+    assert_eq!(from_pr.record()["issue"]["ref"]["id"], "OPS-7");
+    let from_issue = rig.run(
+        Some(both("selected_issue")),
+        vec![signed_in(), exited(&detail_view("PROJ-45"))],
+    );
+    assert_eq!(from_issue.record()["issue"]["ref"]["id"], "PROJ-45");
+
+    // Failures that aren't a not-found exit still back off.
+    rig.clock.set(20 * 60_000);
+    let result = rig.run(
+        selected_issue("PROJ-45"),
+        vec![CommandEnd::Failed(CommandFailure::Status(1))],
+    );
+    let (source, code, _) = result.error();
+    assert_eq!((source.as_str(), code.as_str()), (SIGN_IN, "source_failed"));
+    let result = rig.run(selected_issue("PROJ-45"), vec![]);
+    let (source, code, _) = result.error();
+    assert_eq!((source.as_str(), code.as_str()), (SIGN_IN, "rate_limited"));
+
+    rig.clock.set(20 * 60_000 + 11_000);
+    let result = rig.run(
+        selected_issue("PROJ-45"),
+        vec![signed_in(), CommandEnd::TimedOut],
+    );
+    let (source, code, _) = result.error();
+    assert_eq!((source.as_str(), code.as_str()), (LOOKUP, "source_timeout"));
+    let result = rig.run(selected_issue("PROJ-45"), vec![signed_in()]);
+    let (source, code, _) = result.error();
+    assert_eq!((source.as_str(), code.as_str()), (LOOKUP, "rate_limited"));
+}
+
+#[tokio::test]
+async fn with_last_null_and_both_keys_the_issue_shows() {
+    let fixture = Fixture::new();
+    let issue = issue_ref("PROJ-45");
+    let pr = pr_ref("acme/widgets", "7");
+    let result = fixture
+        .detail(
+            detail_params(),
+            Some(selection(
+                &[("selected_issue", &issue), ("selected_pr", &pr)],
+                None,
+            )),
+            vec![auth_ok(), json_answer(LOOKUP, &detail_view("PROJ-45"))],
+        )
+        .await;
+    assert_eq!(result.calls, [sign_in_call(), lookup_call("PROJ-45")]);
+    assert_eq!(result.record()["issue"]["ref"]["id"], "PROJ-45");
+
+    // The first held key is followed whatever it holds: there is no fall-through to the other.
+    let github_issue =
+        json!({"backend": "github", "site": "github.com", "scope": "acme/widgets", "id": "5"});
+    let result = fixture
+        .detail(
+            detail_params(),
+            Some(selection(
+                &[("selected_issue", &github_issue), ("selected_pr", &pr)],
+                None,
+            )),
+            vec![gh_pr("PROJ-45", "x", None)],
+        )
+        .await;
+    assert!(result.calls.is_empty());
+    result.assert_empty();
+
+    let result = fixture
+        .detail(
+            detail_params(),
+            Some(selection(&[("selected_pr", &pr)], None)),
+            vec![
+                gh_pr("PROJ-45", "x", None),
+                auth_ok(),
+                json_answer(LOOKUP, &detail_view("PROJ-45")),
+            ],
+        )
+        .await;
+    assert_eq!(
+        result.calls,
+        [pr_call(), sign_in_call(), lookup_call("PROJ-45")]
+    );
+}
+
+#[tokio::test]
+async fn after_the_pr_is_cleared_the_issue_shows() {
+    let fixture = Fixture::new();
+    let issue = issue_ref("PROJ-45");
+    let pr = pr_ref("acme/widgets", "7");
+    let result = fixture
+        .detail(
+            detail_params(),
+            Some(selection(
+                &[("selected_issue", &issue), ("selected_pr", &pr)],
+                Some("selected_pr"),
+            )),
+            vec![
+                gh_pr("OPS-7 fix", "x", None),
+                auth_ok(),
+                json_answer(LOOKUP, &detail_view("OPS-7")),
+            ],
+        )
+        .await;
+    assert_eq!(result.record()["issue"]["ref"]["id"], "OPS-7");
+
+    let result = fixture
+        .detail(
+            detail_params(),
+            Some(selection(
+                &[("selected_issue", &issue)],
+                Some("selected_issue"),
+            )),
+            vec![auth_ok(), json_answer(LOOKUP, &detail_view("PROJ-45"))],
+        )
+        .await;
+    assert_eq!(result.calls, [sign_in_call(), lookup_call("PROJ-45")]);
+    assert_eq!(result.record()["issue"]["ref"]["id"], "PROJ-45");
+}
+
+#[tokio::test]
+async fn a_click_on_an_issue_after_a_pr_and_back_switches_the_issue() {
+    let fixture = Fixture::new();
+    let issue = issue_ref("PROJ-45");
+    let pr = pr_ref("acme/widgets", "7");
+    for (last, shows) in [
+        ("selected_pr", "OPS-7"),
+        ("selected_issue", "PROJ-45"),
+        ("selected_pr", "OPS-7"),
+    ] {
+        let mut answers = vec![];
+        if last == "selected_pr" {
+            answers.push(gh_pr("OPS-7 fix", "x", None));
+        }
+        answers.push(auth_ok());
+        answers.push(json_answer(LOOKUP, &detail_view(shows)));
+        let result = fixture
+            .detail(
+                detail_params(),
+                Some(selection(
+                    &[("selected_issue", &issue), ("selected_pr", &pr)],
+                    Some(last),
+                )),
+                answers,
+            )
+            .await;
+        assert_eq!(result.record()["issue"]["ref"]["id"], shows, "{last}");
+    }
+}
+
+#[tokio::test]
+async fn without_a_selection_snapshot_the_detail_is_empty() {
+    let result = Fixture::new()
+        .detail(detail_params(), None, vec![auth_ok()])
+        .await;
+    assert!(result.calls.is_empty());
+    result.assert_empty();
+
+    let issue = issue_ref("PROJ-45");
+    for last in [Some("selected_pr"), Some("elsewhere")] {
+        let result = Fixture::new()
+            .detail(
+                detail_params(),
+                Some(selection(&[("selected_issue", &issue)], last)),
+                vec![auth_ok()],
+            )
+            .await;
+        assert!(result.calls.is_empty(), "{last:?}");
+        result.assert_empty();
+    }
+}
+
+#[tokio::test]
+async fn detail_params_are_checked_again() {
+    let fixture = Fixture::new();
+    for params in [
+        json!({}),
+        json!({"site": null}),
+        json!({"site": "ACME.atlassian.net"}),
+        json!({"site": SITE, "project": "ABCDEFGHIJK"}),
+        json!({"site": SITE, "project": null}),
+        json!({"site": SITE, "project": "proj"}),
+    ] {
+        let result = fixture
+            .detail_raw(
+                params.clone(),
+                selected_issue("PROJ-45"),
+                vec![auth_ok(), json_answer(LOOKUP, &detail_view("PROJ-45"))],
+            )
+            .await;
+        assert!(result.calls.is_empty(), "{params}");
+        let (source, code, message) = result.error();
+        assert_eq!(
+            (source.as_str(), code.as_str()),
+            (LOOKUP, "source_failed"),
+            "{params}"
+        );
+        assert!(message.contains("site or project"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn an_unapproved_detail_source_fails_the_run_with_not_approved() {
+    let fixture = Fixture::new();
+    let cases = [
+        (selected_issue("PROJ-45"), vec![CliAnswer::denied()]),
+        (
+            selected_issue("PROJ-45"),
+            vec![auth_ok(), CliAnswer::denied()],
+        ),
+        (selected_pr(), vec![CliAnswer::denied()]),
+    ];
+    for (selection, answers) in cases {
+        let result = fixture.detail(detail_params(), selection, answers).await;
+        assert_failure(&result, RunErrorCode::NotApproved);
+    }
+}
+
+// --- Packaging.
+
+#[test]
+fn the_issue_detail_panel_type_follows_both_keys() {
+    let manifest = manifest();
+    let panel = &manifest.panels[DETAIL];
+    assert_eq!(panel.title, "Issue detail");
+    assert_eq!(
+        panel.kind.as_ref().unwrap().to_string(),
+        "combine@1/issue-detail"
+    );
+    let reads: Vec<String> = panel
+        .reads
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(reads, ["combine@1/issue-list", "combine@1/pr-list"]);
+    assert_eq!(panel.loader, DETAIL_LOADER);
+    assert_eq!(panel.refresh, RefreshPolicy::Interval { secs: 60 });
+    assert!(panel.produces.is_none() && panel.columns.is_none() && panel.paging.is_none());
+    let required: Vec<&str> = panel.params.required.iter().map(String::as_str).collect();
+    assert_eq!(required, ["site"]);
+    let names: Vec<&str> = panel.params.properties.keys().map(String::as_str).collect();
+    assert_eq!(names, ["project", "site"]);
+    for (name, setting) in [("project", "jira.project"), ("site", "jira.site")] {
+        let list = param(&manifest, name);
+        let detail = manifest.panels[DETAIL].params.properties[name].clone();
+        assert_eq!(detail.setting.as_deref(), Some(setting), "{name}");
+        assert_eq!(detail.pattern, list.pattern, "{name}");
+        assert_eq!(detail.max_length, list.max_length, "{name}");
+        assert_eq!(detail.kind, ParamKind::String, "{name}");
+        assert!(detail.default.is_none(), "{name}");
+    }
+
+    let fixture = Fixture::new();
+    let (resolved, kinds) = fixture.resolve_ref(&format!("jira@2/{DETAIL}")).unwrap();
+    assert_eq!(resolved.panel_type.loader, DETAIL_LOADER);
+    let keys: Vec<&str> = kinds
+        .reads
+        .iter()
+        .map(|read| match read {
+            ManifestRead::Reference { key, .. } => key.as_str(),
+            ManifestRead::Default { .. } => panic!("the reads are explicit"),
+        })
+        .collect();
+    assert_eq!(keys, ["selected_issue", "selected_pr"]);
+    assert_eq!(
+        kinds.filled.unwrap().record_type_name(),
+        "combine/issue_detail@1"
+    );
+}
+
+/// The detail loader's own checks are the manifest's patterns, as the list loader's are.
+#[test]
+fn the_detail_loader_checks_the_manifests_patterns() {
+    let manifest = manifest();
+    let loader = file_text(DETAIL_LOADER);
+    let detail = &manifest.panels[DETAIL].params.properties;
+    for (name, constant) in [("project", "PROJECT"), ("site", "SITE")] {
+        let pattern = detail[name].pattern.as_ref().unwrap().text.clone();
+        let max = detail[name].max_length.unwrap();
+        for line in [
+            format!("const {constant} = /{pattern}/;"),
+            format!("const {constant}_MAX = {max};"),
+        ] {
+            assert!(loader.contains(&line), "the detail loader has {line}");
+        }
+    }
+}
+
+fn words_of(entry: &CliEntry) -> Vec<String> {
+    entry
+        .args
+        .iter()
+        .map(|word| match word {
+            ArgWord::Literal(text) => text.clone(),
+            ArgWord::Slot(name) => format!("{{{name}}}"),
+        })
+        .collect()
+}
+
+const DETAIL_FIELDS: &str = "summary,status,assignee,priority,labels,description,comment,updated";
+
+#[test]
+fn the_issue_detail_entry_takes_one_key() {
+    let entry = readme_entry_by(LOOKUP);
+    let words = [
+        "jira",
+        "workitem",
+        "view",
+        "{key}",
+        "--fields",
+        DETAIL_FIELDS,
+        "--json",
+    ];
+    assert_eq!(words_of(&entry), words);
+    assert_eq!(entry.program, "/opt/homebrew/bin/acli");
+    assert_eq!(entry.output, Some(OutputFormat::Json));
+    assert_eq!(entry.timeout_ms, Some(8_000));
+    assert_eq!(entry.ttl_ms, Some(0));
+    assert!(entry.env.is_empty());
+    assert_eq!(
+        entry.not_found,
+        Some(NotFoundExit {
+            status: 1,
+            check: SIGN_IN.to_owned()
+        })
+    );
+    let names: BTreeSet<&str> = entry.slots.keys().map(String::as_str).collect();
+    assert_eq!(names, BTreeSet::from(["key"]));
+
+    let resolves = |slots: &Value| entry.resolve(Some(&slots.to_string()));
+    for key in ["PROJ-45", "AB_-1", "ABCDEFGHIJ-1234567890123456"] {
+        let argv = resolves(&json!({ "key": key })).unwrap();
+        let expected: Vec<String> = words
+            .iter()
+            .map(|word| if *word == "{key}" { key } else { word }.to_owned())
+            .collect();
+        assert_eq!(argv, expected);
+    }
+    let long_number = format!("PROJ-{}", "1".repeat(17));
+    for bad in [
+        "proj-45",
+        "PROJ-0",
+        "PROJ-045",
+        "-PROJ-1",
+        "PROJ-1 PROJ-2",
+        "PROJ-1,PROJ-2",
+        "PROJ-1\n",
+        "--json",
+        "A-1",
+        "ABCDEFGHIJK-1",
+        long_number.as_str(),
+        "",
+    ] {
+        assert!(resolves(&json!({ "key": bad })).is_err(), "{bad:?}");
+    }
+    assert!(resolves(&json!({})).is_err(), "a missing slot");
+    assert!(resolves(&json!({"key": 45})).is_err(), "a number");
+}
+
+#[test]
+fn the_pr_view_entry_takes_a_number_and_a_github_com_repo() {
+    let entry = readme_entry_by(PR_READ);
+    assert_eq!(
+        words_of(&entry),
+        [
+            "pr",
+            "view",
+            "{number}",
+            "--json",
+            "number,title,headRefName,body",
+            "--repo",
+            "{repo}"
+        ]
+    );
+    assert_eq!(entry.program, "/opt/homebrew/bin/gh");
+    assert_eq!(entry.output, Some(OutputFormat::Json));
+    assert_eq!(entry.timeout_ms, Some(8_000));
+    assert_eq!(entry.ttl_ms, Some(0));
+    assert!(entry.env.is_empty() && entry.not_found.is_none());
+    assert_eq!(
+        entry.slots["number"],
+        Slot::Integer {
+            min: 1,
+            max: 2_147_483_647
+        }
+    );
+    let resolves = |number: Value, repo: &str| {
+        entry.resolve(Some(&json!({"number": number, "repo": repo}).to_string()))
+    };
+    let argv = resolves(json!(7), "github.com/acme/widgets").unwrap();
+    assert_eq!(argv[2], "7");
+    assert_eq!(argv[6], "github.com/acme/widgets");
+    for repo in [
+        "github.com/a/.github",
+        "github.com/a-b/x_y.z",
+        "github.com/a/..b",
+    ] {
+        assert!(resolves(json!(1), repo).is_ok(), "{repo}");
+    }
+    for repo in [
+        "acme/widgets",
+        "ghe.example.com/acme/widgets",
+        "github.com/acme",
+        "github.com/acme/widgets/x",
+        "github.com/-acme/widgets",
+        "github.com/acme/widgets --web",
+        "github.com/acme/widgets\n",
+    ] {
+        assert!(resolves(json!(1), repo).is_err(), "{repo:?}");
+    }
+    for number in [json!(0), json!(2_147_483_648_u64), json!("7"), json!(1.5)] {
+        assert!(
+            resolves(number.clone(), "github.com/acme/widgets").is_err(),
+            "{number}"
+        );
+    }
+}
+
+#[test]
+fn the_auth_status_entry_takes_no_slots() {
+    let entry = readme_entry_by(SIGN_IN);
+    assert_eq!(words_of(&entry), ["jira", "auth", "status"]);
+    assert!(entry.slots.is_empty());
+    assert_eq!(entry.program, "/opt/homebrew/bin/acli");
+    assert_eq!(entry.output, Some(OutputFormat::Text));
+    assert_eq!(entry.timeout_ms, Some(8_000));
+    assert_eq!(entry.ttl_ms, Some(0));
+    assert!(entry.env.is_empty() && entry.not_found.is_none());
+    assert_eq!(entry.resolve(None).unwrap(), ["jira", "auth", "status"]);
+    assert!(entry.resolve(Some(r#"{"x":"y"}"#)).is_err());
+}
+
+#[test]
+fn the_readme_lists_the_hand_check() {
+    let readme = file_text("README.md");
+    let (_, section) = readme
+        .split_once("## Check the commands by hand")
+        .expect("the README has the hand check");
+    let section = section.split_once("\n## ").map_or(section, |(s, _)| s);
+    assert!(section.contains("acli jira auth status"));
+    let fields = words_of(&readme_entry_by(LOOKUP))
+        .into_iter()
+        .skip_while(|word| word != "--fields")
+        .nth(1)
+        .unwrap();
+    let view_lines: Vec<&str> = section
+        .lines()
+        .filter(|line| line.contains("workitem view"))
+        .collect();
+    assert_eq!(view_lines.len(), 2);
+    for line in view_lines {
+        assert!(
+            line.contains(&format!(" --fields {fields} --json;")),
+            "{line}"
+        );
+    }
+    let pr_line = section
+        .lines()
+        .find(|line| line.contains("gh pr view"))
+        .expect("a gh pr view line");
+    assert!(pr_line.contains("--json number,title,headRefName,body"));
+}
+
+#[test]
+fn the_readme_has_upgrade_notes_from_2_0_0_to_2_1_0() {
+    let readme = file_text("README.md");
+    let (_, upgrade) = readme
+        .split_once("## Upgrading from 2.0.0 to 2.1.0")
+        .expect("the README has the 2.1.0 notes");
+    let section = upgrade.split_once("\n## ").map_or(upgrade, |(s, _)| s);
+    for needle in [
+        "`jira-issue-detail`",
+        "`jira-auth-status`",
+        "`jira-pr-view`",
+        "combine approvals approve jira-issue-detail",
+        "combine approvals approve jira-auth-status",
+        "combine approvals approve jira-pr-view",
+        "`not_found`",
+        "Check the commands by hand",
+        "combine plugin install plugins/jira",
+        "`2.1.0`",
+        "`.workspace/plugins.lock.json`",
+        "`lockfile_mismatch`",
+        "Review and approve",
+        "`jira@2/issue-detail`",
+    ] {
+        assert!(section.contains(needle), "the notes have {needle}");
+    }
+    assert!(!section.contains("```json"));
+    assert!(
+        readme.find("## Upgrading from 2.0.0 to 2.1.0").unwrap()
+            < readme.find("## Upgrading to 2.0.0").unwrap()
+    );
+}
+
+/// The README's pair: removing the check while keeping the entry that names it makes the whole
+/// file invalid, which is why the README says to keep, merge or remove them together.
+#[test]
+fn the_not_found_entry_needs_its_check_in_the_same_file() {
+    let mut settings: Value = serde_json::from_str(&readme_settings()).unwrap();
+    let entries = settings["cli"].as_array_mut().unwrap();
+    entries.retain(|entry| entry["label"] != SIGN_IN);
+    let refused = parse_host_settings(&settings.to_string()).unwrap_err();
+    assert!(
+        refused
+            .detail
+            .contains("not_found.check must name another run entry"),
+        "{}",
+        refused.detail
+    );
+    let entries = settings["cli"].as_array_mut().unwrap();
+    entries.retain(|entry| entry["label"] != LOOKUP);
+    assert!(parse_host_settings(&settings.to_string()).is_ok());
 }

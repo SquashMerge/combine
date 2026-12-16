@@ -162,6 +162,20 @@ impl KindIndex {
             .cloned()
     }
 
+    /// The built-in kinds, in the order they are compiled in.
+    pub fn built_ins(&self) -> &'static [Arc<Kind>] {
+        built_in_kinds().unwrap_or(&[])
+    }
+
+    /// The kinds of the loaded plugin whose hash is `plugin_hash`, in kind-name order; none for
+    /// a hash that isn't loaded.
+    pub fn plugin_kinds(&self, plugin_hash: &str) -> impl Iterator<Item = &Arc<Kind>> {
+        self.plugins
+            .get(plugin_hash)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+    }
+
     /// The kind `name` of the loaded plugin whose hash is `plugin_hash`.
     pub fn plugin_kind(&self, plugin_hash: &str, name: &str) -> Option<Arc<Kind>> {
         self.plugins.get(plugin_hash)?.get(name).cloned()

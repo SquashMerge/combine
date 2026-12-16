@@ -1,0 +1,740 @@
+{
+  "site": "acme.atlassian.net",
+  "cases": [
+    {
+      "name": "full",
+      "key": "PROJ-45",
+      "view": {
+        "key": "PROJ-45",
+        "expand": "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations",
+        "fields": {
+          "summary": "Fix the login redirect",
+          "status": {
+            "name": "In Progress",
+            "id": "10001",
+            "self": "https://jira.internal.example/rest/api/3/status/10001",
+            "statusCategory": {
+              "key": "indeterminate",
+              "id": 4,
+              "name": "indeterminate",
+              "self": "https://jira.internal.example/rest/api/3/statuscategory/4"
+            }
+          },
+          "assignee": {
+            "accountId": "5b10a2844c20165700ede21f",
+            "accountType": "atlassian",
+            "active": true,
+            "displayName": "Ada Example",
+            "self": "https://jira.internal.example/rest/api/3/user?accountId=5b10a2844c20165700ede21f",
+            "timeZone": "America/New_York"
+          },
+          "priority": {
+            "name": "High",
+            "id": "3",
+            "self": "https://jira.internal.example/rest/api/3/priority/3"
+          },
+          "labels": [
+            "backend",
+            "ui"
+          ],
+          "description": {
+            "type": "doc",
+            "version": 1,
+            "content": [
+              {
+                "type": "heading",
+                "attrs": {
+                  "level": 2
+                },
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "Cause"
+                  }
+                ]
+              },
+              {
+                "type": "paragraph",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "The "
+                  },
+                  {
+                    "type": "text",
+                    "text": "redirect",
+                    "marks": [
+                      {
+                        "type": "em"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "text",
+                    "text": " drops the "
+                  },
+                  {
+                    "type": "text",
+                    "text": "query",
+                    "marks": [
+                      {
+                        "type": "link",
+                        "attrs": {
+                          "href": "https://example.org/q"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "bulletList",
+                "content": [
+                  {
+                    "type": "listItem",
+                    "content": [
+                      {
+                        "type": "paragraph",
+                        "content": [
+                          {
+                            "type": "text",
+                            "text": "one"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "listItem",
+                    "content": [
+                      {
+                        "type": "paragraph",
+                        "content": [
+                          {
+                            "type": "text",
+                            "text": "two"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "updated": "2026-03-03T17:05:06.123+0530",
+          "comment": {
+            "comments": [
+              {
+                "author": {
+                  "accountId": "5b10a2844c20165700ede21f",
+                  "accountType": "atlassian",
+                  "active": true,
+                  "displayName": "Grace Sample",
+                  "self": "https://jira.internal.example/rest/api/3/user?accountId=5b10a2844c20165700ede21f",
+                  "timeZone": "America/New_York"
+                },
+                "created": "2026-03-01T09:15:00.000-0800",
+                "updated": "2026-03-01T09:15:00.000-0800",
+                "id": "1",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "body": {
+                  "type": "doc",
+                  "version": 1,
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "Looks "
+                        },
+                        {
+                          "type": "text",
+                          "text": "good",
+                          "marks": [
+                            {
+                              "type": "strong"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "author": {
+                  "accountId": "5b10a2844c20165700ede21f",
+                  "accountType": "atlassian",
+                  "active": true,
+                  "displayName": "Ada Example",
+                  "self": "https://jira.internal.example/rest/api/3/user?accountId=5b10a2844c20165700ede21f",
+                  "timeZone": "America/New_York"
+                },
+                "created": "2026-03-02T10:00:00.000Z",
+                "updated": "2026-03-02T10:00:00.000Z",
+                "id": "1",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "body": {
+                  "type": "doc",
+                  "version": 1,
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "Thanks"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "maxResults": 100,
+            "startAt": 0,
+            "total": 2
+          }
+        },
+        "id": "10045",
+        "self": "https://jira.internal.example/rest/api/3/issue/10045"
+      },
+      "detail": {
+        "issue": {
+          "ref": {
+            "backend": "jira",
+            "site": "acme.atlassian.net",
+            "scope": "PROJ",
+            "id": "PROJ-45"
+          },
+          "title": "Fix the login redirect",
+          "state": "InProgress",
+          "native_state": "In Progress",
+          "url": "https://acme.atlassian.net/browse/PROJ-45",
+          "updated_at": "2026-03-03T17:05:06.123+05:30",
+          "assignees": [
+            "Ada Example"
+          ],
+          "labels": [
+            "backend",
+            "ui"
+          ],
+          "priority": "High",
+          "native_priority": "High"
+        },
+        "body_markdown": "## Cause\n\nThe *redirect* drops the [query](https://example.org/q)\n\n- one\n- two",
+        "comments": [
+          {
+            "author": "Grace Sample",
+            "created_at": "2026-03-01T09:15:00.000-08:00",
+            "body_markdown": "Looks **good**"
+          },
+          {
+            "author": "Ada Example",
+            "created_at": "2026-03-02T10:00:00.000Z",
+            "body_markdown": "Thanks"
+          }
+        ]
+      }
+    },
+    {
+      "name": "minimal",
+      "key": "PROJ-46",
+      "view": {
+        "expand": "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations",
+        "fields": {
+          "summary": "Bare",
+          "status": {
+            "name": "To Do",
+            "id": "10001",
+            "self": "https://jira.internal.example/rest/api/3/status/10001",
+            "statusCategory": {
+              "key": "new",
+              "id": 4,
+              "name": "new",
+              "self": "https://jira.internal.example/rest/api/3/statuscategory/4"
+            }
+          },
+          "assignee": null,
+          "priority": null,
+          "labels": [],
+          "description": null,
+          "updated": "2026-01-05T08:00:00Z"
+        },
+        "id": "10045",
+        "self": "https://jira.internal.example/rest/api/3/issue/10045"
+      },
+      "detail": {
+        "issue": {
+          "ref": {
+            "backend": "jira",
+            "site": "acme.atlassian.net",
+            "scope": "PROJ",
+            "id": "PROJ-46"
+          },
+          "title": "Bare",
+          "state": "Open",
+          "native_state": "To Do",
+          "url": "https://acme.atlassian.net/browse/PROJ-46",
+          "updated_at": "2026-01-05T08:00:00Z",
+          "assignees": [],
+          "labels": [],
+          "priority": "None"
+        },
+        "body_markdown": "",
+        "comments": []
+      }
+    },
+    {
+      "name": "partial-comment-page",
+      "key": "PROJ-47",
+      "view": {
+        "key": "PROJ-47",
+        "expand": "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations",
+        "fields": {
+          "summary": "Many comments",
+          "status": {
+            "name": "Done",
+            "id": "10001",
+            "self": "https://jira.internal.example/rest/api/3/status/10001",
+            "statusCategory": {
+              "key": "done",
+              "id": 4,
+              "name": "done",
+              "self": "https://jira.internal.example/rest/api/3/statuscategory/4"
+            }
+          },
+          "assignee": null,
+          "priority": null,
+          "labels": [],
+          "description": null,
+          "updated": "2026-03-03T17:05:06.123+0530",
+          "comment": {
+            "comments": [
+              {
+                "author": {
+                  "accountId": "5b10a2844c20165700ede21f",
+                  "accountType": "atlassian",
+                  "active": true,
+                  "displayName": "Ada Example",
+                  "self": "https://jira.internal.example/rest/api/3/user?accountId=5b10a2844c20165700ede21f",
+                  "timeZone": "America/New_York"
+                },
+                "created": "2026-03-01T10:00:00.000+0100",
+                "updated": "2026-03-01T10:00:00.000+0100",
+                "id": "1",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "body": {
+                  "type": "doc",
+                  "version": 1,
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "Note 1"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "author": {
+                  "accountId": "5b10a2844c20165700ede21f",
+                  "accountType": "atlassian",
+                  "active": true,
+                  "displayName": "Ada Example",
+                  "self": "https://jira.internal.example/rest/api/3/user?accountId=5b10a2844c20165700ede21f",
+                  "timeZone": "America/New_York"
+                },
+                "created": "2026-03-02T10:00:00.000+0100",
+                "updated": "2026-03-02T10:00:00.000+0100",
+                "id": "1",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "body": {
+                  "type": "doc",
+                  "version": 1,
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "Note 2"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "author": {
+                  "accountId": "5b10a2844c20165700ede21f",
+                  "accountType": "atlassian",
+                  "active": true,
+                  "displayName": "Ada Example",
+                  "self": "https://jira.internal.example/rest/api/3/user?accountId=5b10a2844c20165700ede21f",
+                  "timeZone": "America/New_York"
+                },
+                "created": "2026-03-03T10:00:00.000+0100",
+                "updated": "2026-03-03T10:00:00.000+0100",
+                "id": "1",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "body": {
+                  "type": "doc",
+                  "version": 1,
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "Note 3"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "maxResults": 3,
+            "startAt": 0,
+            "total": 120
+          }
+        },
+        "id": "10045",
+        "self": "https://jira.internal.example/rest/api/3/issue/10045"
+      },
+      "detail": {
+        "issue": {
+          "ref": {
+            "backend": "jira",
+            "site": "acme.atlassian.net",
+            "scope": "PROJ",
+            "id": "PROJ-47"
+          },
+          "title": "Many comments",
+          "state": "Closed",
+          "native_state": "Done",
+          "url": "https://acme.atlassian.net/browse/PROJ-47",
+          "updated_at": "2026-03-03T17:05:06.123+05:30",
+          "assignees": [],
+          "labels": [],
+          "priority": "None"
+        },
+        "body_markdown": "",
+        "comments": [
+          {
+            "author": "Ada Example",
+            "created_at": "2026-03-01T10:00:00.000+01:00",
+            "body_markdown": "Note 1"
+          },
+          {
+            "author": "Ada Example",
+            "created_at": "2026-03-02T10:00:00.000+01:00",
+            "body_markdown": "Note 2"
+          },
+          {
+            "author": "Ada Example",
+            "created_at": "2026-03-03T10:00:00.000+01:00",
+            "body_markdown": "Note 3"
+          }
+        ],
+        "comments_total": 120
+      }
+    },
+    {
+      "name": "moved-key",
+      "key": "OLD-7",
+      "view": {
+        "key": "NEW-12",
+        "expand": "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations",
+        "fields": {
+          "summary": "Moved between projects",
+          "status": {
+            "name": "In Progress",
+            "id": "10001",
+            "self": "https://jira.internal.example/rest/api/3/status/10001",
+            "statusCategory": {
+              "key": "indeterminate",
+              "id": 4,
+              "name": "indeterminate",
+              "self": "https://jira.internal.example/rest/api/3/statuscategory/4"
+            }
+          },
+          "assignee": null,
+          "priority": null,
+          "labels": [],
+          "description": null,
+          "updated": "2026-03-03T17:05:06.123+0530"
+        },
+        "id": "10045",
+        "self": "https://jira.internal.example/rest/api/3/issue/10045"
+      },
+      "detail": {
+        "issue": {
+          "ref": {
+            "backend": "jira",
+            "site": "acme.atlassian.net",
+            "scope": "NEW",
+            "id": "NEW-12"
+          },
+          "title": "Moved between projects",
+          "state": "InProgress",
+          "native_state": "In Progress",
+          "url": "https://acme.atlassian.net/browse/NEW-12",
+          "updated_at": "2026-03-03T17:05:06.123+05:30",
+          "assignees": [],
+          "labels": [],
+          "priority": "None"
+        },
+        "body_markdown": "",
+        "comments": []
+      }
+    },
+    {
+      "name": "zero-offset-time",
+      "key": "PROJ-48",
+      "view": {
+        "key": "PROJ-48",
+        "expand": "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations",
+        "fields": {
+          "summary": "UTC",
+          "status": {
+            "name": "In Progress",
+            "id": "10001",
+            "self": "https://jira.internal.example/rest/api/3/status/10001",
+            "statusCategory": {
+              "key": "indeterminate",
+              "id": 4,
+              "name": "indeterminate",
+              "self": "https://jira.internal.example/rest/api/3/statuscategory/4"
+            }
+          },
+          "assignee": null,
+          "priority": null,
+          "labels": [],
+          "description": null,
+          "updated": "2026-03-03T17:05:06.000+0000"
+        },
+        "id": "10045",
+        "self": "https://jira.internal.example/rest/api/3/issue/10045"
+      },
+      "detail": {
+        "issue": {
+          "ref": {
+            "backend": "jira",
+            "site": "acme.atlassian.net",
+            "scope": "PROJ",
+            "id": "PROJ-48"
+          },
+          "title": "UTC",
+          "state": "InProgress",
+          "native_state": "In Progress",
+          "url": "https://acme.atlassian.net/browse/PROJ-48",
+          "updated_at": "2026-03-03T17:05:06.000+00:00",
+          "assignees": [],
+          "labels": [],
+          "priority": "None"
+        },
+        "body_markdown": "",
+        "comments": []
+      }
+    },
+    {
+      "name": "unknown-authors",
+      "key": "PROJ-49",
+      "view": {
+        "key": "PROJ-49",
+        "expand": "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations",
+        "fields": {
+          "summary": "Anonymous",
+          "status": {
+            "name": "In Progress",
+            "id": "10001",
+            "self": "https://jira.internal.example/rest/api/3/status/10001",
+            "statusCategory": {
+              "key": "indeterminate",
+              "id": 4,
+              "name": "indeterminate",
+              "self": "https://jira.internal.example/rest/api/3/statuscategory/4"
+            }
+          },
+          "assignee": null,
+          "priority": null,
+          "labels": [],
+          "description": null,
+          "updated": "2026-03-03T17:05:06.123+0530",
+          "comment": {
+            "comments": [
+              {
+                "author": null,
+                "created": "2026-03-01T09:15:00.000Z",
+                "updated": "2026-03-01T09:15:00.000Z",
+                "id": "1",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "body": {
+                  "type": "doc",
+                  "version": 1,
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "a"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "author": {
+                  "accountId": "5b10a2844c20165700ede21f",
+                  "accountType": "atlassian",
+                  "active": true,
+                  "displayName": "",
+                  "self": "https://jira.internal.example/rest/api/3/user?accountId=5b10a2844c20165700ede21f",
+                  "timeZone": "America/New_York"
+                },
+                "created": "2026-03-01T09:16:00.000Z",
+                "updated": "2026-03-01T09:16:00.000Z",
+                "id": "1",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "body": {
+                  "type": "doc",
+                  "version": 1,
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "b"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "total": 2
+          }
+        },
+        "id": "10045",
+        "self": "https://jira.internal.example/rest/api/3/issue/10045"
+      },
+      "detail": {
+        "issue": {
+          "ref": {
+            "backend": "jira",
+            "site": "acme.atlassian.net",
+            "scope": "PROJ",
+            "id": "PROJ-49"
+          },
+          "title": "Anonymous",
+          "state": "InProgress",
+          "native_state": "In Progress",
+          "url": "https://acme.atlassian.net/browse/PROJ-49",
+          "updated_at": "2026-03-03T17:05:06.123+05:30",
+          "assignees": [],
+          "labels": [],
+          "priority": "None"
+        },
+        "body_markdown": "",
+        "comments": [
+          {
+            "author": "Unknown author",
+            "created_at": "2026-03-01T09:15:00.000Z",
+            "body_markdown": "a"
+          },
+          {
+            "author": "Unknown author",
+            "created_at": "2026-03-01T09:16:00.000Z",
+            "body_markdown": "b"
+          }
+        ]
+      }
+    },
+    {
+      "name": "null-comment-body",
+      "key": "PROJ-50",
+      "view": {
+        "key": "PROJ-50",
+        "expand": "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations",
+        "fields": {
+          "summary": "Empty comment",
+          "status": {
+            "name": "In Progress",
+            "id": "10001",
+            "self": "https://jira.internal.example/rest/api/3/status/10001",
+            "statusCategory": {
+              "key": "indeterminate",
+              "id": 4,
+              "name": "indeterminate",
+              "self": "https://jira.internal.example/rest/api/3/statuscategory/4"
+            }
+          },
+          "assignee": null,
+          "priority": null,
+          "labels": [],
+          "description": null,
+          "updated": "2026-03-03T17:05:06.123+0530",
+          "comment": {
+            "comments": [
+              {
+                "author": {
+                  "accountId": "5b10a2844c20165700ede21f",
+                  "accountType": "atlassian",
+                  "active": true,
+                  "displayName": "Ada Example",
+                  "self": "https://jira.internal.example/rest/api/3/user?accountId=5b10a2844c20165700ede21f",
+                  "timeZone": "America/New_York"
+                },
+                "created": "2026-03-01T09:15:00.000Z",
+                "updated": "2026-03-01T09:15:00.000Z",
+                "id": "1",
+                "self": "https://jira.internal.example/rest/api/3/issue/10045/comment/1",
+                "body": null
+              }
+            ],
+            "total": 1
+          }
+        },
+        "id": "10045",
+        "self": "https://jira.internal.example/rest/api/3/issue/10045"
+      },
+      "detail": {
+        "issue": {
+          "ref": {
+            "backend": "jira",
+            "site": "acme.atlassian.net",
+            "scope": "PROJ",
+            "id": "PROJ-50"
+          },
+          "title": "Empty comment",
+          "state": "InProgress",
+          "native_state": "In Progress",
+          "url": "https://acme.atlassian.net/browse/PROJ-50",
+          "updated_at": "2026-03-03T17:05:06.123+05:30",
+          "assignees": [],
+          "labels": [],
+          "priority": "None"
+        },
+        "body_markdown": "",
+        "comments": [
+          {
+            "author": "Ada Example",
+            "created_at": "2026-03-01T09:15:00.000Z",
+            "body_markdown": ""
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -121,44 +121,83 @@ pub(crate) fn find_kind(
 ) -> Result<Arc<Kind>, String> {
     let name = reference.plugin.as_str();
     if name == "combine" {
-        if reference.major != BUILT_IN_KIND_MAJOR {
-            return Err(format!(
-                "Combine's built-in kinds are at major {BUILT_IN_KIND_MAJOR}"
-            ));
-        }
-        return index
-            .built_in(reference.major, &reference.kind)
-            .ok_or_else(|| format!("Combine has no built-in kind combine/{}", reference.kind));
+        return built_in_kind(reference, index);
     }
     let (plugin, install) = owner;
     let manifest = &plugin.manifest;
-    let own = name == manifest.name && reference.major == manifest.release.major;
-    let (hash, release, scope) = if own {
-        (
-            plugin.hash.as_str(),
-            install.release,
-            scope_word(&install.scope),
-        )
-    } else {
-        let Some(loaded) = chosen_install(name, reference.major, space, plugins) else {
-            let (project, host) = installs_named(name, space, plugins);
-            let has = installed_releases(project, host);
-            return Err(if has.is_empty() {
-                format!("the plugin {name} isn't installed")
-            } else {
-                format!("this host has {name} {}", has.join(" and "))
+    if name == manifest.name && reference.major == manifest.release.major {
+        return index
+            .plugin_kind(&plugin.hash, &reference.kind)
+            .ok_or_else(|| {
+                format!(
+                    "{name} {} ({}) has no kind {}",
+                    install.release,
+                    scope_word(&install.scope),
+                    reference.kind
+                )
             });
-        };
-        let plugin = usable_install(loaded, lock).map_err(|stopped| stopped.1.message)?;
-        (
-            plugin.hash.as_str(),
-            loaded.install.release,
-            scope_word(&loaded.install.scope),
-        )
-    };
+    }
+    chosen_kind(reference, space, plugins, lock, index)
+}
+
+/// One reference, resolved in `space` as a panel type of another plugin naming it would be
+/// (`get_kind`). An unusable lockfile stops every reference but a built-in one. The error is the
+/// reason it doesn't resolve.
+pub fn space_kind(
+    reference: &KindRef,
+    space: &str,
+    plugins: &[LoadedPlugin],
+    lock: &LockInput<'_>,
+    index: &KindIndex,
+) -> Result<Arc<Kind>, String> {
+    if reference.plugin == "combine" {
+        return built_in_kind(reference, index);
+    }
+    if let LockInput::Unusable(reason) = lock {
+        return Err(format!("the plugin lockfile can't be used: {reason}"));
+    }
+    chosen_kind(reference, space, plugins, lock, index)
+}
+
+fn built_in_kind(reference: &KindRef, index: &KindIndex) -> Result<Arc<Kind>, String> {
+    if reference.major != BUILT_IN_KIND_MAJOR {
+        return Err(format!(
+            "Combine's built-in kinds are at major {BUILT_IN_KIND_MAJOR}"
+        ));
+    }
     index
-        .plugin_kind(hash, &reference.kind)
-        .ok_or_else(|| format!("{name} {release} ({scope}) has no kind {}", reference.kind))
+        .built_in(reference.major, &reference.kind)
+        .ok_or_else(|| format!("Combine has no built-in kind combine/{}", reference.kind))
+}
+
+fn chosen_kind(
+    reference: &KindRef,
+    space: &str,
+    plugins: &[LoadedPlugin],
+    lock: &LockInput<'_>,
+    index: &KindIndex,
+) -> Result<Arc<Kind>, String> {
+    let name = reference.plugin.as_str();
+    let Some(loaded) = chosen_install(name, reference.major, space, plugins) else {
+        let (project, host) = installs_named(name, space, plugins);
+        let has = installed_releases(project, host);
+        return Err(if has.is_empty() {
+            format!("the plugin {name} isn't installed")
+        } else {
+            format!("this host has {name} {}", has.join(" and "))
+        });
+    };
+    let plugin = usable_install(loaded, lock).map_err(|stopped| stopped.1.message)?;
+    index
+        .plugin_kind(&plugin.hash, &reference.kind)
+        .ok_or_else(|| {
+            format!(
+                "{name} {} ({}) has no kind {}",
+                loaded.install.release,
+                scope_word(&loaded.install.scope),
+                reference.kind
+            )
+        })
 }
 
 #[derive(Debug, Default)]
