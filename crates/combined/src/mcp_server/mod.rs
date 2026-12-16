@@ -22,15 +22,15 @@ mod skills;
 mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use combine_protocol::JsonRpcMessage;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::core::{EventLimits, PanelApiError, ResolvedCaller, TokenBucket};
-use crate::model::{Millis, SpaceId};
+use crate::core::{EventLimits, PanelApiError, ResolvedCaller};
+use crate::model::SpaceId;
 use era::{Caching, Era, EraRead};
 use jsonrpc::{
     clip, echoable_id, error_reply, nests_deeper_than, result_reply, salvage_id, Envelope,
@@ -145,10 +145,6 @@ pub struct McpServer {
     options: McpOptions,
     audit: Arc<dyn McpAudit>,
     events: EventLimits,
-    /// The channel's `emit_event` rate: one bucket per `McpServer`, which is one per channel.
-    emit_bucket: Mutex<TokenBucket>,
-    /// The bucket's zero: its clock counts from when the channel started.
-    origin: Instant,
 }
 
 #[derive(Deserialize, Default)]
@@ -168,15 +164,12 @@ struct CallParams<'a> {
 impl McpServer {
     pub fn new(caller: ResolvedCaller, options: McpOptions, audit: Arc<dyn McpAudit>) -> McpServer {
         let events = EventLimits::default();
-        let origin = Instant::now();
         McpServer {
             space: ChannelSpace::new(caller.space.clone()),
             caller,
             options,
             audit,
             events,
-            emit_bucket: Mutex::new(emit_bucket(&events)),
-            origin,
         }
     }
 
@@ -192,20 +185,10 @@ impl McpServer {
         self.space.get()
     }
 
-    /// Follows `events` instead of the default limits, with a full channel bucket.
+    /// Follows `events` instead of the default limits.
     pub fn with_events(mut self, events: EventLimits) -> McpServer {
-        self.emit_bucket = Mutex::new(emit_bucket(&events));
         self.events = events;
         self
-    }
-
-    /// Takes one token of the channel's `emit_event` bucket: `false` when it is empty.
-    fn take_emit_token(&self) -> bool {
-        let now = Millis(u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX));
-        self.emit_bucket
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take(now)
     }
 
     /// Answers one JSON-RPC message: `None` for a notification, a response, or a call
@@ -401,10 +384,6 @@ fn method_not_found(id: &str, method: &str) -> JsonRpcMessage {
         METHOD_NOT_FOUND,
         &format!("Method not found: {}", clip(method, NAME_TEXT_MAX)),
     )
-}
-
-fn emit_bucket(events: &EventLimits) -> TokenBucket {
-    TokenBucket::full(events.emit_per_sec, events.emit_burst, Millis(0))
 }
 
 fn initialize_result(params: &InitializeParams) -> String {

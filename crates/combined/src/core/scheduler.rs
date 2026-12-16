@@ -26,8 +26,8 @@ use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedPara
 use super::plugin_listing::{list_plugins, SettingsView, SpaceListing};
 use super::plugins::{
     events_descriptor, events_facts, events_param_schema, events_params_digest,
-    is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability, LockInput,
-    PluginFacts, Resolved,
+    is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability, EventIndex,
+    LockInput, PluginEventTopics, PluginFacts, Resolved,
 };
 use super::records::{
     paging_of, Descriptor, PagingMode, ResultPage, RunDescriptor, Schema, TABLE_RECORDS_MAX,
@@ -1202,6 +1202,7 @@ struct SpaceSched {
     settings: FileSlot<SpaceSettings>,
     lock: FileSlot<PluginLock>,
     lock_accepted: bool,
+    plugin_events: PluginEventTopics,
     panels: BTreeMap<String, PanelSched>,
     running: usize,
     marks: BTreeMap<String, CreationMark>,
@@ -1311,6 +1312,7 @@ pub struct Scheduler {
     next_projection: u64,
     trust: HostTrustSnapshot,
     trust_accepted: bool,
+    event_index: EventIndex,
     /// The kinds of the loaded plugins and the built-in kinds, as of `trust`.
     kinds: KindIndex,
     overlay: BTreeMap<String, ManifestApproval>,
@@ -1689,6 +1691,7 @@ impl Scheduler {
             next_projection: 1,
             trust: HostTrustSnapshot::missing(),
             trust_accepted: false,
+            event_index: EventIndex::default(),
             kinds: KindIndex::new(),
             overlay: BTreeMap::new(),
             effects: Vec::new(),
@@ -2123,6 +2126,11 @@ impl Scheduler {
                 settings,
                 lock,
                 lock_accepted: false,
+                plugin_events: if readable {
+                    PluginEventTopics::default()
+                } else {
+                    self.event_index.project(None, LockInput::Missing)
+                },
                 panels: BTreeMap::new(),
                 running: 0,
                 marks: BTreeMap::new(),
@@ -2136,6 +2144,15 @@ impl Scheduler {
             },
         );
         self.listing_changed.insert(space.clone());
+    }
+
+    /// Readers keep the last accepted projection throughout a lockfile reread.
+    pub fn plugin_events(&self, space: &SpaceId) -> Option<&PluginEventTopics> {
+        self.spaces.get(space).map(|sp| &sp.plugin_events)
+    }
+
+    pub(crate) fn plugin_events_loading(&self, space: &SpaceId) -> bool {
+        !self.trust_accepted || self.spaces.get(space).is_none_or(|sp| sp.lock.in_flight)
     }
 
     /// The first accepted lock and host snapshots gate selection. Subsequent reads don't
@@ -3265,6 +3282,11 @@ impl Scheduler {
                 };
                 sp.lock.in_flight = false;
                 sp.lock_accepted = true;
+                if self.trust_accepted {
+                    sp.plugin_events = self
+                        .event_index
+                        .project(Some(&space.0), lock_input(&sp.lock));
+                }
             }
         }
         self.listing_changed.insert(space.clone());
@@ -3352,6 +3374,18 @@ impl Scheduler {
     }
 
     fn apply_trust(&mut self, snapshot: HostTrustSnapshot, now: Millis, wall: u64) {
+        if !self.trust_accepted || self.trust.plugins != snapshot.plugins {
+            self.event_index = EventIndex::new(&snapshot.plugins);
+            for (space, sp) in &mut self.spaces {
+                if !Path::new(&space.0).is_absolute() {
+                    sp.plugin_events = self.event_index.project(None, LockInput::Missing);
+                } else if sp.lock_accepted && !sp.lock.in_flight {
+                    sp.plugin_events = self
+                        .event_index
+                        .project(Some(&space.0), lock_input(&sp.lock));
+                }
+            }
+        }
         self.trust = snapshot;
         self.kinds.refresh(&self.trust.plugins);
         self.trust_accepted = true;

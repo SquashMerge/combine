@@ -3,6 +3,8 @@
 use combine_protocol::TermId;
 use serde::Serialize;
 
+use super::ContentHash;
+
 /// A point in a space's event stream: the bus's epoch and an event's `seq` in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventCursor {
@@ -140,6 +142,8 @@ pub struct BusEvent {
     pub provenance: Provenance,
     pub cause: Option<EventCause>,
     pub payload: String,
+    /// Internal compatibility stamp for typed plugin events, never part of the envelope.
+    pub schema_digest: Option<ContentHash>,
 }
 
 fn quoted(text: &str) -> String {
