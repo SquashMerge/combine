@@ -1,5 +1,7 @@
 import type { Cell, Column, TableRow } from '../../model/records';
-import type { TableDraw, TableHandle, TableSession } from '../../model/tableSession';
+import type {
+  TableDraw, TableHandle, TableScroll, TableSession, TableSort, TableToolbarSlot, ViewTableMemoryAccess,
+} from '../../model/tableSession';
 import {
   anyFiltered,
   columnLabel,
@@ -101,14 +103,25 @@ interface DrawingOptions {
   nowMs: number;
   /** Each row's identity, so a refresh finds the active row again. */
   keys: readonly string[];
+  /** The panel's slot right after the row count, which it fills with its status. */
+  status?: TableToolbarSlot;
 }
 
-export type ViewTableOptions = DrawingOptions & { presentation: TablePresentation; session?: never };
+export type ViewTableOptions = DrawingOptions & {
+  presentation: TablePresentation;
+  /**
+   * Where this table's sort, free-text box and view state live, so they outlast this drawing: it
+   * starts from what is there and writes every change back. Without it the table keeps its own.
+   */
+  memory?: ViewTableMemoryAccess;
+  session?: never;
+};
 
 type TableOptions = ViewTableOptions | (DrawingOptions & {
   /** Where the view state lives, so it outlasts this drawing; without it the table keeps its own. */
   session?: TableSession<DocumentFragment>;
   presentation?: never;
+  memory?: never;
 });
 
 interface TableInvalidations {
@@ -127,11 +140,11 @@ export interface LiveTable extends TableHandle {
   setView(view?: TableViewState): void;
   /** Update the hooked collection's held selection and retained cell interactions. */
   syncSelection(reveal?: boolean): void;
-}
-
-interface Sort {
-  id: string;
-  descending: boolean;
+  /**
+   * Scrolls to where the table's memory says the last draw was scrolled, clamped to this draw's
+   * content. Call it once, when the drawn table first has its geometry, before `setView`.
+   */
+  restoreScroll(): void;
 }
 
 interface Header {
@@ -151,11 +164,13 @@ function textsOf(draw: TableDraw): string[][] {
 export function drawTable(
   columns: readonly Column[],
   rows: readonly TableRow[],
-  { onOpen, nowMs, keys, session, presentation }: TableOptions,
+  { onOpen, nowMs, keys, session, presentation, memory, status }: TableOptions,
 ): LiveTable {
   let draw: TableDraw = { columns, rows, keys, nowMs };
   let texts = textsOf(draw);
-  let ownView = emptyTableView();
+  // A View table starts from what its panel kept of the last draw: `layout` prunes it to these columns.
+  const kept = memory?.read();
+  let ownView = kept?.view ?? emptyTableView();
   const view = (): TableViewState => session?.view ?? ownView;
 
   const root = el('div', 'records-table');
@@ -177,7 +192,16 @@ export function drawTable(
   columnsButton.setAttribute('aria-expanded', 'false');
   const count = el('span', 'records-count');
   count.setAttribute('role', 'status');
-  toolbar.append(filter, columnsButton, clear, count);
+  // The count and the panel's status share one line, cut with `…` when it is too narrow.
+  const tally = el('span', 'records-tally');
+  tally.append(count);
+  toolbar.append(filter, columnsButton, clear, tally);
+  let detachStatus: (() => void) | undefined;
+  if (status !== undefined) {
+    const slot = el('span', 'records-status');
+    tally.append(slot);
+    detachStatus = status.attach(slot);
+  }
 
   const scroller = el('div', 'records-scroller');
   const grid = el('div', 'records-grid');
@@ -190,7 +214,11 @@ export function drawTable(
   scroller.append(grid);
   root.append(toolbar, scroller, empty);
 
-  let sort: Sort | null = null;
+  let sort: TableSort | null = kept?.sort ?? null;
+  if (kept !== undefined) filter.value = kept.query;
+  // Only a scroll of this table, once it is drawn, changes what it keeps: never a detached read.
+  let scrolled: TableScroll | null = kept?.scroll ?? null;
+  const remember = (): void => memory?.write({ view: ownView, sort, query: filter.value, scroll: scrolled });
   let order: number[] = [];
   let active = 0;
   let activeKey: string | null = null;
@@ -1002,12 +1030,15 @@ export function drawTable(
     activeKey = draw.keys[order[active] as number] ?? null;
     body.style.height = `${order.length * ROW_HEIGHT}px`;
     grid.setAttribute('aria-rowcount', String(order.length + 1));
+    const counted = (n: number) => n.toLocaleString('en-US');
     count.textContent =
-      order.length === all.length ? `${all.length} rows` : `${order.length} of ${all.length} rows`;
+      order.length === all.length ? `${counted(all.length)} rows` : `${counted(order.length)} of ${counted(all.length)} rows`;
     empty.textContent = order.length > 0 ? '' : all.length === 0 ? 'No records' : 'No matching rows';
     empty.hidden = order.length > 0;
     clear.hidden = !anyFiltered(v, cols) && filter.value.trim() === '';
     if (cause === 'user' && collection === undefined) scroller.scrollTop = 0;
+    // Every change reaches here: a view change, a sort, the free-text box, and an update's pruning.
+    remember();
     refreshCollection(cause);
     refreshPopover();
     paint(true);
@@ -1031,6 +1062,11 @@ export function drawTable(
     if (inside && !inactive()) filter.focus(NO_SCROLL);
   });
   scroller.addEventListener('scroll', () => {
+    // A browser sends at most one scroll event a frame, so this writes at most once a frame.
+    if (memory !== undefined && !inactive() && scroller.isConnected) {
+      scrolled = { top: scroller.scrollTop, left: scroller.scrollLeft };
+      remember();
+    }
     if (collection?.enabled() === false) return;
     if (keyboardReveal?.top !== scroller.scrollTop) keyboardReveal = null;
     paint(false);
@@ -1212,6 +1248,17 @@ export function drawTable(
       layout();
       refresh('update');
     },
+    restoreScroll() {
+      if (inactive() || scrolled === null) return;
+      const top = Math.max(0, Math.min(scrolled.top, scroller.scrollHeight - scroller.clientHeight));
+      const left = Math.max(0, Math.min(scrolled.left, scroller.scrollWidth - scroller.clientWidth));
+      if (scroller.scrollTop !== top) scroller.scrollTop = top;
+      if (scroller.scrollLeft !== left) scroller.scrollLeft = left;
+      // What the user now sees, so a longer draw after a shorter one doesn't jump back.
+      scrolled = { top, left };
+      remember();
+      paint(false);
+    },
     syncSelection(reveal = true) {
       if (inactive() || collection === undefined) return;
       const changed = syncHeld();
@@ -1219,6 +1266,8 @@ export function drawTable(
       paint(true);
     },
     dispose() {
+      detachStatus?.();
+      detachStatus = undefined;
       if (presentation !== undefined) {
         if (disposed) return;
         disposed = true;

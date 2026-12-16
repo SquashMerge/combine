@@ -22,6 +22,12 @@ export type DataViewState =
   | 'fetch-failed'
   | 'render-failed';
 
+export interface Showing {
+  /** How many records are loaded. */
+  count: number;
+  notes: string[];
+}
+
 export interface DataLine {
   text: MarkedText;
   /** A failure is an alert; anything else a status. */
@@ -44,8 +50,14 @@ export interface DataView {
   /** The partial-result and "showing first" lines, as status lines. */
   notices: string[];
   /**
-   * A newer result or revision is being pulled or drawn while this one stays shown. The header
-   * says so beside the age; nothing is added above the content, so the content never moves.
+   * The routine paging notes among `notices` ("Showing the first N records." and, for a table, the
+   * loaded-rows note) and the count they name. A table that shows the panel's status on its toolbar
+   * folds them into its count, as `first N loaded`; every other notice stays a line.
+   */
+  showing: Showing | null;
+  /**
+   * A newer result or revision is being pulled or drawn while this one stays shown, never greyed for
+   * it. The status says so beside the age; nothing is added above the content, so it never moves.
    */
   pending: boolean;
 }
@@ -80,7 +92,7 @@ export function shownError(message: string): string {
 
 const UNTRUSTED_COPY = "This panel's loader isn't approved on this host.";
 const DROPPED_COPY = 'The result was dropped to save memory; it comes back at the next refresh.';
-/** What the header says, after a `·`, while a newer result or revision is pulled or drawn. */
+/** What the status says, after a `·`, while a newer result or revision is pulled or drawn. */
 export const PENDING_COPY = 'loading newer…';
 export const LOADED_ROWS_COPY = 'Filters and sort apply to the loaded rows only.';
 export const PAGES_MISSING_COPY = 'Some loaded pages are no longer kept; refresh to load them again.';
@@ -96,6 +108,7 @@ function base(state: DataViewState, overrides: Partial<DataView> = {}): DataView
     greyed: false,
     content: false,
     notices: [],
+    showing: null,
     pending: false,
     ...overrides,
   };
@@ -112,29 +125,29 @@ function noticesOf(
   announcement: ResultAnnouncement | null,
   hasTable = meta !== null && viewKind(meta.recordType) === 'table',
   pages: LaterPagesView | null = null,
-): string[] {
-  if (meta === null) return [];
+): Pick<DataView, 'notices' | 'showing'> {
+  if (meta === null) return { notices: [], showing: null };
   const notices: string[] = [];
+  let showing: Showing | null = null;
+  const first = (count: number, table: boolean): void => {
+    showing = { count, notes: table ? [showingFirst(count), LOADED_ROWS_COPY] : [showingFirst(count)] };
+    notices.push(...showing.notes);
+  };
   const partial = partialNotice(meta.errors);
   if (partial !== null) notices.push(partial);
   if (pages !== null) {
     if (pages.more || pages.truncated || pages.missing) {
-      notices.push(showingFirst(pages.loaded));
-      if (pages.hasTable) notices.push(LOADED_ROWS_COPY);
+      first(pages.loaded, pages.hasTable);
       if (pages.missing) notices.push(PAGES_MISSING_COPY);
     }
   } else if (announcement !== null && meta.more === true) {
-    notices.push(showingFirst(meta.records));
-    if (hasTable) notices.push(LOADED_ROWS_COPY);
+    first(meta.records, hasTable);
   } else if (announcement !== null) {
-    if (announcement.recordsCapped) {
-      notices.push(showingFirst(announcement.records));
-      if (hasTable) notices.push(LOADED_ROWS_COPY);
-    }
+    if (announcement.recordsCapped) first(announcement.records, hasTable);
   } else if (hasTable && meta.records === TABLE_RECORD_CAP) {
-    notices.push(showingFirst(TABLE_RECORD_CAP), LOADED_ROWS_COPY);
+    first(TABLE_RECORD_CAP, true);
   }
-  return notices;
+  return { notices, showing };
 }
 
 function age(asOf: number | null, nowMs: number): string | null {
@@ -157,7 +170,7 @@ function staticView(state: DataState, entry: PanelEntry, id: string, nowMs: numb
       word: 'Current',
       detail: age(state.meta?.asOf ?? null, nowMs),
       content: true,
-      notices: noticesOf(state.meta, null),
+      ...noticesOf(state.meta, null),
       ...overrides,
     });
   switch (viewState(state.view, entry)) {
@@ -287,7 +300,7 @@ function pluginView(
           pending: newer.pending,
           greyed: true,
           content: true,
-          notices: noticesOf(drawn.meta, described, drawn.hasTable, pages),
+          ...noticesOf(drawn.meta, described, drawn.hasTable, pages),
         });
       }
       if (firstFailure !== null) lines.push(firstFailure.line);
@@ -304,7 +317,7 @@ function pluginView(
         pending: newer.pending,
         greyed: true,
         content: true,
-        notices: noticesOf(drawn.meta, described, drawn.hasTable, pages),
+        ...noticesOf(drawn.meta, described, drawn.hasTable, pages),
       });
     }
     const lines: DataLine[] = message === null ? [] : [{ text: message, alert: true }];
@@ -340,8 +353,8 @@ function pluginView(
     state.plugin.rendering?.drawn.kind != null || state.plugin.failed?.kindResult === true;
   const common = {
     content: true,
-    greyed: described.mark === 'failed' || (kindRefresh && (newer.pending || newer.lines.length > 0)),
-    notices: noticesOf(drawn.meta, described, drawn.hasTable, pages),
+    greyed: described.mark === 'failed' || (kindRefresh && newer.lines.length > 0),
+    ...noticesOf(drawn.meta, described, drawn.hasTable, pages),
     ...newer,
   };
   const withProblem = { ...common, lines: [...common.lines, ...problem] };

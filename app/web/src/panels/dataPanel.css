@@ -43,6 +43,32 @@
   margin-left: 8px;
 }
 
+/*
+ * A table panel's status, on its table's toolbar line right after the row count. The table's
+ * `.records-tally` keeps it on that one line and cuts it with an ellipsis.
+ */
+.data-panel-loaded {
+  color: var(--text-muted);
+}
+
+.data-panel-loaded:not([hidden]) + .data-panel-toolbar-status {
+  margin-left: 8px;
+}
+
+.data-panel-toolbar-status {
+  color: var(--text);
+}
+
+.data-panel-toolbar-status .state-glyph {
+  display: inline-block;
+  margin-right: 6px;
+  vertical-align: -1px;
+}
+
+.data-panel-separator {
+  color: var(--text-muted);
+}
+
 .data-panel-review {
   margin-left: auto;
 }
