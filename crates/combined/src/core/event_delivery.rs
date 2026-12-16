@@ -519,6 +519,10 @@ fn source_text(source: &EventSource) -> String {
         ),
         EventSource::Agent { terminal: None } => "agent (no terminal)".to_owned(),
         EventSource::Client { connection } => format!("client {connection}"),
+        EventSource::Loader { panel } => format!(
+            "loader \"{}\"",
+            escape_text(panel, TERMINAL_SHOWN_MAX_BYTES)
+        ),
     }
 }
 
@@ -737,11 +741,12 @@ struct TerminalField {
 /// The terminal an event is from: the agent that emitted it, or for a daemon `agent.*` or
 /// `terminal.*` event the terminal its payload names.
 pub fn event_from(event: &BusEvent) -> Option<String> {
-    if let EventSource::Agent {
-        terminal: Some(terminal),
-    } = &event.source
-    {
-        return Some(terminal.0.clone());
+    match &event.source {
+        EventSource::Agent {
+            terminal: Some(terminal),
+        } => return Some(terminal.0.clone()),
+        EventSource::Loader { .. } => return None,
+        _ => {}
     }
     if event.topic.starts_with("agent.") || event.topic.starts_with("terminal.") {
         return serde_json::from_str::<TerminalField>(&event.payload)

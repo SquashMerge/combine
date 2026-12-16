@@ -21,6 +21,8 @@ pub enum EventSource {
     Agent { terminal: Option<TermId> },
     /// A client connection's report.
     Client { connection: u64 },
+    /// A shared loader run of this panel.
+    Loader { panel: String },
 }
 
 /// How an event came about.
@@ -151,8 +153,7 @@ fn quoted(text: &str) -> String {
 }
 
 impl BusEvent {
-    /// The event's source as a JSON object: `{"type":"daemon"}`, `{"type":"agent","terminal":…}`
-    /// or `{"type":"client","connection":…}`.
+    /// The daemon-stamped source as a JSON object.
     pub fn source_json(&self) -> String {
         match &self.source {
             EventSource::Daemon => "{\"type\":\"daemon\"}".to_owned(),
@@ -164,6 +165,9 @@ impl BusEvent {
             }
             EventSource::Client { connection } => {
                 format!("{{\"type\":\"client\",\"connection\":{connection}}}")
+            }
+            EventSource::Loader { panel } => {
+                format!("{{\"type\":\"loader\",\"panel\":{}}}", quoted(panel))
             }
         }
     }

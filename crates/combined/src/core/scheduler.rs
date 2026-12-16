@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use super::canonical::canonical_json;
 use super::effects::ConnectionId;
-use super::event_bus::{AppendTime, EventBus, PreparedAppend};
+use super::event_bus::{AppendTime, EventBus, PreparedAppend, TokenBucket};
 use super::event_delivery::pattern_matches;
 use super::event_projection::parse_topics_param;
 use super::event_triggers::{
@@ -26,8 +26,9 @@ use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedPara
 use super::plugin_listing::{list_plugins, SettingsView, SpaceListing};
 use super::plugins::{
     events_descriptor, events_facts, events_param_schema, events_params_digest,
-    is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability, EventIndex,
-    LockInput, PluginEventTopics, PluginFacts, Resolved,
+    is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability,
+    EventDeclaration, EventIndex, EventInstall, LockInput, PluginEventTopics, PluginFacts,
+    Resolved,
 };
 use super::records::{
     paging_of, Descriptor, PagingMode, ResultPage, RunDescriptor, Schema, TABLE_RECORDS_MAX,
@@ -46,14 +47,14 @@ use super::trust::{
 use crate::model::EventTrigger;
 pub use crate::model::SelectionContext;
 use crate::model::{
-    parse_plugin_lock, parse_space_settings, ContentHash, EventAncestor, EventCursor,
-    ManifestApproval, Millis, Origin, PluginLock, PluginPanelFile, Provenance,
+    parse_plugin_lock, parse_space_settings, ContentHash, EventAncestor, EventCursor, EventEmitter,
+    EventSource, ManifestApproval, Millis, Origin, PluginLock, PluginPanelFile, Provenance,
     RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, SpaceFile, SpaceId,
     SpaceSettings,
 };
 use crate::ports::{
-    HostTrustSnapshot, LoadedPlugin, McpAccess, PageContext, RecordSchema, StoreError, StoredFile,
-    StreamRequest, ENGINE_CONCURRENCY,
+    HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext, RecordSchema,
+    StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY,
 };
 use combine_protocol::{KindDefinition, PanelKind, PanelState};
 
@@ -175,6 +176,7 @@ pub struct RunOrder {
     /// The space's ring head when the run was dispatched: the newest event `ctx.events.recent`
     /// may read. `None` while the space had no bus.
     pub recent_through: Option<EventCursor>,
+    pub(crate) client_dependent: bool,
     /// The input snapshot and validation authority sealed by this admission.
     pub s2: S2RunOrder,
 }
@@ -186,6 +188,13 @@ impl RunOrder {
             RunDescriptor::Own(_) => self.kind.as_deref().map(Kind::record_schema),
         }
     }
+}
+
+pub(crate) struct LoaderEventAdmission {
+    pub space: SpaceId,
+    pub panel: String,
+    pub declaration: Arc<EventDeclaration>,
+    pub parent: Option<TriggerEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -826,6 +835,7 @@ enum LaunchKind {
         allowed_cli: Vec<String>,
         mcp_access: McpAccess,
         params_json: String,
+        install: Arc<EventInstall>,
     },
     /// The built-in Events panel: reads the ring for `patterns` and keeps the last `keep`.
     Projection {
@@ -870,6 +880,13 @@ struct Evaluation {
 }
 
 impl Evaluation {
+    fn loader_install(&self) -> Option<&Arc<EventInstall>> {
+        match &self.launch.as_ref()?.kind {
+            LaunchKind::Loader { install, .. } if self.runnable() => Some(install),
+            _ => None,
+        }
+    }
+
     fn runnable(&self) -> bool {
         !self.pending && self.problem.is_none() && self.launch.is_some()
     }
@@ -996,6 +1013,7 @@ struct PanelSched {
     prev_runnable_input: Option<String>,
     /// Admission of matching events: the last event run's start and the drops since.
     gate: EventGate,
+    emit_bucket: Option<TokenBucket>,
     /// An Events panel's projection: wanted, or being made off the server loop.
     projection: ProjectionState,
 }
@@ -1240,6 +1258,8 @@ struct RunSlot {
     kind: Option<Arc<Kind>>,
     /// Whether [`SchedulerEffect::Cancel`] went out for it.
     withdrawn: bool,
+    /// The dispatched shared load's verified install, never renewed for this ticket.
+    emitter_install: Option<Arc<EventInstall>>,
     /// The event the run was admitted for, kept for a push-back.
     trigger: Option<TriggerEvent>,
     recent_through: Option<EventCursor>,
@@ -1519,6 +1539,12 @@ fn evaluate(
                 allowed_cli: manifest.capabilities.clone(),
                 mcp_access: McpAccess::Declared(manifest.mcp_capabilities.clone().into()),
                 params_json: resolution.json,
+                install: Arc::new(EventInstall {
+                    name: resolved.install.name.clone(),
+                    scope: resolved.install.scope.clone(),
+                    release: resolved.install.release,
+                    hash: resolved.install.hash.clone(),
+                }),
             },
             triggers,
             declared,
@@ -1898,6 +1924,19 @@ impl Scheduler {
     /// a newer run or request, or its generation moved on (it stopped being runnable, or its
     /// manifest changed).
     fn withdraw_stale(&mut self) {
+        for slot in self.running.values_mut() {
+            if slot.emitter_install.is_some()
+                && self
+                    .spaces
+                    .get(&slot.key.panel.0)
+                    .and_then(|sp| sp.panels.get(&slot.key.panel.1))
+                    .and_then(|panel| panel.eval.as_ref())
+                    .and_then(Evaluation::loader_install)
+                    != slot.emitter_install.as_ref()
+            {
+                slot.emitter_install = None;
+            }
+        }
         let stale: Vec<RunTicket> = self
             .running
             .iter()
@@ -2153,6 +2192,57 @@ impl Scheduler {
 
     pub(crate) fn plugin_events_loading(&self, space: &SpaceId) -> bool {
         !self.trust_accepted || self.spaces.get(space).is_none_or(|sp| sp.lock.in_flight)
+    }
+
+    pub(crate) fn authorize_loader_event(
+        &mut self,
+        ticket: RunTicket,
+        topic: &str,
+        now: Millis,
+    ) -> Result<LoaderEventAdmission, LoaderEmitError> {
+        use LoaderEmitError::*;
+        let slot = self.running.get(&ticket).ok_or(StaleRun)?;
+        if slot.withdrawn || slot.reply.is_some() || !self.current(slot, ticket) {
+            return Err(StaleRun);
+        }
+        if slot.key.audience != Audience::Shared {
+            return Err(ClientDependent);
+        }
+        let install = slot.emitter_install.as_ref().ok_or(StaleRun)?;
+        let (space, id) = &slot.key.panel;
+        if self.plugin_events_loading(space) {
+            return Err(StaleRun);
+        }
+        let sp = self.spaces.get_mut(space).ok_or(StaleRun)?;
+        let panel = sp.panels.get_mut(id).ok_or(StaleRun)?;
+        if sp.settings.in_flight
+            || panel.dependent
+            || panel.eval.as_ref().and_then(Evaluation::loader_install) != Some(install)
+        {
+            return Err(StaleRun);
+        }
+        let declaration = sp
+            .plugin_events
+            .declarations
+            .get(topic)
+            .ok_or(UnknownTopic)?;
+        if &declaration.install != install || !declaration.emitters.contains(&EventEmitter::Loader)
+        {
+            return Err(ForbiddenTopic);
+        }
+        if !panel
+            .emit_bucket
+            .get_or_insert_with(|| TokenBucket::full(1, 5, now))
+            .take(now)
+        {
+            return Err(RateLimited);
+        }
+        Ok(LoaderEventAdmission {
+            space: space.clone(),
+            panel: id.clone(),
+            declaration: Arc::clone(declaration),
+            parent: slot.trigger.clone(),
+        })
     }
 
     /// The first accepted lock and host snapshots gate selection. Subsequent reads don't
@@ -3343,6 +3433,7 @@ impl Scheduler {
                                 last_good_manifest: None,
                                 prev_runnable_input: None,
                                 gate: EventGate::default(),
+                                emit_bucket: None,
                                 projection: ProjectionState::default(),
                             },
                         );
@@ -3637,15 +3728,31 @@ impl Scheduler {
                 continue;
             }
             for (cursor, event) in sp.events.advance(bus, space) {
+                // Compatibility affects firing only. The cursor has already advanced,
+                // and historical readers still see the retained event.
+                if event.topic.starts_with("plugin/")
+                    && !self
+                        .spaces
+                        .get(space)
+                        .and_then(|sp| sp.plugin_events.declarations.get(&event.topic))
+                        .is_some_and(|decl| {
+                            event.schema_digest.as_ref() == Some(&decl.schema_digest)
+                        })
+                {
+                    continue;
+                }
                 let producer = matches!(
                     event.topic.as_str(),
                     "issue.refreshed" | "pull_request.refreshed"
                 )
                 .then(|| serde_json::from_str::<Value>(&event.payload).ok())
                 .flatten();
-                let producer = producer
-                    .as_ref()
-                    .and_then(|payload| payload.get("panel")?.as_str());
+                let producer = match &event.source {
+                    EventSource::Loader { panel } => Some(panel.as_str()),
+                    _ => producer
+                        .as_ref()
+                        .and_then(|payload| payload.get("panel")?.as_str()),
+                };
                 let mut admitted = Vec::new();
                 if let Some(sp) = self.spaces.get_mut(space) {
                     for (id, panel) in &mut sp.panels {
@@ -4669,6 +4776,7 @@ impl Scheduler {
             allowed_cli,
             mcp_access,
             params_json,
+            install,
         } = &launch.kind
         else {
             return;
@@ -4682,6 +4790,7 @@ impl Scheduler {
         let mcp_access = mcp_access.clone();
         let declared = Arc::clone(&launch.declared);
         let revision = panel.revision;
+        let emitter_install = (key.audience == Audience::Shared).then(|| Arc::clone(install));
         let paged = paging_of(&launch.descriptor).is_some();
         let page_run = panel
             .target(key.audience)
@@ -4743,6 +4852,7 @@ impl Scheduler {
             trigger: trigger.clone().map(Box::new),
             declared,
             recent_through,
+            client_dependent: key.audience != Audience::Shared,
             s2,
         };
         target.running = Some(ticket);
@@ -4759,6 +4869,7 @@ impl Scheduler {
                 descriptor,
                 kind,
                 withdrawn: false,
+                emitter_install,
                 trigger,
                 recent_through,
                 automatic,
@@ -5090,22 +5201,30 @@ impl Scheduler {
         if let Some(append) = prepared {
             append.commit();
         } else if let (Some(topic), Some(parent)) = (topic, &slot.trigger) {
-            let mut chain = parent
-                .cause
-                .as_ref()
-                .map_or_else(Vec::new, |cause| cause.chain().to_vec());
-            chain.push(EventAncestor {
-                seq: parent.cursor.seq,
-                topic: parent.topic.clone(),
-            });
-            let chain = serde_json::to_string(&chain).unwrap_or_default();
-            self.effects.push(SchedulerEffect::Log(format!(
-                "event loop dropped space={:?} topic={} chain={chain}",
-                key.0 .0,
-                topic.name()
-            )));
+            self.log_event_loop_drop(&key.0, topic.name(), parent);
         }
         true
+    }
+
+    pub(crate) fn log_event_loop_drop(
+        &mut self,
+        space: &SpaceId,
+        topic: &str,
+        parent: &TriggerEvent,
+    ) {
+        let mut chain = parent
+            .cause
+            .as_ref()
+            .map_or_else(Vec::new, |cause| cause.chain().to_vec());
+        chain.push(EventAncestor {
+            seq: parent.cursor.seq,
+            topic: parent.topic.clone(),
+        });
+        let chain = serde_json::to_string(&chain).unwrap_or_default();
+        self.effects.push(SchedulerEffect::Log(format!(
+            "event loop dropped space={:?} topic={topic} chain={chain}",
+            space.0
+        )));
     }
 
     /// The engine skipped a withdrawn run: its permits come back, once, and nothing is
