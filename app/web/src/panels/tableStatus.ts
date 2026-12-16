@@ -111,19 +111,30 @@ function paint(painted: Painted, status: ToolbarStatus | null): void {
 export class TableStatusHost implements TableToolbarSlot {
   private readonly slots = new Map<HTMLElement, Painted>();
   private status: ToolbarStatus | null = null;
+  /** The slot attached last, which may not be in the document yet: its table is being shown. */
+  private newest: HTMLElement | null = null;
 
   constructor(private readonly changed: () => void) {}
 
   attach(slot: HTMLElement): () => void {
     const painted = build(slot);
     this.slots.set(slot, painted);
+    this.newest = slot;
     paint(painted, this.status);
     queueMicrotask(this.changed);
-    return () => {
-      if (!this.slots.delete(slot)) return;
-      slot.replaceChildren();
-      queueMicrotask(this.changed);
-    };
+    return () => this.detach(slot);
+  }
+
+  private detach(slot: HTMLElement): void {
+    if (!this.slots.delete(slot)) return;
+    if (this.newest === slot) this.newest = null;
+    slot.replaceChildren();
+    queueMicrotask(this.changed);
+  }
+
+  /** How many slots the host holds: those of the shown tables, and at most one being shown. */
+  get size(): number {
+    return this.slots.size;
   }
 
   /** Whether a drawn table shows the status: one of the slots is in the document. */
@@ -132,8 +143,15 @@ export class TableStatusHost implements TableToolbarSlot {
     return false;
   }
 
+  /**
+   * Shows `status` in every slot. A slot out of the document, other than the one attached last,
+   * belongs to a table that is no longer shown: the host lets it go.
+   */
   show(status: ToolbarStatus | null): void {
     this.status = status;
+    for (const slot of [...this.slots.keys()]) {
+      if (!slot.isConnected && slot !== this.newest) this.detach(slot);
+    }
     for (const painted of this.slots.values()) paint(painted, status);
   }
 }

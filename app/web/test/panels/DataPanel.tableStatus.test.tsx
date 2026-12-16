@@ -1,6 +1,6 @@
 import { fireEvent } from '@testing-library/dom';
 import { act, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import {
   type PanelContent,
@@ -10,7 +10,10 @@ import {
   type ResultAnnouncement,
 } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
-import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
+import { DataPanel, type DataPanelProps, type DrawRecords } from '../../src/panels/DataPanel';
+import { TableStatusHost } from '../../src/panels/tableStatus';
+import { renderRecords } from '../../src/renderers/lazy';
+import type { RenderOutcome } from '../../src/model/render';
 import { LOADED_ROWS_COPY } from '../../src/panels/dataPanelView';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
@@ -124,11 +127,11 @@ function staticContent(revision: string, records: JsonObject[]): PanelContent {
   };
 }
 
-function mount(entry: PanelEntry) {
+function mount(entry: PanelEntry, extra: Pick<DataPanelProps, 'draw'> = {}) {
   const port = new MemoryPanelPort();
   const props = (next: PanelEntry): DataPanelProps => ({
     hostId: HOST, space: '/work', panelId: 'p', focused: false, entry: next, session: 1, connected: true,
-    now: () => NOW, port,
+    now: () => NOW, port, ...extra,
   });
   const view = render(<DataPanel {...props(entry)} />);
   return {
@@ -138,8 +141,10 @@ function mount(entry: PanelEntry) {
   };
 }
 
-async function shownPlugin(first: PanelResultContent, overrides: Partial<ResultAnnouncement> = {}) {
-  const mounted = mount(pluginEntry('5', overrides));
+async function shownPlugin(
+  first: PanelResultContent, overrides: Partial<ResultAnnouncement> = {}, extra: Pick<DataPanelProps, 'draw'> = {},
+) {
+  const mounted = mount(pluginEntry('5', overrides), extra);
   await waitFor(() => expect(mounted.port.resultSends).toHaveLength(1));
   act(() => mounted.port.resultSends[0]?.resolve(first));
   await waitFor(() => expect(mounted.section().getAttribute('data-view-state')).toBe('current'));
@@ -166,6 +171,7 @@ const lines = (section: HTMLElement) =>
   [...section.querySelectorAll(':scope > p')].map((line) => `${line.className}: ${line.textContent}`);
 
 afterEach(() => {
+  vi.restoreAllMocks();
   document.body.replaceChildren();
 });
 
@@ -248,5 +254,53 @@ describe('a table panel status on its toolbar line', () => {
     expect(header.querySelector('.data-panel-word')?.textContent).toBe('Current');
     expect(header.querySelector('.data-panel-pending')?.getAttribute('role')).toBe('status');
     expect(section().querySelector('.records-status')).toBeNull();
+  });
+});
+
+describe('the toolbar slots a table panel holds', () => {
+  it('lets_go_of_the_table_and_slot_of_a_draw_a_newer_draw_superseded', async () => {
+    // Every slot attached, and whether it is still held.
+    const slots = new Map<HTMLElement, boolean>();
+    const attach = TableStatusHost.prototype.attach;
+    vi.spyOn(TableStatusHost.prototype, 'attach').mockImplementation(function (this: TableStatusHost, slot) {
+      slots.set(slot, true);
+      const detach = attach.call(this, slot);
+      return () => {
+        slots.set(slot, false);
+        detach();
+      };
+    });
+    const held = () => [...slots.values()].filter(Boolean).length;
+    // The six-row draw finishes only when released, after a newer draw is shown.
+    let release: () => void = () => undefined;
+    let retired: RenderOutcome | null = null;
+    const draw: DrawRecords = (descriptor, result, options) => {
+      const drawing = renderRecords(descriptor, result, options);
+      if (result.records.length !== 6) return drawing;
+      return drawing.then((outcome) => new Promise((resolve) => {
+        retired = outcome;
+        release = () => resolve(outcome);
+      }));
+    };
+    const mounted = await shownPlugin(resultContent('5', TABLE, many(3)), {}, { draw });
+    expect(held()).toBe(1);
+
+    mounted.rerender(pluginEntry('6'));
+    await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+    act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', TABLE, many(6))));
+    await waitFor(() => expect(retired).not.toBeNull());
+    mounted.rerender(pluginEntry('7'));
+    await waitFor(() => expect(mounted.port.resultSends).toHaveLength(3));
+    act(() => mounted.port.resultSends[2]?.resolve(resultContent('7', TABLE, many(7))));
+    await waitFor(() => expect(mounted.section().querySelector('.records-count')?.textContent).toBe('7 rows'));
+    await act(async () => release());
+
+    expect(mounted.section().querySelectorAll('.records-table')).toHaveLength(1);
+    expect(held()).toBe(1);
+    const shown = mounted.section().querySelector('.records-status');
+    expect([...slots].filter(([, live]) => live).map(([slot]) => slot)).toEqual([shown]);
+    // The superseded draw's slot is emptied with its table.
+    const superseded = (retired as RenderOutcome | null);
+    expect(superseded?.ok && superseded.fragment.querySelector('.records-status')?.childNodes.length).toBe(0);
   });
 });

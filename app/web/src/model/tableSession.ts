@@ -143,6 +143,17 @@ export class TableSession<T> {
     return false;
   }
 
+  /**
+   * A drawn result that will never be shown, such as one a newer draw superseded: its table is
+   * disposed, unless it is the live one.
+   */
+  discard(payload: T): void {
+    const drawn = typeof payload === 'object' && payload !== null ? this.bound.get(payload) : undefined;
+    if (drawn === undefined || drawn.handle === this.live) return;
+    this.bound.delete(payload as T & object);
+    drawn.handle.dispose();
+  }
+
   /** What was shown is gone. */
   clear(): void {
     this.live?.dispose();

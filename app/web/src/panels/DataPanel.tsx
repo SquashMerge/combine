@@ -415,7 +415,11 @@ function DataPanelInstance({
                 });
           void drawn.then((outcome) => {
             if (current.current.plugin.rendering?.token !== effect.token &&
-                current.current.view.rendering?.token !== effect.token) return;
+                current.current.view.rendering?.token !== effect.token) {
+              // Superseded: never shown, so its table and toolbar slot go now.
+              if (outcome.ok) tables.current?.discard(outcome.fragment);
+              return;
+            }
             const presented = (): void => dispatch({ kind: 'rendered', token: effect.token, outcome });
             if (outcome.ok) {
               logPause.current?.stamp(
@@ -585,11 +589,14 @@ function DataPanelInstance({
     // A table drawn in this commit: move the status before the frame is painted.
     if (host.shown !== shownSlot.current) slotsChanged();
   });
-  // A View table keeps its layout for the panel and the kind it was drawn with (SPEC.md, Refresh in place).
-  const shownKind = shown?.kind.hash;
+  // A View table keeps its layout for the panel and the kind it was drawn with (SPEC.md, Refresh in
+  // place). A committed draw of another kind, through its View or the default renderer, or of no
+  // kind drops it; a fetch or draw that isn't committed yet keeps it.
+  const committedKind = drawn === null ? undefined : (drawn.kind?.hash ?? null);
   useEffect(() => {
-    if (shownKind !== undefined) forgetViewTables(hostId, space, panelId, shownKind);
-  }, [hostId, space, panelId, shownKind]);
+    if (committedKind === null) forgetViewTables(hostId, space, panelId);
+    else if (committedKind !== undefined) forgetViewTables(hostId, space, panelId, committedKind);
+  }, [hostId, space, panelId, committedKind]);
   const removed = entry.kind === 'missing';
   useEffect(() => {
     if (removed) forgetViewTables(hostId, space, panelId);

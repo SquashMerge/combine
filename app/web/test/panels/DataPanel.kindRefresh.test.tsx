@@ -103,9 +103,9 @@ function detail(title: string, body: string): JsonObject {
 /** Mounts the panel and draws its first result with the built-in kind's definition. */
 async function drawn(panel: Panel, first: JsonObject[]) {
   const port = new MemoryPanelPort();
-  const props = (resultId: string): DataPanelProps => ({
+  const props = (resultId: string, filling = panel): DataPanelProps => ({
     hostId: HOST, space: '/work', panelId: 'p', focused: false, session: 1, connected: true,
-    now: () => NOW, port, entry: entry(panel, resultId),
+    now: () => NOW, port, entry: entry(filling, resultId),
   });
   const view = render(<DataPanel {...props('5')} />);
   await waitFor(() => expect(port.resultSends).toHaveLength(1));
@@ -117,13 +117,13 @@ async function drawn(panel: Panel, first: JsonObject[]) {
   await waitFor(() => expect(screen.getByTestId('kind-result-view').dataset.viewPhase).toBe('drawn'));
   const section = view.container.querySelector('section.data-panel') as HTMLElement;
   /** The daemon announces the interval run's newer result; the panel pulls it. */
-  const announce = async (resultId: string) => {
+  const announce = async (resultId: string, filling = panel) => {
     const sends = port.resultSends.length;
-    view.rerender(<DataPanel {...props(resultId)} />);
+    view.rerender(<DataPanel {...props(resultId, filling)} />);
     await waitFor(() => expect(port.resultSends).toHaveLength(sends + 1));
   };
-  const deliver = (resultId: string, records: JsonObject[]) =>
-    act(async () => port.resultSends.at(-1)!.resolve(content(panel, resultId, records)));
+  const deliver = (resultId: string, records: JsonObject[], filling = panel) =>
+    act(async () => port.resultSends.at(-1)!.resolve(content(filling, resultId, records)));
   /** The panel's list now says it is gone. */
   const remove = () => view.rerender(<DataPanel {...props('5')} entry={{ kind: 'missing' }} />);
   return { port, section, announce, deliver, remove, unmount: () => view.unmount() };
@@ -269,6 +269,29 @@ describe('the layout a kind View table keeps for its panel', () => {
     fresh();
   });
 
+  it('is_dropped_when_a_draw_of_another_kind_through_the_default_renderer_is_committed', async () => {
+    const panel = await drawn(ISSUES, rows());
+    arrange();
+    // Kind B has an empty View: its result draws with the default records renderer.
+    const other = { ...ISSUES, hash: 'b2'.repeat(32) };
+    await panel.announce('6', other);
+    await panel.deliver('6', rows(), other);
+    await waitFor(() => expect(panel.port.kindSends).toHaveLength(2));
+    await act(async () => panel.port.kindSends[1]!.resolve({ record: 'combine/issue@1', view: {} }));
+    await waitFor(() => expect(screen.queryByTestId('kind-result-view')).toBeNull());
+    expect(screen.getByRole('grid')).toBeTruthy();
+
+    // Back to kind A: its View table starts fresh, not from the layout of before B.
+    await panel.announce('7');
+    await panel.deliver('7', rows());
+    if (panel.port.kindSends.length === 3) {
+      await act(async () => panel.port.kindSends[2]!.resolve(builtInKind('issue-list')));
+    }
+    await waitFor(() => expect(screen.getByTestId('kind-result-view').dataset.viewPhase).toBe('drawn'));
+    await waitFor(() => expect(screen.getAllByRole('grid')).toHaveLength(1));
+    fresh();
+  });
+
   it('is_dropped_when_the_panel_is_removed', async () => {
     const first = await drawn(ISSUES, rows());
     arrange();
@@ -317,6 +340,31 @@ describe('the scroll position a kind View table keeps for its panel', () => {
     await panel.deliver('6', many(20));
     await waitFor(() => expect(grid().getAllByRole('row')).toHaveLength(21));
     expect(scroller().scrollTop).toBe(20 * 28 - 400);
+  });
+});
+
+describe('the scroll position a kind View table keeps, clamped', () => {
+  const scroller = () => document.querySelector('.records-scroller') as HTMLElement;
+  const many = (n: number) => Array.from({ length: n }, (_, i) => issue(i + 1, `Issue ${String(i + 1).padStart(3, '0')}`));
+
+  it('keeps_the_clamped_position_so_a_longer_draw_after_a_short_one_stays_at_the_top', async () => {
+    const height = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(60 * 28);
+    const panel = await drawn(ISSUES, many(60));
+    scroller().scrollTop = 336;
+    fireEvent.scroll(scroller());
+
+    // Four rows can't scroll: the list shows its top, and that is what is kept.
+    height.mockReturnValue(4 * 28);
+    await panel.announce('6');
+    await panel.deliver('6', many(4));
+    await waitFor(() => expect(document.querySelector('.records-count')?.textContent).toBe('4 rows'));
+    expect(scroller().scrollTop).toBe(0);
+
+    height.mockReturnValue(60 * 28);
+    await panel.announce('7');
+    await panel.deliver('7', many(60));
+    await waitFor(() => expect(document.querySelector('.records-count')?.textContent).toBe('60 rows'));
+    expect(scroller().scrollTop).toBe(0);
   });
 });
 

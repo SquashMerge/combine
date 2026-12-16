@@ -1254,6 +1254,9 @@ export function drawTable(
       const left = Math.max(0, Math.min(scrolled.left, scroller.scrollWidth - scroller.clientWidth));
       if (scroller.scrollTop !== top) scroller.scrollTop = top;
       if (scroller.scrollLeft !== left) scroller.scrollLeft = left;
+      // What the user now sees, so a longer draw after a shorter one doesn't jump back.
+      scrolled = { top, left };
+      remember();
       paint(false);
     },
     syncSelection(reveal = true) {
