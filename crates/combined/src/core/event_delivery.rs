@@ -519,6 +519,10 @@ fn source_text(source: &EventSource) -> String {
         ),
         EventSource::Agent { terminal: None } => "agent (no terminal)".to_owned(),
         EventSource::Client { connection } => format!("client {connection}"),
+        EventSource::Panel { panel, connection } => format!(
+            "panel \"{}\" on connection {connection}",
+            escape_text(panel, TERMINAL_SHOWN_MAX_BYTES)
+        ),
         EventSource::Loader { panel } => format!(
             "loader \"{}\"",
             escape_text(panel, TERMINAL_SHOWN_MAX_BYTES)
@@ -745,7 +749,7 @@ pub fn event_from(event: &BusEvent) -> Option<String> {
         EventSource::Agent {
             terminal: Some(terminal),
         } => return Some(terminal.0.clone()),
-        EventSource::Loader { .. } => return None,
+        EventSource::Panel { .. } | EventSource::Loader { .. } => return None,
         _ => {}
     }
     if event.topic.starts_with("agent.") || event.topic.starts_with("terminal.") {

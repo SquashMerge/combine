@@ -25,8 +25,8 @@ use super::panel_store::{PanelApiError, PluginPanelEntry, SelectionIncarnation};
 use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
 use super::plugin_listing::{list_plugins, SettingsView, SpaceListing};
 use super::plugins::{
-    events_descriptor, events_facts, events_param_schema, events_params_digest,
-    is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability,
+    chosen_install, events_descriptor, events_facts, events_param_schema, events_params_digest,
+    is_events_reference, kind_descriptor, panel_descriptor, resolve, usable_install, Availability,
     EventDeclaration, EventIndex, EventInstall, LockInput, PluginEventTopics, PluginFacts,
     Resolved,
 };
@@ -49,7 +49,7 @@ pub use crate::model::SelectionContext;
 use crate::model::{
     parse_plugin_lock, parse_space_settings, ContentHash, EventAncestor, EventCursor, EventEmitter,
     EventSource, ManifestApproval, Millis, Origin, PluginLock, PluginPanelFile, Provenance,
-    RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, SpaceFile, SpaceId,
+    RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId,
     SpaceSettings,
 };
 use crate::ports::{
@@ -476,21 +476,29 @@ pub struct LastGood {
     pub recent_through: Option<EventCursor>,
 }
 
-/// The wire identity and definition retained by a result, without its run's schema.
+/// The identity and definition retained by a result, without its run's schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultKind {
     pub hash: String,
     pub definition: KindDefinition,
+    pub provider: Option<Arc<EventInstall>>,
 }
 
 impl LastGood {
     fn retained_bytes(&self) -> usize {
         self.bytes
             + self.effective_input.as_ref().map_or(0, |input| input.len())
-            + self
-                .kind
-                .as_ref()
-                .map_or(0, |kind| kind.hash.len() + kind.definition.as_str().len())
+            + self.kind.as_ref().map_or(0, |kind| {
+                kind.hash.len()
+                    + kind.definition.as_str().len()
+                    + kind.provider.as_ref().map_or(0, |provider| {
+                        let project_bytes = match &provider.scope {
+                            Scope::Host => 0,
+                            Scope::Project(project) => project.len(),
+                        };
+                        provider.name.len() + provider.hash.len() + project_bytes
+                    })
+            })
     }
 }
 
@@ -867,6 +875,8 @@ struct Evaluation {
     input: Option<String>,
     reads: Vec<String>,
     fill: Option<Arc<Kind>>,
+    provider: Option<Arc<EventInstall>>,
+    view_emitter: bool,
     approved: Option<Origin>,
     /// Current resolved parameters for rechecking a missing-kind fallback. Present only if
     /// everything we could resolve still matches the last approved dependent manifest.
@@ -880,6 +890,10 @@ struct Evaluation {
 }
 
 impl Evaluation {
+    fn view_emitter(&self) -> Option<&Arc<EventInstall>> {
+        self.provider.as_ref().filter(|_| self.view_emitter)
+    }
+
     fn loader_install(&self) -> Option<&Arc<EventInstall>> {
         match &self.launch.as_ref()?.kind {
             LaunchKind::Loader { install, .. } if self.runnable() => Some(install),
@@ -912,6 +926,8 @@ impl Evaluation {
             input: None,
             reads: Vec::new(),
             fill: None,
+            provider: None,
+            view_emitter: false,
             approved: None,
             fallback_params: None,
             shared_fallback_params: None,
@@ -932,6 +948,8 @@ impl Evaluation {
             input: None,
             reads: Vec::new(),
             fill: None,
+            provider: None,
+            view_emitter: false,
             approved: None,
             fallback_params: None,
             shared_fallback_params: None,
@@ -1050,6 +1068,9 @@ struct TargetState {
     pages: TargetPages,
 }
 
+/// The panel revision, target generation and first result ID in a connection's offer.
+type FirstPageOffer = (u64, u64, u64);
+
 impl TargetState {
     /// The IDs of the later pages the target keeps under its current input, oldest first.
     fn later_page_ids(&self) -> Vec<u64> {
@@ -1164,6 +1185,21 @@ fn effective_input(
         ("params".to_owned(), json!(manifest.params)),
         ("page".to_owned(), json!(page)),
     ]);
+    if let Some(provider) = eval.view_emitter() {
+        let project = match &provider.scope {
+            Scope::Host => None,
+            Scope::Project(project) => Some(project),
+        };
+        input.insert(
+            "view_provider".to_owned(),
+            json!([
+                project,
+                provider.name,
+                provider.release.to_string(),
+                provider.hash
+            ]),
+        );
+    }
     Some(Arc::from(canonical_json(&Value::Object(input))))
 }
 
@@ -1243,6 +1279,7 @@ struct Ran {
     effective_input: Option<Arc<str>>,
     descriptor: Arc<RunDescriptor>,
     kind: Option<Arc<Kind>>,
+    provider: Option<Arc<EventInstall>>,
     event: Option<EventCursor>,
     recent_through: Option<EventCursor>,
 }
@@ -1256,6 +1293,7 @@ struct RunSlot {
     manifest_hash: String,
     descriptor: Arc<RunDescriptor>,
     kind: Option<Arc<Kind>>,
+    provider: Option<Arc<EventInstall>>,
     /// Whether [`SchedulerEffect::Cancel`] went out for it.
     withdrawn: bool,
     /// The dispatched shared load's verified install, never renewed for this ticket.
@@ -1285,6 +1323,7 @@ impl RunSlot {
             },
             descriptor: Arc::clone(&self.descriptor),
             kind: self.kind.clone(),
+            provider: self.provider.clone(),
             event: self.trigger.as_ref().map(|trigger| trigger.cursor),
             recent_through: self.recent_through,
         }
@@ -1387,6 +1426,40 @@ fn settings_input(slot: &FileSlot<SpaceSettings>) -> SettingsInput<'_> {
     }
 }
 
+fn view_provider(
+    resolved: &Resolved<'_>,
+    fill: Option<&Kind>,
+    space: &SpaceId,
+    plugins: &[LoadedPlugin],
+    lock: &LockInput<'_>,
+) -> Option<(Arc<EventInstall>, bool)> {
+    // An empty view delegates drawing to the record type and has no View actions.
+    fill?.view()?.as_object().filter(|view| !view.is_empty())?;
+    let reference = resolved.panel_type.kind.as_ref()?;
+    if reference.plugin == "combine" {
+        return None;
+    }
+    // Use the same major and scope as the kind resolver, not the winning event namespace
+    // (which can choose a different major) or the plugin running the loader.
+    let loaded = chosen_install(&reference.plugin, reference.major, &space.0, plugins)?;
+    let plugin = usable_install(loaded, lock).ok()?;
+    let install = &loaded.install;
+    let emits = plugin
+        .manifest
+        .events
+        .values()
+        .any(|event| event.emitters.contains(&EventEmitter::View));
+    Some((
+        Arc::new(EventInstall {
+            scope: install.scope.clone(),
+            name: install.name.clone(),
+            release: install.release,
+            hash: install.hash.clone(),
+        }),
+        emits,
+    ))
+}
+
 fn evaluate(
     space: &SpaceId,
     panel: &str,
@@ -1414,6 +1487,9 @@ fn evaluate(
     let policy = Some(resolved.panel_type.refresh.clone());
     let settings = settings_input(&sp.settings);
     let (fill, reads) = resolved.panel_kinds(&space.0, &trust.plugins, &lock, kinds);
+    let (provider, view_emitter) =
+        view_provider(&resolved, fill.as_deref(), space, &trust.plugins, &lock)
+            .map_or((None, false), |(install, emits)| (Some(install), emits));
     let view = TrustView {
         file: &trust.file,
         overlay,
@@ -1443,6 +1519,8 @@ fn evaluate(
             stopped.fallback_params = fallback_params;
             stopped.shared_fallback_params = shared_fallback_params;
             stopped.fill = fill;
+            stopped.provider = provider;
+            stopped.view_emitter = view_emitter;
             return stopped;
         }
     };
@@ -1451,6 +1529,8 @@ fn evaluate(
         Err(problem) => {
             let mut stopped = Evaluation::stopped(resolved.facts, policy, problem);
             stopped.fill = fill;
+            stopped.provider = provider;
+            stopped.view_emitter = view_emitter;
             return stopped;
         }
     };
@@ -1528,6 +1608,8 @@ fn evaluate(
         input: Some(input),
         reads,
         fill,
+        provider,
+        view_emitter,
         approved,
         fallback_params: None,
         shared_fallback_params: None,
@@ -1644,6 +1726,8 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
         input: Some(events_params_digest(&resolution.json)),
         reads: Vec::new(),
         fill: None,
+        provider: None,
+        view_emitter: false,
         approved: None,
         fallback_params: None,
         shared_fallback_params: None,
@@ -3030,7 +3114,7 @@ impl Scheduler {
         panel: &str,
         connection: ConnectionId,
         draw: (u64, Option<u64>, Provenance),
-        offer: Option<(u64, u64, u64)>,
+        offer: Option<FirstPageOffer>,
         now: Millis,
     ) -> Result<Option<Refreshed>, SelectionRefreshRefusal> {
         use SelectionRefreshRefusal::{Evaluation, Exhausted, Input};
@@ -3139,6 +3223,110 @@ impl Scheduler {
                 .map(Some),
             Cause::Automatic => self.admit_target(key, priority, cause, now).map(Some),
         }
+    }
+
+    /// Authorizes the draw named by this connection's last offer, not a result ID that
+    /// merely exists in a cache. A paged draw is the whole offered assembly.
+    pub(crate) fn view_event_provider(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        connection: ConnectionId,
+        draw: (u64, Option<u64>),
+        offer: Option<(FirstPageOffer, &[u64])>,
+    ) -> Result<&Arc<EventInstall>, SelectionReadRefusal> {
+        use SelectionReadRefusal::{Gone, InvalidInput, NotReady};
+
+        let inputs = self.spaces.get(space).ok_or(NotReady)?;
+        if inputs.settings.in_flight
+            || self.plugin_events_loading(space)
+            || !self.selection_ready(space)
+        {
+            return Err(NotReady);
+        }
+        let entry = self
+            .refreshable(&(space.clone(), panel.to_owned()))
+            .map_err(|_| NotReady)?;
+        let eval = entry
+            .eval
+            .as_ref()
+            .filter(|eval| eval.runnable())
+            .ok_or(NotReady)?;
+        let (result_id, generation) = draw;
+        let ((revision, offered_generation, base), later) = offer.ok_or(Gone)?;
+        if revision != entry.revision
+            || later.last().copied().unwrap_or(base) != result_id
+            || (entry.dependent && generation.is_none())
+            || generation.is_some_and(|generation| generation != offered_generation)
+        {
+            return Err(Gone);
+        }
+        let (target, good) = if entry.dependent {
+            let target = self.current_client_target(space, panel, connection)?;
+            if !target.eligible
+                || target.generation != offered_generation
+                || target.drawn != Some(base)
+            {
+                return Err(Gone);
+            }
+            (
+                target,
+                self.retained_client_result(space, panel, connection, base)?,
+            )
+        } else {
+            let target = &entry.shared;
+            let good = entry
+                .last_good
+                .as_ref()
+                .filter(|good| {
+                    good.result_id == base && good.effective_input == target.effective_input
+                })
+                .ok_or(Gone)?;
+            if offered_generation != target.generation {
+                return Err(Gone);
+            }
+            (target, good)
+        };
+        let input = effective_input(eval, revision, target.selection.as_ref(), None)
+            .filter(|input| target.effective_input.as_ref() == Some(input))
+            .ok_or(NotReady)?;
+        let kept = target.pages.kept(Some(&input));
+        if !kept
+            .iter()
+            .map(|page| page.result_id)
+            .eq(later.iter().copied())
+        {
+            return Err(Gone);
+        }
+        let same_kind = |result: &LastGood| {
+            result
+                .kind
+                .as_ref()
+                .zip(good.kind.as_ref())
+                .is_some_and(|(page, first)| {
+                    page.hash == first.hash && page.provider == first.provider
+                })
+        };
+        for page in kept {
+            // The target only keeps IDs published by its runs under this base input.
+            // The cache cannot substitute a different result for one of those IDs.
+            self.selection
+                .pages
+                .get_by_id(space, panel, page.result_id)
+                .filter(|hit| hit.value.generation == page.generation && same_kind(&hit.value))
+                .ok_or(Gone)?;
+        }
+        let provider = eval.view_emitter().ok_or(InvalidInput)?;
+        let kind = good.kind.as_ref().ok_or(Gone)?;
+        if kind.provider.as_ref() != Some(provider)
+            || eval
+                .fill
+                .as_ref()
+                .is_none_or(|fill| fill.kind_hash() != kind.hash)
+        {
+            return Err(Gone);
+        }
+        Ok(provider)
     }
 
     /// `admit` fences work on exhaustion. A View refusal must instead leave all counters,
@@ -4310,6 +4498,8 @@ impl Scheduler {
             .or_else(|| eval.input.clone());
         let prev_runnable = panel.eval.as_ref().is_some_and(Evaluation::runnable);
         let prev_input = panel.eval.as_ref().and_then(|prev| prev.input.as_ref());
+        let provider_changed =
+            panel.eval.as_ref().and_then(Evaluation::view_emitter) != eval.view_emitter();
         let advance =
             !runnable && !dependent && (prev_runnable || prev_input != eval.input.as_ref());
         if switched {
@@ -4319,7 +4509,10 @@ impl Scheduler {
         }
         if dependent
             && !switched
-            && (invalid || (!eval.pending && !runnable) || eval.resolved_independent())
+            && (provider_changed
+                || invalid
+                || (!eval.pending && !runnable)
+                || eval.resolved_independent())
         {
             // A definite refusal closes the old fence now. A second trust change before
             // the S1 turn cannot make an admission live again, even for the same manifest.
@@ -4339,7 +4532,7 @@ impl Scheduler {
                 }
             }
         }
-        if switched || invalid {
+        if switched || invalid || provider_changed {
             self.purge_dependent(key);
         }
         let shared = TargetKey::shared(key);
@@ -4366,8 +4559,14 @@ impl Scheduler {
         if invalid {
             panel.approved_manifest = None;
         }
+        if provider_changed {
+            panel.last_good = None;
+            panel.last_good_manifest = None;
+            panel.shared.fresh_result = None;
+        }
         if dependent && runnable && !eval.resolved_independent() {
-            if created
+            if provider_changed
+                || created
                 || (!prev_runnable && panel.eval.as_ref().is_some_and(|eval| eval.hash.is_some()))
             {
                 panel.selection_priority = Priority::Jump;
@@ -4784,6 +4983,7 @@ impl Scheduler {
         let manifest_hash = eval.hash.clone().unwrap_or_default();
         let descriptor = Arc::new(launch.descriptor.clone());
         let kind = eval.fill.clone();
+        let provider = eval.provider.clone();
         let loader = Arc::clone(loader);
         let params = params_json.clone();
         let allowed_cli = allowed_cli.clone();
@@ -4868,6 +5068,7 @@ impl Scheduler {
                 manifest_hash,
                 descriptor,
                 kind,
+                provider,
                 withdrawn: false,
                 emitter_install,
                 trigger,
@@ -5317,6 +5518,7 @@ impl Scheduler {
                 effective_input: None,
                 descriptor: Arc::new(RunDescriptor::Registry(order.descriptor.clone())),
                 kind: None,
+                provider: None,
                 event: order.trigger,
                 recent_through: through,
             };
@@ -5624,6 +5826,7 @@ fn last_good(ran: &Ran, result: &ScheduledResult, now: Millis) -> LastGood {
         kind: ran.kind.as_deref().map(|kind| ResultKind {
             hash: kind.kind_hash().to_owned(),
             definition: kind.raw_definition().clone(),
+            provider: ran.provider.clone(),
         }),
         event: ran.event,
         recent_through: ran.recent_through,

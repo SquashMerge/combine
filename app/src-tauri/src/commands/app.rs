@@ -60,6 +60,7 @@ macro_rules! with_commands {
             panels::set_selection,
             panels::request_page,
             panels::request_panel_refresh,
+            panels::emit_panel_event,
             panels::report_render,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
@@ -528,6 +529,86 @@ mod tests {
                 ..
             }))
         ));
+        app.state::<HostsService>().stop();
+    }
+
+    #[test]
+    fn e4_emit_invoke_queues_the_exact_draw_and_raw_object() {
+        use combine_protocol::WireMessage;
+
+        let contract = ipc_contract();
+        let fixture = &contract["emitPanelEventInvoke"];
+        let args = &fixture["args"];
+        let host = HostId(args["hostId"].as_str().unwrap().to_owned());
+        let data = ShortTempDir::new();
+        let deps = ServiceDeps::system(
+            Arc::new(Ignore),
+            Arc::new(Ignore),
+            Arc::new(TauriTerminalSink::default()),
+        );
+        let service = HostsService::start(data.path(), deps, Arc::new(Ignore));
+        let outbound = service.outbound();
+        let (tx, rx) = mpsc::channel();
+        let _registration = outbound.register(&host, tx);
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        app.manage(service);
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |args| {
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: contract["commands"]["emitPanelEvent"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_owned(),
+                },
+            )
+        };
+        for (key, value) in [
+            ("token", json!("X".repeat(32))),
+            ("nativeSession", json!("2")),
+            ("targetGeneration", json!("18446744073709551616")),
+            ("resultId", json!(9_007_199_254_740_993u64)),
+            ("payloadJson", json!({"id":7})),
+            ("payloadJson", json!("[7]")),
+            (
+                "payloadJson",
+                json!(format!(r#"{{"id":"{}"}}"#, "x".repeat(16_384))),
+            ),
+        ] {
+            let mut invalid = args.clone();
+            invalid[key] = value;
+            assert!(invoke(invalid).is_err(), "{key}");
+            assert!(rx.try_recv().is_err(), "{key} enqueued a frame");
+        }
+        assert_eq!(
+            invoke(args.clone())
+                .unwrap()
+                .deserialize::<Value>()
+                .unwrap(),
+            fixture["ack"]
+        );
+        let Outgoing::Message(message @ ClientMessage::EmitEvent(_)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected the enqueued View emit");
+        };
+        assert_eq!(
+            &message.encode().unwrap()[5..],
+            br#"{"type":"emit_event","request":1,"space":"/work","panel":"issues","result_id":9007199254740993,"target_generation":9007199254740995,"topic":"plugin/choices/chosen","payload":{"id":9007199254740997, "label":"\u0041"}}"#
+        );
+        assert!(invoke(args.clone()).is_err(), "duplicate live token");
+        assert!(rx.try_recv().is_err());
         app.state::<HostsService>().stop();
     }
 }

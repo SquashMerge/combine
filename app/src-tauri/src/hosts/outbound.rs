@@ -19,15 +19,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, HostId, RequestId, RequestPanelRefresh, SetSelection, WireMessage,
+    ClientMessage, EmitEvent, HostId, RequestId, RequestPanelRefresh, SetSelection, WireMessage,
 };
 
 /// How many request kinds a slot remembers. The oldest is evicted first.
 const MAX_KINDS: usize = 1024;
 const MAX_SELECTIONS: usize = 16;
 const SELECTION_DEADLINE: Duration = Duration::from_secs(15);
-const MAX_REFRESHES: usize = 4;
-const REFRESH_DEADLINE: Duration = Duration::from_secs(5);
+const MAX_DRAW_REQUESTS: usize = 4;
+const DRAW_DEADLINE: Duration = Duration::from_secs(5);
 
 /// What a request was for, so its reply can be routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +153,8 @@ struct SessionSlot {
     tx: Sender<Outgoing>,
     kinds: BTreeMap<u64, RequestKind>,
     selections: BTreeMap<u64, PendingSelection>,
-    refreshes: BTreeMap<u64, RefreshOwner>,
+    refreshes: BTreeMap<u64, DrawOwner>,
+    emits: BTreeMap<u64, DrawOwner>,
 }
 
 #[derive(Debug, Clone)]
@@ -165,7 +166,7 @@ pub struct PendingSelection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingRefresh {
+pub struct PendingDraw {
     pub request: RequestId,
     pub native_session: u64,
     pub space: String,
@@ -173,9 +174,26 @@ pub struct PendingRefresh {
     pub token: String,
 }
 
-struct RefreshOwner {
-    pending: PendingRefresh,
+struct DrawOwner {
+    pending: PendingDraw,
     expires: Instant,
+}
+
+enum DrawOperation {
+    Refresh,
+    Emit,
+}
+
+enum DrawRequest {
+    Refresh(RequestPanelRefresh),
+    Emit(EmitEvent),
+}
+
+fn valid_draw_token(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl SessionSlot {
@@ -183,8 +201,11 @@ impl SessionSlot {
         self.selections.retain(|_, pending| pending.expires > now);
     }
 
-    fn expire_refreshes(&mut self, now: Instant) {
-        self.refreshes.retain(|_, pending| pending.expires > now);
+    fn draw_owners(&mut self, operation: DrawOperation) -> &mut BTreeMap<u64, DrawOwner> {
+        match operation {
+            DrawOperation::Refresh => &mut self.refreshes,
+            DrawOperation::Emit => &mut self.emits,
+        }
     }
 }
 
@@ -222,6 +243,7 @@ impl Outbound {
                 kinds: BTreeMap::new(),
                 selections: BTreeMap::new(),
                 refreshes: BTreeMap::new(),
+                emits: BTreeMap::new(),
             },
         );
         Registration {
@@ -279,8 +301,6 @@ impl Outbound {
         Ok(request)
     }
 
-    /// Installs a refresh owner and enqueues under the same registration lock. These requests
-    /// don't use the generic kind table: neither kind eviction nor a paging request owns them.
     pub fn send_refresh(
         &self,
         host_id: &HostId,
@@ -288,13 +308,38 @@ impl Outbound {
         token: String,
         build: impl FnOnce(RequestId) -> RequestPanelRefresh,
     ) -> Result<(), String> {
-        if token.len() != 32
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !valid_draw_token(&token) {
             return Err("the refresh token must be 32 lowercase hex digits".to_owned());
         }
+        self.send_draw(host_id, native_session, token, |request| {
+            DrawRequest::Refresh(build(request))
+        })
+    }
+
+    pub fn send_emit(
+        &self,
+        host_id: &HostId,
+        native_session: u64,
+        token: String,
+        build: impl FnOnce(RequestId) -> EmitEvent,
+    ) -> Result<(), String> {
+        if !valid_draw_token(&token) {
+            return Err("the emit token must be 32 lowercase hex digits".to_owned());
+        }
+        self.send_draw(host_id, native_session, token, |request| {
+            DrawRequest::Emit(build(request))
+        })
+    }
+
+    /// Installs an operation-specific owner and enqueues under the same registration lock.
+    /// Neither kind-table eviction nor another draw operation owns these requests.
+    fn send_draw(
+        &self,
+        host_id: &HostId,
+        native_session: u64,
+        token: String,
+        build: impl FnOnce(RequestId) -> DrawRequest,
+    ) -> Result<(), String> {
         let mut state = self.state();
         let State {
             slots,
@@ -305,41 +350,57 @@ impl Outbound {
             .get_mut(&host_id.0)
             .filter(|slot| slot.generation == native_session)
             .ok_or_else(|| SendError::NotConnected.to_string())?;
-        slot.expire_refreshes(Instant::now());
-        if slot
-            .refreshes
-            .values()
-            .any(|owner| owner.pending.token == token)
-        {
-            return Err("that refresh token is already in use".to_owned());
-        }
-        if slot.refreshes.len() >= MAX_REFRESHES {
-            return Err("too many pending panel refresh requests".to_owned());
-        }
         let request = RequestId(next_requests.get(&host_id.0).copied().unwrap_or(1));
         let next = request
             .0
             .checked_add(1)
             .ok_or_else(|| "the host has run out of request IDs".to_owned())?;
-        let refresh = build(request);
-        let pending = PendingRefresh {
+        let (operation, kind, space, panel, message) = match build(request) {
+            DrawRequest::Refresh(refresh) => (
+                DrawOperation::Refresh,
+                "refresh",
+                refresh.space.clone(),
+                refresh.panel.clone(),
+                ClientMessage::RequestPanelRefresh(refresh),
+            ),
+            DrawRequest::Emit(emit) => (
+                DrawOperation::Emit,
+                "emit",
+                emit.space.clone(),
+                emit.panel.clone(),
+                ClientMessage::EmitEvent(emit),
+            ),
+        };
+        let tx = &slot.tx;
+        let owners = match operation {
+            DrawOperation::Refresh => &mut slot.refreshes,
+            DrawOperation::Emit => &mut slot.emits,
+        };
+        let now = Instant::now();
+        owners.retain(|_, owner| owner.expires > now);
+        if owners.values().any(|owner| owner.pending.token == token) {
+            return Err(format!("that {kind} token is already in use"));
+        }
+        if owners.len() >= MAX_DRAW_REQUESTS {
+            return Err(format!("too many pending panel {kind} requests"));
+        }
+        let pending = PendingDraw {
             request,
             native_session,
-            space: refresh.space.clone(),
-            panel: refresh.panel.clone(),
+            space,
+            panel,
             token,
         };
-        let message = ClientMessage::RequestPanelRefresh(refresh);
         encodable(&message).map_err(|error| error.to_string())?;
-        slot.refreshes.insert(
+        owners.insert(
             request.0,
-            RefreshOwner {
+            DrawOwner {
                 pending,
-                expires: Instant::now() + REFRESH_DEADLINE,
+                expires: now + DRAW_DEADLINE,
             },
         );
-        if slot.tx.send(Outgoing::Message(message)).is_err() {
-            slot.refreshes.remove(&request.0);
+        if tx.send(Outgoing::Message(message)).is_err() {
+            owners.remove(&request.0);
             return Err(SendError::NotConnected.to_string());
         }
         next_requests.insert(host_id.0.clone(), next);
@@ -498,7 +559,36 @@ impl Registration {
         &self,
         request: RequestId,
         identity: Option<(&str, &str)>,
-        emit: impl FnOnce(PendingRefresh),
+        emit: impl FnOnce(PendingDraw),
+    ) -> bool {
+        self.draw_reply(
+            DrawOperation::Refresh,
+            request,
+            identity.map(|(space, panel)| (space, Some(panel))),
+            emit,
+        )
+    }
+
+    pub(super) fn emit_reply(
+        &self,
+        request: RequestId,
+        space: Option<&str>,
+        emit: impl FnOnce(PendingDraw),
+    ) -> bool {
+        self.draw_reply(
+            DrawOperation::Emit,
+            request,
+            space.map(|space| (space, None)),
+            emit,
+        )
+    }
+
+    fn draw_reply(
+        &self,
+        operation: DrawOperation,
+        request: RequestId,
+        identity: Option<(&str, Option<&str>)>,
+        emit: impl FnOnce(PendingDraw),
     ) -> bool {
         let mut state = self.outbound.state();
         let Some(slot) = state
@@ -508,13 +598,16 @@ impl Registration {
         else {
             return false;
         };
-        slot.expire_refreshes(Instant::now());
-        let std::collections::btree_map::Entry::Occupied(owner) = slot.refreshes.entry(request.0)
-        else {
+        let owners = slot.draw_owners(operation);
+        let now = Instant::now();
+        owners.retain(|_, owner| owner.expires > now);
+        let std::collections::btree_map::Entry::Occupied(owner) = owners.entry(request.0) else {
             return false;
         };
         let pending = &owner.get().pending;
-        if identity.is_some_and(|(space, panel)| pending.space != space || pending.panel != panel) {
+        if identity.is_some_and(|(space, panel)| {
+            pending.space != space || panel.is_some_and(|panel| pending.panel != panel)
+        }) {
             return false;
         }
         emit(owner.remove().pending);
@@ -522,8 +615,8 @@ impl Registration {
     }
 
     /// Discards the failed item and everything behind it. Close the queue under the enqueue
-    /// lock: a refresh sent during the failed write is either in this drain or refused by
-    /// `send_refresh`. A reply for an earlier, successfully written request can still arrive.
+    /// lock: a draw request sent during the failed write is either in this drain or refused.
+    /// A reply for an earlier, successfully written request can still arrive.
     pub(super) fn discard_failed_writes(&self, failed: Outgoing, queue: Receiver<Outgoing>) {
         let mut state = self.outbound.state();
         let Some(slot) = state
@@ -534,8 +627,14 @@ impl Registration {
             return;
         };
         for item in std::iter::once(failed).chain(queue.try_iter()) {
-            if let Outgoing::Message(ClientMessage::RequestPanelRefresh(refresh)) = item {
-                slot.refreshes.remove(&refresh.request.0);
+            match item {
+                Outgoing::Message(ClientMessage::RequestPanelRefresh(refresh)) => {
+                    slot.refreshes.remove(&refresh.request.0);
+                }
+                Outgoing::Message(ClientMessage::EmitEvent(emit)) => {
+                    slot.emits.remove(&emit.request.0);
+                }
+                _ => {}
             }
         }
         drop(queue);
@@ -982,4 +1081,93 @@ fn v5_refresh_budget_expiry_and_failed_send_do_not_displace_paging() {
     assert!(!registration.refresh_reply(RequestId(7), None, |_| panic!("send failed")));
     assert_eq!(outbound.kind_of(&host, paging), Some(RequestKind::Panel));
     assert_eq!(outbound.state().slots[&host.0].refreshes.len(), 3);
+}
+
+#[test]
+fn e4_emit_owners_expire_and_release_failed_writes_without_displacing_other_operations() {
+    use combine_protocol::{EventPayload, PanelRefreshProvenance, RequestPage};
+
+    let outbound = Arc::new(Outbound::default());
+    let host = HostId("host".to_owned());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let registration = outbound.register(&host, tx);
+    let send = |token: u64| {
+        outbound.send_emit(
+            &host,
+            registration.generation(),
+            format!("{token:032x}"),
+            |request| EmitEvent {
+                request,
+                space: "/work".to_owned(),
+                panel: "issues".to_owned(),
+                result_id: 17,
+                target_generation: None,
+                topic: "plugin/cards/chosen".to_owned(),
+                payload: EventPayload::new("{}").unwrap(),
+            },
+        )
+    };
+    let page = outbound
+        .send(&host, RequestKind::Panel, |request| {
+            ClientMessage::RequestPage(RequestPage {
+                request,
+                space: "/work".to_owned(),
+                panel: "issues".to_owned(),
+                cursor: "c2".to_owned(),
+            })
+        })
+        .unwrap();
+    outbound
+        .send_refresh(
+            &host,
+            registration.generation(),
+            format!("{:032x}", 1),
+            |request| RequestPanelRefresh {
+                request,
+                space: "/work".to_owned(),
+                panel: "issues".to_owned(),
+                result_id: 17,
+                target_generation: None,
+                provenance: PanelRefreshProvenance::Gesture,
+            },
+        )
+        .unwrap();
+    for token in 1..=4 {
+        send(token).unwrap();
+    }
+    assert!(send(5).unwrap_err().contains("too many pending"));
+    assert_eq!(outbound.kind_of(&host, page), Some(RequestKind::Panel));
+    assert!(!registration.emit_reply(page, None, |_| panic!("paging owner")));
+    assert!(!registration.emit_reply(RequestId(2), None, |_| panic!("refresh owner")));
+    assert!(!registration.refresh_reply(RequestId(3), None, |_| panic!("emit owner")));
+    outbound
+        .state()
+        .slots
+        .get_mut(&host.0)
+        .unwrap()
+        .emits
+        .get_mut(&3)
+        .unwrap()
+        .expires = Instant::now();
+    assert!(!registration.emit_reply(RequestId(3), None, |_| panic!("expired owner")));
+    send(5).unwrap();
+
+    for _ in 0..4 {
+        rx.try_recv().unwrap();
+    }
+    let failed = rx.try_recv().unwrap();
+    assert!(
+        matches!(&failed, Outgoing::Message(ClientMessage::EmitEvent(emit)) if emit.request == RequestId(5))
+    );
+    registration.discard_failed_writes(failed, rx);
+    assert!(
+        registration.emit_reply(RequestId(4), Some("/work"), |_| {}),
+        "a written request still owns its reply"
+    );
+    for request in 5..=7 {
+        assert!(!registration.emit_reply(RequestId(request), None, |_| panic!("discarded owner")));
+    }
+    assert!(send(6).is_err(), "failed writer no longer accepts requests");
+    assert!(outbound.state().slots[&host.0].emits.is_empty());
+    assert!(registration.refresh_reply(RequestId(2), Some(("/work", "issues")), |_| {}));
 }

@@ -21,6 +21,8 @@ pub enum EventSource {
     Agent { terminal: Option<TermId> },
     /// A client connection's report.
     Client { connection: u64 },
+    /// A connection's offered plugin View.
+    Panel { panel: String, connection: u64 },
     /// A shared loader run of this panel.
     Loader { panel: String },
 }
@@ -166,6 +168,10 @@ impl BusEvent {
             EventSource::Client { connection } => {
                 format!("{{\"type\":\"client\",\"connection\":{connection}}}")
             }
+            EventSource::Panel { panel, connection } => format!(
+                "{{\"type\":\"panel\",\"panel\":{},\"connection\":{connection}}}",
+                quoted(panel)
+            ),
             EventSource::Loader { panel } => {
                 format!("{{\"type\":\"loader\",\"panel\":{}}}", quoted(panel))
             }

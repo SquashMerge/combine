@@ -1,10 +1,10 @@
 //! Where a host's panel replies go, including refusals and the end of a session.
 
-use super::outbound::{PendingRefresh, PendingSelection};
+use super::outbound::{PendingDraw, PendingSelection};
 use combine_protocol::{
-    ErrorCode, ExecutionManifest, Kind, PageRequested, Panel, PanelApproved, PanelClosed,
-    PanelCreated, PanelPinned, PanelRefreshRequestedOutcome, PanelReopened, PanelResult, RequestId,
-    SelectionCleared, SelectionSetOutcome, SettingSaved,
+    ErrorCode, EventCursor, ExecutionManifest, Kind, PageRequested, Panel, PanelApproved,
+    PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequestedOutcome, PanelReopened,
+    PanelResult, RequestId, SelectionCleared, SelectionSetOutcome, SettingSaved,
 };
 
 /// Ordered, registration-scoped panel traffic, independent of the currently watched space.
@@ -23,6 +23,12 @@ pub enum SessionPanels {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefreshOutcome {
     Semantic(PanelRefreshRequestedOutcome),
+    Error { code: ErrorCode, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmitOutcome {
+    Appended(EventCursor),
     Error { code: ErrorCode, message: String },
 }
 
@@ -59,8 +65,12 @@ pub enum PanelReply {
     PageRequested(PageRequested),
     /// A View refresh's semantic reply or operational error, checked against its owner.
     Refresh {
-        pending: PendingRefresh,
+        pending: PendingDraw,
         outcome: RefreshOutcome,
+    },
+    Emit {
+        pending: PendingDraw,
+        outcome: EmitOutcome,
     },
     /// The daemon refused a panel request. `message` is trimmed external text.
     Error {
