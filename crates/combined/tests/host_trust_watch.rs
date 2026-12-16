@@ -873,6 +873,7 @@ fn log_lines_hold_no_file_text() {
     let dir = ShortTempDir::new();
     let secret_loader = "SECRET-LOADER-TEXT";
     let secret_manifest = "SECRET-MANIFEST-TEXT";
+    let secret_pattern = "SECRET-EVENT-REGEX-245";
     let mut files = files("jira", "1.2.0");
     files[1].1 = format!("export default () => '{secret_loader}';");
     let hash = store(dir.path(), &files);
@@ -888,14 +889,46 @@ fn log_lines_hold_no_file_text() {
     )
     .unwrap();
     trust.reread();
+
+    let mut plugin: serde_json::Value = serde_json::from_str(&files[0].1).unwrap();
+    plugin["events"] = json!({
+        "changed": {
+            "description": "Changed",
+            "emitters": ["loader"],
+            "schema": {"type": "object", "properties": {
+                "key": {"type": "string", "pattern": format!("(?={secret_pattern})")}
+            }},
+        },
+    });
+    files[0].1 = plugin.to_string();
+    let invalid_hash = store(dir.path(), &files);
+    let file = file
+        .with_install(install("jira", "1.2.0", &invalid_hash))
+        .unwrap();
+    write_trust(dir.path(), &file);
+    trust.reread();
+    assert_eq!(trust.current().plugins[0].install.hash, invalid_hash);
+    let refusal = reason(&trust);
+    assert!(refusal.starts_with("its plugin.json can't be used (events): "));
+    assert!(refusal.contains(secret_pattern), "{refusal}");
+    assert!(!refusal.contains('\n'), "{refusal}");
+
     fs::write(dir.path().join("trust.json"), "{\"SECRET-TRUST-TEXT\":1").unwrap();
     trust.reread();
     let lines = lines.lock().unwrap();
     assert!(lines.iter().any(|line| line.contains("is unavailable")));
     assert!(lines.iter().any(|line| line.contains("can't be used")));
     for line in lines.iter() {
-        for secret in [secret_loader, secret_manifest, "SECRET-TRUST-TEXT"] {
+        for secret in [
+            secret_loader,
+            secret_manifest,
+            secret_pattern,
+            "SECRET-TRUST-TEXT",
+        ] {
             assert!(!line.contains(secret), "{line}");
         }
     }
+    assert!(lines.iter().any(|line| {
+        line == "plugin jira 1.2.0 (host) is unavailable: its plugin.json can't be used (events)"
+    }));
 }

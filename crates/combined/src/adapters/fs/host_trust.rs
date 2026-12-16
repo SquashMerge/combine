@@ -45,9 +45,9 @@ use crate::core::{
 };
 use crate::model::{
     check_loader_files, parse_plugin_manifest_with_events, parse_trust_file, plugin_hash,
-    valid_plugin_path, ApprovedPlugin, ManifestApproval, PluginInstall, PluginManifest, TrustFile,
-    TrustFileError, TrustFileErrorKind, ValueApproval, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX,
-    PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
+    valid_plugin_path, ApprovedPlugin, ManifestApproval, ManifestErrorKind, PluginInstall,
+    PluginManifest, TrustFile, TrustFileError, TrustFileErrorKind, ValueApproval, PLUGIN_BYTES_MAX,
+    PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
 };
 use crate::ports::{
     HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError, ViewCheck,
@@ -122,7 +122,7 @@ enum Refusal {
     Foreign,
     Mismatch,
     Manifest {
-        kind: &'static str,
+        kind: ManifestErrorKind,
         detail: String,
     },
     Names {
@@ -146,7 +146,10 @@ impl Refusal {
                     .to_string()
             }
             Refusal::Manifest { kind, detail } => {
-                format!("its plugin.json can't be used ({kind}): {detail}")
+                format!(
+                    "its plugin.json can't be used ({}): {detail}",
+                    kind.as_str()
+                )
             }
             Refusal::Names { name, release } => format!(
                 "its plugin.json names {name} {release}, not the installed {} {}",
@@ -414,6 +417,10 @@ impl Inner {
                     let key = (install.hash.clone(), reason.clone());
                     if !work.logged.contains(&key) {
                         let detail = match refusal {
+                            Refusal::Manifest {
+                                kind: ManifestErrorKind::Events,
+                                ..
+                            } => "its plugin.json can't be used (events)".to_string(),
                             Refusal::View(refusal) => {
                                 let (category, kind) = refusal.log_category();
                                 match kind {
@@ -780,7 +787,7 @@ fn load_plugin(
         .map(|(_, bytes)| *bytes)
         .ok_or(Refusal::Missing)?;
     let manifest_error = |error: crate::model::ManifestError| Refusal::Manifest {
-        kind: error.kind.as_str(),
+        kind: error.kind,
         detail: error.detail,
     };
     let manifest = parse_plugin_manifest_with_events(manifest_bytes, check_event_schema)
