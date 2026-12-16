@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, EmitEvent, ErrorCode, ErrorMessage, EventEmitted, EventPayload,
-    PageRequestedOutcome, PanelState, RequestId, RequestPage, ResultAnnouncement, SelectionJson,
-    SelectionReason, SetSelection, WireMessage,
+    PageRequestedOutcome, PanelState, RequestId, RequestPage, ResultAnnouncement, ResultMark,
+    SelectionJson, SelectionReason, SetSelection, WireMessage,
 };
 use combined::core::{RecordType, RecordTypeRegistry};
 use combined::model::{EventSource, Provenance, Scope};
@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 const TOPIC: &str = "plugin/cards/chosen";
 const OTHER_TOPIC: &str = "plugin/filler/chosen";
+const AGENT_TOPIC: &str = "plugin/cards/agent-only";
 const KIND: &str = r#"{"version":1,"title":"Card","record":"combine/issue@1",
   "paging":{"mode":"append","key":"/ref"},"view":{"node":"table","paging":"infinite",
   "columns":[{"label":"Title","cell":{"node":"text","value":"{/title}"}}]}}"#;
@@ -42,8 +43,10 @@ fn declaration(description: &str) -> Value {
 }
 
 fn install_provider(trust: &FixedHostTrust, description: &str) -> String {
+    let mut agent = declaration("Only agents can emit this");
+    agent["emitters"] = json!(["agent"]);
     let manifest = json!({"version":1,"name":"cards","release":"1.0.0",
-        "kinds":["card","fallback"],"panels":{},"events":{"chosen":declaration(description)}});
+        "kinds":["card","fallback"],"panels":{},"events":{"chosen":declaration(description),"agent-only":agent}});
     trust.install(
         Scope::Host,
         &[
@@ -174,6 +177,81 @@ fn ask(world: &mut World, emit: EmitEvent) -> Result<EventEmitted, ErrorMessage>
     let request = emit.request;
     world.client.send(&ClientMessage::EmitEvent(emit));
     answer(world, &world.client, request)
+}
+
+fn ring_tail(world: &World) -> u64 {
+    world
+        .rig
+        .events(&world.space, None)
+        .events
+        .last()
+        .unwrap()
+        .seq
+}
+
+#[test]
+fn the_winning_namespace_must_match_the_exact_provider_without_changing_its_draw() {
+    let mut world = world();
+    let (_, draw) = first_draw(&mut world, "filler@1/list", &page("1", None));
+    let emit = request(&world, 740, &draw, TOPIC, PAYLOAD);
+    let first = ask(&mut world, emit.clone()).expect("the original provider owns its namespace");
+    assert_eq!(ring_tail(&world), first.cursor.seq);
+    let agent_only = request(&world, 741, &draw, AGENT_TOPIC, PAYLOAD);
+    assert_eq!(
+        ask(&mut world, agent_only).unwrap_err().message,
+        "the panel's View can't emit that topic"
+    );
+    assert_eq!(ring_tail(&world), first.cursor.seq);
+
+    let project = Scope::Project(world.space.0.clone());
+    let new_winner = json!({"version":1,"name":"cards","release":"2.0.0",
+        "kinds":["card"],"panels":{},"events":{"chosen":declaration("Project winner")}});
+    world.trust.install(
+        project,
+        &[
+            ("plugin.json", &new_winner.to_string()),
+            ("kinds/card.json", KIND),
+        ],
+    );
+    assert!(
+        combined::testing::wait_until(ANSWER_WAIT, || {
+            let reply = world.mcp.tool("list_event_topics", json!({}));
+            !reply.is_error
+                && reply.body["topics"].as_array().is_some_and(|topics| {
+                    topics
+                        .iter()
+                        .any(|topic| topic["topic"] == TOPIC && topic["owner"] == "cards@2")
+                })
+        }),
+        "the project's other major wins the unversioned namespace"
+    );
+    let renewed = world.rewatch().1;
+    let offered = plugin_support::entry(&renewed, "issues")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .as_ref();
+    assert_eq!(
+        offered,
+        Some(&draw),
+        "the same cards@1 draw is still offered"
+    );
+    assert_eq!(
+        world.engine.runs(),
+        1,
+        "changing only the namespace must not rerun the fill"
+    );
+
+    let emit = EmitEvent {
+        request: RequestId(742),
+        ..emit
+    };
+    let error = ask(&mut world, emit)
+        .expect_err("a same-name winning install cannot lend authority to cards@1");
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the panel's View can't emit that topic");
+    assert_eq!(ring_tail(&world), first.cursor.seq);
 }
 
 fn later_page(world: &mut World, run: usize, cursor: &str, text: &str) -> ResultAnnouncement {
@@ -372,13 +450,47 @@ fn an_accepted_provider_replacement_retires_base_and_tail_even_after_failure_and
 }
 
 #[test]
-fn dependent_draw_requires_its_own_answered_watch_and_exact_generation() {
+fn a_changed_provider_publishes_and_emits_without_reapproval() {
     let mut world = world();
+    let (approval, first) = first_draw(&mut world, "filler@1/list", &page("1", None));
+    let old = request(&world, 743, &first, TOPIC, PAYLOAD);
+    assert!(ask(&mut world, old.clone()).is_ok());
+
+    install_provider(&world.trust, "Changed provider B");
+    assert!(
+        world.engine.wait_for_runs(2),
+        "provider B runs without a new approval"
+    );
+    assert_eq!(
+        ask(&mut world, old.clone()).unwrap_err().code,
+        ErrorCode::ResultGone
+    );
+    world.finish(1, &page("2", None));
+    let changed = offered(&world, "issues", |draw| draw.result_id != first.result_id);
+    assert_eq!(world.wait_manifest("issues").manifest_hash, approval);
+    let prior = ring_tail(&world);
+    assert_eq!(
+        ask(&mut world, old).unwrap_err().code,
+        ErrorCode::ResultGone
+    );
+    let emit = request(&world, 744, &changed, TOPIC, PAYLOAD);
+    let answer = ask(&mut world, emit).unwrap();
+    assert_eq!(answer.request, RequestId(744));
+    assert_eq!(answer.cursor.seq, prior + 1);
+    let ring = world.rig.events(&world.space, None);
+    let last = ring.events.last().unwrap();
+    assert_eq!(
+        (last.seq, last.topic.as_str(), last.payload.as_str()),
+        (answer.cursor.seq, TOPIC, PAYLOAD)
+    );
+}
+
+fn first_dependent_draw(world: &mut World, text: &str) -> (String, ResultAnnouncement) {
     world.panel("picker", "filler@1/picker");
     world.panel("issues", "filler@1/selected");
     world.watch_entry("issues", |entry| entry.state == PanelState::Untrusted);
     world.approve_directly("picker");
-    world.approve_directly("issues");
+    let approval = world.approve_directly("issues");
     assert!(world.engine.wait_for_runs(1));
     world.finish(0, "[]");
     world
@@ -399,8 +511,14 @@ fn dependent_draw_requires_its_own_answered_watch_and_exact_generation() {
         world.engine.wait_for_runs(2),
         "selection starts the dependent run"
     );
-    world.finish(1, &page("7", None));
-    let draw = offered(&world, "issues", |_| true);
+    world.finish(1, text);
+    (approval, offered(world, "issues", |_| true))
+}
+
+#[test]
+fn dependent_draw_requires_its_own_answered_watch_and_exact_generation() {
+    let mut world = world();
+    let (_, draw) = first_dependent_draw(&mut world, &page("7", None));
     let emit = request(&world, 709, &draw, TOPIC, PAYLOAD);
     assert!(emit.target_generation.is_some());
     let mut other = world.rig.client();
@@ -421,6 +539,93 @@ fn dependent_draw_requires_its_own_answered_watch_and_exact_generation() {
         );
     }
     assert!(ask(&mut world, emit).is_ok());
+}
+
+#[test]
+fn a_missing_provider_keeps_authorized_grey_draws_but_never_reuses_their_emit_authority() {
+    for dependent in [false, true] {
+        let mut world = world();
+        let text = page("7", Some("next"));
+        let (approval, base) = if dependent {
+            first_dependent_draw(&mut world, &text)
+        } else {
+            first_draw(&mut world, "filler@1/list", &text)
+        };
+        let run = if dependent { 2 } else { 1 };
+        let assembly = later_page(&mut world, run, "next", &page("8", None));
+        let original_text = world.result("issues", base.result_id).unwrap();
+        let hash = original_text.kind_hash.as_deref().unwrap();
+
+        world.trust.uninstall(&Scope::Host, "cards");
+        let grey = world
+            .next(&world.client, ANSWER_WAIT, |message| {
+                let DaemonMessage::Panels(list) = message else {
+                    return None;
+                };
+                list.panels
+                    .iter()
+                    .find(|panel| {
+                        panel.id == "issues"
+                            && panel
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| error.code == "kind_missing")
+                    })
+                    .cloned()
+            })
+            .expect("the watch reports kind_missing");
+        let grey = grey
+            .plugin
+            .unwrap()
+            .announcement
+            .expect("authorized fallback is still offered");
+        assert_eq!(
+            (grey.result_id, grey.mark),
+            (base.result_id, ResultMark::Failed)
+        );
+        assert!(grey.later_pages.is_empty());
+        let retained = world.result("issues", grey.result_id).unwrap();
+        assert_eq!(retained.kind_hash.as_deref(), Some(hash));
+        assert_eq!(retained.result, original_text.result);
+        assert_eq!(world.kind(hash).unwrap().definition.as_str(), KIND);
+        let prior = ring_tail(&world);
+        let fallback = request(&world, 745, &grey, TOPIC, PAYLOAD);
+        let old_tail = request(&world, 746, &assembly, TOPIC, PAYLOAD);
+        for emit in [&fallback, &old_tail] {
+            assert_eq!(
+                ask(&mut world, emit.clone()).unwrap_err().code,
+                ErrorCode::InvalidRequest
+            );
+        }
+        assert_eq!(ring_tail(&world), prior);
+        assert_eq!(world.engine.runs(), run + 1, "a missing kind cannot run");
+
+        install_provider(&world.trust, "Chosen");
+        assert!(
+            world.engine.wait_for_runs(run + 2),
+            "restoring the same install requests a fresh draw"
+        );
+        for emit in [&fallback, &old_tail] {
+            assert_eq!(
+                ask(&mut world, emit.clone()).unwrap_err().code,
+                ErrorCode::ResultGone
+            );
+        }
+        assert_eq!(
+            ring_tail(&world),
+            prior,
+            "neither old stamp can append while the replacement is held"
+        );
+        world.finish(run + 1, &page("9", None));
+        let current = offered(&world, "issues", |draw| draw.result_id != base.result_id);
+        assert_eq!(world.wait_manifest("issues").manifest_hash, approval);
+        assert!(current.later_pages.is_empty());
+        let prior = ring_tail(&world);
+        let current = request(&world, 747, &current, TOPIC, PAYLOAD);
+        let receipt = ask(&mut world, current).unwrap();
+        assert_eq!(receipt.cursor.seq, prior + 1);
+        assert_eq!(ring_tail(&world), receipt.cursor.seq);
+    }
 }
 
 #[test]

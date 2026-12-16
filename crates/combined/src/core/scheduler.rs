@@ -3282,9 +3282,8 @@ impl Scheduler {
                     good.result_id == base && good.effective_input == target.effective_input
                 })
                 .ok_or(Gone)?;
-            if offered_generation != target.generation {
-                return Err(Gone);
-            }
+            // A same-input refresh advances the shared run, not the offered draw.
+            // Unlike a dependent target, a supplied stamp only has to match the offer.
             (target, good)
         };
         let input = effective_input(eval, revision, target.selection.as_ref(), None)
@@ -4485,11 +4484,12 @@ impl Scheduler {
             overlay: &self.overlay,
         };
         let keep_shared = shared_kind_fallback_approved(&view, panel, &key.1, &eval);
+        let keep_dependent = dependent
+            && is_kind_missing(&eval)
+            && self.kind_fallback_approved(&key.1, panel, &eval);
         let switched = panel.dependent != dependent;
         let invalid = panel.approved_manifest.as_ref().is_some_and(|approved| {
-            !eval.pending
-                && (!runnable || Some(&approved.hash) != hash.as_ref())
-                && !self.kind_fallback_approved(&key.1, panel, &eval)
+            !eval.pending && (!runnable || Some(&approved.hash) != hash.as_ref()) && !keep_dependent
         });
         let authoritative_input = effective_input(&eval, panel.revision, None, None);
         let input = authoritative_input
@@ -4532,7 +4532,10 @@ impl Scheduler {
                 }
             }
         }
-        if switched || invalid || provider_changed {
+        // An authorized missing kind can still show its grey draw. It has no current
+        // input or pages, and the next provider change purges those retained results
+        // before a client can reuse them, even when the original install returns.
+        if switched || invalid || (provider_changed && !keep_dependent) {
             self.purge_dependent(key);
         }
         let shared = TargetKey::shared(key);
@@ -4559,7 +4562,7 @@ impl Scheduler {
         if invalid {
             panel.approved_manifest = None;
         }
-        if provider_changed {
+        if provider_changed && !keep_shared {
             panel.last_good = None;
             panel.last_good_manifest = None;
             panel.shared.fresh_result = None;

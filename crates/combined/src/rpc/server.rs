@@ -4639,6 +4639,14 @@ impl Server {
         }
     }
 
+    fn retire_view_emits(&mut self, space: &SpaceId, panel: &str) {
+        for conn in self.layouts.subscribers(space) {
+            if let Some(state) = self.conns.get_mut(&conn) {
+                state.view_emits.remove(panel);
+            }
+        }
+    }
+
     /// Takes the panels a close or remove deleted out of the layout. It runs at an idle point,
     /// when each call's file work has finished, so a remove that conflicted keeps its tab.
     fn answer_panel_requests(&mut self) {
@@ -4648,6 +4656,7 @@ impl Server {
                 Ok((view, _)) if view.state == PanelState::Removed
             );
             if removed {
+                self.retire_view_emits(&space, &panel);
                 self.unplace(&space, &panel);
             }
         }
@@ -4799,14 +4808,45 @@ impl Server {
         match outcome {
             LaneOutcome::Watched { space, result } => self.watched(&space, result),
             LaneOutcome::Listed { space, listing } => {
-                self.panels.apply_listing(&space, listing, now)
+                self.panels.apply_listing(&space, listing, now);
+                // A listing can drop workspace panels as well as a missing panel.json.
+                // Retire them before the lane takes another write to the same folder.
+                for conn in self.layouts.subscribers(&space) {
+                    if let Some(state) = self.conns.get_mut(&conn) {
+                        state.view_emits.retain(|panel, _| {
+                            self.removals
+                                .iter()
+                                .any(|(root, id)| root == &space && id == panel)
+                                || self
+                                    .panels
+                                    .get(&space, panel)
+                                    .is_ok_and(|(view, _)| view.state != PanelState::Removed)
+                        });
+                    }
+                }
             }
             LaneOutcome::ScratchListed { listing } => {
                 self.panels.apply_scratch_listing(listing, now)
             }
             LaneOutcome::Read { at, file, read } => {
                 self.panels
-                    .apply_read(&at, file, read, now, self.driver.core_mut())
+                    .apply_read(&at, file, read, now, self.driver.core_mut());
+                if let crate::core::PanelFolder::Workspace { space, panel } = at {
+                    // A provisional remove is settled by answer_panel_requests; a
+                    // conflict can leave the panel live. An ordinary reread also keeps
+                    // its budget, regardless of revision or loader changes.
+                    if !self
+                        .removals
+                        .iter()
+                        .any(|(root, id)| root == &space && id == &panel)
+                        && !self
+                            .panels
+                            .get(&space, &panel)
+                            .is_ok_and(|(view, _)| view.state != PanelState::Removed)
+                    {
+                        self.retire_view_emits(&space, &panel);
+                    }
+                }
             }
             LaneOutcome::Saved { ticket, report } => self.panels.apply_saved(ticket, report, now),
             LaneOutcome::Deleted { ticket, report } => {
@@ -4868,11 +4908,6 @@ impl Server {
                     state: PanelState::Removed,
                     ..
                 } => {
-                    for (conn, state) in &mut self.conns {
-                        if self.layouts.watched(*conn) == Some(&space) {
-                            state.view_emits.remove(&panel);
-                        }
-                    }
                     // Only an expiry is taken out here. A close or remove queued its own
                     // unplace in `removals`, which `answer_panel_requests` runs.
                     let queued = self
@@ -4887,6 +4922,7 @@ impl Server {
                                 && view.lifetime == Lifetime::Scratch
                         );
                     if expired {
+                        self.retire_view_emits(&space, &panel);
                         self.unplace(&space, &panel);
                     }
                     space
@@ -6197,6 +6233,12 @@ mod tests {
                     "selection":{"sets":"selected_issue","value":"/text","schema":{"type":"string"}}
                 })
                 .to_string();
+                let detail_view = if emits {
+                    json!({"node":"text","value":"Detail"})
+                } else {
+                    json!({})
+                };
+                let detail = json!({"version":1,"title":"Detail","record":"combine/log@1","view":detail_view});
                 let mut manifest: Value = serde_json::from_str(r#"{"version":1,"name":"focus","release":"1.0.0","kinds":["issue","wrong","detail"],"panels":{
                         "issues":{"title":"Issues","kind":"focus@1/issue","loader":"l.js"},
                         "detail":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/issue"],"loader":"l.js","refresh":{"interval_secs":60}},
@@ -6215,10 +6257,7 @@ mod tests {
                         ("l.js", "export default function load() { return []; }"),
                         ("kinds/issue.json", &setter.to_string()),
                         ("kinds/wrong.json", &wrong),
-                        (
-                            "kinds/detail.json",
-                            r#"{"version":1,"title":"Detail","record":"combine/log@1","view":{}}"#,
-                        ),
+                        ("kinds/detail.json", &detail.to_string()),
                     ],
                 );
                 for (panel, plugin) in [
@@ -6312,6 +6351,32 @@ mod tests {
                     self.server.apply_lane_outcome(outcome);
                 }
                 panic!("panel lane did not settle in 64 outcomes");
+            }
+
+            async fn read_outside_change(&mut self, path: &str) {
+                self.server
+                    .panel_change(self.space.clone(), path.to_owned());
+                self.server.panels.tick(
+                    self.server
+                        .clock
+                        .now()
+                        .saturating_add(Millis(TEST_TIMING.max_wait_ms + 1)),
+                    START_WALL_MS,
+                );
+                self.drain_panels().await;
+                self.server.accept_selection_changes();
+                self.server.release_selection_changes();
+            }
+
+            fn emit(&mut self, conn: ConnectionId, intent: EmitEvent, at: Millis) -> PanelOut {
+                self.server.emit_from_view(conn, intent, at);
+                self.server
+                    .conns
+                    .get_mut(&conn)
+                    .unwrap()
+                    .panel_out
+                    .pop_front()
+                    .expect("correlated reply")
             }
 
             fn ready(&mut self) {
@@ -7434,6 +7499,256 @@ mod tests {
                 &rig.space,
                 Some(request),
             );
+        }
+
+        #[tokio::test]
+        async fn e4_emit_wire_shared_offer_generation_survives_a_same_input_refresh_attempt() {
+            let definition = RecordTypeRegistry::shipped().unwrap();
+            let schema = definition.schema(RecordType::Issue).json()["properties"]["ref"].clone();
+            let (mut rig, conn, refresh) =
+                offer_first_draw(Rig::with_issue_view(schema, true).await);
+            let state = rig.server.conns.get_mut(&conn).unwrap();
+            state.watch_unanswered = None;
+            let offered = state.result_offers["issues"].target_generation;
+            let now = rig.server.clock.now();
+            rig.server.request_panel_refresh(conn, refresh.clone(), now);
+            assert!(
+                matches!(rig.server.conns.get_mut(&conn).unwrap().panel_out.pop_front(),
+                Some(PanelOut::Answer(DaemonMessage::PanelRefreshRequested(reply)))
+                    if reply.outcome == PanelRefreshRequestedOutcome::Admitted)
+            );
+            let order = rig
+                .orders()
+                .pop()
+                .expect("a new attempt is dispatched without a new result");
+            assert!(order.generation > offered);
+            let emit = EmitEvent {
+                request: RequestId(60),
+                space: refresh.space,
+                panel: refresh.panel,
+                result_id: refresh.result_id,
+                target_generation: None,
+                topic: "plugin/focus/chosen".to_owned(),
+                payload: combine_protocol::EventPayload::new("{}").unwrap(),
+            };
+            let head = rig.server.bus.head(&rig.space).unwrap();
+            for (offset, generation) in [None, Some(offered)].into_iter().enumerate() {
+                let request = RequestId(60 + offset as u64);
+                let intent = EmitEvent {
+                    request,
+                    target_generation: generation,
+                    ..emit.clone()
+                };
+                assert!(matches!(rig.emit(conn, intent, now),
+                    PanelOut::Answer(DaemonMessage::EventEmitted(reply))
+                        if reply.request == request && reply.cursor.seq == head.seq + 1 + offset as u64));
+            }
+            assert!(matches!(rig.emit(conn, EmitEvent {
+                request: RequestId(62), target_generation: Some(order.generation), ..emit
+            }, now), PanelOut::Error(error) if error.request == Some(RequestId(62)) && error.code == ErrorCode::ResultGone));
+            assert_eq!(rig.server.bus.head(&rig.space).unwrap().seq, head.seq + 2);
+        }
+
+        #[tokio::test]
+        async fn e4_emit_wire_dependent_offer_still_needs_its_live_generation() {
+            let definition = RecordTypeRegistry::shipped().unwrap();
+            let schema = definition.schema(RecordType::Issue).json()["properties"]["ref"].clone();
+            let (mut rig, conn, _) = offer_first_draw(Rig::with_issue_view(schema, true).await);
+            rig.server.conns.get_mut(&conn).unwrap().watch_unanswered = None;
+            rig.select(conn, "7", combine_protocol::SelectionReason::Gesture);
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            let order = rig
+                .orders()
+                .pop()
+                .expect("selection queues the dependent loader");
+            assert_eq!(order.panel, "detail");
+            rig.complete(&order);
+            capture_offer(&mut rig, conn, RequestId(1));
+            let offer = &rig.server.conns[&conn].result_offers["detail"];
+            let now = rig.server.clock.now();
+            let emit = EmitEvent {
+                request: RequestId(64),
+                space: rig.space.0.clone(),
+                panel: "detail".to_owned(),
+                result_id: offer.result_id,
+                target_generation: Some(offer.target_generation),
+                topic: "plugin/focus/chosen".to_owned(),
+                payload: combine_protocol::EventPayload::new("{}").unwrap(),
+            };
+            assert!(matches!(rig.emit(conn, emit.clone(), now),
+                PanelOut::Answer(DaemonMessage::EventEmitted(reply)) if reply.request == emit.request));
+            let prior = rig.server.bus.head(&rig.space);
+            rig.server.request_panel_refresh(
+                conn,
+                RequestPanelRefresh {
+                    request: RequestId(65),
+                    space: emit.space.clone(),
+                    panel: emit.panel.clone(),
+                    result_id: emit.result_id,
+                    target_generation: emit.target_generation,
+                    provenance: PanelRefreshProvenance::Gesture,
+                },
+                now,
+            );
+            assert!(
+                matches!(rig.server.conns.get_mut(&conn).unwrap().panel_out.pop_front(),
+                Some(PanelOut::Answer(DaemonMessage::PanelRefreshRequested(reply)))
+                    if reply.outcome == PanelRefreshRequestedOutcome::Admitted)
+            );
+            let refresh = rig.orders().pop().expect("a new dependent attempt is held");
+            assert!(refresh.generation > order.generation);
+            for generation in [None, emit.target_generation, Some(refresh.generation)] {
+                let intent = EmitEvent {
+                    request: RequestId(66),
+                    target_generation: generation,
+                    ..emit.clone()
+                };
+                assert!(matches!(rig.emit(conn, intent, now),
+                    PanelOut::Error(error) if error.code == ErrorCode::ResultGone && error.request == Some(RequestId(66))));
+            }
+            assert_eq!(rig.server.bus.head(&rig.space), prior);
+        }
+
+        #[tokio::test]
+        async fn e4_emit_wire_retires_debits_on_panel_removal_but_not_an_ordinary_write() {
+            let definition = RecordTypeRegistry::shipped().unwrap();
+            let schema = &definition.schema(RecordType::Issue).json()["properties"]["ref"];
+            let path = "panels/issues/panel.json";
+            let panel_file = json!({"version":1,"plugin":"focus@1/issues","title":"Renamed"});
+            for removal in ["close", "mcp", "outside"] {
+                let (mut rig, conn, first) =
+                    offer_first_draw(Rig::with_issue_view(schema.clone(), true).await);
+                rig.server.conns.get_mut(&conn).unwrap().watch_unanswered = None;
+                let time = Millis(10_000);
+                let mut intent = EmitEvent {
+                    request: RequestId(70),
+                    space: first.space,
+                    panel: first.panel,
+                    result_id: first.result_id,
+                    target_generation: None,
+                    topic: "plugin/focus/chosen".to_owned(),
+                    payload: combine_protocol::EventPayload::new("{}").unwrap(),
+                };
+                for request in 70..80 {
+                    intent.request = RequestId(request);
+                    assert!(matches!(rig.emit(conn, intent.clone(), time),
+                        PanelOut::Answer(DaemonMessage::EventEmitted(reply)) if reply.request == intent.request));
+                }
+                rig.store
+                    .write_quiet(&rig.space, path, panel_file.to_string().into_bytes());
+                rig.read_outside_change(path).await;
+                for order in rig.orders() {
+                    rig.complete(&order);
+                }
+                capture_offer(&mut rig, conn, RequestId(1));
+                let updated = &rig.server.conns[&conn].result_offers["issues"];
+                assert_ne!(
+                    updated.result_id, intent.result_id,
+                    "ordinary writes can replace the draw"
+                );
+                intent.result_id = updated.result_id;
+                let revision = updated.revision;
+                intent.request = RequestId(80);
+                let last = rig.server.bus.head(&rig.space).unwrap();
+                let PanelOut::Error(error) = rig.emit(conn, intent.clone(), time) else {
+                    panic!("ordinary writes must not reset the budget");
+                };
+                assert_eq!(
+                    error.message,
+                    "the panel's View is emitting events too quickly"
+                );
+                assert_eq!(rig.server.bus.head(&rig.space), Some(last));
+
+                match removal {
+                    "close" => {
+                        rig.server.handle_event(ConnEvent::Message(
+                            conn,
+                            ClientMessage::ClosePanel(ClosePanel {
+                                request: RequestId(81),
+                                space: rig.space.0.clone(),
+                                panel: "issues".to_owned(),
+                                revision,
+                            }),
+                        ));
+                        rig.drain_panels().await;
+                        let state = rig.server.conns.get_mut(&conn).unwrap();
+                        assert!(matches!(
+                            state.panel_out.pop_front(),
+                            Some(PanelOut::Answer(DaemonMessage::PanelClosed(_)))
+                        ));
+                    }
+                    "mcp" => {
+                        let (reply, answer) = oneshot::channel();
+                        rig.server.panel_call(PanelCall::Remove {
+                            space: rig.space.clone(),
+                            id: "issues".to_owned(),
+                            reply,
+                        });
+                        rig.drain_panels().await;
+                        let removed = answer.await.unwrap().unwrap();
+                        assert_eq!(removed.state, PanelState::Removed);
+                    }
+                    "outside" => {
+                        rig.store.remove_quiet(&rig.space, path);
+                        rig.read_outside_change(path).await;
+                    }
+                    _ => unreachable!(),
+                }
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                assert!(
+                    !rig.server.conns[&conn].view_emits.contains_key("issues"),
+                    "{removal} retires the old budget"
+                );
+                intent.request = RequestId(82);
+                assert!(
+                    matches!(rig.emit(conn, intent.clone(), time),
+                    PanelOut::Error(error) if error.request == Some(RequestId(82))),
+                    "{removal} revokes the old draw"
+                );
+                assert_eq!(rig.server.bus.head(&rig.space), Some(last));
+
+                if removal == "close" {
+                    rig.server.handle_event(ConnEvent::Message(
+                        conn,
+                        ClientMessage::ReopenPanel(ReopenPanel {
+                            request: RequestId(83),
+                            space: rig.space.0.clone(),
+                            panel: "issues".to_owned(),
+                            tile: None,
+                        }),
+                    ));
+                    rig.drain_panels().await;
+                    let state = rig.server.conns.get_mut(&conn).unwrap();
+                    assert!(matches!(
+                        state.panel_out.pop_front(),
+                        Some(PanelOut::Answer(DaemonMessage::PanelReopened(_)))
+                    ));
+                } else {
+                    rig.store
+                        .write_quiet(&rig.space, path, panel_file.to_string().into_bytes());
+                    rig.read_outside_change(path).await;
+                }
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                for order in rig.orders() {
+                    rig.complete(&order);
+                }
+                capture_offer(&mut rig, conn, RequestId(1));
+                let reopened = rig.server.conns[&conn].result_offers["issues"].result_id;
+                assert_ne!(reopened, intent.result_id);
+                assert!(matches!(rig.emit(conn, intent.clone(), time),
+                    PanelOut::Error(error) if error.code == ErrorCode::ResultGone));
+                let prior = rig.server.bus.head(&rig.space).unwrap();
+                assert!(
+                    matches!(rig.emit(conn, EmitEvent {
+                    request: RequestId(84), result_id: reopened, ..intent
+                }, time), PanelOut::Answer(DaemonMessage::EventEmitted(reply))
+                    if reply.request == RequestId(84) && reply.cursor.seq == prior.seq + 1),
+                    "{removal}: a new offer under the same ID receives a fresh rate budget"
+                );
+            }
         }
 
         #[tokio::test]
