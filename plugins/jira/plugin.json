@@ -1,12 +1,42 @@
 {
   "version": 1,
   "name": "jira",
-  "release": "2.0.0",
-  "description": "Open work items of a Jira project, through the Atlassian CLI (acli), optionally filtered by assignee",
+  "release": "2.1.0",
+  "description": "Jira work items through the Atlassian CLI (acli): a project's open work items, and the Jira issue behind the selected issue or pull request",
   "capabilities": {
-    "cli": ["jira-issues"]
+    "cli": ["jira-auth-status", "jira-issue-detail", "jira-issues", "jira-pr-view"]
   },
   "panels": {
+    "issue-detail": {
+      "title": "Issue detail",
+      "kind": "combine@1/issue-detail",
+      "reads": ["combine@1/issue-list", "combine@1/pr-list"],
+      "loader": "issue-detail.js",
+      "refresh": { "interval_secs": 60 },
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["site"],
+        "properties": {
+          "project": {
+            "type": "string",
+            "title": "Project",
+            "description": "Optional: the key of the Jira project whose keys count in a pull request's title, branch and body, such as PROJ.",
+            "maxLength": 10,
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}$",
+            "x-combine-setting": "jira.project"
+          },
+          "site": {
+            "type": "string",
+            "title": "Jira site",
+            "description": "The host name of the Jira site whose issues the panel shows, such as your-company.atlassian.net.",
+            "maxLength": 253,
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$",
+            "x-combine-setting": "jira.site"
+          }
+        }
+      }
+    },
     "issue-list": {
       "title": "Open issues",
       "kind": "combine@1/issue-list",

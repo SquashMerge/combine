@@ -916,6 +916,186 @@ fn backoff_is_forgotten_ten_minutes_after_it_ends() {
     );
 }
 
+fn not_found_entries() -> Vec<Value> {
+    vec![
+        json!({
+            "label": "look", "program": "/usr/bin/look", "args": ["{k}"],
+            "slots": {"k": {"type": "string", "pattern": "[A-Z]+"}},
+            "ttl_ms": 0, "not_found": {"status": 1, "check": "probe"}
+        }),
+        json!({"label": "probe", "program": "/usr/bin/probe", "args": ["status"], "ttl_ms": 0}),
+    ]
+}
+
+fn look_call() -> CliCall {
+    call("look", Some("{\"k\":\"ABC\"}"), 60_000)
+}
+
+fn probe_call() -> CliCall {
+    call("probe", None, 60_000)
+}
+
+fn status(n: i32) -> CommandEnd {
+    CommandEnd::Failed(CommandFailure::Status(n))
+}
+
+fn backing_off_keys(rig: &Rig, label: &str) -> usize {
+    rig.broker
+        .list_sources()
+        .sources
+        .iter()
+        .find(|source| source.label == label)
+        .unwrap()
+        .cache
+        .backing_off
+}
+
+#[test]
+fn a_not_found_exit_does_not_back_off_while_its_check_has_no_failure() {
+    let rig = rig_with(not_found_entries(), None);
+    assert_summary(
+        &run_one(&rig, look_call(), status(1)),
+        CliErrorCode::SourceFailed,
+        "look: the command exited with status 1",
+        "failed",
+    );
+    for _ in 0..3 {
+        let answer = run_one(&rig, look_call(), status(1));
+        assert_eq!(error_of(&answer).code, CliErrorCode::SourceFailed);
+    }
+    assert_eq!(rig.runner.starts(), 4);
+    assert_eq!(backing_off_keys(&rig, "look"), 0);
+}
+
+#[test]
+fn a_not_found_exit_counts_while_its_check_has_a_failure_on_record() {
+    let rig = rig_with(not_found_entries(), None);
+    run_one(&rig, probe_call(), status(1));
+    rig.clock.set(11_000);
+    run_one(&rig, look_call(), status(1));
+    assert_summary(
+        &rig.broker.run(look_call()),
+        CliErrorCode::RateLimited,
+        &backing_off("look", 10),
+        "failed",
+    );
+}
+
+#[test]
+fn a_not_found_exit_clears_the_keys_backoff_like_a_success() {
+    let rig = rig_with(not_found_entries(), None);
+    run_one(&rig, probe_call(), status(1));
+    rig.clock.set(11_000);
+    run_one(&rig, look_call(), status(1));
+    run_one(&rig, probe_call(), ok("signed in"));
+    rig.clock.set(21_000);
+    run_one(&rig, look_call(), status(1));
+    assert_eq!(backing_off_keys(&rig, "look"), 0);
+    run_one(&rig, look_call(), status(2));
+    assert_summary(
+        &rig.broker.run(look_call()),
+        CliErrorCode::RateLimited,
+        &backing_off("look", 10),
+        "failed",
+    );
+}
+
+#[test]
+fn a_not_found_exit_counts_when_its_check_is_not_approved() {
+    let rig = rig_with(not_found_entries(), None);
+    let mut value: Value = serde_json::from_str(&settings_text(not_found_entries())).unwrap();
+    value["cli"][1]["args"] = json!(["other"]);
+    rig.settings.set_text(&value.to_string()).unwrap();
+    run_one(&rig, look_call(), status(1));
+    assert_summary(
+        &rig.broker.run(look_call()),
+        CliErrorCode::RateLimited,
+        &backing_off("look", 10),
+        "failed",
+    );
+}
+
+#[test]
+fn other_failures_of_a_declaring_entry_back_off_as_before() {
+    let mut entries = not_found_entries();
+    entries.push(json!({
+        "label": "look-json", "program": "/usr/bin/look-json", "output": "json",
+        "ttl_ms": 0, "not_found": {"status": 1, "check": "probe"}
+    }));
+    let ends = [
+        ("look", status(2)),
+        ("look", CommandEnd::Failed(CommandFailure::Spawn)),
+        ("look", CommandEnd::Failed(CommandFailure::Signal)),
+        ("look", CommandEnd::Failed(CommandFailure::TooLarge)),
+        ("look", CommandEnd::Failed(CommandFailure::Io)),
+        ("look", CommandEnd::TimedOut),
+        ("look", CommandEnd::Exited { stdout: vec![0xff] }),
+        ("look-json", ok("not json")),
+    ];
+    for (label, end) in ends {
+        let rig = rig_with(entries.clone(), None);
+        let first = if label == "look" {
+            look_call()
+        } else {
+            call(label, None, 60_000)
+        };
+        run_one(&rig, first, end.clone());
+        let again = if label == "look" {
+            look_call()
+        } else {
+            call(label, None, 0)
+        };
+        assert_summary(
+            &rig.broker.run(again),
+            CliErrorCode::RateLimited,
+            &backing_off(label, 10),
+            "failed",
+        );
+    }
+
+    let rig = rig_with(entries, None);
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let mut short = look_call();
+        short.budget_ms = 300;
+        let caller = scope.spawn(|| rig.broker.run(short));
+        assert!(rig.runner.wait_for_starts(1));
+        assert!(rig.broker.wait_for_waiting(1));
+        rig.clock.set(300);
+        assert!(rig.broker.recheck());
+        caller.join().unwrap();
+    });
+    rig.runner.finish(0, status(2));
+    let next = run_one(&rig, look_call(), ok("fine"));
+    assert_eq!(text_of(&next), "fine");
+}
+
+#[test]
+fn an_entry_without_not_found_backs_off_on_every_exit_status_as_before() {
+    let mut entries = not_found_entries();
+    entries[0].as_object_mut().unwrap().remove("not_found");
+    let rig = rig_with(entries, None);
+    run_one(&rig, look_call(), status(1));
+    assert_summary(
+        &rig.broker.run(look_call()),
+        CliErrorCode::RateLimited,
+        &backing_off("look", 10),
+        "failed",
+    );
+}
+
+#[test]
+fn a_not_found_exit_is_judged_per_space() {
+    let rig = rig_with(not_found_entries(), None);
+    let mut elsewhere = probe_call();
+    elsewhere.space = Some(SpaceId("/other".to_owned()));
+    run_one(&rig, elsewhere, status(1));
+    run_one(&rig, look_call(), status(1));
+    assert_eq!(backing_off_keys(&rig, "look"), 0);
+    let answer = run_one(&rig, look_call(), status(1));
+    assert_eq!(error_of(&answer).code, CliErrorCode::SourceFailed);
+}
+
 #[test]
 fn the_catalog_lists_each_entry_with_env_names_and_cache_state() {
     let mut list = entries();
