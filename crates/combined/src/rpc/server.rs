@@ -65,8 +65,8 @@ use crate::core::{
 };
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
-    EventCause, EventCursor, EventEmitter, EventSource, LayoutRevision, Lifetime, Millis,
-    PanelBody, PanelId, Provenance, SpaceFile, SpaceId, TermEvent, TermInfo, TileId,
+    ContentHash, EventCause, EventCursor, EventEmitter, EventSource, LayoutRevision, Lifetime,
+    Millis, PanelBody, PanelId, Provenance, SpaceFile, SpaceId, TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
@@ -81,7 +81,7 @@ use crate::ports::{LoaderEmitProbe, LoaderMailbox};
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
 use image_paste::{ImagePaste, ImagePutDone, ImagePuts};
-use mcp_events::push_event_streams;
+use mcp_events::{push_event_streams, DirectEventBudget};
 use picker::{ClientCreateAnswer, ClientCreateCall};
 use prompt::PromptCall;
 use streams::{StreamHost, StreamWake};
@@ -3263,6 +3263,8 @@ impl Server {
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || (state.plugins_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
+                || (state.writer.capacity() == state.writer.max_capacity()
+                    && Self::events_list_changed(state, &self.scheduler).is_some())
                 || (!state.stream_appends.is_empty() && state.watch_unanswered.is_none())
                 || (!state.closing && self.event_streams.pending(*conn, &self.bus, now))
         })
@@ -4111,12 +4113,48 @@ impl Server {
                 self.sync_scheduler_space(&space);
                 PanelAnswer::Topics(reply, Ok(self.topic_list(&space)))
             }
+            PanelCall::EnrollEvents { conn, reply } => {
+                let result = self
+                    .conns
+                    .get_mut(&conn)
+                    .filter(|state| !state.closing)
+                    .and_then(|state| state.mcp.as_mut())
+                    .ok_or(PanelApiError::Stopped)
+                    .map(|link| {
+                        if link.events_baseline.is_none() {
+                            link.events_baseline = Some(
+                                self.scheduler
+                                    .plugin_events(&link.space())
+                                    .and_then(|topics| topics.digest),
+                            );
+                        }
+                    });
+                drop(reply.send(result));
+                return;
+            }
+            PanelCall::EventCatalogue { space, reply } => {
+                let catalogue = self
+                    .scheduler
+                    .plugin_events(&space)
+                    .map(|topics| crate::core::PluginEventTopics {
+                        declarations: topics.declarations.clone(),
+                        digest: topics.digest,
+                    })
+                    .unwrap_or_default();
+                drop(reply.send(Ok(catalogue)));
+                return;
+            }
+            PanelCall::PluginEventKnown { space, name, reply } => {
+                drop(reply.send(Ok(self.plugin_event_schema(&space, &name).is_some())));
+                return;
+            }
             PanelCall::PollEvents {
                 space,
+                event_type,
                 after,
                 reply,
             } => {
-                let poll = self.poll_events(&space, after);
+                let poll = self.poll_events(&space, &event_type, after);
                 drop(reply.send(Ok(poll)));
                 return;
             }
@@ -4367,12 +4405,16 @@ impl Server {
     /// The space's topics with who listens to them, agents by subscription and panels and
     /// loaders by trigger, and the payload type each trigger schema gives an `agent/` topic.
     fn topic_list(&self, space: &SpaceId) -> TopicList {
+        let plugins = self.scheduler.plugin_events(space);
         let mut candidates: BTreeSet<String> = self
             .scheduler
             .trigger_topics(space)
             .into_iter()
             .filter(|topic| classify_topic(topic).is_ok())
             .collect();
+        if let Some(plugins) = plugins {
+            candidates.extend(plugins.declarations.keys().cloned());
+        }
         let subscribed = self.delivery.listened_with(space, &candidates);
         candidates.extend(
             BUILT_IN_TOPICS
@@ -4406,7 +4448,10 @@ impl Server {
                     .insert(info.topic.clone(), payload_type(&schemas));
             }
         }
-        list
+        match plugins {
+            Some(plugins) => list.with_plugins(plugins, &listened),
+            None => list,
+        }
     }
 
     fn sync_scheduler_space(&mut self, space: &SpaceId) {
@@ -4858,6 +4903,19 @@ impl Server {
         }
     }
 
+    /// The digest a changed catalogue would advertise to this channel, if enrolled and live.
+    fn events_list_changed(
+        state: &ConnState,
+        scheduler: &Scheduler,
+    ) -> Option<Option<ContentHash>> {
+        let link = state.mcp.as_ref().filter(|_| !state.closing)?;
+        let baseline = link.events_baseline?;
+        let current = scheduler
+            .plugin_events(&link.space())
+            .and_then(|topics| topics.digest);
+        (baseline != current).then_some(current)
+    }
+
     /// One flush pass: for each connection whose writer is idle, its `terminals` answers, then
     /// whatever core has queued for it.
     fn flush(&mut self, now: Millis) {
@@ -5085,13 +5143,34 @@ impl Server {
                 false
             });
             batch.extend(state.mcp_out.drain(..));
+            let list_changed = Self::events_list_changed(state, &self.scheduler);
+            let mut direct = DirectEventBudget {
+                limit: self.options.events.stream_flush_bytes,
+                used: 0,
+            };
+            if list_changed.is_some() {
+                let message = crate::mcp_server::list_changed_notification();
+                direct.used = message.as_str().len();
+                batch.push(DaemonMessage::Mcp(combine_protocol::Mcp { message }));
+            }
             push_event_streams(
                 &mut self.event_streams,
                 &self.bus,
+                |space, name| {
+                    Some(
+                        self.scheduler
+                            .plugin_events(space)?
+                            .declarations
+                            .get(name)?
+                            .schema_digest,
+                    )
+                },
                 conn,
-                now,
-                wall_ms,
-                self.options.events.stream_flush_bytes,
+                AppendTime {
+                    now,
+                    time_ms: wall_ms,
+                },
+                direct,
                 &mut batch,
             );
             batch.extend(self.driver.core_mut().pull(conn, max_bytes, now));
@@ -5127,6 +5206,8 @@ impl Server {
             };
             if state.writer.try_send(command).is_err() {
                 let _ = state.socket.shutdown(Shutdown::Both);
+            } else if let (Some(link), Some(digest)) = (&mut state.mcp, list_changed) {
+                link.events_baseline = Some(digest);
             }
         }
         for (conn, space, announcements) in offered {

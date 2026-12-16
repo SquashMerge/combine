@@ -4,6 +4,7 @@
 //! a waiting request, or marks the running one so only its reply is dropped; the call itself is
 //! never cut short.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io;
 #[cfg(feature = "test-support")]
@@ -19,12 +20,13 @@ use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
     sample_lines_json, CallerMatch, ClientRender, ConnectionId, EmitRefusal, EventLimits,
-    EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, PanelApiError, PanelCreate,
-    PanelList, PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed,
-    ResolvedCaller, SubscribeRefusal, Subscribed, TokenBucket, TopicList,
+    EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType, PanelApiError,
+    PanelCreate, PanelList, PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus,
+    RefreshRefusal, Refreshed, ResolvedCaller, SubscribeRefusal, Subscribed, TokenBucket,
+    TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
-use crate::model::{EventCursor, Millis, SpaceId};
+use crate::model::{ContentHash, EventCursor, Millis, SpaceId};
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
 };
@@ -40,6 +42,8 @@ pub(super) struct McpLink {
     follows: Option<TermId>,
     /// Debited only by the server loop. A new binding is still the same channel.
     pub(super) emit_bucket: TokenBucket,
+    /// `None` until enrollment; an enrolled channel can have an empty catalogue (`Some(None)`).
+    pub(super) events_baseline: Option<Option<ContentHash>>,
 }
 
 /// What became of a request offered to the tool thread.
@@ -318,6 +322,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
                 handle: panels,
                 loader,
                 wall,
+                events_enrolled: Cell::new(false),
                 #[cfg(feature = "test-support")]
                 event_stream_handoffs,
             };
@@ -336,6 +341,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         space: link_space,
         follows,
         emit_bucket: TokenBucket::full(events.emit_per_sec, events.emit_burst, now),
+        events_baseline: None,
     })
 }
 
@@ -402,6 +408,7 @@ struct SpacePanels {
     handle: PanelHandle,
     loader: Arc<dyn LoaderEngine>,
     wall: Arc<dyn WallClock>,
+    events_enrolled: Cell<bool>,
     #[cfg(feature = "test-support")]
     event_stream_handoffs: Arc<AtomicUsize>,
 }
@@ -475,8 +482,33 @@ impl PanelApi for SpacePanels {
         self.handle.list_topics(&self.space.get())
     }
 
-    fn poll_events(&self, after: Option<EventCursor>) -> Result<EventPoll, PanelApiError> {
-        self.handle.poll_events(&self.space.get(), after)
+    fn enroll_events(&self) -> Result<(), PanelApiError> {
+        if !self.events_enrolled.get() {
+            #[cfg(feature = "test-support")]
+            self.handle.await_mcp_handoff();
+            self.handle.enroll_events(self.conn)?;
+            self.events_enrolled.set(true);
+        }
+        Ok(())
+    }
+
+    fn event_catalogue(&self) -> Result<PluginEventTopics, PanelApiError> {
+        #[cfg(feature = "test-support")]
+        self.handle.await_mcp_handoff();
+        self.handle.event_catalogue(&self.space.get())
+    }
+
+    fn plugin_event_known(&self, name: &str) -> Result<bool, PanelApiError> {
+        self.handle.plugin_event_known(&self.space.get(), name)
+    }
+
+    fn poll_events(
+        &self,
+        event_type: &EventType,
+        after: Option<EventCursor>,
+    ) -> Result<Option<EventPoll>, PanelApiError> {
+        self.handle
+            .poll_events(&self.space.get(), event_type, after)
     }
 
     fn open_event_stream(

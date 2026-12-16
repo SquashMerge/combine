@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 use combine_protocol::{ClientMessage, DaemonMessage, RequestId, TermId, WatchTerminals};
 use combined::core::{EventLimits, PanelUpdate};
 use combined::model::EventCursor;
-use combined::model::{AgentState, AgentStatus, SpaceId, TermGroup};
+use combined::model::{AgentState, AgentStatus, Scope, SpaceId, TermGroup};
 use combined::rpc::ServeOptions;
-use combined::testing::FakeConfig;
+use combined::testing::{FakeConfig, FixedHostTrust};
 use daemon_support::{wait_until, WireClient};
 use mcp_era::{params_in, Era};
 use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, RawMcp, STREAM_WAIT};
@@ -46,6 +46,138 @@ const HEARTBEAT: &str = "notifications/events/heartbeat";
 const TAG: &str = "io.modelcontextprotocol/subscriptionId";
 /// A heartbeat time no test that isn't about heartbeats reaches.
 const QUIET: u64 = 300_000;
+
+#[test]
+fn plugin_stream_keeps_opening_space_and_advances_through_replacement_and_removal() {
+    const PLUGIN: &str = "plugin/build/ready";
+    const CHANGED: &str = "notifications/events/list_changed";
+    const LOCK: &str = "plugins.lock.json";
+    let trust = Arc::new(FixedHostTrust::new());
+    let rig = PanelServer::start(PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        ..config()
+    });
+    let away = rig.dir.path().join("elsewhere");
+    std::fs::create_dir_all(away.join(".git")).unwrap();
+    let home_scope = Scope::Project(rig.space.0.clone());
+    let away_scope = Scope::Project(away.to_str().unwrap().to_owned());
+    let install = |scope: &Scope, release: &str, field: &str| {
+        trust.install(scope.clone(), &[("plugin.json", &json!({
+            "version":1, "name":"build", "release":release,
+            "panels":{"card":{"title":"Card","produces":"combine/log@1","loader":"card.js"}},
+            "events":{"ready":{"description":"Ready","emitters":["agent"],"schema":{
+                "type":"object","required":[field],"properties":{(field):{"type":"integer"}}
+            }}}
+        }).to_string())])
+    };
+    install(&home_scope, "1.0.0", "a");
+    install(&away_scope, "2.0.0", "away");
+    rig.spawn_terminal_in(&away);
+    let terminal = rig.spawn_terminal();
+    rig.control.set_group(
+        &terminal,
+        Some(TermGroup {
+            key: "moving-plugin-stream".into(),
+            space_name: None,
+            tab_name: None,
+        }),
+    );
+    let mut moving = McpWire::open(&rig, terminal_caller(&rig, &terminal), Era::Modern);
+    let mut producer = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+    let mut observer = McpWire::open(&rig, cwd_caller(&rig), Era::Modern);
+    settled_read_count(&rig.store, &rig.space, LOCK, 2);
+    settled_read_count(&rig.store, &SpaceId(away.to_str().unwrap().into()), LOCK, 2);
+    let head = observer.call("events/poll", json!({"name":PLUGIN}));
+    let start = &head["result"]["cursor"];
+    assert!(start.is_string());
+    let emit = |producer: &mut McpWire, topic: &str, payload: Value| {
+        let reply = producer.tool("emit_event", json!({"topic":topic,"payload":payload}));
+        assert!(!reply.is_error, "{reply:?}");
+        reply.body["cursor"]["seq"].as_u64().unwrap()
+    };
+    let obsolete = emit(&mut producer, PLUGIN, json!({"a":1}));
+    install(&home_scope, "1.1.0", "b");
+    assert_eq!(observer.recv()["method"], CHANGED);
+    let id = json!("s-plugin");
+    let pending = open(
+        &mut moving,
+        &id,
+        json!({"name":PLUGIN,"input":null,"cursor":start,"heartbeatMs":50}),
+    );
+    let progress = gather(&mut moving, pending, |frames| {
+        frames
+            .iter()
+            .any(|frame| on(frame, &id, HEARTBEAT) && cursor_seq(frame) >= obsolete)
+    });
+    assert_eq!(
+        count(&progress, &id, EVENT),
+        0,
+        "retained A is obsolete under B"
+    );
+    assert_eq!(progress[0]["method"], ACTIVE);
+    assert_eq!(progress[0]["params"]["truncated"], false);
+
+    rig.control.set_foreground_cwd(&terminal, away.to_str());
+    moving.read_until(STREAM_WAIT, |frame| frame["method"] == CHANGED);
+    let (catalogue, _) = moving.call_streaming("events/list", json!({}));
+    let rows = catalogue["result"]["events"].as_array().unwrap();
+    let current = rows.iter().find(|row| row["name"] == PLUGIN).unwrap();
+    assert_eq!(current["payloadSchema"]["required"], json!(["away"]));
+    let on_b = emit(&mut producer, PLUGIN, json!({"b":2}));
+    let delivered = moving.read_until(STREAM_WAIT, |frame| on(frame, &id, EVENT));
+    assert_eq!(event_seq(delivered.last().unwrap()), on_b);
+    assert_eq!(delivered.last().unwrap()["params"]["data"], json!({"b":2}));
+
+    trust.uninstall(&home_scope, "build");
+    assert_eq!(observer.recv()["method"], CHANGED);
+    let noise = emit(&mut producer, "agent/noise", json!({}));
+    let absent = moving.read_until(STREAM_WAIT, |frame| {
+        on(frame, &id, HEARTBEAT) && cursor_seq(frame) >= noise
+    });
+    assert_eq!(count(&absent, &id, EVENT), 0);
+    assert!(absent.iter().all(|frame| frame["method"] != CHANGED));
+
+    install(&home_scope, "1.2.0", "a");
+    assert_eq!(observer.recv()["method"], CHANGED);
+    let raw = "{\n \"a\" : 3, \"text\" : \"\\u0061\"\n}";
+    producer.send_raw(&format!(
+        r#"{{"jsonrpc":"2.0","id":"s-payload","method":"tools/call","params":{{"name":"emit_event","arguments":{{"topic":"{PLUGIN}","payload":{raw}}}}}}}"#
+    ));
+    let receipt = mcp_support::tool_result(&producer.recv());
+    assert!(!receipt.is_error);
+    let deadline = Instant::now() + STREAM_WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "no event after schema restoration"
+        );
+        let text = moving.recv_raw();
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        if on(&frame, &id, EVENT) {
+            assert_eq!(frame["params"]["name"], PLUGIN);
+            assert_eq!(
+                event_seq(&frame),
+                receipt.body["cursor"]["seq"].as_u64().unwrap()
+            );
+            assert!(text.contains(&format!(r#""data":{raw}"#)));
+            assert_eq!(
+                frame["params"]["_meta"]["com.squashmerge.combine/event"],
+                json!({"source":{"type":"agent","terminal":null},"provenance":"agent"})
+            );
+            break;
+        }
+        assert!(on(&frame, &id, HEARTBEAT), "{frame}");
+    }
+
+    moving.cancel(id.clone());
+    moving.sync_streaming();
+    rig.wait_audit(|line| {
+        line.starts_with(&format!("mcp events/stream space={:?}", rig.space.0))
+            && line.ends_with(&format!("name={PLUGIN:?} result=ended"))
+    });
+    emit(&mut producer, PLUGIN, json!({"a":4}));
+    assert!(moving.barrier().is_empty());
+}
 
 fn event_limits() -> EventLimits {
     EventLimits {

@@ -457,6 +457,97 @@ fn list_event_topics_lists_a_prefix_subscriber_on_a_runnable_panels_topic_only(e
 
 both_eras!(list_event_topics_lists_a_prefix_subscriber_on_a_runnable_panels_topic_only);
 
+fn plugin_declarations_add_typed_rows_but_prefixes_never_register_names(era: Era) {
+    let mut backend = FakeConfig::default();
+    backend.capabilities.agent_state = true;
+    backend.capabilities.prompt_delivery = true;
+    let options = ServeOptions {
+        extra_verified_apps: vec![APP.to_owned()],
+        ..wire_options()
+    };
+    let mut world = World::start_on(era, backend, options);
+    world.trust.install(Scope::Host, &[("plugin.json", r#"{
+        "version":1, "name":"listener", "release":"1.0.0",
+        "panels":{"watch":{"title":"Listener","produces":"combine/log@1","loader":"l.js",
+            "refresh":{"on_event":[{"topic":"plugin/publisher/*"},{"topic":"plugin/missing/exact"}]}}}
+    }"#), ("l.js", LOADER)]);
+    world.approved("watcher", "listener@1/watch", 0);
+    world.finish_and_settle(0, "watcher");
+    world.rig.control.set_agent(
+        &world.terminal,
+        Some(AgentStatus {
+            app: Some(APP.to_owned()),
+            ..AgentStatus::new(AgentState::Working)
+        }),
+    );
+    let mut subscriber = McpWire::open(
+        &world.rig,
+        terminal_caller(&world.rig, &world.terminal),
+        Era::Legacy,
+    );
+    let subscribed = subscriber.tool(
+        "subscribe_events",
+        json!({"topics":["plugin/publisher/*","plugin/missing/*","agent/exact","agent/scope.*"]}),
+    );
+    assert!(!subscribed.is_error, "{subscribed:?}");
+    let before = world.wire.tool("list_event_topics", json!({})).body;
+    let topics = before["topics"].as_array().unwrap();
+    assert_eq!(topics.len(), combined::core::BUILT_IN_TOPICS.len() + 1);
+    assert_eq!(topics.last().unwrap()["topic"], "agent/exact");
+
+    world.trust.install(Scope::Host, &[("plugin.json", r#"{
+        "version":1, "name":"publisher", "release":"2.0.0",
+        "panels":{"card":{"title":"Card","produces":"combine/log@1","loader":"l.js"}},
+        "events":{
+            "z-last":{"description":"Last topic","schema":{"type":"object"},"emitters":["agent"]},
+            "a-first":{"description":"First topic","schema":{"type":"object","additionalProperties":false,
+                "required":["id"],"properties":{"id":{"type":"integer"}}},"emitters":["agent","view","loader"]}
+        }
+    }"#)]);
+    let mut body = Value::Null;
+    assert!(combined::testing::wait_until(WAIT, || {
+        let (result, _) = world
+            .wire
+            .tool_streaming("list_event_topics", json!({"typescript":true}));
+        body = result.body;
+        body["topics"].as_array().unwrap().len() == combined::core::BUILT_IN_TOPICS.len() + 3
+    }));
+    let tail = &body["topics"].as_array().unwrap()[combined::core::BUILT_IN_TOPICS.len()..];
+    assert_eq!(
+        tail.iter()
+            .map(|row| row["topic"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "plugin/publisher/a-first",
+            "plugin/publisher/z-last",
+            "agent/exact"
+        ]
+    );
+    let first = &tail[0];
+    assert_eq!(first["owner"], "publisher@2");
+    assert_eq!(first["description"], "First topic");
+    assert_eq!(
+        first["schema"]["properties"]["id"],
+        json!({"type":"integer"})
+    );
+    assert_eq!(first["to"], "space");
+    assert_eq!(first["emitters"], json!(["loader", "view", "agent"]));
+    assert_eq!(
+        first["listeners"],
+        json!({
+            "panels":["watcher"], "loaders":["listener@1/watch"], "agents":[subscribed.body["terminal"]]
+        })
+    );
+    let types = body["types"].as_str().unwrap();
+    assert!(types.contains(r#""plugin/publisher/a-first": { "id": number };"#));
+    assert!(types.contains(r#""plugin/publisher/a-first": Topics["plugin/publisher/a-first"];"#));
+    assert!(!types.contains(r#""plugin/publisher/z-last": Topics["#));
+    assert!(types.contains(r#"{ type: "loader"; panel: string }"#));
+    assert!(types.contains(r#"{ type: "panel"; panel: string; connection: number }"#));
+}
+
+both_eras!(plugin_declarations_add_typed_rows_but_prefixes_never_register_names);
+
 fn panel_status_shows_on_event_dropped_and_run_cursors(era: Era) {
     let mut world = World::start(era);
     world.approved("p1", "jira@1/build", 0);
