@@ -16,7 +16,7 @@ use super::era::{Caching, Era};
 use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
 use super::{tool_error_code, McpServer};
 use crate::core::{
-    check_emit, check_patterns, finish_lines_run, finish_run, records_file, topics_dts_typed,
+    check_mcp_emit, check_patterns, finish_lines_run, finish_run, records_file, topics_dts_typed,
     unverified_app_message, CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal,
     DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun, PanelApiError, PanelCreate,
     PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry,
@@ -1616,18 +1616,8 @@ impl McpServer {
             return self.emit_refused(topic, ToolError::required("payload"), era);
         };
         let payload = raw.get();
-        if let Err(refusal) = check_emit(named, payload, &self.events) {
+        if let Err(refusal) = check_mcp_emit(named, payload, &self.events) {
             return self.emit_refused(topic, emit_refusal(refusal, &self.events), era);
-        }
-        if !self.take_emit_token() {
-            let error = ToolError::new(
-                "rate_limited",
-                format!(
-                    "more than {} emit_event calls a second (burst {}) on this connection; try again later",
-                    self.events.emit_per_sec, self.events.emit_burst
-                ),
-            );
-            return self.emit_refused(topic, error, era);
         }
         match api.emit(named, payload, self.caller.terminal.as_ref()) {
             Ok(Ok(cursor)) => {
@@ -2143,8 +2133,18 @@ fn emit_refusal(refusal: EmitRefusal, events: &EventLimits) -> ToolError {
         EmitRefusal::NotAnObject => {
             ToolError::new("invalid_payload", "the payload must be a JSON object")
         }
+        EmitRefusal::InvalidPluginPayload => ToolError::new("invalid_payload", "invalid event payload"),
+        EmitRefusal::PluginEmitterForbidden => ToolError::new(
+            "forbidden_topic", "the plugin's declaration doesn't allow agents to emit this topic",
+        ),
+        EmitRefusal::SpaceLoading => ToolError::new(
+            "space_loading", "the space's plugin lockfile is still being read; try again",
+        ),
         EmitRefusal::Topic(TopicRefusal::Invalid) => ToolError::invalid(
             "a topic is agent/<name>, where <name> is 1 to 64 bytes of a-z, 0-9, _, . and -",
+        ),
+        EmitRefusal::InvalidPluginTopic => ToolError::invalid(
+            "a plugin topic is plugin/<plugin>/<name>, with a valid plugin name and 1 to 64 bytes of a-z, 0-9, _, . and - for <name>",
         ),
         EmitRefusal::Topic(TopicRefusal::Forbidden) => ToolError::new(
             "forbidden_topic",
@@ -2152,7 +2152,14 @@ fn emit_refusal(refusal: EmitRefusal, events: &EventLimits) -> ToolError {
         ),
         EmitRefusal::Topic(TopicRefusal::Unknown) => ToolError::new(
             "unknown_topic",
-            "an agent emits agent/<name> topics; plugin topics come with milestone M4",
+            "an agent emits agent/<name> or declared plugin/<plugin>/<name> topics",
+        ),
+        EmitRefusal::ChannelRateLimited => ToolError::new(
+            "rate_limited",
+            format!(
+                "more than {} emit_event calls a second (burst {}) on this connection; try again later",
+                events.emit_per_sec, events.emit_burst
+            ),
         ),
         EmitRefusal::RateLimited => ToolError::new(
             "rate_limited",

@@ -42,6 +42,7 @@ fn event(topic: &str, payload: Value, time_ms: u64) -> BusEvent {
         provenance: Provenance::Daemon,
         cause: None,
         payload: payload.to_string(),
+        schema_digest: None,
     }
 }
 

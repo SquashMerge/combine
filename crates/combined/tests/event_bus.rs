@@ -352,6 +352,7 @@ fn envelope_json_spells_every_field() {
         provenance: Provenance::Agent,
         cause: None,
         payload: r#"{"a":1}"#.to_owned(),
+        schema_digest: None,
     };
     assert_eq!(
         event.to_json(),

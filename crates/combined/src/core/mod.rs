@@ -55,6 +55,7 @@ pub use event_bus::{
     EventLimits, EventRead, StatusChange, TokenBucket, TopicRefusal, BUILT_IN_PAYLOAD_MAX,
     BUILT_IN_TEXT_MAX, CUT_MARK, RESERVED_NAMESPACES, TOPIC_MAX_BYTES, TOPIC_NAME_MAX_BYTES,
 };
+pub(crate) use event_bus::{check_mcp_emit, CheckedPluginEvent, EventAttribution};
 pub use event_delivery::{
     check_patterns, check_prompt_text, escape_text, event_from, event_line, one_line_json,
     pattern_matches, prompt_header, prompt_timeout_message, prompt_unverified_message,
@@ -151,7 +152,8 @@ pub use plugin_listing::{
 pub use plugins::{
     check_plugin, chosen_install, events_descriptor, events_facts, events_param_schema,
     events_params_digest, is_events_reference, kind_descriptor, panel_descriptor, resolve,
-    usable_install, Availability, LockInput, PluginFacts, Resolved, EVENTS_REFERENCE,
+    usable_install, Availability, EventDeclaration, EventInstall, LockInput, PluginEventTopics,
+    PluginFacts, Resolved, EVENTS_REFERENCE,
 };
 pub use records::{
     check_result, check_result_records, descriptor_canonical, descriptor_hash,

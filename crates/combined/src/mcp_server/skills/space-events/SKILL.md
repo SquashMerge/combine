@@ -12,19 +12,21 @@ Each space has one event bus. Agents emit events on it. Three kinds of listener 
 
 Use `refresh.on_event` to react to a topic from anywhere in the space, independently of panel placement or plugin. For a matching event, the loader reads the topic and payload in `ctx.event`; it doesn't inherit the client's selection inputs. The daemon publishes `issue.selected` or `pull_request.selected` when a value changes for a qualifying key whose setters select an issue or pull request `Ref`. The payload is `{key, value}`, where `value` is `null` on a clear. A panel that needs the current selection value instead of an event follows the key using its panel type's `reads` or its kind's default read.
 
-Agents publish only to `agent/<name>` with `emit_event`, not to the daemon's selection topics. The View action `emit` is reserved.
+Agents publish with `emit_event` to `agent/<name>` or to plugin topics whose declarations allow agents. They don't publish to the daemon's selection topics. See the [Plugins skill](skill://combine/plugins/SKILL.md) and its [View language guide](skill://combine/plugins/references/view-language.md) for plugin and View authoring.
 
 ## Emit
 
 `emit_event` takes `topic` and `payload`.
 
-- `topic` is `agent/<name>` (a malformed one is `invalid_arguments`), where the name is 1 to 64 bytes of a-z, 0-9, `_`, `.` and `-`.
-- Dotted topics (`agent.*`, `terminal.*`, `panel.*`, `layout.*`, `space.*`, `issue.*`, `pull_request.*`) belong to the daemon and are refused with `forbidden_topic`. Any other topic that contains a `/` is refused with `unknown_topic`.
+- `topic` is `agent/<name>` or `plugin/<plugin>/<name>`, where the event name is 1 to 64 bytes of a-z, 0-9, `_`, `.` and `-`. A malformed topic in either namespace is `invalid_arguments`.
+- A plugin topic must be declared by the install selected for this space. An absent declaration gives `unknown_topic`, including before the first lockfile read. A readable declaration whose `emitters` omit `agent` gives `forbidden_topic`. If it allows agents but the space is re-reading its lockfile, the call gives `space_loading`.
+- Dotted topics (`agent.*`, `terminal.*`, `panel.*`, `layout.*`, `space.*`, `issue.*`, `pull_request.*`) belong to the daemon and are refused with `forbidden_topic`. Topics in other namespaces give `unknown_topic`.
 - `payload` is a JSON object of at most 16,384 bytes of JSON text. A larger one is refused whole with `payload_too_large`, never cut.
-- A payload that fails the schema of a panel trigger listening to the topic is refused with `invalid_payload`. An `agent/` topic's entry in `list_event_topics` has `schema` null. Call it with `typescript` true to see the payload type of a listed topic, an intersection of its matching triggers' schemas. A topic only a prefix trigger covers is not listed, so read the trigger's declaration in the plugin for the real constraints.
+- A plugin payload must satisfy its declaration's schema, with no duplicate object keys or nesting beyond 32 levels. Otherwise the daemon refuses it with `invalid_payload`. An `agent/` payload that fails the schema of a matching panel trigger is also refused with `invalid_payload`. An `agent/` topic's entry in `list_event_topics` has `schema` null. Call it with `typescript` true to see the payload type of a listed topic, an intersection of its matching triggers' schemas. A topic only a prefix trigger covers is not listed, so read the trigger's declaration in the plugin for the real constraints.
 - A panel whose trigger matches re-runs. It drops an event while it is already running or queued, and an `agent` or `automatic` event within 2 seconds of the start of its last event run.
-- The rate is 10 calls a second per connection (burst 20) and 200 events a second per space (burst 400). Past either, the call fails with `rate_limited`.
-- It returns `space` and `cursor`, which holds `epoch` and `seq`.
+- The rate is 10 calls a second per connection (burst 20), shared by both topic classes even if the terminal moves, and 200 events a second per space (burst 400). Past either, the call fails with `rate_limited`.
+- It returns `space` and `cursor`, which holds `epoch` and `seq`. The daemon preserves the payload as sent and stamps the source as `{type:"agent",terminal}`. `terminal` is null for a caller matched by its working directory.
+- A request cancelled while queued does not run or use the budget. A request cancelled while running still runs and is audited as usual; only its reply is suppressed.
 
 ```
 emit_event {"topic": "agent/handoff", "payload": {"step": "review", "ready": true}}

@@ -1,12 +1,18 @@
 //! `emit_event`, `list_event_topics`, `subscribe_events` and `unsubscribe_events` over a scripted
 //! panel API and a recording audit: the arguments, the refusals and their fixed messages, the
-//! channel bucket, the audit lines, the stamps and the 768 KiB cap on the topic list.
+//! audit lines, the stamps and the 768 KiB cap on the topic list.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 #[macro_use]
 mod mcp_era;
+#[cfg(feature = "test-support")]
+mod daemon_support;
+#[cfg(feature = "test-support")]
+mod mcp_support;
+#[cfg(feature = "test-support")]
+mod panel_support;
 
 use combine_protocol::{HostId, TermId};
 use combined::core::{
@@ -19,6 +25,421 @@ use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{EventCursor, Millis, SpaceId};
 use mcp_era::{assert_era, params_in, Era};
 use serde_json::{json, Value};
+
+#[cfg(feature = "test-support")]
+mod framed {
+    use super::*;
+    use combined::model::{AgentState, AgentStatus, EventSource, Provenance, Scope, TermGroup};
+    use combined::rpc::ServeOptions;
+    use combined::testing::{
+        wait_until, FakeConfig, FixedHostTrust, HeldLoaderEngine, PanelServer, PanelServerConfig,
+    };
+    use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, STREAM_WAIT};
+    use panel_support::settled_read_count;
+
+    const PLUGIN: &str = "plugin/build/ready";
+    const AGENT: &str = "agent/ready";
+    const PAYLOAD: &str = r#"{ "k" : "\u0061-CANCEL-SECRET" }"#;
+
+    fn server() -> PanelServer {
+        let trust = Arc::new(FixedHostTrust::new());
+        trust.install(
+            Scope::Host,
+            &[("plugin.json", r#"{
+                "version":1, "name":"build", "release":"1.0.0",
+                "panels":{"card":{"title":"Build","produces":"combine/log@1","loader":"card.js"}},
+                "events":{
+                    "ready":{"description":"Build is ready","schema":{"type":"object"},"emitters":["agent"]},
+                    "private":{"description":"Internal","schema":{"type":"object"},"emitters":["view"]}
+                }
+            }"#)],
+        );
+        PanelServer::start(PanelServerConfig {
+            host_trust: Some(trust),
+            options: ServeOptions {
+                events: EventLimits {
+                    emit_per_sec: 0,
+                    ..EventLimits::default()
+                },
+                ..wire_options()
+            },
+            ..PanelServerConfig::default()
+        })
+    }
+
+    fn emit_audits(server: &PanelServer) -> Vec<String> {
+        server
+            .audit
+            .lines()
+            .into_iter()
+            .filter(|line| line.starts_with("mcp emit_event "))
+            .collect()
+    }
+
+    fn cancellation(topic: &str, running: bool) {
+        let server = server();
+        let terminal = server.spawn_terminal();
+        let mut wire = McpWire::open(&server, terminal_caller(&server, &terminal), Era::Legacy);
+        settled_read_count(&server.store, &server.space, "plugins.lock.json", 2);
+
+        let id = json!("s-cancel");
+        let preceding = json!("s-preceding");
+        let (entered, release) = server.panels.hold_mcp_handoff().unwrap();
+        if !running {
+            wire.send_call_with_id(preceding.clone(), "list_event_topics", json!({}));
+            entered
+                .recv_timeout(STREAM_WAIT)
+                .expect("preceding tool reached its handoff");
+        }
+        wire.send_raw(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"emit_event","arguments":{{"topic":{},"payload":{PAYLOAD}}}}}}}"#,
+            json!(topic)
+        ));
+        if running {
+            entered
+                .recv_timeout(STREAM_WAIT)
+                .expect("emit reached its handoff");
+        }
+        wire.sync(); // The emit was offered while the thread was held.
+        wire.cancel(id);
+        wire.sync(); // The cancellation mark/removal is in force before the handoff proceeds.
+        drop(release);
+        let drained = wire.barrier();
+        if running {
+            assert!(drained.is_empty(), "{drained:?}");
+        } else {
+            assert_eq!(drained.len(), 1, "{drained:?}");
+            assert_eq!(drained[0]["id"], preceding);
+        }
+
+        // Read independently of the emitter's MCP session and its self-filter.
+        let events: Vec<_> = server
+            .events(&server.space, None)
+            .events
+            .into_iter()
+            .filter(|event| event.topic == topic)
+            .collect();
+        let audits = emit_audits(&server);
+        assert_eq!(events.len(), usize::from(running), "{events:?}");
+        assert_eq!(audits.len(), usize::from(running), "{audits:?}");
+        if running {
+            let event = &events[0];
+            assert_eq!(event.payload, PAYLOAD);
+            assert_eq!(
+                event.source,
+                EventSource::Agent {
+                    terminal: Some(terminal)
+                }
+            );
+            assert_eq!(event.provenance, Provenance::Agent);
+            assert_eq!(event.cause, None);
+            assert!(audits[0].ends_with(&format!("topic={} seq={}", json!(topic), event.seq)));
+            assert!(!audits[0].contains("CANCEL-SECRET"));
+        }
+        for n in 0..20 - usize::from(running) {
+            let topic = if n.is_multiple_of(2) { AGENT } else { PLUGIN };
+            let probe = wire.tool("emit_event", json!({"topic":topic,"payload":{}}));
+            assert!(!probe.is_error, "probe {n}: {probe:?}");
+        }
+        assert_eq!(
+            wire.tool("emit_event", json!({"topic":topic,"payload":{}}))
+                .code(),
+            "rate_limited"
+        );
+    }
+
+    #[test]
+    fn queued_agent_emit_is_cancelled_without_effects() {
+        cancellation(AGENT, false);
+    }
+
+    #[test]
+    fn queued_plugin_emit_is_cancelled_without_effects() {
+        cancellation(PLUGIN, false);
+    }
+
+    #[test]
+    fn started_agent_emit_is_cancelled_only_at_reply() {
+        cancellation(AGENT, true);
+    }
+
+    #[test]
+    fn started_plugin_emit_is_cancelled_only_at_reply() {
+        cancellation(PLUGIN, true);
+    }
+
+    #[test]
+    fn both_topic_classes_share_one_budget_after_a_terminal_move() {
+        let server = server();
+        let terminal = server.spawn_terminal();
+        server.control.set_group(
+            &terminal,
+            Some(TermGroup {
+                key: "build".to_owned(),
+                space_name: None,
+                tab_name: None,
+            }),
+        );
+        let mut wire = McpWire::open(&server, terminal_caller(&server, &terminal), Era::Legacy);
+        let mut cwd = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
+        settled_read_count(&server.store, &server.space, "plugins.lock.json", 2);
+        let call = |wire: &mut McpWire, topic, data| {
+            wire.tool("emit_event", json!({"topic":topic, "payload":data}))
+        };
+        for n in 0_usize..17 {
+            let topic = if n.is_multiple_of(2) { AGENT } else { PLUGIN };
+            let result = call(&mut wire, topic, json!({"n":n}));
+            assert!(!result.is_error, "{result:?}");
+        }
+        let (entered, release) = server.panels.hold_mcp_handoff().unwrap();
+        let held = wire.send_call(
+            "emit_event",
+            json!({"topic":PLUGIN,"payload":{"home":true}}),
+        );
+        entered.recv_timeout(STREAM_WAIT).unwrap();
+
+        let moved = server.dir.path().join("moved");
+        std::fs::create_dir_all(moved.join(".git")).unwrap();
+        server.control.set_foreground_cwd(&terminal, moved.to_str());
+        let moved = SpaceId(moved.to_str().unwrap().to_owned());
+        server.wait_terminal_in_space(&terminal, &moved);
+        settled_read_count(&server.store, &moved, "plugins.lock.json", 2);
+        drop(release);
+
+        let reply = wire.recv();
+        assert_eq!(reply["id"], held);
+        assert_eq!(
+            mcp_support::tool_result(&reply).body["space"],
+            server.space.0
+        );
+        assert_eq!(
+            call(&mut cwd, AGENT, json!({"cwd":true})).body["space"],
+            server.space.0
+        );
+        for topic in [AGENT, PLUGIN] {
+            let moved_event = call(&mut wire, topic, json!({"moved":true}));
+            assert_eq!(moved_event.body["space"], moved.0, "{moved_event:?}");
+        }
+        for topic in [AGENT, PLUGIN] {
+            assert_eq!(call(&mut wire, topic, json!({})).code(), "rate_limited");
+        }
+        assert_eq!(
+            call(&mut wire, "plugin/build/missing", json!({})).code(),
+            "unknown_topic"
+        );
+        assert_eq!(
+            call(&mut wire, "plugin/build/private", json!({})).code(),
+            "forbidden_topic"
+        );
+
+        let home = server.events(&server.space, None).events;
+        assert!(home
+            .iter()
+            .any(|event| event.topic == PLUGIN && event.payload == r#"{"home":true}"#));
+        let away: Vec<_> = server
+            .events(&moved, None)
+            .events
+            .into_iter()
+            .filter(|event| event.topic == PLUGIN || event.topic == AGENT)
+            .collect();
+        assert_eq!(
+            away.iter()
+                .map(|event| event.topic.as_str())
+                .collect::<Vec<_>>(),
+            [AGENT, PLUGIN]
+        );
+        assert!(away.iter().all(|event| event.source
+            == EventSource::Agent {
+                terminal: Some(terminal.clone())
+            }));
+    }
+
+    #[test]
+    fn exact_trailing_dot_plugin_subscription_delivers_only_its_matching_append() {
+        let trust = Arc::new(FixedHostTrust::new());
+        trust.install(Scope::Host, &[("plugin.json", r#"{
+            "version":1,"name":"build","release":"1.0.0",
+            "panels":{"card":{"title":"Build","produces":"combine/log@1","loader":"card.js"}},
+            "events":{
+                "ready.":{"description":"Ready","schema":{"type":"object"},"emitters":["agent"]},
+                "ready.near":{"description":"Similar name","schema":{"type":"object"},"emitters":["agent"]}
+            }
+        }"#)]);
+        let mut backend = FakeConfig::default();
+        backend.capabilities.agent_state = true;
+        backend.capabilities.prompt_delivery = true;
+        let server = PanelServer::start_with_backend(
+            PanelServerConfig {
+                host_trust: Some(trust),
+                options: ServeOptions {
+                    extra_verified_apps: vec!["combinetest".into()],
+                    ..wire_options()
+                },
+                ..PanelServerConfig::default()
+            },
+            backend,
+        );
+        let terminal = server.spawn_terminal();
+        let mut listener = McpWire::open(&server, terminal_caller(&server, &terminal), Era::Legacy);
+        server.control.set_agent(
+            &terminal,
+            Some(AgentStatus {
+                app: Some("combinetest".into()),
+                ..AgentStatus::new(AgentState::Idle)
+            }),
+        );
+        server.wait_events(&server.space, |events| {
+            events.iter().any(|event| event.topic == "agent.status")
+        });
+        let topic = "plugin/build/ready.";
+        let absent = "plugin/build/undeclared.";
+        let patterns = json!([topic, absent]);
+        let subscribed = listener.tool("subscribe_events", json!({"topics":patterns}));
+        assert!(!subscribed.is_error, "{subscribed:?}");
+        assert_eq!(subscribed.body["topics"], patterns);
+        let mut emitter = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
+        let call = |wire: &mut McpWire, topic, data| {
+            wire.tool("emit_event", json!({"topic":topic,"payload":data}))
+        };
+        assert_eq!(
+            call(&mut emitter, absent, json!({})).code(),
+            "unknown_topic"
+        );
+        assert!(
+            wait_until(STREAM_WAIT, || {
+                let near = call(
+                    &mut emitter,
+                    "plugin/build/ready.near",
+                    json!({"matched":false}),
+                );
+                if near.is_error {
+                    assert!(
+                        matches!(near.code(), "unknown_topic" | "space_loading"),
+                        "{near:?}"
+                    );
+                }
+                !near.is_error
+            }),
+            "the plugin topic never became writable"
+        );
+        let matched = call(&mut emitter, topic, json!({"matched":true}));
+        assert!(!matched.is_error, "{matched:?}");
+        let seq = matched.body["cursor"]["seq"].as_u64().unwrap();
+        let prompts = server.wait_prompts(1);
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert_eq!(prompts[0].term, terminal);
+        assert_eq!(
+            prompts[0].text.lines().skip(1).collect::<Vec<_>>(),
+            [format!(
+                r#"[combine event] #{seq} {topic} from agent (no terminal), provenance agent: {{"matched":true}}"#
+            )]
+        );
+        assert!(server
+            .events(&server.space, None)
+            .events
+            .iter()
+            .any(|event| event.seq == seq && event.topic == topic));
+    }
+
+    #[test]
+    fn legacy_trigger_refusal_spends_channel_token_before_next_schema_check() {
+        let trust = Arc::new(FixedHostTrust::new());
+        trust.install(
+            Scope::Host,
+            &[
+                (
+                    "plugin.json",
+                    r#"{
+                "version":1,"name":"build","release":"1.0.0",
+                "panels":{"card":{"title":"Build","produces":"combine/log@1","loader":"card.js",
+                    "refresh":{"on_event":[{"topic":"agent/ready","schema":{
+                        "type":"object","required":["n"],"properties":{"n":{"type":"integer"}}
+                    }}]}}}
+            }"#,
+                ),
+                ("card.js", "export default function load() { return []; }"),
+            ],
+        );
+        let engine = HeldLoaderEngine::new();
+        let server = PanelServer::start(PanelServerConfig {
+            host_trust: Some(trust.clone()),
+            loader_engine: Some(Arc::new(engine.clone())),
+            options: ServeOptions {
+                events: EventLimits {
+                    emit_per_sec: 0,
+                    emit_burst: 2,
+                    ..EventLimits::default()
+                },
+                ..wire_options()
+            },
+            ..PanelServerConfig::default()
+        });
+        server.spawn_terminal();
+        let mut wire = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
+        wire.wait_loaded();
+        server.store.write_outside(
+            &server.space,
+            "panels/build/panel.json",
+            json!({"version":1,"plugin":"build@1/card","title":"Build"})
+                .to_string()
+                .into_bytes(),
+        );
+        let mut manifest = None;
+        assert!(
+            wait_until(STREAM_WAIT, || {
+                let status = wire.tool("panel_status", json!({"panel":"build"}));
+                manifest = status.body["trust"]["manifest_hash"]
+                    .as_str()
+                    .map(str::to_owned);
+                manifest.is_some()
+            }),
+            "the trigger panel never resolved"
+        );
+        trust.approve(
+            &manifest.unwrap(),
+            &server.space.0,
+            "build",
+            Default::default(),
+        );
+        assert!(
+            engine.wait_for_runs(1),
+            "the approved trigger never became runnable"
+        );
+
+        let call = |wire: &mut McpWire, topic, data| {
+            wire.tool("emit_event", json!({"topic":topic,"payload":data}))
+        };
+        let before = server.events(&server.space, None).events;
+        let refused = call(&mut wire, AGENT, json!({"n":"secret"}));
+        assert!(
+            refused.is_error,
+            "invalid trigger payload appended: {refused:?}"
+        );
+        assert_eq!(refused.code(), "invalid_payload");
+        assert_eq!(
+            refused.body["error"]["message"],
+            r#"the payload fails panel "build"'s trigger on agent/ready: /n must be an integer"#
+        );
+        assert_eq!(server.events(&server.space, None).events, before);
+
+        let accepted = call(&mut wire, AGENT, json!({"n":7}));
+        assert!(!accepted.is_error, "{accepted:?}");
+        let after = server.events(&server.space, None).events;
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(
+            after.last().unwrap().seq,
+            before.last().map_or(1, |event| event.seq + 1)
+        );
+        assert_eq!(after.last().unwrap().payload, r#"{"n":7}"#);
+        let exhausted = call(&mut wire, AGENT, json!({"n":"secret"}));
+        assert_eq!(exhausted.code(), "rate_limited", "{exhausted:?}");
+        assert_eq!(
+            exhausted.body["error"]["message"],
+            "more than 0 emit_event calls a second (burst 2) on this connection; try again later"
+        );
+        assert_eq!(server.events(&server.space, None).events, after);
+    }
+}
 
 const SPACE: &str = "/work";
 const CAP: usize = 786_432;
@@ -308,6 +729,7 @@ fn the_event_tool_descriptions_state_their_limits_and_that_payloads_are_untruste
         "forbidden_topic",
         "payload_too_large",
         "invalid_payload naming the panel",
+        "A successful agent/ emit can re-run a panel's loader when its trigger matches and the scheduling rules allow it.",
     ] {
         assert!(emit.contains(needle), "{needle}");
     }
@@ -352,6 +774,21 @@ fn s1_emit_tools_list_contract() {
                 ),
             "{era:?}: {description}"
         );
+        for text in [
+            "topic is agent/<name> or plugin/<plugin>/<name>",
+            "no readable declaration in the space's selected install means unknown_topic",
+            "A readable declaration that omits agent from emitters means forbidden_topic",
+            "the call fails with space_loading",
+            "Those refusals do not spend the connection budget",
+            "After topic admission and the connection debit",
+            "burst 20 shared by both topic classes even when the terminal moves",
+        ] {
+            assert!(description.contains(text), "{era:?}: missing {text}");
+        }
+        assert!(
+            !description.contains("milestone M4"),
+            "{era:?}: {description}"
+        );
         assert_eq!(
             emit["inputSchema"],
             json!({
@@ -359,11 +796,11 @@ fn s1_emit_tools_list_contract() {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "description": "agent/<name>, where <name> is 1 to 64 bytes of a-z, 0-9, _, . and -."
+                        "description": "agent/<name> or a declared plugin/<plugin>/<name> that permits agents; <name> is 1 to 64 bytes of a-z, 0-9, _, . and -."
                     },
                     "payload": {
                         "type": "object",
-                        "description": "A JSON object of at most 16,384 bytes of JSON text."
+                        "description": "A JSON object of at most 16,384 bytes of JSON text. A plugin payload must pass the declared schema and have no duplicate keys or nesting beyond 32 levels."
                     }
                 },
                 "required": ["topic", "payload"],
@@ -409,7 +846,7 @@ both_eras!(a_cwd_caller_emits_with_no_terminal);
 fn emit_refusals_map_to_their_codes(era: Era) {
     let (server, _) = server();
     let big = object(16_385);
-    let cases: [(&str, &str, &str, &str); 7] = [
+    let cases = [
         (
             "agent.status",
             "{}",
@@ -417,10 +854,10 @@ fn emit_refusals_map_to_their_codes(era: Era) {
             "agent, terminal, panel, layout and space topics are built in: only the daemon emits them",
         ),
         (
-            "plugin/p/x",
+            "alien/p/x",
             "{}",
             "unknown_topic",
-            "an agent emits agent/<name> topics; plugin topics come with milestone M4",
+            "an agent emits agent/<name> or declared plugin/<plugin>/<name> topics",
         ),
         (
             "agent/",
@@ -429,8 +866,14 @@ fn emit_refusals_map_to_their_codes(era: Era) {
             "a topic is agent/<name>, where <name> is 1 to 64 bytes of a-z, 0-9, _, . and -",
         ),
         (
+            "plugin/p/",
+            "{}",
+            "invalid_arguments",
+            "a plugin topic is plugin/<plugin>/<name>, with a valid plugin name and 1 to 64 bytes of a-z, 0-9, _, . and - for <name>",
+        ),
+        (
             "agent/x",
-            &big,
+            big.as_str(),
             "payload_too_large",
             "the payload is 16385 bytes of JSON text; the limit is 16384",
         ),
@@ -448,7 +891,7 @@ fn emit_refusals_map_to_their_codes(era: Era) {
         ),
         (
             "agent.status",
-            &big,
+            big.as_str(),
             "payload_too_large",
             "the payload is 16385 bytes of JSON text; the limit is 16384",
         ),
@@ -558,47 +1001,28 @@ fn no_error_message_echoes_the_payload(era: Era) {
 
 both_eras!(no_error_message_echoes_the_payload);
 
-fn the_channel_bucket_refuses_past_its_burst(era: Era) {
+fn a_loop_channel_bucket_refusal_has_its_own_message(era: Era) {
     let limits = EventLimits {
         emit_per_sec: 0,
         emit_burst: 2,
         ..EventLimits::default()
     };
     let (server, audit) = server_with(Some("t1"), limits);
-    let api = EventsApi::new();
-    assert!(!emit(era, &server, &api, "agent/x", "{}").1);
-    assert!(!emit(era, &server, &api, "agent/x", "{}").1);
+    let api = EventsApi::answering(Ok(Err(EmitRefusal::ChannelRateLimited)));
     let refused = emit(era, &server, &api, "agent/x", "{}");
     assert_eq!(code(&refused), "rate_limited");
     assert_eq!(
         message(&refused),
         "more than 0 emit_event calls a second (burst 2) on this connection; try again later"
     );
-    assert_eq!(api.emits().len(), 2, "the third call reached the loop");
+    assert_eq!(api.emits().len(), 1);
     assert_eq!(
         audit.lines().last().unwrap(),
         r#"mcp emit_event space="/work" slot=null topic="agent/x" error=rate_limited"#
     );
 }
 
-both_eras!(the_channel_bucket_refuses_past_its_burst);
-
-fn a_refusal_by_check_spends_no_channel_token(era: Era) {
-    let limits = EventLimits {
-        emit_per_sec: 0,
-        emit_burst: 1,
-        ..EventLimits::default()
-    };
-    let (server, _) = server_with(Some("t1"), limits);
-    let api = EventsApi::new();
-    assert_eq!(
-        code(&emit(era, &server, &api, "agent.status", "{}")),
-        "forbidden_topic"
-    );
-    assert!(!emit(era, &server, &api, "agent/x", "{}").1);
-}
-
-both_eras!(a_refusal_by_check_spends_no_channel_token);
+both_eras!(a_loop_channel_bucket_refusal_has_its_own_message);
 
 #[test]
 fn s1_record_topics_are_reserved() {
@@ -641,6 +1065,9 @@ fn the_emit_audit_line_never_holds_the_payload(era: Era) {
     *api.emit.lock().unwrap() = Ok(Err(EmitRefusal::RateLimited));
     emit(era, &server, &api, "agent/b", secret);
     emit(era, &server, &api, "agent.status", secret);
+    *api.emit.lock().unwrap() = Ok(Err(EmitRefusal::Topic(
+        combined::core::TopicRefusal::Unknown,
+    )));
     emit(era, &server, &api, "plugin/p/x", secret);
     emit(era, &server, &api, "agent/c", r#"["SECRET-PAYLOAD"]"#);
     emit(era, &server, &api, "agent/d", &object(16_385));

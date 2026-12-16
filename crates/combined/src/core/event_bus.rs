@@ -11,11 +11,12 @@ use serde::Serialize;
 use super::event_topics::{topic_list, ListenedTopic, TopicList};
 use super::event_triggers::{TriggerEvent, TriggerRejection};
 use super::panel_store::IdSource;
+use super::plugins::EventDeclaration;
 use super::records::parse_rfc3339_ms;
 use super::terminal_list::agent_info;
 use crate::model::{
-    AgentState, AgentStatus, BusEvent, EventCause, EventCursor, EventSource, Millis, Provenance,
-    RefreshAppendRefusal, RefreshedEvent, SpaceId,
+    parse_strict, valid_plugin_name, AgentState, AgentStatus, BusEvent, ContentHash, EventCause,
+    EventCursor, EventSource, Millis, Provenance, RefreshAppendRefusal, RefreshedEvent, SpaceId,
 };
 
 /// The most bytes of a topic name.
@@ -36,6 +37,7 @@ pub const RESERVED_NAMESPACES: [&str; 7] = [
 /// The most bytes of a built-in event's payload JSON text. Only `terminal.created` carries
 /// text that can grow past it (the program's `argv` and `cwd`), and it is cut to fit.
 pub const BUILT_IN_PAYLOAD_MAX: usize = 16_384;
+const EMIT_PAYLOAD_MAX: usize = 16_384;
 /// The most bytes of the JSON text of one `argv` entry or the `cwd` of a cut
 /// `terminal.created`, the cut marker included.
 pub const BUILT_IN_TEXT_MAX: usize = 1_024;
@@ -102,7 +104,7 @@ impl Default for EventLimits {
             status_text_ms: 250,
             emit_per_sec: 10,
             emit_burst: 20,
-            payload_max: 16_384,
+            payload_max: EMIT_PAYLOAD_MAX,
             list_topics_max: 786_432,
             poll_events_default: 50,
             poll_events_max: 256,
@@ -217,6 +219,11 @@ pub enum EmitRefusal {
     Topic(TopicRefusal),
     /// The payload failed the schema of a trigger that matches the topic.
     Rejected(Box<TriggerRejection>),
+    InvalidPluginTopic,
+    PluginEmitterForbidden,
+    InvalidPluginPayload,
+    SpaceLoading,
+    ChannelRateLimited,
     RateLimited,
 }
 
@@ -253,6 +260,41 @@ pub fn classify_topic(topic: &str) -> Result<(), TopicRefusal> {
 /// What an `emit_event` payload and topic must pass before anything is appended, in this order:
 /// the payload's size, then that it is JSON, then that it is an object, then the topic.
 pub fn check_emit(topic: &str, payload: &str, limits: &EventLimits) -> Result<(), EmitRefusal> {
+    check_emit_object(payload, limits)?;
+    classify_topic(topic).map_err(EmitRefusal::Topic)
+}
+
+/// The MCP precheck accepts structurally valid plugin names. It cannot authorize them.
+pub(crate) fn check_mcp_emit(
+    topic: &str,
+    payload: &str,
+    limits: &EventLimits,
+) -> Result<(), EmitRefusal> {
+    check_emit_object(payload, limits)?;
+    if !topic.starts_with("plugin/") {
+        return classify_topic(topic).map_err(EmitRefusal::Topic);
+    }
+    if is_plugin_topic(topic) {
+        Ok(())
+    } else {
+        Err(EmitRefusal::InvalidPluginTopic)
+    }
+}
+
+/// The spelling of an exact plugin topic, independent of any space's declarations.
+pub(super) fn is_plugin_topic(topic: &str) -> bool {
+    topic.len() <= TOPIC_MAX_BYTES
+        && topic
+            .strip_prefix("plugin/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(plugin, name)| {
+                valid_plugin_name(plugin)
+                    && (1..=TOPIC_NAME_MAX_BYTES).contains(&name.len())
+                    && name.chars().all(name_char)
+            })
+}
+
+fn check_emit_object(payload: &str, limits: &EventLimits) -> Result<(), EmitRefusal> {
     if payload.len() > limits.payload_max {
         return Err(EmitRefusal::TooLarge {
             bytes: payload.len(),
@@ -265,7 +307,37 @@ pub fn check_emit(topic: &str, payload: &str, limits: &EventLimits) -> Result<()
     if !payload.trim_start().starts_with('{') {
         return Err(EmitRefusal::NotAnObject);
     }
-    classify_topic(topic).map_err(EmitRefusal::Topic)
+    Ok(())
+}
+
+/// Only a payload checked against a daemon-selected declaration reaches the typed append.
+pub(crate) struct CheckedPluginEvent<'a> {
+    declaration: &'a EventDeclaration,
+    raw: &'a str,
+}
+
+pub(crate) struct EventAttribution {
+    pub source: EventSource,
+    pub provenance: Provenance,
+    pub cause: Option<EventCause>,
+}
+
+impl<'a> CheckedPluginEvent<'a> {
+    pub(crate) fn check(
+        declaration: &'a EventDeclaration,
+        raw: &'a str,
+        limits: &EventLimits,
+    ) -> Result<Self, EmitRefusal> {
+        let invalid = EmitRefusal::InvalidPluginPayload;
+        if raw.len() > limits.payload_max.min(EMIT_PAYLOAD_MAX) {
+            return Err(invalid);
+        }
+        let value = parse_strict(raw.as_bytes()).map_err(|_| EmitRefusal::InvalidPluginPayload)?;
+        if value.as_object().is_none() || declaration.schema.validate(&value.to_value()).is_err() {
+            return Err(invalid);
+        }
+        Ok(Self { declaration, raw })
+    }
 }
 
 /// A change of a terminal's agent status, for `agent.status`.
@@ -694,6 +766,7 @@ struct NewEvent {
     provenance: Provenance,
     cause: Option<EventCause>,
     payload: String,
+    schema_digest: Option<ContentHash>,
 }
 
 impl From<&BuiltIn> for NewEvent {
@@ -704,6 +777,7 @@ impl From<&BuiltIn> for NewEvent {
             provenance: event.provenance(),
             cause: None,
             payload: event.payload_text(),
+            schema_digest: None,
         }
     }
 }
@@ -918,6 +992,7 @@ impl EventBus {
                 provenance: event.provenance,
                 cause: None,
                 payload,
+                schema_digest: None,
             },
             at,
             |_| Ok(ids.take_id()),
@@ -950,6 +1025,41 @@ impl EventBus {
         ids: &mut dyn IdSource,
     ) -> Result<EventCursor, EmitRefusal> {
         check_emit(topic, payload, &self.limits)?;
+        self.append_external(space, at, ids, || NewEvent {
+            topic: topic.to_owned(),
+            source: EventSource::Agent { terminal },
+            provenance: Provenance::Agent,
+            cause: None,
+            payload: payload.to_owned(),
+            schema_digest: None,
+        })
+    }
+
+    pub(crate) fn emit_plugin(
+        &mut self,
+        space: &SpaceId,
+        event: CheckedPluginEvent<'_>,
+        attribution: EventAttribution,
+        at: AppendTime,
+        ids: &mut dyn IdSource,
+    ) -> Result<EventCursor, EmitRefusal> {
+        self.append_external(space, at, ids, || NewEvent {
+            topic: event.declaration.topic.clone(),
+            source: attribution.source,
+            provenance: attribution.provenance,
+            cause: attribution.cause,
+            payload: event.raw.to_owned(),
+            schema_digest: Some(event.declaration.schema_digest),
+        })
+    }
+
+    fn append_external(
+        &mut self,
+        space: &SpaceId,
+        at: AppendTime,
+        ids: &mut dyn IdSource,
+        event: impl FnOnce() -> NewEvent,
+    ) -> Result<EventCursor, EmitRefusal> {
         let has_token = match self.spaces.get(space) {
             Some(bus) => bus.bucket.available(at.now),
             None => self.limits.append_burst > 0,
@@ -958,18 +1068,7 @@ impl EventBus {
             return Err(EmitRefusal::RateLimited);
         }
         let append = self
-            .prepare_append(
-                space,
-                NewEvent {
-                    topic: topic.to_owned(),
-                    source: EventSource::Agent { terminal },
-                    provenance: Provenance::Agent,
-                    cause: None,
-                    payload: payload.to_owned(),
-                },
-                at,
-                |_| Ok(ids.take_id()),
-            )
+            .prepare_append(space, event(), at, |_| Ok(ids.take_id()))
             .map_err(|_| EmitRefusal::RateLimited)?;
         Ok(append.commit())
     }
@@ -1003,6 +1102,7 @@ impl EventBus {
                 provenance: Provenance::Automatic,
                 cause,
                 payload,
+                schema_digest: None,
             },
             at,
             |bus| {
@@ -1269,6 +1369,7 @@ impl EventBus {
                 provenance: event.provenance,
                 cause: event.cause,
                 payload: event.payload,
+                schema_digest: event.schema_digest,
             },
         })
     }
@@ -1449,6 +1550,7 @@ impl EventBus {
                 terminal: &terminal.0,
                 status: status.as_ref().map(agent_info),
             }),
+            schema_digest: None,
         };
         let Ok(append) = self.prepare_append(space, event, at, |_| {
             Err(RefreshAppendRefusal::EpochUnavailable)

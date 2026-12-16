@@ -8,15 +8,18 @@ use std::sync::Arc;
 use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
 
+use super::canonical::canonical_json;
 use super::event_delivery::{PATTERNS_MAX, PATTERN_MAX_BYTES};
 use super::event_triggers::check_on_event;
 use super::kinds::{Kind, KindRecord};
-use super::records::{ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry, RunDescriptor};
+use super::records::{
+    ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry, RunDescriptor, Schema, SchemaRoot,
+};
 use super::trust::{Problem, ProblemCode};
 use crate::model::{
-    ApprovedPlugin, ContentHash, LockEntry, ManifestError, ManifestErrorKind, PanelType, ParamKind,
-    ParamProperty, ParamSchema, PluginInstall, PluginLock, PluginManifest, PluginRef,
-    RefreshPolicy, Release, Scope, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX,
+    ApprovedPlugin, ContentHash, EventEmitter, LockEntry, ManifestError, ManifestErrorKind,
+    PanelType, ParamKind, ParamProperty, ParamSchema, PluginInstall, PluginLock, PluginManifest,
+    PluginRef, RefreshPolicy, Release, Scope, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX,
 };
 use crate::ports::LoadedPlugin;
 
@@ -177,6 +180,161 @@ pub enum LockInput<'a> {
     Loaded(&'a PluginLock),
     /// The file can't be used, for the reason given.
     Unusable(&'a str),
+}
+
+/// The verified install that owns a declaration. The time of approval is not its identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventInstall {
+    pub scope: Scope,
+    pub name: String,
+    pub release: Release,
+    pub hash: String,
+}
+
+/// A compiled declaration, shared by all spaces in which this install wins the namespace.
+#[derive(Debug)]
+pub struct EventDeclaration {
+    pub topic: String,
+    pub install: Arc<EventInstall>,
+    pub description: String,
+    pub emitters: BTreeSet<EventEmitter>,
+    pub schema: Schema,
+    pub schema_digest: ContentHash,
+}
+
+#[derive(Default)]
+pub(super) struct EventIndex(BTreeMap<String, BTreeMap<Scope, IndexedInstall>>);
+
+struct IndexedInstall {
+    identity: Arc<EventInstall>,
+    declarations: Vec<Arc<EventDeclaration>>,
+}
+
+impl IndexedInstall {
+    fn new(loaded: &LoadedPlugin) -> Self {
+        let install = &loaded.install;
+        let identity = Arc::new(EventInstall {
+            scope: install.scope.clone(),
+            name: install.name.clone(),
+            release: install.release,
+            hash: install.hash.clone(),
+        });
+        let declarations = loaded
+            .approved
+            .as_ref()
+            .ok()
+            .and_then(|plugin| {
+                plugin
+                    .manifest
+                    .events
+                    .iter()
+                    .map(|(topic, declaration)| {
+                        let schema = Schema::from_value_limited(
+                            declaration.schema.clone(),
+                            SchemaRoot::Object,
+                        )
+                        .ok()?;
+                        let schema_digest =
+                            ContentHash(Sha256::digest(canonical_json(schema.json())).into());
+                        Some(Arc::new(EventDeclaration {
+                            topic: topic.clone(),
+                            install: Arc::clone(&identity),
+                            description: declaration.description.clone(),
+                            emitters: declaration.emitters.clone(),
+                            schema,
+                            schema_digest,
+                        }))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_default();
+        Self {
+            identity,
+            declarations,
+        }
+    }
+}
+
+/// One space's last accepted topics, ordered by full topic name.
+#[derive(Debug, Default)]
+pub struct PluginEventTopics {
+    pub declarations: BTreeMap<String, Arc<EventDeclaration>>,
+    /// None for an empty catalogue. Content only: a replacement with the same public
+    /// declaration need not announce a change even though its emitting authority has changed.
+    pub digest: Option<ContentHash>,
+}
+
+impl EventIndex {
+    pub(super) fn new(plugins: &[LoadedPlugin]) -> Self {
+        let mut by_name = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for loaded in plugins {
+            by_name
+                .entry(loaded.install.name.clone())
+                .or_default()
+                .insert(loaded.install.scope.clone(), IndexedInstall::new(loaded));
+        }
+        Self(by_name)
+    }
+
+    pub(super) fn project(&self, project: Option<&str>, lock: LockInput<'_>) -> PluginEventTopics {
+        if matches!(lock, LockInput::Unusable(_)) {
+            return PluginEventTopics::default();
+        }
+        let project = project.map(|path| Scope::Project(path.to_owned()));
+        let mut declarations = BTreeMap::new();
+        for (name, scoped) in &self.0 {
+            let pin = match lock {
+                LockInput::Loaded(lock) => lock.entries.get(name),
+                _ => None,
+            };
+            let project_install = project.as_ref().and_then(|scope| scoped.get(scope));
+            let host_install = scoped.get(&Scope::Host);
+            let chosen = [project_install, host_install]
+                .into_iter()
+                .flatten()
+                .find(|install| {
+                    pin.is_none_or(|pin| pin.release.major == install.identity.release.major)
+                });
+            let Some(chosen) = chosen else { continue };
+            if pin.is_some_and(|pin| {
+                pin.release != chosen.identity.release || pin.hash != chosen.identity.hash
+            }) {
+                continue;
+            }
+            // Do not skip an unavailable install or one without declarations when choosing:
+            // either one still shadows the other scope.
+            declarations.extend(
+                chosen
+                    .declarations
+                    .iter()
+                    .map(|d| (d.topic.clone(), Arc::clone(d))),
+            );
+        }
+        let digest = (!declarations.is_empty()).then(|| {
+            let rows: Vec<_> = declarations
+                .values()
+                .map(|d| {
+                    (
+                        &d.topic,
+                        format!("{}@{}", d.install.name, d.install.release.major),
+                        &d.description,
+                        d.schema_digest.0,
+                        d.emitters
+                            .iter()
+                            .map(|emitter| emitter.as_str())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            // These rows contain only strings, bytes and sequences, all infallible JSON values.
+            let bytes = serde_json::to_vec(&rows).expect("serializable event declarations");
+            ContentHash(Sha256::digest(bytes).into())
+        });
+        PluginEventTopics {
+            declarations,
+            digest,
+        }
+    }
 }
 
 /// A reference that resolved to an installed plugin and one of its panel types.

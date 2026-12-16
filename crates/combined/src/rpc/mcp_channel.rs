@@ -21,10 +21,10 @@ use crate::core::{
     sample_lines_json, CallerMatch, ClientRender, ConnectionId, EmitRefusal, EventLimits,
     EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, PanelApiError, PanelCreate,
     PanelList, PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed,
-    ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
+    ResolvedCaller, SubscribeRefusal, Subscribed, TokenBucket, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
-use crate::model::{EventCursor, SpaceId};
+use crate::model::{EventCursor, Millis, SpaceId};
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
 };
@@ -38,6 +38,8 @@ pub(super) struct McpLink {
     /// For a channel opened for a verified terminal: the terminal, whose space the server loop
     /// moves the channel's with. `None` for a channel that keeps its space.
     follows: Option<TermId>,
+    /// Debited only by the server loop. A new binding is still the same channel.
+    pub(super) emit_bucket: TokenBucket,
 }
 
 /// What became of a request offered to the tool thread.
@@ -223,16 +225,18 @@ impl McpLink {
         self.queue.cancel(key);
     }
 
-    /// Moves a channel opened for a verified terminal to the space the terminal is listed in
-    /// now, as `space_of` gives it; a space that isn't an absolute folder holds no panels and is
-    /// not followed. A channel that keeps its space, and one whose terminal is no longer listed,
-    /// stay where they are.
-    pub(super) fn follow(&self, space_of: impl Fn(&TermId) -> Option<SpaceId>) {
-        if let Some(terminal) = &self.follows {
-            if let Some(now) = space_of(terminal).filter(|now| now.0.starts_with('/')) {
-                self.space.set(now);
-            }
-        }
+    /// The new space of a channel whose verified terminal moved to another absolute folder.
+    /// The loop prepares that space before moving the channel.
+    pub(super) fn next_space(
+        &self,
+        space_of: impl Fn(&TermId) -> Option<SpaceId>,
+    ) -> Option<SpaceId> {
+        space_of(self.follows.as_ref()?)
+            .filter(|now| now.0.starts_with('/') && *now != self.space())
+    }
+
+    pub(super) fn move_to(&self, space: SpaceId) {
+        self.space.set(space);
     }
 
     /// The space the channel answers for now.
@@ -266,6 +270,7 @@ pub(super) struct ChannelStart {
     pub options: McpOptions,
     /// The space event bounds the channel's limiter follows.
     pub events: EventLimits,
+    pub now: Millis,
     /// How many requests may wait for the thread.
     pub queue: usize,
     /// Test builds only: counts the `events/stream` requests the thread hands to the loop.
@@ -285,6 +290,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         wall,
         options,
         events,
+        now,
         queue,
         #[cfg(feature = "test-support")]
         event_stream_handoffs,
@@ -329,6 +335,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         closed,
         space: link_space,
         follows,
+        emit_bucket: TokenBucket::full(events.emit_per_sec, events.emit_burst, now),
     })
 }
 
@@ -453,11 +460,18 @@ impl PanelApi for SpacePanels {
         payload: &str,
         terminal: Option<&TermId>,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
-        self.handle
-            .emit(&self.space.get(), topic, payload, terminal.cloned())
+        self.handle.emit_from_mcp(
+            self.conn,
+            self.space.get(),
+            topic,
+            payload,
+            terminal.cloned(),
+        )
     }
 
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
+        #[cfg(feature = "test-support")]
+        self.handle.await_mcp_handoff();
         self.handle.list_topics(&self.space.get())
     }
 

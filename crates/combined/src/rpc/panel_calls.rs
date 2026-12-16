@@ -1,5 +1,8 @@
 //! The panel API's seam: calls queued to the server loop, answered from it.
 
+#[cfg(feature = "test-support")]
+use std::sync::{mpsc as thread, Arc, Mutex, PoisonError};
+
 use combine_protocol::{DroppedNotice, TermId};
 use tokio::sync::{mpsc, oneshot};
 
@@ -85,6 +88,7 @@ pub enum PanelCall {
     /// Appends an agent event to the space's bus. The outer error is the call failing, the inner
     /// one the bus refusing the event.
     Emit {
+        conn: Option<ConnectionId>,
         space: SpaceId,
         terminal: Option<TermId>,
         topic: String,
@@ -166,12 +170,26 @@ pub enum PanelCall {
         after: Option<EventCursor>,
         reply: oneshot::Sender<Result<EventRead, PanelApiError>>,
     },
+    #[cfg(feature = "test-support")]
+    HoldMcpHandoff {
+        hold: HeldMcpHandoff,
+        reply: oneshot::Sender<Result<(), PanelApiError>>,
+    },
+}
+
+#[cfg(feature = "test-support")]
+pub struct HeldMcpHandoff {
+    entered: thread::Sender<()>,
+    release: thread::Receiver<()>,
 }
 
 /// A way to call the panel API of a running server. The plain methods block until the server
 /// answers: call them from outside a runtime. The `_async` methods may be awaited inside one.
 #[derive(Clone)]
-pub struct PanelHandle(mpsc::Sender<PanelCall>);
+pub struct PanelHandle(
+    mpsc::Sender<PanelCall>,
+    #[cfg(feature = "test-support")] Arc<Mutex<Option<HeldMcpHandoff>>>,
+);
 
 fn stopped() -> PanelApiError {
     PanelApiError::Stopped
@@ -179,7 +197,11 @@ fn stopped() -> PanelApiError {
 
 impl PanelHandle {
     pub(super) fn new(calls: mpsc::Sender<PanelCall>) -> PanelHandle {
-        PanelHandle(calls)
+        PanelHandle(
+            calls,
+            #[cfg(feature = "test-support")]
+            Arc::default(),
+        )
     }
 
     fn call<T>(
@@ -317,12 +339,65 @@ impl PanelHandle {
         terminal: Option<TermId>,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         self.call(|reply| PanelCall::Emit {
+            conn: None,
             space: space.clone(),
             terminal,
             topic: topic.to_owned(),
             payload: payload.to_owned(),
             reply,
         })
+    }
+
+    pub(super) fn emit_from_mcp(
+        &self,
+        conn: ConnectionId,
+        space: SpaceId,
+        topic: &str,
+        payload: &str,
+        terminal: Option<TermId>,
+    ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
+        #[cfg(feature = "test-support")]
+        self.await_mcp_handoff();
+        self.call(|reply| PanelCall::Emit {
+            conn: Some(conn),
+            space,
+            terminal,
+            topic: topic.to_owned(),
+            payload: payload.to_owned(),
+            reply,
+        })
+    }
+
+    /// Holds the next MCP emit or topic listing after the thread has started the request,
+    /// but before sending the call to the loop. Dropping the release sender also unblocks it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_mcp_handoff(
+        &self,
+    ) -> Result<(thread::Receiver<()>, thread::Sender<()>), PanelApiError> {
+        let (entered, reached) = thread::channel();
+        let (release, wait) = thread::channel();
+        self.call(|reply| PanelCall::HoldMcpHandoff {
+            hold: HeldMcpHandoff {
+                entered,
+                release: wait,
+            },
+            reply,
+        })?;
+        Ok((reached, release))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn arm_mcp_handoff(&self, hold: HeldMcpHandoff) {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn await_mcp_handoff(&self) {
+        let hold = self.1.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(hold) = hold {
+            let _ = hold.entered.send(());
+            let _ = hold.release.recv();
+        }
     }
 
     /// The space's event topics.
@@ -571,6 +646,7 @@ impl PanelHandle {
         terminal: Option<TermId>,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         self.call_async(|reply| PanelCall::Emit {
+            conn: None,
             space: space.clone(),
             terminal,
             topic: topic.to_owned(),

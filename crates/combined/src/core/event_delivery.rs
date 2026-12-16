@@ -7,7 +7,9 @@ use combine_protocol::{SubscriptionDelivery, TermId};
 use serde::Deserialize;
 
 use super::effects::ConnectionId;
-use super::event_bus::{classify_topic, AppendTime, EventBus, CUT_MARK, TOPIC_MAX_BYTES};
+use super::event_bus::{
+    classify_topic, is_plugin_topic, AppendTime, EventBus, CUT_MARK, TOPIC_MAX_BYTES,
+};
 use super::event_topics::{ListenedTopic, Listeners, BUILT_IN_TOPICS};
 use super::panel_store::IdSource;
 use super::terminal_list::TerminalList;
@@ -238,12 +240,11 @@ fn is_prefix_pattern(pattern: &str) -> bool {
     pattern.ends_with(".*") || pattern.ends_with("/*")
 }
 
-/// Whether `pattern` is in the grammar. An exact pattern that an agent may emit as a topic
-/// (`classify_topic`) always is, so every emittable topic, `agent/build.` included, can be named
-/// exactly; prefix patterns follow the grammar alone.
+/// Whether `pattern` is in the grammar. Exact emittable names, including agent and plugin
+/// topics ending in a dot, always pass. A subscription doesn't declare a topic.
 fn pattern_grammar(pattern: &str) -> bool {
     let prefix = is_prefix_pattern(pattern);
-    if !prefix && classify_topic(pattern).is_ok() {
+    if !prefix && (classify_topic(pattern).is_ok() || is_plugin_topic(pattern)) {
         return true;
     }
     let body = if prefix {

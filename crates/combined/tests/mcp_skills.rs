@@ -813,8 +813,9 @@ fn skills_cover_their_workflows() {
             ],
         ),
     ];
-    let references = Regex::new("references/[A-Za-z0-9_.-]+").unwrap();
-    let entries = skills(&server);
+    let references =
+        Regex::new(r"(?:skill://combine/[a-z-]+/)?references/[A-Za-z0-9_.-]+").unwrap();
+    let listed: BTreeSet<String> = skills(&server).iter().flat_map(resource_uris).collect();
     for (name, mentions) in required {
         let text = skill_md(&server, name);
         let code = code_text(name, &text);
@@ -843,13 +844,13 @@ fn skills_cover_their_workflows() {
         if name == "loaders" || name == "space-events" {
             assert!(text.to_lowercase().contains("untrusted"), "{name}");
         }
-        let entry = entries
-            .iter()
-            .find(|entry| entry["frontmatter"]["name"] == name)
-            .unwrap();
-        let listed: BTreeSet<String> = resource_uris(entry).into_iter().collect();
         for found in references.find_iter(&text) {
-            let uri = format!("skill://combine/{name}/{}", found.as_str());
+            let link = found.as_str();
+            let uri = if link.starts_with("skill://") {
+                link.to_owned()
+            } else {
+                format!("skill://combine/{name}/{link}")
+            };
             assert!(listed.contains(&uri), "{name}: {uri}");
         }
     }
@@ -916,8 +917,13 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
                 "`refresh.on_event` to react to a topic from anywhere in the space",
                 "topic and payload in `ctx.event`; it doesn't inherit the client's selection inputs",
                 "The daemon publishes `issue.selected` or `pull_request.selected`",
-                "Agents publish only to `agent/<name>`",
-                "The View action `emit` is reserved",
+                "Agents publish with `emit_event` to `agent/<name>` or to plugin topics whose declarations allow agents",
+                "`plugin/<plugin>/<name>`",
+                "before the first lockfile read",
+                "shared by both topic classes even if the terminal moves",
+                "A request cancelled while queued does not run or use the budget",
+                "only its reply is suppressed",
+                "skill://combine/plugins/references/view-language.md",
             ],
         ),
         (

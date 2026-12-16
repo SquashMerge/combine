@@ -47,25 +47,26 @@ use crate::core::{
     panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer, render,
     resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn, ActionEffect,
     ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience, AutomaticClear,
-    BuiltIn, BuiltInNote, ClearReason, ClientRender, ConnectionId, CreateLanding, DeleteFailure,
-    DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal, EventBus, EventDelivery,
-    EventStreams, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
-    ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
-    PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
-    PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
-    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
-    ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
-    ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
-    SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefreshRefusal,
-    SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
-    StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
-    TerminalActions, TerminalList, TopicList, UserApproval, ValidatedScheduledCompletion,
-    WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
+    BuiltIn, BuiltInNote, CheckedPluginEvent, ClearReason, ClientRender, ConnectionId,
+    CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal,
+    EventAttribution, EventBus, EventDelivery, EventStreams, LayoutEffect, LayoutOp, Layouts,
+    ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError, NonNullSelectionValue,
+    PageRefusal, PageRunState, PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect,
+    PanelEvent, PanelList, PanelStore, PanelView, PendingAppends, PluginPanelStatus, ProjectOrder,
+    ProjectionInput, RecordType, RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded,
+    RenderStatuses, ResultOutcome, ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder,
+    RunOutcome, RunReport, RunTicket, ScheduledPreparation, ScheduledResult, Scheduler,
+    SchedulerEffect, SelectedEvent, SelectionOperation, SelectionOutcome, SelectionReadRefusal,
+    SelectionRefreshRefusal, SelectionRefusal, SelectionStore, SendTicket, SpaceListing,
+    SpawnEffect, SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest,
+    Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList, TopicRefusal,
+    UserApproval, ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE,
+    MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
 };
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
-    EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile,
-    SpaceId, TermEvent, TermInfo, TileId,
+    EventCursor, EventEmitter, EventSource, LayoutRevision, Lifetime, Millis, PanelBody, PanelId,
+    Provenance, SpaceFile, SpaceId, TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
@@ -2125,7 +2126,7 @@ impl Server {
                 "no terminal or space matches the caller",
             );
         };
-        let space = caller.space.0.clone();
+        let space = caller.space.clone();
         let started = mcp_channel::start(ChannelStart {
             conn,
             caller,
@@ -2139,6 +2140,7 @@ impl Server {
                 poll: self.options.mcp_poll,
             },
             events: self.options.events,
+            now: self.clock.now(),
             queue: self.options.watch_answer_limit,
             #[cfg(feature = "test-support")]
             event_stream_handoffs: Arc::clone(&self.options.event_stream_handoffs),
@@ -2156,7 +2158,14 @@ impl Server {
         state.mcp = Some(link);
         self.mcp_slots += 1;
         self.stats.mcp_started();
-        self.queue_mcp_out(conn, DaemonMessage::McpOpened(McpOpened { request, space }));
+        self.ensure_mcp_space(&space);
+        self.queue_mcp_out(
+            conn,
+            DaemonMessage::McpOpened(McpOpened {
+                request,
+                space: space.0,
+            }),
+        );
     }
 
     /// Hands an `mcp` frame to the connection's tool thread, except a `notifications/cancelled`,
@@ -2982,11 +2991,36 @@ impl Server {
 
     /// Moves each MCP channel opened for a verified terminal to the space its terminal is listed
     /// in now, so its next panel and event calls go there.
-    fn follow_mcp_terminals(&self) {
-        for state in self.conns.values() {
-            if let Some(link) = &state.mcp {
-                link.follow(|terminal| self.terminals.space_of_terminal(terminal));
+    fn follow_mcp_terminals(&mut self) {
+        let moves: Vec<_> = self
+            .conns
+            .iter()
+            .filter_map(|(&conn, state)| {
+                if state.closing {
+                    return None;
+                }
+                let space = state
+                    .mcp
+                    .as_ref()?
+                    .next_space(|term| self.terminals.space_of_terminal(term))?;
+                Some((conn, space))
+            })
+            .collect();
+        for (conn, space) in moves {
+            self.ensure_mcp_space(&space);
+            if let Some(link) = self.conns.get(&conn).and_then(|state| state.mcp.as_ref()) {
+                link.move_to(space);
             }
+        }
+    }
+
+    fn ensure_mcp_space(&mut self, space: &SpaceId) {
+        self.scheduler.add_space(space);
+        if space.0.starts_with('/')
+            && !self.ever_watched.contains(space)
+            && !self.unwatched.contains_key(space)
+        {
+            self.queue_watch(space.clone());
         }
     }
 
@@ -3668,6 +3702,72 @@ impl Server {
         }
     }
 
+    fn emit_event(
+        &mut self,
+        channel: Option<ConnectionId>,
+        space: &SpaceId,
+        topic: &str,
+        payload: &str,
+        terminal: Option<TermId>,
+    ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
+        // Don't consult request cancellation here. A started tool still executes;
+        // only a closed channel loses authority to append.
+        if channel.is_some_and(|conn| !self.channel_open(conn)) {
+            return Err(PanelApiError::Stopped);
+        }
+        let at = self.append_time();
+        let result = (|| {
+            let declaration = if channel.is_some() && topic.starts_with("plugin/") {
+                let declaration = self
+                    .scheduler
+                    .plugin_events(space)
+                    .and_then(|topics| topics.declarations.get(topic))
+                    .ok_or(EmitRefusal::Topic(TopicRefusal::Unknown))?;
+                if !declaration.emitters.contains(&EventEmitter::Agent) {
+                    return Err(EmitRefusal::PluginEmitterForbidden);
+                }
+                if self.scheduler.plugin_events_loading(space) {
+                    return Err(EmitRefusal::SpaceLoading);
+                }
+                Some(declaration)
+            } else {
+                check_emit(topic, payload, self.bus.limits())?;
+                None
+            };
+            if let Some(conn) = channel {
+                let link = self
+                    .conns
+                    .get_mut(&conn)
+                    .and_then(|state| state.mcp.as_mut())
+                    .expect("live channel checked this turn");
+                if !link.emit_bucket.take(at.now) {
+                    return Err(EmitRefusal::ChannelRateLimited);
+                }
+            }
+            if let Some(declaration) = declaration {
+                let event = CheckedPluginEvent::check(declaration, payload, self.bus.limits())?;
+                return self.bus.emit_plugin(
+                    space,
+                    event,
+                    EventAttribution {
+                        source: EventSource::Agent { terminal },
+                        provenance: Provenance::Agent,
+                        cause: None,
+                    },
+                    at,
+                    self.driver.core_mut(),
+                );
+            }
+            self.sync_scheduler_space(space);
+            self.scheduler
+                .check_payload(space, topic, payload)
+                .map_err(|rejection| EmitRefusal::Rejected(Box::new(rejection)))?;
+            self.bus
+                .emit(space, topic, payload, terminal, at, self.driver.core_mut())
+        })();
+        Ok(result)
+    }
+
     /// Runs one call of the panel API. A new space's listing and first reads are applied before
     /// a create runs, so the first create in a space doesn't find it loading: a create that has
     /// to wait for them is parked. The answer waits in `panel_answers` until the lane is idle.
@@ -3767,35 +3867,16 @@ impl Server {
                 PanelAnswer::Dropped(reply, Ok(notice))
             }
             PanelCall::Emit {
+                conn,
                 space,
                 terminal,
                 topic,
                 payload,
                 reply,
-            } => {
-                let at = self.append_time();
-                self.sync_scheduler_space(&space);
-                let refused = check_emit(&topic, &payload, self.bus.limits())
-                    .err()
-                    .or_else(|| {
-                        self.scheduler
-                            .check_payload(&space, &topic, &payload)
-                            .err()
-                            .map(|rejection| EmitRefusal::Rejected(Box::new(rejection)))
-                    });
-                let result = match refused {
-                    Some(refusal) => Err(refusal),
-                    None => self.bus.emit(
-                        &space,
-                        &topic,
-                        &payload,
-                        terminal,
-                        at,
-                        self.driver.core_mut(),
-                    ),
-                };
-                PanelAnswer::Emitted(reply, Ok(result))
-            }
+            } => PanelAnswer::Emitted(
+                reply,
+                self.emit_event(conn, &space, &topic, &payload, terminal),
+            ),
             PanelCall::ListTopics { space, reply } => {
                 self.sync_scheduler_space(&space);
                 PanelAnswer::Topics(reply, Ok(self.topic_list(&space)))
@@ -3895,6 +3976,12 @@ impl Server {
                 reply,
             } => {
                 drop(reply.send(Ok(self.bus.read(&space, after))));
+                return;
+            }
+            #[cfg(feature = "test-support")]
+            PanelCall::HoldMcpHandoff { hold, reply } => {
+                self.mcp_panels.arm_mcp_handoff(hold);
+                drop(reply.send(Ok(())));
                 return;
             }
         };
