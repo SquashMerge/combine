@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::canonical::canonical_json;
 use super::effects::ConnectionId;
 use super::kinds::{resolve_selection_kinds, Kind, KindRecord, SelectionKinds};
-use super::panel_store::{PanelApiError, PanelStore, SelectionIncarnation};
+use super::panel_store::{DetailMembership, PanelApiError, PanelStore, SelectionIncarnation};
 use super::records::{RecordType, RecordTypeRegistry, Schema, SchemaError, Violation};
 use super::scheduler::{Scheduler, SelectionContext, TurnToken};
 use super::trust::ManifestRead;
@@ -536,11 +536,17 @@ impl SelectionStore {
                 SplitNode::Split(split) => nodes.extend([split.a.as_ref(), split.b.as_ref()]),
                 SplitNode::Tile(tile) => {
                     for panel in &tile.panels {
-                        let Some((incarnation, revision)) =
-                            panels.placed_detail_member(space, panel.as_str())
-                        else {
-                            continue;
-                        };
+                        let (incarnation, revision) =
+                            match panels.detail_membership(space, panel.as_str()) {
+                                DetailMembership::Member(incarnation, revision) => {
+                                    (incarnation, revision)
+                                }
+                                DetailMembership::Pending => {
+                                    unknown = true;
+                                    continue;
+                                }
+                                DetailMembership::Excluded => continue,
+                            };
                         match state
                             .panels
                             .get(panel.as_str())

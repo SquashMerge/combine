@@ -454,6 +454,7 @@ impl ReopenRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FolderState {
     Reading,
+    Unreadable,
     Panel,
     Empty,
     Symlink,
@@ -462,6 +463,12 @@ enum FolderState {
     Shadowed {
         symlink: bool,
     },
+}
+
+pub(crate) enum DetailMembership {
+    Pending,
+    Excluded,
+    Member(SelectionIncarnation, u64),
 }
 
 /// What `scratch.json` of a folder said when it was last written or read.
@@ -1002,7 +1009,7 @@ impl SpaceState {
             .folders
             .iter()
             .filter(|(id, state)| match state {
-                FolderState::Panel | FolderState::Symlink => true,
+                FolderState::Panel | FolderState::Unreadable | FolderState::Symlink => true,
                 FolderState::Reading => reads,
                 FolderState::Empty => reads && self.reads_out.contains_key(id.as_str()),
                 FolderState::NotRead | FolderState::Shadowed { .. } => false,
@@ -1035,6 +1042,7 @@ impl SpaceState {
             self.folders.get(id),
             Some(
                 FolderState::Panel
+                    | FolderState::Unreadable
                     | FolderState::Symlink
                     | FolderState::Reading
                     | FolderState::NotRead
@@ -1729,7 +1737,9 @@ impl SpaceState {
         }
         match self.folders.get(id).copied() {
             Some(FolderState::Symlink | FolderState::Reading | FolderState::Shadowed { .. }) => {}
-            Some(FolderState::Panel) => self.emit_read(out, id, PANEL_FILE),
+            Some(FolderState::Panel | FolderState::Unreadable) => {
+                self.emit_read(out, id, PANEL_FILE)
+            }
             Some(FolderState::Empty) if self.count() < MAX_PANELS => {
                 self.emit_read(out, id, PANEL_FILE);
             }
@@ -2112,7 +2122,7 @@ impl SpaceState {
             None => {
                 self.skipped
                     .insert(id.to_owned(), PanelSkip::ReadFailed(detail).reason());
-                self.folders.insert(id.to_owned(), FolderState::Panel);
+                self.folders.insert(id.to_owned(), FolderState::Unreadable);
             }
         }
     }
@@ -2313,7 +2323,10 @@ impl SpaceState {
                 .filter(|(_, state)| {
                     matches!(
                         state,
-                        FolderState::Reading | FolderState::Panel | FolderState::Empty
+                        FolderState::Reading
+                            | FolderState::Unreadable
+                            | FolderState::Panel
+                            | FolderState::Empty
                     )
                 })
                 .map(|(id, _)| id.clone())
@@ -3050,12 +3063,46 @@ impl PanelStore {
         space: &SpaceId,
         id: &str,
     ) -> Option<(SelectionIncarnation, u64)> {
-        let rec = self.spaces.get(space)?.records.get(id)?;
-        if !rec.live() || rec.closed || rec.selection_omitted || rec.selection_reference().is_none()
-        {
-            return None;
+        match self.detail_membership(space, id) {
+            DetailMembership::Member(incarnation, revision) => Some((incarnation, revision)),
+            DetailMembership::Pending | DetailMembership::Excluded => None,
         }
-        Some((rec.selection_member?, rec.revision))
+    }
+
+    /// Whether an authoritative tab can be joined to the accepted selection inventory.
+    pub(crate) fn detail_membership(&self, space: &SpaceId, id: &str) -> DetailMembership {
+        use DetailMembership::{Excluded, Member, Pending};
+        let Some(state) = self.spaces.get(space) else {
+            return Pending;
+        };
+        if state.selection_symlinks.contains(id) {
+            return Excluded;
+        }
+        if let Some(rec) = state.records.get(id) {
+            return if !rec.live()
+                || rec.closed
+                || rec.selection_omitted
+                || rec.selection_reference().is_none()
+            {
+                Excluded
+            } else {
+                rec.selection_member
+                    .map_or(Pending, |member| Member(member, rec.revision))
+            };
+        }
+        match state.folders.get(id) {
+            Some(FolderState::Reading | FolderState::Unreadable) => Pending,
+            Some(FolderState::Empty)
+                if state
+                    .reads_out
+                    .get(id)
+                    .is_some_and(WorkspaceReads::has_eligible_json) =>
+            {
+                Pending
+            }
+            None if !state.listed || state.listing_failed.is_some() => Pending,
+            _ => Excluded,
+        }
     }
 
     /// How the create that made `id` at `revision` stands: its first write still to land, landed

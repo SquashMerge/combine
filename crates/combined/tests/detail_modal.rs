@@ -1,5 +1,10 @@
 #![cfg(feature = "test-support")]
 
+mod daemon_support;
+mod mcp_era;
+mod mcp_support;
+mod panel_support;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -408,6 +413,15 @@ impl Draw {
 
 #[test]
 fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
+    private_diff_page_lifetime(false);
+}
+
+#[test]
+fn changing_watched_space_supersedes_an_owed_private_page() {
+    private_diff_page_lifetime(true);
+}
+
+fn private_diff_page_lifetime(switch_space: bool) {
     let mut draw = Draw::open(
         "github",
         "github@2/pull-requests",
@@ -511,7 +525,9 @@ fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
             }], "page":{"next_cursor":cursor,"truncated":false}
         })
     };
-    held_result(&draw.engine, 1, diff("a.txt", Some("second")));
+    let mut partial = diff("a.txt", Some("old"));
+    partial["errors"] = json!([{"source":"github-pr-diff","code":"source_failed","message":"Some changes are not available"}]);
+    held_result(&draw.engine, 1, partial);
     let first = snapshot(&draw.owner, 4, |state| {
         state
             .views
@@ -521,6 +537,7 @@ fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
     let first = first.views[2].plugin.announcement.as_ref().unwrap();
     let result = first.result_id;
     let generation = first.target_generation;
+    assert_eq!((first.records, first.errors), (1, 1));
     for (i, call) in calls(30, result, generation).iter().enumerate() {
         stranger.send(call);
         refused(
@@ -551,7 +568,12 @@ fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
             result_id: result,
         }));
     receive(&draw.owner, ANSWER_WAIT, |message| match message {
-        DaemonMessage::PanelResult(result) if result.request == RequestId(10) => Some(()),
+        DaemonMessage::PanelResult(result) if result.request == RequestId(10) => {
+            let body: Value = serde_json::from_str(result.result.as_str()).unwrap();
+            assert_eq!(body["records"][0]["path"], "a.txt");
+            assert_eq!(body["errors"][0]["code"], "source_failed");
+            Some(())
+        }
         DaemonMessage::Error(error) if error.request == Some(RequestId(10)) => panic!("{error:?}"),
         _ => None,
     });
@@ -566,12 +588,43 @@ fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
     });
     assert!(draw.engine.wait_for_runs(3));
     held_result(&draw.engine, 2, diff("refreshed.txt", Some("second")));
-    snapshot(&draw.owner, 4, |state| {
+    let refreshed = snapshot(&draw.owner, 4, |state| {
         state.views[2]
             .plugin
             .announcement
             .as_ref()
             .is_some_and(|a| a.result_id != result)
+    });
+    let refreshed = refreshed.views[2].plugin.announcement.as_ref().unwrap();
+    draw.owner.send(&calls(65, result, generation)[0]);
+    refused(&draw.owner, 65, ErrorCode::ResultGone);
+    draw.owner
+        .send(&calls(65, refreshed.result_id, generation)[4]);
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(69) => {
+            assert_eq!(reply.outcome, PanelRefreshRequestedOutcome::Ignored);
+            Some(())
+        }
+        _ => None,
+    });
+    draw.owner.send(&ClientMessage::RequestPage(RequestPage {
+        request: RequestId(68),
+        space: space.clone(),
+        panel: handle.clone(),
+        cursor: "old".to_owned(),
+    }));
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PageRequested(reply) if reply.request == RequestId(68) => {
+            assert!(matches!(
+                reply.outcome,
+                PageRequestedOutcome::Refused {
+                    code: PageRefusalCode::NotOffered,
+                    ..
+                }
+            ));
+            Some(())
+        }
+        _ => None,
     });
     draw.owner.send(&calls(70, result, generation)[5]);
     assert!(draw.engine.wait_for_runs(4));
@@ -602,6 +655,44 @@ fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
     }));
     barrier(&mut draw.owner, 12);
     assert!(draw.engine.wait_for_runs(5));
+
+    if switch_space {
+        let other = draw.server.dir.path().join("other-space");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        draw.server.spawn_terminal_in(&other);
+        draw.server.wait_listed(&other);
+        draw.owner.send(&ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(82),
+            space: other.to_str().unwrap().to_owned(),
+        }));
+        let (mut layout, mut superseded) = (false, false);
+        receive(&draw.owner, PROGRESS, |message| {
+            match message {
+                DaemonMessage::Layout(reply) if reply.request == Some(RequestId(82)) => {
+                    layout = true
+                }
+                DaemonMessage::PageRequested(reply) if reply.request == RequestId(81) => {
+                    assert_eq!(reply.outcome, PageRequestedOutcome::Superseded);
+                    superseded = true;
+                }
+                DaemonMessage::DetailModalState(state) => {
+                    panic!("old scope sent a private notice: {state:?}")
+                }
+                _ => {}
+            }
+            (layout && superseded).then_some(())
+        });
+        held_result(&draw.engine, 4, diff("late.txt", None));
+        for (i, call) in calls(90, refreshed.result_id, refreshed.target_generation)
+            .iter()
+            .enumerate()
+        {
+            draw.owner.send(call);
+            refused(&draw.owner, 90 + i as u64, ErrorCode::InvalidRequest);
+        }
+        barrier(&mut stranger, 96);
+        return;
+    }
 
     draw.server.store.write_outside(
         &draw.server.space,
@@ -881,19 +972,32 @@ fn github_pr_private_views_run_all_three_shipped_loaders() {
         "additions":1, "deletions":0, "body":"Private details", "comments":[],
         "reviewDecision":"APPROVED", "statusCheckRollup":[], "assignees":[]
     });
+    let mut failing_pr = pr.clone();
+    failing_pr["number"] = json!(8);
+    failing_pr["url"] = json!("https://github.com/acme/other/pull/8");
+    let mut foreign_pr = pr.clone();
+    foreign_pr["number"] = json!(9);
+    foreign_pr["url"] = json!("https://github.example.test/acme/other/pull/9");
     write_executable(
         &program,
         &format!(
             r#"#!/bin/sh
 if [ "$1" = list ]; then
-    cat <<'PR'
-[{pr}]
+    if [ -f "${{0%/*}}/foreign-list" ]; then
+        cat <<'PR'
+[{foreign_pr}]
 PR
+    else
+        cat <<'PR'
+[{pr},{failing_pr}]
+PR
+    fi
     exit 0
 fi
 test "$2" = 7 && test "$3" = github.com/acme/other || exit 91
 case "$1" in
   view)
+    test ! -f "${{0%/*}}/fail-view" || exit 93
     cat <<'PR'
 {pr}
 PR
@@ -919,7 +1023,7 @@ esac
     );
     let mut config = json!({"version":1,"cli":[
         {"label":"github-prs","program":program,"args":["list","{limit}"],
-         "slots":{"limit":{"type":"integer","min":1,"max":200}},"output":"json","timeout_ms":1000}
+         "slots":{"limit":{"type":"integer","min":1,"max":200}},"output":"json","timeout_ms":1000,"ttl_ms":0}
     ]});
     for (label, action, output) in [
         ("github-pr-detail", "view", "json"),
@@ -930,7 +1034,7 @@ esac
             "label":label,"program":program,"args":[action,"{number}","{repo}"],
             "slots":{"number":{"type":"integer","min":1,"max":2147483647},
                 "repo":{"type":"string","pattern":"github\\.com/[a-z-]+/[a-z-]+"}},
-            "output":output,"timeout_ms":1000,
+            "output":output,"timeout_ms":1000,"ttl_ms":0,
         }));
     }
     let parsed = parse_host_settings(&config.to_string()).unwrap();
@@ -950,6 +1054,7 @@ esac
             &scratch,
             Arc::new(FixedSettings::loaded(&config.to_string())),
         )),
+        options: mcp_support::wire_options(),
         ..Default::default()
     });
     let space = &server.space.0;
@@ -978,20 +1083,24 @@ esac
         .announcement
         .unwrap();
     let selected = json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"});
-    client.send(&ClientMessage::SelectDetailRow(SelectDetailRow::new(
-        RequestId(4),
-        space.clone(),
-        "selected_pr".to_owned(),
-        SelectionJson::new(selected.to_string()).unwrap(),
-        "list".to_owned(),
-        first.result_id,
-        first.result_id,
-        0,
-        first.target_generation,
-    )));
+    let row = |id, index, reference: &Value, draw: &ResultAnnouncement| {
+        ClientMessage::SelectDetailRow(SelectDetailRow::new(
+            RequestId(id),
+            space.clone(),
+            "selected_pr".to_owned(),
+            SelectionJson::new(reference.to_string()).unwrap(),
+            "list".to_owned(),
+            draw.result_id,
+            draw.result_id,
+            index,
+            draw.target_generation,
+        ))
+    };
+    client.send(&row(4, 0, &selected, &first));
     assert_eq!(outcome(&client, 4), DetailOutcome::Opened);
     let opened = snapshot(&client, 4, |state| !state.views.is_empty());
     assert_eq!(opened.views.len(), 3);
+    let mut original = None;
     for (i, view) in opened.views.iter().enumerate() {
         let shown = manifest(&mut client, space, &view.panel, 5 + 3 * i as u64);
         let ready = |state: &DetailModalState| {
@@ -1013,6 +1122,7 @@ esac
         let body = pull_result(&mut client, space, &state.views[i], 7 + 3 * i as u64);
         match i {
             0 => {
+                original = Some(state.views[i].clone());
                 assert_eq!(body["records"][0]["pull_request"]["ref"], selected);
                 assert_eq!(body["records"][0]["body_markdown"], "Private details");
             }
@@ -1031,6 +1141,158 @@ esac
             _ => unreachable!(),
         }
     }
+    let public_events = server.wait_events(&server.space, |events| {
+        ["pull_request.refreshed", "pull_request.selected"]
+            .iter()
+            .all(|topic| events.iter().any(|event| event.topic == *topic))
+    });
+    let selected_events: Vec<_> = public_events
+        .iter()
+        .filter(|event| event.topic == "pull_request.selected")
+        .collect();
+    assert_eq!(selected_events.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&selected_events[0].payload).unwrap()["value"],
+        selected
+    );
+    assert!(public_events
+        .iter()
+        .any(|event| event.topic == "pull_request.refreshed"
+            && serde_json::from_str::<Value>(&event.payload).unwrap()["panel"] == "list"));
+    assert!(public_events
+        .iter()
+        .all(|event| !event.payload.contains(DETAIL_HANDLE_PREFIX)));
+
+    let mut mcp = mcp_support::McpWire::open(
+        &server,
+        mcp_support::cwd_caller(&server),
+        mcp_era::Era::Modern,
+    );
+    let listed = mcp.tool("list_panels", json!({}));
+    assert!(!listed.is_error, "{:?}", listed.body);
+    assert!(listed.body.to_string().contains("\"list\""));
+    assert!(!listed.body.to_string().contains(DETAIL_HANDLE_PREFIX));
+    assert!(!mcp.tool("panel_status", json!({"panel":"list"})).is_error);
+    for private in &opened.views {
+        assert!(
+            mcp.tool("panel_status", json!({"panel":private.panel}))
+                .is_error
+        );
+    }
+    let (mut observer, _) = WireClient::open(&server.socket);
+    watch(&mut observer, space, 17);
+    let public = source_panel(&observer, |panel| panel.announcement.is_some());
+    assert_eq!(public.reference, "github@2/pull-requests");
+
+    let original = original.unwrap();
+    let offered = original.plugin.announcement.as_ref().unwrap();
+    std::fs::write(scratch.path().join("fail-view"), []).unwrap();
+    client.send(&ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+        request: RequestId(20),
+        space: space.clone(),
+        panel: original.panel.clone(),
+        result_id: offered.result_id,
+        target_generation: offered.target_generation,
+        provenance: PanelRefreshProvenance::Gesture,
+    }));
+    let (mut admitted, mut failed) = (false, None);
+    let state = receive(&client, ANSWER_WAIT, |message| {
+        match message {
+            DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(20) => {
+                assert_eq!(reply.outcome, PanelRefreshRequestedOutcome::Admitted);
+                admitted = true;
+            }
+            DaemonMessage::DetailModalState(state)
+                if state.activation == RequestId(4)
+                    && state
+                        .views
+                        .first()
+                        .is_some_and(|view| view.state == PanelState::Failed) =>
+            {
+                failed = Some(state);
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(20)) => {
+                panic!("{error:?}")
+            }
+            _ => {}
+        }
+        admitted.then(|| failed.take()).flatten()
+    });
+    let stale = state.views[0].plugin.announcement.as_ref().unwrap();
+    assert_eq!(stale.result_id, offered.result_id);
+    assert_eq!(stale.mark, ResultMark::Failed);
+    assert!(!stale.fresh_publication);
+    assert_eq!(
+        pull_result(&mut client, space, &state.views[0], 21)["records"][0]["pull_request"]["ref"],
+        selected
+    );
+
+    let mut selected_failure = selected.clone();
+    selected_failure["id"] = json!("8");
+    watch(&mut client, space, 27);
+    let first = source_panel(&client, |panel| panel.announcement.is_some())
+        .announcement
+        .unwrap();
+    client.send(&row(22, 1, &selected_failure, &first));
+    assert_eq!(outcome(&client, 22), DetailOutcome::Opened);
+    let state = snapshot(&client, 22, |state| {
+        state
+            .views
+            .first()
+            .is_some_and(|view| view.state == PanelState::Failed)
+    });
+    assert!(state.views[0].plugin.announcement.is_none());
+
+    std::fs::write(scratch.path().join("foreign-list"), []).unwrap();
+    client.send(&ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+        request: RequestId(23),
+        space: space.clone(),
+        panel: "list".to_owned(),
+        result_id: first.result_id,
+        target_generation: first.target_generation,
+        provenance: PanelRefreshProvenance::Gesture,
+    }));
+    receive(&client, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(23) => {
+            assert_eq!(reply.outcome, PanelRefreshRequestedOutcome::Admitted);
+            Some(())
+        }
+        _ => None,
+    });
+    watch(&mut client, space, 24);
+    let foreign_draw = source_panel(&client, |panel| {
+        panel
+            .announcement
+            .as_ref()
+            .is_some_and(|result| result.result_id != first.result_id)
+    })
+    .announcement
+    .unwrap();
+    let mut selected_empty = selected;
+    selected_empty["id"] = json!("9");
+    selected_empty["site"] = json!("github.example.test");
+    client.send(&row(25, 0, &selected_empty, &foreign_draw));
+    assert_eq!(outcome(&client, 25), DetailOutcome::Opened);
+    let state = snapshot(&client, 25, |state| {
+        state
+            .views
+            .first()
+            .is_some_and(|view| view.plugin.announcement.is_some())
+    });
+    assert_eq!(state.views[0].state, PanelState::Validated);
+    assert_eq!(
+        pull_result(&mut client, space, &state.views[0], 26)["records"],
+        json!([])
+    );
+    let events = server.wait_events(&server.space, |events| {
+        events.iter().any(|event| {
+            event.topic == "pull_request.selected"
+                && serde_json::from_str::<Value>(&event.payload).unwrap()["value"] == selected_empty
+        })
+    });
+    assert!(events
+        .iter()
+        .all(|event| !event.payload.contains(DETAIL_HANDLE_PREFIX)));
 }
 
 #[test]
@@ -1226,7 +1488,7 @@ esac
     assert_eq!(shown.params[0].from, ParamSource::Setting);
     assert_eq!(shown.params[1].value, "acme.atlassian.net");
     assert_eq!(shown.params[1].from, ParamSource::Panel);
-    let observed = approve(&mut client, space, handle, shown.manifest_hash, 6);
+    let observed = approve(&mut client, space, handle, shown.manifest_hash.clone(), 6);
     let failed = |state: &DetailModalState| {
         state.views.first().is_some_and(|view| {
             view.state == PanelState::Failed && view.plugin.announcement.is_none()
@@ -1252,6 +1514,40 @@ esac
         body["records"][0]["issue"]["title"],
         data["fields"]["summary"]
     );
+
+    server.store.write_outside(
+        &server.space,
+        "panels/equivalent/panel.json",
+        json!({"version":1,"plugin":"jira@2/issue-detail","params":{"site":"acme.atlassian.net"}})
+            .to_string()
+            .into_bytes(),
+    );
+    receive(&client, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Panels(list) if list.panels.iter().any(|panel| panel.id == "equivalent") => {
+            Some(())
+        }
+        _ => None,
+    });
+    let layout = watch(&mut client, space, 9);
+    client.send(&ClientMessage::MutateLayout(MutateLayout {
+        request: RequestId(10),
+        space: space.clone(),
+        base_layout_revision: layout.layout_revision,
+        ops: vec![LayoutOp::AddPanel {
+            panel: "equivalent".to_owned(),
+            tile: Some("main".to_owned()),
+        }],
+    }));
+    receive(&client, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Layout(reply) if reply.request == Some(RequestId(10)) => Some(()),
+        DaemonMessage::Error(error) if error.request == Some(RequestId(10)) => panic!("{error:?}"),
+        _ => None,
+    });
+    let placed = manifest(&mut client, space, "equivalent", 11);
+    assert_eq!(placed.manifest_hash, shown.manifest_hash);
+    assert_eq!(placed.manifest, shown.manifest);
+    assert_eq!(placed.params, shown.params);
+    assert!(placed.approved);
 }
 
 #[test]

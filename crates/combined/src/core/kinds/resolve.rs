@@ -52,16 +52,7 @@ impl Resolved<'_> {
         let source_schema = canonical_json(setter.schema()?.json());
         let (fill, reads) = self.panel_kinds(space, plugins, lock, index);
         let fill = fill?;
-        if fill.view().is_none()
-            || fill
-                .selection()
-                .and_then(|selection| selection.sets())
-                .is_some()
-            || matches!(
-                fill.record(),
-                super::KindRecord::Registry(crate::core::records::RecordType::Log)
-            )
-        {
+        if !is_detail_fill(&fill) {
             return None;
         }
         let reads = reads.ok()?;
@@ -121,6 +112,18 @@ impl Resolved<'_> {
         };
         (Some(filled), reads)
     }
+}
+
+fn is_detail_fill(kind: &Kind) -> bool {
+    kind.view().is_some()
+        && kind
+            .selection()
+            .and_then(|selection| selection.sets())
+            .is_none()
+        && !matches!(
+            kind.record(),
+            super::KindRecord::Registry(crate::core::records::RecordType::Log)
+        )
 }
 
 fn explicit_reads(
@@ -254,6 +257,8 @@ pub(crate) struct SelectionKinds {
     fill: Option<SelectionBinding>,
     reads: Vec<SelectionBinding>,
     reads_default: bool,
+    default_pending: bool,
+    detail_sources: Vec<SelectionBinding>,
     detail_role: Option<bool>,
 }
 
@@ -261,6 +266,7 @@ pub(crate) struct SelectionKinds {
 struct SelectionBinding {
     reference: KindRef,
     kind: Option<Arc<Kind>>,
+    pending: bool,
 }
 
 impl SelectionKinds {
@@ -276,13 +282,44 @@ impl SelectionKinds {
         if self.detail_role == Some(true) && matches {
             return Some(true);
         }
-        if self.detail_role.is_some()
-            && self.reads.iter().all(|read| read.kind.is_some())
-            && (!self.reads_default || self.filled().is_some())
-        {
+        if self.detail_role.is_some() && !self.reads_pending() {
             return Some(false);
         }
         None
+    }
+
+    fn reads_pending(&self) -> bool {
+        self.default_pending
+            || self.reads.iter().any(|read| read.pending)
+            || (self.reads_default && self.fill.as_ref().is_some_and(|fill| fill.pending))
+    }
+
+    fn reads_detail_source(&self, source: &Kind, canonical_ref: &str) -> bool {
+        use crate::core::canonical::canonical_json;
+
+        let Some(setter) = source.selection() else {
+            return false;
+        };
+        let Some(key) = setter.sets() else {
+            return false;
+        };
+        if setter.value() != Some("/ref")
+            || setter
+                .schema()
+                .is_none_or(|schema| canonical_json(schema.json()) != canonical_ref)
+        {
+            return false;
+        }
+        self.default_read() == Some(key)
+            || self.explicit_reads().any(|read| {
+                read.selection().is_some_and(|contract| {
+                    contract.sets() == Some(key)
+                        && contract.value() == Some("/ref")
+                        && contract
+                            .schema()
+                            .is_some_and(|schema| canonical_json(schema.json()) == canonical_ref)
+                })
+            })
     }
 
     pub(crate) fn filled(&self) -> Option<&Arc<Kind>> {
@@ -348,11 +385,11 @@ pub(crate) fn resolve_selection_kinds(
     };
     let bind = |reference: &KindRef, previous: Option<SelectionBinding>| {
         let previous = previous.and_then(|binding| binding.kind);
-        let kind = if reference.plugin == "combine" {
+        let (kind, unavailable) = if reference.plugin == "combine" {
             if lock.is_some() {
-                index.built_in(reference.major, &reference.kind)
+                (index.built_in(reference.major, &reference.kind), false)
             } else {
-                previous
+                (previous, true)
             }
         } else {
             let install = if reference.plugin == plugin.manifest.name
@@ -363,29 +400,33 @@ pub(crate) fn resolve_selection_kinds(
                 candidate(&reference.plugin, reference.major)
             };
             match install.map(|candidate| &candidate.approved) {
-                None => None,
-                Some(Err(_)) => previous,
-                Some(Ok(plugin)) if plugin.manifest.kinds.contains(&reference.kind) => lock
-                    .and_then(|_| index.plugin_kind(&plugin.hash, &reference.kind))
-                    .or(previous),
-                Some(Ok(_)) => None,
+                None => (None, false),
+                Some(Err(_)) => (previous, true),
+                Some(Ok(plugin)) if plugin.manifest.kinds.contains(&reference.kind) => (
+                    lock.and_then(|_| index.plugin_kind(&plugin.hash, &reference.kind))
+                        .or(previous),
+                    true,
+                ),
+                Some(Ok(_)) => (None, false),
             }
         };
         SelectionBinding {
             reference: reference.clone(),
+            pending: unavailable && kind.is_none(),
             kind,
         }
     };
 
-    let had_default = held.default_read().is_some();
+    let had_default = held.reads_default;
     let previous = held.fill.take().filter(|slot| slot.reference == *fill);
     let same_fill = previous.is_some();
     held.fill = Some(bind(fill, previous));
     let on_event = matches!(panel.refresh, RefreshPolicy::OnEvent { .. });
     // Without usable lock evidence, keep a default only if its established fill survives.
-    held.reads_default = panel.reads.is_none()
-        && !on_event
-        && (lock.is_some() || (had_default && same_fill && held.filled().is_some()));
+    let wants_default = panel.reads.is_none() && !on_event;
+    held.reads_default =
+        wants_default && (lock.is_some() || (had_default && same_fill && held.filled().is_some()));
+    held.default_pending = wants_default && !held.reads_default;
     let mut previous = mem::take(&mut held.reads);
     if let Some(reads) = panel.reads.as_ref().filter(|_| !on_event) {
         held.reads = reads
@@ -400,12 +441,13 @@ pub(crate) fn resolve_selection_kinds(
             })
             .collect();
     }
-    let declared_sources = || {
+    let declared_sources = {
         plugin
             .manifest
             .detail_panels
             .iter()
             .filter(|(_, targets)| targets.contains(&reference.panel_type))
+            .filter_map(|(source, _)| plugin.manifest.panels[source].kind.as_ref())
     };
     let built_in = fill.plugin == "combine"
         && fill.major == 1
@@ -413,68 +455,60 @@ pub(crate) fn resolve_selection_kinds(
             fill.kind.as_str(),
             "issue-detail" | "pr-detail" | "checks" | "diff"
         );
-    held.detail_role = if on_event || (!built_in && declared_sources().next().is_none()) {
+    let mut previous = mem::take(&mut held.detail_sources);
+    if !on_event && !built_in {
+        held.detail_sources = declared_sources
+            .map(|reference| {
+                let old = previous
+                    .iter()
+                    .position(|slot| slot.reference == *reference)
+                    .map(|at| previous.remove(at));
+                bind(reference, old)
+            })
+            .collect();
+    }
+    held.detail_role = if on_event || (!built_in && held.detail_sources.is_empty()) {
         Some(false)
-    } else if let Some((filled, lock, resolved)) =
-        held.filled().zip(lock).and_then(|(filled, lock)| {
-            let resolved = super::super::plugins::resolve(reference, space, plugins, lock).ok()?;
-            Some((filled, lock, resolved))
-        })
-    {
-        let eligible = filled.view().is_some()
-            && filled
-                .selection()
-                .and_then(|selection| selection.sets())
-                .is_none()
-            && !matches!(
-                filled.record(),
-                super::KindRecord::Registry(crate::core::records::RecordType::Log)
-            );
-        if !eligible || built_in {
-            Some(eligible)
+    } else if let Some(fill) = held.filled() {
+        if !is_detail_fill(fill) || built_in {
+            Some(is_detail_fill(fill))
         } else {
-            let mut unknown = false;
-            let declared = declared_sources().any(|(source, _)| {
-                let Some(source) = plugin.manifest.panels[source]
-                    .kind
-                    .as_ref()
-                    .and_then(|kind| {
-                        find_kind(kind, (plugin, &owner.install), space, plugins, lock, index).ok()
-                    })
-                else {
-                    unknown = true;
-                    return false;
-                };
-                let canonical_ref = crate::core::records::RecordTypeRegistry::shipped()
-                    .ok()
-                    .and_then(|registry| {
-                        registry
-                            .schema(crate::core::records::RecordType::Issue)
-                            .json()
-                            .pointer("/properties/ref")
-                    });
-                let canonical_setter = source
-                    .selection()
-                    .and_then(|setter| setter.schema())
-                    .zip(canonical_ref)
-                    .is_some_and(|(schema, reference)| {
-                        crate::core::canonical::canonical_json(schema.json())
-                            == crate::core::canonical::canonical_json(reference)
-                    });
-                canonical_setter
-                    && resolved
-                        .detail_reads(&source, space, plugins, lock, index)
-                        .is_some()
-            });
-            if unknown && !declared {
+            use crate::core::{
+                canonical::canonical_json,
+                records::{RecordType, RecordTypeRegistry},
+            };
+
+            let canonical_ref = RecordTypeRegistry::shipped()
+                .ok()
+                .and_then(|registry| {
+                    registry
+                        .schema(RecordType::Issue)
+                        .json()
+                        .pointer("/properties/ref")
+                })
+                .map(canonical_json);
+            if held
+                .detail_sources
+                .iter()
+                .filter_map(|source| source.kind.as_deref())
+                .any(|source| {
+                    canonical_ref
+                        .as_deref()
+                        .is_some_and(|schema| held.reads_detail_source(source, schema))
+                })
+            {
+                Some(true)
+            } else if held.reads_pending()
+                || held.detail_sources.iter().any(|source| source.pending)
+            {
                 None
             } else {
-                Some(declared)
+                Some(false)
             }
         }
-    } else if same_fill {
-        held.detail_role
-    } else {
+    } else if held.fill.as_ref().is_some_and(|fill| fill.pending) {
         None
+    } else {
+        Some(false)
     };
 }

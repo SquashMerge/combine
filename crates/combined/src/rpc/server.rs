@@ -3277,7 +3277,7 @@ impl Server {
                 return None;
             }
             let active = state.detail.active.as_ref()?;
-            let grants = active
+            let grants: Vec<_> = active
                 .sent
                 .views
                 .iter()
@@ -3313,7 +3313,7 @@ impl Server {
                     })
                 })
                 .collect();
-            Some((active.row.request, grants))
+            (!grants.is_empty()).then_some((active.row.request, grants))
         });
         self.queue_panel_out(
             conn,
@@ -4137,6 +4137,16 @@ impl Server {
                     .apply_space_file(&space, file, read, now, wall);
             }
             LayoutOutcome::SettingSaved { job, outcome } => {
+                if let Ok(saved) = &outcome {
+                    if saved.approved.is_ok() {
+                        // This path installs a fresh host trust snapshot as well as the setting.
+                        for state in self.conns.values() {
+                            state.detail.revoke_approvals();
+                        }
+                    } else {
+                        self.revoke_detail_approvals(&job.space);
+                    }
+                }
                 self.setting_saved_outcome(job, outcome)
             }
         }
@@ -6836,18 +6846,33 @@ mod tests {
                     "selection":{"sets":"selected_issue","value":"/text","schema":{"type":"string"}}
                 })
                 .to_string();
-                trust.install(Scope::Host, &[
-                    ("plugin.json", r#"{"version":1,"name":"focus","release":"1.0.0","kinds":["issue","wrong","detail"],
+                let popup_kind = if page_cache_entries.is_some() {
+                    "combine@1/diff"
+                } else {
+                    "combine@1/issue-detail"
+                };
+                let manifest = r#"{"version":1,"name":"focus","release":"1.0.0","kinds":["issue","wrong","detail"],
                       "detail_panels":[{"source":"issues","targets":["popup"]}],"panels":{
                         "issues":{"title":"Issues","kind":"focus@1/issue","loader":"l.js"},
-                        "popup":{"title":"Issue popup","kind":"combine@1/issue-detail","reads":["focus@1/issue"],"loader":"l.js"},
+                        "popup":{"title":"Issue popup","kind":"POPUP_KIND","reads":["focus@1/issue"],"loader":"l.js",
+                          "params":{"type":"object","additionalProperties":false,"properties":{"mode":{"type":"string","default":"before","x-combine-setting":"focus.mode"}}}},
+                        "checks":{"title":"Checks","kind":"combine@1/checks","loader":"l.js"},
                         "detail":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/issue"],"loader":"l.js","refresh":{"interval_secs":60}},
                         "wrong":{"title":"Wrong","kind":"focus@1/wrong","loader":"l.js"},
-                        "log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#),
-                    ("l.js", "export default function load() { return []; }"),
-                    ("kinds/issue.json", &setter), ("kinds/wrong.json", &wrong),
-                    ("kinds/detail.json", r#"{"version":1,"title":"Detail","record":"combine/log@1","view":{}}"#),
-                ]);
+                        "log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#.replace("POPUP_KIND", popup_kind);
+                trust.install(
+                    Scope::Host,
+                    &[
+                        ("plugin.json", &manifest),
+                        ("l.js", "export default function load() { return []; }"),
+                        ("kinds/issue.json", &setter),
+                        ("kinds/wrong.json", &wrong),
+                        (
+                            "kinds/detail.json",
+                            r#"{"version":1,"title":"Detail","record":"combine/log@1","view":{}}"#,
+                        ),
+                    ],
+                );
                 for (panel, plugin) in [
                     ("issues", "issues"),
                     ("detail", "detail"),
@@ -7501,11 +7526,231 @@ mod tests {
             );
         }
 
+        fn read_plugin(rig: &mut Rig, id: &str, plugin: &str) {
+            use sha2::Digest;
+            let bytes = json!({"version":1,"plugin":plugin})
+                .to_string()
+                .into_bytes();
+            rig.store.write_outside(
+                &rig.space,
+                &format!("panels/{id}/panel.json"),
+                bytes.clone(),
+            );
+            rig.read(
+                id,
+                PanelRead::Found {
+                    hash: crate::model::ContentHash(sha2::Sha256::digest(&bytes).into()),
+                    bytes,
+                },
+            );
+            rig.server.consume_panel_events();
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+        }
+
+        #[tokio::test]
+        async fn detail_writer_placed_membership_distinguishes_pending_retained_and_excluded() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let witness = rig.connect();
+            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+            let setter = json!({
+                "version":1, "title":"Issues", "record":"combine/issue@1", "view":{},
+                "selection":{"sets":"selected_issue","value":"/ref","schema":
+                    RecordTypeRegistry::shipped().unwrap().schema(RecordType::Issue).json()["properties"]["ref"]}
+            }).to_string();
+            let contract = rig.trust.install(
+                Scope::Host,
+                &[
+                    (
+                        "plugin.json",
+                        r#"{"version":1,"name":"contract","release":"1.0.0","kinds":["issue"]}"#,
+                    ),
+                    ("kinds/issue.json", &setter),
+                ],
+            );
+            rig.trust.install(Scope::Host, &[
+                ("plugin.json", r#"{"version":1,"name":"inspect","release":"1.0.0","kinds":["detail"],
+                    "detail_panels":[{"source":"list","targets":["detail"]}],"panels":{
+                    "list":{"title":"Issues","kind":"combine@1/issue-list","loader":"load.js"},
+                    "detail":{"title":"Inspector","kind":"inspect@1/detail","reads":["contract@1/issue"],"loader":"load.js"}}}"#),
+                ("kinds/detail.json", r#"{"version":1,"title":"Detail","record":"combine/issue_detail@1","view":{}}"#),
+                ("load.js", "export default () => [];"),
+            ]);
+            rig.server.reread_host_trust();
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            let id = PanelId::new("inspector").unwrap();
+            rig.server
+                .layouts
+                .place(&rig.space, id.clone(), None, rig.server.clock.now());
+            rig.store
+                .write_outside(&rig.space, "panels/inspector/panel.json", b"{}".to_vec());
+            let listing = rig.store.list_dir(&rig.space, PANELS_DIR, 100).await;
+            rig.server.apply_lane_outcome(LaneOutcome::Listed {
+                space: rig.space.clone(),
+                listing,
+            });
+            rig.server.release_selection_changes();
+            writer_row(&mut rig, owner, 3, source, 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(
+                writer_receipt(&writer.batch(), 3).0,
+                DetailOutcome::NotReady
+            );
+            rig.read("inspector", PanelRead::Failed("offline".to_owned()));
+            rig.server.release_selection_changes();
+            writer_row(&mut rig, owner, 4, source, 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(
+                writer_receipt(&writer.batch(), 4).0,
+                DetailOutcome::NotReady
+            );
+
+            rig.read("inspector", PanelRead::Missing);
+            rig.server.release_selection_changes();
+            hold_writer(&mut rig, owner, 40);
+            writer_row(&mut rig, owner, 5, source, 0);
+            assert!(rig.server.conns[&owner].detail.proposal.is_some());
+            read_plugin(&mut rig, "inspector", "inspect@1/detail");
+            let accepted = rig
+                .server
+                .panels
+                .placed_detail_member(&rig.space, "inspector")
+                .unwrap()
+                .0;
+            rig.server.layouts.place(
+                &rig.space,
+                PanelId::new("unread").unwrap(),
+                None,
+                rig.server.clock.now(),
+            );
+            rig.store
+                .write_outside(&rig.space, "panels/unread/panel.json", b"{}".to_vec());
+            let listing = rig.store.list_dir(&rig.space, PANELS_DIR, 100).await;
+            rig.server.apply_lane_outcome(LaneOutcome::Listed {
+                space: rig.space.clone(),
+                listing,
+            });
+            rig.server.release_selection_changes();
+            writer_barrier(&mut rig, witness, &mut witness_writer, 50);
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            assert_eq!(writer_receipt(&batch, 5).0, DetailOutcome::Pinned);
+            assert!(batch
+                .iter()
+                .all(|message| !matches!(message, DaemonMessage::DetailModalState(_))));
+            rig.read("unread", PanelRead::Missing);
+            rig.server.release_selection_changes();
+
+            rig.trust
+                .break_plugin(&contract, "the explicit read is temporarily unavailable");
+            rig.server.reread_host_trust();
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            rig.read("inspector", PanelRead::Failed("offline".to_owned()));
+            rig.server.release_selection_changes();
+            writer_row(&mut rig, owner, 6, source, 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(writer_receipt(&writer.batch(), 6).0, DetailOutcome::Pinned);
+
+            rig.server.begin_selection_changes();
+            rig.server
+                .panels
+                .close(&rig.space, "inspector", rig.server.clock.now())
+                .unwrap();
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            assert!(rig.server.layouts.is_placed(&rig.space, &id));
+            writer_row(&mut rig, owner, 7, source, 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(writer_receipt(&writer.batch(), 7).0, DetailOutcome::Opened);
+
+            rig.read("inspector", PanelRead::Missing);
+            rig.server.release_selection_changes();
+            read_plugin(&mut rig, "inspector", "inspect@1/detail");
+            let replacement = rig
+                .server
+                .panels
+                .placed_detail_member(&rig.space, "inspector")
+                .unwrap()
+                .0;
+            assert_ne!(replacement, accepted);
+            writer_row(&mut rig, owner, 8, source, 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(
+                writer_receipt(&writer.batch(), 8).0,
+                DetailOutcome::NotReady
+            );
+
+            read_plugin(&mut rig, "inspector", "focus@1/log");
+            writer_row(&mut rig, owner, 9, source, 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(writer_receipt(&writer.batch(), 9).0, DetailOutcome::Opened);
+        }
+
+        #[tokio::test]
+        async fn detail_writer_kind_without_a_private_grant_uses_public_flush_authority() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            published_private_view(&mut rig, owner, &mut writer, source);
+            let witness = rig.connect();
+            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+            let hash = crate::core::KindIndex::new()
+                .built_in(1, "checks")
+                .unwrap()
+                .kind_hash()
+                .to_owned();
+            assert!(rig
+                .server
+                .scheduler
+                .client_kind_definition(&rig.space, owner, &hash)
+                .is_none());
+            hold_writer(&mut rig, owner, 4);
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::GetKind(GetKind {
+                    request: RequestId(5),
+                    hash: hash.clone(),
+                }),
+            ));
+            read_plugin(&mut rig, "ordinary", "focus@1/checks");
+            assert!(rig
+                .server
+                .scheduler
+                .client_kind_definition(&rig.space, owner, &hash)
+                .is_some());
+            writer_barrier(&mut rig, witness, &mut witness_writer, 50);
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            assert!(
+                batch.iter().any(|message| matches!(message,
+                DaemonMessage::Kind(reply) if reply.request == RequestId(5) && reply.hash == hash)),
+                "{batch:?}"
+            );
+        }
+
         fn published_private_view(
             rig: &mut Rig,
             conn: ConnectionId,
             writer: &mut HeldWriter,
             source: u64,
+        ) -> combine_protocol::DetailModalView {
+            publish_private_draw(
+                rig,
+                conn,
+                writer,
+                source,
+                json!({"type":"combine/issue_detail@1","records":[]}),
+            )
+        }
+
+        fn publish_private_draw(
+            rig: &mut Rig,
+            conn: ConnectionId,
+            writer: &mut HeldWriter,
+            source: u64,
+            result: Value,
         ) -> combine_protocol::DetailModalView {
             writer_row(rig, conn, 3, source, 0);
             approve_proposed_view(rig, conn);
@@ -7517,11 +7762,7 @@ mod tests {
                 .into_iter()
                 .find(|order| order.panel.starts_with(DETAIL_HANDLE_PREFIX))
                 .expect("a committed, approved View runs");
-            writer_finish(
-                rig,
-                &order,
-                json!({"type":"combine/issue_detail@1","records":[]}),
-            );
+            writer_finish(rig, &order, result);
             rig.server.flush(rig.server.clock.now());
             writer.batch();
             let view = rig.server.conns[&conn]
@@ -7534,6 +7775,142 @@ mod tests {
                 .clone();
             assert!(view.plugin.announcement.is_some());
             view
+        }
+
+        #[tokio::test]
+        async fn detail_writer_disconnect_reclaims_a_committed_owner_with_a_pending_page() {
+            let (mut rig, owner, mut writer, source) = detail_writer_source(Some(2)).await;
+            let diff = |path, cursor| {
+                json!({
+                    "type":"combine/diff@1","records":[{
+                        "path":path,"status":"Added","binary":false,"additions":1,"deletions":0,
+                        "patch":"@@ -0,0 +1 @@\n+text\n","truncated":false
+                    }], "page":{"next_cursor":cursor,"truncated":false}
+                })
+            };
+            let first = publish_private_draw(
+                &mut rig,
+                owner,
+                &mut writer,
+                source,
+                diff("base", Some("next")),
+            );
+            let handle = &first.panel;
+            let space = rig.space.0.clone();
+            let page = |id, cursor: &str| {
+                ClientMessage::RequestPage(RequestPage {
+                    request: RequestId(id),
+                    space: space.clone(),
+                    panel: handle.clone(),
+                    cursor: cursor.to_owned(),
+                })
+            };
+            rig.server
+                .handle_event(ConnEvent::Message(owner, page(4, "next")));
+            rig.server.scheduler.tick(rig.server.clock.now());
+            let order = rig
+                .orders()
+                .into_iter()
+                .find(|order| order.panel == *handle)
+                .unwrap();
+            writer_finish(&mut rig, &order, diff("second", Some("last")));
+            rig.server.flush(rig.server.clock.now());
+            let later = writer
+                .batch()
+                .into_iter()
+                .find_map(|message| match message {
+                    DaemonMessage::PageRequested(reply) if reply.request == RequestId(4) => {
+                        match reply.outcome {
+                            PageRequestedOutcome::Published { result_id } => Some(result_id),
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                rig.server.scheduler.page_cache_ids(&rig.space, handle),
+                [later]
+            );
+            rig.server
+                .handle_event(ConnEvent::Message(owner, page(5, "last")));
+            rig.server.scheduler.tick(rig.server.clock.now());
+            let pending = rig
+                .orders()
+                .into_iter()
+                .find(|order| order.panel == *handle)
+                .unwrap();
+            let state = &rig.server.conns[&owner];
+            assert_eq!(state.detail.charged(), 1);
+            assert_eq!(state.page_asks.len(), 1);
+
+            let witness = rig.connect();
+            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+            rig.watch(witness, 1);
+            rig.server.queue_layouts();
+            rig.server.flush(rig.server.clock.now());
+            witness_writer.batch();
+            rig.server.handle_event(ConnEvent::Closed(owner));
+            writer_barrier(&mut rig, witness, &mut witness_writer, 50);
+            assert!(!rig.server.conns.contains_key(&owner));
+            assert!(rig
+                .server
+                .scheduler
+                .detail_views(&rig.space, owner, std::slice::from_ref(handle))
+                .is_empty());
+            assert!(rig
+                .server
+                .scheduler
+                .page_cache_ids(&rig.space, handle)
+                .is_empty());
+            assert!(rig
+                .server
+                .scheduler
+                .drain_effects()
+                .into_iter()
+                .any(|effect| matches!(
+                    effect, SchedulerEffect::Cancel(ticket) if ticket == pending.ticket
+                )));
+
+            writer_finish(&mut rig, &pending, diff("late", None::<&str>));
+            assert!(!rig.server.scheduler.has_run_ticket(pending.ticket));
+            assert!(rig
+                .server
+                .scheduler
+                .page_cache_ids(&rig.space, handle)
+                .is_empty());
+            let replacement = rig.connect();
+            let mut replacement_writer = HeldWriter::attach(&mut rig, replacement);
+            rig.watch(replacement, 1);
+            rig.server.queue_layouts();
+            for conn in [witness, replacement] {
+                rig.server.handle_event(ConnEvent::Message(
+                    conn,
+                    ClientMessage::GetPanelResult(GetPanelResult {
+                        request: RequestId(51),
+                        space: space.clone(),
+                        panel: handle.clone(),
+                        result_id: later,
+                    }),
+                ));
+            }
+            rig.server.flush(rig.server.clock.now());
+            for batch in [witness_writer.batch(), replacement_writer.batch()] {
+                assert_writer_error(&batch, 51, ErrorCode::UnknownPanel);
+                assert!(batch.iter().all(|message| !matches!(
+                    message,
+                    DaemonMessage::DetailModalState(_)
+                        | DaemonMessage::PanelResult(_)
+                        | DaemonMessage::PageRequested(_)
+                )));
+            }
+            writer_row(&mut rig, replacement, 52, source, 0);
+            rig.server.flush(rig.server.clock.now());
+            let batch = replacement_writer.batch();
+            assert_eq!(writer_receipt(&batch, 52).0, DetailOutcome::Opened);
+            let state = &rig.server.conns[&replacement].detail;
+            assert_eq!(state.charged(), 1);
+            assert_ne!(&state.active.as_ref().unwrap().handles[0], handle);
         }
 
         #[tokio::test]
@@ -7724,6 +8101,12 @@ mod tests {
             assert_ne!(current.panel, old.panel);
             assert_eq!(current.plugin.kind.as_ref().unwrap().hash, hash);
 
+            read_plugin(&mut rig, "ordinary", "focus@1/popup");
+            assert!(rig
+                .server
+                .scheduler
+                .client_kind_definition(&rig.space, owner, &hash)
+                .is_some());
             rig.server.queue_panel_out(owner, queued_grant);
             rig.server
                 .handle_event(ConnEvent::Message(owner, ClientMessage::GetKind(kind(10))));
@@ -8161,6 +8544,135 @@ mod tests {
                     assert!(rig.orders().iter().all(|order| !order.panel.starts_with(DETAIL_HANDLE_PREFIX)));
                 }
             });
+        }
+
+        #[test]
+        fn detail_writer_setting_save_fences_approval_claim() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+                .block_on(async {
+                    for after_entry in [false, true] {
+                        let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                        let space = rig.space.0.clone();
+                        writer_row(&mut rig, owner, 4, result, 0);
+                        rig.server.flush(rig.server.clock.now());
+                        assert_eq!(writer_receipt(&writer.batch(), 4).0, DetailOutcome::Opened);
+                        let view = &rig.server.conns[&owner]
+                            .detail
+                            .active
+                            .as_ref()
+                            .unwrap()
+                            .sent
+                            .views[0];
+                        let panel = view.panel.clone();
+                        let hash = view.plugin.manifest_hash.clone().unwrap();
+
+                        rig.server.handle_event(ConnEvent::Message(
+                            owner,
+                            ClientMessage::SaveSetting(combine_protocol::SaveSetting {
+                                request: RequestId(5),
+                                space: space.clone(),
+                                key: "focus.mode".to_owned(),
+                                value: combine_protocol::ScalarValue::String("after".to_owned()),
+                                expected: None,
+                            }),
+                        ));
+                        let saved = tokio::time::timeout(
+                            crate::testing::ANSWER_WAIT,
+                            rig.server.layout_running.take().unwrap(),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        assert!(matches!(
+                            saved,
+                            LayoutOutcome::SettingSaved { outcome: Ok(_), .. }
+                        ));
+
+                        let (entered, wait) = oneshot::channel();
+                        let mut wait = Some(wait);
+                        let (release, held) = std::sync::mpsc::channel();
+                        let blocker = if after_entry {
+                            rig.server.host_trust = Arc::new(GatedApprovalTrust {
+                                trust: Arc::clone(&rig.trust),
+                                gate: Mutex::new(Some((entered, held))),
+                            });
+                            None
+                        } else {
+                            Some(tokio::task::spawn_blocking(move || {
+                                let _ = entered.send(());
+                                held.recv_timeout(Duration::from_secs(2))
+                                    .expect("release the worker");
+                            }))
+                        };
+                        if blocker.is_some() {
+                            tokio::time::timeout(Duration::from_secs(1), wait.take().unwrap())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                        }
+                        rig.server.handle_event(ConnEvent::Message(
+                            owner,
+                            ClientMessage::ApprovePanel(ApprovePanel {
+                                request: RequestId(6),
+                                space: space.clone(),
+                                panel: panel.clone(),
+                                manifest_hash: hash.clone(),
+                            }),
+                        ));
+                        if after_entry {
+                            tokio::time::timeout(Duration::from_secs(1), wait.take().unwrap())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                        }
+
+                        rig.server.apply_layout_outcome(saved);
+                        rig.server.accept_selection_changes();
+                        rig.server.release_selection_changes();
+                        writer_barrier(&mut rig, owner, &mut writer, 7);
+                        let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+                        assert_eq!(active.row.request, RequestId(4));
+                        assert_eq!(active.sent.views[0].panel, panel);
+                        let current = &active.sent.views[0].plugin;
+                        assert_ne!(current.manifest_hash.as_deref(), Some(hash.as_str()));
+                        assert!(current.announcement.is_none());
+
+                        release.send(()).unwrap();
+                        if let Some(blocker) = blocker {
+                            blocker.await.unwrap();
+                        }
+                        let done = tokio::time::timeout(
+                            crate::testing::ANSWER_WAIT,
+                            rig.server.approvals.recv(),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        rig.server.approval_done(done);
+                        rig.server.flush(rig.server.clock.now());
+                        assert_writer_error(&writer.batch(), 6, ErrorCode::ManifestChanged);
+                        assert_eq!(
+                            rig.trust.current().file.approval(&hash).is_some(),
+                            after_entry,
+                            "an obsolete write that has not entered must not land"
+                        );
+                        rig.server.reread_host_trust();
+                        rig.server.accept_selection_changes();
+                        rig.server.release_selection_changes();
+                        rig.server.flush(rig.server.clock.now());
+                        let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+                        assert_eq!(active.sent.views[0].state, PanelState::Untrusted);
+                        assert!(active.sent.views[0].plugin.announcement.is_none());
+                        assert!(rig
+                            .orders()
+                            .iter()
+                            .all(|order| !order.panel.starts_with(DETAIL_HANDLE_PREFIX)));
+                    }
+                });
         }
 
         #[tokio::test]
