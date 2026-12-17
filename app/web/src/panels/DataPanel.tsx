@@ -19,15 +19,18 @@ import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph } from './StateGlyph';
 import {
   type DataState,
+  type DrawnResult,
   type Effect,
   type Input,
   type KindDraw,
   type PreparedView,
+  type ViewEmitReoffer,
   decide,
   initialState,
+  isViewEmitKind,
   matchesViewEmitOffer,
 } from './dataPanelMachine';
-import { PENDING_COPY, dataView } from './dataPanelView';
+import { PENDING_COPY, dataView, shownError } from './dataPanelView';
 import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
 import { useNow } from './useNow';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
@@ -119,6 +122,11 @@ interface DrawRequest {
   automatic?: boolean;
 }
 
+interface EmitProblem {
+  message: string;
+  isLive(): boolean;
+}
+
 /**
  * Draws a records panel, plugin or static: a header saying in a glyph and a word what state it is
  * in, then its kind View or default records renderer. Each panel identity owns its requests and
@@ -194,7 +202,9 @@ function DataPanelInstance({
   const viewState = useRef(new Map<string, string>());
   const scopedPull = useRef<{ token: number; scope: DrawScope } | null>(null);
   const drawScopes = useRef(new WeakMap<KindDraw, DrawScope>());
+  const reofferScopes = useRef(new WeakMap<ViewEmitReoffer, DrawScope>());
   const drawRequests = useRef(new Set<DrawRequest>());
+  const [emitProblem, setEmitProblem] = useState<EmitProblem | null>(null);
   const retireDrawRequests = useCallback(() => {
     for (const request of drawRequests.current) {
       if (request.isLive()) continue;
@@ -215,12 +225,17 @@ function DataPanelInstance({
     const decision = decide(before, input);
     if (decision.state === before && decision.effects.length === 0) return;
     const candidate = decision.state.plugin.rendering?.preparing;
+    const reoffer = decision.state.plugin.emitReoffer;
     const pull = scopedPull.current;
-    if (candidate !== undefined && candidate !== before.plugin.rendering?.preparing
-      && pull !== null && before.plugin.fetching?.token === pull.token) {
+    if (pull !== null && before.plugin.fetching?.token === pull.token) {
       // Carry the scope of the pull through preparation, rather than tagging an old result
       // with the registration or watch that happens to be live when it finishes drawing.
-      drawScopes.current.set(candidate, pull.scope);
+      if (candidate !== undefined && candidate !== before.plugin.rendering?.preparing) {
+        drawScopes.current.set(candidate, pull.scope);
+      }
+      if (reoffer !== undefined && reoffer !== before.plugin.emitReoffer) {
+        reofferScopes.current.set(reoffer, pull.scope);
+      }
     }
     current.current = decision.state;
     retireDrawRequests();
@@ -302,7 +317,8 @@ function DataPanelInstance({
                 const fetching = current.current.plugin.fetching;
                 const latest = entryRef.current;
                 const offered = latest.kind === 'listed' ? latest.summary.plugin?.announcement : null;
-                if (fetching?.token === effect.token && offered?.freshPublication === true && offered.mark === 'current'
+                if (fetching?.token === effect.token && !fetching.forEmit
+                    && offered?.freshPublication === true && offered.mark === 'current'
                     && fetching.announcement.freshPublication === true && fetching.announcement.mark === 'current'
                     && offered.generation === fetching.announcement.generation
                     && offered.targetGeneration === fetching.announcement.targetGeneration
@@ -507,6 +523,9 @@ function DataPanelInstance({
     dispatch({ kind: 'sync', entry, session, connected, focused });
   }, [dispatch, entry, session, connected, focused]);
   useLayoutEffect(retireDrawRequests, [retireDrawRequests, port, nativeSession, pageAttempts]);
+  useLayoutEffect(() => {
+    if (emitProblem !== null && !emitProblem.isLive()) setEmitProblem(null);
+  }, [emitProblem, state, port, nativeSession, pageAttempts]);
 
   useEffect(() => {
     if (storedTable !== undefined) tables.current?.seed(storedTable);
@@ -629,12 +648,13 @@ function DataPanelInstance({
       })
         .finally(() => { drawRequests.current.delete(pending); }).then(() => undefined);
     }
-    const fill = scope?.summary?.plugin?.kind;
-    const pluginEmit = scope !== undefined && fill?.hash === shown.kind.hash && fill.id.includes('/')
-      && !/^combine[@/]/.test(fill.id) && !pages?.missing && !pages?.waiting
-      ? emitForDraw(drawn, scope) : undefined;
+    const reoffer = state.plugin.emitReoffer?.draw === shown ? state.plugin.emitReoffer : undefined;
+    const emitScope = reoffer === undefined ? scope : reofferScopes.current.get(reoffer);
+    const fill = emitScope?.summary?.plugin?.kind;
+    const pluginEmit = emitScope !== undefined && isViewEmitKind(fill, shown) && !pages?.missing && !pages?.waiting
+      ? emitForDraw(reoffer ?? drawn, emitScope) : undefined;
 
-    function emitForDraw(base: NonNullable<typeof drawn>, scope: DrawScope) {
+    function emitForDraw(base: DrawnResult | ViewEmitReoffer, scope: DrawScope) {
       const { nativeSession, watch, port, summary } = scope;
       const resultId = pages?.tail ?? base.resultId;
       const offeredPages = pages === null ? [] : statePages?.announced ?? [];
@@ -648,21 +668,30 @@ function DataPanelInstance({
           || entry.summary.state === 'untrusted' || entry.summary.state === 'removed'
           || entry.summary.plugin?.kind?.id !== fill?.id || entry.summary.plugin?.kind?.hash !== fill?.hash) return false;
         const machine = current.current;
+        if (machine.plugin.emitReoffer !== reoffer) return false;
         const held = machine.plugin.pages?.held;
         return heldPages.every((page) => held?.includes(page) === true)
           && matchesViewEmitOffer(base, offeredPages, watch.currentFirstPage(), machine.session);
       };
-      return (topic: string, payloadJson: string): Promise<void> | undefined => {
+      return async (topic: string, payloadJson: string): Promise<void> => {
         retireDrawRequests();
         if (!isLive()) return;
+        setEmitProblem(null);
         const controller = new AbortController();
         const pending: DrawRequest = { controller, isLive };
         drawRequests.current.add(pending);
-        return port.emitPanelEvent({
-          hostId, nativeSession, space, panel: panelId, resultId, topic, payloadJson,
-          ...(targetGeneration === undefined ? {} : { targetGeneration }),
-        }, controller.signal, isLive)
-          .finally(() => { drawRequests.current.delete(pending); }).then(() => undefined);
+        try {
+          await port.emitPanelEvent({
+            hostId, nativeSession, space, panel: panelId, resultId, topic, payloadJson,
+            ...(targetGeneration === undefined ? {} : { targetGeneration }),
+          }, controller.signal, isLive);
+        } catch (cause) {
+          if (controller.signal.aborted || !isLive()) return;
+          const message = shownError(cause instanceof Error ? cause.message : String(cause));
+          setEmitProblem({ message: message || 'The host did not provide a reason.', isLive });
+        } finally {
+          drawRequests.current.delete(pending);
+        }
       };
     }
     const readSession: KindViewActions['readSession'] = () => {
@@ -703,6 +732,8 @@ function DataPanelInstance({
     ? rendering.preparing
     : undefined;
   const views = [shown, preparing].flatMap((draw) => draw == null ? [] : [draw]);
+  const lines = view.content && emitProblem?.isLive() === true
+    ? [...view.lines, { text: `Couldn't emit the event: ${emitProblem.message}`, alert: true }] : view.lines;
   return (
     <section className="data-panel" data-panel-id={panelId} data-view-state={view.state}>
       {view.word !== null && (
@@ -737,7 +768,7 @@ function DataPanelInstance({
           )}
         </p>
       )}
-      {view.lines.map((line, index) => (
+      {lines.map((line, index) => (
         <p
           key={index}
           className={line.alert ? 'data-panel-error' : 'data-panel-status'}
