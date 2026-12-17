@@ -15,12 +15,21 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, HostId, RequestId, RequestPanelRefresh, SetSelection, WireMessage,
+    ApprovePanel, ClientMessage, DetailModalState, DetailModalView, DetailOutcome, ErrorCode,
+    GetExecutionManifest, GetKind, GetPanelResult, HostId, PanelRefreshProvenance, RequestId,
+    RequestPage, RequestPanelRefresh, RetireDetailModal, SelectDetailRow, SetSelection,
+    WireMessage, DETAIL_HANDLE_PREFIX,
 };
+use serde::Deserialize;
+
+use super::link::Closer;
+use super::model::DecimalU64;
+use super::panels::{DetailEvent, DetailOperation, DetailReply};
 
 /// How many request kinds a slot remembers. The oldest is evicted first.
 const MAX_KINDS: usize = 1024;
@@ -28,6 +37,23 @@ const MAX_SELECTIONS: usize = 16;
 const SELECTION_DEADLINE: Duration = Duration::from_secs(15);
 const MAX_REFRESHES: usize = 4;
 const REFRESH_DEADLINE: Duration = Duration::from_secs(5);
+const DETAIL_DEADLINE: Duration = Duration::from_secs(5);
+const MAX_DETAIL_CALLS: usize = 16;
+const PRIVATE_REQUEST: u64 = 1 << 63;
+
+pub(super) fn is_private_request(request: RequestId) -> bool {
+    request.0 & PRIVATE_REQUEST != 0
+}
+
+fn low_request(next: u64) -> Result<RequestId, SendError> {
+    if next < PRIVATE_REQUEST {
+        Ok(RequestId(next))
+    } else {
+        Err(SendError::Unencodable(
+            "the host has run out of request IDs".into(),
+        ))
+    }
+}
 
 /// What a request was for, so its reply can be routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,12 +174,34 @@ fn encodable(message: &ClientMessage) -> Result<(), SendError> {
         .map_err(|error| SendError::Unencodable(error.to_string()))
 }
 
+fn public_panel(message: &ClientMessage) -> Result<(), SendError> {
+    let panel = match message {
+        ClientMessage::GetPanelResult(m) => &m.panel,
+        ClientMessage::GetExecutionManifest(m) => &m.panel,
+        ClientMessage::ApprovePanel(m) => &m.panel,
+        ClientMessage::RequestPanelRefresh(m) => &m.panel,
+        ClientMessage::RequestPage(m) => &m.panel,
+        _ => return Ok(()),
+    };
+    if panel.starts_with(DETAIL_HANDLE_PREFIX) {
+        return Err(SendError::Unencodable(
+            "a private panel needs its detail modal owner".into(),
+        ));
+    }
+    Ok(())
+}
+
 struct SessionSlot {
     generation: u64,
     tx: Sender<Outgoing>,
     kinds: BTreeMap<u64, RequestKind>,
     selections: BTreeMap<u64, PendingSelection>,
     refreshes: BTreeMap<u64, RefreshOwner>,
+    closer: Arc<OnceLock<Closer>>,
+    watches: BTreeMap<u64, String>,
+    watch: Option<(RequestId, String)>,
+    detail: Option<DetailOwner>,
+    detail_timer: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +209,7 @@ pub struct PendingSelection {
     pub mutation: String,
     pub space: String,
     pub key: String,
+    pub(super) detail: bool,
     expires: Instant,
 }
 
@@ -178,13 +227,353 @@ struct RefreshOwner {
     expires: Instant,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum DetailCall {
+    Adopt {},
+    Retire {},
+    GetPanelResult {
+        call_id: u32,
+        panel: String,
+        result_id: DecimalU64,
+    },
+    GetKind {
+        call_id: u32,
+        hash: String,
+    },
+    GetExecutionManifest {
+        call_id: u32,
+        panel: String,
+    },
+    ApprovePanel {
+        call_id: u32,
+        panel: String,
+        manifest_hash: String,
+    },
+    RequestPanelRefresh {
+        call_id: u32,
+        panel: String,
+        result_id: DecimalU64,
+        #[serde(default, deserialize_with = "present_decimal")]
+        target_generation: Option<DecimalU64>,
+        provenance: PanelRefreshProvenance,
+    },
+    RequestPage {
+        call_id: u32,
+        panel: String,
+        cursor: String,
+    },
+}
+
+pub(crate) fn present_decimal<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<DecimalU64>, D::Error> {
+    DecimalU64::deserialize(d).map(Some)
+}
+
+impl DetailCall {
+    fn wire(self, request: RequestId, space: String) -> (u32, ClientMessage) {
+        match self {
+            Self::GetPanelResult {
+                call_id,
+                panel,
+                result_id,
+            } => (
+                call_id,
+                ClientMessage::GetPanelResult(GetPanelResult {
+                    request,
+                    space,
+                    panel,
+                    result_id: result_id.0,
+                }),
+            ),
+            Self::GetKind { call_id, hash } => {
+                (call_id, ClientMessage::GetKind(GetKind { request, hash }))
+            }
+            Self::GetExecutionManifest { call_id, panel } => (
+                call_id,
+                ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                    request,
+                    space,
+                    panel,
+                }),
+            ),
+            Self::ApprovePanel {
+                call_id,
+                panel,
+                manifest_hash,
+            } => (
+                call_id,
+                ClientMessage::ApprovePanel(ApprovePanel {
+                    request,
+                    space,
+                    panel,
+                    manifest_hash,
+                }),
+            ),
+            Self::RequestPanelRefresh {
+                call_id,
+                panel,
+                result_id,
+                target_generation,
+                provenance,
+            } => (
+                call_id,
+                ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                    request,
+                    space,
+                    panel,
+                    result_id: result_id.0,
+                    target_generation: target_generation.map(|g| g.0),
+                    provenance,
+                }),
+            ),
+            Self::RequestPage {
+                call_id,
+                panel,
+                cursor,
+            } => (
+                call_id,
+                ClientMessage::RequestPage(RequestPage {
+                    request,
+                    space,
+                    panel,
+                    cursor,
+                }),
+            ),
+            Self::Adopt {} | Self::Retire {} => unreachable!("local detail call"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DetailTarget {
+    Result(String, u64),
+    Kind(String),
+    Manifest(String),
+    Approve(String, String),
+    Refresh(String),
+    Page(String),
+}
+
+impl DetailTarget {
+    fn from_message(message: &ClientMessage) -> Self {
+        match message {
+            ClientMessage::GetPanelResult(m) => Self::Result(m.panel.clone(), m.result_id),
+            ClientMessage::GetKind(m) => Self::Kind(m.hash.clone()),
+            ClientMessage::GetExecutionManifest(m) => Self::Manifest(m.panel.clone()),
+            ClientMessage::ApprovePanel(m) => {
+                Self::Approve(m.panel.clone(), m.manifest_hash.clone())
+            }
+            ClientMessage::RequestPanelRefresh(m) => Self::Refresh(m.panel.clone()),
+            ClientMessage::RequestPage(m) => Self::Page(m.panel.clone()),
+            _ => unreachable!("not a private call"),
+        }
+    }
+
+    fn operation(&self) -> DetailOperation {
+        match self {
+            Self::Result(..) => DetailOperation::GetPanelResult,
+            Self::Kind(_) => DetailOperation::GetKind,
+            Self::Manifest(_) => DetailOperation::GetExecutionManifest,
+            Self::Approve(..) => DetailOperation::ApprovePanel,
+            Self::Refresh(_) => DetailOperation::RequestPanelRefresh,
+            Self::Page(_) => DetailOperation::RequestPage,
+        }
+    }
+
+    fn matches(&self, space: &str, reply: &DetailReply) -> bool {
+        match (self, reply) {
+            (Self::Result(panel, id), DetailReply::Result(m)) => {
+                m.space == space && m.panel == *panel && m.result_id == *id
+            }
+            (Self::Kind(hash), DetailReply::Kind(m)) => m.hash == *hash,
+            (Self::Manifest(panel), DetailReply::Manifest(m)) => {
+                m.space == space && m.panel == *panel
+            }
+            (Self::Approve(panel, hash), DetailReply::Approved(m)) => {
+                m.space == space && m.panel == *panel && m.manifest_hash == *hash
+            }
+            (Self::Refresh(panel), DetailReply::Refresh(m)) => {
+                m.space == space && m.panel == *panel
+            }
+            (Self::Page(panel), DetailReply::Page(m)) => m.space == space && m.panel == *panel,
+            _ => false,
+        }
+    }
+}
+
+struct DetailOwner {
+    token: String,
+    space: String,
+    watch: RequestId,
+    activation: RequestId,
+    until: Instant,
+    opened: bool,
+    receipt_sent: bool,
+    adopted: bool,
+    views: Vec<DetailModalView>,
+    result_kinds: BTreeMap<(String, u64), Box<str>>,
+    last_call_id: u32,
+    calls: BTreeMap<u64, (u32, DetailTarget)>,
+}
+
+impl DetailOwner {
+    fn offered(views: &[DetailModalView], panel: &str, result: u64) -> bool {
+        views.iter().any(|view| {
+            view.panel == panel
+                && view.plugin.announcement.as_ref().is_some_and(|offer| {
+                    offer.result_id == result || offer.later_pages.contains(&result)
+                })
+        })
+    }
+
+    fn authorizes(&self, target: &DetailTarget) -> bool {
+        let panel = match target {
+            DetailTarget::Kind(hash) => {
+                return self.views.iter().any(|view| {
+                    view.plugin
+                        .kind
+                        .as_ref()
+                        .is_some_and(|kind| kind.hash == *hash)
+                }) || self.result_kinds.values().any(|kind| kind.as_ref() == hash);
+            }
+            DetailTarget::Result(panel, _)
+            | DetailTarget::Manifest(panel)
+            | DetailTarget::Approve(panel, _)
+            | DetailTarget::Refresh(panel)
+            | DetailTarget::Page(panel) => panel,
+        };
+        self.views.iter().any(|view| view.panel == *panel)
+    }
+}
+
+/// Only this sender and closer can retire an activation; neither is looked up by host at
+/// enqueue time. In particular a failed enqueue cannot stop a newly registered connection.
+struct DetailRetirement {
+    tx: Sender<Outgoing>,
+    closer: Arc<OnceLock<Closer>>,
+    frame: RetireDetailModal,
+}
+
+impl DetailRetirement {
+    fn enqueue(self) -> Result<(), SendError> {
+        if self
+            .tx
+            .send(Outgoing::Message(ClientMessage::RetireDetailModal(
+                self.frame,
+            )))
+            .is_err()
+        {
+            if let Some(close) = self.closer.get() {
+                close();
+            }
+            return Err(SendError::NotConnected);
+        }
+        Ok(())
+    }
+}
+
+/// Captured under the registration lock, forwarded without that lock. Completion callbacks
+/// match the captured activation again before changing ownership.
+#[derive(Debug, Clone)]
+pub struct DetailDelivery {
+    outbound: Weak<Outbound>,
+    watch: RequestId,
+    pub host: HostId,
+    pub native_session: u64,
+    pub space: String,
+    pub token: String,
+    pub activation: RequestId,
+    pub event: DetailEvent,
+}
+
+impl DetailDelivery {
+    fn update(&self, change: impl FnOnce(&mut SessionSlot)) -> bool {
+        let Some(outbound) = self.outbound.upgrade() else {
+            return false;
+        };
+        let mut state = outbound.state();
+        let Some(slot) = state.slots.get_mut(&self.host.0).filter(|slot| {
+            slot.generation == self.native_session
+                && slot.detail.as_ref().is_some_and(|owner| {
+                    owner.activation == self.activation
+                        && owner.token == self.token
+                        && owner.space == self.space
+                        && owner.watch == self.watch
+                })
+        }) else {
+            return false;
+        };
+        change(slot);
+        true
+    }
+
+    pub fn receipt_sent(&self) -> bool {
+        self.update(|slot| slot.detail.as_mut().expect("matched owner").receipt_sent = true)
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.update(|_| {})
+    }
+
+    pub fn retire(&self) {
+        let mut retirement = None;
+        self.update(|slot| retirement = slot.take_detail());
+        if let Some(retirement) = retirement {
+            let _ = retirement.enqueue();
+        }
+    }
+}
+
 impl SessionSlot {
+    fn answered_watch(&self, space: &str) -> Option<RequestId> {
+        let (request, watched) = self.watch.as_ref()?;
+        (self.watches.is_empty() && watched == space).then_some(*request)
+    }
+
+    fn take_detail(&mut self) -> Option<DetailRetirement> {
+        let owner = self.detail.take()?;
+        Some(self.retirement_for(owner))
+    }
+
+    fn retirement_for(&self, owner: DetailOwner) -> DetailRetirement {
+        DetailRetirement {
+            tx: self.tx.clone(),
+            closer: Arc::clone(&self.closer),
+            frame: RetireDetailModal {
+                space: owner.space,
+                activation: owner.activation,
+            },
+        }
+    }
+
     fn expire_selections(&mut self, now: Instant) {
-        self.selections.retain(|_, pending| pending.expires > now);
+        // The detail receipt has a protected daemon reply slot. Modal expiry is not
+        // permission to discard the ordinary selection answer, even if the link is busy.
+        self.selections
+            .retain(|_, pending| pending.detail || pending.expires > now);
     }
 
     fn expire_refreshes(&mut self, now: Instant) {
         self.refreshes.retain(|_, pending| pending.expires > now);
+    }
+}
+
+fn validate_detail_token(token: &str) -> Result<(), String> {
+    if token.len() == 32
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err("the detail token must be 32 lowercase hex digits".into())
     }
 }
 
@@ -212,9 +601,13 @@ impl Outbound {
     /// Makes `tx` the host's channel, replacing any older session's.
     pub fn register(self: &Arc<Self>, host_id: &HostId, tx: Sender<Outgoing>) -> Registration {
         let mut state = self.state();
-        state.next_generation += 1;
+        state.next_generation = state
+            .next_generation
+            .checked_add(1)
+            .expect("registration IDs exhausted");
         let generation = state.next_generation;
-        state.slots.insert(
+        let closer = Arc::new(OnceLock::new());
+        let old = state.slots.insert(
             host_id.0.clone(),
             SessionSlot {
                 generation,
@@ -222,12 +615,22 @@ impl Outbound {
                 kinds: BTreeMap::new(),
                 selections: BTreeMap::new(),
                 refreshes: BTreeMap::new(),
+                closer: Arc::clone(&closer),
+                watches: BTreeMap::new(),
+                watch: None,
+                detail: None,
+                detail_timer: false,
             },
         );
+        drop(state);
+        if let Some(retirement) = old.and_then(|mut slot| slot.take_detail()) {
+            let _ = retirement.enqueue();
+        }
         Registration {
             outbound: Arc::clone(self),
             host_id: host_id.clone(),
             generation,
+            closer,
         }
     }
 
@@ -256,12 +659,13 @@ impl Outbound {
             return Err(SelectionSendError::Busy);
         }
         let next = next_requests.entry(host_id.0.clone()).or_insert(1);
-        let request = RequestId(*next);
+        let request = low_request(*next)?;
         let selection = build(request);
         let pending = PendingSelection {
             mutation,
             space: selection.space.clone(),
             key: selection.key.clone(),
+            detail: false,
             expires: now + SELECTION_DEADLINE,
         };
         let message = ClientMessage::SetSelection(selection);
@@ -277,6 +681,212 @@ impl Outbound {
             slot.kinds.pop_first();
         }
         Ok(request)
+    }
+
+    pub fn send_detail_selection(
+        self: &Arc<Self>,
+        host: &HostId,
+        native_session: u64,
+        mutation: String,
+        token: String,
+        build: impl FnOnce(RequestId) -> SelectDetailRow,
+    ) -> Result<RequestId, String> {
+        validate_detail_token(&token)?;
+        let mut state = self.state();
+        let State {
+            slots,
+            next_requests,
+            ..
+        } = &mut *state;
+        let slot = slots
+            .get_mut(&host.0)
+            .filter(|s| s.generation == native_session)
+            .ok_or_else(|| SendError::NotConnected.to_string())?;
+        slot.expire_selections(Instant::now());
+        if slot.selections.len() >= MAX_SELECTIONS {
+            return Err(SelectionSendError::Busy.to_string());
+        }
+        let next = next_requests.entry(host.0.clone()).or_insert(1);
+        let request = low_request(*next).map_err(|e| e.to_string())?;
+        let row = build(request);
+        let watch = slot
+            .answered_watch(&row.space)
+            .ok_or("no answered detail watch for this space")?;
+        if slot
+            .detail
+            .as_ref()
+            .is_some_and(|owner| owner.token == token)
+        {
+            return Err("that detail token is already in use".into());
+        }
+        let space = row.space.clone();
+        let key = row.key.clone();
+        let message = ClientMessage::SelectDetailRow(row);
+        encodable(&message).map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        let pending = PendingSelection {
+            mutation,
+            space: space.clone(),
+            key,
+            expires: now + SELECTION_DEADLINE,
+            detail: true,
+        };
+        let owner = DetailOwner {
+            token,
+            space,
+            watch,
+            activation: request,
+            until: now + DETAIL_DEADLINE,
+            opened: false,
+            receipt_sent: false,
+            adopted: false,
+            views: Vec::new(),
+            result_kinds: BTreeMap::new(),
+            last_call_id: 0,
+            calls: BTreeMap::new(),
+        };
+        slot.selections.insert(request.0, pending);
+        let previous = slot.detail.replace(owner);
+        if slot.tx.send(Outgoing::Message(message)).is_err() {
+            slot.selections.remove(&request.0);
+            slot.detail = previous;
+            return Err(SendError::NotConnected.to_string());
+        }
+        *next += 1;
+        let retirement = previous.map(|owner| slot.retirement_for(owner));
+        let start_timer = !std::mem::replace(&mut slot.detail_timer, true);
+        drop(state);
+        if start_timer {
+            let outbound = Arc::downgrade(self);
+            let host = host.clone();
+            thread::spawn(move || loop {
+                let Some(outbound) = outbound.upgrade() else {
+                    return;
+                };
+                let Some(until) = outbound.expire_detail(&host, native_session, Instant::now())
+                else {
+                    return;
+                };
+                drop(outbound);
+                thread::sleep(until.saturating_duration_since(Instant::now()));
+            });
+        }
+        if let Some(retirement) = retirement {
+            let _ = retirement.enqueue();
+        }
+        Ok(request)
+    }
+
+    fn expire_detail(&self, host: &HostId, native_session: u64, now: Instant) -> Option<Instant> {
+        let mut state = self.state();
+        let slot = state
+            .slots
+            .get_mut(&host.0)
+            .filter(|slot| slot.generation == native_session)?;
+        let retirement = if let Some(owner) = slot.detail.as_ref().filter(|owner| !owner.adopted) {
+            if owner.until > now {
+                return Some(owner.until);
+            }
+            slot.take_detail()
+        } else {
+            None
+        };
+        slot.detail_timer = false;
+        drop(state);
+        if let Some(retirement) = retirement {
+            let _ = retirement.enqueue();
+        }
+        None
+    }
+
+    pub fn detail_call(
+        &self,
+        host: &HostId,
+        native_session: u64,
+        space: String,
+        token: String,
+        call: DetailCall,
+    ) -> Result<Option<RequestId>, String> {
+        validate_detail_token(&token)?;
+        let mut state = self.state();
+        let State {
+            slots,
+            next_requests,
+            ..
+        } = &mut *state;
+        let slot = slots
+            .get_mut(&host.0)
+            .filter(|slot| slot.generation == native_session);
+        let slot = slot.filter(|slot| {
+            slot.detail
+                .as_ref()
+                .is_some_and(|owner| owner.space == space && owner.token == token)
+        });
+        if matches!(call, DetailCall::Retire {}) {
+            let retirement = slot.and_then(SessionSlot::take_detail);
+            drop(state);
+            if let Some(retirement) = retirement {
+                retirement.enqueue().map_err(|e| e.to_string())?;
+            }
+            return Ok(None);
+        }
+        let slot = slot.ok_or("detail modal is no longer owned by this registration")?;
+        let watch = slot.answered_watch(&space);
+        let owner = slot.detail.as_mut().expect("matched owner");
+        if matches!(call, DetailCall::Adopt {}) {
+            if watch == Some(owner.watch)
+                && owner.opened
+                && owner.receipt_sent
+                && !owner.views.is_empty()
+                && (owner.adopted || owner.until > Instant::now())
+            {
+                owner.adopted = true;
+                return Ok(None);
+            }
+            let retirement = slot.take_detail().expect("matched owner");
+            drop(state);
+            let _ = retirement.enqueue();
+            return Err("detail modal is not ready to adopt".into());
+        }
+        if !owner.adopted || watch != Some(owner.watch) {
+            return Err("detail modal is not adopted on the current watch".into());
+        }
+        let next = next_requests.entry(host.0.clone()).or_insert(1);
+        let request = RequestId(low_request(*next).map_err(|e| e.to_string())?.0 | PRIVATE_REQUEST);
+        let (call_id, message) = call.wire(request, space);
+        let target = DetailTarget::from_message(&message);
+        if call_id <= owner.last_call_id {
+            return Err("detail call IDs must increase".into());
+        }
+        if !owner.authorizes(&target) {
+            return Err("the detail modal did not offer that panel or kind".into());
+        }
+        if owner.calls.len() >= MAX_DETAIL_CALLS {
+            return Err("too many pending detail calls".into());
+        }
+        encodable(&message).map_err(|e| e.to_string())?;
+        owner.calls.insert(request.0, (call_id, target));
+        if slot.tx.send(Outgoing::Message(message)).is_err() {
+            let retirement = slot.take_detail().expect("matched owner");
+            drop(state);
+            let _ = retirement.enqueue();
+            return Err(SendError::NotConnected.to_string());
+        }
+        owner.last_call_id = call_id;
+        *next += 1;
+        Ok(Some(request))
+    }
+
+    pub fn retire_details(&self) {
+        let retirements: Vec<_> = self
+            .state()
+            .slots
+            .values_mut()
+            .filter_map(SessionSlot::take_detail)
+            .collect();
+        for retirement in retirements {
+            let _ = retirement.enqueue();
+        }
     }
 
     /// Installs a refresh owner and enqueues under the same registration lock. These requests
@@ -316,11 +926,8 @@ impl Outbound {
         if slot.refreshes.len() >= MAX_REFRESHES {
             return Err("too many pending panel refresh requests".to_owned());
         }
-        let request = RequestId(next_requests.get(&host_id.0).copied().unwrap_or(1));
-        let next = request
-            .0
-            .checked_add(1)
-            .ok_or_else(|| "the host has run out of request IDs".to_owned())?;
+        let request = low_request(next_requests.get(&host_id.0).copied().unwrap_or(1))
+            .map_err(|e| e.to_string())?;
         let refresh = build(request);
         let pending = PendingRefresh {
             request,
@@ -330,6 +937,7 @@ impl Outbound {
             token,
         };
         let message = ClientMessage::RequestPanelRefresh(refresh);
+        public_panel(&message).map_err(|e| e.to_string())?;
         encodable(&message).map_err(|error| error.to_string())?;
         slot.refreshes.insert(
             request.0,
@@ -342,7 +950,7 @@ impl Outbound {
             slot.refreshes.remove(&request.0);
             return Err(SendError::NotConnected.to_string());
         }
-        next_requests.insert(host_id.0.clone(), next);
+        next_requests.insert(host_id.0.clone(), request.0 + 1);
         Ok(())
     }
 
@@ -362,12 +970,25 @@ impl Outbound {
         let slot = slots.get_mut(&host_id.0).ok_or(SendError::NotConnected)?;
         slot.expire_selections(Instant::now());
         let next = next_requests.entry(host_id.0.clone()).or_insert(1);
-        let request = RequestId(*next);
+        let request = low_request(*next)?;
         let message = build(request);
+        public_panel(&message)?;
         encodable(&message)?;
+        let watch = match &message {
+            ClientMessage::WatchLayout(watch) => Some(watch.space.clone()),
+            _ => None,
+        };
+        if watch.is_some() && slot.watches.len() == MAX_KINDS {
+            return Err(SendError::Unencodable(
+                "too many pending layout watches".into(),
+            ));
+        }
         slot.tx
             .send(Outgoing::Message(message))
             .map_err(|_| SendError::NotConnected)?;
+        if let Some(space) = watch {
+            slot.watches.insert(request.0, space);
+        }
         *next += 1;
         slot.kinds.insert(request.0, kind);
         while slot.kinds.len() > MAX_KINDS {
@@ -404,7 +1025,7 @@ impl Outbound {
         // From here, any early return drops the lease and so releases the budget.
         let lease = ImageLease(budget);
         let next = next_requests.entry(host_id.0.clone()).or_insert(1);
-        let request = RequestId(*next);
+        let request = low_request(*next)?;
         let messages = build(request);
         for message in &messages {
             encodable(message)?;
@@ -437,9 +1058,17 @@ impl Outbound {
             .get_mut(&host_id.0)
             .ok_or(SendError::NotConnected)?;
         slot.expire_selections(Instant::now());
+        let unwatch = matches!(message, ClientMessage::UnwatchLayout(_));
         slot.tx
             .send(Outgoing::Message(message))
-            .map_err(|_| SendError::NotConnected)
+            .map_err(|_| SendError::NotConnected)?;
+        if unwatch {
+            slot.watch = None;
+            slot.watches.clear();
+            // Unwatch revokes the daemon owner on this same ordered queue.
+            slot.detail = None;
+        }
+        Ok(())
     }
 
     pub fn kind_of(&self, host_id: &HostId, request: RequestId) -> Option<RequestKind> {
@@ -463,6 +1092,7 @@ pub struct Registration {
     outbound: Arc<Outbound>,
     host_id: HostId,
     generation: u64,
+    closer: Arc<OnceLock<Closer>>,
 }
 
 impl Registration {
@@ -470,26 +1100,195 @@ impl Registration {
         self.generation
     }
 
-    /// Consumes an answer once, on its producing registration, before emitting under the same
-    /// lock. Errors have no space/key; semantic answers must match both.
-    pub(super) fn selection_reply(
+    pub(super) fn bind_closer(&self, closer: Closer) {
+        let _ = self.closer.set(closer);
+    }
+
+    pub(super) fn close_link(&self) {
+        if let Some(close) = self.closer.get() {
+            close();
+        }
+    }
+
+    fn slot<'a>(&self, state: &'a mut State) -> Option<&'a mut SessionSlot> {
+        state
+            .slots
+            .get_mut(&self.host_id.0)
+            .filter(|slot| slot.generation == self.generation)
+    }
+
+    pub(crate) fn watch_answer(&self, request: RequestId, space: &str) -> Option<DetailDelivery> {
+        let mut state = self.outbound.state();
+        let slot = self.slot(&mut state)?;
+        if slot
+            .watches
+            .get(&request.0)
+            .is_none_or(|expected| expected != space)
+        {
+            return None;
+        }
+        // A newer successful watch can supersede older unanswered watches on the daemon.
+        slot.watches.retain(|id, _| *id > request.0);
+        slot.watch = Some((request, space.to_owned()));
+        slot.detail
+            .take()
+            .map(|owner| self.delivery(&owner, DetailEvent::State(Vec::new())))
+    }
+
+    pub(super) fn watch_refused(&self, request: RequestId) -> bool {
+        self.slot(&mut self.outbound.state())
+            .is_some_and(|slot| slot.watches.remove(&request.0).is_some())
+    }
+
+    pub(super) fn watch_spaces(
+        &self,
+        spaces: &[combine_protocol::SpaceInfo],
+    ) -> Option<DetailDelivery> {
+        let mut state = self.outbound.state();
+        let slot = self.slot(&mut state)?;
+        let (_, watched) = slot.watch.as_ref()?;
+        if spaces.iter().any(|space| space.id == *watched) {
+            return None;
+        }
+        slot.watch = None;
+        slot.detail
+            .take()
+            .map(|owner| self.delivery(&owner, DetailEvent::State(Vec::new())))
+    }
+
+    fn delivery(&self, owner: &DetailOwner, event: DetailEvent) -> DetailDelivery {
+        DetailDelivery {
+            outbound: Arc::downgrade(&self.outbound),
+            watch: owner.watch,
+            host: self.host_id.clone(),
+            native_session: self.generation,
+            space: owner.space.clone(),
+            token: owner.token.clone(),
+            activation: owner.activation,
+            event,
+        }
+    }
+
+    /// Captures the ordinary receipt independently of the optional, revocable modal owner.
+    /// Errors have no space/key; semantic answers must match both.
+    pub(crate) fn take_selection_reply(
+        &self,
+        request: RequestId,
+        identity: Option<(&str, &str, bool)>,
+        detail_outcome: Option<DetailOutcome>,
+    ) -> Option<(PendingSelection, Option<DetailDelivery>)> {
+        let mut state = self.outbound.state();
+        let slot = self.slot(&mut state)?;
+        slot.expire_selections(Instant::now());
+        let pending = slot.selections.get(&request.0)?;
+        if let Some((space, key, detail)) = identity {
+            if pending.detail != detail {
+                return None;
+            }
+            if pending.space != space || pending.key != key {
+                if !detail {
+                    // Keep the existing one-answer behavior for ordinary selection.
+                    slot.selections.remove(&request.0);
+                }
+                return None;
+            }
+        }
+        let pending = slot
+            .selections
+            .remove(&request.0)
+            .expect("matched selection");
+        let admission = slot
+            .detail
+            .as_mut()
+            .filter(|owner| owner.activation == request)
+            .map(|owner| {
+                owner.opened = detail_outcome == Some(DetailOutcome::Opened);
+                self.delivery(
+                    owner,
+                    DetailEvent::Admission {
+                        mutation: pending.mutation.clone(),
+                        request,
+                        detail_outcome,
+                    },
+                )
+            });
+        Some((pending, admission))
+    }
+
+    #[cfg(test)]
+    fn selection_reply(
         &self,
         request: RequestId,
         identity: Option<(&str, &str)>,
         emit: impl FnOnce(PendingSelection),
     ) {
-        let mut state = self.outbound.state();
-        if !self.is_current(&state) {
-            return;
-        }
-        let slot = state.slots.get_mut(&self.host_id.0).expect("current slot");
-        slot.expire_selections(Instant::now());
-        let Some(pending) = slot.selections.remove(&request.0) else {
-            return;
-        };
-        if identity.is_none_or(|(space, key)| pending.space == space && pending.key == key) {
+        if let Some((pending, _)) = self.take_selection_reply(
+            request,
+            identity.map(|(space, key)| (space, key, false)),
+            None,
+        ) {
             emit(pending);
         }
+    }
+
+    pub(crate) fn detail_state(&self, snapshot: DetailModalState) -> Option<DetailDelivery> {
+        let mut state = self.outbound.state();
+        let slot = self.slot(&mut state)?;
+        let owner = slot.detail.as_mut().filter(|owner| {
+            owner.activation == snapshot.activation && owner.space == snapshot.space
+        })?;
+        owner
+            .result_kinds
+            .retain(|(panel, result), _| DetailOwner::offered(&snapshot.views, panel, *result));
+        owner.views.clone_from(&snapshot.views);
+        let delivery = self.delivery(owner, DetailEvent::State(snapshot.views));
+        if owner.views.is_empty() {
+            slot.detail = None;
+        }
+        Some(delivery)
+    }
+
+    pub(super) fn detail_reply(&self, reply: DetailReply) -> Option<DetailDelivery> {
+        let mut state = self.outbound.state();
+        let owner = self.slot(&mut state)?.detail.as_mut()?;
+        let request = reply.request();
+        let (_, target) = owner.calls.get(&request.0)?;
+        if !target.matches(&owner.space, &reply) {
+            return None;
+        }
+        let (call_id, _) = owner.calls.remove(&request.0).expect("matched call");
+        if let DetailReply::Result(result) = &reply {
+            if let Some(kind) = result
+                .kind_hash
+                .as_ref()
+                .filter(|_| DetailOwner::offered(&owner.views, &result.panel, result.result_id))
+            {
+                owner
+                    .result_kinds
+                    .insert((result.panel.clone(), result.result_id), kind.clone());
+            }
+        }
+        Some(self.delivery(owner, DetailEvent::Reply { call_id, reply }))
+    }
+
+    pub(super) fn detail_error(
+        &self,
+        request: RequestId,
+        code: ErrorCode,
+        message: String,
+    ) -> Option<DetailDelivery> {
+        let mut state = self.outbound.state();
+        let owner = self.slot(&mut state)?.detail.as_mut()?;
+        let (call_id, target) = owner.calls.remove(&request.0)?;
+        Some(self.delivery(
+            owner,
+            DetailEvent::Error {
+                call_id,
+                operation: target.operation(),
+                code,
+                message,
+            },
+        ))
     }
 
     /// A wrong semantic tuple must not consume the live owner. An operational error only
@@ -524,21 +1323,27 @@ impl Registration {
     /// Discards the failed item and everything behind it. Close the queue under the enqueue
     /// lock: a refresh sent during the failed write is either in this drain or refused by
     /// `send_refresh`. A reply for an earlier, successfully written request can still arrive.
-    pub(super) fn discard_failed_writes(&self, failed: Outgoing, queue: Receiver<Outgoing>) {
+    pub(super) fn discard_failed_writes(
+        &self,
+        failed: Outgoing,
+        queue: Receiver<Outgoing>,
+    ) -> bool {
         let mut state = self.outbound.state();
-        let Some(slot) = state
-            .slots
-            .get_mut(&self.host_id.0)
-            .filter(|slot| slot.generation == self.generation)
-        else {
-            return;
-        };
+        let mut slot = self.slot(&mut state);
+        let mut close = slot.as_ref().is_some_and(|slot| slot.detail.is_some());
         for item in std::iter::once(failed).chain(queue.try_iter()) {
-            if let Outgoing::Message(ClientMessage::RequestPanelRefresh(refresh)) = item {
-                slot.refreshes.remove(&refresh.request.0);
+            match item {
+                Outgoing::Message(ClientMessage::RetireDetailModal(_)) => close = true,
+                Outgoing::Message(ClientMessage::RequestPanelRefresh(refresh)) => {
+                    if let Some(slot) = slot.as_mut() {
+                        slot.refreshes.remove(&refresh.request.0);
+                    }
+                }
+                _ => {}
             }
         }
         drop(queue);
+        close
     }
 
     fn is_current(&self, state: &State) -> bool {
@@ -584,6 +1389,140 @@ mod tests {
 
     fn watch(request: RequestId) -> ClientMessage {
         ClientMessage::WatchTerminals(WatchTerminals { request })
+    }
+
+    const TEST_DETAIL_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn select_detail(
+        outbound: &Arc<Outbound>,
+        host: &HostId,
+        registration: &Registration,
+        queue: &Receiver<Outgoing>,
+    ) -> RequestId {
+        let watch = outbound
+            .send(host, RequestKind::Layout, |request| {
+                ClientMessage::WatchLayout(WatchLayout {
+                    request,
+                    space: "/work".into(),
+                })
+            })
+            .unwrap();
+        assert!(
+            matches!(queue.try_recv().unwrap(), Outgoing::Message(ClientMessage::WatchLayout(m)) if m.request == watch)
+        );
+        registration.watch_answer(watch, "/work");
+        let request = outbound
+            .send_detail_selection(
+                host,
+                registration.generation(),
+                "gesture-1".into(),
+                TEST_DETAIL_TOKEN.into(),
+                |request| {
+                    SelectDetailRow::new(
+                        request,
+                        "/work".into(),
+                        "selected_issue".into(),
+                        combine_protocol::SelectionJson::new(r#"{"id":1}"#.into()).unwrap(),
+                        "issues".into(),
+                        1,
+                        1,
+                        0,
+                        None,
+                    )
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(queue.try_recv().unwrap(), Outgoing::Message(ClientMessage::SelectDetailRow(m)) if m.request == request)
+        );
+        request
+    }
+
+    #[test]
+    fn detail_failed_retirement_enqueue_closes_only_the_captured_socket() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        let outbound = Arc::new(Outbound::default());
+        let host = HostId("host".into());
+        let (mut native, mut daemon) = UnixStream::pair().unwrap();
+        let read_limit = Some(Duration::from_secs(1));
+        native.set_read_timeout(read_limit).unwrap();
+        daemon.set_read_timeout(read_limit).unwrap();
+        let (old_tx, old_rx) = mpsc::channel();
+        let old = outbound.register(&host, old_tx);
+        let closer = native.try_clone().unwrap();
+        old.bind_closer(Arc::new(move || closer.shutdown(Shutdown::Both).unwrap()));
+        select_detail(&outbound, &host, &old, &old_rx);
+        // Leave the old transport live, but make its writer unable to take the retirement.
+        drop(old_rx);
+        let (new_tx, new_rx) = mpsc::channel();
+        let new = outbound.register(&host, new_tx);
+        let (mut replacement, mut replacement_daemon) = UnixStream::pair().unwrap();
+        replacement.set_read_timeout(read_limit).unwrap();
+        let closer = replacement.try_clone().unwrap();
+        new.bind_closer(Arc::new(move || closer.shutdown(Shutdown::Both).unwrap()));
+        let mut byte = [0];
+        assert_eq!(
+            daemon.read(&mut byte).unwrap(),
+            0,
+            "original writer stopped"
+        );
+        assert_eq!(
+            native.read(&mut byte).unwrap(),
+            0,
+            "original reader stopped"
+        );
+        replacement_daemon.write_all(b"x").unwrap();
+        replacement.read_exact(&mut byte).unwrap();
+        select_detail(&outbound, &host, &new, &new_rx);
+    }
+
+    #[test]
+    fn detail_unadopted_expiry_retires_at_five_seconds_but_keeps_ordinary_receipt() {
+        let outbound = Arc::new(Outbound::default());
+        let host = HostId("host".into());
+        let (tx, rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        let before_enqueue = Instant::now();
+        let request = select_detail(&outbound, &host, &registration, &rx);
+        let after_enqueue = Instant::now();
+        let until = outbound.state().slots[&host.0]
+            .detail
+            .as_ref()
+            .unwrap()
+            .until;
+        assert!(until >= before_enqueue + Duration::from_secs(5));
+        assert!(until <= after_enqueue + Duration::from_secs(5));
+        let generation = registration.generation();
+        assert_eq!(
+            outbound.expire_detail(&host, generation, until - Duration::from_millis(1)),
+            Some(until)
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(outbound.expire_detail(&host, generation, until), None);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(250)).unwrap(),
+            Outgoing::Message(ClientMessage::RetireDetailModal(RetireDetailModal {
+                space: "/work".into(),
+                activation: request,
+            })),
+        );
+        let (pending, admission) = registration
+            .take_selection_reply(
+                request,
+                Some(("/work", "selected_issue", true)),
+                Some(DetailOutcome::Opened),
+            )
+            .unwrap();
+        assert_eq!(pending.mutation, "gesture-1");
+        assert!(
+            admission.is_none(),
+            "the late receipt can't create a new owner"
+        );
+        let barrier = outbound.send(&host, RequestKind::Terminals, watch).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Outgoing::Message(watch(barrier)));
     }
 
     fn selection(request: RequestId) -> SetSelection {

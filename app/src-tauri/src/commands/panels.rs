@@ -31,8 +31,11 @@ use tauri::{AppHandle, Emitter, Runtime, State};
 
 use super::spawn::IpcSkippedPanel;
 use crate::hosts::model::DecimalU64;
-use crate::hosts::outbound::{Outbound, RequestKind};
-use crate::hosts::panels::{PanelReply, RefreshOutcome, SelectionOutcome, SessionPanels};
+use crate::hosts::outbound::{present_decimal, DetailCall, DetailDelivery, Outbound, RequestKind};
+use crate::hosts::panels::{
+    DetailEvent, DetailOperation, DetailReply, PanelReply, RefreshOutcome, SelectionOutcome,
+    SessionPanels,
+};
 use crate::hosts::record_bytes::{array_bytes, result_bytes, ResultBytes};
 use crate::hosts::service::HostsService;
 use crate::hosts::text::{display_text, is_blank, panel_error_text};
@@ -542,6 +545,14 @@ impl From<SpacePlugins> for IpcSpacePlugins {
     rename_all_fields = "camelCase"
 )]
 pub enum IpcPanelsEvent {
+    DetailModal {
+        host_id: String,
+        native_session: DecimalU64,
+        space: String,
+        token: String,
+        activation: DecimalU64,
+        event: IpcDetailEvent,
+    },
     List {
         host_id: String,
         native_session: DecimalU64,
@@ -684,6 +695,167 @@ pub enum IpcPanelsEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcDetailView {
+    panel: String,
+    title: String,
+    state: PanelState,
+    error: Option<IpcPanelError>,
+    plugin: IpcPluginPanel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcDetailEvent {
+    Admission {
+        mutation: String,
+        request: DecimalU64,
+        detail_outcome: Option<combine_protocol::DetailOutcome>,
+    },
+    State {
+        views: Vec<IpcDetailView>,
+    },
+    Reply {
+        call_id: u32,
+        #[serde(flatten)]
+        reply: IpcDetailReply,
+    },
+    Error {
+        call_id: u32,
+        operation: DetailOperation,
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "operation",
+    content = "payload",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcDetailReply {
+    GetPanelResult {
+        request: DecimalU64,
+        result: IpcPanelResult,
+    },
+    GetKind {
+        request: DecimalU64,
+        hash: String,
+        definition_json: String,
+    },
+    GetExecutionManifest {
+        request: DecimalU64,
+        manifest: IpcExecutionManifest,
+    },
+    ApprovePanel {
+        request: DecimalU64,
+        panel: String,
+        manifest_hash: String,
+    },
+    RequestPanelRefresh {
+        request: DecimalU64,
+        panel: String,
+        outcome: PanelRefreshRequestedOutcome,
+    },
+    RequestPage {
+        request: DecimalU64,
+        panel: String,
+        #[serde(flatten)]
+        outcome: IpcPageOutcome,
+    },
+}
+
+impl From<DetailReply> for IpcDetailReply {
+    fn from(reply: DetailReply) -> Self {
+        match reply {
+            DetailReply::Result(result) => Self::GetPanelResult {
+                request: result.request.into(),
+                result: result.into(),
+            },
+            DetailReply::Kind(kind) => Self::GetKind {
+                request: kind.request.into(),
+                hash: kind.hash,
+                definition_json: kind.definition.as_str().to_owned(),
+            },
+            DetailReply::Manifest(manifest) => Self::GetExecutionManifest {
+                request: manifest.request.into(),
+                manifest: manifest.into(),
+            },
+            DetailReply::Approved(approved) => Self::ApprovePanel {
+                request: approved.request.into(),
+                panel: approved.panel,
+                manifest_hash: approved.manifest_hash,
+            },
+            DetailReply::Refresh(refresh) => Self::RequestPanelRefresh {
+                request: refresh.request.into(),
+                panel: refresh.panel,
+                outcome: refresh.outcome,
+            },
+            DetailReply::Page(page) => Self::RequestPage {
+                request: page.request.into(),
+                panel: page.panel,
+                outcome: page.outcome.into(),
+            },
+        }
+    }
+}
+
+pub(super) fn detail_event(delivery: &DetailDelivery) -> IpcPanelsEvent {
+    let event = match delivery.event.clone() {
+        DetailEvent::Admission {
+            mutation,
+            request,
+            detail_outcome,
+        } => IpcDetailEvent::Admission {
+            mutation,
+            request: request.into(),
+            detail_outcome,
+        },
+        DetailEvent::State(views) => IpcDetailEvent::State {
+            views: views
+                .into_iter()
+                .map(|view| IpcDetailView {
+                    panel: view.panel,
+                    title: display_text(&view.title),
+                    state: view.state,
+                    error: view.error.map(Into::into),
+                    plugin: view.plugin.into(),
+                })
+                .collect(),
+        },
+        DetailEvent::Reply { call_id, reply } => IpcDetailEvent::Reply {
+            call_id,
+            reply: reply.into(),
+        },
+        DetailEvent::Error {
+            call_id,
+            operation,
+            code,
+            message,
+        } => IpcDetailEvent::Error {
+            call_id,
+            operation,
+            code,
+            message: display_text(&message),
+        },
+    };
+    IpcPanelsEvent::DetailModal {
+        host_id: delivery.host.0.clone(),
+        native_session: DecimalU64(delivery.native_session),
+        space: delivery.space.clone(),
+        token: delivery.token.clone(),
+        activation: delivery.activation.into(),
+        event,
+    }
+}
+
 /// How a `request_page` ended, tagged by `outcome`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
@@ -757,7 +929,10 @@ pub fn session_event(
         SessionPanels::List(list) => list_event(host_id, native_session, list),
         SessionPanels::Reply(reply) => reply_event(host_id, native_session, reply),
         SessionPanels::Append(append) => append_event(host_id, native_session, append),
-        SessionPanels::SelectionReply { pending, outcome } => selection_reply_event(
+        SessionPanels::SelectionReply { pending, outcome }
+        | SessionPanels::DetailSelection {
+            pending, outcome, ..
+        } => selection_reply_event(
             host_id,
             native_session,
             pending.space,
@@ -765,6 +940,7 @@ pub fn session_event(
             pending.key,
             outcome,
         ),
+        SessionPanels::Detail(detail) => detail_event(&detail),
         SessionPanels::SelectionCleared(clear) => IpcPanelsEvent::SelectionCleared {
             host_id: host_id.0.clone(),
             native_session: DecimalU64(native_session),
@@ -971,9 +1147,15 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
 }
 
 pub(super) fn emit<R: Runtime>(handle: &AppHandle<R>, event: IpcPanelsEvent) {
+    try_emit(handle, event);
+}
+
+pub(super) fn try_emit<R: Runtime>(handle: &AppHandle<R>, event: IpcPanelsEvent) -> bool {
     if let Err(err) = handle.emit(PANELS_EVENT, event) {
         eprintln!("could not emit {PANELS_EVENT}: {err}");
+        return false;
     }
+    true
 }
 
 /// What the webview reports about drawing one revision.
@@ -1223,6 +1405,18 @@ pub fn get_panel(
     get(&service.outbound(), host_id, space, panel)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IpcDetailSelection {
+    token: String,
+    source_panel: String,
+    first_result_id: DecimalU64,
+    row_result_id: DecimalU64,
+    row_index: u16,
+    #[serde(default, deserialize_with = "present_decimal")]
+    target_generation: Option<DecimalU64>,
+}
+
 /// Queues a selection on exactly the native registration named by the webview. The semantic
 /// or operational outcome arrives on the existing ordered panels event stream.
 #[tauri::command]
@@ -1237,6 +1431,7 @@ pub fn set_selection(
     value_json: Option<String>,
     reason: combine_protocol::SelectionReason,
     expected_json: Option<String>,
+    detail: Option<IpcDetailSelection>,
 ) -> Result<DecimalU64, String> {
     let value =
         combine_protocol::SelectionJson::new(value_json.unwrap_or_else(|| "null".to_string()))
@@ -1245,6 +1440,33 @@ pub fn set_selection(
         .map(combine_protocol::SelectionJson::new)
         .transpose()
         .map_err(|error| error.to_string())?;
+    if let Some(detail) = detail {
+        if reason != combine_protocol::SelectionReason::Gesture || expected.is_some() {
+            return Err("detail selection needs an unconditional gesture".into());
+        }
+        return service
+            .outbound()
+            .send_detail_selection(
+                &HostId(host_id),
+                native_session.0,
+                mutation,
+                detail.token,
+                |request| {
+                    combine_protocol::SelectDetailRow::new(
+                        request,
+                        space,
+                        key,
+                        value,
+                        detail.source_panel,
+                        detail.first_result_id.0,
+                        detail.row_result_id.0,
+                        detail.row_index,
+                        detail.target_generation.map(|g| g.0),
+                    )
+                },
+            )
+            .map(Into::into);
+    }
     service
         .outbound()
         .send_selection(&HostId(host_id), native_session.0, mutation, |request| {
@@ -1259,6 +1481,21 @@ pub fn set_selection(
         })
         .map(Into::into)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn detail_modal_call(
+    service: State<'_, HostsService>,
+    host_id: String,
+    native_session: DecimalU64,
+    space: String,
+    token: String,
+    call: DetailCall,
+) -> Result<Option<DecimalU64>, String> {
+    service
+        .outbound()
+        .detail_call(&HostId(host_id), native_session.0, space, token, call)
+        .map(|request| request.map(Into::into))
 }
 
 /// Asks a host for a plugin panel's current result, as announced under `result_id`. The result
@@ -1750,6 +1987,10 @@ mod tests {
             stringify!(set_selection)
         );
         assert_eq!(
+            contract["commands"]["detailModalCall"],
+            stringify!(detail_modal_call)
+        );
+        assert_eq!(
             contract["commands"]["requestPage"],
             stringify!(request_page)
         );
@@ -1767,6 +2008,199 @@ mod tests {
             .expect("the first panel announces a result");
         announcement.later_pages = vec![9_007_199_254_740_993, 9_007_199_254_740_995];
         list
+    }
+
+    #[test]
+    fn detail_event_shapes_match_the_closed_fixture() {
+        use combine_protocol::{
+            DaemonMessage, DetailModalState, DetailModalView, DetailOutcome, Kind, KindDefinition,
+            PageRequested, PanelApproved, PanelRefreshRequested, SelectDetailRow, SelectionJson,
+            WatchLayout, WireMessage,
+        };
+        use serde_json::Map;
+
+        let host = HostId("host-1".into());
+        let outbound = Arc::new(Outbound::default());
+        let (tx, _rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        let watch = outbound
+            .send(&host, RequestKind::Layout, |request| {
+                ClientMessage::WatchLayout(WatchLayout {
+                    request,
+                    space: "/work".into(),
+                })
+            })
+            .unwrap();
+        registration.watch_answer(watch, "/work");
+        let activation = outbound
+            .send_detail_selection(
+                &host,
+                1,
+                "gesture-1".into(),
+                "0123456789abcdef0123456789abcdef".into(),
+                |request| {
+                    SelectDetailRow::new(
+                        request,
+                        "/work".into(),
+                        "selected_issue".into(),
+                        SelectionJson::new(r#"{"id":18446744073709551615}"#.into()).unwrap(),
+                        "issues".into(),
+                        1,
+                        1,
+                        0,
+                        None,
+                    )
+                },
+            )
+            .unwrap();
+        let panel = "@detail/7/0";
+        let mut plugin = paged_list().panels.remove(0).plugin.unwrap();
+        plugin.kind = plugin_list().panels.remove(1).plugin.unwrap().kind;
+        plugin.reference = "gh@2/issue-detail".into();
+        let snapshot = DaemonMessage::DetailModalState(DetailModalState {
+            space: "/work".into(),
+            activation,
+            views: vec![DetailModalView {
+                panel: panel.into(),
+                title: " Issue detail ".into(),
+                state: PanelState::Failed,
+                error: Some(PanelError {
+                    code: "loader_failed".into(),
+                    message: " issue detail refresh failed ".into(),
+                    line: Some(7),
+                    column: Some(5),
+                    snippet: Some("    line".into()),
+                }),
+                plugin,
+            }],
+        });
+        let (DaemonMessage::DetailModalState(snapshot), _) =
+            DaemonMessage::decode(&snapshot.encode().unwrap()).unwrap()
+        else {
+            panic!("detail state frame")
+        };
+        let captured = registration.detail_state(snapshot).unwrap();
+        let encode = |event| {
+            let mut delivery = captured.clone();
+            delivery.event = event;
+            serde_json::to_value(detail_event(&delivery)).unwrap()
+        };
+        let admission = |detail_outcome| {
+            encode(DetailEvent::Admission {
+                mutation: "gesture-1".into(),
+                request: activation,
+                detail_outcome,
+            })
+        };
+        let answer = |call_id, reply| encode(DetailEvent::Reply { call_id, reply });
+        let request = |call_id: u32| RequestId((1u64 << 63) + 2 + u64::from(call_id));
+        let mut result = pulled_result();
+        result.panel = panel.into();
+        result.request = request(1);
+        let mut manifest = pulled_manifest();
+        manifest.panel = panel.into();
+        manifest.request = request(3);
+        let refresh = |outcome| {
+            answer(
+                5,
+                DetailReply::Refresh(PanelRefreshRequested {
+                    request: request(5),
+                    panel: panel.into(),
+                    space: "/work".into(),
+                    outcome,
+                }),
+            )
+        };
+        let page = |outcome| {
+            answer(
+                6,
+                DetailReply::Page(PageRequested {
+                    request: request(6),
+                    panel: panel.into(),
+                    space: "/work".into(),
+                    outcome,
+                }),
+            )
+        };
+        let mut events: Map<String, Value> = [
+            ("admissionOpened", admission(Some(DetailOutcome::Opened))),
+            ("admissionRefused", admission(None)),
+            ("stateActive", serde_json::to_value(detail_event(&captured)).unwrap()),
+            ("stateRetired", encode(DetailEvent::State(vec![]))),
+            ("result", answer(1, DetailReply::Result(result))),
+            ("kind", answer(2, DetailReply::Kind(Kind {
+                request: request(2), hash: "ef".repeat(32),
+                definition: KindDefinition::new(r#"{"version":1, "title":"Issues", "record":"combine/log@1", "view":{}}"#.into()).unwrap(),
+            }))),
+            ("manifest", answer(3, DetailReply::Manifest(manifest))),
+            ("approved", answer(4, DetailReply::Approved(PanelApproved {
+                request: request(4), panel: panel.into(), space: "/work".into(), manifest_hash: "cd".repeat(32),
+            }))),
+            ("refreshAdmitted", refresh(PanelRefreshRequestedOutcome::Admitted)),
+            ("refreshIgnored", refresh(PanelRefreshRequestedOutcome::Ignored)),
+            ("pagePublished", page(PageRequestedOutcome::Published { result_id: 9_007_199_254_740_995 })),
+            ("pageFailed", page(PageRequestedOutcome::Failed { code: "loader_failed".into(), message: " the loader exited with status 1 ".into() })),
+            ("pageSuperseded", page(PageRequestedOutcome::Superseded)),
+            ("pageRefused", page(PageRequestedOutcome::Refused {
+                code: PageRefusalCode::NotOffered,
+                message: "the cursor isn't the panel's next page; the list has changed since it was shown".into(),
+            })),
+        ].into_iter().map(|(name, event)| (name.into(), event)).collect();
+        let mut errors = Map::new();
+        for (i, (op, code, message)) in [
+            (
+                DetailOperation::GetPanelResult,
+                ErrorCode::ResultGone,
+                "the result is gone",
+            ),
+            (
+                DetailOperation::GetKind,
+                ErrorCode::InvalidRequest,
+                "the kind was not offered",
+            ),
+            (
+                DetailOperation::GetExecutionManifest,
+                ErrorCode::UnknownPanel,
+                "the detail panel is gone",
+            ),
+            (
+                DetailOperation::ApprovePanel,
+                ErrorCode::ManifestChanged,
+                "the execution manifest changed",
+            ),
+            (
+                DetailOperation::RequestPanelRefresh,
+                ErrorCode::UnknownPanel,
+                "the detail panel is gone",
+            ),
+            (
+                DetailOperation::RequestPage,
+                ErrorCode::UnknownSpace,
+                "the space is gone",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = encode(DetailEvent::Error {
+                call_id: (i + 1) as u32,
+                operation: op,
+                code,
+                message: format!(" {message} "),
+            });
+            let key = serde_json::to_value(op).unwrap();
+            assert_eq!(event["event"]["operation"], key);
+            errors.insert(key.as_str().unwrap().into(), event);
+        }
+        events.insert("errors".into(), Value::Object(errors));
+        let events = Value::Object(events);
+        let fixture = fixture("panels-event.json");
+        assert_eq!(
+            events,
+            fixture["detailModal"],
+            "detailModal fixture: {}",
+            serde_json::to_string_pretty(&events).unwrap()
+        );
     }
 
     #[test]
@@ -2206,6 +2640,7 @@ mod tests {
                 "approved",
                 "closed",
                 "created",
+                "detailModal",
                 "disconnected",
                 "error",
                 "kind",
