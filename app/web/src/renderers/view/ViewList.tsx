@@ -1,5 +1,5 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 import { resolvePointer } from './binder';
 import type { BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
@@ -183,7 +183,8 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
   items: readonly BoundItem[];
   records: readonly unknown[];
   tooltip?: string | undefined;
-  drawItem(item: BoundNode, index: number): ReactNode;
+  /** The View's DrawNode for an item, carrying its authored path through the bound tree. */
+  drawItem(item: BoundNode, index: number): ReactElement<{ path: string }>;
   pageEnd?: ReactNode;
 }) {
   const interaction = useContext(ViewInteractionContext);
@@ -217,12 +218,23 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
     mounted.push(activeIndex);
     mounted.sort((a, b) => a - b);
   }
+  const drawnItems = mounted.map((index) => ({ index, child: drawItem(items[index]!.item, index) }));
+  // DrawNode already names a child by the View path, not by its position in the DOM.
+  // Remove the variable item segment to recover the same collection site in later draws.
+  const firstItem = drawnItems[0];
+  const itemSuffix = firstItem === undefined ? undefined : `/items/${firstItem.index}/item`;
+  const itemPath = firstItem?.child.props.path;
+  const siteKey = itemSuffix !== undefined && typeof itemPath === 'string' && itemPath.endsWith(itemSuffix)
+    ? `list:${itemPath.slice(0, -itemSuffix.length)}` : undefined;
 
   const typeAhead = useMemo(createTypeAhead, [records, items[0]?.at, items.length]);
   const lastFocus = useRef<Element | null>(null);
   const focusPending = useRef(false);
   const keyboardReveal = useRef<{ at: string; top: number } | null>(null);
-  const restore = useRef<{ held: SelectionValue; current: () => boolean; fallback: () => void } | null>(null);
+  const restore = useRef<{
+    held: SelectionValue; current: () => boolean; fallback: () => void; frame: number | null;
+  } | null>(null);
+  const finishRestore = useRef(() => {});
   const heldReveals = useRef(0);
   const previous = useRef<{
     offsets: number[]; items: readonly BoundItem[]; height: number;
@@ -244,6 +256,12 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
   function matchingRef(held: SelectionValue): number {
     return selection === undefined ? -1 : items.findIndex(({ at }) => /^\/\d+$/.test(at)
       && matchesViewSelection(records, { ...selection, held }, at));
+  }
+
+  function revealRow(host: HTMLElement, index: number): void {
+    adopt(index);
+    host.scrollTop = reveal(offsets, index, host.scrollTop, host.clientHeight);
+    readViewport();
   }
 
   function move(index: number, origin: 'keyboard' | 'pointer'): void {
@@ -393,7 +411,8 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
       }
     }
     if (focusPending.current && focusRow(activeIndex)) focusPending.current = false;
-    if (restore.current !== null) {
+    finishRestore.current = () => {
+      if (restore.current === null || restore.current.frame !== null) return;
       const { held, current, fallback } = restore.current;
       const index = matchingRef(held);
       if (!current() || (index !== -1 && focusRow(index))) restore.current = null;
@@ -401,31 +420,42 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
         restore.current = null;
         fallback();
       } else {
-        adopt(index);
-        host.scrollTop = reveal(offsets, index, host.scrollTop, host.clientHeight);
-        readViewport();
+        revealRow(host, index);
       }
-    }
+    };
+    finishRestore.current();
     measureAttached();
   });
 
   useLayoutEffect(() => {
     const host = viewport.current;
-    if (host === null || selection === undefined) return;
-    return registerViewRows(host, (held, current, fallback) => {
-      const index = matchingRef(held);
-      if (index === -1 || !current()) return false;
-      adopt(index);
-      host.scrollTop = reveal(offsets, index, host.scrollTop, host.clientHeight);
-      if (!focusRow(index)) restore.current = { held, current, fallback };
-      readViewport();
-      return true;
+    if (host === null || selection === undefined || siteKey === undefined) return;
+    return registerViewRows(host, {
+      key: siteKey,
+      restore(held, current, fallback) {
+        const index = matchingRef(held);
+        if (index === -1 || !current()) return false;
+        revealRow(host, index);
+        if (!focusRow(index)) {
+          // Let the newly revealed virtual row commit. Resolve its Ref again before focusing.
+          const frame = requestAnimationFrame(() => {
+            if (restore.current?.frame !== frame) return;
+            restore.current.frame = null;
+            finishRestore.current();
+          });
+          restore.current = { held, current, fallback, frame };
+        }
+        return true;
+      },
     });
   });
   useLayoutEffect(() => () => {
     const request = restore.current;
     restore.current = null;
-    if (request !== null) queueMicrotask(request.fallback);
+    if (request !== null) {
+      if (request.frame !== null) cancelAnimationFrame(request.frame);
+      queueMicrotask(request.fallback);
+    }
   }, []);
 
   return (
@@ -455,7 +485,7 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
           }
         }}
       >
-        {mounted.map((index) => {
+        {drawnItems.map(({ index, child }) => {
           const item = items[index]!;
           return (
             <ListRow
@@ -468,7 +498,7 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
               active={index === activeIndex}
               top={offsets[index]!}
             >
-              {drawItem(item.item, index)}
+              {child}
             </ListRow>
           );
         })}

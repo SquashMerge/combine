@@ -147,6 +147,14 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
   fireEvent.click(detailTab);
   await waitFor(() => expect(modal.port.resultSends.at(-1)?.panel).toBe(detail.panel));
   expect(screen.queryByRole('region', { name: 'Patch' })).toBeNull();
+  fireEvent.click(diffTab);
+  await modal.draw(paged, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: true }],
+    { page: { next_cursor: 'page-2', truncated: false } });
+  await waitFor(() => expect(modal.port.resultSends.at(-1)?.resultId).toBe(later));
+  await act(async () => modal.port.resultSends.at(-1)!.resolve(result(paged,
+    [{ path: 'src/import.ts', patch: '', truncated: false }], { page: { next_cursor: null, truncated: true } }, later)));
+  expect(await screen.findByText('src/import.ts')).toBeTruthy();
+  expect(modal.port.pageRequests).toHaveLength(1);
 });
 
 it('shows ordinary loading, empty and failed-without-result states without approving', async () => {
@@ -190,6 +198,53 @@ it('draws an opted-in future View but cannot use that private View as a selectio
   expect(modal.port.selections).toEqual([]);
   expect(modal.port.reports).toEqual([]);
   expect(screen.getByRole('heading', { name: 'Related item' })).toBeTruthy();
+  const row = screen.getByRole('listitem');
+  row.focus();
+  fireEvent.keyDown(row, { key: 'Escape' });
+  expect(modal.close).toHaveBeenCalledTimes(1);
+  expect(modal.port.selections).toEqual([]);
+});
+
+it('keeps refresh on the selected private View with its current result and generation', async () => {
+  const source = view(0, 'checks', 'future/one@1', { title: 'Follow-up result' });
+  const modal = renderModal([source]);
+  await waitFor(() => expect(modal.port.resultSends).toHaveLength(1));
+  await act(async () => modal.port.resultSends[0]!.resolve(result(source, [{ title: 'Refresh this result' }])));
+  await waitFor(() => expect(modal.port.kindSends).toHaveLength(1));
+  await act(async () => modal.port.kindSends[0]!.resolve({
+    version: 1, record: 'future/one@1', title: 'Follow-up result',
+    view: { node: 'list', item: { node: 'text', value: '/title' }, on: { click: [{ type: 'refresh' }] } },
+  }));
+  const cell = await screen.findByText('Refresh this result');
+  const targetGeneration = parseDecimalU64('7');
+  modal.update([{ ...source, plugin: { ...source.plugin,
+    announcement: { ...source.plugin.announcement!, targetGeneration } } }]);
+  fireEvent.click(cell);
+  expect(modal.port.refreshRequests).toHaveLength(1);
+  expect(modal.port.refreshRequests[0]).toMatchObject({ ...scope, panel: source.panel,
+    resultId: source.plugin.announcement!.resultId, targetGeneration, provenance: 'gesture' });
+  await act(async () => modal.port.refreshRequests[0]!.resolve({ outcome: 'admitted' }));
+  expect(modal.port.selections).toEqual([]);
+  expect(modal.port.reports).toEqual([]);
+});
+
+it('aborts a departing tab’s kind pull and ignores a late definition while another tab draws', async () => {
+  const detail = view(0, 'pr-detail', 'combine/pull_request_detail@1');
+  const checks = view(1, 'checks', 'combine/check@1');
+  const modal = renderModal([detail, checks]);
+  await waitFor(() => expect(modal.port.resultSends.at(-1)?.panel).toBe(detail.panel));
+  await act(async () => modal.port.resultSends.at(-1)!.resolve(result(detail, [
+    { pull_request: pr, body_markdown: 'Late PR tab', comments: [] },
+  ])));
+  await waitFor(() => expect(modal.port.kindSends).toHaveLength(1));
+  const late = modal.port.kindSends[0]!;
+  fireEvent.click(screen.getByRole('tab', { name: 'Checks' }));
+  expect(late.signal?.aborted).toBe(true);
+  await act(async () => late.resolve(kind('pr-detail')));
+  await modal.draw(checks, 'checks', [{ name: 'Current Checks tab', state: 'success', subject: { type: 'pull_request', ref } }]);
+  expect(await screen.findByText('Current Checks tab')).toBeTruthy();
+  expect(screen.queryByText('Late PR tab')).toBeNull();
+  expect(screen.queryByText(pr.title)).toBeNull();
 });
 
 const shownHash = '11'.repeat(32);
@@ -246,6 +301,28 @@ it('passive retirement while approving neither restores focus nor takes it back 
   expect(modal.close).not.toHaveBeenCalled();
   fireEvent.keyDown(document.body, { key: 'Escape' });
   expect(modal.close).toHaveBeenCalledTimes(1);
+});
+
+it('does not return focus if approval success and terminal state are committed in the same batch', async () => {
+  const source = untrusted();
+  const modal = renderModal([source]);
+  const opener = screen.getByRole('button', { name: 'Review and approve' });
+  fireEvent.click(opener);
+  await act(async () => modal.port.manifestSends[0]!.resolve(manifest(source.panel)));
+  fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+  const focus = vi.fn();
+  const heading = screen.getByRole('heading', { name: 'Issue detail' });
+  heading.addEventListener('focus', focus);
+  opener.addEventListener('focus', focus);
+  await act(async () => {
+    modal.port.actions[0]!.resolve();
+    await Promise.resolve(); // The explicit return is enqueued, not yet committed.
+    modal.update([]);
+  });
+  expect(screen.getByText('This detail is no longer available.')).toBeTruthy();
+  expect(screen.queryByRole('dialog', { name: 'Approve panel' })).toBeNull();
+  expect(focus).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(document.body);
 });
 
 it('lets nested controls consume Escape and requires a down/up on the same backdrop', () => {

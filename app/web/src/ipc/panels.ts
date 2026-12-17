@@ -369,6 +369,7 @@ class NativeDetail implements DetailActivation, DetailReceiver {
   private readonly pending = new Map<number, DetailPending>();
   private callId = 0;
   private adopted = false;
+  private claimed = false;
   private notify: (() => void) | undefined;
   private readonly deadline = performance.now() + DETAIL_TIMEOUT_MS;
   private readonly timer = setTimeout(() => this.retire(), DETAIL_TIMEOUT_MS);
@@ -472,12 +473,26 @@ class NativeDetail implements DetailActivation, DetailReceiver {
       this.notify = undefined;
       if (ack !== null || !current() || this.views === undefined) throw new PanelRequestError(null, DETAIL_ENDED);
       this.adopted = true;
-      clearTimeout(this.timer);
       return this.views;
     } catch (cause) {
       this.retire();
       throw cause;
     }
+  }
+
+  claim(): readonly DetailView[] | null {
+    if (!this.live || !this.adopted || this.claimed || this.views === undefined) return null;
+    if (performance.now() >= this.deadline) {
+      this.retire();
+      return null;
+    }
+    this.claimed = true;
+    clearTimeout(this.timer);
+    return this.views;
+  }
+
+  isLive(): boolean {
+    return this.live && this.claimed;
   }
 
   retire(): void {
@@ -508,7 +523,7 @@ class NativeDetail implements DetailActivation, DetailReceiver {
     signal?: AbortSignal,
     isLive?: () => boolean,
   ): Promise<T> {
-    if (!this.live || !this.adopted || scope.hostId !== this.scope.hostId
+    if (!this.isLive() || scope.hostId !== this.scope.hostId
       || (scope.space !== undefined && scope.space !== this.scope.space)
       || (scope.nativeSession !== undefined && scope.nativeSession !== this.scope.nativeSession)
       || signal?.aborted || isLive?.() === false || this.callId >= 0xffff_ffff) {

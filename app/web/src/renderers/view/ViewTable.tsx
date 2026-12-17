@@ -394,12 +394,17 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
     disclosures.forEach((details) => details.addEventListener('toggle', onSizeOrToggle));
     sync.current = update;
     update(false);
-    const unregister = registerViewRows(host, (held, current) => {
-      update(true);
-      const selection = committed?.interaction?.selection;
-      if (selection === undefined || !current()) return false;
-      return table?.live.focusCollectionRow((rowId) => committed !== null && /^\/\d+$/.test(rowId)
-        && matchesViewSelection(committed.records, { ...selection, held }, rowId)) ?? false;
+    const unregister = registerViewRows(host, {
+      key: `table:${path}`,
+      restore(held, current) {
+        if (!current()) return false;
+        update(true);
+        const selection = committed?.interaction?.selection;
+        if (selection === undefined || !current()) return false;
+        return table?.live.focusCollectionRow((rowId) => committed !== null && /^\/\d+$/.test(rowId)
+          && matchesViewSelection(committed.records, { ...selection, held }, rowId)) ?? false;
+      },
+      focusControl: () => table?.live.focusCollectionControl() === true,
     });
     return () => {
       unregister();
@@ -418,7 +423,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       setScroller(null);
       retireDropped(true);
     };
-  }, [factory, hooked]);
+  }, [factory, hooked, path]);
 
   return (
     <div className="combine-view__table" data-testid="view-table" data-view-rows="" ref={hostRef}>

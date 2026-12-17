@@ -56,7 +56,7 @@ import {
 } from '../model/layout';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
 import { type DetailScope, type DetailView, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
-import { restoreViewRow, viewElementIsLive, viewRowsAt } from '../renderers/view/viewEvents';
+import { findViewRows, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
 import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, existingTerminalRows, pinTarget } from '../model/tileChooser';
@@ -182,7 +182,7 @@ interface DetailOrigin {
   panel: string;
   tile: string | undefined;
   kindHash: string;
-  collection: number;
+  collection: string;
   value: SelectionValue;
 }
 
@@ -1904,13 +1904,12 @@ export function App({
       return selectedRef.current !== null && sameSpace(selectedRef.current, space) && watching()
         && latest !== undefined && isConnected(latest) && latest.connectionNumber === connection;
     };
-    const draw = gesture.element.closest<HTMLElement>('[data-view-phase="drawn"]');
-    const collection = gesture.element.closest<HTMLElement>('[data-view-rows]');
-    if (draw === null || collection === null) return;
+    const collection = viewRowSite(gesture.element);
+    if (collection === undefined) return;
     const origin = {
       watch, space, panel: request.panelId, kindHash: request.kindHash, value,
       tile: gesture.element.closest<HTMLElement>('[data-tile-id]')?.dataset.tileId,
-      collection: [...draw.querySelectorAll('[data-view-rows]')].indexOf(collection),
+      collection,
     };
     const serial = detailSerial.current;
     if (gesture.via === 'enter') enterFence.current = true;
@@ -1942,7 +1941,8 @@ export function App({
 
   function claimDetail(shown: DetailShowing): boolean {
     const pending = pendingDetail.current;
-    if (pending?.owner !== shown.owner || !pending.current() || shown.views.length === 0) {
+    const views = pending?.owner === shown.owner && pending.current() ? shown.owner.claim() : null;
+    if (views === null) {
       if (pending?.owner === shown.owner) pending.cancel();
       else if (activeDetail.current !== shown.owner) setDetail((current) => current?.owner === shown.owner ? null : current);
       return false;
@@ -1951,7 +1951,7 @@ export function App({
     activeDetail.current = shown.owner;
     endChoices();
     fenceTerminalRefocus(document);
-    setDetail((current) => current?.owner === shown.owner ? { ...current, claimed: true } : current);
+    setDetail((current) => current?.owner === shown.owner ? { ...current, views, claimed: true } : current);
     return true;
   }
 
@@ -1981,23 +1981,32 @@ export function App({
     if (detail !== null || queued === null || canvas === null) return;
     returnDetail.current = null;
     const { origin, serial } = queued;
-    const current = () => detailSerial.current === serial && selectedRef.current !== null
+    const currentSpace = () => detailSerial.current === serial && selectedRef.current !== null
       && sameSpace(selectedRef.current, origin.space) && document.hasFocus()
-      && activeDetail.current === null && focusIntentRef.current?.request.pending !== true;
-    if (!current()) return;
-    const panel = !origin.watch() ? undefined : [...canvas.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]')].find((node) =>
-      node.dataset.panelId === origin.panel && node.closest<HTMLElement>('[data-tile-id]')?.dataset.tileId === origin.tile
-      && viewElementIsLive(node));
-    const draw = [...(panel?.querySelectorAll<HTMLElement>('[data-view-phase="drawn"]') ?? [])].find((node) =>
-      node.dataset.kindHash === origin.kindHash && viewElementIsLive(node));
-    const collection = draw === undefined ? null : viewRowsAt(draw, origin.collection);
-    const fallback = () => {
-      if (!current() || !canvas.isConnected) return;
-      const control = [...(collection?.querySelectorAll<HTMLElement>('input, button') ?? [])].find((node) =>
-        !node.matches(':disabled') && viewElementIsLive(node));
-      (control ?? (panel !== undefined && viewElementIsLive(panel) ? panel : canvas)).focus({ preventScroll: true });
+      && activeDetail.current === null && focusIntentRef.current?.request.pending !== true
+      && shell.current === canvas && canvas.isConnected;
+    if (!currentSpace()) return;
+    if (!origin.watch()) {
+      canvas.focus({ preventScroll: true });
+      return;
+    }
+    const current = () => currentSpace() && origin.watch();
+    const findOrigin = () => {
+      const panel = [...canvas.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]')].find((node) =>
+        node.dataset.panelId === origin.panel && node.closest<HTMLElement>('[data-tile-id]')?.dataset.tileId === origin.tile
+        && viewElementIsLive(node));
+      const draw = [...(panel?.querySelectorAll<HTMLElement>('[data-view-phase="drawn"]') ?? [])].find((node) =>
+        node.dataset.kindHash === origin.kindHash && viewElementIsLive(node));
+      return { panel, collection: draw === undefined ? null : findViewRows(draw, origin.collection) };
     };
-    if (collection === null || !restoreViewRow(collection, origin.value, () => current() && origin.watch(), fallback)) fallback();
+    const fallback = () => {
+      if (!current()) return;
+      const { panel, collection } = findOrigin();
+      if (collection !== null && focusViewRowsControl(collection)) return;
+      (panel ?? canvas).focus({ preventScroll: true });
+    };
+    const { collection } = findOrigin();
+    if (collection === null || !restoreViewRow(collection, origin.value, current, fallback)) fallback();
   }, [detail]);
 
   const retry = useCallback((name: string) => void port.retryHost(name), [port]);
@@ -2266,6 +2275,7 @@ export function App({
     {detail !== null && (
       <DetailModal scope={detail.scope} views={detail.views} port={detail.owner.port}
         claim={() => claimDetail(detail)} onClose={() => closeDetail(detail)}
+        ownerIsLive={() => detail.owner.isLive() && detail.origin.watch()}
         {...(openUrlPort === undefined ? {} : { openUrlPort })}
       />
     )}

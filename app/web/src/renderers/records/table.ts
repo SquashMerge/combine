@@ -142,6 +142,7 @@ export interface LiveTable extends TableHandle {
   /** Update the hooked collection's held selection and retained cell interactions. */
   syncSelection(reveal?: boolean): void;
   focusCollectionRow(matches: (rowId: string) => boolean): boolean;
+  focusCollectionControl(): boolean;
   /**
    * Scrolls to where the table's memory says the last draw was scrolled, clamped to this draw's
    * content. Call it once, when the drawn table first has its geometry, before `setView`.
@@ -1279,6 +1280,12 @@ export function drawTable(
       if (index === -1) return false;
       setActive(index, true, 'key');
       return body.contains(document.activeElement);
+    },
+    focusCollectionControl() {
+      // This filter belongs to the collection, unlike a control in a bound row.
+      if (controlsInactive() || filter.disabled || !viewElementIsLive(filter)) return false;
+      filter.focus(NO_SCROLL);
+      return document.activeElement === filter;
     },
     dispose() {
       detachStatus?.();

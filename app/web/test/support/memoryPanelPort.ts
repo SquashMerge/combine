@@ -5,6 +5,7 @@ import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { JsonObject } from '../../src/model/records';
 import {
   type DetailScope,
+  type DetailEvent,
   type DetailSource,
   type DetailView,
   type ExecutionManifest,
@@ -64,6 +65,7 @@ export interface PanelRefreshSend extends PanelRefreshRequest {
 export interface KindSend {
   hostId: HostId;
   hash: string;
+  signal?: AbortSignal;
   resolve: (definition: JsonObject) => void;
   reject: (error: PanelRequestError) => void;
 }
@@ -228,9 +230,9 @@ export class MemoryPanelPort implements PanelPort {
     });
   }
 
-  fetchKind(hostId: HostId, hash: string): Promise<JsonObject> {
+  fetchKind(hostId: HostId, hash: string, signal?: AbortSignal): Promise<JsonObject> {
     return new Promise<JsonObject>((resolve, reject) => {
-      this.kindSends.push({ hostId, hash, resolve, reject });
+      this.kindSends.push({ hostId, hash, resolve, reject, ...(signal === undefined ? {} : { signal }) });
     });
   }
 
@@ -380,6 +382,8 @@ export class HeldDetail implements DetailActivation {
   refuse: (() => void) | undefined;
   private views: readonly DetailView[] = [];
   private adopted = false;
+  private claimed = false;
+  private readonly deadline = performance.now() + 5_000;
 
   constructor(
     private readonly ordinary: MemoryPanelPort,
@@ -410,8 +414,27 @@ export class HeldDetail implements DetailActivation {
   }
 
   update(views: readonly DetailView[]): void {
+    if (views.length === 0) {
+      this.retire();
+      return;
+    }
     this.views = views;
     if (this.adopted && !this.retired) this.onState(views);
+  }
+
+  admit(outcome: Extract<DetailEvent, { type: 'admission' }>['detailOutcome']): void {
+    if (outcome === 'opened') this.adoption?.();
+    else this.retire();
+  }
+
+  claim(): readonly DetailView[] | null {
+    if (!this.adopted || this.retired || this.claimed || performance.now() >= this.deadline) return null;
+    this.claimed = true;
+    return this.views;
+  }
+
+  isLive(): boolean {
+    return this.claimed && !this.retired;
   }
 
   retire(): void {

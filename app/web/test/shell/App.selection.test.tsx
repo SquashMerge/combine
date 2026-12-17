@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultClientState, emptySpaceState, type ClientState } from '../../src/model/clientState';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import { PANELS_LOADING, PanelRequestError, type DetailView, type PanelList, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
+import { PANELS_LOADING, PanelRequestError, parseDetailEvent, type DetailView, type PanelList, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
 import { App } from '../../src/shell/App';
 import { forgetViewTables } from '../../src/panels/viewTableMemory';
@@ -470,7 +470,7 @@ describe('App private detail from the committed row', () => {
     expect(owner.mutation).toMatchObject({ key: 'selected_pr', valueJson: JSON.stringify(pr.ref) });
     // The independent authority decides that Checks is pinned, even while it isn't painted.
     applied(app.panels, owner.mutation!);
-    await act(async () => owner.refuse?.());
+    await act(async () => owner.admit('pinned'));
     expect(screen.queryByTestId('detail-modal')).toBeNull();
     expect(document.activeElement).toBe(row);
     expect(app.panels.selections).toHaveLength(1);
@@ -545,19 +545,225 @@ describe('App private detail from the committed row', () => {
   });
 
   it('falls back to the originating panel, not an unrelated row, when the selected Ref is gone', async () => {
+    measureRows();
+    const kind = { ...definition(), view: { node: 'list', item: { node: 'stack', children: [
+      { node: 'text', value: '/title' },
+      { node: 'table', items: '/nested', columns: [{ label: 'Child', cell: { node: 'text', value: '/label' } }] },
+    ] }, on: { click: [{ type: 'select', value: '/ref' }] } } };
+    const item = { ...ROW, nested: [{ label: 'Inner cell' }] };
+    const app = await detailSource({ kind, records: [item] });
+    fireEvent.click(await screen.findByText(item.title));
+    await finishDetail(app.activations[0]!, app.panels);
+    app.authority(null, false, [summary('a', '11', { freshPublication: false })]);
+    await waitFor(() => expect(app.panels.resultSends.at(-1)?.resultId).toBe('11'));
+    const other = { ...item, title: 'Other row', ref: { ...ROW.ref, id: '8' } };
+    await act(async () => app.panels.resultSends.at(-1)!.resolve(result('a', '11', [other])));
+    await act(async () => app.panels.kindSends.at(-1)!.resolve(kind));
+    fireEvent.click(screen.getByTestId('detail-close'));
+    expect(screen.getByLabelText('Filter rows')).toBeTruthy(); // The nested collection is not a fallback.
+    expect(document.activeElement).toBe(document.querySelector('section[data-panel-id="a"]'));
+    expect(app.panels.selections).toHaveLength(1);
+  });
+
+  it.each(['plain predecessor', 'same-Ref predecessor'] as const)(
+    'preserves the later gesture’s exact proof during a %s flight', async (mode) => {
+      const panels = new MemoryPanelPort();
+      const owners = holdDetailActivations(panels);
+      const app = await lists({ panels });
+      const first = app.row('a').closest<HTMLElement>('[role="listitem"]')!;
+      first.focus();
+      if (mode === 'plain predecessor') fireEvent.keyDown(first, { key: 'Escape' });
+      else fireEvent.click(first);
+      const earlier = panels.selections[0]!;
+      const second = app.row('b').closest<HTMLElement>('[role="listitem"]')!;
+      fireEvent.click(second);
+      const successor = owners.at(-1)!;
+      expect(owners).toHaveLength(mode === 'plain predecessor' ? 1 : 2);
+      expect(successor.source).toMatchObject({ sourcePanel: 'b', firstResultId: '20', rowResultId: '20', rowIndex: 0 });
+      expect(successor.mutation).toBeUndefined();
+      expect(panels.selections).toHaveLength(1);
+      if (mode === 'same-Ref predecessor') expect(owners[0]?.retired).toBe(true);
+      applied(panels, earlier);
+      expect(panels.selections).toHaveLength(2);
+      expect(successor.mutation).toMatchObject({ key: 'selected_issue', valueJson: JSON.stringify(ROW.ref) });
+      expect(successor.mutation?.mutation).not.toBe(earlier.mutation);
+      if (mode === 'same-Ref predecessor') {
+        expect(app.state.writes.at(-1)).toMatchObject({ state: { selectionState: { selected_issue: JSON.stringify(ROW.ref) } } });
+      }
+      await finishDetail(successor, panels);
+      expect(screen.getByTestId('detail-modal')).toBeTruthy();
+      expect(panels.selections).toHaveLength(2);
+    },
+  );
+
+  it.each(['competing commit', 'lost authority', 'native not ready', 'reconnect'] as const)(
+    'does not send waiting detail proof after %s', async (mode) => {
+      const panels = new MemoryPanelPort();
+      const owners = holdDetailActivations(panels);
+      const app = await lists({ panels });
+      const opener = app.row('a').closest<HTMLElement>('[role="listitem"]')!;
+      opener.focus();
+      fireEvent.keyDown(opener, { key: 'Escape' });
+      const earlier = panels.selections[0]!;
+      fireEvent.click(app.row('b'));
+      const later = owners[0]!;
+      expect(later.mutation).toBeUndefined();
+      if (mode === 'reconnect') {
+        act(() => panels.emit({ kind: 'disconnected', hostId: HOST_A, nativeSession: NATIVE }));
+        await waitFor(() => expect(app.layout.calls.filter((call) => call.kind === 'watch')).toHaveLength(2));
+        app.authority(null, true, [summary('a', '11'), summary('b', '21')], '8' as DecimalU64);
+        applied(panels, earlier);
+        expect(panels.selections).toHaveLength(1);
+      } else if (mode === 'lost authority') {
+        app.authority(PANELS_LOADING, false);
+        applied(panels, earlier);
+        expect(panels.selections).toHaveLength(1);
+        app.authority(null, false, [summary('a', '10'), summary('b', '20')]);
+        expect(panels.selections).toHaveLength(2);
+      } else if (mode === 'native not ready') {
+        unavailable(panels, earlier);
+        expect(panels.selections).toHaveLength(1);
+        app.authority(null, false, [summary('a', '10'), summary('b', '20')]);
+        const retried = panels.selections[1]!;
+        expect(retried.valueJson).toBeNull();
+        applied(panels, retried);
+        expect(panels.selections).toHaveLength(3);
+      } else {
+        act(() => panels.emit({ ...earlier, kind: 'selection_reply', outcome: 'ignored',
+          valueJson: JSON.stringify({ ...ROW.ref, id: '19' }) }));
+        expect(panels.selections).toHaveLength(2);
+      }
+      expect(later.retired).toBe(true);
+      expect(later.mutation).toBeUndefined();
+      expect(screen.queryByTestId('detail-modal')).toBeNull();
+    },
+  );
+
+  it.each(['terminal state', 'deadline'] as const)(
+    'never focuses after %s between adoption and claiming, even when the row and watch stand', async (mode) => {
+      const now = vi.spyOn(performance, 'now').mockReturnValue(0);
+      const panels = new MemoryPanelPort();
+      const owners = holdDetailActivations(panels);
+      const app = await lists({ panels });
+      const row = app.row('a').closest<HTMLElement>('[role="listitem"]')!;
+      fireEvent.click(row);
+      const owner = owners[0]!;
+      const claim = vi.spyOn(owner, 'claim');
+      const focus = vi.fn((event: FocusEvent) => {
+        const target = event.target;
+        return target instanceof HTMLElement && target.closest('[data-testid="detail-modal"]') !== null;
+      });
+      document.addEventListener('focusin', focus);
+      try {
+        owner.update([loadingDetail]);
+        applied(panels, owner.mutation!);
+        await act(async () => {
+          owner.adoption?.();
+          await Promise.resolve();
+          expect(screen.queryByTestId('detail-modal')).toBeNull();
+          if (mode === 'terminal state') owner.update([]);
+          else now.mockReturnValue(5_000);
+        });
+        expect(claim).toHaveBeenCalledTimes(1);
+        expect(screen.queryByTestId('detail-modal')).toBeNull();
+        expect(focus.mock.results.some(({ value }) => value === true)).toBe(false);
+        expect(document.activeElement).toBe(row);
+        expect(owner.receiptDelivered).toBe(true);
+        expect(panels.selections).toHaveLength(1);
+      } finally {
+        document.removeEventListener('focusin', focus);
+      }
+    },
+  );
+
+  it.each(['none', 'interaction', 'watch loss'] as const)(
+    'restores the same semantic list through a collection shift and real virtualization (%s)', async (interrupt) => {
+      measureRows();
+      const records = [{ ...ROW, hints: [{ text: 'Temporary collection' }] }];
+      const listView = (label: string) => ({ ...definition().view as JsonObject,
+        item: { node: 'text', value: `${label} {/title}` } });
+      const kind = { ...definition(), view: { node: 'stack', children: [
+        { node: 'list', items: '/hints', item: { node: 'text', value: '/text' }, empty: { node: 'empty', text: 'No hints' } },
+        listView('Origin:'), listView('Other:'),
+      ] } };
+      const app = await detailSource({ kind, records });
+      expect(screen.getAllByTestId('view-list')).toHaveLength(3);
+      fireEvent.click(bodyRow('Origin: Selected issue'));
+      await finishDetail(app.activations[0]!, app.panels);
+      app.authority(null, false, [summary('a', '11', { freshPublication: false })]);
+      await waitFor(() => expect(app.panels.resultSends.at(-1)?.resultId).toBe('11'));
+      const refilled = Array.from({ length: 80 }, (_, index) => ({
+        ...ROW, title: `Other issue ${index}`, ref: { ...ROW.ref, id: String(index + 100) }, hints: [],
+      }));
+      await act(async () => app.panels.resultSends.at(-1)!.resolve(result('a', '11', [...refilled, { ...ROW, hints: [] }])));
+      await act(async () => app.panels.kindSends.at(-1)!.resolve(kind));
+      expect(screen.getAllByTestId('view-list')).toHaveLength(2);
+      const viewport = screen.getAllByTestId('view-list')[0]!;
+      viewport.scrollTop = 0;
+      fireEvent.scroll(viewport);
+      expect(within(viewport).queryByText('Origin: Selected issue')).toBeNull();
+
+      const frames: FrameRequestCallback[] = [];
+      vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => frames.push(callback));
+      fireEvent.click(screen.getByTestId('detail-close'));
+      expect(viewport.scrollTop).toBeGreaterThan(0);
+      const restored = bodyRow('Origin: Selected issue');
+      expect(document.activeElement).not.toBe(restored);
+      expect(frames).not.toHaveLength(0);
+      if (interrupt === 'interaction') {
+        const outside = screen.getByRole('button', { name: 'alpha' });
+        fireEvent.pointerDown(outside);
+        outside.focus();
+      } else if (interrupt === 'watch loss') {
+        act(() => app.panels.emit({ kind: 'disconnected', hostId: HOST_A, nativeSession: NATIVE }));
+      }
+      const before = document.activeElement;
+      act(() => { for (const callback of frames.splice(0)) callback(performance.now()); });
+      expect(document.activeElement).toBe(interrupt === 'none' ? restored : before);
+      expect(app.panels.selections).toHaveLength(1);
+    },
+  );
+
+  it('retires on changed agent input, not on same-input refresh, and does not retarget or focus again', async () => {
     const panels = new MemoryPanelPort();
     const owners = holdDetailActivations(panels);
     const app = await lists({ panels });
     fireEvent.click(app.row('a'));
-    await finishDetail(owners[0]!, panels);
+    const owner = owners[0]!;
+    await finishDetail(owner, panels);
+    const heading = screen.getByRole('heading', { name: 'Issue detail' });
+    const close = screen.getByTestId('detail-close');
+    close.focus();
     app.authority(null, false, [summary('a', '11', { freshPublication: false }), summary('b', '20')]);
     await waitFor(() => expect(panels.resultSends.at(-1)?.resultId).toBe('11'));
-    const other = { ...ROW, title: 'Other row', ref: { ...ROW.ref, id: '8' } };
-    await act(async () => panels.resultSends.at(-1)!.resolve(result('a', '11', [other])));
+    await act(async () => panels.resultSends.at(-1)!.resolve(result('a', '11', [ROW])));
     await act(async () => panels.kindSends.at(-1)!.resolve(definition()));
-    fireEvent.click(screen.getByTestId('detail-close'));
-    expect(document.activeElement).toBe(document.querySelector('section[data-panel-id="a"]'));
+    expect(heading.isConnected).toBe(true);
+    expect(owner.isLive()).toBe(true);
+    expect(document.activeElement).toBe(close);
+
+    app.authority(null, false, [summary('a', '12', { freshPublication: false }), summary('b', '20')]);
+    await waitFor(() => expect(panels.resultSends.at(-1)?.resultId).toBe('12'));
+    const agentInput = { ...ROW, title: 'Agent-selected input', ref: { ...ROW.ref, id: '42' } };
+    await act(async () => panels.resultSends.at(-1)!.resolve(result('a', '12', [agentInput])));
+    await act(async () => panels.kindSends.at(-1)!.resolve(definition()));
+    expect(screen.getByText(agentInput.title)).toBeTruthy();
+    expect(document.activeElement).toBe(close);
+
+    // A changed followed value is daemon authority: the webview receives this terminal
+    // snapshot on the owner, not a new local gesture or a new activation to display.
+    const { detailModal: { stateRetired } } = JSON.parse(readFileSync(
+      resolve(import.meta.dirname, '../fixtures/panels-event.json'), 'utf8',
+    ));
+    const { event } = parseDetailEvent(stateRetired);
+    if (event.type !== 'state') throw new Error('Expected a terminal modal snapshot');
+    act(() => owner.update(event.views));
+    act(() => owner.update([{ ...loadingDetail, title: 'An unrelated selection' }]));
+    expect(screen.getByText('This detail is no longer available.')).toBeTruthy();
+    expect(screen.queryByText('An unrelated selection')).toBeNull();
+    expect(document.activeElement).toBe(close);
     expect(panels.selections).toHaveLength(1);
+    expect(owners).toHaveLength(1);
   });
 
   it('never arms detail from restore, a replayed receipt, a refreshed draw, or a reconnect', async () => {

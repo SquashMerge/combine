@@ -15,19 +15,36 @@ const boundaries = new WeakSet<Element>();
 const links = new WeakSet<Element>();
 const events = ['click', 'dblclick', 'contextmenu', 'keydown'] as const;
 type RestoreRow = (value: SelectionValue, current: () => boolean, fallback: () => void) => boolean;
-const collections = new WeakMap<HTMLElement, RestoreRow>();
+interface CollectionSite {
+  key: string;
+  restore: RestoreRow;
+  focusControl?(): boolean;
+}
+const collections = new WeakMap<HTMLElement, CollectionSite>();
 
-export function registerViewRows(element: HTMLElement, restore: RestoreRow): () => void {
-  collections.set(element, restore);
+export function registerViewRows(element: HTMLElement, site: CollectionSite): () => void {
+  collections.set(element, site);
   return () => { collections.delete(element); };
 }
 
-export function viewRowsAt(draw: HTMLElement, index: number): HTMLElement | null {
-  return draw.querySelectorAll<HTMLElement>('[data-view-rows]').item(index);
+export function viewRowSite(row: HTMLElement): string | undefined {
+  const collection = row.closest<HTMLElement>('[data-view-rows]');
+  return collection === null ? undefined : collections.get(collection)?.key;
+}
+
+export function findViewRows(draw: HTMLElement, key: string): HTMLElement | null {
+  for (const element of draw.querySelectorAll<HTMLElement>('[data-view-rows]')) {
+    if (collections.get(element)?.key === key && viewElementIsLive(element)) return element;
+  }
+  return null;
 }
 
 export function restoreViewRow(collection: HTMLElement, value: SelectionValue, current: () => boolean, fallback: () => void): boolean {
-  return viewElementIsLive(collection) && collections.get(collection)?.(value, current, fallback) === true;
+  return viewElementIsLive(collection) && collections.get(collection)?.restore(value, current, fallback) === true;
+}
+
+export function focusViewRowsControl(collection: HTMLElement): boolean {
+  return viewElementIsLive(collection) && collections.get(collection)?.focusControl?.() === true;
 }
 
 export function registerViewBoundary(element: Element): () => void {

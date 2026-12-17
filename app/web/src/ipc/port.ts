@@ -207,5 +207,8 @@ export interface DetailActivation {
   receipt(reply: SelectionReply): void;
   /** Resolves only with an adopted, still current snapshot. */
   adopt(isCurrent: () => boolean): Promise<readonly DetailView[]>;
+  /** Consumes the UI focus claim before the original activation deadline, using the latest state. */
+  claim(): readonly DetailView[] | null;
+  isLive(): boolean;
   retire(): void;
 }

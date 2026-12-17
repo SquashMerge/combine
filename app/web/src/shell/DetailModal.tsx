@@ -15,6 +15,7 @@ interface DetailModalProps {
   openUrlPort?: OpenUrlPort;
   /** Claim immediately before moving focus. The activating gesture may have lost the race. */
   claim(): boolean;
+  ownerIsLive?(): boolean;
   onClose(): void;
 }
 
@@ -35,10 +36,10 @@ function DetailViewBody({ scope, view, port, openUrlPort, onReview }: {
   onReview(panel: string, opener: HTMLButtonElement): void;
 }) {
   const latest = useRef<DetailView | null>(view);
+  latest.current = view;
   useLayoutEffect(() => {
-    latest.current = view;
     return () => { latest.current = null; };
-  }, [view]);
+  }, []);
   const attempts = useMemo(() => createPageAttempts(
     () => latest.current !== null,
     (offer) => {
@@ -54,7 +55,7 @@ function DetailViewBody({ scope, view, port, openUrlPort, onReview }: {
   />;
 }
 
-export function DetailModal({ scope, views, port, openUrlPort, claim, onClose }: DetailModalProps) {
+export function DetailModal({ scope, views, port, openUrlPort, claim, ownerIsLive, onClose }: DetailModalProps) {
   const id = useId();
   const [title] = useState(() => views[0]?.title || 'Detail');
   const [tabs] = useState(() => views.map((view) => view.title || 'Detail'));
@@ -65,7 +66,7 @@ export function DetailModal({ scope, views, port, openUrlPort, claim, onClose }:
   const [review, setReview] = useState<{ panel: string; opener: HTMLElement } | null>(null);
   const [ownsFocus, setOwnsFocus] = useState(false);
   const reviewing = review !== null && views.some((view) => view.panel === review.panel) ? review : null;
-  const returnFromReview = useRef<HTMLElement | null>(null);
+  const returnFromReview = useRef<typeof review>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
@@ -80,10 +81,12 @@ export function DetailModal({ scope, views, port, openUrlPort, claim, onClose }:
   useLayoutEffect(() => {
     if (reviewing !== null) return;
     if (review !== null) setReview(null); // Passive retirement does not restore the invoker.
-    const target = returnFromReview.current;
+    const returned = returnFromReview.current;
     returnFromReview.current = null;
-    if (target !== null) giveFocusTo(dialog.current, viewElementIsLive(target) ? target : heading.current);
-  }, [review, reviewing]);
+    if (returned !== null && ownerIsLive?.() !== false && views.some((view) => view.panel === returned.panel)) {
+      giveFocusTo(dialog.current, viewElementIsLive(returned.opener) ? returned.opener : heading.current);
+    }
+  }, [ownerIsLive, review, reviewing, views]);
   useEffect(() => {
     if (!ownsFocus || reviewing !== null) return;
     // Passive retirement can remove the focused View or sheet. Do not take focus back
@@ -183,7 +186,7 @@ export function DetailModal({ scope, views, port, openUrlPort, claim, onClose }:
       {reviewing !== null && (
         <ApproveSheet hostId={scope.hostId} space={scope.space} panel={reviewing.panel} port={port} detail
           onClose={() => {
-            returnFromReview.current = reviewing.opener;
+            returnFromReview.current = reviewing;
             setReview(null);
           }}
         />

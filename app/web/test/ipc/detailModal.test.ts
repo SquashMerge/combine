@@ -58,6 +58,7 @@ it('adopts only after the ordinary selection receipt has reduced', async () => {
   expect(invoke).not.toHaveBeenCalledWith(commands.detailModalCall, calls.adopt!.args);
   emit(events.selectionApplied);
   await expect(opening).resolves.toMatchObject([{ panel: '@detail/7/0', state: 'failed', title: 'Issue detail' }]);
+  expect(owner.claim()).not.toBeNull();
   expect(invoke).toHaveBeenLastCalledWith(commands.detailModalCall, calls.adopt!.args);
   owner.retire();
   expect(invoke).toHaveBeenLastCalledWith(commands.detailModalCall, calls.retire!.args);
@@ -65,7 +66,7 @@ it('adopts only after the ordinary selection receipt has reduced', async () => {
   stop();
 });
 
-async function openDetail() {
+async function openDetail(claim = true) {
   const port = createTauriPanelPort();
   const changed = vi.fn();
   const owner = port.beginDetail!(scope, source, changed);
@@ -83,8 +84,54 @@ async function openDetail() {
   emit(events.detailModal.admissionOpened);
   await ack;
   await opening;
+  if (claim) expect(owner.claim()).not.toBeNull();
   return { owner, changed, ordinary, stop };
 }
+
+it('still checks the original deadline at the UI focus claim even if its timer has not run', async () => {
+  const deadline = performance.now() + 5_000;
+  const { owner, ordinary, stop } = await openDetail(false);
+  // Simulate a delayed commit while the timer callback is still waiting in the event loop.
+  vi.spyOn(performance, 'now').mockReturnValue(deadline);
+  expect(owner.claim()).toBeNull();
+  expect(invoke).toHaveBeenLastCalledWith(commands.detailModalCall, calls.retire!.args);
+  expect(ordinary).toHaveBeenCalledExactlyOnceWith(events.selectionApplied);
+  stop();
+});
+
+it('cannot claim after the same activation retires between adoption and focus', async () => {
+  const { owner, changed, ordinary, stop } = await openDetail(false);
+  emit(events.detailModal.stateRetired);
+  expect(owner.claim()).toBeNull();
+  expect(changed).toHaveBeenCalledExactlyOnceWith([]);
+  expect(ordinary).toHaveBeenCalledExactlyOnceWith(events.selectionApplied);
+  stop();
+});
+
+it.each([
+  ['refused', events.selectionRefused, events.detailModal.admissionRefused],
+  ['pinned', events.selectionApplied, {
+    ...events.detailModal.admissionOpened, event: { ...events.detailModal.admissionOpened.event, detailOutcome: 'pinned' },
+  }],
+])('consumes the real %s admission shape without adopting or suppressing the selection receipt', async (_name, receipt, snapshot) => {
+  const port = createTauriPanelPort();
+  const changed = vi.fn();
+  const ordinary = vi.fn();
+  const owner = port.beginDetail!(scope, source, changed);
+  const stop = await port.onPanelsEvent(ordinary);
+  const opening = owner.adopt(() => true).catch((cause: unknown) => cause);
+  await owner.enqueue(mutation, () => true);
+  emit(events.detailModal.stateActive);
+  emit(receipt);
+  emit(snapshot);
+  expect(await opening).toBeInstanceOf(Error);
+  owner.receipt(ordinary.mock.calls[0]![0]);
+  expect(owner.claim()).toBeNull();
+  expect(invoke).not.toHaveBeenCalledWith(commands.detailModalCall, calls.adopt!.args);
+  expect(changed).not.toHaveBeenCalled();
+  expect(ordinary).toHaveBeenCalledExactlyOnceWith(receipt);
+  stop();
+});
 
 const handle = '@detail/7/0';
 const hash = 'ef'.repeat(32);
