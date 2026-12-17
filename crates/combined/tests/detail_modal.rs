@@ -871,6 +871,169 @@ fn github_only_opens_a_complete_unambiguous_set_from_the_chosen_install() {
 }
 
 #[test]
+fn github_pr_private_views_run_all_three_shipped_loaders() {
+    let scratch = ShortTempDir::new();
+    let program = scratch.path().join("fixture-gh");
+    let pr = json!({
+        "number":7, "url":"https://github.com/acme/other/pull/7", "title":"Cross-repo PR",
+        "state":"OPEN", "isDraft":false, "author":{"login":"dev"},
+        "updatedAt":"2026-12-01T00:00:00Z", "headRefName":"feature", "baseRefName":"main",
+        "additions":1, "deletions":0, "body":"Private details", "comments":[],
+        "reviewDecision":"APPROVED", "statusCheckRollup":[], "assignees":[]
+    });
+    write_executable(
+        &program,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = list ]; then
+    cat <<'PR'
+[{pr}]
+PR
+    exit 0
+fi
+test "$2" = 7 && test "$3" = github.com/acme/other || exit 91
+case "$1" in
+  view)
+    cat <<'PR'
+{pr}
+PR
+    ;;
+  checks)
+    printf '%s\n' '[{{"name":"build","state":"SUCCESS","bucket":"pass","link":"","startedAt":"0001-01-01T00:00:00Z","completedAt":"0001-01-01T00:00:00Z"}},{{"name":"lint","state":"FAILURE","bucket":"fail","link":"","startedAt":"0001-01-01T00:00:00Z","completedAt":"0001-01-01T00:00:00Z"}}]'
+    ;;
+  diff)
+    cat <<'PATCH'
+diff --git a/a.txt b/a.txt
+new file mode 100644
+index 0000000..abcd123
+--- /dev/null
++++ b/a.txt
+@@ -0,0 +1 @@
++text
+PATCH
+    ;;
+  *) exit 92 ;;
+esac
+"#
+        ),
+    );
+    let mut config = json!({"version":1,"cli":[
+        {"label":"github-prs","program":program,"args":["list","{limit}"],
+         "slots":{"limit":{"type":"integer","min":1,"max":200}},"output":"json","timeout_ms":1000}
+    ]});
+    for (label, action, output) in [
+        ("github-pr-detail", "view", "json"),
+        ("github-pr-checks", "checks", "json"),
+        ("github-pr-diff", "diff", "text"),
+    ] {
+        config["cli"].as_array_mut().unwrap().push(json!({
+            "label":label,"program":program,"args":[action,"{number}","{repo}"],
+            "slots":{"number":{"type":"integer","min":1,"max":2147483647},
+                "repo":{"type":"string","pattern":"github\\.com/[a-z-]+/[a-z-]+"}},
+            "output":output,"timeout_ms":1000,
+        }));
+    }
+    let parsed = parse_host_settings(&config.to_string()).unwrap();
+    for label in [
+        "github-prs",
+        "github-pr-detail",
+        "github-pr-checks",
+        "github-pr-diff",
+    ] {
+        config["approvals"][label] = json!(parsed.entry(label).unwrap().definition_hash);
+    }
+    let trust = Arc::new(FixedHostTrust::new());
+    install(&trust, "github");
+    let server = PanelServer::start(PanelServerConfig {
+        host_trust: Some(trust),
+        sources: Some(cli_broker(
+            &scratch,
+            Arc::new(FixedSettings::loaded(&config.to_string())),
+        )),
+        ..Default::default()
+    });
+    let space = &server.space.0;
+    server.store.write_outside(
+        &server.space,
+        "panels/list/panel.json",
+        json!({"version":1,"plugin":"github@2/pull-requests"})
+            .to_string()
+            .into_bytes(),
+    );
+    server.store.write_outside(
+        &server.space,
+        "layout.json",
+        json!({"version":1,"root":{"type":"tile","id":"main","panels":["list"],"active":"list"}})
+            .to_string()
+            .into_bytes(),
+    );
+    server.spawn_terminal();
+    server.wait_listed(Path::new(space));
+    let (mut client, _) = WireClient::open(&server.socket);
+    watch(&mut client, space, 1);
+    let list = source_panel(&client, |panel| panel.manifest_hash.is_some());
+    approve(&mut client, space, "list", list.manifest_hash.unwrap(), 2);
+    watch(&mut client, space, 3);
+    let first = source_panel(&client, |panel| panel.announcement.is_some())
+        .announcement
+        .unwrap();
+    let selected = json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"});
+    client.send(&ClientMessage::SelectDetailRow(SelectDetailRow::new(
+        RequestId(4),
+        space.clone(),
+        "selected_pr".to_owned(),
+        SelectionJson::new(selected.to_string()).unwrap(),
+        "list".to_owned(),
+        first.result_id,
+        first.result_id,
+        0,
+        first.target_generation,
+    )));
+    assert_eq!(outcome(&client, 4), DetailOutcome::Opened);
+    let opened = snapshot(&client, 4, |state| !state.views.is_empty());
+    assert_eq!(opened.views.len(), 3);
+    for (i, view) in opened.views.iter().enumerate() {
+        let shown = manifest(&mut client, space, &view.panel, 5 + 3 * i as u64);
+        let ready = |state: &DetailModalState| {
+            let view = &state.views[i];
+            assert_ne!(view.state, PanelState::Failed, "{:?}", view.error);
+            view.plugin.announcement.is_some()
+        };
+        let observed = approve(
+            &mut client,
+            space,
+            &view.panel,
+            shown.manifest_hash,
+            6 + 3 * i as u64,
+        );
+        let state = observed
+            .into_iter()
+            .find(ready)
+            .unwrap_or_else(|| snapshot(&client, 4, ready));
+        let body = pull_result(&mut client, space, &state.views[i], 7 + 3 * i as u64);
+        match i {
+            0 => {
+                assert_eq!(body["records"][0]["pull_request"]["ref"], selected);
+                assert_eq!(body["records"][0]["body_markdown"], "Private details");
+            }
+            1 => {
+                assert_eq!(body["records"][0]["state"], "Passed");
+                assert_eq!(body["records"][1]["state"], "Failed");
+                assert_eq!(body["records"][1]["subject"]["ref"], selected);
+            }
+            2 => {
+                assert_eq!(body["records"][0]["path"], "a.txt");
+                assert!(body["records"][0]["patch"]
+                    .as_str()
+                    .unwrap()
+                    .contains("+text"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn jira_and_linear_keep_required_parameter_provenance_in_the_private_manifest() {
     for (family, source, params, settings, selected, expected) in [
         (
