@@ -1,17 +1,22 @@
 #![cfg(feature = "test-support")]
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combine_protocol::*;
-use combined::adapters::{fs::project_dirs::FsProjectDirs, sources::CliRunner};
+use combined::adapters::{
+    fs::project_dirs::FsProjectDirs,
+    loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine},
+    sources::{CliRunner, McpBroker},
+};
 use combined::core::{SourceBroker, SourceParts};
 use combined::model::{parse_host_settings, ManifestApproval, Origin, Scope, ValueApproval};
-use combined::ports::HostTrust;
+use combined::ports::{ApprovedMcp, HostTrust, McpExecution, McpFailure, McpResult, McpRunner};
 use combined::testing::{
-    write_executable, FakeWallClock, FixedHostTrust, FixedSettings, HeldLoaderEngine, NoMcpRunner,
-    PanelServer, PanelServerConfig, ShortTempDir, WireClient, ANSWER_WAIT,
+    write_executable, FakeSourceRunner, FakeWallClock, FixedHostTrust, FixedSettings,
+    HeldLoaderEngine, NoMcpRunner, PanelServer, PanelServerConfig, ShortTempDir, WireClient,
+    ANSWER_WAIT,
 };
 use combined::wiring::clock::MonotonicClock;
 use serde_json::{json, Value};
@@ -560,6 +565,8 @@ esac
     watch(&mut client, space, 1);
     let list = source_panel(&client, |panel| panel.manifest_hash.is_some());
     approve(&mut client, space, "list", list.manifest_hash.unwrap(), 2);
+    // A result can arrive before the approval receipt.
+    watch(&mut client, space, 8);
     let first = source_panel(&client, |panel| panel.announcement.is_some())
         .announcement
         .unwrap();
@@ -916,4 +923,182 @@ fn restart_private_approval_has_no_preferential_history() {
     );
     held_result(&draw.engine, 4, empty());
     assert!(manifest(&mut draw.owner, &space, handle, 5).approved);
+}
+
+#[derive(Default)]
+struct LinearStub(Mutex<Vec<(String, Value)>>);
+
+#[async_trait::async_trait]
+impl McpRunner for LinearStub {
+    fn eligible(&self, _: &ApprovedMcp) -> Result<(), McpFailure> {
+        Ok(())
+    }
+
+    async fn execute(&self, execution: McpExecution) -> Result<McpResult, McpFailure> {
+        let tool = execution.approved.tool().tool();
+        let args = Value::Object(execution.arguments.into_object());
+        self.0.lock().unwrap().push((tool.to_owned(), args));
+        let fixture: Value =
+            serde_json::from_str(include_str!("fixtures/linear/detail.json")).unwrap();
+        let payload = match tool {
+            "list_issues" => json!({"issues":[fixture["issue"]],"hasNextPage":false}),
+            "get_issue" => fixture["issue"].clone(),
+            "list_comments" => json!({"comments":[fixture["comment"]],"hasNextPage":false}),
+            _ => panic!("unexpected Linear tool {tool}"),
+        };
+        McpResult::new(json!({"content":[],"structuredContent":payload}))
+    }
+
+    async fn retire(&self, _: &str, _: &str) {}
+    async fn shutdown(&self) {}
+}
+
+#[test]
+fn linear_detail_uses_the_brokers_separate_tool_grants() {
+    let mut config = json!({"version":1,"mcp":{"servers":[{
+        "label":"linear","transport":"http","url":"https://linear.invalid/mcp","ttl_ms":0,
+        "timeout_ms":1000
+    }]}});
+    let parsed = parse_host_settings(&config.to_string()).unwrap();
+    let hash = &parsed.mcp().server("linear").unwrap().definition_hash;
+    config["mcp"]["approvals"]["linear"] = json!({"hash":hash,"tools":["list_issues"]});
+    let settings = Arc::new(FixedSettings::loaded(&config.to_string()));
+    let transport = Arc::new(LinearStub::default());
+    let wall = Arc::new(FakeWallClock::new(1_800_000_000_000));
+    let broker = Arc::new(SourceBroker::new(SourceParts {
+        settings: settings.clone(),
+        runner: Arc::new(FakeSourceRunner::new()),
+        mcp_runner: transport.clone(),
+        dirs: Arc::new(FsProjectDirs),
+        clock: Arc::new(MonotonicClock::new()),
+        wall: wall.clone(),
+    }));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let mcp = Arc::new(McpBroker::new(&broker));
+    let loader = QuickJsLoaderEngine::start_with_mcp(
+        EngineShape::loaders_with(LoaderLimits::default()),
+        wall,
+        broker,
+        mcp,
+        runtime.handle().clone(),
+    );
+    let trust = Arc::new(FixedHostTrust::new());
+    install(&trust, "linear");
+    let server = PanelServer::start(PanelServerConfig {
+        host_trust: Some(trust),
+        loader_engine: Some(Arc::new(loader)),
+        ..Default::default()
+    });
+    let space = &server.space.0;
+    server.store.write_outside(
+        &server.space,
+        "settings.json",
+        json!({"version":1,"settings":{"linear.workspace":"other","linear.team":"ENG"}})
+            .to_string()
+            .into_bytes(),
+    );
+    server.store.write_outside(
+        &server.space,
+        "panels/list/panel.json",
+        json!({"version":1,"plugin":"linear@1/issue-list","params":{"workspace":"acme"}})
+            .to_string()
+            .into_bytes(),
+    );
+    server.store.write_outside(
+        &server.space,
+        "layout.json",
+        json!({"version":1,"root":{"type":"tile","id":"main","panels":["list"],"active":"list"}})
+            .to_string()
+            .into_bytes(),
+    );
+    server.spawn_terminal();
+    server.wait_listed(Path::new(space));
+    let (mut client, _) = WireClient::open(&server.socket);
+    watch(&mut client, space, 1);
+    let list = source_panel(&client, |panel| panel.manifest_hash.is_some());
+    approve(&mut client, space, "list", list.manifest_hash.unwrap(), 2);
+    watch(&mut client, space, 8);
+    let first = source_panel(&client, |panel| panel.announcement.is_some())
+        .announcement
+        .unwrap();
+    let gesture = |id| {
+        ClientMessage::SelectDetailRow(SelectDetailRow::new(
+            RequestId(id),
+            space.clone(),
+            "selected_issue".to_owned(),
+            SelectionJson::new(
+                r#"{"backend":"linear","site":"linear.app","scope":"acme/ENG","id":"ENG-1"}"#
+                    .to_owned(),
+            )
+            .unwrap(),
+            "list".to_owned(),
+            first.result_id,
+            first.result_id,
+            0,
+            first.target_generation,
+        ))
+    };
+    client.send(&gesture(3));
+    assert_eq!(outcome(&client, 3), DetailOutcome::Opened);
+    let opened = snapshot(&client, 3, |state| !state.views.is_empty());
+    let handle = &opened.views[0].panel;
+    let shown = manifest(&mut client, space, handle, 4);
+    let observed = approve(&mut client, space, handle, shown.manifest_hash, 5);
+    let failed = |state: &DetailModalState| {
+        state
+            .views
+            .first()
+            .is_some_and(|view| view.state == PanelState::Failed)
+    };
+    let state = observed
+        .into_iter()
+        .find(failed)
+        .unwrap_or_else(|| snapshot(&client, 3, failed));
+    assert!(state.views[0].plugin.announcement.is_none());
+    assert_eq!(
+        transport.0.lock().unwrap().as_slice(),
+        &[(
+            "list_issues".to_owned(),
+            json!({"team":"ENG","limit":20,"orderBy":"updatedAt"})
+        )]
+    );
+    config["mcp"]["approvals"]["linear"]["tools"] =
+        json!(["list_issues", "get_issue", "list_comments"]);
+    settings.set_text(&config.to_string()).unwrap();
+    client.send(&gesture(6));
+    assert_eq!(outcome(&client, 6), DetailOutcome::Opened);
+    let state = snapshot(&client, 6, |state| {
+        state.views.first().is_some_and(|view| {
+            assert_ne!(view.state, PanelState::Failed, "{:?}", view.error);
+            view.plugin.announcement.is_some()
+        })
+    });
+    let view = &state.views[0];
+    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request: RequestId(7),
+        space: space.clone(),
+        panel: view.panel.clone(),
+        result_id: view.plugin.announcement.as_ref().unwrap().result_id,
+    }));
+    let body = receive(&client, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PanelResult(result) if result.request == RequestId(7) => Some(result.result),
+        DaemonMessage::Error(error) if error.request == Some(RequestId(7)) => panic!("{error:?}"),
+        _ => None,
+    });
+    let body: Value = serde_json::from_str(body.as_str()).unwrap();
+    assert_eq!(body["records"][0]["issue"]["ref"]["scope"], "acme/ENG");
+    assert_eq!(
+        &transport.0.lock().unwrap()[1..],
+        &[
+            ("get_issue".to_owned(), json!({"id":"ENG-1"})),
+            (
+                "list_comments".to_owned(),
+                json!({"issueId":"ENG-1","limit":100,"orderBy":"createdAt"})
+            ),
+        ]
+    );
 }

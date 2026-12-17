@@ -1714,10 +1714,7 @@ impl Server {
             .and_then(NonNullSelectionValue::from_json);
         let operation = match set.reason {
             SelectionReason::Gesture => SelectionOperation::Gesture(value),
-            SelectionReason::Restore => match value {
-                Some(value) => SelectionOperation::Restore(value),
-                None => return None,
-            },
+            SelectionReason::Restore => SelectionOperation::Restore(value?),
             SelectionReason::Cleared => {
                 let expected = set
                     .expected

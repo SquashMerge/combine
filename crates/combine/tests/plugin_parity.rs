@@ -893,7 +893,8 @@ fn detail_associations_require_distinct_co_declared_kind_fills() {
     ] {
         let bytes = with(|manifest| {
             manifest["detail_panels"] = association;
-            manifest["panels"]["issue-list"]["kind"] = json!("combine@1/issue-list");
+            manifest["panels"]["issue-list"] =
+                json!({"title":"Issues","loader":"l.js","kind":"combine@1/issue-list"});
             for target in ["popup", "extra"] {
                 manifest["panels"][target] =
                     json!({"title":"Detail","loader":"l.js","kind":"combine@1/issue-detail"});
