@@ -112,6 +112,25 @@ fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
     }
 }
 
+impl PanelAnnouncement {
+    pub(crate) fn detail_view(&self, title: &str) -> combine_protocol::DetailModalView {
+        use crate::core::panel_file::clip_text;
+        combine_protocol::DetailModalView {
+            panel: self.panel.clone(),
+            title: clip_text(title, combine_protocol::DETAIL_TITLE_MAX).to_owned(),
+            state: self.state,
+            error: self.error.as_ref().map(|(code, message)| PanelError {
+                code: code.clone(),
+                message: clip_text(message, combine_protocol::MAX_ERROR_DETAIL).to_owned(),
+                line: None,
+                column: None,
+                snippet: None,
+            }),
+            plugin: plugin_panel(self),
+        }
+    }
+}
+
 fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
     ResultAnnouncement {
         result_id: result.result_id,

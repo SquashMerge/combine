@@ -248,6 +248,12 @@ pub struct PluginPanelEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SelectionIncarnation(u64);
 
+impl SelectionIncarnation {
+    pub(crate) fn number(self) -> u64 {
+        self.0
+    }
+}
+
 pub(crate) struct SelectionMember<'a> {
     pub(crate) id: &'a str,
     pub(crate) incarnation: SelectionIncarnation,
@@ -3036,6 +3042,20 @@ impl PanelStore {
                 visible: rec.live(),
             })
         }))
+    }
+
+    /// The live selection membership used to join a placed tab to accepted facts.
+    pub(crate) fn placed_detail_member(
+        &self,
+        space: &SpaceId,
+        id: &str,
+    ) -> Option<(SelectionIncarnation, u64)> {
+        let rec = self.spaces.get(space)?.records.get(id)?;
+        if !rec.live() || rec.closed || rec.selection_omitted || rec.selection_reference().is_none()
+        {
+            return None;
+        }
+        Some((rec.selection_member?, rec.revision))
     }
 
     /// How the create that made `id` at `revision` stands: its first write still to land, landed

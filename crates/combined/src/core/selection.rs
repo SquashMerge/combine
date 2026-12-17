@@ -457,6 +457,111 @@ pub struct SelectionStore {
 }
 
 impl SelectionStore {
+    pub(crate) fn canonical_ref_setter(
+        &self,
+        space: &SpaceId,
+        id: &str,
+        revision: u64,
+        kind: &Kind,
+        key: &str,
+    ) -> bool {
+        let Some(state) = self.spaces.get(space) else {
+            return false;
+        };
+        let Some(fact) = state.panels.get(id) else {
+            return false;
+        };
+        fact.visible
+            && fact.revision == revision
+            && fact
+                .kinds
+                .filled()
+                .is_some_and(|fill| fill.kind_hash() == kind.kind_hash())
+            && state
+                .connections
+                .agreed
+                .get(key)
+                .is_some_and(|agreed| agreed.canonical_schema == self.ref_schema)
+            && kind.selection().is_some_and(|setter| {
+                setter.sets() == Some(key)
+                    && setter.value() == Some("/ref")
+                    && setter
+                        .schema()
+                        .is_some_and(|schema| canonical_json(schema.json()) == self.ref_schema)
+            })
+    }
+
+    pub(crate) fn detail_context(
+        &self,
+        space: &SpaceId,
+        conn: ConnectionId,
+        reads: &[String],
+    ) -> SelectionContext {
+        let Some(client) = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.connections.clients.get(&conn))
+        else {
+            return SelectionContext::default();
+        };
+        let values = reads
+            .iter()
+            .filter_map(|key| Some((key, client.values.get(key)?)));
+        let last = values
+            .clone()
+            .filter_map(|(key, held)| Some((held.rank?, key)))
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, key)| key.clone());
+        let state = values
+            .map(|(key, held)| (key.clone(), held.value.json().clone()))
+            .collect();
+        SelectionContext { state, last }
+    }
+
+    /// Fold every tab in the authoritative tree, preferring a definite match over
+    /// an indeterminate member irrespective of layout order.
+    pub(crate) fn detail_pin(
+        &self,
+        space: &SpaceId,
+        key: &str,
+        root: &crate::model::SplitNode,
+        panels: &PanelStore,
+    ) -> Option<bool> {
+        use crate::model::SplitNode;
+        let state = self.spaces.get(space)?;
+        let mut unknown = false;
+        let mut nodes = vec![root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                SplitNode::Split(split) => nodes.extend([split.a.as_ref(), split.b.as_ref()]),
+                SplitNode::Tile(tile) => {
+                    for panel in &tile.panels {
+                        let Some((incarnation, revision)) =
+                            panels.placed_detail_member(space, panel.as_str())
+                        else {
+                            continue;
+                        };
+                        match state
+                            .panels
+                            .get(panel.as_str())
+                            .filter(|fact| {
+                                fact.visible
+                                    && fact.incarnation == incarnation
+                                    && fact.revision == revision
+                            })
+                            .and_then(|fact| fact.kinds.follows_as_detail(key))
+                        {
+                            Some(true) => return Some(true),
+                            Some(false) => {}
+                            None => unknown = true,
+                        }
+                    }
+                }
+            }
+        }
+        (!unknown).then_some(false)
+    }
+
     /// A new member has no last-good bindings of its own. Compare each resolved candidate
     /// slot against every accepted member slot, including hidden provisional removals.
     pub fn check_create(

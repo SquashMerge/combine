@@ -163,6 +163,37 @@ pub struct PluginPanel {
     pub selection_empty: bool,
 }
 
+pub const DETAIL_HANDLE_PREFIX: &str = "@detail/";
+pub const DETAIL_TITLE_MAX: usize = 128;
+
+/// A private View identity: positive daemon serial and a zero-based slot.
+pub fn detail_handle_parts(handle: &str) -> Option<(u64, usize)> {
+    let (serial, slot) = handle.strip_prefix(DETAIL_HANDLE_PREFIX)?.split_once('/')?;
+    if !matches!(serial.as_bytes().first(), Some(b'1'..=b'9'))
+        || !serial.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let slot = match slot {
+        "0" => 0,
+        "1" => 1,
+        "2" => 2,
+        _ => return None,
+    };
+    Some((serial.parse().ok()?, slot))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailModalView {
+    pub panel: String,
+    pub title: String,
+    pub state: PanelState,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub error: Option<PanelError>,
+    pub plugin: PluginPanel,
+}
+
 /// One panel of a space, as `panels` lists it: its current revision, and that
 /// revision's state. `error` is set while `state` is `failed`. `lifetime` says
 /// where the panel lives. `plugin` is `null` for a static panel.
