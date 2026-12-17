@@ -186,6 +186,33 @@ fn held_result(engine: &HeldLoaderEngine, slot: usize, result: Value) {
     );
 }
 
+fn cli_broker(scratch: &ShortTempDir, settings: Arc<FixedSettings>) -> Arc<SourceBroker> {
+    Arc::new(SourceBroker::new(SourceParts {
+        settings,
+        runner: Arc::new(CliRunner::new(Some(scratch.path().to_owned()))),
+        mcp_runner: Arc::new(NoMcpRunner),
+        dirs: Arc::new(FsProjectDirs),
+        clock: Arc::new(MonotonicClock::new()),
+        wall: Arc::new(FakeWallClock::new(1_800_000_000_000)),
+    }))
+}
+
+fn pull_result(client: &mut WireClient, space: &str, view: &DetailModalView, id: u64) -> Value {
+    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request: RequestId(id),
+        space: space.to_owned(),
+        panel: view.panel.clone(),
+        result_id: view.plugin.announcement.as_ref().unwrap().result_id,
+    }));
+    receive(client, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PanelResult(reply) if reply.request == RequestId(id) => {
+            Some(serde_json::from_str(reply.result.as_str()).unwrap())
+        }
+        DaemonMessage::Error(error) if error.request == Some(RequestId(id)) => panic!("{error:?}"),
+        _ => None,
+    })
+}
+
 fn manifest(client: &mut WireClient, space: &str, panel: &str, id: u64) -> ExecutionManifest {
     client.send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
         request: RequestId(id),
@@ -674,14 +701,7 @@ esac
     config["approvals"] =
         json!({"github-issues":parsed.entry("github-issues").unwrap().definition_hash});
     let settings = Arc::new(FixedSettings::loaded(&config.to_string()));
-    let broker = Arc::new(SourceBroker::new(SourceParts {
-        settings: settings.clone(),
-        runner: Arc::new(CliRunner::new(Some(scratch.path().to_owned()))),
-        mcp_runner: Arc::new(NoMcpRunner),
-        dirs: Arc::new(FsProjectDirs),
-        clock: Arc::new(MonotonicClock::new()),
-        wall: Arc::new(FakeWallClock::new(1_800_000_000_000)),
-    }));
+    let broker = cli_broker(&scratch, settings.clone());
     let trust = Arc::new(FixedHostTrust::new());
     install(&trust, "github");
     let server = PanelServer::start(PanelServerConfig {
@@ -768,19 +788,7 @@ esac
             view.plugin.announcement.is_some()
         })
     });
-    let view = &published.views[0];
-    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
-        request: RequestId(7),
-        space: space.clone(),
-        panel: view.panel.clone(),
-        result_id: view.plugin.announcement.as_ref().unwrap().result_id,
-    }));
-    let body = receive(&client, ANSWER_WAIT, |message| match message {
-        DaemonMessage::PanelResult(reply) if reply.request == RequestId(7) => Some(reply.result),
-        DaemonMessage::Error(error) if error.request == Some(RequestId(7)) => panic!("{error:?}"),
-        _ => None,
-    });
-    let body: Value = serde_json::from_str(body.as_str()).unwrap();
+    let body = pull_result(&mut client, space, &published.views[0], 7);
     assert_eq!(body["records"][0]["issue"]["ref"]["scope"], "acme/other");
     assert_eq!(body["records"][0]["issue"]["title"], "Cross-repo detail");
 }
@@ -955,6 +963,132 @@ fn jira_and_linear_keep_required_parameter_provenance_in_the_private_manifest() 
             0
         );
     }
+}
+
+#[test]
+fn jira_private_detail_uses_the_row_site_and_its_own_filter() {
+    let scratch = ShortTempDir::new();
+    let program = scratch.path().join("fixture-acli");
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/jira/issue-detail.json")).unwrap();
+    let data = &fixture["cases"][0]["view"];
+    assert_eq!(data["key"], "PROJ-45");
+    write_executable(
+        &program,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  search)
+    case "$2" in 'project = "PROJ" AND '*) ;; *) exit 91 ;; esac
+    cat <<'JIRA'
+[{data}]
+JIRA
+    ;;
+  auth) printf '%s\n' 'Authenticated' ;;
+  workitem)
+    test "$2" = PROJ-45 || exit 92
+    cat <<'JIRA'
+{data}
+JIRA
+    ;;
+  *) exit 93 ;;
+esac
+"#,
+        ),
+    );
+    let mut config = json!({"version":1,"cli":[
+        {"label":"jira-issues","program":program,"args":["search","{jql}","{limit}"],
+         "slots":{"jql":{"type":"string","pattern":".{1,512}"},"limit":{"type":"integer","min":1,"max":50}},
+         "output":"json","timeout_ms":1000},
+        {"label":"jira-auth-status","program":program,"args":["auth"],"output":"text","timeout_ms":1000},
+        {"label":"jira-issue-detail","program":program,"args":["workitem","{key}"],
+         "slots":{"key":{"type":"string","pattern":"[A-Z]{2,10}-[1-9][0-9]*"}},"output":"json","timeout_ms":1000}
+    ]});
+    let parsed = parse_host_settings(&config.to_string()).unwrap();
+    for label in ["jira-issues", "jira-auth-status"] {
+        config["approvals"][label] = json!(parsed.entry(label).unwrap().definition_hash);
+    }
+    let settings = Arc::new(FixedSettings::loaded(&config.to_string()));
+    let trust = Arc::new(FixedHostTrust::new());
+    install(&trust, "jira");
+    let server = PanelServer::start(PanelServerConfig {
+        host_trust: Some(trust),
+        sources: Some(cli_broker(&scratch, settings.clone())),
+        ..Default::default()
+    });
+    let space = &server.space.0;
+    server.store.write_outside(&server.space, "settings.json",
+        json!({"version":1,"settings":{"jira.project":"FILTER","jira.site":"configured.atlassian.net"}}).to_string().into_bytes());
+    server.store.write_outside(&server.space, "panels/list/panel.json",
+        json!({"version":1,"plugin":"jira@2/issue-list","params":{"project":"PROJ","site":"acme.atlassian.net"}})
+            .to_string().into_bytes());
+    server.store.write_outside(
+        &server.space,
+        "layout.json",
+        json!({"version":1,"root":{"type":"tile","id":"main","panels":["list"],"active":"list"}})
+            .to_string()
+            .into_bytes(),
+    );
+    server.spawn_terminal();
+    server.wait_listed(Path::new(space));
+    let (mut client, _) = WireClient::open(&server.socket);
+    watch(&mut client, space, 1);
+    let list = source_panel(&client, |panel| panel.manifest_hash.is_some());
+    approve(&mut client, space, "list", list.manifest_hash.unwrap(), 2);
+    watch(&mut client, space, 3);
+    let first = source_panel(&client, |panel| panel.announcement.is_some())
+        .announcement
+        .unwrap();
+    let selected =
+        json!({"backend":"jira","site":"acme.atlassian.net","scope":"PROJ","id":"PROJ-45"});
+    let row = |id| {
+        ClientMessage::SelectDetailRow(SelectDetailRow::new(
+            RequestId(id),
+            space.clone(),
+            "selected_issue".to_owned(),
+            SelectionJson::new(selected.to_string()).unwrap(),
+            "list".to_owned(),
+            first.result_id,
+            first.result_id,
+            0,
+            first.target_generation,
+        ))
+    };
+    client.send(&row(4));
+    assert_eq!(outcome(&client, 4), DetailOutcome::Opened);
+    let opened = snapshot(&client, 4, |state| !state.views.is_empty());
+    let handle = &opened.views[0].panel;
+    let shown = manifest(&mut client, space, handle, 5);
+    assert_eq!(shown.params[0].value, "FILTER");
+    assert_eq!(shown.params[0].from, ParamSource::Setting);
+    assert_eq!(shown.params[1].value, "acme.atlassian.net");
+    assert_eq!(shown.params[1].from, ParamSource::Panel);
+    let observed = approve(&mut client, space, handle, shown.manifest_hash, 6);
+    let failed = |state: &DetailModalState| {
+        state.views.first().is_some_and(|view| {
+            view.state == PanelState::Failed && view.plugin.announcement.is_none()
+        })
+    };
+    if !observed.iter().any(failed) {
+        snapshot(&client, 4, failed);
+    }
+    config["approvals"]["jira-issue-detail"] =
+        json!(parsed.entry("jira-issue-detail").unwrap().definition_hash);
+    settings.set_text(&config.to_string()).unwrap();
+    client.send(&row(7));
+    assert_eq!(outcome(&client, 7), DetailOutcome::Opened);
+    let ready = snapshot(&client, 7, |state| {
+        state.views.first().is_some_and(|view| {
+            assert_ne!(view.state, PanelState::Failed, "{:?}", view.error);
+            view.plugin.announcement.is_some()
+        })
+    });
+    let body = pull_result(&mut client, space, &ready.views[0], 8);
+    assert_eq!(body["records"][0]["issue"]["ref"], selected);
+    assert_eq!(
+        body["records"][0]["issue"]["title"],
+        data["fields"]["summary"]
+    );
 }
 
 #[test]
