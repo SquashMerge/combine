@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   type ClientSpaceState,
   type ClientState,
@@ -23,6 +23,7 @@ import { type DecimalU64, type HostId, type TermId, decimalU64FromBigInt } from 
 import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
 import type {
   ClientStatePort,
+  DetailActivation,
   HostsPort,
   LayoutPort,
   OpenUrlPort,
@@ -36,6 +37,8 @@ import { DEFAULT_LOOK } from '../model/look';
 import type { JsonObject } from '../model/records';
 import { TABLE_VIEW_KEY } from '../model/tableView';
 import { FocusRequest } from '../panels/focusRequest';
+import type { ViewSelectionChange } from '../panels/DataPanel';
+import { fenceTerminalRefocus } from '../panels/terminalController';
 import { TerminalLookContext } from '../panels/terminalLookContext';
 import { keepViewTables } from '../panels/viewTableMemory';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
@@ -52,7 +55,9 @@ import {
   tileHolding,
 } from '../model/layout';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
-import { closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
+import { type DetailScope, type DetailView, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
+import { findViewRows, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
+import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, existingTerminalRows, pinTarget } from '../model/tileChooser';
 import { type ActionSession, type TerminalActionKind, actionSessionOf, sameSession } from '../model/terminalActions';
@@ -72,6 +77,7 @@ import { type CloseOpener, type CloseQuestion, questionStillMatches } from './cl
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
 import { ConfirmEndTerminal } from './ConfirmEndTerminal';
+import { DetailModal } from './DetailModal';
 import {
   type ActionableTerminal,
   type EndQuestion,
@@ -91,7 +97,7 @@ import { type HostRail, SpaceRail } from './SpaceRail';
 import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
-import { useSpaceSelection } from './useSpaceSelection';
+import { type ArmedDetail, useSpaceSelection } from './useSpaceSelection';
 import { useGlobalShortcut } from './useGlobalShortcut';
 import { type LookController, staticLookController } from './lookController';
 import { useAgentStatus } from './useAgentStatus';
@@ -168,6 +174,24 @@ interface FocusIntent {
   /** The layout session and the host's connection number it was made in: a new one of either ends it. */
   layoutSession: number;
   connection: DecimalU64 | null;
+}
+
+interface DetailOrigin {
+  space: SpaceKey;
+  watch(): boolean;
+  panel: string;
+  tile: string | undefined;
+  kindHash: string;
+  collection: string;
+  value: SelectionValue;
+}
+
+interface DetailShowing {
+  owner: DetailActivation;
+  scope: DetailScope;
+  origin: DetailOrigin;
+  views: readonly DetailView[];
+  claimed: boolean;
 }
 
 /** What a focus intent is checked against, as `focusStateOf` builds it. */
@@ -327,6 +351,16 @@ export function App({
   const { snapshot, error, currentSnapshot: currentHosts } = useHostsSnapshot(port);
   const look = useSyncExternalStore(lookController.subscribe, lookController.getLook);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const shell = useRef<HTMLDivElement>(null);
+  const [detail, setDetail] = useState<DetailShowing | null>(null);
+  const pendingDetail = useRef<ArmedDetail | null>(null);
+  const activeDetail = useRef<DetailActivation | null>(null);
+  const overlaysBlockDetail = useRef(false);
+  const detailSerial = useRef(0);
+  const enterFence = useRef(false);
+  const canvasAtPointer = useRef(false);
+  const canvasAtGesture = useRef(false);
+  const returnDetail = useRef<{ origin: DetailOrigin; serial: number } | null>(null);
   const [selected, setSelected] = useState<SpaceKey | null>(null);
   const [allSpaces, setAllSpaces] = useState(false);
   const [states, setStates] = useState<ClientStates>(new Map());
@@ -412,34 +446,70 @@ export function App({
   // was opened by that Enter, which may still be held.
   const enterDown = useRef(false);
 
+  const competeWithDetail = useCallback(() => {
+    detailSerial.current++;
+    pendingDetail.current?.cancel();
+  }, []);
+
   snapshotRef.current = snapshot;
   lastAgentsRef.current = lastAgents;
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === 'Enter') enterDown.current = true;
+      if (event.key === 'Enter' && event.repeat && (enterFence.current || activeDetail.current !== null)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (event.key === 'Enter' && !event.repeat) enterFence.current = activeDetail.current !== null;
+      canvasAtGesture.current = focusIntentRef.current?.request.pending === true;
+      competeWithDetail();
     }
     function onKeyUp(event: KeyboardEvent) {
-      if (event.key === 'Enter') enterDown.current = false;
+      if (event.key === 'Enter') {
+        enterDown.current = false;
+        enterFence.current = false;
+      } else competeWithDetail();
     }
     function onBlur() {
       enterDown.current = false;
+      enterFence.current = false;
+      competeWithDetail();
+    }
+    function onPointerDown() {
+      canvasAtPointer.current = focusIntentRef.current?.request.pending === true;
+      competeWithDetail();
+    }
+    function onClick() {
+      canvasAtGesture.current = canvasAtPointer.current || focusIntentRef.current?.request.pending === true;
+      canvasAtPointer.current = false;
     }
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('keyup', onKeyUp, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('click', onClick, true);
+    document.addEventListener('focusin', competeWithDetail, true);
+    document.addEventListener('wheel', competeWithDetail, { capture: true, passive: true });
     window.addEventListener('blur', onBlur);
     return () => {
       document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('keyup', onKeyUp, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('click', onClick, true);
+      document.removeEventListener('focusin', competeWithDetail, true);
+      document.removeEventListener('wheel', competeWithDetail, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, []);
+  }, [competeWithDetail]);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
       focusIntentRef.current?.request.cancel();
+      pendingDetail.current?.cancel();
+      activeDetail.current?.retire();
     };
   }, []);
 
@@ -456,6 +526,8 @@ export function App({
   // count fences it: any later selection, a newer request in any tile or a space or terminal chosen
   // another way (`endChoices`), ends every earlier choice.
   const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null, awaitingRepin = false) => {
+    if (activeDetail.current !== null) return;
+    competeWithDetail();
     focusIntentRef.current?.request.cancel();
     selectionCount.current += 1;
     const made = selectionCount.current;
@@ -464,7 +536,7 @@ export function App({
     const stands = (): boolean => {
       const intent = focusIntentRef.current;
       const state = latestFocusState.current();
-      return intent?.request === request && state !== null && focusIntentStands(intent, state);
+      return activeDetail.current === null && intent?.request === request && state !== null && focusIntentStands(intent, state);
     };
     const request: FocusRequest = new FocusRequest(() => {
       if (focusIntentRef.current?.request === request) focusIntentRef.current = null;
@@ -480,7 +552,7 @@ export function App({
     };
     focusIntentRef.current = intent;
     setFocusIntent(intent);
-  }, [currentHosts]);
+  }, [competeWithDetail, currentHosts]);
 
   /** Changes the intent of `request`, if it is still the current one, at once and in the state. */
   const updateFocusIntent = useCallback((request: FocusRequest, change: (intent: FocusIntent) => FocusIntent) => {
@@ -1797,19 +1869,145 @@ export function App({
   // The modal is drawn only over a live layout of a connected host: offline, its scrim would cover
   // the rail with Pin and Close both dead. It comes back from the list once the host reconnects.
   const modalLive = hostConnected && layout.snapshot !== null && layout.panels?.connected === true;
-  const modalPanel =
-    panelPort !== undefined && selected !== null && modalLive ? (modalQueue[0] ?? null) : null;
+  const recordsCandidate = panelPort !== undefined && selected !== null && modalLive ? (modalQueue[0] ?? null) : null;
+  const modalPanel = detail?.claimed === true ? null : recordsCandidate;
 
   const modalOpen =
-    shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null;
+    detail !== null || shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null
+    || modalPanel !== null || shownPicker !== null || shownChooser !== null;
+  overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownEndQuestion !== null
+    || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null;
   const modalOpenRef = useRef(modalOpen);
   modalOpenRef.current = modalOpen;
-  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const openSettings = useCallback(() => {
+    if (activeDetail.current === null) setSettingsOpen(true);
+  }, []);
   // Cmd+, opens Settings; while it or another dialog is open, it does nothing.
   const settingsShortcut = useCallback(() => {
     if (!modalOpenRef.current) setSettingsOpen(true);
   }, []);
   useGlobalShortcut(',', settingsShortcut);
+
+  function armDetail(scope: DetailScope, request: Extract<ViewSelectionChange, { reason: 'gesture' }>): ArmedDetail | undefined {
+    const { detail: gesture, value } = request;
+    if (gesture === undefined || value === null || panelPort?.beginDetail === undefined
+      || activeDetail.current !== null || overlaysBlockDetail.current || canvasAtGesture.current
+      || focusIntentRef.current?.request.pending === true || document.querySelector('.palette-backdrop') !== null
+      || !document.hasFocus() || document.activeElement !== gesture.element || !gesture.current()) return;
+    const space = { hostId: scope.hostId, path: scope.space };
+    const watching = layout.capturePanelWatch(space, scope.nativeSession);
+    if (watching === null) return;
+    const host = () => currentHosts()?.hosts.find((candidate) => candidate.hostId === scope.hostId);
+    const connection = host()?.connectionNumber;
+    const watch = () => {
+      const latest = host();
+      return selectedRef.current !== null && sameSpace(selectedRef.current, space) && watching()
+        && latest !== undefined && isConnected(latest) && latest.connectionNumber === connection;
+    };
+    const collection = viewRowSite(gesture.element);
+    if (collection === undefined) return;
+    const origin = {
+      watch, space, panel: request.panelId, kindHash: request.kindHash, value,
+      tile: gesture.element.closest<HTMLElement>('[data-tile-id]')?.dataset.tileId,
+      collection,
+    };
+    const serial = detailSerial.current;
+    if (gesture.via === 'enter') enterFence.current = true;
+    let latest: readonly DetailView[] | undefined;
+    const owner = panelPort.beginDetail(scope, gesture.source, (views) => {
+      latest = views;
+      setDetail((shown) => shown?.owner === owner ? { ...shown, views } : shown);
+    });
+    const armed: ArmedDetail = {
+      owner,
+      current: () => pendingDetail.current === armed && detailSerial.current === serial && watch()
+        && gesture.current() && document.activeElement === gesture.element && document.hasFocus()
+        && activeDetail.current === null && !overlaysBlockDetail.current
+        && focusIntentRef.current?.request.pending !== true && document.querySelector('.palette-backdrop') === null,
+      cancel() {
+        if (pendingDetail.current !== armed) return;
+        pendingDetail.current = null;
+        owner.retire();
+        setDetail((shown) => shown?.owner === owner && !shown.claimed ? null : shown);
+      },
+    };
+    pendingDetail.current = armed;
+    void owner.adopt(armed.current).then((views) => {
+      if (!armed.current() || latest?.length === 0) return armed.cancel();
+      setDetail({ owner, scope, origin, views: latest ?? views, claimed: false });
+    }, () => armed.cancel());
+    return armed;
+  }
+
+  function claimDetail(shown: DetailShowing): boolean {
+    const pending = pendingDetail.current;
+    const views = pending?.owner === shown.owner && pending.current() ? shown.owner.claim() : null;
+    if (views === null) {
+      if (pending?.owner === shown.owner) pending.cancel();
+      else if (activeDetail.current !== shown.owner) setDetail((current) => current?.owner === shown.owner ? null : current);
+      return false;
+    }
+    pendingDetail.current = null;
+    activeDetail.current = shown.owner;
+    endChoices();
+    fenceTerminalRefocus(document);
+    setDetail((current) => current?.owner === shown.owner ? { ...current, views, claimed: true } : current);
+    return true;
+  }
+
+  function closeDetail(shown: DetailShowing): void {
+    if (activeDetail.current !== shown.owner) return;
+    activeDetail.current = null;
+    shown.owner.retire();
+    if (selectedRef.current !== null && sameSpace(selectedRef.current, shown.origin.space)) {
+      returnDetail.current = { origin: shown.origin, serial: detailSerial.current };
+    }
+    setDetail(null);
+  }
+
+  useLayoutEffect(() => {
+    if (pendingDetail.current?.current() === false) pendingDetail.current.cancel();
+    if (detail === null || !detail.claimed) return;
+    if (error !== null || snapshot === null || selectedRef.current === null || !sameSpace(selectedRef.current, detail.origin.space)) {
+      activeDetail.current = null;
+      detail.owner.retire();
+      setDetail(null);
+    } else if (!detail.origin.watch()) detail.owner.retire();
+  });
+
+  useLayoutEffect(() => {
+    const queued = returnDetail.current;
+    const canvas = shell.current;
+    if (detail !== null || queued === null || canvas === null) return;
+    returnDetail.current = null;
+    const { origin, serial } = queued;
+    const currentSpace = () => detailSerial.current === serial && selectedRef.current !== null
+      && sameSpace(selectedRef.current, origin.space) && document.hasFocus()
+      && activeDetail.current === null && focusIntentRef.current?.request.pending !== true
+      && shell.current === canvas && canvas.isConnected;
+    if (!currentSpace()) return;
+    if (!origin.watch()) {
+      canvas.focus({ preventScroll: true });
+      return;
+    }
+    const current = () => currentSpace() && origin.watch();
+    const findOrigin = () => {
+      const panel = [...canvas.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]')].find((node) =>
+        node.dataset.panelId === origin.panel && node.closest<HTMLElement>('[data-tile-id]')?.dataset.tileId === origin.tile
+        && viewElementIsLive(node));
+      const draw = [...(panel?.querySelectorAll<HTMLElement>('[data-view-phase="drawn"]') ?? [])].find((node) =>
+        node.dataset.kindHash === origin.kindHash && viewElementIsLive(node));
+      return { panel, collection: draw === undefined ? null : findViewRows(draw, origin.collection) };
+    };
+    const fallback = () => {
+      if (!current()) return;
+      const { panel, collection } = findOrigin();
+      if (collection !== null && focusViewRowsControl(collection)) return;
+      (panel ?? canvas).focus({ preventScroll: true });
+    };
+    const { collection } = findOrigin();
+    if (collection === null || !restoreViewRow(collection, origin.value, current, fallback)) fallback();
+  }, [detail]);
 
   const retry = useCallback((name: string) => void port.retryHost(name), [port]);
 
@@ -1824,7 +2022,7 @@ export function App({
 
   return (
     <TerminalLookContext.Provider value={look.terminal}>
-    <div className="shell">
+    <div className="shell" ref={shell} inert={detail?.claimed === true} tabIndex={-1}>
       <SpaceRail
         snapshot={snapshot}
         selected={selected}
@@ -1897,7 +2095,7 @@ export function App({
           onReviewApprove={(panel) => selected !== null && setApproveTarget({ space: selected, panel })}
           storedTable={storedTable}
           onTableView={saveTableView}
-          {...(selected === null ? {} : { viewSelection: selections.view(selected, layout.panels?.session ?? 0) })}
+          {...(selected === null ? {} : { viewSelection: selections.view(selected, layout.panels?.session ?? 0, armDetail) })}
           {...(panelPort === undefined ? {} : { panelPort })}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
           {...(createAdapter === undefined ? {} : { createAdapter })}
@@ -2074,6 +2272,13 @@ export function App({
         </div>
       )}
     </div>
+    {detail !== null && (
+      <DetailModal scope={detail.scope} views={detail.views} port={detail.owner.port}
+        claim={() => claimDetail(detail)} onClose={() => closeDetail(detail)}
+        ownerIsLive={() => detail.owner.isLive() && detail.origin.watch()}
+        {...(openUrlPort === undefined ? {} : { openUrlPort })}
+      />
+    )}
     </TerminalLookContext.Provider>
   );
 }

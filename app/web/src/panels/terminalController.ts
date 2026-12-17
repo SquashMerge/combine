@@ -26,6 +26,13 @@ import {
 } from './attachmentMachine';
 import type { FocusRequest } from './focusRequest';
 
+const focusEpochs = new WeakMap<Document, number>();
+
+/** A modal taking the keyboard ends any terminal refocus deferred to a future window focus. */
+export function fenceTerminalRefocus(document: Document): void {
+  focusEpochs.set(document, (focusEpochs.get(document) ?? 0) + 1);
+}
+
 export interface TerminalControllerOptions {
   port: TerminalPort;
   hostId: HostId;
@@ -220,7 +227,7 @@ export class TerminalController {
   requestFocus(request: FocusRequest): void {
     if (this.focusRequest !== request) this.focusRequest?.cancel();
     const { phase, connected } = this.view;
-    if (this.stopped || (this.stream !== null && !connected) || (this.adapter === null && phase === 'ended')) {
+    if (this.focusBlocked() || this.stopped || (this.stream !== null && !connected) || (this.adapter === null && phase === 'ended')) {
       this.focusRequest = null;
       this.dropSelection();
       request.cancel();
@@ -484,12 +491,13 @@ export class TerminalController {
     this.retireControlV();
     this.cancelRefocus();
     const token = this.instanceToken;
+    const epoch = focusEpochs.get(document);
     queueMicrotask(() => {
       if (token !== this.instanceToken || this.stopped || this.host === null) return;
       const hadFocus = this.adapter?.hasFocus() ?? false;
       this.adapter?.dispose();
       this.adapter = this.options.createAdapter(this.host, size, this.callbacks(token), this.look);
-      if (hadFocus) this.refocus(token);
+      if (hadFocus && !this.focusBlocked() && epoch === focusEpochs.get(document)) this.refocus(token, epoch);
       this.takeRequestedFocus();
       this.dispatch({ kind: 'applied', cursor });
     });
@@ -501,14 +509,19 @@ export class TerminalController {
    * at once only while the window has it. Otherwise it waits for the window to get the focus
    * back, as the old instance would have, and takes it then if nothing else has it.
    */
-  private refocus(token: number): void {
+  private focusBlocked(): boolean {
+    return this.host?.closest('[inert]') != null;
+  }
+
+  private refocus(token: number, epoch: number | undefined): void {
+    if (this.focusBlocked()) return;
     if (document.hasFocus()) {
       this.adapter?.focus();
       return;
     }
     const onWindowFocus = (): void => {
       this.cancelRefocus();
-      if (token !== this.instanceToken || this.stopped) return;
+      if (token !== this.instanceToken || this.stopped || this.focusBlocked() || epoch !== focusEpochs.get(document)) return;
       const active = document.activeElement;
       if (active === null || active === document.body) this.adapter?.focus();
     };
@@ -530,7 +543,7 @@ export class TerminalController {
     const request = this.focusRequest;
     if (request === null) return false;
     this.focusRequest = null;
-    if (this.adapter !== null && this.host !== null && request.claim(this.host)) {
+    if (this.adapter !== null && this.host !== null && !this.focusBlocked() && request.claim(this.host)) {
       this.adapter.focus();
       return true;
     }

@@ -1,5 +1,5 @@
 import { compareDecimalU64, type DecimalU64 } from '../model/ids';
-import type { ResultAnnouncement } from '../model/panels';
+import type { DetailRowOrigin, ResultAnnouncement } from '../model/panels';
 import type { JsonObject, RecordsResult } from '../model/records';
 import { resolvePointer } from '../renderers/view/binder';
 import { recordCollection } from '../renderers/view/LoadMore';
@@ -51,21 +51,27 @@ function keyOf(record: JsonObject, pointer: string): string | null {
  * `snapshot` draws the latest page alone.
  */
 export function mergePages(paging: KindPaging, pages: readonly RecordsResult[]): JsonObject[] {
+  return mergeRows(paging, pages).map(({ record }) => record);
+}
+
+function mergeRows(paging: KindPaging, pages: readonly RecordsResult[]) {
   const drawn = paging.mode === 'snapshot' ? pages.slice(-1) : pages;
-  const merged: JsonObject[] = [];
+  const merged: { record: JsonObject; pageIndex: number; rowIndex: number }[] = [];
   const positions = new Map<string, number>();
-  for (const page of drawn) {
-    for (const record of page.records) {
+  drawn.forEach((page, index) => {
+    const pageIndex = paging.mode === 'snapshot' ? pages.length - 1 : index;
+    page.records.forEach((record, rowIndex) => {
       const key = keyOf(record, paging.key);
       const at = key === null ? undefined : positions.get(key);
+      const row = { record, pageIndex, rowIndex };
       if (at !== undefined) {
-        merged[at] = record;
+        merged[at] = row;
       } else {
         if (key !== null) positions.set(key, merged.length);
-        merged.push(record);
+        merged.push(row);
       }
-    }
-  }
+    });
+  });
   return merged;
 }
 
@@ -145,6 +151,7 @@ export function pagesOf(plugin: { pages?: LaterPages }): LaterPages {
 export interface LaterPagesView {
   /** The assembled records. */
   records: JsonObject[];
+  origins: readonly DetailRowOrigin[];
   loaded: number;
   /** The cursor of the next page, when the drawn pages end with an offer. */
   offer: string | null;
@@ -179,6 +186,7 @@ export function laterPagesOf(input: {
 
   const first = draw.content.result;
   const prefix: RecordsResult[] = [first];
+  const resultIds = [drawn.resultId];
   let tail = drawn.resultId;
   let missing = false;
   let waiting = false;
@@ -186,6 +194,7 @@ export function laterPagesOf(input: {
     const held = pages.held.find((page) => page.resultId === id);
     if (held !== undefined) {
       prefix.push(held.result);
+      resultIds.push(held.resultId);
       tail = held.resultId;
     } else {
       if (pages.gone.includes(id)) missing = true;
@@ -193,7 +202,8 @@ export function laterPagesOf(input: {
       break;
     }
   }
-  const records = mergePages(paging, prefix);
+  const rows = mergeRows(paging, prefix);
+  const records = rows.map(({ record }) => record);
   const end = prefix[prefix.length - 1]?.page ?? null;
   const truncated = end?.truncated === true;
   const offer = end !== null && !end.truncated ? end.nextCursor : null;
@@ -206,6 +216,9 @@ export function laterPagesOf(input: {
   }
   return {
     records,
+    origins: rows.map(({ pageIndex, rowIndex }) => ({
+      firstResultId: drawn.resultId, rowResultId: resultIds[pageIndex]!, rowIndex,
+    })),
     loaded: records.length,
     offer,
     tail,

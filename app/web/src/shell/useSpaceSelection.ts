@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import type { PanelPort } from '../ipc/port';
+import type { DetailActivation, PanelPort } from '../ipc/port';
 import { storedSpaceState, type ClientState } from '../model/clientState';
 import { compareDecimalU64, type DecimalU64, type HostId } from '../model/ids';
-import type { PanelList, PanelsEvent, SelectionMutation, SelectionReply } from '../model/panels';
-import { spaceKeyId, type SpaceKey } from '../model/space';
+import type { DetailScope, PanelList, PanelsEvent, SelectionMutation, SelectionReply } from '../model/panels';
+import { sameSpace, spaceKeyId, type SpaceKey } from '../model/space';
 import type { DataPanelProps, ViewSelectionChange } from '../panels/DataPanel';
 import type { SelectionIntakeResult } from '../panels/viewActionDispatcher';
 import { resolvePointer } from '../renderers/view/binder';
@@ -25,6 +25,27 @@ interface Intent {
   expectedJson?: string;
   applicable: () => boolean;
   afterAuthority?: number;
+  detail?: ArmedDetail;
+}
+
+export interface ArmedDetail {
+  owner: DetailActivation;
+  current(): boolean;
+  cancel(): void;
+}
+
+type Gesture = Extract<ViewSelectionChange, { reason: 'gesture' }>;
+type ArmDetail = (scope: DetailScope, request: Gesture) => ArmedDetail | undefined;
+
+function confirmsValue(reply: SelectionReply, intent: Intent): boolean {
+  return 'valueJson' in reply && reply.valueJson !== null && sameSelectionText(reply.valueJson, intent.valueJson);
+}
+
+function sameSelectionText(a: string | null, b: string | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  try { return sameSelectionValue(JSON.parse(a), JSON.parse(b)); }
+  catch { return false; }
 }
 
 interface SpaceSession {
@@ -57,6 +78,7 @@ class SpaceSelections implements SelectionLifecycle {
   private readonly spaces = new Map<string, SpaceSession>();
   private nextMutation = 0;
   private watched: SpaceKey | null = null;
+  private detail: { armed: ArmedDetail; state: SpaceSession; key: string; valueJson: string } | undefined;
 
   constructor(private readonly ports: () => SelectionPorts) {}
 
@@ -66,9 +88,13 @@ class SpaceSelections implements SelectionLifecycle {
   }
 
   private retire(hostId: string): void {
+    if (this.detail?.state.space.hostId === hostId) this.cancelDetail();
     for (const [id, state] of this.spaces) {
       if (state.space.hostId !== hostId) continue;
-      if (state.flight !== null) clearTimeout(state.flight.timer);
+      if (state.flight !== null) {
+        clearTimeout(state.flight.timer);
+        state.flight.intent.detail?.cancel();
+      }
       for (const intent of state.queue) this.deferred.delete(intent);
       if (state.flight !== null) this.deferred.delete(state.flight.intent);
       this.spaces.delete(id);
@@ -102,6 +128,7 @@ class SpaceSelections implements SelectionLifecycle {
   }
 
   onWatch = (space: SpaceKey | null): void => {
+    this.cancelDetail();
     if (this.watched !== null) {
       const previous = this.spaces.get(spaceKeyId(this.watched));
       if (previous !== undefined) previous.authority = null;
@@ -113,6 +140,7 @@ class SpaceSelections implements SelectionLifecycle {
     if (!this.live(space.hostId, nativeSession)) return;
     const state = this.get(space, nativeSession);
     state.authority = list === null ? null : ++state.revision;
+    if (this.detail?.state === state && (list === null || !this.detail.armed.current())) this.cancelDetail();
     this.drain(state);
     this.ports().changed();
   };
@@ -131,6 +159,7 @@ class SpaceSelections implements SelectionLifecycle {
     } else if (event.kind === 'selection_cleared') {
       const space = { hostId: event.hostId as HostId, path: event.space };
       const state = this.get(space, event.nativeSession);
+      if (spaceKeyId(space) === (this.watched === null ? null : spaceKeyId(this.watched))) this.cancelDetail();
       state.clears.set(event.key, (state.clears.get(event.key) ?? 0) + 1);
       state.versions.set(event.key, (state.versions.get(event.key) ?? 0) + 1);
       state.values.delete(event.key);
@@ -150,6 +179,7 @@ class SpaceSelections implements SelectionLifecycle {
   };
 
   dispose = (): void => {
+    this.cancelDetail();
     for (const state of this.spaces.values()) {
       if (state.flight !== null) clearTimeout(state.flight.timer);
     }
@@ -161,6 +191,11 @@ class SpaceSelections implements SelectionLifecycle {
   private applicable(state: SpaceSession, intent: Intent): boolean {
     return this.spaces.get(spaceKeyId(state.space)) === state
       && (state.clears.get(intent.key) ?? 0) === intent.clearEpoch && intent.applicable();
+  }
+
+  private cancelDetail(): void {
+    this.detail?.armed.cancel();
+    this.detail = undefined;
   }
 
   private drain(state: SpaceSession): void {
@@ -193,17 +228,23 @@ class SpaceSelections implements SelectionLifecycle {
       const timer = setTimeout(() => {
         if (state.flight?.mutation !== mutation) return;
         state.flight = null; // Unknown application: never retry this mutation.
+        intent.detail?.cancel();
         this.deferred.delete(intent);
         this.drain(state);
         this.ports().changed();
       }, SETTLEMENT_MS);
       state.flight = { intent, mutation, authority: state.authority, timer };
       // Correlation exists before invoke, so even a synchronous native reply can settle it.
-      void port.setSelection({
+      const request: SelectionMutation = {
         hostId: state.space.hostId, space: state.space.path, nativeSession: state.nativeSession,
         mutation, key: intent.key, valueJson: intent.valueJson, reason: intent.reason,
         ...(intent.expectedJson === undefined ? {} : { expectedJson: intent.expectedJson }),
-      }).catch(() => {
+      };
+      const detail = intent.detail;
+      const enqueue = detail === undefined ? port.setSelection(request) : detail.owner.enqueue(request, () =>
+        this.detail?.armed === detail && state.authority !== null && this.applicable(state, intent) && detail.current());
+      void enqueue.catch(() => {
+        detail?.cancel();
         if (state.flight?.mutation !== mutation) return;
         clearTimeout(timer);
         state.flight = null;
@@ -223,11 +264,15 @@ class SpaceSelections implements SelectionLifecycle {
     state.flight = null;
     const { intent } = flight;
     const stillApplicable = this.applicable(state, intent);
+    const previous = state.values.get(intent.key) ?? null;
     if (reply.outcome === 'unavailable') {
-      if (stillApplicable && reply.code === 'invalid_request'
-          && (reply.message === WATCH_REJECTION || reply.message === READY_REJECTION)) {
-        intent.afterAuthority = flight.authority;
-        state.queue.unshift(intent);
+      if (reply.code === 'invalid_request' && (reply.message === WATCH_REJECTION || reply.message === READY_REJECTION)) {
+        // The native receipt can be the first evidence that the answered watch lost authority.
+        if (this.detail?.state === state) this.cancelDetail();
+        if (intent.detail === undefined && stillApplicable) {
+          intent.afterAuthority = flight.authority;
+          state.queue.unshift(intent);
+        }
       }
     } else if (reply.outcome === 'refused') {
       this.ports().dropped();
@@ -250,6 +295,18 @@ class SpaceSelections implements SelectionLifecycle {
         }
       }
       this.ports().save(state.space, intent.key, text);
+    }
+    if (intent.detail !== undefined) {
+      if (stillApplicable && confirmsValue(reply, intent)) {
+        intent.detail.owner.receipt(reply);
+      } else intent.detail.cancel();
+    }
+    // An older receipt still reduces, but it isn't a new gesture. Only an intervening
+    // commit of a different value on this key can displace the waiting gesture's proof.
+    const waiting = this.detail;
+    if (waiting?.state === state && waiting.armed !== intent.detail && waiting.key === intent.key) {
+      const committed = state.values.get(intent.key) ?? null;
+      if (!sameSelectionText(previous, committed) && !sameSelectionText(committed, waiting.valueJson)) this.cancelDetail();
     }
     if (reply.outcome !== 'unavailable') {
       const deferred = this.deferred.get(intent);
@@ -331,7 +388,7 @@ class SpaceSelections implements SelectionLifecycle {
 
   private readonly deferred = new Map<Intent, () => void>();
 
-  request = (space: SpaceKey, request: ViewSelectionChange): SelectionIntakeResult => {
+  request = (space: SpaceKey, request: ViewSelectionChange, armDetail?: ArmDetail): SelectionIntakeResult => {
     const nativeSession = this.sessions.get(space.hostId);
     if (nativeSession === undefined || request.hostId !== space.hostId || request.space !== space.path) return 'refused';
     const state = this.get(space, nativeSession);
@@ -340,20 +397,30 @@ class SpaceSelections implements SelectionLifecycle {
       return 'accepted';
     }
     if (request.applicable?.() === false) return 'refused';
+    this.cancelDetail();
+    // An answered watch can hold the newest proof while earlier selection work settles.
+    // Starting the owner here keeps its original deadline, even when its one send must wait.
+    const valueJson = request.value === null ? null : JSON.stringify(request.value);
+    const detail = request.detail !== undefined && valueJson !== null && state.authority !== null
+      && state.restored && this.watched !== null && sameSpace(this.watched, space)
+      ? armDetail?.({ hostId: space.hostId, space: space.path, nativeSession }, request)
+      : undefined;
+    if (detail !== undefined && valueJson !== null) this.detail = { armed: detail, state, key: request.key, valueJson };
     const version = (state.versions.get(request.key) ?? 0) + 1;
     state.versions.set(request.key, version);
     state.queue.push({
-      key: request.key, valueJson: request.value === null ? null : JSON.stringify(request.value),
+      key: request.key, valueJson,
       reason: 'gesture', version, panel: request.panelId,
       clearEpoch: state.clears.get(request.key) ?? 0,
-      applicable: request.applicable ?? (() => true),
+      applicable: detail !== undefined ? () => true : request.applicable ?? (() => true),
+      ...(detail === undefined ? {} : { detail }),
     });
     this.drain(state);
     this.ports().changed();
     return 'accepted';
   };
 
-  view = (space: SpaceKey, session: number): NonNullable<DataPanelProps['viewSelection']> => {
+  view = (space: SpaceKey, session: number, armDetail?: ArmDetail): NonNullable<DataPanelProps['viewSelection']> => {
     const held = new Map<string, SelectionValue>();
     const state = this.spaces.get(spaceKeyId(space));
     for (const [key, text] of state?.values ?? []) {
@@ -364,7 +431,8 @@ class SpaceSelections implements SelectionLifecycle {
     }
     return {
       scope: { hostId: space.hostId, space: space.path, session }, held,
-      requestSelection: (request) => this.request(space, request),
+      detailRows: armDetail !== undefined && this.ports().port?.beginDetail !== undefined,
+      requestSelection: (request) => this.request(space, request, armDetail),
     };
   };
 }

@@ -2,7 +2,14 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { type DecimalU64, type HostId, asRecord, compareDecimalU64, parseDecimalU64 } from '../model/ids';
 import {
+  type DetailCall,
+  type DetailEvent,
+  type DetailScope,
+  type DetailSource,
+  type DetailView,
   type ExecutionManifest,
+  PAGE_REQUEST_TIMEOUT_MS,
+  PANEL_FETCH_TIMEOUT_MS,
   PanelRequestError,
   PanelFetchQueue,
   PanelReplies,
@@ -12,6 +19,7 @@ import {
   type PanelResultContent,
   type PanelsEvent,
   type ScalarValue,
+  parseDetailEvent,
   parsePanelRefreshReply,
   parsePanelsChanged,
 } from '../model/panels';
@@ -19,6 +27,7 @@ import {
   APPROVE_PANEL_COMMAND,
   CLOSE_PANEL_COMMAND,
   CREATE_AND_PLACE_COMMAND,
+  DETAIL_MODAL_CALL_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_KIND_COMMAND,
   GET_PANEL_COMMAND,
@@ -32,7 +41,7 @@ import {
   SAVE_SETTING_COMMAND,
   SET_SELECTION_COMMAND,
 } from './names';
-import type { PanelPort } from './port';
+import type { DetailActivation, DetailPanelPort, PanelPort } from './port';
 
 function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -44,7 +53,7 @@ export const RESULT_FETCHES_IN_FLIGHT = 4;
 const REFRESH_IN_FLIGHT = 4;
 const REFRESH_TIMEOUT_MS = 5_000;
 
-function refreshToken(): string {
+function randomToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -66,6 +75,7 @@ export function createTauriPanelPort(): PanelPort {
   const generation = (hostId: string): number => generations.get(hostId) ?? 0;
   const refreshWaits = new Map<string, RefreshWait>();
   const retiredRefreshSessions = new Map<string, DecimalU64>();
+  const detailOwners = new Map<string, DetailReceiver>();
 
   const queue = new PanelFetchQueue(async (hostId, space, panel) => {
     await ensureListening();
@@ -158,7 +168,7 @@ export function createTauriPanelPort(): PanelPort {
     if (active >= REFRESH_IN_FLIGHT) throw new PanelRequestError(null, 'Too many panel refresh requests.');
 
     let token: string;
-    do { token = refreshToken(); } while (refreshWaits.has(token));
+    do { token = randomToken(); } while (refreshWaits.has(token));
     const timeout = new PanelRequestError(null, 'No refresh reply from the host within 5 s.');
     return new Promise<PanelRefreshOutcome>((resolve, reject) => {
       const wait: RefreshWait = {
@@ -206,6 +216,13 @@ export function createTauriPanelPort(): PanelPort {
     if (listening === null) {
       const started = listen(PANELS_EVENT, (event) => {
         const payload = asRecord(event.payload, 'panels event');
+        if (payload.kind === 'detail_modal') {
+          const owner = typeof payload.token === 'string' ? detailOwners.get(payload.token) : undefined;
+          if (owner === undefined) return;
+          try { owner.receive(parseDetailEvent(payload)); }
+          catch { /* A malformed message cannot settle an activation or a private call. */ }
+          return;
+        }
         const refresh = parsePanelRefreshReply(payload);
         if (refresh !== null) {
           const wait = refreshWaits.get(refresh.token);
@@ -227,6 +244,9 @@ export function createTauriPanelPort(): PanelPort {
             if (wait.request.hostId === hostId && wait.request.nativeSession === nativeSession) {
               wait.finish(new PanelRequestError(null, 'The host disconnected.'));
             }
+          }
+          for (const owner of detailOwners.values()) {
+            if (owner.scope.hostId === hostId && owner.scope.nativeSession === nativeSession) owner.retire();
           }
           generations.set(parsed.hostId, generation(parsed.hostId) + 1);
           queue.disconnected(parsed.hostId as HostId);
@@ -252,6 +272,13 @@ export function createTauriPanelPort(): PanelPort {
   }
 
   return {
+    beginDetail(scope, source, onState) {
+      let token: string;
+      do { token = randomToken(); } while (detailOwners.has(token));
+      const owner = new NativeDetail(scope, source, token, ensureListening, onState, () => detailOwners.delete(token));
+      detailOwners.set(token, owner);
+      return owner;
+    },
     setSelection: (mutation) => send(SET_SELECTION_COMMAND, mutation.hostId, { ...mutation }),
     async onPanelsEvent(listener) {
       await ensureListening();
@@ -304,5 +331,269 @@ export function createTauriPanelPort(): PanelPort {
         return false;
       }
     },
+  };
+}
+
+type DetailEnvelope = ReturnType<typeof parseDetailEvent>;
+type PrivateAnswer = Extract<DetailEvent, { type: 'reply' | 'error' }>;
+
+interface DetailReceiver {
+  scope: DetailScope;
+  receive(event: DetailEnvelope): void;
+  retire(): void;
+}
+
+interface DetailPending {
+  receive(event: PrivateAnswer): void;
+  reject(error: PanelRequestError): void;
+}
+
+const DETAIL_TIMEOUT_MS = 5_000;
+const DETAIL_ENDED = 'The detail view is no longer available.';
+
+function sameDetailScope(a: Omit<DetailScope, 'hostId'> & { hostId: string }, b: DetailScope): boolean {
+  return a.hostId === b.hostId && a.nativeSession === b.nativeSession && a.space === b.space;
+}
+
+/** The selection command remains the reducer's one flight; only the private owner is revocable. */
+class NativeDetail implements DetailActivation, DetailReceiver {
+  private live = true;
+  private sent = false;
+  private awaitingSelection = false;
+  private selection: { mutation: string; key: string } | undefined;
+  private activation: DecimalU64 | undefined;
+  private received = false;
+  private opened = false;
+  private views: readonly DetailView[] | undefined;
+  private readonly early = new Map<DecimalU64, { state?: readonly DetailView[]; admission?: Extract<DetailEvent, { type: 'admission' }> }>();
+  private readonly pending = new Map<number, DetailPending>();
+  private callId = 0;
+  private adopted = false;
+  private claimed = false;
+  private notify: (() => void) | undefined;
+  private readonly deadline = performance.now() + DETAIL_TIMEOUT_MS;
+  private readonly timer = setTimeout(() => this.retire(), DETAIL_TIMEOUT_MS);
+
+  constructor(
+    readonly scope: DetailScope,
+    private readonly source: DetailSource,
+    private readonly token: string,
+    private readonly listen: () => Promise<unknown>,
+    private readonly onState: (views: readonly DetailView[]) => void,
+    private readonly detach: () => void,
+  ) {}
+
+  async enqueue(mutation: Parameters<DetailActivation['enqueue']>[0], isCurrent: () => boolean): Promise<DecimalU64> {
+    try {
+      await this.listen();
+      if (!this.live || performance.now() >= this.deadline || !sameDetailScope(mutation, this.scope) || !isCurrent()) {
+        this.retire();
+        return parseDecimalU64(await invoke(SET_SELECTION_COMMAND, { ...mutation }));
+      }
+      this.selection = mutation;
+      this.sent = true;
+      this.awaitingSelection = true;
+      const activation = parseDecimalU64(await invoke(SET_SELECTION_COMMAND, {
+        ...mutation, detail: { ...this.source, token: this.token },
+      }));
+      if (this.live) {
+        this.activation = activation;
+        const held = this.early.get(activation);
+        this.early.clear();
+        if (held?.admission !== undefined) this.admission(held.admission);
+        if (held?.state !== undefined) this.state(held.state);
+      }
+      return activation;
+    } catch (cause) {
+      this.retire();
+      throw new PanelRequestError(null, failureText(cause));
+    } finally {
+      if (!this.live && this.awaitingSelection) this.retireNative();
+      this.awaitingSelection = false;
+    }
+  }
+
+  receipt(reply: Parameters<DetailActivation['receipt']>[0]): void {
+    if (!this.live || reply.hostId !== this.scope.hostId || reply.nativeSession !== this.scope.nativeSession
+      || reply.space !== this.scope.space || reply.key !== this.selection?.key || reply.mutation !== this.selection.mutation) return;
+    if (reply.outcome !== 'applied' && reply.outcome !== 'ignored') return this.retire();
+    if (reply.valueJson === null) return this.retire();
+    this.received = true;
+    this.notify?.();
+  }
+
+  receive({ event, ...owner }: DetailEnvelope): void {
+    if (!this.live || !this.sent || owner.token !== this.token || !sameDetailScope(owner, this.scope)) return;
+    const id = owner.activation;
+    if (this.activation === undefined) {
+      if (event.type !== 'state' && event.type !== 'admission') return;
+      const held = this.early.get(id) ?? {};
+      if (event.type === 'state') held.state = event.views;
+      else if (event.mutation === this.selection?.mutation && event.request === id) held.admission = event;
+      if (this.early.size >= 4 && !this.early.has(id)) return;
+      this.early.set(id, held);
+      return;
+    }
+    if (id !== this.activation) return;
+    if (event.type === 'state') this.state(event.views);
+    else if (event.type === 'admission') this.admission(event);
+    else if (this.adopted) this.pending.get(event.callId)?.receive(event);
+  }
+
+  private admission(event: Extract<DetailEvent, { type: 'admission' }>): void {
+    if (event.mutation !== this.selection?.mutation || event.request !== this.activation) return;
+    if (event.detailOutcome !== 'opened') return this.retire();
+    this.opened = true;
+    this.notify?.();
+  }
+
+  private state(views: readonly DetailView[]): void {
+    if (!this.live) return;
+    if (views.length === 0) return this.retire();
+    this.views = views;
+    if (this.adopted) this.onState(views);
+    this.notify?.();
+  }
+
+  async adopt(isCurrent: () => boolean): Promise<readonly DetailView[]> {
+    try {
+      const current = () => this.live && performance.now() < this.deadline && isCurrent();
+      await new Promise<void>((resolve, reject) => {
+        this.notify = () => {
+          if (!current()) reject(new PanelRequestError(null, DETAIL_ENDED));
+          else if (this.received && this.opened && this.views !== undefined) resolve();
+        };
+        this.notify();
+      });
+      if (!current()) throw new PanelRequestError(null, DETAIL_ENDED);
+      const ack = await new Promise<unknown>((resolve, reject) => {
+        this.notify = () => { if (!current()) reject(new PanelRequestError(null, DETAIL_ENDED)); };
+        void this.invoke({ type: 'adopt' }).then(resolve, reject);
+      });
+      this.notify = undefined;
+      if (ack !== null || !current() || this.views === undefined) throw new PanelRequestError(null, DETAIL_ENDED);
+      this.adopted = true;
+      return this.views;
+    } catch (cause) {
+      this.retire();
+      throw cause;
+    }
+  }
+
+  claim(): readonly DetailView[] | null {
+    if (!this.live || !this.adopted || this.claimed || this.views === undefined) return null;
+    if (performance.now() >= this.deadline) {
+      this.retire();
+      return null;
+    }
+    this.claimed = true;
+    clearTimeout(this.timer);
+    return this.views;
+  }
+
+  isLive(): boolean {
+    return this.live && this.claimed;
+  }
+
+  retire(): void {
+    if (!this.live) return;
+    this.live = false;
+    clearTimeout(this.timer);
+    this.detach();
+    this.notify?.();
+    this.notify = undefined;
+    this.early.clear();
+    for (const pending of this.pending.values()) pending.reject(new PanelRequestError(null, DETAIL_ENDED));
+    if (this.sent) this.retireNative();
+    if (this.adopted) this.onState([]);
+  }
+
+  private retireNative(): void {
+    void this.invoke({ type: 'retire' }).catch(() => undefined);
+  }
+
+  private invoke(call: (DetailCall & { callId: number }) | { type: 'adopt' | 'retire' }): Promise<unknown> {
+    return invoke(DETAIL_MODAL_CALL_COMMAND, { ...this.scope, token: this.token, call });
+  }
+
+  private call<T>(
+    scope: { hostId: string; space?: string; nativeSession?: DecimalU64 },
+    call: DetailCall,
+    read: (reply: Extract<PrivateAnswer, { type: 'reply' }>) => T | undefined,
+    signal?: AbortSignal,
+    isLive?: () => boolean,
+  ): Promise<T> {
+    if (!this.isLive() || scope.hostId !== this.scope.hostId
+      || (scope.space !== undefined && scope.space !== this.scope.space)
+      || (scope.nativeSession !== undefined && scope.nativeSession !== this.scope.nativeSession)
+      || signal?.aborted || isLive?.() === false || this.callId >= 0xffff_ffff) {
+      return Promise.reject(new PanelRequestError(null, DETAIL_ENDED));
+    }
+    const callId = ++this.callId;
+    return new Promise<T>((resolve, reject) => {
+      let request: DecimalU64 | undefined;
+      const early = new Map<DecimalU64, PrivateAnswer>();
+      let earlyError: PrivateAnswer | undefined;
+      const complete = (result: T | PanelRequestError) => {
+        if (!this.pending.delete(callId)) return;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        if (result instanceof PanelRequestError) reject(result);
+        else resolve(result);
+      };
+      const abort = () => complete(new PanelRequestError(null, DETAIL_ENDED));
+      const timeout = call.type === 'request_page' ? PAGE_REQUEST_TIMEOUT_MS
+        : call.type === 'request_panel_refresh' ? REFRESH_TIMEOUT_MS : PANEL_FETCH_TIMEOUT_MS;
+      const timer = setTimeout(() => complete(new PanelRequestError(null, 'No reply from the detail view.')), timeout);
+      const receive = (reply: PrivateAnswer) => {
+        if (reply.operation !== call.type) return;
+        const result = reply.type === 'reply' ? read(reply) : new PanelRequestError(reply.code, reply.message);
+        if (result === undefined) return;
+        if (request === undefined) {
+          if (reply.type === 'error') earlyError = reply;
+          else if (early.size < 4) early.set(reply.request, reply);
+          return;
+        }
+        if (reply.type === 'reply' && reply.request !== request) return;
+        if (isLive?.() === false) abort();
+        else complete(result);
+      };
+      this.pending.set(callId, { receive, reject: complete });
+      signal?.addEventListener('abort', abort, { once: true });
+      void this.invoke({ ...call, callId }).then((ack) => {
+        request = parseDecimalU64(ack);
+        const buffered = earlyError ?? early.get(request);
+        early.clear();
+        earlyError = undefined;
+        if (buffered !== undefined) receive(buffered);
+      }).catch((cause: unknown) => {
+        if (this.pending.has(callId)) {
+          complete(new PanelRequestError(null, failureText(cause)));
+          this.retire();
+        }
+      });
+    });
+  }
+
+  readonly port: DetailPanelPort = {
+    fetchResult: (hostId, space, panel, resultId, _urgent, signal) =>
+      this.call({ hostId, space }, { type: 'get_panel_result', panel, resultId }, (r) =>
+        r.operation === 'get_panel_result' && r.result.space === space && r.result.panel === panel && r.result.resultId === resultId
+          ? r.result : undefined, signal),
+    fetchKind: (hostId, hash, signal) =>
+      this.call({ hostId }, { type: 'get_kind', hash }, (r) =>
+        r.operation === 'get_kind' && r.hash === hash ? r.definition : undefined, signal),
+    fetchExecutionManifest: (hostId, space, panel) =>
+      this.call({ hostId, space }, { type: 'get_execution_manifest', panel }, (r) =>
+        r.operation === 'get_execution_manifest' && r.manifest.space === space && r.manifest.panel === panel ? r.manifest : undefined),
+    approvePanel: (hostId, space, panel, manifestHash) =>
+      this.call({ hostId, space }, { type: 'approve_panel', panel, manifestHash }, (r) =>
+        r.operation === 'approve_panel' && r.panel === panel && r.manifestHash === manifestHash ? true : undefined).then(() => undefined),
+    requestPanelRefresh: ({ hostId, space, nativeSession, ...call }, signal, isLive) =>
+      this.call({ hostId, space, nativeSession }, { type: 'request_panel_refresh', ...call }, (r) =>
+        r.operation === 'request_panel_refresh' && r.panel === call.panel ? r.refresh : undefined, signal, isLive),
+    requestPage: (hostId, space, panel, cursor, signal) =>
+      this.call({ hostId, space }, { type: 'request_page', panel, cursor }, (r) =>
+        r.operation === 'request_page' && r.panel === panel ? r.page : undefined, signal),
   };
 }
