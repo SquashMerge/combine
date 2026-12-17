@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-//! View emission through a private daemon socket, using existing-form plugin Views.
+//! View emission through a private daemon socket, and refusal in core without a server.
 
 mod common;
 mod daemon_support;
@@ -13,9 +13,9 @@ use combine_protocol::{
     PageRequestedOutcome, PanelState, RequestId, RequestPage, ResultAnnouncement, ResultMark,
     SelectionJson, SelectionReason, SetSelection, WireMessage,
 };
-use combined::core::{RecordType, RecordTypeRegistry};
-use combined::model::{EventSource, Provenance, Scope};
-use combined::ports::LoaderEngineError;
+use combined::core::{Core, CoreConfig, RecordType, RecordTypeRegistry};
+use combined::model::{EventSource, Millis, Provenance, Scope};
+use combined::ports::{Capabilities, LoaderEngineError};
 use combined::testing::{FixedHostTrust, WireClient, ANSWER_WAIT};
 use panel_support::watch_panels;
 use plugin_support::{World, LOADER};
@@ -28,6 +28,46 @@ const KIND: &str = r#"{"version":1,"title":"Card","record":"combine/issue@1",
   "paging":{"mode":"append","key":"/ref"},"view":{"node":"table","paging":"infinite",
   "columns":[{"label":"Title","cell":{"node":"text","value":"{/title}"}}]}}"#;
 const PAYLOAD: &str = "{\n  \"id\": 7\n}";
+
+#[test]
+fn e4_emit_wire_core_refuses_without_a_server() {
+    let capabilities = Capabilities {
+        ordered_attach: true,
+        byte_credit: false,
+        initial_credit: 0,
+        display_queries: true,
+        automatic_replies: true,
+        resync_signal: true,
+        agent_state: false,
+        prompt_delivery: false,
+        submit_guard: false,
+        file_put: false,
+    };
+    let mut core = Core::new(CoreConfig::default(), capabilities).unwrap();
+    let conn = core.connect();
+    let request = RequestId(53);
+    let emit = ClientMessage::EmitEvent(EmitEvent {
+        request,
+        space: "/work".into(),
+        panel: "issues".into(),
+        result_id: 7,
+        target_generation: None,
+        topic: "plugin/issues/chosen".into(),
+        payload: EventPayload::new(r#"{"id":7}"#).unwrap(),
+    });
+    let (message, _) = ClientMessage::decode(&emit.encode().unwrap()).unwrap();
+    core.client_message(conn, message, Millis(0));
+    assert_eq!(
+        core.pull(conn, usize::MAX, Millis(0)),
+        vec![DaemonMessage::Error(ErrorMessage {
+            code: ErrorCode::InvalidRequest,
+            message: "panel event emission is not available".into(),
+            request: Some(request),
+            attachment: None,
+        })]
+    );
+    assert!(core.take_effects().is_empty());
+}
 
 fn declaration(description: &str) -> Value {
     json!({

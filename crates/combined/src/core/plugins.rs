@@ -310,7 +310,9 @@ impl EventIndex {
                     .map(|d| (d.topic.clone(), Arc::clone(d))),
             );
         }
-        let digest = (!declarations.is_empty()).then(|| {
+        let digest = if declarations.is_empty() {
+            None
+        } else {
             let rows: Vec<_> = declarations
                 .values()
                 .map(|d| {
@@ -326,10 +328,10 @@ impl EventIndex {
                     )
                 })
                 .collect();
-            // These rows contain only strings, bytes and sequences, all infallible JSON values.
-            let bytes = serde_json::to_vec(&rows).expect("serializable event declarations");
-            ContentHash(Sha256::digest(bytes).into())
-        });
+            serde_json::to_vec(&rows)
+                .ok()
+                .map(|bytes| ContentHash(Sha256::digest(bytes).into()))
+        };
         PluginEventTopics {
             declarations,
             digest,

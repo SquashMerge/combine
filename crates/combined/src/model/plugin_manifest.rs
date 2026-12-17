@@ -704,6 +704,11 @@ fn parse_events(
                 "events.{name} makes a topic longer than {EVENT_TOPIC_MAX_BYTES} bytes"
             )));
         }
+        let bad_fields = || {
+            bad(format!(
+                "events.{name} must be an object with exactly description, emitters and schema"
+            ))
+        };
         let fields = value
             .as_object()
             .filter(|fields| {
@@ -712,11 +717,7 @@ fn parse_events(
                         matches!(key.as_str(), "description" | "emitters" | "schema")
                     })
             })
-            .ok_or_else(|| {
-                bad(format!(
-                    "events.{name} must be an object with exactly description, emitters and schema"
-                ))
-            })?;
+            .ok_or_else(bad_fields)?;
         let description = field(fields, "description")
             .and_then(StrictValue::as_str)
             .filter(|text| (1..=EVENT_DESCRIPTION_MAX_BYTES).contains(&text.len()))
@@ -744,9 +745,7 @@ fn parse_events(
                 return Err(bad_emitters());
             }
         }
-        let schema = field(fields, "schema")
-            .expect("closed event entry")
-            .to_value();
+        let schema = field(fields, "schema").ok_or_else(bad_fields)?.to_value();
         check_schema(&schema)
             .map_err(|error| bad(format!("events.{name}.schema{}", error.escape_debug())))?;
         events.insert(

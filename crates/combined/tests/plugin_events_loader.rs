@@ -218,11 +218,11 @@ impl LoaderEmitProbe for BridgeProbe {
         self.queued.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn deadline_time(&self, deadline: Instant, committing: bool) -> Instant {
+    fn expiry_override(&self, committing: bool) -> Option<bool> {
         match (*self.expire.lock().unwrap(), committing) {
-            (ExpireAt::Claim, _) | (ExpireAt::Commit, true) => deadline,
-            (ExpireAt::Commit, false) => deadline - Duration::from_nanos(1),
-            (ExpireAt::Never, _) => Instant::now(),
+            (ExpireAt::Claim, _) | (ExpireAt::Commit, true) => Some(true),
+            (ExpireAt::Commit, false) => Some(false),
+            (ExpireAt::Never, _) => None,
         }
     }
 

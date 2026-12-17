@@ -4,7 +4,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -529,10 +529,15 @@ impl LoaderEmitError {
     }
 }
 
+/// Samples the time left on the loader's original run budget; zero means expired.
+type EmitRemaining = Arc<dyn Fn() -> Duration + Send + Sync>;
+
 /// A capability issued for one dispatched load, independent of its event read snapshot.
 pub enum LoaderEmission {
     ClientDependent,
-    Shared(Box<dyn Fn(String, String, Instant) -> Result<EventCursor, LoaderEmitError> + Send>),
+    Shared(
+        Box<dyn Fn(String, String, EmitRemaining) -> Result<EventCursor, LoaderEmitError> + Send>,
+    ),
 }
 
 #[cfg(feature = "test-support")]
@@ -552,8 +557,8 @@ pub trait LoaderEmitProbe: Send + Sync {
 
     fn queued(&self) {}
 
-    fn deadline_time(&self, _deadline: Instant, _committing: bool) -> Instant {
-        Instant::now()
+    fn expiry_override(&self, _committing: bool) -> Option<bool> {
+        None
     }
 
     fn panel_time(&self) -> Option<crate::model::Millis> {

@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc as thread_channel, Arc, Mutex, Weak};
-use std::time::{Duration, Instant as WorkerInstant};
+use std::time::Duration;
 
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EmitEvent,
@@ -358,13 +358,15 @@ enum Wake {
     WatchRetry,
 }
 
+type EmitRemaining = Arc<dyn Fn() -> Duration + Send + Sync>;
+
 /// One synchronous host call from a loader worker. Timeout can abandon the intent
 /// until the loop takes the final commit fence, even if preparation has started.
 struct LoaderEmitIntent {
     ticket: RunTicket,
     topic: String,
     payload: String,
-    deadline: WorkerInstant,
+    remaining: EmitRemaining,
     run: Weak<()>,
     state: Arc<AtomicU8>,
     reply: thread_channel::Sender<Result<EventCursor, LoaderEmitError>>,
@@ -400,11 +402,11 @@ impl LoaderEmitMailbox {
         ticket: RunTicket,
         topic: String,
         payload: String,
-        deadline: WorkerInstant,
+        remaining: EmitRemaining,
         run: Weak<()>,
     ) -> Result<EventCursor, LoaderEmitError> {
         use LoaderEmitError::*;
-        if run.strong_count() == 0 || WorkerInstant::now() >= deadline {
+        if run.strong_count() == 0 || remaining().is_zero() {
             return Err(StaleRun);
         }
         let waiting = AbandonIntent(Arc::new(AtomicU8::new(EMIT_PENDING)));
@@ -414,7 +416,7 @@ impl LoaderEmitMailbox {
                 ticket,
                 topic,
                 payload,
-                deadline,
+                remaining: Arc::clone(&remaining),
                 run,
                 state: Arc::clone(&waiting.0),
                 reply,
@@ -427,29 +429,33 @@ impl LoaderEmitMailbox {
         if let Some(probe) = &self.probe {
             probe.queued();
         }
-        match answer.recv_timeout(deadline.saturating_duration_since(WorkerInstant::now())) {
+        match answer.recv_timeout(remaining()) {
             Ok(result) => result,
             Err(thread_channel::RecvTimeoutError::Timeout) => Err(StaleRun),
             Err(thread_channel::RecvTimeoutError::Disconnected) => Err(Stopped),
         }
     }
 
-    fn deadline_time(&self, _intent: &LoaderEmitIntent, _committing: bool) -> WorkerInstant {
+    fn expired(&self, intent: &LoaderEmitIntent, _committing: bool) -> bool {
         #[cfg(feature = "test-support")]
-        if let Some(probe) = &self.probe {
-            return probe.deadline_time(_intent.deadline, _committing);
+        if let Some(expired) = self
+            .probe
+            .as_ref()
+            .and_then(|probe| probe.expiry_override(_committing))
+        {
+            return expired;
         }
-        WorkerInstant::now()
+        (intent.remaining)().is_zero()
     }
 }
 
 impl LoaderEmitIntent {
-    fn advance(&self, from: u8, to: u8, now: impl FnOnce() -> WorkerInstant) -> bool {
+    fn advance(&self, from: u8, to: u8, expired: impl FnOnce() -> bool) -> bool {
         self.state
             .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
             && self.run.strong_count() != 0
-            && now() < self.deadline
+            && !expired()
     }
 }
 
@@ -1195,8 +1201,8 @@ async fn run_order(
             LoaderEmission::ClientDependent
         } else {
             let run = Arc::downgrade(&live);
-            LoaderEmission::Shared(Box::new(move |topic, payload, deadline| {
-                sender.send(ticket, topic, payload, deadline, run.clone())
+            LoaderEmission::Shared(Box::new(move |topic, payload, remaining| {
+                sender.send(ticket, topic, payload, remaining, run.clone())
             }))
         }
     });
@@ -3979,7 +3985,7 @@ impl Server {
         use LoaderEmitError::*;
         let result = (|| {
             if !intent.advance(EMIT_PENDING, EMIT_CLAIMED, || {
-                self.loader_emit_tx.deadline_time(&intent, false)
+                self.loader_emit_tx.expired(&intent, false)
             }) {
                 return Err(StaleRun);
             }
@@ -4035,7 +4041,7 @@ impl Server {
             // Preparation leaves the ring untouched. The final fence races the worker's
             // abandonment and samples the deadline immediately before the append.
             if !intent.advance(EMIT_CLAIMED, EMIT_COMMITTING, || {
-                self.loader_emit_tx.deadline_time(&intent, true)
+                self.loader_emit_tx.expired(&intent, true)
             }) {
                 return Err(StaleRun);
             }
