@@ -6787,15 +6787,23 @@ mod tests {
 
         impl Rig {
             async fn new() -> Self {
+                Self::with_issue_paging(None).await
+            }
+
+            async fn with_issue_paging(page_cache_entries: Option<usize>) -> Self {
                 let reference = RecordTypeRegistry::shipped()
                     .unwrap()
                     .schema(RecordType::Issue)
                     .json()["properties"]["ref"]
                     .clone();
-                Self::with_issue_selection_schema(reference).await
+                Self::with_issue_source(reference, page_cache_entries).await
             }
 
             async fn with_issue_selection_schema(schema: Value) -> Self {
+                Self::with_issue_source(schema, None).await
+            }
+
+            async fn with_issue_source(schema: Value, page_cache_entries: Option<usize>) -> Self {
                 let dir = ShortTempDir::new();
                 let space = SpaceId(dir.path().join("work").to_str().unwrap().to_owned());
                 std::fs::create_dir_all(&space.0).unwrap();
@@ -6815,11 +6823,14 @@ mod tests {
                 let store = Arc::new(MemoryFileStore::new());
                 let trust = Arc::new(FixedHostTrust::new());
                 let engine = HeldLoaderEngine::new();
-                let setter = json!({
+                let mut setter = json!({
                     "version":1, "title":"Issues", "record":"combine/issue@1", "view":{},
                     "selection":{"sets":"selected_issue","value":"/ref","schema":schema}
-                })
-                .to_string();
+                });
+                if page_cache_entries.is_some() {
+                    setter["paging"] = json!({"mode":"append","key":"/ref"});
+                }
+                let setter = setter.to_string();
                 let wrong = json!({
                     "version":1, "title":"Wrong", "record":"combine/log@1", "view":{},
                     "selection":{"sets":"selected_issue","value":"/text","schema":{"type":"string"}}
@@ -6896,6 +6907,15 @@ mod tests {
                     _dir: dir,
                 };
                 let now = rig.server.clock.now();
+                if let Some(max_entries) = page_cache_entries {
+                    rig.server.scheduler = Scheduler::new_selection_aware(
+                        crate::core::SchedulerSettings::production(),
+                        crate::core::DependentCacheLimits {
+                            max_entries,
+                            ..Default::default()
+                        },
+                    );
+                }
                 rig.server
                     .scheduler
                     .trust_changed(rig.trust.current(), now, START_WALL_MS);
@@ -7290,7 +7310,13 @@ mod tests {
         }
 
         async fn detail_writer_draw() -> (Rig, ConnectionId, HeldWriter, u64) {
-            let mut rig = Rig::new().await;
+            detail_writer_source(None).await
+        }
+
+        async fn detail_writer_source(
+            page_cache_entries: Option<usize>,
+        ) -> (Rig, ConnectionId, HeldWriter, u64) {
+            let mut rig = Rig::with_issue_paging(page_cache_entries).await;
             rig.ready();
             let conn = rig.connect();
             let mut writer = HeldWriter::attach(&mut rig, conn);
@@ -7327,20 +7353,12 @@ mod tests {
                     rig.complete(&order);
                     continue;
                 }
-                let rows: Vec<_> = ["7", "8"].into_iter().map(|id| json!({
-                    "ref":{"backend":"github","site":"github.com","scope":"demo/project","id":id},
-                    "title":"Issue","state":"Open","native_state":"open",
-                    "url":"https://github.com/demo/project/issues/7","assignees":[],"labels":[]
-                })).collect();
-                let result = HeldLoaderEngine::returned(
-                    &json!({"type":"combine/issue@1","records":rows}).to_string(),
-                    START_WALL_MS,
-                );
-                let completion = order
-                    .s2
-                    .validation
-                    .validate(RecordTypeRegistry::shipped().unwrap(), &result);
-                rig.server.complete_run(order.ticket, completion, now);
+                let mut result =
+                    json!({"type":"combine/issue@1","records":[issue_row(7), issue_row(8)]});
+                if page_cache_entries.is_some() {
+                    result["page"] = json!({"next_cursor":"second","truncated":false});
+                }
+                writer_finish(&mut rig, &order, result);
             }
             rig.server.flush(now);
             let messages = writer.batch();
@@ -7349,18 +7367,54 @@ mod tests {
             (rig, conn, writer, result)
         }
 
+        fn issue_row(id: u64) -> Value {
+            json!({
+                "ref":{"backend":"github","site":"github.com","scope":"demo/project","id":id.to_string()},
+                "title":"Issue","state":"Open","native_state":"open",
+                "url":format!("https://github.com/demo/project/issues/{id}"),"assignees":[],"labels":[]
+            })
+        }
+
+        fn writer_finish(rig: &mut Rig, order: &RunOrder, result: Value) {
+            let returned = HeldLoaderEngine::returned(&result.to_string(), START_WALL_MS);
+            let completion = order
+                .s2
+                .validation
+                .validate(RecordTypeRegistry::shipped().unwrap(), &returned);
+            rig.server
+                .complete_run(order.ticket, completion, rig.server.clock.now());
+        }
+
         fn writer_row(rig: &mut Rig, conn: ConnectionId, request: u64, result: u64, index: u16) {
-            let value = json!({"backend":"github","site":"github.com","scope":"demo/project","id": (index + 7).to_string()});
+            writer_origin(
+                rig,
+                conn,
+                request,
+                (result, result),
+                index,
+                u64::from(index) + 7,
+            );
+        }
+
+        fn writer_origin(
+            rig: &mut Rig,
+            conn: ConnectionId,
+            request: u64,
+            (first_result, row_result): (u64, u64),
+            index: u16,
+            id: u64,
+        ) {
+            let value = issue_row(id)["ref"].to_string();
             rig.server.handle_event(ConnEvent::Message(
                 conn,
                 ClientMessage::SelectDetailRow(SelectDetailRow::new(
                     RequestId(request),
                     rig.space.0.clone(),
                     "selected_issue".to_owned(),
-                    combine_protocol::SelectionJson::new(value.to_string()).unwrap(),
+                    combine_protocol::SelectionJson::new(value).unwrap(),
                     "issues".to_owned(),
-                    result,
-                    result,
+                    first_result,
+                    row_result,
                     index,
                     None,
                 )),
@@ -7423,6 +7477,438 @@ mod tests {
             rig.server.reread_host_trust();
             rig.server.accept_selection_changes();
             rig.server.release_selection_changes();
+        }
+
+        fn hold_writer(rig: &mut Rig, owner: ConnectionId, id: u64) {
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::WatchTerminals(combine_protocol::WatchTerminals {
+                    request: RequestId(id),
+                }),
+            ));
+            rig.server.flush(rig.server.clock.now());
+            let sender = &rig.server.conns[&owner].writer;
+            assert!(sender.capacity() < sender.max_capacity());
+        }
+
+        fn assert_writer_error(messages: &[DaemonMessage], request: u64, code: ErrorCode) {
+            assert!(
+                messages.iter().any(|message| matches!(
+                    message, DaemonMessage::Error(error)
+                    if error.request == Some(RequestId(request)) && error.code == code
+                )),
+                "missing {code:?} for {request}: {messages:?}"
+            );
+        }
+
+        fn published_private_view(
+            rig: &mut Rig,
+            conn: ConnectionId,
+            writer: &mut HeldWriter,
+            source: u64,
+        ) -> combine_protocol::DetailModalView {
+            writer_row(rig, conn, 3, source, 0);
+            approve_proposed_view(rig, conn);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(writer_receipt(&writer.batch(), 3).0, DetailOutcome::Opened);
+            rig.server.scheduler.tick(rig.server.clock.now());
+            let order = rig
+                .orders()
+                .into_iter()
+                .find(|order| order.panel.starts_with(DETAIL_HANDLE_PREFIX))
+                .expect("a committed, approved View runs");
+            writer_finish(
+                rig,
+                &order,
+                json!({"type":"combine/issue_detail@1","records":[]}),
+            );
+            rig.server.flush(rig.server.clock.now());
+            writer.batch();
+            let view = rig.server.conns[&conn]
+                .detail
+                .active
+                .as_ref()
+                .unwrap()
+                .sent
+                .views[0]
+                .clone();
+            assert!(view.plugin.announcement.is_some());
+            view
+        }
+
+        #[tokio::test]
+        async fn detail_writer_append_eviction_ends_the_provable_prefix() {
+            let (mut rig, owner, mut writer, first) = detail_writer_source(Some(2)).await;
+            let witness = rig.connect();
+            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+            let mut pages = Vec::new();
+            for (i, (cursor, next, id)) in [
+                ("second", Some("third"), 8),
+                ("third", Some("fourth"), 9),
+                ("fourth", None, 10),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i == 2 {
+                    hold_writer(&mut rig, owner, 19);
+                    writer_origin(&mut rig, owner, 21, (first, pages[1]), 0, 9);
+                    assert!(rig.server.conns[&owner].detail.proposal.is_some());
+                }
+                let request = RequestId(10 + i as u64);
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::RequestPage(RequestPage {
+                        request,
+                        space: rig.space.0.clone(),
+                        panel: "issues".to_owned(),
+                        cursor: cursor.to_owned(),
+                    }),
+                ));
+                rig.server.scheduler.tick(rig.server.clock.now());
+                let order = rig
+                    .orders()
+                    .into_iter()
+                    .find(|order| order.panel == "issues")
+                    .expect("the exact offered cursor was admitted");
+                writer_finish(
+                    &mut rig,
+                    &order,
+                    json!({
+                        "type":"combine/issue@1","records":[issue_row(id)],
+                        "page":{"next_cursor":next,"truncated":false}
+                    }),
+                );
+                for space in rig.server.scheduler.take_wire_changes() {
+                    rig.server.mark_panel_watchers(&space);
+                }
+                if i == 2 {
+                    writer_barrier(&mut rig, witness, &mut witness_writer, 50);
+                    assert_eq!(
+                        rig.server.conns[&owner].result_offers["issues"].later_pages,
+                        pages
+                    );
+                    writer.batch();
+                }
+                rig.server.flush(rig.server.clock.now());
+                let batch = writer.batch();
+                if i == 2 {
+                    assert_eq!(writer_receipt(&batch, 21).0, DetailOutcome::Superseded);
+                }
+                let page = batch
+                    .iter()
+                    .find_map(|message| match message {
+                        DaemonMessage::PageRequested(reply) if reply.request == request => {
+                            match reply.outcome {
+                                PageRequestedOutcome::Published { result_id } => Some(result_id),
+                                ref outcome => panic!("{outcome:?}"),
+                            }
+                        }
+                        _ => None,
+                    })
+                    .expect("the writer publishes the admitted page");
+                pages.push(page);
+                assert_eq!(
+                    rig.server.conns[&owner].result_offers["issues"].later_pages,
+                    pages
+                );
+                if i == 1 {
+                    writer_origin(&mut rig, owner, 20, (first, page), 0, id);
+                    rig.server.flush(rig.server.clock.now());
+                    assert_eq!(writer_receipt(&writer.batch(), 20).0, DetailOutcome::Opened);
+                }
+            }
+            let kept =
+                rig.server
+                    .scheduler
+                    .kept_pages(&rig.space, "issues", Audience::Client(owner));
+            assert!(kept[0].result.is_none());
+            assert!(kept[1..].iter().all(|page| page.result.is_some()));
+            let committed = rig.server.conns[&owner]
+                .detail
+                .active
+                .as_ref()
+                .unwrap()
+                .row
+                .request;
+            assert_eq!(committed, RequestId(20));
+            for (request, page, id) in [(22, pages[0], 8), (23, pages[1], 9), (24, pages[2], 10)] {
+                writer_origin(&mut rig, owner, request, (first, page), 0, id);
+                rig.server.flush(rig.server.clock.now());
+                let batch = writer.batch();
+                let (outcome, value) = writer_receipt(&batch, request);
+                assert_eq!(outcome, DetailOutcome::StaleSource);
+                assert_eq!(
+                    serde_json::from_str::<Value>(value).unwrap()["id"],
+                    id.to_string()
+                );
+            }
+            writer_row(&mut rig, owner, 25, first, 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(writer_receipt(&writer.batch(), 25).0, DetailOutcome::Opened);
+        }
+
+        #[tokio::test]
+        async fn detail_writer_pending_reads_do_not_cross_a_same_hash_replacement() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let old = published_private_view(&mut rig, owner, &mut writer, source);
+            let witness = rig.connect();
+            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+            let hash = old.plugin.kind.unwrap().hash;
+            assert!(rig
+                .server
+                .scheduler
+                .client_kind_definition(&rig.space, owner, &hash)
+                .is_none());
+            let kind = |id| GetKind {
+                request: RequestId(id),
+                hash: hash.clone(),
+            };
+            hold_writer(&mut rig, owner, 4);
+            for message in [
+                ClientMessage::GetKind(kind(5)),
+                ClientMessage::GetKind(kind(6)),
+                ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                    request: RequestId(7),
+                    space: rig.space.0.clone(),
+                    panel: old.panel.clone(),
+                }),
+                ClientMessage::GetPanelResult(GetPanelResult {
+                    request: RequestId(8),
+                    space: rig.space.0.clone(),
+                    panel: old.panel.clone(),
+                    result_id: old.plugin.announcement.unwrap().result_id,
+                }),
+            ] {
+                rig.server.handle_event(ConnEvent::Message(owner, message));
+            }
+            let state = rig.server.conns.get_mut(&owner).unwrap();
+            assert!(matches!(&state.panel_out[0], PanelOut::Kind(ask)
+                if matches!(&ask.private, Some((RequestId(3), grants)) if !grants.is_empty())));
+            // Keep a second admitted grant for the recheck with an already-committed successor.
+            let queued_grant = state.panel_out.remove(1).unwrap();
+            assert!(matches!(
+                state.panel_out[1],
+                PanelOut::DetailManifest { .. }
+            ));
+            assert_eq!(
+                state.result_out.front().unwrap().private,
+                Some(RequestId(3))
+            );
+            writer_row(&mut rig, owner, 9, source, 0);
+            writer_barrier(&mut rig, witness, &mut witness_writer, 50);
+            assert_eq!(
+                rig.server.conns[&owner]
+                    .detail
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .row
+                    .request,
+                RequestId(3)
+            );
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            assert_eq!(writer_receipt(&batch, 9).0, DetailOutcome::Opened);
+            assert_writer_error(&batch, 5, ErrorCode::InvalidRequest);
+            assert_writer_error(&batch, 7, ErrorCode::UnknownPanel);
+            assert_writer_error(&batch, 8, ErrorCode::UnknownPanel);
+            let current = &rig.server.conns[&owner]
+                .detail
+                .active
+                .as_ref()
+                .unwrap()
+                .sent
+                .views[0];
+            assert_ne!(current.panel, old.panel);
+            assert_eq!(current.plugin.kind.as_ref().unwrap().hash, hash);
+
+            rig.server.queue_panel_out(owner, queued_grant);
+            rig.server
+                .handle_event(ConnEvent::Message(owner, ClientMessage::GetKind(kind(10))));
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            assert_writer_error(&batch, 6, ErrorCode::InvalidRequest);
+            assert!(batch.iter().any(|message| matches!(message,
+                DaemonMessage::Kind(reply) if reply.request == RequestId(10) && reply.hash == hash)));
+        }
+
+        #[tokio::test]
+        async fn detail_writer_dirty_inputs_fence_admission_and_pending_reads() {
+            for layout in [true, false] {
+                let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+                let view = published_private_view(&mut rig, owner, &mut writer, source);
+                let witness = rig.connect();
+                let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+                let space = rig.space.0.clone();
+                hold_writer(&mut rig, owner, 4);
+                writer_row(&mut rig, owner, 5, source, 0);
+                for message in [
+                    ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                        request: RequestId(6),
+                        space: space.clone(),
+                        panel: view.panel.clone(),
+                    }),
+                    ClientMessage::GetPanelResult(GetPanelResult {
+                        request: RequestId(7),
+                        space: space.clone(),
+                        panel: view.panel.clone(),
+                        result_id: view.plugin.announcement.unwrap().result_id,
+                    }),
+                    ClientMessage::GetKind(GetKind {
+                        request: RequestId(8),
+                        hash: view.plugin.kind.unwrap().hash,
+                    }),
+                ] {
+                    rig.server.handle_event(ConnEvent::Message(owner, message));
+                }
+                let state = &rig.server.conns[&owner];
+                assert!(state.detail.proposal.is_some());
+                assert!(matches!(
+                    state.panel_out[0],
+                    PanelOut::DetailManifest { .. }
+                ));
+                assert_eq!(
+                    state.result_out.front().unwrap().private,
+                    Some(RequestId(3))
+                );
+
+                rig.server.revoke_detail_approvals(&rig.space);
+                if layout {
+                    rig.server.layouts.apply_change(&rig.space);
+                    assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+                } else {
+                    rig.server
+                        .scheduler
+                        .space_file_changed(&rig.space, SpaceFile::Settings);
+                    assert!(!rig.server.scheduler.selection_ready(&rig.space));
+                }
+                writer_barrier(&mut rig, witness, &mut witness_writer, 50);
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::ApprovePanel(ApprovePanel {
+                        request: RequestId(9),
+                        space,
+                        panel: view.panel.clone(),
+                        manifest_hash: view.plugin.manifest_hash.unwrap(),
+                    }),
+                ));
+                assert!(rig.server.conns[&owner].detail.approvals.is_empty());
+                writer.batch();
+                rig.server.flush(rig.server.clock.now());
+                let batch = writer.batch();
+                assert_eq!(writer_receipt(&batch, 5).0, DetailOutcome::NotReady);
+                assert_writer_error(&batch, 6, ErrorCode::InvalidRequest);
+                assert_writer_error(&batch, 7, ErrorCode::ResultGone);
+                assert_writer_error(&batch, 8, ErrorCode::InvalidRequest);
+                assert_writer_error(&batch, 9, ErrorCode::InvalidRequest);
+                let state = &rig.server.conns[&owner].detail;
+                assert_eq!(state.active.as_ref().unwrap().row.request, RequestId(3));
+                assert!(state.proposal.is_none());
+                assert!(batch
+                    .iter()
+                    .all(|message| !matches!(message, DaemonMessage::DetailModalState(_))));
+                assert!(rig
+                    .orders()
+                    .iter()
+                    .all(|order| !order.panel.starts_with(DETAIL_HANDLE_PREFIX)));
+            }
+        }
+
+        #[tokio::test]
+        async fn detail_writer_recreated_source_cannot_inherit_its_pending_admission() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            let old_member = rig
+                .server
+                .panels
+                .placed_detail_member(&rig.space, "issues")
+                .unwrap();
+            let same_file = rig
+                .store
+                .read(&rig.space, "panels/issues/panel.json", 65_536)
+                .await
+                .unwrap()
+                .unwrap();
+            let witness = rig.connect();
+            let mut witness_writer = HeldWriter::attach(&mut rig, witness);
+            hold_writer(&mut rig, owner, 4);
+            writer_row(&mut rig, owner, 5, source, 0);
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                    request: RequestId(6),
+                    space: rig.space.0.clone(),
+                    panel: view.panel.clone(),
+                }),
+            ));
+            let captured = rig.server.conns[&owner]
+                .detail
+                .proposal
+                .as_ref()
+                .unwrap()
+                .source
+                .clone();
+            rig.store
+                .remove_outside(&rig.space, "panels/issues/panel.json");
+            rig.read("issues", PanelRead::Missing);
+            assert!(rig
+                .server
+                .panels
+                .placed_detail_member(&rig.space, "issues")
+                .is_none());
+            rig.store.write_outside(
+                &rig.space,
+                "panels/issues/panel.json",
+                same_file.bytes.clone(),
+            );
+            rig.read(
+                "issues",
+                PanelRead::Found {
+                    bytes: same_file.bytes,
+                    hash: same_file.hash,
+                },
+            );
+            rig.server.consume_panel_events();
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            let new_member = rig
+                .server
+                .panels
+                .placed_detail_member(&rig.space, "issues")
+                .unwrap();
+            assert_ne!(old_member.0, new_member.0);
+            let world = DetailWorld {
+                layouts: &rig.server.layouts,
+                panels: &rig.server.panels,
+                scheduler: &rig.server.scheduler,
+                selections: &rig.server.selections,
+            };
+            let row = &rig.server.conns[&owner]
+                .detail
+                .proposal
+                .as_ref()
+                .unwrap()
+                .row;
+            let reloaded = world
+                .source(&rig.space, row)
+                .expect("the replacement is placed and evaluated");
+            assert_eq!(captured.manifest, reloaded.manifest);
+            assert_eq!(captured.kind, reloaded.kind);
+            assert_ne!(captured.incarnation, reloaded.incarnation);
+            writer_barrier(&mut rig, witness, &mut witness_writer, 50);
+            assert!(rig.server.conns[&owner].detail.active.is_none());
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            let (outcome, value) = writer_receipt(&batch, 5);
+            assert_eq!(outcome, DetailOutcome::Superseded);
+            assert_eq!(serde_json::from_str::<Value>(value).unwrap()["id"], "7");
+            assert_writer_error(&batch, 6, ErrorCode::UnknownPanel);
+            assert!(batch.iter().any(|message| matches!(message,
+                DaemonMessage::DetailModalState(state) if state.activation == RequestId(3) && state.views.is_empty())));
+            assert_eq!(rig.server.conns[&owner].detail.charged(), 0);
         }
 
         #[tokio::test]
