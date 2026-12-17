@@ -53,6 +53,20 @@ fn barrier(client: &mut WireClient, id: u64) {
     });
 }
 
+#[track_caller]
+fn refused(client: &WireClient, id: u64, code: ErrorCode) {
+    receive(client, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Error(error) if error.request == Some(RequestId(id)) => {
+            assert_eq!(error.code, code, "{error:?}");
+            Some(())
+        }
+        DaemonMessage::DetailModalState(state) if !state.views.is_empty() => {
+            panic!("unauthorized private state: {state:?}")
+        }
+        _ => None,
+    });
+}
+
 fn install(trust: &FixedHostTrust, provider: &str) {
     if provider == "append-fixture" {
         use combined::core::{RecordType, RecordTypeRegistry};
@@ -78,10 +92,19 @@ fn install(trust: &FixedHostTrust, provider: &str) {
         ]);
         return;
     }
+    install_variant(trust, Scope::Host, provider, |_| {});
+}
+
+fn install_variant(
+    trust: &FixedHostTrust,
+    scope: Scope,
+    provider: &str,
+    edit: impl FnOnce(&mut Value),
+) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../plugins")
         .join(provider);
-    let files: Vec<_> = std::fs::read_dir(dir)
+    let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
@@ -97,11 +120,21 @@ fn install(trust: &FixedHostTrust, provider: &str) {
             )
         })
         .collect();
+    let (_, text) = files
+        .iter_mut()
+        .find(|(path, _)| path == "plugin.json")
+        .unwrap();
+    let original = serde_json::from_str::<Value>(text).unwrap();
+    let mut manifest = original.clone();
+    edit(&mut manifest);
+    if manifest != original {
+        *text = manifest.to_string();
+    }
     let borrowed: Vec<_> = files
         .iter()
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
-    trust.install(Scope::Host, &borrowed);
+    trust.install(scope, &borrowed)
 }
 
 fn watch(client: &mut WireClient, space: &str, id: u64) -> LayoutSnapshot {
@@ -246,6 +279,17 @@ impl Draw {
     ) -> Self {
         let trust = Arc::new(FixedHostTrust::new());
         install(&trust, provider);
+        Self::with_install(trust, source, panel_params, settings, value, pr)
+    }
+
+    fn with_install(
+        trust: Arc<FixedHostTrust>,
+        source: &str,
+        panel_params: Value,
+        settings: Value,
+        value: Value,
+        pr: bool,
+    ) -> Self {
         let engine = HeldLoaderEngine::new();
         let server = PanelServer::start(PanelServerConfig {
             host_trust: Some(trust.clone()),
@@ -298,7 +342,7 @@ impl Draw {
             )
         } else {
             (
-                json!({"type":"combine/issue@1","page":{"next_cursor":(provider == "append-fixture").then_some("more"),"truncated":false},"records":[{"ref":value,"title":"A bug","state":"Open","native_state":"open",
+                json!({"type":"combine/issue@1","page":{"next_cursor":(matches!(source, "append-fixture@1/list" | "future@1/list")).then_some("more"),"truncated":false},"records":[{"ref":value,"title":"A bug","state":"Open","native_state":"open",
                 "url":"https://example.test/item/7","labels":[],"assignees":[]}]}),
                 "selected_issue",
             )
@@ -364,21 +408,9 @@ fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
         .iter()
         .all(|view| view.state == PanelState::Untrusted));
     let handle = &opened.views[2].panel;
+    let kind_hash = opened.views[2].plugin.kind.as_ref().unwrap().hash.clone();
     let (mut stranger, _) = WireClient::open(&draw.server.socket);
     watch(&mut stranger, &space, 1);
-    stranger.send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
-        request: RequestId(2),
-        space: space.clone(),
-        panel: handle.clone(),
-    }));
-    receive(&stranger, ANSWER_WAIT, |message| match message {
-        DaemonMessage::Error(error) if error.request == Some(RequestId(2)) => {
-            assert_eq!(error.code, ErrorCode::UnknownPanel);
-            Some(())
-        }
-        DaemonMessage::DetailModalState(_) => panic!("private state reached a stranger"),
-        _ => None,
-    });
     let approved = manifest(&mut draw.owner, &space, handle, 5);
     assert!(!approved.approved);
     assert!(approved
@@ -386,17 +418,60 @@ fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
         .iter()
         .all(|id| !id.starts_with(DETAIL_HANDLE_PREFIX)));
     assert_eq!(draw.engine.runs(), 1, "no implicit approval for any detail");
-    draw.owner.send(&ClientMessage::ApprovePanel(ApprovePanel {
-        request: RequestId(9),
-        space: space.clone(),
-        panel: handle.clone(),
-        manifest_hash: approved.manifest_hash,
-    }));
+    let calls = |id, result, generation| {
+        [
+            ClientMessage::GetPanelResult(GetPanelResult {
+                request: RequestId(id),
+                space: space.clone(),
+                panel: handle.clone(),
+                result_id: result,
+            }),
+            ClientMessage::GetKind(GetKind {
+                request: RequestId(id + 1),
+                hash: kind_hash.clone(),
+            }),
+            ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                request: RequestId(id + 2),
+                space: space.clone(),
+                panel: handle.clone(),
+            }),
+            ClientMessage::ApprovePanel(ApprovePanel {
+                request: RequestId(id + 3),
+                space: space.clone(),
+                panel: handle.clone(),
+                manifest_hash: approved.manifest_hash.clone(),
+            }),
+            ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                request: RequestId(id + 4),
+                space: space.clone(),
+                panel: handle.clone(),
+                result_id: result,
+                target_generation: generation,
+                provenance: PanelRefreshProvenance::Gesture,
+            }),
+            ClientMessage::RequestPage(RequestPage {
+                request: RequestId(id + 5),
+                space: space.clone(),
+                panel: handle.clone(),
+                cursor: "second".to_owned(),
+            }),
+        ]
+    };
+    draw.owner.send(&calls(20, 0, None)[1]);
     receive(&draw.owner, ANSWER_WAIT, |message| match message {
-        DaemonMessage::PanelApproved(reply) if reply.request == RequestId(9) => Some(()),
-        DaemonMessage::Error(error) if error.request == Some(RequestId(9)) => panic!("{error:?}"),
+        DaemonMessage::Kind(kind) if kind.request == RequestId(21) => {
+            assert_eq!(kind.hash, kind_hash);
+            Some(())
+        }
         _ => None,
     });
+    approve(
+        &mut draw.owner,
+        &space,
+        handle,
+        approved.manifest_hash.clone(),
+        9,
+    );
     assert!(draw.engine.wait_for_runs(2));
     let selection = draw.engine.run(1).request.selection.unwrap();
     assert_eq!(selection.last.as_deref(), Some("selected_pr"));
@@ -416,12 +491,31 @@ fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
             .get(2)
             .is_some_and(|view| view.plugin.announcement.is_some())
     });
-    let result = first.views[2]
-        .plugin
-        .announcement
-        .as_ref()
-        .unwrap()
-        .result_id;
+    let first = first.views[2].plugin.announcement.as_ref().unwrap();
+    let result = first.result_id;
+    let generation = first.target_generation;
+    for (i, call) in calls(30, result, generation).iter().enumerate() {
+        stranger.send(call);
+        refused(
+            &stranger,
+            30 + i as u64,
+            if i == 1 {
+                ErrorCode::InvalidRequest
+            } else {
+                ErrorCode::UnknownPanel
+            },
+        );
+    }
+    draw.owner.send(&calls(40, 0, generation)[0]);
+    refused(&draw.owner, 40, ErrorCode::ResultGone);
+    draw.owner.send(&calls(40, result, None)[4]);
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(44) => {
+            assert_eq!(reply.outcome, PanelRefreshRequestedOutcome::Ignored);
+            Some(())
+        }
+        _ => None,
+    });
     draw.owner
         .send(&ClientMessage::GetPanelResult(GetPanelResult {
             request: RequestId(10),
@@ -434,14 +528,53 @@ fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
         DaemonMessage::Error(error) if error.request == Some(RequestId(10)) => panic!("{error:?}"),
         _ => None,
     });
+    draw.owner.send(&calls(60, result, generation)[4]);
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(64) => {
+            assert_eq!(reply.outcome, PanelRefreshRequestedOutcome::Admitted);
+            Some(())
+        }
+        DaemonMessage::Error(error) if error.request == Some(RequestId(64)) => panic!("{error:?}"),
+        _ => None,
+    });
+    assert!(draw.engine.wait_for_runs(3));
+    held_result(&draw.engine, 2, diff("refreshed.txt", Some("second")));
+    snapshot(&draw.owner, 4, |state| {
+        state.views[2]
+            .plugin
+            .announcement
+            .as_ref()
+            .is_some_and(|a| a.result_id != result)
+    });
+    draw.owner.send(&calls(70, result, generation)[5]);
+    assert!(draw.engine.wait_for_runs(4));
+    held_result(&draw.engine, 3, diff("second.txt", Some("third")));
+    let page = receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PageRequested(reply) if reply.request == RequestId(75) => {
+            match reply.outcome {
+                PageRequestedOutcome::Published { result_id } => Some(result_id),
+                outcome => panic!("{outcome:?}"),
+            }
+        }
+        _ => None,
+    });
+    draw.owner.send(&calls(80, page, generation)[0]);
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PanelResult(reply) if reply.request == RequestId(80) => {
+            assert!(reply.result.as_str().contains("second.txt"));
+            Some(())
+        }
+        DaemonMessage::Error(error) if error.request == Some(RequestId(80)) => panic!("{error:?}"),
+        _ => None,
+    });
     draw.owner.send(&ClientMessage::RequestPage(RequestPage {
-        request: RequestId(11),
+        request: RequestId(81),
         space: space.clone(),
         panel: handle.clone(),
-        cursor: "second".to_owned(),
+        cursor: "third".to_owned(),
     }));
     barrier(&mut draw.owner, 12);
-    assert!(draw.engine.wait_for_runs(3));
+    assert!(draw.engine.wait_for_runs(5));
 
     draw.server.store.write_outside(
         &draw.server.space,
@@ -472,17 +605,29 @@ fn github_pr_open_is_private_and_an_inactive_checks_pin_retires_it() {
         ],
     }));
     receive(&draw.owner, PROGRESS, |message| match message {
-        DaemonMessage::PageRequested(page) if page.request == RequestId(11) => {
+        DaemonMessage::PageRequested(page) if page.request == RequestId(81) => {
             assert_eq!(page.outcome, PageRequestedOutcome::Superseded);
             Some(())
         }
         DaemonMessage::Error(error) if error.request == Some(RequestId(6)) => panic!("{error:?}"),
         _ => None,
     });
-    held_result(&draw.engine, 2, diff("b.txt", None));
+    held_result(&draw.engine, 4, diff("b.txt", None));
     barrier(&mut draw.owner, 13);
     draw.row(14, 0);
     assert_eq!(outcome(&draw.owner, 14), DetailOutcome::Pinned);
+    for (i, call) in calls(50, result, generation).iter().enumerate() {
+        draw.owner.send(call);
+        refused(
+            &draw.owner,
+            50 + i as u64,
+            if i == 1 {
+                ErrorCode::InvalidRequest
+            } else {
+                ErrorCode::UnknownPanel
+            },
+        );
+    }
     let saved = draw
         .server
         .store
@@ -641,6 +786,83 @@ esac
 }
 
 #[test]
+fn github_only_opens_a_complete_unambiguous_set_from_the_chosen_install() {
+    let selected = json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"});
+    for (minor, pr, omit, duplicate, expected) in [
+        (
+            0,
+            false,
+            &["issue-detail", "pr-detail", "checks", "diff"][..],
+            false,
+            DetailOutcome::Unavailable,
+        ),
+        (
+            1,
+            false,
+            &["pr-detail", "checks", "diff"][..],
+            false,
+            DetailOutcome::Opened,
+        ),
+        (
+            1,
+            true,
+            &["pr-detail", "checks", "diff"][..],
+            false,
+            DetailOutcome::Unavailable,
+        ),
+        (2, true, &["checks"][..], false, DetailOutcome::Unavailable),
+        (2, true, &[][..], true, DetailOutcome::Unavailable),
+        (2, true, &[][..], false, DetailOutcome::Opened),
+    ] {
+        let trust = Arc::new(FixedHostTrust::new());
+        let release = format!("2.{minor}.0");
+        let hash = install_variant(&trust, Scope::Host, "github", |manifest| {
+            manifest["release"] = json!(release);
+            let panels = manifest["panels"].as_object_mut().unwrap();
+            for member in omit {
+                panels.remove(*member).unwrap();
+            }
+            if duplicate {
+                panels.insert("ambiguous".to_owned(), panels["checks"].clone());
+            }
+        });
+        let mut draw = Draw::with_install(
+            trust,
+            if pr {
+                "github@2/pull-requests"
+            } else {
+                "github@2/issues"
+            },
+            json!({}),
+            json!({}),
+            selected.clone(),
+            pr,
+        );
+        draw.row(3, 0);
+        assert_eq!(
+            outcome(&draw.owner, 3),
+            expected,
+            "{release} pr={pr} omit={omit:?} duplicate={duplicate}"
+        );
+        if expected == DetailOutcome::Opened {
+            let state = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+            assert_eq!(state.views.len(), if pr { 3 } else { 1 });
+            for (i, view) in state.views.iter().enumerate() {
+                let shown = manifest(
+                    &mut draw.owner,
+                    &draw.server.space.0,
+                    &view.panel,
+                    4 + i as u64,
+                );
+                let text: Value = serde_json::from_str(&shown.manifest).unwrap();
+                assert_eq!(text["plugin"]["hash"], hash);
+                assert_eq!(text["plugin"]["release"], release);
+            }
+        }
+    }
+}
+
+#[test]
 fn jira_and_linear_keep_required_parameter_provenance_in_the_private_manifest() {
     for (family, source, params, settings, selected, expected) in [
         (
@@ -736,6 +958,130 @@ fn jira_and_linear_keep_required_parameter_provenance_in_the_private_manifest() 
 }
 
 #[test]
+fn jira_detail_counts_as_an_inactive_pin_for_both_read_keys() {
+    for pr in [false, true] {
+        let trust = Arc::new(FixedHostTrust::new());
+        install(&trust, "jira");
+        if pr {
+            install(&trust, "github");
+        }
+        let mut draw = Draw::with_install(
+            trust,
+            if pr {
+                "github@2/pull-requests"
+            } else {
+                "jira@2/issue-list"
+            },
+            if pr {
+                json!({})
+            } else {
+                json!({"project":"LIST","site":"company.atlassian.net"})
+            },
+            json!({}),
+            if pr {
+                json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"})
+            } else {
+                json!({"backend":"jira","site":"company.atlassian.net","scope":"LIST","id":"LIST-7"})
+            },
+            pr,
+        );
+        draw.server.store.write_outside(
+            &draw.server.space, "panels/jira/panel.json",
+            json!({"version":1,"plugin":"jira@2/issue-detail","params":{"site":"company.atlassian.net"}})
+                .to_string().into_bytes(),
+        );
+        receive(&draw.owner, ANSWER_WAIT, |message| match message {
+            DaemonMessage::Panels(panels)
+                if panels.panels.iter().any(|panel| panel.id == "jira") =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        draw.row(3, 0);
+        assert_eq!(
+            outcome(&draw.owner, 3),
+            DetailOutcome::Opened,
+            "a stored but unplaced Jira panel is not a pin"
+        );
+        snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+        draw.owner.send(&ClientMessage::MutateLayout(MutateLayout {
+            request: RequestId(4),
+            space: draw.server.space.0.clone(),
+            base_layout_revision: draw.layout.layout_revision,
+            ops: vec![
+                LayoutOp::AddPanel {
+                    panel: "jira".to_owned(),
+                    tile: Some("main".to_owned()),
+                },
+                LayoutOp::SetActive {
+                    tile: "main".to_owned(),
+                    panel: "list".to_owned(),
+                },
+            ],
+        }));
+        receive(&draw.owner, PROGRESS, |message| match message {
+            DaemonMessage::DetailModalState(state)
+                if state.activation == RequestId(3) && state.views.is_empty() =>
+            {
+                Some(())
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(4)) => {
+                panic!("{error:?}")
+            }
+            _ => None,
+        });
+        draw.row(5, 0);
+        assert_eq!(outcome(&draw.owner, 5), DetailOutcome::Pinned);
+    }
+}
+
+#[test]
+fn jira_mapped_defaults_must_match_at_their_own_provenance() {
+    for (target_default, expected) in [
+        (Some("company.atlassian.net"), DetailOutcome::Opened),
+        (Some("other.atlassian.net"), DetailOutcome::Unavailable),
+        (None, DetailOutcome::Unavailable),
+    ] {
+        let trust = Arc::new(FixedHostTrust::new());
+        install_variant(&trust, Scope::Host, "jira", |manifest| {
+            manifest["panels"]["issue-list"]["params"]["properties"]["site"]["default"] =
+                json!("company.atlassian.net");
+            if let Some(default) = target_default {
+                manifest["panels"]["issue-detail"]["params"]["properties"]["site"]["default"] =
+                    json!(default);
+            }
+        });
+        let mut draw = Draw::with_install(
+            trust,
+            "jira@2/issue-list",
+            json!({"project":"LIST"}),
+            json!({}),
+            json!({"backend":"jira","site":"company.atlassian.net","scope":"LIST","id":"LIST-7"}),
+            false,
+        );
+        draw.row(3, 0);
+        assert_eq!(outcome(&draw.owner, 3), expected);
+        if expected == DetailOutcome::Opened {
+            let state = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+            let read = manifest(
+                &mut draw.owner,
+                &draw.server.space.0,
+                &state.views[0].panel,
+                4,
+            );
+            let site = read
+                .params
+                .iter()
+                .find(|param| param.name == "site")
+                .unwrap();
+            assert_eq!(site.value, "company.atlassian.net");
+            assert_eq!(site.from, ParamSource::Default);
+        }
+    }
+}
+
+#[test]
 fn append_winner_matches_current_offer() {
     let mut draw = Draw::open(
         "append-fixture",
@@ -801,6 +1147,305 @@ fn append_winner_matches_current_offer() {
     assert_eq!(outcome(&draw.owner, 6), DetailOutcome::Opened);
     let state = snapshot(&draw.owner, 6, |state| !state.views.is_empty());
     assert_eq!(state.views[0].plugin.reference, "append-fixture@1/detail");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FutureRead {
+    Default,
+    Explicit,
+    DifferentPointer,
+    DifferentSchema,
+    AlsoSets,
+}
+
+fn install_future(trust: &FixedHostTrust, read: FutureRead) {
+    use combined::core::{RecordType, RecordTypeRegistry};
+
+    let reference = &RecordTypeRegistry::shipped()
+        .unwrap()
+        .schema(RecordType::Issue)
+        .json()["properties"]["ref"];
+    let list = json!({
+        "version":1,"title":"Issues","record":"combine/issue@1",
+        "selection":{"sets":"selected_issue","value":"/ref","schema":reference},
+        "paging":{"mode":"snapshot","key":"/ref"},
+        "view":{"node":"table","columns":[{"label":"Title","cell":{"node":"text","value":"/title"}}]}
+    });
+    let mut other_list = list.clone();
+    match read {
+        FutureRead::DifferentPointer => other_list["selection"]["value"] = json!("/title"),
+        FutureRead::DifferentSchema => other_list["selection"]["schema"] = json!({"type":"string"}),
+        _ => {}
+    }
+    let mut detail = json!({
+        "version":1,"title":"Inspector","record":"combine/issue@1",
+        "selection":{"reads":"selected_issue"},
+        "view":{"node":"table","columns":[{"label":"Title","cell":{"node":"text","value":"/title"}}]}
+    });
+    let unrelated = detail.clone();
+    if matches!(read, FutureRead::AlsoSets) {
+        detail["selection"] = json!({"reads":"selected_issue","sets":"inspector_choice","value":"/ref","schema":reference});
+    }
+    let mut manifest = json!({
+        "version":1,"name":"future","release":"1.0.0","kinds":["list","detail","unrelated"],
+        "detail_panels":[{"source":"list","targets":["detail"]}],
+        "panels":{
+            "list":{"title":"Issues","kind":"future@1/list","loader":"loader.js"},
+            "detail":{"title":"Inspector","kind":"future@1/detail","loader":"loader.js"},
+            "unrelated":{"title":"Unrelated","kind":"future@1/unrelated","loader":"loader.js"}
+        }
+    });
+    if matches!(
+        read,
+        FutureRead::Explicit | FutureRead::DifferentPointer | FutureRead::DifferentSchema
+    ) {
+        manifest["panels"]["detail"]["reads"] = json!(["future-contract@1/list"]);
+        trust.install(
+            Scope::Host,
+            &[
+                (
+                    "plugin.json",
+                    r#"{"version":1,"name":"future-contract","release":"1.0.0","kinds":["list"]}"#,
+                ),
+                ("kinds/list.json", &other_list.to_string()),
+            ],
+        );
+    }
+    trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", &manifest.to_string()),
+            ("kinds/list.json", &list.to_string()),
+            ("kinds/detail.json", &detail.to_string()),
+            ("kinds/unrelated.json", &unrelated.to_string()),
+            ("loader.js", "export default () => [];"),
+        ],
+    );
+}
+
+#[test]
+fn future_read_contract_and_pinned_role() {
+    let selected = json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"});
+    for (read, expected) in [
+        (FutureRead::Default, DetailOutcome::Opened),
+        (FutureRead::Explicit, DetailOutcome::Opened),
+        (FutureRead::DifferentPointer, DetailOutcome::Unavailable),
+        (FutureRead::DifferentSchema, DetailOutcome::Unavailable),
+        (FutureRead::AlsoSets, DetailOutcome::Unavailable),
+    ] {
+        let trust = Arc::new(FixedHostTrust::new());
+        install_future(&trust, read);
+        let mut draw = Draw::with_install(
+            trust,
+            "future@1/list",
+            json!({}),
+            json!({}),
+            selected.clone(),
+            false,
+        );
+        draw.row(3, 0);
+        assert_eq!(outcome(&draw.owner, 3), expected, "{read:?}");
+        if expected == DetailOutcome::Opened {
+            let state = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+            assert_eq!(state.views[0].plugin.reference, "future@1/detail");
+        }
+        assert_eq!(draw.engine.runs(), 1);
+    }
+
+    for (read, member, expected) in [
+        (FutureRead::Explicit, "detail", DetailOutcome::Pinned),
+        (FutureRead::Explicit, "unrelated", DetailOutcome::Opened),
+        (FutureRead::AlsoSets, "detail", DetailOutcome::Opened),
+    ] {
+        let trust = Arc::new(FixedHostTrust::new());
+        install(&trust, "github");
+        install_future(&trust, read);
+        let mut draw = Draw::with_install(
+            trust,
+            "github@2/issues",
+            json!({}),
+            json!({}),
+            selected.clone(),
+            false,
+        );
+        draw.server.store.write_outside(
+            &draw.server.space,
+            "panels/future/panel.json",
+            json!({"version":1,"plugin":format!("future@1/{member}")})
+                .to_string()
+                .into_bytes(),
+        );
+        receive(&draw.owner, ANSWER_WAIT, |message| match message {
+            DaemonMessage::Panels(panels)
+                if panels.panels.iter().any(|panel| panel.id == "future") =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        draw.owner.send(&ClientMessage::MutateLayout(MutateLayout {
+            request: RequestId(3),
+            space: draw.server.space.0.clone(),
+            base_layout_revision: draw.layout.layout_revision,
+            ops: vec![
+                LayoutOp::AddPanel {
+                    panel: "future".to_owned(),
+                    tile: Some("main".to_owned()),
+                },
+                LayoutOp::SetActive {
+                    tile: "main".to_owned(),
+                    panel: "list".to_owned(),
+                },
+            ],
+        }));
+        receive(&draw.owner, ANSWER_WAIT, |message| match message {
+            DaemonMessage::Layout(layout) if layout.request == Some(RequestId(3)) => Some(()),
+            DaemonMessage::Error(error) if error.request == Some(RequestId(3)) => {
+                panic!("{error:?}")
+            }
+            _ => None,
+        });
+        draw.row(4, 0);
+        assert_eq!(outcome(&draw.owner, 4), expected, "{read:?} {member}");
+    }
+}
+
+#[test]
+fn snapshot_row_proof_and_watch_scope_are_per_connection() {
+    let trust = Arc::new(FixedHostTrust::new());
+    install_future(&trust, FutureRead::Default);
+    let first_ref = json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"});
+    let second_ref = json!({"backend":"github","site":"github.com","scope":"acme/other","id":"8"});
+    let mut draw = Draw::with_install(
+        trust,
+        "future@1/list",
+        json!({}),
+        json!({}),
+        first_ref.clone(),
+        false,
+    );
+    let space = &draw.server.space.0;
+    let (mut other, _) = WireClient::open(&draw.server.socket);
+    watch(&mut other, space, 1);
+    source_panel(&other, |panel| panel.announcement.is_some());
+    draw.owner.send(&ClientMessage::RequestPage(RequestPage {
+        request: RequestId(3),
+        space: space.clone(),
+        panel: "list".to_owned(),
+        cursor: "more".to_owned(),
+    }));
+    assert!(draw.engine.wait_for_runs(2));
+    let issue = |value: &Value, title| {
+        json!({
+            "ref":value,"title":title,"state":"Open","native_state":"open","labels":[],"assignees":[],
+            "url":"https://example.test/"
+        })
+    };
+    held_result(
+        &draw.engine,
+        1,
+        json!({
+            "type":"combine/issue@1","page":{"next_cursor":null,"truncated":false},
+            "records":[issue(&first_ref, "First"), issue(&second_ref, "Second")]
+        }),
+    );
+    let page = receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PageRequested(reply) if reply.request == RequestId(3) => match reply.outcome
+        {
+            PageRequestedOutcome::Published { result_id } => Some(result_id),
+            outcome => panic!("{outcome:?}"),
+        },
+        _ => None,
+    });
+    let first = &draw.first;
+    let row = |id, value: &Value, row_result, index, generation| {
+        ClientMessage::SelectDetailRow(SelectDetailRow::new(
+            RequestId(id),
+            space.clone(),
+            draw.key.to_owned(),
+            SelectionJson::new(value.to_string()).unwrap(),
+            "list".to_owned(),
+            first.result_id,
+            row_result,
+            index,
+            generation,
+        ))
+    };
+    draw.owner.send(&row(
+        4,
+        &first_ref,
+        first.result_id,
+        0,
+        first.target_generation,
+    ));
+    assert_eq!(outcome(&draw.owner, 4), DetailOutcome::StaleSource);
+    other.send(&row(5, &second_ref, u64::MAX, 1, first.target_generation));
+    assert_eq!(
+        outcome(&other, 5),
+        DetailOutcome::StaleSource,
+        "an unoffered result cannot establish row provenance"
+    );
+    draw.owner
+        .send(&row(6, &second_ref, page, 0, first.target_generation));
+    assert_eq!(outcome(&draw.owner, 6), DetailOutcome::StaleSource);
+    draw.owner
+        .send(&row(7, &second_ref, page, 1, Some(u64::MAX)));
+    assert_eq!(outcome(&draw.owner, 7), DetailOutcome::StaleSource);
+    draw.owner
+        .send(&row(8, &second_ref, page, 1, first.target_generation));
+    assert_eq!(outcome(&draw.owner, 8), DetailOutcome::Opened);
+    let opened = snapshot(&draw.owner, 8, |state| !state.views.is_empty());
+    let owner_handle = &opened.views[0].panel;
+    other.send(&row(9, &first_ref, page, 0, first.target_generation));
+    assert_eq!(outcome(&other, 9), DetailOutcome::Opened);
+    let other_view = snapshot(&other, 9, |state| !state.views.is_empty());
+    let other_handle = &other_view.views[0].panel;
+    assert_ne!(other_handle, owner_handle);
+
+    let get = |id, handle: &str| {
+        ClientMessage::GetExecutionManifest(GetExecutionManifest {
+            request: RequestId(id),
+            space: space.clone(),
+            panel: handle.to_owned(),
+        })
+    };
+    other.send(&get(10, owner_handle));
+    refused(&other, 10, ErrorCode::UnknownPanel);
+    draw.owner.send(&ClientMessage::WatchLayout(WatchLayout {
+        request: RequestId(11),
+        space: format!("{space}/unlisted"),
+    }));
+    refused(&draw.owner, 11, ErrorCode::UnknownSpace);
+    let mcp = |id, cwd| {
+        ClientMessage::McpOpen(McpOpen {
+            request: RequestId(id),
+            caller: McpCaller {
+                terminal_id: None,
+                terminal_socket: None,
+                cwd: Some(cwd),
+            },
+        })
+    };
+    draw.owner.send(&mcp(12, "relative".to_owned()));
+    refused(&draw.owner, 12, ErrorCode::UnknownCaller);
+    assert!(!manifest(&mut draw.owner, space, owner_handle, 13).approved);
+
+    watch(&mut draw.owner, space, 14);
+    draw.owner.send(&get(15, owner_handle));
+    refused(&draw.owner, 15, ErrorCode::UnknownPanel);
+    assert!(!manifest(&mut other, space, other_handle, 16).approved);
+    other.send(&mcp(17, space.clone()));
+    receive(&other, PROGRESS, |message| match message {
+        DaemonMessage::McpOpened(open) if open.request == RequestId(17) => Some(()),
+        DaemonMessage::Error(error) if error.request == Some(RequestId(17)) => panic!("{error:?}"),
+        _ => None,
+    });
+    other.send(&get(18, other_handle));
+    refused(&other, 18, ErrorCode::UnknownPanel);
+    other.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    barrier(&mut other, 19);
+    other.send(&get(20, other_handle));
+    refused(&other, 20, ErrorCode::InvalidRequest);
 }
 
 #[test]
