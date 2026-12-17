@@ -275,7 +275,7 @@ export function resolvePointer(root: unknown, pointer: string): unknown {
   return walk(root, parsed.tokens);
 }
 
-export const EMIT_PAYLOAD_BYTES = 16_384;
+export const EMIT_PAYLOAD_BYTES = 16384;
 export const EMIT_PAYLOAD_DEPTH = 32;
 
 /** Copy only JSON data. Count the serialized bytes as we go, without invoking getters or toJSON. */
