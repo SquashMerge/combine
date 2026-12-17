@@ -323,6 +323,39 @@ pub fn resolve_params(
     })
 }
 
+/// Map the required attributes of a same-install detail fill without flattening
+/// setting or default provenance into panel overrides.
+pub(super) fn detail_overrides(
+    attributes: &[(&str, &str)],
+    source: &[ResolvedParam],
+    schema: &ParamSchema,
+    settings: SettingsInput<'_>,
+) -> Option<BTreeMap<String, Value>> {
+    let mut overrides = BTreeMap::new();
+    let mut mapped = ParamSchema::default();
+    for &(name, setting) in attributes {
+        let param = source.iter().find(|param| param.name == name)?;
+        let property = schema.properties.get(name)?;
+        if param.from == ParamLevel::Setting
+            && (param.setting.as_deref() != Some(setting)
+                || property.setting.as_deref() != Some(setting))
+        {
+            return None;
+        }
+        mapped.properties.insert(name.to_owned(), property.clone());
+        mapped.required.insert(name.to_owned());
+        if param.from == ParamLevel::Panel {
+            overrides.insert(name.to_owned(), param.value.clone());
+        }
+    }
+    let target = resolve_params(&mapped, &overrides, settings).ok()?;
+    target
+        .params
+        .iter()
+        .all(|param| source.contains(param))
+        .then_some(overrides)
+}
+
 /// A map of scalar values as compact JSON with its keys in byte order.
 pub(crate) fn compact_json(values: &BTreeMap<String, Value>) -> String {
     let mut text = String::from("{");

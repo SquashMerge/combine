@@ -858,6 +858,61 @@ fn both_parsers_agree_on_every_manifest_fixture() {
 }
 
 #[test]
+fn detail_associations_require_distinct_co_declared_kind_fills() {
+    for (association, valid) in [
+        (
+            json!([{"source":"issue-list","targets":["popup","extra"]}]),
+            true,
+        ),
+        (json!(null), false),
+        (json!([]), false),
+        (
+            json!([{"source":"issue-list","targets":["popup"],"other":true}]),
+            false,
+        ),
+        (
+            json!([{"source":"issue-list","targets":["issue-list"]}]),
+            false,
+        ),
+        (
+            json!([{"source":"issue-list","targets":["popup","popup"]}]),
+            false,
+        ),
+        (
+            json!([{"source":"issue-list","targets":["other@1/popup"]}]),
+            false,
+        ),
+        (
+            json!([{"source":"issue-list","targets":["missing"]}]),
+            false,
+        ),
+        (
+            json!([{"source":"issue-list","targets":["popup"]},{"source":"issue-list","targets":["extra"]}]),
+            false,
+        ),
+    ] {
+        let bytes = with(|manifest| {
+            manifest["detail_panels"] = association;
+            manifest["panels"]["issue-list"] =
+                json!({"title":"Issues","loader":"l.js","kind":"combine@1/issue-list"});
+            for target in ["popup", "extra"] {
+                manifest["panels"][target] =
+                    json!({"title":"Detail","loader":"l.js","kind":"combine@1/issue-detail"});
+            }
+        });
+        let cli = cli::parse_plugin_manifest(&bytes);
+        let daemon = daemon::parse_plugin_manifest(&bytes);
+        assert_eq!(cli.is_ok(), valid, "{cli:?}");
+        assert_eq!(daemon.is_ok(), valid, "{daemon:?}");
+        if valid {
+            let cli = cli.unwrap().detail_panels;
+            assert_eq!(cli, daemon.unwrap().detail_panels);
+            assert_eq!(cli["issue-list"], ["popup", "extra"]);
+        }
+    }
+}
+
+#[test]
 fn multi_error_fixtures_fail_first_on_the_same_row() {
     let multi = [
         "phase 1 in b beats phase 2 in a",

@@ -554,6 +554,14 @@ impl Core {
                 Some(set.request),
                 None,
             ),
+            ClientMessage::SelectDetailRow(set) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                "detail selection is not available",
+                Some(set.request),
+                None,
+            ),
+            ClientMessage::RetireDetailModal(_) => (),
             ClientMessage::RequestPage(page) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

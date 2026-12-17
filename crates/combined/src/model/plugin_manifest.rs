@@ -313,6 +313,7 @@ pub struct PluginManifest {
     /// The kinds the plugin declares, in declared order.
     pub kinds: Vec<String>,
     pub panels: BTreeMap<String, PanelType>,
+    pub detail_panels: BTreeMap<String, Vec<String>>,
 }
 
 /// An installed plugin the daemon verified against its plugin hash, and what it keeps in memory:
@@ -482,7 +483,7 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
             format!("plugin.json must be an object whose version is {PLUGIN_MANIFEST_VERSION}"),
         ));
     };
-    const TOP: [&str; 7] = [
+    const TOP: [&str; 8] = [
         "version",
         "name",
         "release",
@@ -490,6 +491,7 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
         "capabilities",
         "kinds",
         "panels",
+        "detail_panels",
     ];
     if top.iter().any(|(key, _)| !TOP.contains(&key.as_str())) {
         return Err(fail(
@@ -604,6 +606,7 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
             parse_panel_type(t, name, release.major, &kinds, value)?,
         );
     }
+    let detail_panels = parse_detail_panels(field(top, "detail_panels"), &parsed)?;
     Ok(PluginManifest {
         name: name.to_owned(),
         release,
@@ -612,7 +615,58 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
         mcp_capabilities,
         kinds,
         panels: parsed,
+        detail_panels,
     })
+}
+
+fn parse_detail_panels(
+    value: Option<&StrictValue>,
+    panels: &BTreeMap<String, PanelType>,
+) -> Result<BTreeMap<String, Vec<String>>, ManifestError> {
+    let mut details = BTreeMap::new();
+    let Some(value) = value else {
+        return Ok(details);
+    };
+    let error = |message| fail(ManifestErrorKind::Panel, message);
+    let entries = value
+        .as_array()
+        .filter(|entries| (1..=16).contains(&entries.len()))
+        .ok_or_else(|| error("detail_panels must be a list of 1 to 16 associations"))?;
+    let member = |value: &StrictValue| {
+        value
+            .as_str()
+            .filter(|key| {
+                valid_panel_type(key) && panels.get(*key).is_some_and(|panel| panel.kind.is_some())
+            })
+            .map(str::to_owned)
+    };
+    for entry in entries {
+        let fields = entry
+            .as_object()
+            .filter(|fields| fields.len() == 2)
+            .ok_or_else(|| error("a detail association must contain source and targets only"))?;
+        let source = field(fields, "source").and_then(member).ok_or_else(|| {
+            error("a detail source must name a co-declared type that fills a kind")
+        })?;
+        let targets = field(fields, "targets")
+            .and_then(StrictValue::as_array)
+            .filter(|targets| (1..=3).contains(&targets.len()))
+            .ok_or_else(|| error("detail targets must be a list of 1 to 3 panel types"))?;
+        let targets: Vec<_> = targets
+            .iter()
+            .map(member)
+            .collect::<Option<_>>()
+            .ok_or_else(|| error("detail targets must name co-declared types that fill kinds"))?;
+        if targets.iter().any(|target| target == &source)
+            || targets.iter().collect::<BTreeSet<_>>().len() != targets.len()
+            || details.insert(source, targets).is_some()
+        {
+            return Err(error(
+                "detail sources must be unique and cannot target themselves or repeat a target",
+            ));
+        }
+    }
+    Ok(details)
 }
 
 fn parse_kinds(value: &StrictValue) -> Result<Vec<String>, ManifestError> {

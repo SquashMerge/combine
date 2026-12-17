@@ -185,6 +185,30 @@ fn install_records_a_host_install() {
 }
 
 #[test]
+fn install_accepts_detail_associations_only_between_co_declared_members() {
+    let scene = Scene::new();
+    let declaration = |target| {
+        serde_json::json!({
+        "version":1, "name":"jira", "release":"2.1.0",
+        "detail_panels":[{"source":"issue-list","targets":[target]}],
+        "panels":{
+            "issue-list":{"title":"Issues","kind":"combine@1/issue-list","loader":"panels/issue-list/loader.js"},
+            "popup":{"title":"Detail","kind":"combine@1/issue-detail","loader":"panels/issue-list/loader.js"}
+        }
+    }).to_string()
+    };
+    scene.write("plugin.json", &declaration("other@1/detail"));
+    let refused = scene.install(None, &mut Scripted::answering(true));
+    assert_ne!(refused.code, 0);
+    assert!(refused.err.contains("co-declared"), "{}", refused.err);
+    assert!(scene.trust().is_none());
+    scene.write("plugin.json", &declaration("popup"));
+    let installed = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(installed.code, 0, "{}", installed.err);
+    assert!(scene.trust().is_some());
+}
+
+#[test]
 fn project_scope_records_the_canonical_project() {
     let scene = Scene::new();
     let project = scene.dir.path().join("proj");
