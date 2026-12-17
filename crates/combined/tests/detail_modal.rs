@@ -1449,6 +1449,94 @@ fn snapshot_row_proof_and_watch_scope_are_per_connection() {
 }
 
 #[test]
+fn ordinary_restore_refusal_and_clear_do_not_open_a_detail() {
+    let selected = json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"});
+    let mut draw = Draw::open(
+        "github",
+        "github@2/issues",
+        json!({}),
+        json!({}),
+        selected.clone(),
+        false,
+    );
+    let space = draw.server.space.0.clone();
+    let select = |id, reason, value: Value, expected: Option<Value>| {
+        ClientMessage::SetSelection(SetSelection {
+            request: RequestId(id),
+            space: space.clone(),
+            key: "selected_issue".to_owned(),
+            reason,
+            value: SelectionJson::new(value.to_string()).unwrap(),
+            expected: expected.map(|value| SelectionJson::new(value.to_string()).unwrap()),
+        })
+    };
+    draw.owner
+        .send(&select(3, SelectionReason::Restore, selected.clone(), None));
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::SelectionSet(reply) if reply.request == RequestId(3) => {
+            assert!(matches!(reply.outcome, SelectionSetOutcome::Applied { .. }));
+            Some(())
+        }
+        DaemonMessage::DetailModalState(_) => panic!("restoring is not a detail gesture"),
+        _ => None,
+    });
+    draw.owner
+        .send(&ClientMessage::SelectDetailRow(SelectDetailRow::new(
+            RequestId(4),
+            space.clone(),
+            draw.key.to_owned(),
+            SelectionJson::new("\"not-a-ref\"".to_owned()).unwrap(),
+            "list".to_owned(),
+            draw.first.result_id,
+            draw.first.result_id,
+            0,
+            draw.first.target_generation,
+        )));
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::DetailRowSelected(reply) if reply.request == RequestId(4) => {
+            assert!(matches!(
+                reply.outcome,
+                DetailRowSelectedOutcome::Refused {
+                    code: SelectionRefusalCode::SchemaMismatch,
+                    ..
+                }
+            ));
+            Some(())
+        }
+        DaemonMessage::DetailModalState(_) => panic!("a selection refusal must not open a modal"),
+        _ => None,
+    });
+    for id in [5, 6] {
+        draw.row(id, 0);
+        assert_eq!(
+            outcome(&draw.owner, id),
+            DetailOutcome::Opened,
+            "a fresh gesture reselects the same Ref"
+        );
+        snapshot(&draw.owner, id, |state| !state.views.is_empty());
+    }
+    draw.owner.send(&select(
+        7,
+        SelectionReason::Cleared,
+        Value::Null,
+        Some(selected),
+    ));
+    receive(&draw.owner, PROGRESS, |message| match message {
+        DaemonMessage::DetailModalState(state) => {
+            assert_eq!(state.activation, RequestId(6));
+            assert!(state.views.is_empty());
+            Some(())
+        }
+        _ => None,
+    });
+    assert_eq!(
+        draw.engine.runs(),
+        1,
+        "unapproved private targets do not dispatch"
+    );
+}
+
+#[test]
 fn restart_private_approval_has_no_preferential_history() {
     let mut draw = Draw::open(
         "jira",
