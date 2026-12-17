@@ -14,9 +14,9 @@ use combine_protocol::{
     SelectionJson, SelectionReason, SetSelection, WireMessage,
 };
 use combined::core::{Core, CoreConfig, RecordType, RecordTypeRegistry};
-use combined::model::{EventSource, Millis, Provenance, Scope};
+use combined::model::{EventCursor, EventSource, Millis, Provenance, Scope};
 use combined::ports::{Capabilities, LoaderEngineError};
-use combined::testing::{FixedHostTrust, WireClient, ANSWER_WAIT};
+use combined::testing::{wait_until, FixedHostTrust, WireClient, ANSWER_WAIT};
 use panel_support::watch_panels;
 use plugin_support::{World, LOADER};
 use serde_json::{json, Value};
@@ -26,6 +26,7 @@ const OTHER_TOPIC: &str = "plugin/filler/chosen";
 const AGENT_TOPIC: &str = "plugin/cards/agent-only";
 const KIND: &str = r#"{"version":1,"title":"Card","record":"combine/issue@1",
   "paging":{"mode":"append","key":"/ref"},"view":{"node":"table","paging":"infinite",
+  "on":{"click":[{"type":"emit","topic":"plugin/cards/chosen","payload":{"id":7}}]},
   "columns":[{"label":"Title","cell":{"node":"text","value":"{/title}"}}]}}"#;
 const PAYLOAD: &str = "{\n  \"id\": 7\n}";
 
@@ -107,6 +108,8 @@ fn world() -> World {
         "kinds":["picker"],
         "panels":{
             "list":{"title":"List","kind":"cards@1/card","loader":"l.js"},
+            "reactive":{"title":"Reactive list","kind":"cards@1/card","loader":"l.js",
+                "refresh":{"on_event":[{"topic":TOPIC}]}},
             "builtin":{"title":"Issues","kind":"combine@1/issue-list","loader":"l.js"},
             "fallback":{"title":"Fallback","kind":"cards@1/fallback","loader":"l.js"},
             "picker":{"title":"Picker","kind":"filler@1/picker","loader":"l.js"},
@@ -167,7 +170,10 @@ fn first_draw(world: &mut World, panel_type: &str, text: &str) -> (String, Resul
         entry.state == combine_protocol::PanelState::Untrusted
     });
     let approval = world.approve_directly("issues");
-    assert!(world.engine.wait_for_runs(1), "approved fill runs");
+    assert!(
+        wait_until(ANSWER_WAIT, || world.engine.runs() >= 1),
+        "approved fill runs"
+    );
     world.finish(0, text);
     (approval, offered(world, "issues", |_| true))
 }
@@ -250,7 +256,7 @@ fn the_winning_namespace_must_match_the_exact_provider_without_changing_its_draw
         ],
     );
     assert!(
-        combined::testing::wait_until(ANSWER_WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             let reply = world.mcp.tool("list_event_topics", json!({}));
             !reply.is_error
                 && reply.body["topics"].as_array().is_some_and(|topics| {
@@ -298,7 +304,10 @@ fn later_page(world: &mut World, run: usize, cursor: &str, text: &str) -> Result
         panel: "issues".to_owned(),
         cursor: cursor.to_owned(),
     }));
-    assert!(world.engine.wait_for_runs(run + 1), "the page run starts");
+    assert!(
+        wait_until(ANSWER_WAIT, || world.engine.runs() > run),
+        "the page run starts"
+    );
     world.finish(run, text);
     let id = world
         .next(&world.client, ANSWER_WAIT, |message| match message {
@@ -328,17 +337,35 @@ fn later_page(world: &mut World, run: usize, cursor: &str, text: &str) -> Result
 #[test]
 fn an_offered_view_emits_as_the_kind_provider_not_the_filling_plugin() {
     let mut world = world();
-    let (_, draw) = first_draw(&mut world, "filler@1/list", &page("1", None));
+    let (_, draw) = first_draw(&mut world, "filler@1/reactive", &page("1", None));
+    // World opens the MCP client and then its watcher, in that order. This private
+    // daemon numbers connections from 1, so the next watcher is connection 3.
+    assert_eq!(world.rig.connections(), 2);
+    let mut emitter = world.rig.client();
+    let list = watch_panels(&mut emitter, &world.space, 700).1;
+    assert_eq!(world.rig.connections(), 3);
+    let connection = 3;
+    assert_eq!(
+        plugin_support::entry(&list, "issues")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .announcement
+            .as_ref(),
+        Some(&draw)
+    );
     let denied = request(&world, 701, &draw, OTHER_TOPIC, PAYLOAD);
-    let refusal =
-        ask(&mut world, denied).expect_err("a filling plugin cannot lend topic authority");
+    emitter.send(&ClientMessage::EmitEvent(denied));
+    let refusal = answer(&world, &emitter, RequestId(701))
+        .expect_err("a filling plugin cannot lend topic authority");
     assert_eq!(refusal.code, ErrorCode::InvalidRequest);
     assert_eq!(refusal.message, "the panel's View can't emit that topic");
 
     let ring = world.rig.events(&world.space, None);
     let before = ring.events.last().unwrap().seq;
     let emit = request(&world, 702, &draw, TOPIC, PAYLOAD);
-    let receipt = ask(&mut world, emit).unwrap();
+    emitter.send(&ClientMessage::EmitEvent(emit));
+    let receipt = answer(&world, &emitter, RequestId(702)).unwrap();
     assert_eq!(receipt.space, world.space.0);
     assert_eq!(receipt.cursor.epoch, ring.epoch.unwrap());
     assert_eq!(receipt.cursor.seq, before + 1);
@@ -350,13 +377,17 @@ fn an_offered_view_emits_as_the_kind_provider_not_the_filling_plugin() {
     assert_eq!(event.payload, PAYLOAD);
     assert_eq!(event.provenance, Provenance::Gesture);
     assert!(event.cause.is_none());
-    let EventSource::Panel { panel, connection } = &event.source else {
-        panic!("unexpected event source: {:?}", event.source);
-    };
-    assert_eq!(panel, "issues");
+    assert_eq!(
+        event.source,
+        EventSource::Panel {
+            panel: "issues".into(),
+            connection,
+        }
+    );
+    let source = json!({"type":"panel","panel":"issues","connection":connection});
     assert_eq!(
         serde_json::from_str::<Value>(&event.source_json()).unwrap(),
-        json!({"type":"panel","panel":"issues","connection":connection})
+        source
     );
     assert_eq!(combined::core::event_from(event), None);
     assert!(combined::core::event_line(event, 4_096).contains(&format!(
@@ -366,6 +397,46 @@ fn an_offered_view_emits_as_the_kind_provider_not_the_filling_plugin() {
         .events
         .iter()
         .any(|event| event.topic == OTHER_TOPIC));
+
+    assert!(
+        wait_until(ANSWER_WAIT, || world.engine.runs() >= 2),
+        "the emitting View's own on_event must start a refresh"
+    );
+    assert_eq!(world.engine.runs(), 2, "one matching refresh");
+    let run = world.engine.run(1);
+    assert!(run.scheduled);
+    assert_eq!(run.space.as_ref(), Some(&world.space));
+    let trigger = run.request.events.trigger.expect("a captured View event");
+    assert_eq!(trigger.topic, TOPIC);
+    assert_eq!(trigger.coalesced, 0);
+    let captured: Value = serde_json::from_str(&trigger.envelope).unwrap();
+    assert_eq!(captured["seq"], receipt.cursor.seq);
+    assert_eq!(captured["source"], source);
+    assert_eq!(captured["provenance"], "gesture");
+    assert_eq!(captured.get("cause"), Some(&Value::Null));
+    assert_eq!(captured["payload"], json!({"id":7}));
+
+    world.finish(1, &page("2", None));
+    let refreshed = offered(&world, "issues", |next| next.result_id != draw.result_id);
+    let status = world
+        .rig
+        .panels
+        .plugin_panels(&world.space)
+        .unwrap()
+        .into_iter()
+        .find(|panel| panel.panel == "issues")
+        .unwrap();
+    let run = status.run.unwrap();
+    assert_eq!(run.dropped, 0);
+    let published = run.last_good.unwrap();
+    assert_eq!(published.result_id, refreshed.result_id);
+    assert_eq!(
+        published.event,
+        Some(EventCursor {
+            epoch: receipt.cursor.epoch,
+            seq: receipt.cursor.seq,
+        })
+    );
 }
 
 #[test]
@@ -430,7 +501,7 @@ fn an_accepted_provider_replacement_retires_base_and_tail_even_after_failure_and
     let paged = later_page(&mut world, 1, "c2", &page("2", None));
     let provider_b = install_provider(&world.trust, "Replacement");
     assert!(
-        world.engine.wait_for_runs(3),
+        wait_until(ANSWER_WAIT, || world.engine.runs() >= 3),
         "only the provider changed, but the first page must rerun"
     );
     let stale_base = request(&world, 705, &base, TOPIC, PAYLOAD);
@@ -456,7 +527,7 @@ fn an_accepted_provider_replacement_retires_base_and_tail_even_after_failure_and
     let provider_a = install_provider(&world.trust, "Chosen");
     assert_ne!(provider_a, provider_b);
     assert!(
-        world.engine.wait_for_runs(4),
+        wait_until(ANSWER_WAIT, || world.engine.runs() >= 4),
         "restoring bytes is a new run, not authority for an old draw"
     );
     world.finish(3, &page("3", None));
@@ -494,7 +565,7 @@ fn a_changed_provider_publishes_and_emits_without_reapproval() {
 
     install_provider(&world.trust, "Changed provider B");
     assert!(
-        world.engine.wait_for_runs(2),
+        wait_until(ANSWER_WAIT, || world.engine.runs() >= 2),
         "provider B runs without a new approval"
     );
     assert_eq!(
@@ -527,7 +598,7 @@ fn first_dependent_draw(world: &mut World, text: &str) -> (String, ResultAnnounc
     world.watch_entry("issues", |entry| entry.state == PanelState::Untrusted);
     world.approve_directly("picker");
     let approval = world.approve_directly("issues");
-    assert!(world.engine.wait_for_runs(1));
+    assert!(wait_until(ANSWER_WAIT, || world.engine.runs() >= 1));
     world.finish(0, "[]");
     world
         .client
@@ -544,7 +615,7 @@ fn first_dependent_draw(world: &mut World, text: &str) -> (String, ResultAnnounc
             expected: None,
         }));
     assert!(
-        world.engine.wait_for_runs(2),
+        wait_until(ANSWER_WAIT, || world.engine.runs() >= 2),
         "selection starts the dependent run"
     );
     world.finish(1, text);
@@ -638,7 +709,7 @@ fn a_missing_provider_keeps_authorized_grey_draws_but_never_reuses_their_emit_au
 
         install_provider(&world.trust, "Chosen");
         assert!(
-            world.engine.wait_for_runs(run + 2),
+            wait_until(ANSWER_WAIT, || world.engine.runs() >= run + 2),
             "restoring the same install requests a fresh draw"
         );
         for emit in [&fallback, &old_tail] {
