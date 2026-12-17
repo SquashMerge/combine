@@ -13,7 +13,7 @@ use combine_protocol::{
 
 use super::attachments::Attachments;
 use super::outbound::{Outbound, Outgoing, Registration, RequestKind, SendError};
-use super::panels::{PanelReply, RefreshOutcome, SelectionOutcome, SessionPanels};
+use super::panels::{EmitOutcome, PanelReply, RefreshOutcome, SelectionOutcome, SessionPanels};
 use super::spawn::SpawnReply;
 use super::supervisor::{SessionEnd, SessionIo, SessionPhase};
 use super::terminal_actions::TerminalActionReply;
@@ -85,7 +85,7 @@ impl LivePhase {
 
 /// Writes queued messages until `Stop` or a write error. A batch's messages go out back to back,
 /// and the batch, with any image budget it holds, is dropped once they are written and flushed.
-/// A failed write can leave the reader alive, so discard the unsent refresh owners here.
+/// A failed write can leave the reader alive, so discard unsent draw owners here.
 fn writer_loop(
     writer: &mut (dyn Write + Send),
     rx: Receiver<Outgoing>,
@@ -221,6 +221,18 @@ impl SessionPhase for LivePhase {
                                 },
                             );
                         }
+                        DaemonMessage::EventEmitted(reply) => {
+                            registration.emit_reply(reply.request, Some(&reply.space), |pending| {
+                                events.session_panels(
+                                    host_id,
+                                    native_session,
+                                    SessionPanels::Reply(PanelReply::Emit {
+                                        pending,
+                                        outcome: EmitOutcome::Appended(reply.cursor),
+                                    }),
+                                );
+                            });
+                        }
                         DaemonMessage::PanelResultAppend(append) => {
                             registration.notify(|| {
                                 events.session_panels(
@@ -312,6 +324,21 @@ impl SessionPhase for LivePhase {
                         }
                         DaemonMessage::Error(error) => {
                             if let Some(request) = error.request {
+                                if registration.emit_reply(request, None, |pending| {
+                                    events.session_panels(
+                                        host_id,
+                                        native_session,
+                                        SessionPanels::Reply(PanelReply::Emit {
+                                            pending,
+                                            outcome: EmitOutcome::Error {
+                                                code: error.code,
+                                                message: display_text(error.trimmed_message()),
+                                            },
+                                        }),
+                                    );
+                                }) {
+                                    continue;
+                                }
                                 if registration.refresh_reply(request, None, |pending| {
                                     events.session_panels(
                                         host_id,
@@ -776,6 +803,116 @@ mod tests {
     }
 
     #[test]
+    fn e4_emit_receipts_use_only_their_live_registration_and_operation() {
+        use combine_protocol::{EmitEvent, EventCursor, EventEmitted, EventPayload, RequestPage};
+
+        let (tx, rx) = mpsc::channel();
+        let events: Arc<dyn HostEvents> = Arc::new(ScopedEvents(tx));
+        let mut retired = start(Arc::clone(&events));
+        read_client(&mut retired.daemon);
+        let mut rig = start_on(
+            events,
+            Arc::clone(&retired.outbound),
+            Arc::clone(&retired.attachments),
+            Arc::clone(&retired.terminals),
+        );
+        read_client(&mut rig.daemon);
+        let host = host_id(HOST_A);
+        let page = rig
+            .outbound
+            .send(&host, RequestKind::Panel, |request| {
+                ClientMessage::RequestPage(RequestPage {
+                    request,
+                    space: "/work".to_owned(),
+                    panel: "issues".to_owned(),
+                    cursor: "c2".to_owned(),
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            read_client(&mut rig.daemon),
+            ClientMessage::RequestPage(_)
+        ));
+        let mut queue = |token: u32| {
+            rig.outbound
+                .send_emit(&host, 2, format!("{token:032x}"), |request| EmitEvent {
+                    request,
+                    space: "/work".to_owned(),
+                    panel: "issues".to_owned(),
+                    result_id: 17,
+                    target_generation: None,
+                    topic: "plugin/cards/chosen".to_owned(),
+                    payload: EventPayload::new("{}").unwrap(),
+                })
+                .unwrap();
+            let ClientMessage::EmitEvent(emit) = read_client(&mut rig.daemon) else {
+                panic!("expected an emit")
+            };
+            emit.request
+        };
+        let appended = queue(1);
+        let refused = queue(2);
+        let receipt = |request, space: &str| {
+            DaemonMessage::EventEmitted(EventEmitted {
+                request,
+                space: space.to_owned(),
+                cursor: EventCursor { epoch: 17, seq: 19 },
+            })
+        };
+        write_message(&mut retired.daemon, &receipt(appended, "/work")).unwrap();
+        write_message(
+            &mut retired.daemon,
+            &error_for(refused, ErrorCode::Internal, "retired"),
+        )
+        .unwrap();
+        assert_eq!(end_session(retired), SessionEnd::Closed);
+        assert!(
+            rx.try_recv().is_err(),
+            "retired registration cannot emit or consume replies"
+        );
+        for message in [
+            receipt(appended, "/other"),
+            receipt(page, "/work"),
+            DaemonMessage::PanelRefreshRequested(combine_protocol::PanelRefreshRequested {
+                request: appended,
+                space: "/work".to_owned(),
+                panel: "issues".to_owned(),
+                outcome: combine_protocol::PanelRefreshRequestedOutcome::Admitted,
+            }),
+            error_for(page, ErrorCode::InvalidRequest, "page refused"),
+            receipt(appended, "/work"),
+            receipt(appended, "/work"),
+            error_for(refused, ErrorCode::ResultGone, "draw gone"),
+            receipt(refused, "/work"),
+        ] {
+            write_message(&mut rig.daemon, &message).unwrap();
+        }
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+        let received: Vec<_> = rx.try_iter().collect();
+        assert_eq!(received.len(), 4, "{received:?}");
+        assert!(received
+            .iter()
+            .all(|(received_host, generation, _)| received_host == &host && *generation == 2));
+        assert!(
+            matches!(&received[0].2, SessionPanels::Reply(PanelReply::Error {request,..}) if *request == page)
+        );
+        assert!(
+            matches!(&received[1].2, SessionPanels::Reply(PanelReply::Emit {
+            pending, outcome: EmitOutcome::Appended(cursor)
+        }) if pending.request == appended && pending.token == format!("{:032x}", 1) && pending.panel == "issues" && cursor.seq == 19)
+        );
+        assert!(
+            matches!(&received[2].2, SessionPanels::Reply(PanelReply::Emit {
+            pending, outcome: EmitOutcome::Error { code: ErrorCode::ResultGone, message }
+        }) if pending.request == refused && pending.token == format!("{:032x}", 2) && message == "draw gone")
+        );
+        assert!(matches!(
+            &received[3].2,
+            SessionPanels::Reply(PanelReply::Disconnected)
+        ));
+    }
+
+    #[test]
     fn v5_refresh_owner_matches_full_reply_before_consumption() {
         use combine_protocol::{
             GetKind, PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome,
@@ -932,7 +1069,7 @@ mod tests {
             assert_eq!(
                 reply,
                 PanelReply::Refresh {
-                    pending: crate::hosts::outbound::PendingRefresh {
+                    pending: crate::hosts::outbound::PendingDraw {
                         request,
                         native_session: session,
                         space: "/work".to_owned(),

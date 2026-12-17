@@ -6232,6 +6232,7 @@ fn the_largest_result_reply_fits_one_frame() {
         kind: Some(ResultKind {
             hash: "0".repeat(64),
             definition: combine_protocol::KindDefinition::new("{}".to_owned()).unwrap(),
+            provider: None,
         }),
         event: None,
         recent_through: None,
