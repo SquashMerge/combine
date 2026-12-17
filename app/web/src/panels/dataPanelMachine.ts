@@ -119,6 +119,16 @@ export interface PluginState {
   pages?: LaterPages;
 }
 
+/** A gesture cannot borrow a newer generation or name only a prefix of the offered assembly. */
+export function matchesViewEmitOffer(
+  drawn: ResultOffer, pages: readonly DecimalU64[], offer: Readonly<ResultAnnouncement> | null, session: number,
+): boolean {
+  const offeredPages = offer?.laterPages ?? [];
+  return offer !== null && matchesResultOffer(drawn, offer, session)
+    && offer.recordType === drawn.announcement.recordType
+    && offeredPages.length === pages.length && offeredPages.every((id, index) => id === pages[index]);
+}
+
 export interface DataState {
   /** A static records panel follows the view panel's revision rules. */
   view: ViewMachineState;

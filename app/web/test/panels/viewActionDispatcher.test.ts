@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { parseDecimalU64 } from '../../src/model/ids';
+import type { ResultAnnouncement } from '../../src/model/panels';
+import { matchesViewEmitOffer } from '../../src/panels/dataPanelMachine';
 import { createViewActionDispatcher } from '../../src/panels/viewActionDispatcher';
 import type { ViewActionContext } from '../../src/panels/viewActionDispatcher';
 import { bindView } from '../../src/renderers/view/binder';
@@ -17,6 +20,7 @@ const ref = { id: '42' };
 const copy = { type: 'copy', value: '' };
 const select = { type: 'select', value: '/0/ref' };
 const refresh = { type: 'refresh' };
+const emit = { type: 'emit', topic: 'plugin/choices/chosen', payload: { id: 7, valid: true } };
 const state = { type: 'set_state', key: 'active_tab', value: '{literal}' };
 const escape = { kind: 'key', key: 'Escape' } as const;
 
@@ -83,7 +87,7 @@ const actionCases: ActionCase[] = [
     effect: (trigger) => ['refresh', trigger],
   },
   {
-    action: { type: 'emit', topic: 'item.changed', payload: { id: '42' } },
+    action: emit,
   },
 ];
 
@@ -100,6 +104,44 @@ describe('createViewActionDispatcher', () => {
     const { dispatcher, effects } = recordEffects();
     dispatcher.dispatch(trigger, [action]);
     expect(effects).toEqual(expected);
+  });
+
+  it.each([triggers.click, triggers.double_click, triggers.context_menu, triggers.key])(
+    'allows an internally qualified $kind only with the committed plugin View sink', (trigger) => {
+      const { context, dispatcher } = recordEffects();
+      const pluginEmit = vi.fn();
+      dispatcher.dispatch(trigger, [emit], true);
+      context.pluginEmit = pluginEmit;
+      dispatcher.dispatch(trigger, [emit]);
+      dispatcher.dispatch(trigger, [{ ...emit, trustedInput: true }]);
+      expect(pluginEmit).not.toHaveBeenCalled();
+      dispatcher.dispatch(trigger, [emit], true);
+      expect(pluginEmit).toHaveBeenCalledExactlyOnceWith(emit.topic, '{"id":7,"valid":true}');
+    },
+  );
+
+  it('refuses even an internal qualification on automatic triggers', () => {
+    const { context, dispatcher } = recordEffects();
+    context.pluginEmit = vi.fn();
+    for (const trigger of [triggers.appear, triggers.disappear, triggers.timer, triggers.countdown, triggers.refresh]) {
+      dispatcher.dispatch(trigger, [emit], true);
+    }
+    expect(context.pluginEmit).not.toHaveBeenCalled();
+  });
+
+  it('refuses group-local topics, unbound pointers and non-JSON payloads alongside an admitted emit', () => {
+    const { context, dispatcher } = recordEffects();
+    const pluginEmit = vi.fn();
+    context.pluginEmit = pluginEmit;
+    dispatcher.dispatch(triggers.click, [
+      { ...emit, topic: 'group/choices/chosen' },
+      { ...emit, payload: '/choice' },
+      { ...emit, payload: { value: Infinity } },
+      { ...emit, payload: { text: '雪'.repeat(5462) } },
+      { ...emit, payload: new Date(0) },
+      emit,
+    ], true);
+    expect(pluginEmit).toHaveBeenCalledExactlyOnceWith(emit.topic, '{"id":7,"valid":true}');
   });
 
   it.each([
@@ -334,6 +376,29 @@ describe('createViewActionDispatcher', () => {
     dispatcher.clearSelection(escape);
     expect(intake).toHaveBeenCalledTimes(3);
   });
+});
+
+it('does not let a committed emit borrow a generation, different page chain or newer draw', () => {
+  const resultId = parseDecimalU64('9007199254740993');
+  const laterPages = ['9007199254740994', '9007199254740995'].map(parseDecimalU64);
+  const announcement: ResultAnnouncement = {
+    resultId, generation: parseDecimalU64('12'), targetGeneration: parseDecimalU64('13'),
+    descriptorHash: 'ab'.repeat(32), recordType: 'choices/card@1',
+    bytes: 100, records: 1, errors: 0, recordsCapped: false, asOfMs: 0, finishedMs: 0, mark: 'current',
+  };
+  const draw = { session: 2, resultId, announcement };
+  expect(matchesViewEmitOffer(draw, [], announcement, 2)).toBe(true);
+  expect(matchesViewEmitOffer(draw, laterPages, { ...announcement, laterPages }, 2)).toBe(true);
+  for (const change of [
+    { resultId: laterPages[0]! }, { generation: parseDecimalU64('13') }, { targetGeneration: undefined },
+    { targetGeneration: parseDecimalU64('14') }, { descriptorHash: 'cd'.repeat(32) }, { recordType: 'choices/other@1' },
+    { laterPages: laterPages.slice(1) }, { laterPages: [...laterPages].reverse() },
+  ]) {
+    expect(matchesViewEmitOffer(draw, laterPages, { ...announcement, laterPages, ...change }, 2)).toBe(false);
+  }
+  expect(matchesViewEmitOffer(draw, [], { ...announcement, laterPages }, 2)).toBe(false);
+  expect(matchesViewEmitOffer(draw, [], announcement, 3)).toBe(false);
+  expect(matchesViewEmitOffer(draw, [], null, 2)).toBe(false);
 });
 
 describe('normalizeViewKey', () => {

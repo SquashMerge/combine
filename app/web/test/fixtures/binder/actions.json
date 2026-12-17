@@ -1,6 +1,6 @@
 {
   "name": "actions",
-  "description": "All five actions bound, appear with defaults, disappear explicit, and a key map.",
+  "description": "All six actions bound, including typed emit payloads and one unavailable action.",
   "view": {
     "node": "text",
     "value": "/title",
@@ -25,6 +25,21 @@
         },
         {
           "type": "refresh"
+        },
+        {
+          "type": "emit",
+          "topic": "plugin/choices/chosen",
+          "payload": {"label": "{/title}", "items": [7, false, null]}
+        },
+        {
+          "type": "emit",
+          "topic": "plugin/choices/chosen",
+          "payload": "/children/0/part~1a~0b"
+        },
+        {
+          "type": "emit",
+          "topic": "plugin/choices/chosen",
+          "payload": "/missing"
         }
       ],
       "double_click": [
@@ -84,7 +99,8 @@
       "ref": {
         "id": "R-1"
       },
-      "url": "https://x.test"
+      "url": "https://x.test",
+      "children": [{"part/a~b": {"id": 42, "labels": ["a", "b"]}}]
     }
   ],
   "inputs": {
@@ -128,6 +144,16 @@
           },
           {
             "type": "refresh"
+          },
+          {
+            "type": "emit",
+            "topic": "plugin/choices/chosen",
+            "payload": {"label": "{/title}", "items": [7, false, null]}
+          },
+          {
+            "type": "emit",
+            "topic": "plugin/choices/chosen",
+            "payload": {"id": 42, "labels": ["a", "b"]}
           }
         ],
         "context_menu": [

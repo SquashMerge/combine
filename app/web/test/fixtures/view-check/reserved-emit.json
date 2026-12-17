@@ -1,6 +1,6 @@
 {
   "name": "reserved-emit",
-  "description": "emit is reserved; under appear it is also a gesture error.",
+  "description": "Emit is gesture-only and has a closed literal topic and payload contract.",
   "view": {
     "node": "text",
     "value": "/title",
@@ -9,7 +9,7 @@
         "do": [
           {
             "type": "emit",
-            "topic": "t",
+            "topic": "plugin/choices/chosen",
             "payload": {}
           }
         ]
@@ -17,7 +17,13 @@
       "click": [
         {
           "type": "emit",
-          "topic": "t"
+          "topic": "plugin/choices/chosen",
+          "payload": "/choice"
+        },
+        {
+          "type": "emit",
+          "topic": "group/choices/chosen",
+          "trustedInput": true
         }
       ]
     }
@@ -25,18 +31,23 @@
   "errors": [
     {
       "at": "view",
-      "pointer": "/on/appear/do/0/type",
-      "message": "names emit, which is reserved for plugin topics (E4, issue 245)"
-    },
-    {
-      "at": "view",
       "pointer": "/on/appear/do/0",
       "message": "names emit, which needs a user gesture, and appear isn't one"
     },
     {
       "at": "view",
-      "pointer": "/on/click/0/type",
-      "message": "names emit, which is reserved for plugin topics (E4, issue 245)"
+      "pointer": "/on/click/1",
+      "message": "needs payload"
+    },
+    {
+      "at": "view",
+      "pointer": "/on/click/1/topic",
+      "message": "must be a literal plugin/<plugin>/<name> topic"
+    },
+    {
+      "at": "view",
+      "pointer": "/on/click/1/trustedInput",
+      "message": "isn't a member of an emit action"
     }
   ]
 }

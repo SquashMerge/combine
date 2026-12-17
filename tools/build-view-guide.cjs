@@ -146,6 +146,8 @@ function renderGuide() {
     '## Actions and triggers',
     'An action is an object with a required `type` string and only the arguments shown. Actions run in array order. `select` carries a pointer into the result, resolved at dispatch to set the kind’s selection key under its selection contract. `set_state` writes bound text to per-client view-local state, not selection, and does not reload a loader. `refresh` requests a run under the panel’s refresh policy. `copy` copies bound text; `open_url` goes through the host’s gesture and HTTP(S) URL checks, never webview navigation.',
     table(['Action', 'Required arguments', 'Optional arguments', 'Gesture only'], actions),
+    '`emit` appends a space event to a literal `plugin/<plugin>/<name>` topic declared by the plugin that provides the kind, with `view` in its `emitters`. The daemon checks the declaration and payload schema. Built-in kinds and automatic triggers cannot emit. Use a trusted click, double click, context menu or configured key on the current drawn View; Enter on a list item or table row runs its click actions.',
+    `Use a JSON object or an RFC 6901 pointer as \`payload\`. The pointer is relative to the current record or item; \`""\` names that whole context. Literal strings inside the object are not interpolated, and values keep their JSON types. The object may use up to ${binder.EMIT_PAYLOAD_BYTES} UTF-8 bytes and ${binder.EMIT_PAYLOAD_DEPTH} levels of objects and arrays. If a pointer does not resolve to an object within these limits, only that action is unavailable.`,
     [
       `- A \`state_key\` is a string matching ${code(schema.STATE_KEY.source)}.`,
       `- \`on\` is a closed object with optional triggers. Each action list has 1–${schema.MAX_ACTIONS} actions.`,

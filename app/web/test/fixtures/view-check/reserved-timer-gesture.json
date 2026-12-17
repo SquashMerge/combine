@@ -7,8 +7,9 @@
     "timer": {
       "every_ms": 1000,
       "do": {
-        "type": "open_url",
-        "url": "/url"
+        "type": "emit",
+        "topic": "plugin/choices/chosen",
+        "payload": {}
       }
     },
     "countdown": {
@@ -43,7 +44,7 @@
     {
       "at": "view",
       "pointer": "/timer/do",
-      "message": "names open_url, which needs a user gesture, and timer isn't one"
+      "message": "names emit, which needs a user gesture, and timer isn't one"
     }
   ]
 }

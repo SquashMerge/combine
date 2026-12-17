@@ -13,7 +13,7 @@ const localZone = (instantMs: number): number => -new Date(instantMs).getTimezon
 
 export interface KindViewActions {
   isShown(): boolean;
-  readSession(): Pick<ViewActionContext, 'selection' | 'setState' | 'refresh'> | null;
+  readSession(): Pick<ViewActionContext, 'selection' | 'setState' | 'refresh' | 'pluginEmit'> | null;
   selection?: ViewInteraction['selection'];
 }
 
@@ -79,7 +79,7 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
     selection: actions?.selection,
     visibility: activeVisibility,
     send(request) {
-      if (request.kind === 'actions') dispatcher.dispatch(request.trigger, request.actions);
+      if (request.kind === 'actions') dispatcher.dispatch(request.trigger, request.actions, request.trustedInput);
       else dispatcher.clearSelection(request.trigger);
     },
   }), [enabled, dispatcher, actions?.selection, activeVisibility]);

@@ -218,9 +218,12 @@ describe('error classes', () => {
       [err('/animate', 'is reserved for animations (V9, issue 248)')],
     ],
     [
-      'reserved action',
+      'missing emit payload and non-plugin topic',
       { ...LEAF, on: { click: [{ type: 'emit', topic: 't' }] } },
-      [err('/on/click/0/type', 'names emit, which is reserved for plugin topics (E4, issue 245)')],
+      [
+        err('/on/click/0', 'needs payload'),
+        err('/on/click/0/topic', 'must be a literal plugin/<plugin>/<name> topic'),
+      ],
     ],
     [
       'gesture-only action',
@@ -347,7 +350,7 @@ describe('gesture-only matrix', () => {
     copy: { type: 'copy', value: '/x' },
     set_state: { type: 'set_state', key: 'k', value: 'v' },
     refresh: { type: 'refresh' },
-    emit: { type: 'emit', topic: 't', payload: {} },
+    emit: { type: 'emit', topic: 'plugin/choices/chosen', payload: {} },
   };
   const GESTURE_ONLY = ['select', 'open_url', 'copy', 'emit'];
   const TRIGGERS: Record<string, (action: object) => object> = {
@@ -363,14 +366,12 @@ describe('gesture-only matrix', () => {
 
   function expected(action: string, trigger: string): string[] {
     const gesture = `names ${action}, which needs a user gesture, and ${trigger} isn't one`;
-    const reservedAction = 'names emit, which is reserved for plugin topics (E4, issue 245)';
     const gestureOnly = GESTURE_ONLY.includes(action);
     if (trigger === 'timer' || trigger === 'countdown') {
       const reservedMember = `is reserved for ${trigger}s (V8, issue 247)`;
       return gestureOnly ? [reservedMember, gesture] : [reservedMember];
     }
     const out: string[] = [];
-    if (action === 'emit') out.push(reservedAction);
     if (gestureOnly && (trigger === 'appear' || trigger === 'disappear')) out.push(gesture);
     return out;
   }
@@ -407,17 +408,42 @@ describe('reserved', () => {
     ]);
   });
 
-  it('refuses the action emit', () => {
-    expect(
-      validateView({ ...LEAF, on: { click: [{ type: 'emit', topic: 't', payload: 1 }] } }),
-    ).toEqual([
-      err('/on/click/0/type', 'names emit, which is reserved for plugin topics (E4, issue 245)'),
-    ]);
-  });
-
   it('refuses a reserved member on a nested node', () => {
     expect(validateView({ node: 'stack', children: [{ ...LEAF, animate: {} }] })).toEqual([
       err('/children/0/animate', 'is reserved for animations (V9, issue 248)'),
+    ]);
+  });
+});
+
+describe('emit definition', () => {
+  const emit = { type: 'emit', topic: 'plugin/a-1/choice._-7', payload: {} };
+  const view = (action: object) => ({ ...LEAF, on: { click: [action] } });
+
+  it.each(['', '/a~1b~0c/0', { nested: ['{/title}', true, null, 7] }])('accepts payload %j', (payload) => {
+    expect(validateView(view({ ...emit, payload }))).toEqual([]);
+  });
+
+  it.each(['group/choices/chosen', 'agent/chosen', 'plugin/choices/*', 'plugin/choices/{/topic}',
+    '/topic', 'plugin/Choices/chosen', 'plugin/choices/chosen\n', 'plugin/choices/a/b',
+    `plugin/${'a'.repeat(33)}/chosen`, `plugin/choices/${'a'.repeat(65)}`,
+  ])('refuses the nonliteral or invalid topic %j', (topic) => {
+    expect(validateView(view({ ...emit, topic }))).toEqual([
+      err('/on/click/0/topic', 'must be a literal plugin/<plugin>/<name> topic'),
+    ]);
+  });
+
+  it.each([[], null, true, 7, { text: 'é'.repeat(8192) }].map((payload) => ({ payload })))(
+    'refuses a nonobject or oversize literal payload', ({ payload }) => {
+      expect(validateView(view({ ...emit, payload }))).toEqual([
+        err('/on/click/0/payload', 'must be a JSON object within 16384 bytes and 32 levels, or a pointer'),
+      ]);
+    },
+  );
+
+  it('requires a pointer, not a template, and disallows extra arguments including an authority claim', () => {
+    expect(validateView(view({ ...emit, payload: '{/record}', trustedInput: true }))).toEqual([
+      err('/on/click/0/payload', "isn't a valid pointer: doesn't start with /"),
+      err('/on/click/0/trustedInput', "isn't a member of an emit action"),
     ]);
   });
 });

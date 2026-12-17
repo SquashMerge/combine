@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
-  type PanelEntry, type PanelRefreshRequest, type PanelResultContent, type ResultAnnouncement, PanelRequestError,
+  type PanelEntry, type PanelRefreshRequest, type PanelResultContent, type PanelSummary,
+  type ResultAnnouncement, PanelRequestError,
 } from '../model/panels';
 import { LogPause } from '../model/logPause';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
@@ -24,6 +25,7 @@ import {
   type PreparedView,
   decide,
   initialState,
+  matchesViewEmitOffer,
 } from './dataPanelMachine';
 import { PENDING_COPY, dataView } from './dataPanelView';
 import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
@@ -73,7 +75,7 @@ export interface DataPanelProps {
   entry: PanelEntry;
   session: number;
   nativeSession?: DecimalU64;
-  /** Owned by the accepted space watch. Its lifetime also fences View refreshes. */
+  /** Owned by the accepted space watch. Its lifetime also fences View requests. */
   pageAttempts?: PageAttempts;
   connected: boolean;
   port: PanelPort;
@@ -104,16 +106,17 @@ export interface DataPanelProps {
 
 const NO_RECORDS = "The host sent no records for this panel.";
 
-interface RefreshScope {
+interface DrawScope {
   port: PanelPort;
   nativeSession: DecimalU64;
   watch: PageAttempts;
+  summary: PanelSummary | undefined;
 }
 
-interface DrawRefresh {
+interface DrawRequest {
   controller: AbortController;
   isLive(): boolean;
-  automatic: boolean;
+  automatic?: boolean;
 }
 
 /**
@@ -189,13 +192,13 @@ function DataPanelInstance({
   const nowMs = useNow(now);
   const sessionProps = useRef({ session, connected, viewSelection, onViewStateChange });
   const viewState = useRef(new Map<string, string>());
-  const refreshPull = useRef<{ token: number; scope: RefreshScope } | null>(null);
-  const refreshScopes = useRef(new WeakMap<KindDraw, RefreshScope>());
-  const refreshes = useRef(new Set<DrawRefresh>());
-  const retireRefreshes = useCallback(() => {
-    for (const request of refreshes.current) {
+  const scopedPull = useRef<{ token: number; scope: DrawScope } | null>(null);
+  const drawScopes = useRef(new WeakMap<KindDraw, DrawScope>());
+  const drawRequests = useRef(new Set<DrawRequest>());
+  const retireDrawRequests = useCallback(() => {
+    for (const request of drawRequests.current) {
       if (request.isLive()) continue;
-      refreshes.current.delete(request);
+      drawRequests.current.delete(request);
       request.controller.abort();
     }
   }, []);
@@ -212,15 +215,15 @@ function DataPanelInstance({
     const decision = decide(before, input);
     if (decision.state === before && decision.effects.length === 0) return;
     const candidate = decision.state.plugin.rendering?.preparing;
-    const pull = refreshPull.current;
+    const pull = scopedPull.current;
     if (candidate !== undefined && candidate !== before.plugin.rendering?.preparing
       && pull !== null && before.plugin.fetching?.token === pull.token) {
       // Carry the scope of the pull through preparation, rather than tagging an old result
       // with the registration or watch that happens to be live when it finishes drawing.
-      refreshScopes.current.set(candidate, pull.scope);
+      drawScopes.current.set(candidate, pull.scope);
     }
     current.current = decision.state;
-    retireRefreshes();
+    retireDrawRequests();
     for (const [token, resolve] of coherentKinds.current) {
       const fetching = decision.state.plugin.fetching;
       const rendering = decision.state.plugin.rendering;
@@ -285,8 +288,11 @@ function DataPanelInstance({
         case 'fetchResult': {
           const registration = nativeRef.current;
           const watch = pageAttemptsRef.current;
-          refreshPull.current = registration !== undefined && watch?.isLive() === true
-            ? { token: effect.token, scope: { port, nativeSession: registration, watch } } : null;
+          scopedPull.current = registration !== undefined && watch?.isLive() === true
+            ? { token: effect.token, scope: {
+                port, nativeSession: registration, watch, summary: decision.state.plugin.listed?.summary,
+              } }
+            : null;
           port.fetchResult(hostId, space, panelId, effect.resultId, effect.urgent).then(
             (fetched) => {
               if (nativeRef.current !== registration) return;
@@ -453,7 +459,7 @@ function DataPanelInstance({
         }
       }
     }
-  }, [retireRefreshes]);
+  }, [retireDrawRequests]);
 
   const loadMore = useCallback(() => dispatch({ kind: 'loadMore' }), [dispatch]);
 
@@ -500,7 +506,7 @@ function DataPanelInstance({
   useLayoutEffect(() => {
     dispatch({ kind: 'sync', entry, session, connected, focused });
   }, [dispatch, entry, session, connected, focused]);
-  useLayoutEffect(retireRefreshes, [retireRefreshes, port, nativeSession, pageAttempts]);
+  useLayoutEffect(retireDrawRequests, [retireDrawRequests, port, nativeSession, pageAttempts]);
 
   useEffect(() => {
     if (storedTable !== undefined) tables.current?.seed(storedTable);
@@ -574,7 +580,7 @@ function DataPanelInstance({
     };
     const matchesScope = (selection: DataPanelProps['viewSelection']) => selection !== undefined
       && selection.scope.hostId === hostId && selection.scope.space === space && selection.scope.session === drawn.session;
-    const scope = refreshScopes.current.get(shown);
+    const scope = drawScopes.current.get(shown);
     function refresh(trigger: ViewTrigger): Promise<void> | undefined {
       if (scope === undefined || drawn === null) return;
       const base = drawn;
@@ -596,32 +602,68 @@ function DataPanelInstance({
         if (automatic && latest.targetGeneration !== committed.targetGeneration) return null;
         return latest;
       };
-      retireRefreshes();
+      retireDrawRequests();
       const allowed = offer();
       if (allowed === null) return;
       const acceptedGeneration = allowed.targetGeneration;
       const targetGeneration = acceptedGeneration ?? base.announcement.targetGeneration;
-      if (automatic && [...refreshes.current].some((request) => request.automatic)) return;
+      if (automatic && [...drawRequests.current].some((request) => request.automatic)) return;
 
       const request: PanelRefreshRequest = {
         hostId, nativeSession, space, panel: panelId, resultId: base.resultId, provenance,
         ...(targetGeneration === undefined ? {} : { targetGeneration }),
       };
       const controller = new AbortController();
-      const pending: DrawRefresh = {
+      const pending: DrawRequest = {
         controller, automatic,
         isLive() {
           const currentOffer = offer();
           return currentOffer !== null && currentOffer.targetGeneration === acceptedGeneration;
         },
       };
-      refreshes.current.add(pending);
+      drawRequests.current.add(pending);
       return port.requestPanelRefresh(request, controller.signal, () => {
         if (pending.isLive()) return true;
         controller.abort();
         return false;
       })
-        .finally(() => { refreshes.current.delete(pending); }).then(() => undefined);
+        .finally(() => { drawRequests.current.delete(pending); }).then(() => undefined);
+    }
+    const fill = scope?.summary?.plugin?.kind;
+    const pluginEmit = scope !== undefined && fill?.hash === shown.kind.hash && fill.id.includes('/')
+      && !/^combine[@/]/.test(fill.id) && !pages?.missing && !pages?.waiting
+      ? emitForDraw(drawn, scope) : undefined;
+
+    function emitForDraw(base: NonNullable<typeof drawn>, scope: DrawScope) {
+      const { nativeSession, watch, port, summary } = scope;
+      const resultId = pages?.tail ?? base.resultId;
+      const offeredPages = pages === null ? [] : statePages?.announced ?? [];
+      const heldPages = pages === null ? [] : statePages?.held ?? [];
+      const targetGeneration = base.announcement.targetGeneration;
+      const isLive = () => {
+        if (!sessionIsLive() || nativeRef.current !== nativeSession || live.current.port !== port
+          || pageAttemptsRef.current?.currentFirstPage !== watch.currentFirstPage) return false;
+        const entry = entryRef.current;
+        if (entry.kind !== 'listed' || entry.summary.revision !== summary?.revision
+          || entry.summary.state === 'untrusted' || entry.summary.state === 'removed'
+          || entry.summary.plugin?.kind?.id !== fill?.id || entry.summary.plugin?.kind?.hash !== fill?.hash) return false;
+        const machine = current.current;
+        const held = machine.plugin.pages?.held;
+        return heldPages.every((page) => held?.includes(page) === true)
+          && matchesViewEmitOffer(base, offeredPages, watch.currentFirstPage(), machine.session);
+      };
+      return (topic: string, payloadJson: string): Promise<void> | undefined => {
+        retireDrawRequests();
+        if (!isLive()) return;
+        const controller = new AbortController();
+        const pending: DrawRequest = { controller, isLive };
+        drawRequests.current.add(pending);
+        return port.emitPanelEvent({
+          hostId, nativeSession, space, panel: panelId, resultId, topic, payloadJson,
+          ...(targetGeneration === undefined ? {} : { targetGeneration }),
+        }, controller.signal, isLive)
+          .finally(() => { drawRequests.current.delete(pending); }).then(() => undefined);
+      };
     }
     const readSession: KindViewActions['readSession'] = () => {
       if (!sessionIsLive()) return null;
@@ -639,6 +681,7 @@ function DataPanelInstance({
           return props.onViewStateChange?.({ key, value, trigger });
         },
         refresh,
+        pluginEmit,
       };
     };
     viewActions = {
