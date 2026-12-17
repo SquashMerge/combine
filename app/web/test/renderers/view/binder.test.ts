@@ -81,6 +81,61 @@ function boundText(result: BindResult): string {
   return result.tree.text;
 }
 
+describe('emit payload binding', () => {
+  const emit = (payload: unknown) => ({ type: 'emit', topic: 'plugin/choices/chosen', payload });
+
+  it('detaches own JSON data from the exact nested item, preserving types and literal strings', () => {
+    const payload = JSON.parse('{"id":7,"flags":[true,null],"__proto__":{"text":"{/title}"}}');
+    const item = { title: 'choice', 'part/a~b': payload };
+    const result = bindOne({
+      node: 'list',
+      items: '/choices',
+      item: { node: 'text', value: '/title' },
+      on: { click: [emit('/part~1a~0b'), emit('')] },
+    }, { choices: [item], 'part/a~b': { wrong: true } });
+    const tree = result.ok ? result.tree : null;
+    if (tree?.node !== 'list') throw new Error('expected a bound list');
+    const actions = tree.items[0]?.on?.click;
+    expect(actions).toEqual([emit(payload), emit(item)]);
+    payload.flags.push(false);
+    expect(actions).toEqual([
+      emit(JSON.parse('{"id":7,"flags":[true,null],"__proto__":{"text":"{/title}"}}')),
+      emit(JSON.parse('{"title":"choice","part/a~b":{"id":7,"flags":[true,null],"__proto__":{"text":"{/title}"}}}')),
+    ]);
+  });
+
+  it('drops only unavailable actions, including inherited array indices and cap failures', () => {
+    const inheritedItem = [{ id: 2 }];
+    const list: unknown[] = new Array(1);
+    Object.setPrototypeOf(list, Object.assign(Object.create(Array.prototype), inheritedItem));
+    const nested = (layers: number): object =>
+      layers === 1 ? {} : layers % 2 === 0 ? { nested: nested(layers - 1) } : [nested(layers - 1)];
+    // The root counts as a level, and {"text":""} costs 11 bytes.
+    const exact = { text: 'é'.repeat(8186) + 'a' };
+    const deep = nested(32);
+    const record = Object.assign(Object.create({ inherited: { id: 1 } }), {
+      list, scalar: 7, array: [], exact, deep,
+      oversize: { text: exact.text + 'a' }, tooDeep: { extra: deep },
+    });
+    const result = bindOne({
+      ...text('Still visible'),
+      on: {
+        click: [emit('/inherited'), emit('/list/0'), emit('/scalar'), emit('/array'),
+          emit('/exact'), emit('/deep'), emit('/oversize'), emit('/tooDeep')],
+        key: { 'Ctrl+a': [emit('/missing')] },
+        context_menu: [emit('/missing'), { type: 'refresh' }],
+      },
+    }, record);
+    expect(result).toEqual({
+      ok: true,
+      tree: {
+        node: 'text', text: 'Still visible', tone: 'neutral',
+        on: { click: [emit(exact), emit(deep)], context_menu: [{ type: 'refresh' }] },
+      },
+    });
+  });
+});
+
 describe('conformance fixtures', () => {
   const files = fixtureFiles();
 
@@ -233,7 +288,9 @@ describe('bound values are text', () => {
         else lists.push(value as BoundAction[]);
       }
       for (const action of lists.flat()) {
-        for (const [key, value] of Object.entries(action)) if (key !== 'type') strings(value, found);
+        for (const [key, value] of Object.entries(action)) {
+          if (key !== 'type' && !(action.type === 'emit' && key === 'payload')) strings(value, found);
+        }
       }
     };
     switch (node.node) {

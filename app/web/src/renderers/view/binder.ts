@@ -256,7 +256,7 @@ function walk(root: unknown, tokens: readonly string[]): unknown {
     if (Array.isArray(value)) {
       if (!/^(0|[1-9][0-9]*)$/.test(token)) return undefined;
       const index = Number(token);
-      if (index >= value.length) return undefined;
+      if (index >= value.length || !hasOwn.call(value, index)) return undefined;
       value = value[index];
     } else if (isObject(value)) {
       if (!hasOwn.call(value, token)) return undefined;
@@ -275,6 +275,57 @@ export function resolvePointer(root: unknown, pointer: string): unknown {
   return walk(root, parsed.tokens);
 }
 
+export const EMIT_PAYLOAD_BYTES = 16_384;
+export const EMIT_PAYLOAD_DEPTH = 32;
+
+/** Copy only JSON data. Count the serialized bytes as we go, without invoking getters or toJSON. */
+export function serializeEmitPayload(value: unknown): string | null {
+  if (!isObject(value)) return null;
+  let remaining = EMIT_PAYLOAD_BYTES;
+  const parts: string[] = [];
+  function write(text: string): boolean {
+    if (text.length > remaining) return false;
+    for (const character of text) {
+      const unit = character.charCodeAt(0);
+      remaining -= character.length === 2 ? 4 : unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3;
+    }
+    if (remaining < 0) return false;
+    parts.push(text);
+    return true;
+  }
+  function quoted(text: string): boolean {
+    return text.length <= remaining && write(JSON.stringify(text));
+  }
+  function dataProperty(object: object, name: string | number): unknown {
+    return Object.getOwnPropertyDescriptor(object, name)?.value;
+  }
+  function visit(value: unknown, depth: number): boolean {
+    if (typeof value === 'string') return quoted(value);
+    if (value === null || typeof value === 'boolean') return write(JSON.stringify(value));
+    if (typeof value === 'number') return Number.isFinite(value) && write(JSON.stringify(value));
+    if (depth >= EMIT_PAYLOAD_DEPTH) return false;
+    if (Array.isArray(value)) {
+      if (!write('[')) return false;
+      for (let index = 0; index < value.length; index++) {
+        if ((index !== 0 && !write(',')) || !visit(dataProperty(value, index), depth + 1)) return false;
+      }
+      return write(']');
+    }
+    if (!isObject(value)) return false;
+    const prototype: unknown = Object.getPrototypeOf(value);
+    if (prototype !== null && prototype !== Object.prototype) return false;
+    if (!write('{')) return false;
+    let first = true;
+    for (const name of Object.keys(value)) {
+      if ((!first && !write(',')) || !quoted(name) || !write(':')
+        || !visit(dataProperty(value, name), depth + 1)) return false;
+      first = false;
+    }
+    return write('}');
+  }
+  return visit(value, 0) ? parts.join('') : null;
+}
+
 export type Zone = number | ((ms: number) => number);
 export interface BindInputs {
   now_ms: number;
@@ -286,7 +337,10 @@ export type BoundAction =
   | { type: 'open_url'; url: string }
   | { type: 'copy'; value: string }
   | { type: 'set_state'; key: string; value: string }
-  | { type: 'refresh' };
+  | { type: 'refresh' }
+  | { type: 'emit'; topic: string; payload: EmitPayload };
+
+type EmitPayload = { readonly [name: string]: unknown };
 
 export interface BoundVisibility {
   do: BoundAction[];
@@ -534,6 +588,7 @@ interface Run {
   inputs: BindInputs;
   bindings: Map<string, Binding>;
   pointers: Map<string, string[]>;
+  emitPayloads: WeakMap<object, EmitPayload | null>;
   relativeUntilMs?: number | null;
 }
 
@@ -656,7 +711,7 @@ function needList(value: unknown): unknown[] {
   return value;
 }
 
-function bindAction(run: Run, ctx: Context, action: unknown): BoundAction {
+function bindAction(run: Run, ctx: Context, action: unknown): BoundAction | null {
   const a = needObject(action);
   switch (needString(a, 'type')) {
     case 'select':
@@ -676,13 +731,29 @@ function bindAction(run: Run, ctx: Context, action: unknown): BoundAction {
       };
     case 'refresh':
       return { type: 'refresh' };
+    case 'emit': {
+      const payload = member(a, 'payload');
+      const value = typeof payload === 'string' ? walk(ctx.value, pointerCached(run, payload)) : payload;
+      if (!isObject(value)) return null;
+      let bound = run.emitPayloads.get(value);
+      if (bound === undefined) {
+        // Every item can share the same detached literal without copying it per row.
+        const json = serializeEmitPayload(value);
+        bound = json === null ? null : JSON.parse(json) as EmitPayload;
+        run.emitPayloads.set(value, bound);
+      }
+      return bound === null ? null : { type: 'emit', topic: needString(a, 'topic'), payload: bound };
+    }
     default:
       throw badView();
   }
 }
 
 function bindActions(run: Run, ctx: Context, actions: unknown): BoundAction[] {
-  return needList(actions).map((action) => bindAction(run, ctx, action));
+  return needList(actions).flatMap((action) => {
+    const bound = bindAction(run, ctx, action);
+    return bound === null ? [] : [bound];
+  });
 }
 
 function bindVisibility(run: Run, ctx: Context, value: unknown): BoundVisibility {
@@ -702,18 +773,20 @@ function bindOn(run: Run, ctx: Context, on: unknown): BoundOn | undefined {
   const out: BoundOn = {};
   for (const trigger of Object.keys(triggers).sort()) {
     const value = triggers[trigger];
-    if (trigger === 'click') out.click = bindActions(run, ctx, value);
-    else if (trigger === 'double_click') out.double_click = bindActions(run, ctx, value);
-    else if (trigger === 'context_menu') out.context_menu = bindActions(run, ctx, value);
+    if (trigger === 'click' || trigger === 'double_click' || trigger === 'context_menu') {
+      const actions = bindActions(run, ctx, value);
+      if (actions.length > 0) out[trigger] = actions;
+    }
     else if (trigger === 'appear') out.appear = bindVisibility(run, ctx, value);
     else if (trigger === 'disappear') out.disappear = bindVisibility(run, ctx, value);
     else if (trigger === 'key') {
       const keys = needObject(value);
       const bound: { [name: string]: BoundAction[] } = {};
       for (const name of Object.keys(keys).sort()) {
-        bound[name] = bindActions(run, ctx, keys[name]);
+        const actions = bindActions(run, ctx, keys[name]);
+        if (actions.length > 0) bound[name] = actions;
       }
-      out.key = bound;
+      if (Object.keys(bound).length > 0) out.key = bound;
     } else throw badView();
   }
   return out;
@@ -989,7 +1062,7 @@ export function bindView(
   }
   if (typeof inputs.zone !== 'function') zoneOffset(inputs.zone, 0);
   const run: Run = {
-    records, inputs, bindings: new Map(), pointers: new Map(),
+    records, inputs, bindings: new Map(), pointers: new Map(), emitPayloads: new WeakMap(),
     relativeUntilMs: observeRelative ? null : undefined,
   };
   const top: Context = { value: records[0], path: ['0'], top: true };
