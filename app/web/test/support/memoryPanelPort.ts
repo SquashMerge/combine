@@ -1,9 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { PanelPort, Unsubscribe } from '../../src/ipc/port';
+import type { DetailActivation, PanelPort, Unsubscribe } from '../../src/ipc/port';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { JsonObject } from '../../src/model/records';
 import {
+  type DetailScope,
+  type DetailSource,
+  type DetailView,
   type ExecutionManifest,
   type PageOutcome,
   type PanelContent,
@@ -18,6 +21,7 @@ import {
   type ScalarValue,
   type SpacePlugins,
   type SelectionMutation,
+  type SelectionReply,
 } from '../../src/model/panels';
 
 type Listener = (event: PanelsEvent) => void;
@@ -115,6 +119,7 @@ export interface SaveSend {
 
 /** A panel port over a real PanelFetchQueue, with a raw `get_panel` send the test can answer. */
 export class MemoryPanelPort implements PanelPort {
+  beginDetail?: PanelPort['beginDetail'];
   nativeSession = '1' as DecimalU64;
   watchRequest = '1' as DecimalU64;
   readonly selections: SelectionMutation[] = [];
@@ -363,6 +368,68 @@ export class MemoryPanelPort implements PanelPort {
       if (answer !== undefined) queueMicrotask(() => send.resolve(answer));
     });
   }
+}
+
+/** Holds admission and the adopt acknowledgement independently of the ordinary selection stream. */
+export class HeldDetail implements DetailActivation {
+  readonly port = new MemoryPanelPort();
+  mutation: SelectionMutation | undefined;
+  retired = false;
+  receiptDelivered = false;
+  adoption: (() => void) | undefined;
+  refuse: (() => void) | undefined;
+  private views: readonly DetailView[] = [];
+  private adopted = false;
+
+  constructor(
+    private readonly ordinary: MemoryPanelPort,
+    readonly scope: DetailScope,
+    readonly source: DetailSource,
+    private readonly onState: (views: readonly DetailView[]) => void,
+  ) {}
+
+  enqueue(mutation: SelectionMutation, current: () => boolean): Promise<DecimalU64> {
+    if (!this.retired && current()) this.mutation = mutation;
+    return this.ordinary.setSelection(mutation);
+  }
+
+  receipt(reply: SelectionReply): void {
+    this.receiptDelivered = reply.mutation === this.mutation?.mutation;
+  }
+
+  adopt(current: () => boolean): Promise<readonly DetailView[]> {
+    return new Promise((resolve, reject) => {
+      const unavailable = () => reject(new PanelRequestError(null, 'No detail was adopted'));
+      this.refuse = unavailable;
+      this.adoption = () => {
+        if (this.retired || !current() || !this.receiptDelivered || this.views.length === 0) return unavailable();
+        this.adopted = true;
+        resolve(this.views);
+      };
+    });
+  }
+
+  update(views: readonly DetailView[]): void {
+    this.views = views;
+    if (this.adopted && !this.retired) this.onState(views);
+  }
+
+  retire(): void {
+    if (this.retired) return;
+    this.retired = true;
+    this.refuse?.();
+    if (this.adopted) this.onState([]);
+  }
+}
+
+export function holdDetailActivations(port: MemoryPanelPort): HeldDetail[] {
+  const owners: HeldDetail[] = [];
+  port.beginDetail = (scope, source, onState) => {
+    const owner = new HeldDetail(port, scope, source, onState);
+    owners.push(owner);
+    return owner;
+  };
+  return owners;
 }
 
 export type PanelsFixture = Record<

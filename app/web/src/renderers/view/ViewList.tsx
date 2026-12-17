@@ -6,9 +6,10 @@ import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelecti
 import { isPiece, pieceKey } from './pieces';
 import { useViewTooltipOn } from './tooltip';
 import {
-  claimViewEvent, dispatchViewEvent, plainViewKey, updateViewVisibility, useViewBoundary, useViewEvents,
+  claimViewEvent, dispatchViewEvent, offersRowDetail, plainViewKey, registerViewRows, updateViewVisibility, useViewBoundary, useViewEvents,
   useVisibilitySite, viewElementIsLive, viewPointerTrigger, ViewBindingContext, ViewInteractionContext,
 } from './viewEvents';
+import type { SelectionValue } from './viewInteraction';
 
 const ESTIMATE = 28;
 const OVERSCAN = 10;
@@ -221,6 +222,7 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
   const lastFocus = useRef<Element | null>(null);
   const focusPending = useRef(false);
   const keyboardReveal = useRef<{ at: string; top: number } | null>(null);
+  const restore = useRef<{ held: SelectionValue; current: () => boolean; fallback: () => void } | null>(null);
   const heldReveals = useRef(0);
   const previous = useRef<{
     offsets: number[]; items: readonly BoundItem[]; height: number;
@@ -236,7 +238,12 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
     const row = viewport.current?.querySelector<HTMLLIElement>(`:scope > ul > li[data-view-index="${index}"]`);
     if (row == null || !viewElementIsLive(row)) return false;
     row.focus(NO_SCROLL);
-    return true;
+    return document.activeElement === row;
+  }
+
+  function matchingRef(held: SelectionValue): number {
+    return selection === undefined ? -1 : items.findIndex(({ at }) => /^\/\d+$/.test(at)
+      && matchesViewSelection(records, { ...selection, held }, at));
   }
 
   function move(index: number, origin: 'keyboard' | 'pointer'): void {
@@ -264,13 +271,21 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
       const trigger = viewPointerTrigger(event);
       if (trigger === null) return;
       const before = heldReveals.current;
-      // Use the active slot for the clicked row before intake can move the window.
+      const focusFirst = trigger.kind === 'click' && offersRowDetail(interaction, item.on, item.at);
       if (trigger.kind === 'click') adopt(index);
-      dispatchViewEvent(interaction, item.on, event);
+      if (focusFirst) row.focus(NO_SCROLL);
+      dispatchViewEvent(interaction, item.on, event, 'authored',
+        focusFirst ? { at: item.at, element: row, record: resolvePointer(records, item.at) } : undefined);
       if (trigger.kind === 'click' && row.parentElement === list && row.dataset.viewIndex === String(index)
         && row.dataset.viewAt === item.at && viewElementIsLive(row)) {
         typeAhead.reset();
-        if (heldReveals.current === before) move(index, 'pointer');
+        if (focusFirst) {
+          if (heldReveals.current === before && viewport.current !== null) {
+            const host = viewport.current;
+            host.scrollTop = reveal(offsets, index, host.scrollTop, host.clientHeight);
+            readViewport();
+          }
+        } else if (heldReveals.current === before) move(index, 'pointer');
         else {
           // Intake revealed a new held match during dispatch. Focus the clicked row without undoing it.
           focusPending.current = false;
@@ -300,7 +315,8 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
         case 'Escape':
           if (onRow && !event.repeat) {
             typeAhead.reset();
-            dispatchViewEvent(interaction, item.on, event, event.key === 'Enter' ? 'activate' : 'clear');
+            dispatchViewEvent(interaction, item.on, event, event.key === 'Enter' ? 'activate' : 'clear',
+              { at: item.at, element: row, record: resolvePointer(records, item.at) });
           }
           return;
       }
@@ -377,11 +393,43 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
       }
     }
     if (focusPending.current && focusRow(activeIndex)) focusPending.current = false;
+    if (restore.current !== null) {
+      const { held, current, fallback } = restore.current;
+      const index = matchingRef(held);
+      if (!current() || (index !== -1 && focusRow(index))) restore.current = null;
+      else if (index === -1 || index === activeIndex) {
+        restore.current = null;
+        fallback();
+      } else {
+        adopt(index);
+        host.scrollTop = reveal(offsets, index, host.scrollTop, host.clientHeight);
+        readViewport();
+      }
+    }
     measureAttached();
   });
 
+  useLayoutEffect(() => {
+    const host = viewport.current;
+    if (host === null || selection === undefined) return;
+    return registerViewRows(host, (held, current, fallback) => {
+      const index = matchingRef(held);
+      if (index === -1 || !current()) return false;
+      adopt(index);
+      host.scrollTop = reveal(offsets, index, host.scrollTop, host.clientHeight);
+      if (!focusRow(index)) restore.current = { held, current, fallback };
+      readViewport();
+      return true;
+    });
+  });
+  useLayoutEffect(() => () => {
+    const request = restore.current;
+    restore.current = null;
+    if (request !== null) queueMicrotask(request.fallback);
+  }, []);
+
   return (
-    <div className="combine-view__list-scroll" data-testid="view-list" ref={viewport} onScroll={(event) => {
+    <div className="combine-view__list-scroll" data-testid="view-list" data-view-rows="" ref={viewport} onScroll={(event) => {
       if (event.target !== event.currentTarget) return;
       if (keyboardReveal.current?.top !== event.currentTarget.scrollTop) keyboardReveal.current = null;
       readViewport();

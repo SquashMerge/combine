@@ -1,19 +1,24 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultClientState, emptySpaceState, type ClientState } from '../../src/model/clientState';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import { PANELS_LOADING, PanelRequestError, type PanelList, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
+import { PANELS_LOADING, PanelRequestError, type DetailView, type PanelList, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
 import { App } from '../../src/shell/App';
+import { forgetViewTables } from '../../src/panels/viewTableMemory';
 import { DeferredClientStatePort } from '../support/deferredClientStatePort';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
-import { MemoryPanelPort } from '../support/memoryPanelPort';
-import { MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { holdDetailActivations, MemoryPanelPort, type HeldDetail } from '../support/memoryPanelPort';
+import { MemoryTerminalPort, attachedEvent, cursor, gapEvent, startedEvent } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
+import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
+import { ACTIVE_TERMINAL_TAB } from '../../src/model/terminalTabs';
 
 const PATH = '/src/alpha';
 const NATIVE = '7' as DecimalU64;
@@ -30,6 +35,9 @@ const saved = (selectionState: Record<string, string> = { selected_issue: VALUE 
 async function mount(options: {
   panels?: MemoryPanelPort; layout?: MemoryLayoutPort; state?: MemoryClientStatePort | DeferredClientStatePort; initial?: ClientState;
   terminals?: boolean;
+  terminalPort?: MemoryTerminalPort;
+  fake?: ReturnType<typeof fakeXtermFactory>;
+  now?: () => number;
 } = {}) {
   const panels = options.panels ?? new MemoryPanelPort();
   const layout = options.layout ?? new MemoryLayoutPort();
@@ -41,10 +49,10 @@ async function mount(options: {
     host('mac', HOST_A, { kind: 'connected' }, [
       space(HOST_A, PATH, options.terminals ? [terminal('term-1', 'build'), terminal('term-2', 'deploy')] : []),
       space(HOST_A, '/src/beta'),
-    ]),
+    ], options.terminals ? { id: 'herdr-core', instance: 'core-a' } : null),
     host('remote', HOST_B, { kind: 'connected' }, [space(HOST_B, '/remote')]),
-  ]))} clientStatePort={state} layoutPort={layout} panelPort={panels} terminalPort={new MemoryTerminalPort()}
-    createAdapter={fakeXtermFactory().factory} />);
+  ]))} clientStatePort={state} layoutPort={layout} panelPort={panels} terminalPort={options.terminalPort ?? new MemoryTerminalPort()}
+    createAdapter={(options.fake ?? fakeXtermFactory()).factory} now={options.now} />);
   await waitFor(() => expect(layout.calls.filter((call) => call.kind === 'watch')).toHaveLength(1));
   const authority = (error: string | null = null, correlated = true, entries: PanelSummary[] = [], nativeSession = NATIVE) => act(() => panels.emit({
     kind: 'list', hostId: HOST_A, nativeSession,
@@ -309,6 +317,372 @@ async function lists(options: Parameters<typeof mount>[0] = {}, paged = false) {
   const row = (panel: string) => within(document.querySelector(`section[data-panel-id="${panel}"]`) as HTMLElement).getByText(ROW.title);
   return { ...app, row };
 }
+
+function shippedKind(kind: string): JsonObject {
+  return JSON.parse(readFileSync(resolve(import.meta.dirname, `../../../../crates/combined/src/core/kinds/${kind}.json`), 'utf8')) as JsonObject;
+}
+
+const loadingDetail: DetailView = {
+  panel: '@detail/2/0', title: 'Issue detail', state: 'fetching', error: null,
+  plugin: { reference: 'linear@1/issue-detail', kind: null, manifestHash: null, refresh: null, announcement: null },
+};
+
+function measureRows() {
+  vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.isConnected ? 640 : 0;
+  });
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) {
+    if (!this.isConnected) return 0;
+    return this.classList.contains('records-scroller') || this.classList.contains('combine-view__list-scroll') ? 84 : 120;
+  });
+}
+
+function bodyRow(text: string): HTMLElement {
+  const row = screen.getByText(text).closest<HTMLElement>('[role="row"], [role="listitem"]');
+  if (row === null) throw new Error(`No row for ${text}`);
+  return row;
+}
+
+async function finishDetail(owner: HeldDetail, panels: MemoryPanelPort, views: readonly DetailView[] = [loadingDetail]) {
+  expect(owner.mutation).toBeDefined();
+  owner.update(views);
+  applied(panels, owner.mutation!);
+  await act(async () => owner.adoption?.());
+}
+
+const firstRecord = {
+  ...ROW, ref: { backend: 'github', site: 'github.com', scope: 'other/repo', id: '7' },
+  title: 'Zebra issue', state: 'open', assignees: [], labels: [], updated_at: '2026-01-01T00:00:00Z',
+};
+const anotherRecord = { ...firstRecord, title: 'Alpha issue', ref: { ...firstRecord.ref, id: '8' } };
+
+async function detailSource({
+  kind = shippedKind('issue-list'), records = [firstRecord, anotherRecord] as JsonObject[],
+  extra = {} as Record<string, unknown>, laterPages = [] as DecimalU64[],
+  layout = tileLayout,
+} = {}) {
+  const panels = new MemoryPanelPort();
+  const activations = holdDetailActivations(panels);
+  const app = await mount({ panels, initial: saved({}) });
+  act(() => app.layout.push(HOST_A, layout));
+  app.authority(null, true, [summary('a', '10', { laterPages })]);
+  await waitFor(() => expect(panels.resultSends.some((send) => send.panel === 'a')).toBe(true));
+  await act(async () => panels.resultSends.find((send) => send.panel === 'a')!.resolve(result('a', '10', records, extra)));
+  await act(async () => panels.kindSends[0]!.resolve(kind));
+  return { ...app, activations };
+}
+
+describe('App private detail from the committed row', () => {
+  afterEach(() => {
+    forgetViewTables(HOST_A, PATH, 'a');
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('uses the original record index after sorting and filtering, commits selection once, and restores a refreshed Ref', async () => {
+    measureRows();
+    const app = await detailSource();
+    const filter = await screen.findByLabelText('Filter rows');
+    fireEvent.click(within(screen.getByTestId('view-table')).getByText('Title'));
+    fireEvent.input(filter, { target: { value: 'Alpha' } });
+    const row = bodyRow(anotherRecord.title);
+    fireEvent.click(row);
+    expect(document.activeElement).toBe(row);
+    const [owner] = app.activations;
+    expect(owner?.source).toEqual({
+      sourcePanel: 'a', firstResultId: '10', rowResultId: '10', rowIndex: 1, targetGeneration: '1',
+    });
+    expect(app.panels.selections).toHaveLength(1);
+    expect(app.panels.selections[0]?.valueJson).toBe(JSON.stringify(anotherRecord.ref));
+    expect(screen.queryByTestId('detail-modal')).toBeNull();
+    await finishDetail(owner!, app.panels);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Issue detail' }));
+    expect(document.querySelector('.shell')?.hasAttribute('inert')).toBe(true);
+    app.authority(null, false, [summary('a', '11')]);
+    await waitFor(() => expect(app.panels.resultSends.at(-1)?.resultId).toBe('11'));
+    const newTitle = 'Alpha refreshed';
+    await act(async () => app.panels.resultSends.at(-1)!.resolve(result('a', '11', [
+      { ...anotherRecord, title: newTitle }, firstRecord,
+    ])));
+    await act(async () => app.panels.kindSends.at(-1)!.resolve(shippedKind('issue-list')));
+    expect(screen.getByTestId('detail-modal')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('detail-close'));
+    await waitFor(() => expect(document.activeElement).toBe(bodyRow(newTitle)));
+    expect(app.panels.selections).toHaveLength(1);
+    expect(owner!.retired).toBe(true);
+    expect(app.state.writes.at(-1)).toMatchObject({ state: { selectionState: { selected_issue: JSON.stringify(anotherRecord.ref) } } });
+  });
+
+  it.each(['snapshot', 'append'] as const)('uses the winning %s result and index, not the recycled list position', async (mode) => {
+    measureRows();
+    const first = { ...firstRecord, title: 'Old offer' };
+    const winner = { ...first, title: 'Winning offer' };
+    const intermediate = { ...first, title: 'Earlier duplicate' };
+    const other = Array.from({ length: 60 }, (_, i) => ({
+      ...first, title: `Other issue ${i}`, ref: { ...first.ref, id: String(100 + i) },
+    }));
+    const page = { next_cursor: 'next', truncated: false };
+    const app = await detailSource({ kind: { ...definition(true), paging: { mode, key: '/ref' } },
+      records: [...other, first], extra: { page }, laterPages: ['15' as DecimalU64] });
+    await waitFor(() => expect(app.panels.resultSends.at(-1)?.resultId).toBe('15'));
+    await act(async () => app.panels.resultSends.at(-1)!.resolve(result('a', '15',
+      mode === 'append' ? [intermediate, winner] : [anotherRecord, winner],
+      { page: { ...page, next_cursor: null } },
+    )));
+    const viewport = await screen.findByTestId('view-list');
+    if (mode === 'append') {
+      viewport.scrollTop = 60 * 28;
+      fireEvent.scroll(viewport);
+    }
+    const row = (await screen.findByText(winner.title)).closest<HTMLElement>('[role="listitem"]')!;
+    row.focus();
+    fireEvent.keyDown(row, { key: 'Enter', ctrlKey: true });
+    fireEvent.keyDown(row, { key: 'Enter', repeat: true });
+    expect(app.panels.selections).toHaveLength(0);
+    fireEvent.keyDown(row, { key: 'Enter' });
+    expect(app.activations[0]?.source).toMatchObject({
+      sourcePanel: 'a', firstResultId: '10', rowResultId: '15', rowIndex: 1,
+    });
+    await finishDetail(app.activations[0]!, app.panels);
+    const close = screen.getByTestId('detail-close');
+    close.focus();
+    expect(fireEvent.keyDown(close, { key: 'Enter', repeat: true })).toBe(false);
+    expect(screen.getByTestId('detail-modal')).toBeTruthy();
+    fireEvent.keyUp(close, { key: 'Enter' });
+    fireEvent.keyDown(close, { key: 'Escape' });
+    expect(document.activeElement).toBe(bodyRow(winner.title));
+    expect(app.panels.selections).toHaveLength(1);
+  });
+
+  it('uses the supplied PR detail set from a real PR list and does not switch an inactive local tab', async () => {
+    measureRows();
+    const layout: LayoutSnapshot = { ...tileLayout, root: {
+      type: 'tile', id: 'left', panels: ['a', 'pinned'], active: 'a',
+    } };
+    const pr = { ...firstRecord, title: 'Fix issue badges', author: 'contributor',
+      checks: { state: 'success' }, review: { state: 'approved' } };
+    const app = await detailSource({ kind: shippedKind('pr-list'), records: [pr], layout });
+    await screen.findByText(pr.title);
+    const row = bodyRow(pr.title);
+    fireEvent.click(row);
+    const owner = app.activations[0]!;
+    expect(owner.mutation).toMatchObject({ key: 'selected_pr', valueJson: JSON.stringify(pr.ref) });
+    // The independent authority decides that Checks is pinned, even while it isn't painted.
+    applied(app.panels, owner.mutation!);
+    await act(async () => owner.refuse?.());
+    expect(screen.queryByTestId('detail-modal')).toBeNull();
+    expect(document.activeElement).toBe(row);
+    expect(app.panels.selections).toHaveLength(1);
+    fireEvent.click(row);
+    const prViews = ['pr-detail', 'checks', 'diff'].map((kind, index) => ({
+      ...loadingDetail, title: kind, panel: `@detail/3/${index}`,
+      plugin: { ...loadingDetail.plugin, kind: { id: `combine/${kind}`, hash: HASH } },
+    }));
+    await finishDetail(app.activations[1]!, app.panels, prViews);
+    expect(within(screen.getByTestId('detail-modal')).getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['Detail', 'Checks', 'Diff']);
+    fireEvent.click(screen.getByTestId('detail-close'));
+    expect(document.activeElement).toBe(row);
+  });
+
+  it.each(['pointer', 'key', 'wheel', 'blur', 'focus', 'palette', 'settings', 'draw', 'clear', 'disconnect'] as const)(
+    'does not steal focus when %s overtakes a gesture, and does not resend after handoff', async (interrupt) => {
+      const panels = new MemoryPanelPort();
+      const owners = holdDetailActivations(panels);
+      const app = await lists({ panels });
+      const row = app.row('a').closest<HTMLElement>('[role="listitem"]')!;
+      fireEvent.click(row);
+      const owner = owners[0]!;
+      expect(owner.mutation).toBeDefined();
+      switch (interrupt) {
+        case 'pointer': fireEvent.pointerDown(screen.getByRole('button', { name: 'alpha' })); break;
+        case 'key': fireEvent.keyDown(row, { key: 'x' }); break;
+        case 'wheel': fireEvent.wheel(row); break;
+        case 'blur': fireEvent.blur(window); break;
+        case 'focus': screen.getByRole('button', { name: 'alpha' }).focus(); break;
+        case 'palette': fireEvent.keyDown(document, { key: 'k', metaKey: true }); break;
+        case 'settings': fireEvent.keyDown(document, { key: ',', metaKey: true }); break;
+        case 'draw': app.authority(null, false, [summary('a', '11'), summary('b', '20')]); break;
+        case 'clear': act(() => panels.emit({ kind: 'selection_cleared', nativeSession: NATIVE, hostId: HOST_A,
+          space: PATH, key: 'selected_issue', reason: 'no_setter' })); break;
+        case 'disconnect': act(() => panels.emit({ kind: 'disconnected', nativeSession: NATIVE, hostId: HOST_A })); break;
+      }
+      owner.update([loadingDetail]);
+      applied(panels, owner.mutation!);
+      await act(async () => owner.adoption?.());
+      expect(owner.retired).toBe(true);
+      expect(screen.queryByTestId('detail-modal')).toBeNull();
+      expect(panels.selections).toHaveLength(1);
+      if (interrupt === 'wheel') expect(app.state.writes.at(-1)).toMatchObject({
+        state: { selectionState: { selected_issue: JSON.stringify(ROW.ref) } },
+      });
+    },
+  );
+
+  it('keeps Records discovery and order while deferring its focus-free presentation until detail closes', async () => {
+    const panels = new MemoryPanelPort();
+    const owners = holdDetailActivations(panels);
+    let now = 1;
+    const app = await lists({ panels, now: () => now });
+    const row = app.row('a').closest<HTMLElement>('[role="listitem"]')!;
+    fireEvent.click(row);
+    await finishDetail(owners[0]!, panels);
+    const scratch = (id: string, title: string): PanelSummary => ({
+      ...summary(id, '1'), title, plugin: null, lifetime: 'scratch', createdBy: { type: 'agent', slot: null },
+    });
+    const older = scratch('a-old', 'First records');
+    const newer = scratch('z-new', 'Second records');
+    app.authority(null, false, [summary('a', '10'), summary('b', '20'), older]);
+    now++;
+    app.authority(null, false, [summary('a', '10'), summary('b', '20'), newer, older]);
+    expect(screen.queryByRole('heading', { name: 'Second records' })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Issue detail' }));
+    fireEvent.click(screen.getByTestId('detail-close'));
+    expect(await screen.findByRole('heading', { name: 'Second records' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'First records' })).toBeNull();
+    expect(screen.getByText('1 more waiting')).toBeTruthy();
+    expect(document.activeElement).toBe(row);
+  });
+
+  it('falls back to the originating panel, not an unrelated row, when the selected Ref is gone', async () => {
+    const panels = new MemoryPanelPort();
+    const owners = holdDetailActivations(panels);
+    const app = await lists({ panels });
+    fireEvent.click(app.row('a'));
+    await finishDetail(owners[0]!, panels);
+    app.authority(null, false, [summary('a', '11', { freshPublication: false }), summary('b', '20')]);
+    await waitFor(() => expect(panels.resultSends.at(-1)?.resultId).toBe('11'));
+    const other = { ...ROW, title: 'Other row', ref: { ...ROW.ref, id: '8' } };
+    await act(async () => panels.resultSends.at(-1)!.resolve(result('a', '11', [other])));
+    await act(async () => panels.kindSends.at(-1)!.resolve(definition()));
+    fireEvent.click(screen.getByTestId('detail-close'));
+    expect(document.activeElement).toBe(document.querySelector('section[data-panel-id="a"]'));
+    expect(panels.selections).toHaveLength(1);
+  });
+
+  it('never arms detail from restore, a replayed receipt, a refreshed draw, or a reconnect', async () => {
+    const panels = new MemoryPanelPort();
+    const owners = holdDetailActivations(panels);
+    const app = await lists({ panels, initial: saved() });
+    expect(panels.selections.map(({ reason }) => reason)).toEqual(['restore']);
+    const restore = panels.selections[0]!;
+    const outside = screen.getByRole('button', { name: 'alpha' });
+    outside.focus();
+    applied(panels, restore, VALUE);
+    applied(panels, restore, VALUE);
+    app.authority(null, false, [summary('a', '11'), summary('b', '20')]);
+    await waitFor(() => expect(panels.resultSends.at(-1)?.resultId).toBe('11'));
+    await act(async () => panels.resultSends.at(-1)!.resolve(result('a', '11', [ROW])));
+    await act(async () => panels.kindSends.at(-1)!.resolve(definition()));
+    act(() => panels.emit({ kind: 'disconnected', hostId: HOST_A, nativeSession: NATIVE }));
+    await waitFor(() => expect(app.layout.calls.filter((call) => call.kind === 'watch')).toHaveLength(2));
+    app.authority(null, true, [summary('a', '12'), summary('b', '20')], '8' as DecimalU64);
+    expect(owners).toHaveLength(0);
+    expect(screen.queryByTestId('detail-modal')).toBeNull();
+    expect(document.activeElement).toBe(outside);
+  });
+
+  it('does not treat nested links or disclosure as a row activation', async () => {
+    const view = { ...definition(), view: {
+      node: 'list', item: { node: 'section', title: '/title', collapsible: true, children: [
+        { node: 'link', label: 'Open issue in browser', url: '/url' },
+      ] }, on: { click: [{ type: 'select', value: '/ref' }] },
+    } };
+    const app = await detailSource({ kind: view, records: [
+      { ...ROW, url: 'https://example.com/issue/7' },
+    ] });
+    const row = bodyRow(ROW.title);
+    const disclosure = row.querySelector('summary')!;
+    fireEvent.click(disclosure);
+    const link = within(row).getByText('Open issue in browser');
+    fireEvent.click(link);
+    fireEvent.keyDown(link, { key: 'Enter' });
+    expect(app.panels.selections).toHaveLength(0);
+    expect(app.activations).toHaveLength(0);
+    row.focus();
+    fireEvent.keyDown(row, { key: 'Enter' });
+    expect(app.activations).toHaveLength(1);
+    await finishDetail(app.activations[0]!, app.panels, [{
+      ...loadingDetail, title: 'A declared future fill', plugin: { ...loadingDetail.plugin, reference: 'future@1/one' },
+    }]);
+    expect(screen.getByRole('heading', { name: 'A declared future fill' })).toBeTruthy();
+  });
+
+  it.each(['before row', 'while adopting', 'after detail takes focus'] as const)(
+    'arbitrates canvas focus and reattach %s', async (order) => {
+      installTerminalDom();
+      const terminalPort = new MemoryTerminalPort();
+      const fake = fakeXtermFactory();
+      const panels = new MemoryPanelPort();
+      const owners = holdDetailActivations(panels);
+      const initial = saved({});
+      initial.spaces[PATH] = { ...initial.spaces[PATH]!, focusedTile: 'left', activeTerminal: 'term-1' as TermId };
+      const app = await mount({ panels, terminals: true, terminalPort, fake, initial });
+      act(() => app.layout.push(HOST_A, { ...tileLayout, root: { type: 'split', dir: 'h', ratio: 0.5,
+        a: { type: 'tile', id: 'left', panels: [ACTIVE_TERMINAL_TAB], active: ACTIVE_TERMINAL_TAB },
+        b: { type: 'tile', id: 'right', panels: ['a'], active: 'a' } } }));
+      app.authority(null, true, [summary('a', '10')]);
+      let stream = await waitFor(() => {
+        expect(terminalPort.streams[0]?.commands('attach')).toHaveLength(1);
+        return terminalPort.streams[0]!;
+      });
+      await act(async () => panels.resultSends[0]!.resolve(result('a', '10', [ROW])));
+      await act(async () => panels.kindSends[0]!.resolve(definition()));
+      const row = bodyRow(ROW.title);
+      const rail = screen.getByRole('button', { name: 'alpha' });
+      if (order === 'before row') {
+        rail.focus();
+        fireEvent.click(rail);
+        fireEvent.pointerDown(row, { pointerId: 1, button: 0 });
+        fireEvent.pointerUp(row, { pointerId: 1, button: 0 });
+      }
+      fireEvent.click(row);
+      if (order === 'before row') {
+        expect(owners).toHaveLength(0);
+        applied(panels, panels.selections[0]!);
+      } else if (order === 'while adopting') {
+        const owner = owners[0]!;
+        applied(panels, owner.mutation!);
+        owner.update([loadingDetail]);
+        fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+        await act(async () => owner.adoption?.());
+        expect(owner.retired).toBe(true);
+        stream = await waitFor(() => {
+          const next = terminalPort.streams.find((item) =>
+            item.commands('attach').some((command) => command.op === 'attach' && command.terminal === 'term-2'));
+          expect(next).toBeDefined();
+          return next!;
+        });
+      } else {
+        await finishDetail(owners[0]!, panels);
+        // A reattach that completes while the shell is inert may not focus or replay later.
+        act(() => {
+          stream.emit(attachedEvent(1, 7));
+          stream.emit(gapEvent(7, null));
+        });
+        await waitFor(() => expect(stream.commands('attach')).toHaveLength(2));
+      }
+      await act(async () => {
+        stream.emit(attachedEvent(order === 'after detail takes focus' ? 2 : 1, 8));
+        stream.emit(startedEvent(cursor(8, 1, 0)));
+      });
+      if (order === 'after detail takes focus') {
+        expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Issue detail' }));
+        expect(fake.instances.at(-1)?.focused).toBe(false);
+        fireEvent.click(screen.getByTestId('detail-close'));
+        fireEvent.focus(window);
+        expect(stream.commands('focus')).toEqual([]);
+      } else {
+        expect(screen.queryByTestId('detail-modal')).toBeNull();
+        if (order === 'while adopting') {
+          expect(fake.instances.at(-1)?.focused).toBe(true);
+          expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '8' }]);
+        }
+      }
+      expect(panels.selections).toHaveLength(1);
+    },
+  );
+});
 
 describe('App selection through the existing V4 draw', () => {
   it('pulls_a_reused_offer_after_panels_then_clear_and_reselection_replies_then_old_result_gone', async () => {

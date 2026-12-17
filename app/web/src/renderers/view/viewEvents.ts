@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef } from 'react';
 import type { BoundOn } from './binder';
 import { normalizeViewKey } from './viewInteraction';
-import type { ViewGesture, ViewInteraction } from './viewInteraction';
+import type { SelectionValue, ViewGesture, ViewInteraction, ViewRowGesture } from './viewInteraction';
 import type { ViewVisibility, VisibilitySite } from './viewVisibility';
 
 export const ViewInteractionContext = createContext<ViewInteraction | undefined>(undefined);
@@ -14,6 +14,21 @@ export type ViewKeyIntent = 'activate' | 'clear' | 'authored';
 const boundaries = new WeakSet<Element>();
 const links = new WeakSet<Element>();
 const events = ['click', 'dblclick', 'contextmenu', 'keydown'] as const;
+type RestoreRow = (value: SelectionValue, current: () => boolean, fallback: () => void) => boolean;
+const collections = new WeakMap<HTMLElement, RestoreRow>();
+
+export function registerViewRows(element: HTMLElement, restore: RestoreRow): () => void {
+  collections.set(element, restore);
+  return () => { collections.delete(element); };
+}
+
+export function viewRowsAt(draw: HTMLElement, index: number): HTMLElement | null {
+  return draw.querySelectorAll<HTMLElement>('[data-view-rows]').item(index);
+}
+
+export function restoreViewRow(collection: HTMLElement, value: SelectionValue, current: () => boolean, fallback: () => void): boolean {
+  return viewElementIsLive(collection) && collections.get(collection)?.(value, current, fallback) === true;
+}
 
 export function registerViewBoundary(element: Element): () => void {
   boundaries.add(element);
@@ -105,10 +120,17 @@ export function claimViewEvent(event: ViewEvent, preserveDefault = false): void 
   event.stopPropagation();
 }
 
+/** Only a top-level row's own, unambiguous setter can describe the row for detail admission. */
+export function offersRowDetail(interaction: ViewInteraction | undefined, on: BoundOn | undefined, at: string): boolean {
+  if (interaction?.detailRows !== true || interaction.selection === undefined || !/^\/(?:0|[1-9]\d*)$/.test(at)) return false;
+  const setters = on?.click?.filter((action) => action.type === 'select') ?? [];
+  return setters.length === 1 && setters[0]!.value === `${at}${interaction.selection.pointer}`;
+}
+
 /** Resolve actions from the current bound site, after native event ownership has been checked. */
 export function dispatchViewEvent(
   interaction: ViewInteraction | undefined, on: BoundOn | undefined, event: ViewEvent,
-  intent: ViewKeyIntent = 'authored',
+  intent: ViewKeyIntent = 'authored', row?: Omit<ViewRowGesture, 'via'>,
 ): boolean {
   if (interaction?.enabled() !== true) return false;
   let trigger: ViewGesture | null;
@@ -134,7 +156,12 @@ export function dispatchViewEvent(
   const summaryClick = event.type === 'click' && event.target instanceof Element
     && event.target.closest('summary') !== null;
   claimViewEvent(event, summaryClick);
-  if (actions !== undefined) interaction.send({ kind: 'actions', trigger, actions });
+  if (actions !== undefined) {
+    const via = row !== undefined && offersRowDetail(interaction, on, row.at) && document.activeElement === row.element
+      ? (trigger.kind === 'click' ? 'click' : intent === 'activate' ? 'enter' : undefined) : undefined;
+    interaction.send({ kind: 'actions', trigger, actions,
+      ...(row !== undefined && via !== undefined ? { row: { ...row, via } } : {}) });
+  }
   return true;
 }
 
