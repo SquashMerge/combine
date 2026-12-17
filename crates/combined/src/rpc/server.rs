@@ -7579,6 +7579,103 @@ mod tests {
                 .all(|order| !order.panel.starts_with(DETAIL_HANDLE_PREFIX)));
         }
 
+        struct GatedApprovalTrust {
+            trust: Arc<FixedHostTrust>,
+            gate: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        }
+
+        impl HostTrust for GatedApprovalTrust {
+            fn current(&self) -> crate::ports::HostTrustSnapshot {
+                self.trust.current()
+            }
+
+            fn on_change(&self, wake: Box<dyn Fn() + Send + Sync>) {
+                self.trust.on_change(wake);
+            }
+
+            fn record(
+                &self,
+                approval: crate::model::ManifestApproval,
+            ) -> Result<(), TrustWriteError> {
+                if let Some((entered, release)) = self.gate.lock().unwrap().take() {
+                    let _ = entered.send(());
+                    release
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("the test releases the entered write");
+                }
+                self.trust.record(approval)
+            }
+
+            fn record_value(
+                &self,
+                approval: crate::model::ValueApproval,
+            ) -> Result<(), TrustWriteError> {
+                self.trust.record_value(approval)
+            }
+        }
+
+        #[test]
+        fn detail_writer_approval_claim_fences_retirement() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                for after_entry in [false, true] {
+                    let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                    writer_row(&mut rig, owner, 4, result, 0);
+                    rig.server.flush(rig.server.clock.now());
+                    assert_eq!(writer_receipt(&writer.batch(), 4).0, DetailOutcome::Opened);
+                    let view = &rig.server.conns[&owner].detail.active.as_ref().unwrap().sent.views[0];
+                    let panel = view.panel.clone();
+                    let hash = view.plugin.manifest_hash.clone().unwrap();
+                    let (wait, entered) = oneshot::channel();
+                    let mut entered = Some(entered);
+                    let (release, held) = std::sync::mpsc::channel();
+                    let before = if after_entry {
+                        rig.server.host_trust = Arc::new(GatedApprovalTrust {
+                            trust: Arc::clone(&rig.trust),
+                            gate: Mutex::new(Some((wait, held))),
+                        });
+                        None
+                    } else {
+                        Some(tokio::task::spawn_blocking(move || {
+                            let _ = wait.send(());
+                            held.recv_timeout(Duration::from_secs(2)).expect("the test releases the worker");
+                        }))
+                    };
+                    if before.is_some() {
+                        tokio::time::timeout(Duration::from_secs(1), entered.take().unwrap()).await.unwrap().unwrap();
+                    }
+                    rig.server.handle_event(ConnEvent::Message(owner, ClientMessage::ApprovePanel(ApprovePanel {
+                        request: RequestId(5), space: rig.space.0.clone(), panel, manifest_hash: hash.clone(),
+                    })));
+                    if after_entry {
+                        tokio::time::timeout(Duration::from_secs(1), entered.take().unwrap()).await.unwrap().unwrap();
+                    }
+                    rig.server.handle_event(ConnEvent::Message(owner, ClientMessage::RetireDetailModal(RetireDetailModal {
+                        space: rig.space.0.clone(), activation: RequestId(4),
+                    })));
+                    writer_barrier(&mut rig, owner, &mut writer, 6);
+                    release.send(()).unwrap();
+                    if let Some(before) = before {
+                        before.await.unwrap();
+                    }
+                    let done = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.approvals.recv())
+                        .await.unwrap().unwrap();
+                    rig.server.approval_done(done);
+                    rig.server.flush(rig.server.clock.now());
+                    assert!(writer.batch().iter().any(|message| matches!(
+                        message, DaemonMessage::Error(error)
+                        if error.request == Some(RequestId(5)) && error.code == ErrorCode::UnknownPanel
+                    )));
+                    assert_eq!(rig.trust.current().file.approval(&hash).is_some(), after_entry);
+                    assert!(rig.orders().iter().all(|order| !order.panel.starts_with(DETAIL_HANDLE_PREFIX)));
+                }
+            });
+        }
+
         #[tokio::test]
         async fn both_create_guards_use_first_ready_and_the_winning_lock_not_empty_facts() {
             for route in [CreateRoute::Mcp, CreateRoute::Picker] {
