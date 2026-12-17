@@ -1163,7 +1163,12 @@ impl EventsHost {
             Some(LoaderEmission::Shared(send)) => match topic.to_string() {
                 Ok(topic) => self
                     .emit_args(topic, payload, copy)?
-                    .and_then(|(topic, text)| send(topic, text, self.deadline)),
+                    .and_then(|(topic, text)| {
+                        let deadline = self.deadline;
+                        let remaining =
+                            Arc::new(move || deadline.saturating_duration_since(Instant::now()));
+                        send(topic, text, remaining)
+                    }),
                 Err(_) => Err(LoaderEmitError::InvalidArguments),
             },
             _ => Err(self.emit_denial().unwrap_or(LoaderEmitError::NotApproved)),

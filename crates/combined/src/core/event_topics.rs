@@ -449,7 +449,7 @@ pub fn topics_dts_typed(topics: &[TopicInfo], payload_types: &BTreeMap<String, S
     if emittable.peek().is_some() {
         text.push_str("export interface LoaderTopics {\n");
         for topic in emittable {
-            let name = serde_json::to_string(&topic.topic).expect("serializable topic");
+            let name = serde_json::to_string(&topic.topic).unwrap_or_else(|_| "\"\"".to_owned());
             text.push_str(&format!("  {name}: Topics[{name}];\n"));
         }
         text.push_str("}\n");
