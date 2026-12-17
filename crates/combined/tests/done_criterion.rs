@@ -30,7 +30,7 @@ use combined::testing::{
 };
 use combined::wiring::clock::MonotonicClock;
 use mcp_support::wire_options;
-use panel_support::{markdown, named, watch_panels, PanelRig, PanelServerConfig, WAIT};
+use panel_support::{markdown, named, watch_panels, PanelRig, PanelServerConfig, ANSWER_WAIT};
 use serde_json::{json, Value};
 
 const PLUGIN: &str = include_str!("fixtures/plugins/pr-issues/plugin.json");
@@ -100,10 +100,10 @@ fn create_request(rig: &PanelRig, request: u64, plugin: &str, values: Value) -> 
     })
 }
 
-/// The first message `pick` takes within `WAIT`; the others are dropped.
+/// The first message `pick` takes within `ANSWER_WAIT`; the others are dropped.
 #[track_caller]
 fn next<T>(client: &WireClient, mut pick: impl FnMut(&DaemonMessage) -> Option<T>) -> T {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let message = client.recv_within(left).expect("the message never came");
@@ -149,7 +149,7 @@ fn announced(client: &WireClient, id: &str) -> PanelSummary {
 #[track_caller]
 fn create_announced(client: &mut WireClient, rig: &PanelRig) -> (String, PanelSummary) {
     client.send(&create_request(rig, 3, "pr-issues@1/linked", json!({})));
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     let mut id: Option<String> = None;
     let mut last: Option<Panels> = None;
     loop {
@@ -296,7 +296,7 @@ fn next_listing(
     client: &WireClient,
     until: impl Fn(&combine_protocol::SpacePlugins) -> bool,
 ) -> combine_protocol::SpacePlugins {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let listing = client.space_plugins(left).expect("no listing came");
@@ -310,7 +310,7 @@ const TINY: &str = r#"{"version":1,"name":"tiny","release":"1.0.0",
 "panels":{"log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#;
 
 fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while Instant::now() < deadline {
         if ready() {
             return true;

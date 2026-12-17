@@ -12,13 +12,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use combine_protocol::{
     ClientMessage, CreateAndPlace, CreateParams, DaemonMessage, GetExecutionManifest,
     GetPanelResult, PanelState, Panels, RequestId, WatchLayout, WatchTerminals,
 };
 use combined::model::{parse_host_settings, plugin_hash, PluginInstall, Release, Scope, TrustFile};
+use combined::testing::ANSWER_WAIT;
 use daemon_support::{
     combined_command, run_to_exit, wait_until, work_dir, write_daemon_config, DaemonPaths,
     DaemonProcess, ShortTempDir, WireClient,
@@ -160,7 +161,7 @@ fn herdr_core_backend_that_closes_before_hello_fails_at_start() {
 
     let mut daemon = DaemonProcess::spawn(&scratch, &paths, "herdr-core");
     assert!(
-        wait_until(Duration::from_secs(10), || listener.accept().is_ok()),
+        wait_until(ANSWER_WAIT, || listener.accept().is_ok()),
         "the daemon never connected to herdr-core's socket"
     );
     assert_eq!(code(daemon.wait_exit()), Some(3));
@@ -240,7 +241,7 @@ fn daemon_process_opens_no_network_socket() {
     let list = |kind: &str| {
         let mut command = Command::new(lsof);
         command.args(["-a", "-p", &pid, kind]);
-        let output = run_to_exit(command, Duration::from_secs(20));
+        let output = run_to_exit(command, ANSWER_WAIT);
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
     assert_eq!(list("-i"), "", "the daemon has a network socket open");
@@ -248,7 +249,6 @@ fn daemon_process_opens_no_network_socket() {
     assert!(unix.contains("combined.sock"), "{unix}");
 }
 
-const MCP_WAIT: Duration = Duration::from_secs(12);
 const BEARER_ENV: &str = "MCP_DAEMON_BEARER";
 const BEARER_VALUE: &str = "fixture-private-bearer-value";
 const CALL_ARG: &str = "fixture-private-call-argument";
@@ -376,7 +376,7 @@ impl McpDaemon {
     }
 
     fn until<T>(&self, what: &str, pick: impl Fn(DaemonMessage) -> Option<T>) -> T {
-        let deadline = Instant::now() + MCP_WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let message = self
                 .client
@@ -537,7 +537,7 @@ fn assert_active_tcp_snapshot(daemon: &DaemonProcess, endpoint: &str) {
     let pid = daemon.pid().to_string();
     let mut command = Command::new("/usr/sbin/lsof");
     command.args(["-nP", "-a", "-p", &pid, "-iTCP"]);
-    let output = run_to_exit(command, Duration::from_secs(5));
+    let output = run_to_exit(command, ANSWER_WAIT);
     assert!(
         output.status.success(),
         "lsof failed: {}",
@@ -749,7 +749,8 @@ fn mcp_stdio_uses_executable_spawner() {
     );
     rig.stop();
     assert!(
-        wait_until(MCP_WAIT, || group(child) == -1 && group(descendant) == -1),
+        wait_until(ANSWER_WAIT, || group(child) == -1
+            && group(descendant) == -1),
         "daemon shutdown did not tear down both stdio processes"
     );
     assert_eq!(
@@ -848,7 +849,7 @@ fn version_names_the_protocol_and_unknown_commands_exit_2() {
     let scratch = ShortTempDir::new();
     let mut command = combined_command(&scratch);
     command.arg("--version");
-    let output = run_to_exit(command, Duration::from_secs(10));
+    let output = run_to_exit(command, ANSWER_WAIT);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
@@ -861,7 +862,7 @@ fn version_names_the_protocol_and_unknown_commands_exit_2() {
 
     let mut command = combined_command(&scratch);
     command.arg("frobnicate");
-    let output = run_to_exit(command, Duration::from_secs(10));
+    let output = run_to_exit(command, ANSWER_WAIT);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();

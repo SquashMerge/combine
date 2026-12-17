@@ -13,9 +13,9 @@ use combined::core::EventLimits;
 use combined::model::{EventSource, Provenance, Scope, SpaceId, TermGroup};
 use combined::ports::StoreError;
 use combined::rpc::ServeOptions;
-use combined::testing::{wait_until, FixedHostTrust};
+use combined::testing::{wait_until, FixedHostTrust, ANSWER_WAIT};
 use mcp_era::Era;
-use mcp_support::{cwd_caller, terminal_caller, tool_result, McpWire, ToolResult, STREAM_WAIT};
+use mcp_support::{cwd_caller, terminal_caller, tool_result, McpWire, ToolResult};
 use panel_support::{settled_read_count, PanelRig, PanelServer, PanelServerConfig};
 use serde_json::{json, Value};
 
@@ -57,7 +57,7 @@ fn send_emit(wire: &mut McpWire, id: &str, topic: &str, payload: &str) {
 fn emit(wire: &mut McpWire, topic: &str, payload: &str) -> ToolResult {
     let id = "s-emit";
     send_emit(wire, id, topic, payload);
-    let reply = wire.read_until(STREAM_WAIT, |frame| frame["id"] == id);
+    let reply = wire.read_until(ANSWER_WAIT, |frame| frame["id"] == id);
     assert_eq!(reply.len(), 1, "{reply:?}");
     tool_result(&reply[0])
 }
@@ -95,7 +95,7 @@ fn bootstrap_with_panel_watch_held(rebind: bool) {
     let hold = store.stall_watch(&blocker_id);
     server.spawn_terminal_in(&blocker);
     assert!(
-        wait_until(STREAM_WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "panel lane never reached the held watch"
     );
 
@@ -139,15 +139,15 @@ fn bootstrap_with_panel_watch_held(rebind: bool) {
         (wire, terminal)
     };
     assert!(
-        wait_until(STREAM_WAIT, || server.store.read_count(&space, LOCK) > 0),
+        wait_until(ANSWER_WAIT, || server.store.read_count(&space, LOCK) > 0),
         "MCP did not start the destination's first lock read while the panel lane was held"
     );
     assert!(
-        wait_until(STREAM_WAIT, || server.store.watch_count(&space) > 0),
+        wait_until(ANSWER_WAIT, || server.store.watch_count(&space) > 0),
         "MCP did not start the destination's watch while the panel lane was held"
     );
     assert!(
-        wait_until(STREAM_WAIT, || server.store.read_count(&space, LOCK) >= 2),
+        wait_until(ANSWER_WAIT, || server.store.read_count(&space, LOCK) >= 2),
         "the first watch did not cause a lock reread"
     );
     assert_eq!(server.store.list_count(&space, "panels"), 0);
@@ -168,7 +168,7 @@ fn bootstrap_with_panel_watch_held(rebind: bool) {
 
 fn await_emit_in(wire: &mut McpWire, space: &SpaceId, raw: &str) {
     assert!(
-        wait_until(STREAM_WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             let result = emit(wire, TOPIC, raw);
             if result.is_error {
                 assert!(
@@ -261,7 +261,7 @@ fn cold_and_overtaken_lock_reads_keep_the_admission_order() {
     let first = store.stall(&server.space, LOCK);
     server.spawn_terminal();
     let mut wire = cwd_wire(&server);
-    assert!(wait_until(STREAM_WAIT, || store.entered()));
+    assert!(wait_until(ANSWER_WAIT, || store.entered()));
     let raw = r#"{"ok":true}"#;
     let ready = |wire: &mut McpWire| emit(wire, TOPIC, raw);
     let private = |wire: &mut McpWire| emit(wire, "plugin/build/private", raw);
@@ -275,7 +275,7 @@ fn cold_and_overtaken_lock_reads_keep_the_admission_order() {
     server
         .store
         .write_outside(&server.space, LOCK, b"invalid".to_vec());
-    assert!(wait_until(STREAM_WAIT, || store.entered()));
+    assert!(wait_until(ANSWER_WAIT, || store.entered()));
     assert_eq!(ready(&mut wire).code(), "space_loading");
     assert_eq!(private(&mut wire).code(), "forbidden_topic");
     assert_eq!(
@@ -286,14 +286,14 @@ fn cold_and_overtaken_lock_reads_keep_the_admission_order() {
     let newest = store.stall(&server.space, LOCK);
     let delivered = store.changes_taken(LOCK);
     server.store.notify_outside(&server.space, LOCK);
-    assert!(wait_until(STREAM_WAIT, || store.changes_taken(LOCK) > delivered));
+    assert!(wait_until(ANSWER_WAIT, || store.changes_taken(LOCK) > delivered));
     reread.release();
-    assert!(wait_until(STREAM_WAIT, || store.entered()));
+    assert!(wait_until(ANSWER_WAIT, || store.entered()));
     // The first invalid reply was overtaken. It cannot publish "unusable" or lift the fence.
     assert_eq!(ready(&mut wire).code(), "space_loading");
     assert_eq!(private(&mut wire).code(), "forbidden_topic");
     newest.release();
-    assert!(wait_until(STREAM_WAIT, || {
+    assert!(wait_until(ANSWER_WAIT, || {
         let code = ready(&mut wire);
         assert!(code.is_error, "{code:?}");
         code.code() == "unknown_topic"
@@ -311,7 +311,7 @@ fn cold_and_overtaken_lock_reads_keep_the_admission_order() {
             .into_bytes(),
     );
     server.store.notify_outside(&server.space, LOCK);
-    assert!(wait_until(STREAM_WAIT, || {
+    assert!(wait_until(ANSWER_WAIT, || {
         let reply = emit(&mut wire, "plugin/build/replacement", raw);
         if reply.is_error {
             assert!(

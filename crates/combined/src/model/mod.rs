@@ -23,8 +23,8 @@ pub use agent::{
 };
 pub use cli_settings::{
     parse_host_settings, valid_mcp_tool, ArgWord, CliEntry, EntryState, HostSettings, McpLaunch,
-    McpServer, McpTransport, OutputFormat, SettingsError, SettingsErrorKind, Slot, SlotPattern,
-    SourceMode, CLI_ARGS_MAX_BYTES, CLI_ARGS_WORDS_MAX, CLI_ENTRIES_MAX, CLI_ENV_MAX,
+    McpServer, McpTransport, NotFoundExit, OutputFormat, SettingsError, SettingsErrorKind, Slot,
+    SlotPattern, SourceMode, CLI_ARGS_MAX_BYTES, CLI_ARGS_WORDS_MAX, CLI_ENTRIES_MAX, CLI_ENV_MAX,
     CLI_ENV_NAME_MAX_BYTES, CLI_ONE_OF_MAX, CLI_PATTERN_MAX_BYTES, CLI_SLOTS_MAX,
     CLI_TIMEOUT_MAX_MS, CLI_TTL_DEFAULT_MS, CLI_TTL_MAX_MS, CLI_WORD_MAX_BYTES, SETTINGS_MAX_BYTES,
     SETTINGS_VERSION,

@@ -8,13 +8,15 @@ use std::collections::BTreeMap;
 
 use combine_protocol::{HostId, PanelState};
 use combined::core::{
-    ConnectionId, EventBus, EventLimits, IdSource, LastGoodMark, NonNullSelectionValue,
-    PanelFolder, PanelRead, PanelStore, PanelTiming, PluginPanelEntry, PluginPanelStatus,
-    ProblemCode, RecordTypeRegistry, RunOrder, RunOutcome, Scheduler, SchedulerEffect,
-    SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectionOperation, SelectionStore,
-    PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES,
+    ConnectionId, EventBus, EventLimits, IdSource, LastGoodMark, ListedAvailability,
+    NonNullSelectionValue, PanelFolder, PanelRead, PanelStore, PanelTiming, PluginPanelEntry,
+    PluginPanelStatus, ProblemCode, RecordTypeRegistry, RunOrder, RunOutcome, Scheduler,
+    SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectionOperation,
+    SelectionStore, PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES,
 };
-use combined::model::{ContentHash, Millis, PluginPanelFile, PluginRef, Scope, SpaceFile, SpaceId};
+use combined::model::{
+    ContentHash, KindRef, Millis, PluginPanelFile, PluginRef, Scope, SpaceFile, SpaceId,
+};
 use combined::ports::{
     DirListing, EntryKind, HostTrust, ListedEntry, LoaderOutput, LoaderRun, StoreError,
     StoreRevision, StoredFile, Trace,
@@ -1093,4 +1095,66 @@ fn a_kind_missing_panels_stream_stops() {
 
     rig.reinstall_acme(&base_list());
     assert_eq!(rig.sched.streamable_id(&rig.space, "p"), Some(id));
+}
+
+#[test]
+fn kind_listing_and_space_kind_wait_for_the_lockfiles_first_read() {
+    let mut rig = Rig::loading(&base_list(), RESULTS_MAX_BYTES);
+    let list = KindRef::parse("acme@1/list").unwrap();
+    assert!(rig.sched.kind_listing(&rig.space).is_none());
+    assert!(rig.sched.space_kind(&rig.space, &list).is_none());
+
+    rig.sched
+        .apply_space_file(&rig.space, SpaceFile::Lock, stored(None), Millis(NOW), WALL);
+    let listed = rig.sched.kind_listing(&rig.space).unwrap();
+    let names: Vec<String> = listed
+        .iter()
+        .map(|entry| entry.reference.to_string())
+        .collect();
+    assert_eq!(names.len(), 9);
+    assert!(names[..6].iter().all(|name| name.starts_with("combine@1/")));
+    assert_eq!(&names[6..], ["acme@1/list", "jira@2/detail", "jira@2/seed"]);
+    assert!(listed[..6].iter().all(|entry| entry.availability.is_none()));
+    assert!(listed[6..]
+        .iter()
+        .all(|entry| entry.availability == Some(ListedAvailability::Available)));
+    let kind = rig.sched.space_kind(&rig.space, &list).unwrap().unwrap();
+    assert_eq!(kind.kind_hash(), listed[6].kind.kind_hash());
+}
+
+#[test]
+fn kind_listing_waits_for_the_first_trust_snapshot() {
+    let trust = FixedHostTrust::new();
+    trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", ACME),
+            ("l.js", LOADER),
+            ("kinds/list.json", &base_list()),
+        ],
+    );
+    let mut sched = Scheduler::new_selection_aware(
+        SchedulerSettings {
+            limits: SchedulerLimits {
+                host_permits: 4,
+                space_permits: 4,
+                queue_max: QUEUE_MAX,
+                results_max_bytes: RESULTS_MAX_BYTES,
+            },
+            timing: SchedulerTiming {
+                busy_retry_ms: 1_000,
+            },
+        },
+        Default::default(),
+    );
+    let space = SpaceId("/work/p".to_owned());
+    let list = KindRef::parse("acme@1/list").unwrap();
+    sched.add_space(&space);
+    sched.apply_space_file(&space, SpaceFile::Lock, stored(None), Millis(NOW), WALL);
+    assert!(sched.kind_listing(&space).is_none());
+    assert!(sched.space_kind(&space, &list).is_none());
+
+    sched.trust_changed(trust.current(), Millis(NOW), WALL);
+    assert_eq!(sched.kind_listing(&space).unwrap().len(), 7);
+    assert!(sched.space_kind(&space, &list).unwrap().is_ok());
 }

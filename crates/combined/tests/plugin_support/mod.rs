@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use crate::mcp_era::Era;
 use crate::mcp_support::{cwd_caller, wire_options, McpWire};
 use crate::panel_support::{
-    watch_panels, PanelRig, PanelServerConfig, StallingStore, START_WALL_MS, WAIT,
+    watch_panels, PanelRig, PanelServerConfig, StallingStore, ANSWER_WAIT, START_WALL_MS,
 };
 
 pub const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
@@ -288,7 +288,7 @@ impl World {
 
     /// The next `panels` of the world's client that `until` holds of.
     pub fn panels_until(&self, until: impl Fn(&Panels) -> bool) -> Panels {
-        self.next(&self.client, WAIT, |message| match message {
+        self.next(&self.client, ANSWER_WAIT, |message| match message {
             DaemonMessage::Panels(panels) if until(panels) => Some(panels.clone()),
             _ => None,
         })
@@ -310,7 +310,7 @@ impl World {
 
     /// The panels the space's layout names, in tile order, once it names `count` of them.
     pub fn placed(&mut self, count: usize) -> Vec<String> {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let (layout, _) = watch_panels(&mut self.client, &self.space, 2);
             let names = layout_names(&layout);
@@ -347,7 +347,7 @@ impl World {
 
     /// The manifest once the scheduler has one.
     pub fn wait_manifest(&mut self, panel: &str) -> ExecutionManifest {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             match self.manifest(panel) {
                 Ok(manifest) => return manifest,
@@ -416,7 +416,7 @@ impl World {
 
     /// The message answering `request`, other messages skipped.
     pub fn answer(&self, request: RequestId) -> DaemonMessage {
-        self.next(&self.client, WAIT, |message| {
+        self.next(&self.client, ANSWER_WAIT, |message| {
             let answers = match message {
                 DaemonMessage::PanelResult(result) => result.request == request,
                 DaemonMessage::Kind(kind) => kind.request == request,

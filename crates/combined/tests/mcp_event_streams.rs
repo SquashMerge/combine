@@ -29,10 +29,10 @@ use combined::rpc::ServeOptions;
 use combined::testing::{FakeConfig, FixedHostTrust};
 use daemon_support::{wait_until, WireClient};
 use mcp_era::{params_in, Era};
-use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, RawMcp, STREAM_WAIT};
+use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, RawMcp};
 use panel_support::{
     markdown, named, settled_read_count, PanelRig, PanelServer, PanelServerConfig, Stall,
-    StallingStore, WAIT,
+    StallingStore, ANSWER_WAIT,
 };
 use serde_json::{json, Value};
 
@@ -122,13 +122,13 @@ fn plugin_stream_keeps_opening_space_and_advances_through_replacement_and_remova
     assert_eq!(progress[0]["params"]["truncated"], false);
 
     rig.control.set_foreground_cwd(&terminal, away.to_str());
-    moving.read_until(STREAM_WAIT, |frame| frame["method"] == CHANGED);
+    moving.read_until(ANSWER_WAIT, |frame| frame["method"] == CHANGED);
     let (catalogue, _) = moving.call_streaming("events/list", json!({}));
     let rows = catalogue["result"]["events"].as_array().unwrap();
     let current = rows.iter().find(|row| row["name"] == PLUGIN).unwrap();
     assert_eq!(current["payloadSchema"]["required"], json!(["away"]));
     let on_b = emit(&mut producer, PLUGIN, json!({"b":2}));
-    let delivered = moving.read_until(STREAM_WAIT, |frame| on(frame, &id, EVENT));
+    let delivered = moving.read_until(ANSWER_WAIT, |frame| on(frame, &id, EVENT));
     assert_eq!(event_seq(delivered.last().unwrap()), on_b);
     assert_eq!(delivered.last().unwrap()["params"]["data"], json!({"b":2}));
 
@@ -138,7 +138,7 @@ fn plugin_stream_keeps_opening_space_and_advances_through_replacement_and_remova
     assert_eq!(observer.recv()["method"], CHANGED);
     let on_c = emit(&mut producer, PLUGIN, json!({"c":3}));
     assert!(on_b < on_c);
-    let replacement = moving.read_until(STREAM_WAIT, |frame| on(frame, &id, EVENT));
+    let replacement = moving.read_until(ANSWER_WAIT, |frame| on(frame, &id, EVENT));
     let delivered = replacement.last().unwrap();
     assert_eq!(
         event_seq(delivered),
@@ -156,7 +156,7 @@ fn plugin_stream_keeps_opening_space_and_advances_through_replacement_and_remova
     trust.uninstall(&home_scope, "build");
     assert_eq!(observer.recv()["method"], CHANGED);
     let noise = emit(&mut producer, "agent/noise", json!({}));
-    let absent = moving.read_until(STREAM_WAIT, |frame| {
+    let absent = moving.read_until(ANSWER_WAIT, |frame| {
         on(frame, &id, HEARTBEAT) && cursor_seq(frame) >= noise
     });
     assert_eq!(count(&absent, &id, EVENT), 0);
@@ -170,7 +170,7 @@ fn plugin_stream_keeps_opening_space_and_advances_through_replacement_and_remova
     ));
     let receipt = mcp_support::tool_result(&producer.recv());
     assert!(!receipt.is_error);
-    let deadline = Instant::now() + STREAM_WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         assert!(
             Instant::now() < deadline,
@@ -325,22 +325,22 @@ fn cursor_seq(frame: &Value) -> u64 {
 /// Opens the stream `id` and reads until its `active`; every frame read, `active` last.
 fn open(wire: &mut McpWire, id: &Value, params: Value) -> Vec<Value> {
     wire.send_with_id(id.clone(), "events/stream", params);
-    wire.read_until(STREAM_WAIT, |frame| on(frame, id, ACTIVE))
+    wire.read_until(ANSWER_WAIT, |frame| on(frame, id, ACTIVE))
 }
 
 /// Reads one frame at a time onto `frames` until `done` holds of all of them, within one
-/// `STREAM_WAIT` for the whole gather: frames that keep coming, heartbeats say, never extend it.
+/// `ANSWER_WAIT` for the whole gather: frames that keep coming, heartbeats say, never extend it.
 fn gather(
     wire: &mut McpWire,
     mut frames: Vec<Value>,
     done: impl Fn(&[Value]) -> bool,
 ) -> Vec<Value> {
-    let deadline = Instant::now() + STREAM_WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while !done(&frames) {
         let left = deadline.saturating_duration_since(Instant::now());
         assert!(
             !left.is_zero(),
-            "the gather wasn't done within {STREAM_WAIT:?}; read {frames:#?}"
+            "the gather wasn't done within {ANSWER_WAIT:?}; read {frames:#?}"
         );
         frames.extend(wire.read_until(left, |_| true));
     }
@@ -349,7 +349,7 @@ fn gather(
 
 /// Reads until an `event` of the stream `id` whose `data.topic` or name matches arrives.
 fn read_event(wire: &mut McpWire, id: &Value, topic: &str) -> Vec<Value> {
-    wire.read_until(STREAM_WAIT, |frame| {
+    wire.read_until(ANSWER_WAIT, |frame| {
         on(frame, id, EVENT) && frame["params"]["data"]["topic"] == topic
     })
 }
@@ -381,7 +381,7 @@ fn hold_tool_thread(server: &PanelServer, wire: &mut McpWire) -> (impl Drop, u64
         json!({"id": "c1", "renderer": "mermaid", "content": HELD}),
     );
     assert!(
-        wait_until(WAIT, || server.check.in_flight() == 1),
+        wait_until(ANSWER_WAIT, || server.check.in_flight() == 1),
         "the create never reached its wait"
     );
     (hold, id)
@@ -400,7 +400,7 @@ fn counted_config() -> (PanelServerConfig, Arc<AtomicUsize>) {
 /// last of them is then the running request, taken from the queue and waiting on the loop.
 fn wait_handoffs(handoffs: &AtomicUsize, n: usize) {
     assert!(
-        wait_until(WAIT, || handoffs.load(Ordering::SeqCst) == n),
+        wait_until(ANSWER_WAIT, || handoffs.load(Ordering::SeqCst) == n),
         "the tool thread handed over {} event streams, not {n}",
         handoffs.load(Ordering::SeqCst)
     );
@@ -436,7 +436,7 @@ fn hold_lane(rig: &PanelRig, store: &StallingStore) -> (Stall, JoinHandle<()>) {
         );
     });
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the update never reached its read"
     );
     (stall, update)
@@ -534,7 +534,7 @@ fn a_cancel_of_a_queued_stream_opens_nothing() {
     wire.cancel(id.clone());
     let mut frames = wire.sync_streaming();
     drop(hold);
-    frames.extend(wire.read_until(STREAM_WAIT, |frame| frame["id"] == create));
+    frames.extend(wire.read_until(ANSWER_WAIT, |frame| frame["id"] == create));
     frames.extend(wire.barrier());
 
     // The cancel removed the request from the queue: the tool thread never took it.
@@ -652,7 +652,7 @@ fn a_request_reusing_a_queued_streams_id_gets_32600() {
     let id = json!("s-5");
     wire.send_with_id(id.clone(), "events/stream", agent_stream(QUIET));
     wire.send_call_with_id(id.clone(), "list_panels", json!({}));
-    let refused = wire.read_until(STREAM_WAIT, |frame| frame["id"] == id);
+    let refused = wire.read_until(ANSWER_WAIT, |frame| frame["id"] == id);
     assert_eq!(refused.last().unwrap()["error"]["code"], -32600);
 
     drop(hold);
@@ -675,7 +675,7 @@ fn a_request_reusing_the_id_of_a_stream_not_yet_opened_gets_32600() {
     // The stream is the running request, not a waiting one.
     wait_handoffs(&handoffs, 1);
     wire.send_call_with_id(id.clone(), "list_panels", json!({}));
-    let refused = wire.read_until(STREAM_WAIT, |frame| frame["id"] == id);
+    let refused = wire.read_until(ANSWER_WAIT, |frame| frame["id"] == id);
     assert_eq!(refused.last().unwrap()["error"]["code"], -32600);
 
     stall.release();
@@ -697,7 +697,7 @@ fn a_stream_reusing_a_waiting_or_running_requests_id_gets_32600() {
         json!({"id": "c1", "renderer": "mermaid", "content": HELD}),
     );
     assert!(
-        wait_until(WAIT, || server.check.in_flight() == 1),
+        wait_until(ANSWER_WAIT, || server.check.in_flight() == 1),
         "the create never reached its wait"
     );
     wire.send_call_with_id(json!("s-8"), "list_panels", json!({}));
@@ -709,7 +709,7 @@ fn a_stream_reusing_a_waiting_or_running_requests_id_gets_32600() {
     drop(hold);
     let mut frames = Vec::new();
     for id in ["s-7", "s-8"] {
-        let reply = wire.read_until(STREAM_WAIT, |frame| frame["id"] == id);
+        let reply = wire.read_until(ANSWER_WAIT, |frame| frame["id"] == id);
         assert!(reply.last().unwrap().get("result").is_some(), "{reply:?}");
         frames.extend(reply);
     }
@@ -774,7 +774,7 @@ fn a_slow_reader_is_never_disconnected_and_sees_a_truncated_active() {
     });
     rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
     let mut raw = RawMcp::connect(&rig.socket);
@@ -982,7 +982,7 @@ fn a_stream_keeps_the_space_it_opened_in() {
 
     server.control.set_foreground_cwd(&term, Some(&moved.0));
     wait_placed(&server, &term, &moved.0);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let (probe, _) =
             wire.tool_streaming("emit_event", json!({"topic": "agent/probe", "payload": {}}));
@@ -1013,7 +1013,7 @@ fn wait_placed(server: &PanelServer, term: &TermId, space: &str) {
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
         request: RequestId(9),
     }));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         if let DaemonMessage::Terminals(list) = client.recv() {
             if list

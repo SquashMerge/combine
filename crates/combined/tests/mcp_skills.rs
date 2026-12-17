@@ -32,17 +32,11 @@ const MAX_FILES: usize = 512;
 const MAX_SKILL_BYTES: usize = 16 * 1024 * 1024;
 const SKILL_MD_MAX_BYTES: usize = 16_384;
 const SKILL_MD_MAX_LINES: usize = 500;
-const HIDDEN_TOOLS: [&str; 5] = [
-    "list_kinds",
-    "get_kind",
-    "list_groups",
-    "create_group",
-    "push_panel_data",
-];
+const HIDDEN_TOOLS: [&str; 3] = ["list_groups", "create_group", "push_panel_data"];
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 57] = [
+const NOT_TOOLS: [&str; 58] = [
     "approve_panel",
     "as_of",
     "auth_required",
@@ -96,6 +90,7 @@ const NOT_TOOLS: [&str; 57] = [
     "timeout_ms",
     "ttl_ms",
     "undeclared_topic",
+    "unknown_kind",
     "unknown_panel_type",
     "unknown_topic",
     "validated_parser_only",
@@ -808,6 +803,8 @@ fn skills_cover_their_workflows() {
                 "plugin.json",
                 "create_panel",
                 "refresh_panel",
+                "list_kinds",
+                "get_kind",
                 "combine plugin install",
                 "combine trust approve",
                 "capabilities.mcp",

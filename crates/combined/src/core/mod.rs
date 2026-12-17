@@ -96,9 +96,9 @@ pub(crate) use kinds::{
     check_kind_view, parse_plugin_kinds, shipped_kinds, KindViewRefusal, KIND_VIEW_BUDGET,
 };
 pub use kinds::{
-    check_plugin_kinds, parse_kind, resolve_panel_kinds, Kind, KindError, KindIndex, KindNotFound,
-    KindRecord, KindRefusal, KindRegistry, KindSelection, RegisterRefusal, BUILT_IN_KINDS,
-    BUILT_IN_KIND_MAJOR, KIND_FILE_MAX_BYTES,
+    check_plugin_kinds, parse_kind, resolve_panel_kinds, space_kind, Kind, KindError, KindIndex,
+    KindNotFound, KindRecord, KindRefusal, KindRegistry, KindSelection, RegisterRefusal,
+    BUILT_IN_KINDS, BUILT_IN_KIND_MAJOR, KIND_FILE_MAX_BYTES,
 };
 pub use layout::{
     apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,
@@ -147,7 +147,8 @@ pub use params::{
     ResolvedParam, SettingsInput, RESOLVED_PARAMS_MAX_BYTES,
 };
 pub use plugin_listing::{
-    list_plugins, ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
+    list_kinds, list_plugins, ListedAvailability, ListedKind, ListedPlugin, ListedType,
+    SettingsView, SpaceListing,
 };
 pub use plugins::{
     check_plugin, chosen_install, events_descriptor, events_facts, events_param_schema,

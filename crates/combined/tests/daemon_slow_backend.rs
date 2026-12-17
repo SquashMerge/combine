@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use combine_protocol::{
@@ -28,7 +27,7 @@ use combined::ports::{
     TerminalBackend,
 };
 use combined::rpc::{ServeOptions, ServerHandle, ServerStats};
-use combined::testing::{FakeBackend, FakeConfig, FakeControl};
+use combined::testing::{FakeBackend, FakeConfig, FakeControl, ANSWER_WAIT};
 use combined::wiring::ids::IdReservation;
 use combined::wiring::{self, Served};
 use common::{request_options, spawn_spec};
@@ -39,7 +38,6 @@ use futures::executor::block_on;
 use futures::stream::BoxStream;
 
 const HOST: &str = "5b0c1f3e-6a3d-4c52-9d0e-2f7a1b8c4d90";
-const BOUND: Duration = Duration::from_secs(10);
 const STALL: &[u8] = b"<stall>";
 
 /// Holds the calls a test marks until it releases them, and records which calls arrived.
@@ -247,7 +245,7 @@ fn shutdown_within_bound(mut server: ServerHandle) -> Option<Option<combined::rp
     thread::spawn(move || {
         let _ = done.send(server.shutdown());
     });
-    result.recv_timeout(BOUND).ok()
+    result.recv_timeout(ANSWER_WAIT).ok()
 }
 
 /// Everything a test needs once client A's write is stuck in the backend.
@@ -289,7 +287,7 @@ fn start_with_stuck_write(scratch: &ShortTempDir) -> StuckWrite {
     let (mut a, _) = WireClient::open(&socket);
     let attachment = attach(&mut a, &term);
     a.send_bytes(&input_frame(attachment, STALL));
-    let reached = wait_until(BOUND, || gate.entered() == ["write"]);
+    let reached = wait_until(ANSWER_WAIT, || gate.entered() == ["write"]);
     if !reached {
         gate.release();
     }
@@ -342,7 +340,7 @@ fn a_hanging_attachment_write_does_not_stall_other_connections() {
     gate.release();
     let expected = [STALL, b"after"].concat();
     assert!(
-        wait_until(BOUND, || control.typed_input(&term) == expected),
+        wait_until(ANSWER_WAIT, || control.typed_input(&term) == expected),
         "typed input was {:?}",
         control.typed_input(&term)
     );
@@ -382,7 +380,7 @@ fn shutdown_while_stalled(call: &'static str) {
     );
     let _release = ReleaseOnDrop(Arc::clone(&gate));
     assert!(
-        wait_until(BOUND, || gate.entered() == [call]),
+        wait_until(ANSWER_WAIT, || gate.entered() == [call]),
         "the backend {call} was never called"
     );
     let outcome = shutdown_within_bound(server);
@@ -433,7 +431,7 @@ fn start_up_cancelled_while_stalled(call: &'static str) {
     let watcher = {
         let gate = Arc::clone(&gate);
         thread::spawn(move || {
-            let reached = wait_until(BOUND, || gate.entered() == [call]);
+            let reached = wait_until(ANSWER_WAIT, || gate.entered() == [call]);
             let _ = stop_tx.send(());
             reached
         })
@@ -443,7 +441,7 @@ fn start_up_cancelled_while_stalled(call: &'static str) {
             let _ = stop_rx.await;
         });
         tokio::time::timeout(
-            BOUND,
+            ANSWER_WAIT,
             wiring::serve_after_build(parts, &paths.socket, shutdown, Arc::new(ServerStats::new())),
         )
         .await

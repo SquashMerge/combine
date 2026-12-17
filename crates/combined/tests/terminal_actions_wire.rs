@@ -18,13 +18,10 @@ use combine_protocol::{
 use combined::core::LayoutTiming;
 use combined::model::SpawnSpec;
 use combined::ports::{BackendError, TerminalBackend};
-use combined::testing::{FakeBackend, FakeCall, FakeControl, MemoryFileStore};
+use combined::testing::{FakeBackend, FakeCall, FakeControl, MemoryFileStore, ANSWER_WAIT};
 use daemon_support::{
     layout_server, refuse_default_herdr_core, LayoutServer, ShortTempDir, WireClient,
 };
-
-/// Long enough for a reply from a daemon that isn't blocked.
-const PROMPTLY: Duration = Duration::from_secs(3);
 
 const HOUR: LayoutTiming = LayoutTiming {
     debounce_ms: 3_600_000,
@@ -230,7 +227,7 @@ fn wait_gone(client: &mut Client, terminal: &TermId) -> Terminals {
 /// The next reply that isn't a push, which must answer `request`.
 fn reply(client: &mut Client, request: u64) -> DaemonMessage {
     loop {
-        match client.recv_waiting(PROMPTLY) {
+        match client.recv_waiting(ANSWER_WAIT) {
             DaemonMessage::Terminals(_) | DaemonMessage::Layout(_) | DaemonMessage::Panels(_) => {}
             other => {
                 match &other {

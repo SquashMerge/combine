@@ -42,7 +42,7 @@ use combined::ports::{
 };
 use combined::testing::{attach, wait_until, HeldLoaderEngine, ShortTempDir, WireClient};
 use combined::wiring::loader::build_view_check;
-use panel_support::{markdown, named, WAIT};
+use panel_support::{markdown, named, ANSWER_WAIT};
 use plugin_support::{
     as_of_ms, entry, finished_ms, layout_names, log_result, row_result, settings_text, World,
     QUIET, SETTINGS,
@@ -97,7 +97,7 @@ fn kind_on(
         hash: hash.to_owned(),
     }));
     world
-        .next(client, WAIT, |message| match message {
+        .next(client, ANSWER_WAIT, |message| match message {
             DaemonMessage::Kind(reply) if reply.request == RequestId(request) => {
                 Some(Ok(reply.clone()))
             }
@@ -311,7 +311,7 @@ fn kind_hash_errors_are_correlated_but_bad_request_shapes_close() {
     );
 
     let mut raw = UnixStream::connect(&world.rig.socket).unwrap();
-    raw.set_read_timeout(Some(WAIT)).unwrap();
+    raw.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
     combine_protocol::client_handshake(&mut raw.try_clone().unwrap(), &mut raw).unwrap();
     let json = br#"{"type":"get_kind","request":91,"hash":null}"#;
     raw.write_all(&((json.len() + 1) as u32).to_be_bytes())
@@ -511,7 +511,9 @@ fn kind_batches_release_their_slots_and_keep_materialized_replies_behind_a_block
         // writer blocked and let one whole Kind batch transfer into the writer channel.
         let at = stats.flushes();
         paused.send(&(20..36).map(ask).collect::<Vec<_>>());
-        assert!(combined::testing::wait_until(WAIT, || stats.flushes() > at));
+        assert!(combined::testing::wait_until(ANSWER_WAIT, || stats
+            .flushes()
+            > at));
         paused.send(&(40..56).map(ask).collect::<Vec<_>>());
         assert_eq!(world.kind(&hash).unwrap().definition.as_str(), DOTS);
         assert_eq!(
@@ -523,7 +525,9 @@ fn kind_batches_release_their_slots_and_keep_materialized_replies_behind_a_block
         if overflow {
             paused.send(&[ask(56)]);
             assert!(
-                combined::testing::wait_until(WAIT, || stats.connections() < connections),
+                combined::testing::wait_until(daemon_support::BEFORE_WRITE_TIMEOUT, || {
+                    stats.connections() < connections
+                }),
                 "the full writer channel did not let an extra request escape the control backlog"
             );
             continue;
@@ -820,7 +824,7 @@ fn message_until(
     client: &WireClient,
     mut select: impl FnMut(&DaemonMessage) -> bool,
 ) -> DaemonMessage {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let message = client.recv_waiting(deadline.saturating_duration_since(Instant::now()));
         if select(&message) {
@@ -870,7 +874,7 @@ fn scheduled_status(
 ) -> PluginPanelStatus {
     let mut last = None;
     assert!(
-        wait_until(WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             last = rig
                 .panels
                 .plugin_panels(&rig.space)
@@ -1059,7 +1063,11 @@ fn v2_headless_binding_uses_dispatch_time_and_utc() {
         fn run(&self, call: CliCall) -> CliAnswer {
             assert_eq!(call.label, "clock");
             self.entered.send(()).unwrap();
-            self.release.lock().unwrap().recv_timeout(WAIT).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(ANSWER_WAIT)
+                .unwrap();
             CliAnswer::value(
                 "clock",
                 CliValue::Json("null".into()),
@@ -1120,7 +1128,7 @@ fn v2_headless_binding_uses_dispatch_time_and_utc() {
     });
     rig.spawn_terminal();
     approve_before_watch(&rig, &trust, "clock", "clock@1/stamp");
-    running.recv_timeout(WAIT).unwrap();
+    running.recv_timeout(ANSWER_WAIT).unwrap();
     let finished = panel_support::START_WALL_MS + 60_000;
     rig.wall.set(finished);
     release.send(()).unwrap();
@@ -1134,7 +1142,7 @@ fn v2_headless_binding_uses_dispatch_time_and_utc() {
     assert_eq!(good.records, Some(1));
 
     let refresh = rig.panels.refresh(&rig.space, "clock").unwrap();
-    running.recv_timeout(WAIT).unwrap();
+    running.recv_timeout(ANSWER_WAIT).unwrap();
     release.send(()).unwrap();
     let run = scheduled_status(&rig, "clock", |p| {
         p.run
@@ -2060,7 +2068,9 @@ fn v2_terminal_matrix_cannot_publish_over_a_checked_selected_draw() {
         },
     ));
     assert_eq!(page_reply(&world, 281), PageRequestedOutcome::Superseded);
-    assert!(wait_until(WAIT, || world.engine.cancelled(overtaken)));
+    assert!(wait_until(ANSWER_WAIT, || world
+        .engine
+        .cancelled(overtaken)));
     world.finish(
         overtaken,
         &result("overtaken", None::<&str>, json!("+late")),
@@ -2221,7 +2231,7 @@ fn v2_event_interval_and_selected_dispatches_use_the_same_view_gate() {
         last: Some("dot".into()),
     };
     let mut dispatched = None;
-    assert!(wait_until(WAIT, || {
+    assert!(wait_until(ANSWER_WAIT, || {
         dispatched = rig
             .panels
             .refresh_selected(&rig.space, "follow", Some(input.clone()))
@@ -2230,7 +2240,7 @@ fn v2_event_interval_and_selected_dispatches_use_the_same_view_gate() {
     }));
     let generation = dispatched.unwrap().generation;
     assert!(
-        wait_until(WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             let reply = rig
                 .panels
                 .selected_status(
@@ -3042,7 +3052,7 @@ impl ViewCheck for ApprovalCheck {
         if let Some((entered, waiting)) = gate {
             entered.send(()).unwrap();
             waiting
-                .recv_timeout(WAIT)
+                .recv_timeout(ANSWER_WAIT)
                 .map_err(|_| ViewCheckError::Unavailable)?;
         }
         self.real.check(view, expired, stop)
@@ -3138,7 +3148,7 @@ fn v2_approval_rereads_run_off_the_rpc_loop_and_keep_their_write_results() {
         panel: "dots".into(),
         manifest_hash: manifest.manifest_hash.clone(),
     }));
-    entering.recv_timeout(WAIT).unwrap();
+    entering.recv_timeout(ANSWER_WAIT).unwrap();
     let written = combined::model::parse_trust_file(&std::fs::read(&trust_path).unwrap()).unwrap();
     assert!(written.approval(&manifest.manifest_hash).is_some());
     assert_eq!(trust.current().generation, before.generation);
@@ -3218,7 +3228,7 @@ fn v2_approval_rereads_run_off_the_rpc_loop_and_keep_their_write_results() {
     let before = trust.current();
     let (entering, release) = stall_reread();
     save(&mut client, 5, "blue", None);
-    entering.recv_timeout(WAIT).unwrap();
+    entering.recv_timeout(ANSWER_WAIT).unwrap();
     let persisted =
         combined::model::parse_trust_file(&std::fs::read(&trust_path).unwrap()).unwrap();
     assert_eq!(persisted.values().len(), 1);
@@ -3247,7 +3257,7 @@ fn v2_approval_rereads_run_off_the_rpc_loop_and_keep_their_write_results() {
         panel: "alternate".into(),
         manifest_hash: other.manifest_hash.clone(),
     }));
-    entering.recv_timeout(WAIT).unwrap();
+    entering.recv_timeout(ANSWER_WAIT).unwrap();
     assert_eq!(trust.current().generation, before.generation);
     assert_eq!(trust.current().state, TrustState::Loaded);
     unrelated(&mut client, 8, 9);
@@ -3277,7 +3287,7 @@ fn v2_approval_rereads_run_off_the_rpc_loop_and_keep_their_write_results() {
     let before = trust.current();
     let (entering, release) = stall_reread();
     save(&mut client, 10, "red", Some("blue"));
-    entering.recv_timeout(WAIT).unwrap();
+    entering.recv_timeout(ANSWER_WAIT).unwrap();
     assert_eq!(trust.current().generation, before.generation);
     unrelated(&mut client, 10, 11);
     release.send(()).unwrap();
@@ -3393,7 +3403,7 @@ fn a_structurally_invalid_kind_on_daemon_load_keeps_the_dependents_exact_grey_re
     );
     trust.reread();
     let reason = "the kind shapes/dot: /version must be 1";
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let listing = client
             .space_plugins(deadline.saturating_duration_since(Instant::now()))
@@ -3629,7 +3639,7 @@ fn detail_run_status(world: &mut World, args: &Value) -> Value {
 fn completed_detail_run(world: &mut World, args: &Value, generation: u64) -> Value {
     let mut run = Value::Null;
     assert!(
-        wait_until(WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             run = detail_run_status(world, args);
             run["last"]["generation"] == generation
         }),
@@ -4066,7 +4076,7 @@ fn distinct_clients_get_only_their_own_checked_detail_and_offers() {
 
 /// The `panels` pushes (no `request`) `client` gets until a message `until` picks arrives.
 fn pushes_until(client: &WireClient, until: impl Fn(&DaemonMessage) -> bool) -> usize {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     let mut pushes = 0;
     loop {
         let message = client.recv_waiting(deadline.saturating_duration_since(Instant::now()));
@@ -4100,7 +4110,7 @@ fn a_settled_dependent_panel_pushes_panels_only_when_what_it_shows_changes() {
     assert!(world.engine.wait_for_runs(3));
     world.finish(2, &log_result(1));
     let first = selection_offer(&world.space, &mut world.client, 802);
-    let settled = Instant::now() + WAIT;
+    let settled = Instant::now() + ANSWER_WAIT;
     while world.quiet_panels().is_some() {
         assert!(
             Instant::now() < settled,
@@ -4203,7 +4213,7 @@ fn a_refused_watch_keeps_the_existing_watch_offered_its_dependent_results() {
     world.finish(2, &log_result(1));
     // A positive wait: validation, completion and the push all follow the loader's reply, so
     // the quiet window is too short for it on a loaded machine.
-    let offered = world.next(&world.client, WAIT, |message| match message {
+    let offered = world.next(&world.client, ANSWER_WAIT, |message| match message {
         DaemonMessage::Panels(panels)
             if panels.request.is_none()
                 && entry(panels, "detail")
@@ -4231,7 +4241,7 @@ fn a_refused_watch_does_not_release_panels_ahead_of_the_first_layout() {
         request: RequestId(853),
         space: world.space.0.clone(),
     }));
-    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    assert!(daemon_support::wait_until(ANSWER_WAIT, || store.entered()));
     refused_watch(&mut world.client, 854);
     let created = world.mcp.tool(
         "create_panel",
@@ -4300,7 +4310,7 @@ fn a_panels_push_during_a_settings_read_is_replaced_once_the_read_lands() {
 
     let pending = store.stall(&world.space, SETTINGS);
     world.write(SETTINGS, "{ ");
-    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    assert!(daemon_support::wait_until(ANSWER_WAIT, || store.entered()));
     let created = world.mcp.tool(
         "create_panel",
         json!({"id":"side","renderer":"markdown","content":"unrelated change"}),
@@ -4318,7 +4328,7 @@ fn a_panels_push_during_a_settings_read_is_replaced_once_the_read_lands() {
 
     // An execution manifest is answered only once the read has landed.
     let mut request = 862;
-    assert!(daemon_support::wait_until(WAIT, || {
+    assert!(daemon_support::wait_until(ANSWER_WAIT, || {
         request += 1;
         let request = RequestId(request);
         observer.send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
@@ -4356,7 +4366,7 @@ fn successful_layout_watches_activate_observed_transports_in_either_order() {
         space: "/not/a/listed/space".to_owned(),
     }));
     world
-        .next(&earlier, WAIT, |message| match message {
+        .next(&earlier, ANSWER_WAIT, |message| match message {
             DaemonMessage::Error(error) if error.request == Some(RequestId(811)) => {
                 assert_eq!(error.code, ErrorCode::UnknownSpace);
                 Some(())
@@ -4373,7 +4383,7 @@ fn successful_layout_watches_activate_observed_transports_in_either_order() {
         expected: None,
     }));
     world
-        .next(&earlier, WAIT, |message| match message {
+        .next(&earlier, ANSWER_WAIT, |message| match message {
             DaemonMessage::Error(error) if error.request == Some(RequestId(812)) => {
                 assert_eq!(error.message, "the connection isn't watching that space");
                 Some(())
@@ -4506,7 +4516,7 @@ fn last_pr_setter_clears_each_holder_including_an_unwatched_client() {
         },
     ));
     let unwatched = world
-        .next(&world.client, WAIT, |message| match message {
+        .next(&world.client, ANSWER_WAIT, |message| match message {
             DaemonMessage::Error(error) if error.request == Some(RequestId(739)) => {
                 Some(error.clone())
             }
@@ -4542,7 +4552,7 @@ fn last_pr_setter_clears_each_holder_including_an_unwatched_client() {
     }
     for client in [&world.client, &b] {
         let clear = world
-            .next(client, WAIT, |message| match message {
+            .next(client, ANSWER_WAIT, |message| match message {
                 DaemonMessage::SelectionCleared(clear) if clear.key == "selected_pr" => {
                     Some(clear.clone())
                 }
@@ -4584,7 +4594,7 @@ fn last_pr_setter_clears_each_holder_including_an_unwatched_client() {
         tile: None,
     }));
     world
-        .next(&b, WAIT, |message| match message {
+        .next(&b, ANSWER_WAIT, |message| match message {
             DaemonMessage::PanelReopened(reply) if reply.request == RequestId(736) => {
                 Some(reply.clone())
             }
@@ -4633,7 +4643,7 @@ fn a_checked_dependent_reply_waits_through_a_superseded_lock_read() {
     assert!(world.engine.wait_for_runs(3));
     let first = store.stall(&world.space, "plugins.lock.json");
     world.write("plugins.lock.json", r#"{"version":1,"plugins":{}}"#);
-    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    assert!(daemon_support::wait_until(ANSWER_WAIT, || store.entered()));
     world
         .client
         .send(&ClientMessage::SetSelection(SetSelection {
@@ -4645,7 +4655,7 @@ fn a_checked_dependent_reply_waits_through_a_superseded_lock_read() {
             expected: None,
         }));
     let error = world
-        .next(&world.client, WAIT, |message| match message {
+        .next(&world.client, ANSWER_WAIT, |message| match message {
             DaemonMessage::Error(error) if error.request == Some(RequestId(751)) => {
                 Some(error.clone())
             }
@@ -4667,12 +4677,12 @@ fn a_checked_dependent_reply_waits_through_a_superseded_lock_read() {
     // it (#332): it has once it has taken the change.
     let taken = store.changes_taken("plugins.lock.json");
     world.write("plugins.lock.json", "{ \"version\":1,\"plugins\":{} }\n");
-    assert!(daemon_support::wait_until(WAIT, || {
+    assert!(daemon_support::wait_until(ANSWER_WAIT, || {
         store.changes_taken("plugins.lock.json") > taken
     }));
     let winning = store.stall(&world.space, "plugins.lock.json");
     first.release();
-    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    assert!(daemon_support::wait_until(ANSWER_WAIT, || store.entered()));
     let still_pending = selection_snapshot(&world.space, &mut world.client, 753);
     assert!(
         entry(&still_pending, "detail")
@@ -4804,7 +4814,7 @@ fn semantic_selection_refusals_preserve_the_held_value_and_same_value_rank_is_no
     );
     world.panel("conflicting", "choices@1/wrong-fill");
     let clear = world
-        .next(&world.client, WAIT, |message| match message {
+        .next(&world.client, ANSWER_WAIT, |message| match message {
             DaemonMessage::SelectionCleared(clear) if clear.key == "selected_issue" => {
                 Some(clear.clone())
             }
@@ -4887,7 +4897,7 @@ fn layout_loading_is_not_selection_authority_and_the_first_ready_list_accepts_re
     );
     let loading = store.stall_list(&space, "panels");
     world.rig.spawn_terminal_in(&project);
-    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    assert!(daemon_support::wait_until(ANSWER_WAIT, || store.entered()));
     let mut client = world.rig.client();
     let (_, panels) = panel_support::watch_panels(&mut client, &space, 780);
     assert!(panels.error.is_some());
@@ -4900,7 +4910,7 @@ fn layout_loading_is_not_selection_authority_and_the_first_ready_list_accepts_re
         expected: None,
     }));
     let error = world
-        .next(&client, WAIT, |message| match message {
+        .next(&client, ANSWER_WAIT, |message| match message {
             DaemonMessage::Error(error) if error.request == Some(RequestId(781)) => {
                 Some(error.clone())
             }
@@ -4914,7 +4924,7 @@ fn layout_loading_is_not_selection_authority_and_the_first_ready_list_accepts_re
     );
     loading.release();
     world
-        .next(&client, WAIT, |message| match message {
+        .next(&client, ANSWER_WAIT, |message| match message {
             DaemonMessage::Panels(panels)
                 if panels.space == space.0
                     && panels.error.is_none()
@@ -4972,7 +4982,7 @@ fn closing_transports_retire_real_dependent_work_without_emitting_a_clear() {
             departing.shutdown_write();
         }
         assert!(
-            daemon_support::wait_until(WAIT, || world.engine.cancelled(2)),
+            daemon_support::wait_until(ANSWER_WAIT, || world.engine.cancelled(2)),
             "retirement must fence work before a closing writer is drained"
         );
         world.finish(2, &log_result(1));
@@ -5147,7 +5157,7 @@ fn queued_selected_pull_is_fenced_by_a_replacement_watch_even_with_the_same_offe
             write_message(&mut bytes, &message).unwrap();
         }
         world.client.send_bytes(&bytes);
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         let mut reoffered = false;
         loop {
             let message = world
@@ -5395,7 +5405,7 @@ fn an_explicit_targets_old_kind_is_not_a_watchers_retained_draw() {
     assert!(!refresh.is_error, "{refresh:?}");
     assert!(world.engine.wait_for_runs(3));
     world.finish(2, r#"[{"x":9}]"#);
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let status = mcp.tool("panel_status", args.clone());
         if status.body["run"]["last_good"].is_object() {
@@ -5483,7 +5493,7 @@ fn shared_retained_kind_bytes_precede_a_newer_dependent_draw_then_the_active_fil
     // The unchanged hash does not cause a new load, so the draw still owns the second spelling.
     let mut other = world.rig.client();
     selection_snapshot(&world.space, &mut other, 864);
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         if kind_on(&world, &mut other, 865, &hash)
             .unwrap()
@@ -5881,7 +5891,7 @@ fn a_fifth_result_request_in_flight_is_refused() {
     let asked: Vec<RequestId> = (0..5).map(|_| world.send_result_request("p", id)).collect();
     let mut results = Vec::new();
     let mut refused = Vec::new();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while results.len() + refused.len() < 5 && Instant::now() < deadline {
         match world.client.recv_within(Duration::from_millis(100)) {
             Some(DaemonMessage::PanelResult(result)) => results.push(result.request),
@@ -5926,7 +5936,7 @@ impl PausedClient {
     /// Connected, watching the world's space, with the watch's answer read.
     fn watching(world: &World) -> PausedClient {
         let stream = daemon_support::connect_and_never_read(&world.rig.socket);
-        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
         let mut client = PausedClient {
             stream,
             space: world.space.0.clone(),
@@ -5993,7 +6003,7 @@ impl PausedClient {
     fn wait_for_bytes(&mut self) {
         assert!(self.ahead.is_empty());
         self.stream.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         let mut byte = [0u8; 1];
         loop {
             match self.stream.read(&mut byte) {
@@ -6131,7 +6141,7 @@ fn a_result_is_written_after_the_output_queued_with_it() {
     world.send_result_request("p", id);
 
     let mut seen = Vec::new();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while seen.iter().filter(|(kind, _)| *kind == "result").count() < 2 && Instant::now() < deadline
     {
         if let Some((at, message)) = world.client.recv_timed(Duration::from_millis(100)) {
@@ -6638,7 +6648,7 @@ fn a_held_settings_read_shows_and_approves_no_manifest() {
 
     let stall = store.stall(&world.space, SETTINGS);
     world.write(SETTINGS, &settings_text("OTHER"));
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while !store.entered() {
         assert!(Instant::now() < deadline, "the settings read never started");
         std::thread::sleep(Duration::from_millis(5));
@@ -6655,7 +6665,7 @@ fn a_held_settings_read_shows_and_approves_no_manifest() {
     assert!(world.trust.recorded().is_empty());
 
     stall.release();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     let fresh = loop {
         if let Ok(manifest) = world.manifest("a") {
             if manifest.manifest_hash != shown {
@@ -6688,7 +6698,7 @@ fn a_changed_manifest_is_manifest_changed() {
     let shown = world.wait_manifest("a").manifest_hash;
 
     world.write(SETTINGS, &settings_text("OTHER"));
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while world.wait_manifest("a").manifest_hash == shown {
         assert!(Instant::now() < deadline, "the manifest never changed");
         std::thread::sleep(Duration::from_millis(10));
@@ -6865,7 +6875,7 @@ fn an_approved_decimal_setting_survives_trust_json() {
 
     let answer = |client: &mut WireClient, message: ClientMessage, request: RequestId| {
         client.send(&message);
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let found = client.recv_within(left).expect("an answer");
@@ -6880,7 +6890,7 @@ fn an_approved_decimal_setting_survives_trust_json() {
             }
         }
     };
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     let mut request = 100;
     let manifest = loop {
         request += 1;

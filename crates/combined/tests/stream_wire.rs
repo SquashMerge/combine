@@ -37,7 +37,7 @@ use combined::testing::{
 };
 use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
-use panel_support::{watch_panels, PanelRig, PanelServerConfig, WAIT};
+use panel_support::{watch_panels, PanelRig, PanelServerConfig, ANSWER_WAIT};
 use plugin_support::{layout_names, log_result, LOADER, PLUGIN};
 use serde_json::{json, Value};
 
@@ -164,7 +164,7 @@ impl Rig {
         );
         assert!(!made.is_error, "{:?}", made.body);
         self.panel = made.body["panel"].as_str().unwrap().to_owned();
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             while self.client.recv_within(Duration::from_millis(60)).is_some() {}
             let (layout, _) = watch_panels(&mut self.client, &self.space, 2);
@@ -213,7 +213,7 @@ impl Rig {
     fn land(&mut self, on_lines: bool) {
         self.place_and_approve();
         self.finish_with_stream(0, on_lines);
-        self.pick(WAIT, |message| match message {
+        self.pick(ANSWER_WAIT, |message| match message {
             DaemonMessage::Panels(panels)
                 if panels.panels.iter().any(|panel| {
                     panel.id == self.panel
@@ -231,7 +231,7 @@ impl Rig {
     }
 
     fn answer(&self, request: RequestId) -> DaemonMessage {
-        self.pick(WAIT, |message| {
+        self.pick(ANSWER_WAIT, |message| {
             let answers = match message {
                 DaemonMessage::PanelResult(result) => result.request == request,
                 DaemonMessage::Kind(kind) => kind.request == request,
@@ -273,7 +273,7 @@ impl Rig {
         let mut next_seq = 0;
         while next_seq < records as u64 {
             let append = self
-                .next_append(WAIT)
+                .next_append(ANSWER_WAIT)
                 .unwrap_or_else(|| panic!("only {next_seq} of {records} records arrived"));
             assert_eq!(append.from_seq, next_seq, "a gap before {append:?}");
             next_seq += count(&append);
@@ -318,7 +318,7 @@ impl Rig {
     }
 
     fn cancelled(&self, n: usize) -> bool {
-        wait_until(WAIT, || self.runner.cancels() >= n)
+        wait_until(ANSWER_WAIT, || self.runner.cancels() >= n)
     }
 
     /// Unwatches the layout and waits for the stream's process to be cancelled once more, past
@@ -467,7 +467,7 @@ fn production_on_lines_denies_mcp_before_transport() {
         },
     );
 
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     let append = loop {
         let message = client
             .recv_within(deadline.saturating_duration_since(Instant::now()))
@@ -552,7 +552,7 @@ fn a_real_dependent_stream_call_publishes_only_a_snapshot_and_keeps_source_check
     }));
     let mut offered = None;
     let mut last_panels = None;
-    let ready = wait_until(WAIT, || {
+    let ready = wait_until(ANSWER_WAIT, || {
         let (_, panels) = panel_support::rewatch_panels(&mut client, &rig.space, 3);
         offered = panels
             .panels
@@ -615,7 +615,7 @@ fn a_real_dependent_stream_call_publishes_only_a_snapshot_and_keeps_source_check
         let refreshed = explicit.tool("refresh_panel", args.clone());
         assert!(!refreshed.is_error, "{refreshed:?}");
         let mut result_id = None;
-        assert!(wait_until(WAIT, || {
+        assert!(wait_until(ANSWER_WAIT, || {
             let status = explicit.tool("panel_status", args.clone());
             assert_eq!(status.body["run"]["stream"], Value::Null);
             assert_eq!(status.body["run"]["dropped"], 0);
@@ -651,7 +651,7 @@ fn a_real_dependent_stream_call_publishes_only_a_snapshot_and_keeps_source_check
         expected: None,
     }));
     assert!(
-        wait_until(WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             let (_, panels) = panel_support::rewatch_panels(&mut client, &rig.space, 7);
             panels
                 .panels
@@ -750,7 +750,7 @@ fn a_kind_log_ring_extends_its_exact_base_but_does_not_own_the_definition() {
     let hash = base.kind_hash.unwrap();
     assert_eq!(base.descriptor.record_type, "combine/log@1");
     rig.feed("first");
-    let append = rig.next_append(WAIT).expect("an append");
+    let append = rig.next_append(ANSWER_WAIT).expect("an append");
     assert_eq!((append.result_id, append.from_seq), (1, 0));
     let derived = rig.result(1).unwrap();
     assert_eq!(derived.kind_hash.as_deref(), Some(hash.as_ref()));
@@ -787,7 +787,7 @@ fn a_kind_log_ring_extends_its_exact_base_but_does_not_own_the_definition() {
     assert_eq!(kept.definition.as_str(), LOG_KIND);
 
     rig.finish_with_stream(1, false);
-    rig.pick(WAIT, |message| {
+    rig.pick(ANSWER_WAIT, |message| {
         let DaemonMessage::Panels(panels) = message else {
             return None;
         };
@@ -854,7 +854,9 @@ fn a_live_kind_log_ring_cannot_keep_replaced_or_evicted_bases() {
     };
     let assert_live = |rig: &mut Rig, id, text| {
         rig.feed(text);
-        let append = rig.next_append(WAIT).expect("the ring is still live");
+        let append = rig
+            .next_append(ANSWER_WAIT)
+            .expect("the ring is still live");
         assert_eq!((append.result_id, append.from_seq), (id, 0));
         let result = rig.result(id).unwrap();
         assert_eq!(result.appended, 1);
@@ -875,7 +877,7 @@ fn a_live_kind_log_ring_cannot_keep_replaced_or_evicted_bases() {
     assert_eq!(old.definition.as_str(), LOG_KIND);
 
     rig.finish_with_stream(1, false);
-    rig.pick(WAIT, |message| match message {
+    rig.pick(ANSWER_WAIT, |message| match message {
         DaemonMessage::Panels(panels) => panels.panels.iter().find_map(|p| {
             (p.id == rig.panel && p.plugin.as_ref()?.announcement.as_ref()?.result_id == 2)
                 .then_some(())
@@ -909,7 +911,7 @@ fn a_live_kind_log_ring_cannot_keep_replaced_or_evicted_bases() {
             plugin_support::finished_ms(),
         )),
     );
-    rig.pick(WAIT, |message| match message {
+    rig.pick(ANSWER_WAIT, |message| match message {
         DaemonMessage::Panels(panels) => panels.panels.iter().find_map(|p| {
             (p.id == competitor && p.plugin.as_ref()?.announcement.as_ref()?.result_id == 3)
                 .then_some(())
@@ -953,7 +955,7 @@ fn watching_again_refreshes_the_panel_and_its_fresh_load_starts_the_stream() {
         },
     );
     let append = rig
-        .next_append(WAIT)
+        .next_append(ANSWER_WAIT)
         .expect("an append on the fresh result");
     assert_eq!((append.result_id, append.from_seq), (2, 0));
     assert_eq!(texts(&[append]), ["again"]);
@@ -1164,7 +1166,7 @@ fn a_line_arrives_while_every_scheduled_run_is_held() {
     assert!(!refreshed.is_error, "{:?}", refreshed.body);
     assert!(rig.engine.wait_for_runs(2), "the refresh run never arrived");
     rig.feed("hello");
-    let append = rig.next_append(WAIT).expect("an append");
+    let append = rig.next_append(ANSWER_WAIT).expect("an append");
     assert_eq!((append.result_id, append.from_seq), (1, 0));
     assert_eq!(texts(&[append]), ["hello"]);
     let answer = rig.result(1).unwrap();
@@ -1205,7 +1207,7 @@ fn a_failed_lines_run_counts_its_lines_as_dropped() {
     assert!(rig.runner.wait_for_starts(1));
     rig.lane.fail(true);
     rig.feed_lines(3);
-    let append = rig.next_append(WAIT).expect("an append");
+    let append = rig.next_append(ANSWER_WAIT).expect("an append");
     assert_eq!(
         (append.from_seq, count(&append), append.lines_dropped),
         (0, 0, 3)
@@ -1246,7 +1248,7 @@ fn shutdown_kills_every_stream_before_it_returns() {
 
 /// The panel's `run.stream` in `panel_status`, polled until `done` holds.
 fn stream_status(rig: &mut Rig, done: impl Fn(&Value) -> bool) -> Value {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let status = rig
             .mcp

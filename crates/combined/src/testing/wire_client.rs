@@ -17,8 +17,12 @@ use combine_protocol::{
     RequestId, SendPrompt, SpacePlugins, TermId, Welcome,
 };
 
-/// How long a test waits for the daemon to send something before it fails.
-pub const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a test waits for something it expects to arrive: a reply, a push, an event, a file,
+/// a process exit. Only liveness is at stake, so the ceiling is generous: a wait returns as soon
+/// as what it waits for arrives, and on a loaded host (other builds, both heavy-lock slots busy)
+/// a correct daemon can answer seconds late (#374). A test that asserts nothing more arrives
+/// keeps a short quiet window of its own instead.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
 /// A client of the daemon's socket. A thread decodes the daemon's frames as they arrive.
 ///
@@ -157,13 +161,12 @@ impl WireClient {
         self.stream.shutdown(Shutdown::Write).unwrap();
     }
 
-    /// The next message; panics if none arrives within [`RECV_TIMEOUT`] or the daemon closed.
+    /// The next message; panics if none arrives within [`ANSWER_WAIT`] or the daemon closed.
     pub fn recv(&self) -> DaemonMessage {
-        self.recv_waiting(RECV_TIMEOUT)
+        self.recv_waiting(ANSWER_WAIT)
     }
 
-    /// [`WireClient::recv`] with its own bound, for a message that can take longer than
-    /// [`RECV_TIMEOUT`] to come.
+    /// [`WireClient::recv`] with its own bound.
     pub fn recv_waiting(&self, wait: Duration) -> DaemonMessage {
         match self.frames.recv_timeout(wait) {
             Ok((_, message)) => message,
@@ -191,9 +194,14 @@ impl WireClient {
     }
 
     /// Panics unless the daemon closes the connection, with nothing more to read, within
-    /// [`RECV_TIMEOUT`].
+    /// [`ANSWER_WAIT`].
     pub fn expect_closed(&self) {
-        match self.frames.recv_timeout(RECV_TIMEOUT) {
+        self.expect_closed_within(ANSWER_WAIT);
+    }
+
+    /// [`WireClient::expect_closed`] with its own bound.
+    pub fn expect_closed_within(&self, bound: Duration) {
+        match self.frames.recv_timeout(bound) {
             Err(RecvTimeoutError::Disconnected) => {}
             Err(RecvTimeoutError::Timeout) => panic!("the daemon did not close the connection"),
             Ok((_, message)) => panic!("expected the close, got {message:?}"),

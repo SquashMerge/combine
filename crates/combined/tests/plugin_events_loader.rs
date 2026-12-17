@@ -34,14 +34,12 @@ use combined::ports::{
 use combined::rpc::ServeOptions;
 use combined::testing::{
     approve_all, wait_until, FakeConfig, FakeMonotonic, FakeSourceRunner, FakeStreamRunner,
-    FakeWallClock, FixedHostTrust, FixedSettings, NoMcpRunner, WireClient,
+    FakeWallClock, FixedHostTrust, FixedSettings, NoMcpRunner, WireClient, ANSWER_WAIT,
 };
 use combined::wiring::loader::build_lane;
 use mcp_era::Era;
 use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire};
-use panel_support::{
-    settled_read_count, watch_panels, PanelRig, PanelServerConfig, START_WALL_MS, WAIT,
-};
+use panel_support::{settled_read_count, watch_panels, PanelRig, PanelServerConfig, START_WALL_MS};
 use serde_json::{json, Value};
 
 const TOPIC: &str = "plugin/build/ready";
@@ -91,7 +89,7 @@ fn status(
 ) -> PluginPanelStatus {
     let mut last = None;
     assert!(
-        wait_until(WAIT, || {
+        wait_until(ANSWER_WAIT, || {
             last = rig
                 .panels
                 .plugin_panels(&rig.space)
@@ -130,7 +128,7 @@ fn ask(
 ) -> DaemonMessage {
     client.send(&message);
     let request = RequestId(request);
-    while let Some(message) = client.recv_within(WAIT) {
+    while let Some(message) = client.recv_within(ANSWER_WAIT) {
         match &message {
             DaemonMessage::PanelResult(reply) if reply.request == request => return message,
             DaemonMessage::PageRequested(reply) if reply.request == request => return message,
@@ -404,7 +402,10 @@ fn held_mailbox_expiry_and_close_do_not_consume_a_ring_cursor() {
             .unwrap()
             .unwrap();
         create(&rig, &trust, "producer", "build@1/log");
-        assert!(wait_until(WAIT, || probe.queued.load(Ordering::SeqCst) == 1));
+        assert!(wait_until(ANSWER_WAIT, || probe
+            .queued
+            .load(Ordering::SeqCst)
+            == 1));
         *probe.mailbox.lock().unwrap() = mode;
         check_outcome(
             &rig,
@@ -457,7 +458,10 @@ fn the_fifth_live_worker_gets_mailbox_backpressure_without_appending() {
         .unwrap();
     for index in 1..=4 {
         create(&rig, &trust, &format!("queued-{index}"), "build@1/log");
-        assert!(wait_until(WAIT, || probe.queued.load(Ordering::SeqCst) == index));
+        assert!(wait_until(ANSWER_WAIT, || probe
+            .queued
+            .load(Ordering::SeqCst)
+            == index));
     }
     create(&rig, &trust, "overflow", "build@1/log");
     check_outcome(
@@ -803,7 +807,7 @@ fn scheduled_dependent_load_refuses_before_inspecting_emit_arguments() {
         last: Some("selected".into()),
     };
     let mut dispatched = None;
-    assert!(wait_until(WAIT, || {
+    assert!(wait_until(ANSWER_WAIT, || {
         dispatched = rig
             .panels
             .refresh_selected(&rig.space, "details", Some(input.clone()))
@@ -811,7 +815,7 @@ fn scheduled_dependent_load_refuses_before_inspecting_emit_arguments() {
         dispatched.is_some()
     }));
     let generation = dispatched.unwrap().generation;
-    assert!(wait_until(WAIT, || {
+    assert!(wait_until(ANSWER_WAIT, || {
         let selected = rig
             .panels
             .selected_status(
@@ -909,7 +913,7 @@ fn live_on_lines_cannot_emit_with_the_scheduled_loads_approval() {
             cut: false,
         },
     );
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     let appended = loop {
         let message = client
             .recv_within(deadline.saturating_duration_since(Instant::now()))
@@ -933,6 +937,8 @@ struct HeldCall {
 
 struct HoldSource(mpsc::Sender<HeldCall>);
 
+const HOLD_SOURCE_WAIT: Duration = Duration::from_secs(5);
+
 impl CliSources for HoldSource {
     fn run(&self, call: CliCall) -> CliAnswer {
         assert_eq!(call.label, "hold");
@@ -944,7 +950,7 @@ impl CliSources for HoldSource {
                 release,
             })
             .is_err()
-            || wait.recv_timeout(WAIT).is_err()
+            || wait.recv_timeout(HOLD_SOURCE_WAIT).is_err()
         {
             return CliAnswer::denied();
         }
@@ -1021,12 +1027,12 @@ fn paused_catalogue_change(change: Option<Value>, restore_before_scan: bool) {
     let feed = last_id(&rig, "feed");
 
     create(&rig, &trust, "producer", "build@1/log");
-    let release = at_hold.recv_timeout(WAIT).unwrap().release;
+    let release = at_hold.recv_timeout(ANSWER_WAIT).unwrap().release;
     let other = rig.dir.path().join("other");
     fs::create_dir_all(other.join(".git")).unwrap();
     rig.control.set_foreground_cwd(&terminal, other.to_str());
     rig.wait_terminal_in_space(&terminal, &SpaceId(other.to_str().unwrap().into()));
-    assert!(wait_until(WAIT, || rig
+    assert!(wait_until(ANSWER_WAIT, || rig
         .panels
         .inactive_spaces()
         .unwrap()
@@ -1551,7 +1557,7 @@ fn captured_cause_survives_eviction_and_hop_five_is_refused_without_undoing_appe
     let seed = mcp.tool("emit_event", json!({"topic":TOPIC,"payload":{}}));
     assert!(!seed.is_error, "{:?}", seed.body);
     let root = seed.body["cursor"]["seq"].as_u64().unwrap();
-    let release = at_hold.recv_timeout(WAIT).unwrap().release;
+    let release = at_hold.recv_timeout(ANSWER_WAIT).unwrap().release;
     for n in 0..6 {
         rig.panels
             .emit(
@@ -1666,7 +1672,7 @@ fn revoke_before_emit(revoke: Revoke) {
     rig.wait_listed(Path::new(&rig.space.0));
     let reads = settled_read_count(&rig.store, &rig.space, LOCK, 2);
     create(&rig, &trust, "producer", "build@1/log");
-    let first = at_hold.recv_timeout(WAIT).unwrap();
+    let first = at_hold.recv_timeout(ANSWER_WAIT).unwrap();
     assert_eq!(first.args.as_deref(), Some(r#"{"stage":"start"}"#));
 
     let mut pending_settings = None;
@@ -1699,7 +1705,7 @@ fn revoke_before_emit(revoke: Revoke) {
             rig.store
                 .write_outside(&rig.space, file, br#"{"version":1,"settings":{}}"#.to_vec());
             assert!(
-                wait_until(WAIT, || store.entered()),
+                wait_until(ANSWER_WAIT, || store.entered()),
                 "the settings read never started"
             );
         }
@@ -1707,7 +1713,7 @@ fn revoke_before_emit(revoke: Revoke) {
     first.release.send(()).unwrap();
     let mut replacement = None;
     let outcome = loop {
-        let arrived = at_hold.recv_timeout(WAIT).unwrap();
+        let arrived = at_hold.recv_timeout(ANSWER_WAIT).unwrap();
         if arrived.args.as_deref() == Some(r#"{"stage":"start"}"#) {
             assert!(
                 matches!(revoke, Revoke::Supersede) && replacement.is_none(),
@@ -1769,10 +1775,13 @@ fn removing_a_panel_with_an_intent_queued_refuses_that_live_worker() {
         Arc::new(HoldSource(entries)),
     );
     create(&rig, &trust, "producer", "build@1/log");
-    assert!(wait_until(WAIT, || probe.queued.load(Ordering::SeqCst) == 1));
+    assert!(wait_until(ANSWER_WAIT, || probe
+        .queued
+        .load(Ordering::SeqCst)
+        == 1));
     rig.panels.remove(&rig.space, "producer").unwrap();
     *probe.mailbox.lock().unwrap() = LoaderMailbox::Read;
-    let after = at_hold.recv_timeout(WAIT).unwrap();
+    let after = at_hold.recv_timeout(ANSWER_WAIT).unwrap();
     assert_eq!(after.args.as_deref(), Some(r#"{"result":"stale_run"}"#));
     assert!(plugin_events(&rig).is_empty());
     after.release.send(()).unwrap();
@@ -1828,7 +1837,7 @@ fn an_admitted_consumer_sees_its_captured_trigger_after_the_declaration_is_remov
     create(&rig, &trust, "sink", "sink@1/log");
     last_id(&rig, "sink");
     create(&rig, &trust, "blocker", "sink@1/blocker");
-    let blocker = at_hold.recv_timeout(WAIT).unwrap();
+    let blocker = at_hold.recv_timeout(ANSWER_WAIT).unwrap();
     let mut mcp = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
     let emit = mcp.tool("emit_event", json!({"topic":TOPIC,"payload":{"n":42}}));
     assert!(!emit.is_error, "{:?}", emit.body);
@@ -1839,7 +1848,7 @@ fn an_admitted_consumer_sees_its_captured_trigger_after_the_declaration_is_remov
     assert!(!admitted.running);
 
     trust.uninstall(&Scope::Host, "build");
-    assert!(wait_until(WAIT, || {
+    assert!(wait_until(ANSWER_WAIT, || {
         // Until the uninstall lands this probe fails schema validation without appending.
         let refused = mcp.tool("emit_event", json!({"topic":TOPIC,"payload":{}}));
         refused.is_error && refused.code() == "unknown_topic"

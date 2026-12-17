@@ -25,12 +25,24 @@ use combined::ports::{FileStore, TerminalBackend};
 use combined::rpc::{self, ServeOptions, ServerHandle};
 #[allow(unused_imports)]
 pub use combined::testing::{
-    check_in_scratch, wait_until, work_dir, ShortTempDir, WireClient, RECV_TIMEOUT,
+    check_in_scratch, wait_until, work_dir, ShortTempDir, WireClient, ANSWER_WAIT,
 };
 use combined::testing::{FakeBackend, FakeConfig, FakeControl};
 use combined::wiring::config::{self, DaemonEnv};
 use combined::wiring::ids::IdReservation;
 use combined::wiring::{server_parts, server_parts_with};
+
+/// How long a test waits for the daemon to close a client that has stopped reading, when the close
+/// must come from a bound and not from the write timeout. It stays under
+/// `ServeOptions::default().write_timeout` (10 s), which would close the client anyway, so it
+/// isn't raised to [`ANSWER_WAIT`].
+pub const BEFORE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a test waits for the daemon to close a connection that has not finished its
+/// handshake, when the close must come from a refusal or a configured deadline and not from the
+/// default handshake deadline. It stays under `ServeOptions::default().handshake_timeout` (10 s),
+/// which would close the connection anyway, so it isn't raised to [`ANSWER_WAIT`].
+pub const BEFORE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Panics on a path outside the scratch dir and on herdr-core's default socket for the
 /// process's own environment.
@@ -514,7 +526,7 @@ impl DaemonProcess {
 
     /// Waits until the socket accepts, and panics if the daemon exits first.
     pub fn wait_ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!(
@@ -540,7 +552,7 @@ impl DaemonProcess {
 
     /// Waits for the daemon to exit by itself.
     pub fn wait_exit(&mut self) -> ExitStatus {
-        wait_for_exit(&mut self.child, Duration::from_secs(10))
+        wait_for_exit(&mut self.child, ANSWER_WAIT)
     }
 
     /// Kills the daemon and waits for it, as a crash would.
@@ -641,11 +653,11 @@ impl BridgeClient {
         self.send(&ClientMessage::Ack(Ack { cursor }));
     }
 
-    /// The next message from the bridge's stdout; panics if none arrives in [`RECV_TIMEOUT`].
+    /// The next message from the bridge's stdout; panics if none arrives in [`ANSWER_WAIT`].
     pub fn recv(&self) -> DaemonMessage {
-        match self.frames.recv_timeout(RECV_TIMEOUT) {
+        match self.frames.recv_timeout(ANSWER_WAIT) {
             Ok(message) => message,
-            Err(RecvTimeoutError::Timeout) => panic!("no message within {RECV_TIMEOUT:?}"),
+            Err(RecvTimeoutError::Timeout) => panic!("no message within {ANSWER_WAIT:?}"),
             Err(RecvTimeoutError::Disconnected) => panic!("the bridge closed its stdout"),
         }
     }
@@ -662,7 +674,7 @@ impl BridgeClient {
 
     /// Waits for the bridge to exit by itself.
     pub fn wait_exit(&mut self) -> ExitStatus {
-        wait_for_exit(&mut self.child, Duration::from_secs(10))
+        wait_for_exit(&mut self.child, ANSWER_WAIT)
     }
 
     pub fn kill(&mut self) {

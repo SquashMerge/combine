@@ -8,8 +8,6 @@ mod mcp_support;
 mod panel_support;
 mod plugin_support;
 
-use std::time::Duration;
-
 use combine_protocol::{
     ClientMessage, DaemonMessage, EmitEvent, ErrorCode, ErrorMessage, EventEmitted, EventPayload,
     PageRequestedOutcome, PanelState, RequestId, RequestPage, ResultAnnouncement, ResultMark,
@@ -18,13 +16,11 @@ use combine_protocol::{
 use combined::core::{RecordType, RecordTypeRegistry};
 use combined::model::{EventSource, Provenance, Scope};
 use combined::ports::LoaderEngineError;
-use combined::testing::{FixedHostTrust, WireClient};
+use combined::testing::{FixedHostTrust, WireClient, ANSWER_WAIT};
 use panel_support::watch_panels;
 use plugin_support::{World, LOADER};
 use serde_json::{json, Value};
 
-// The shared ANSWER_WAIT lands when this slice is reconciled with #375.
-const ANSWER_WAIT: Duration = Duration::from_secs(60);
 const TOPIC: &str = "plugin/cards/chosen";
 const OTHER_TOPIC: &str = "plugin/filler/chosen";
 const AGENT_TOPIC: &str = "plugin/cards/agent-only";

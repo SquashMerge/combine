@@ -1,8 +1,8 @@
-import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { Column, TableRow } from '../../model/records';
-import type { TableDraw } from '../../model/tableSession';
+import type { TableDraw, TableToolbarSlot, ViewTableMemoryAccess } from '../../model/tableSession';
 import type { RecordsTableFactory } from '../lazy';
 import { resolvePointer } from './binder';
 import type { BoundNode, BoundOn } from './binder';
@@ -16,6 +16,18 @@ import {
 import type { ViewVisibility, VisibilitySite } from './viewVisibility';
 
 type TableNode = Extract<BoundNode, { node: 'table' }>;
+
+/** What the panel drawing a View keeps for its tables across its draws. */
+export interface ViewTables {
+  /** Where the table at this node path keeps its sort, free-text box and view state. */
+  memory(path: string): ViewTableMemoryAccess | undefined;
+  /** The panel's status slot, for the table that draws the panel's records. */
+  status?: TableToolbarSlot;
+}
+
+/** The View's tables, and the node path of the table that draws the panel's records, if any. */
+export const ViewTablesContext = createContext<{ tables: ViewTables; records: string | null } | undefined>(undefined);
+
 type Presentation = Parameters<RecordsTableFactory>[2]['presentation'];
 type SortKey =
   | [rank: 0 | 1, value: number]
@@ -143,13 +155,21 @@ function enclosingDisclosures(host: HTMLElement): HTMLDetailsElement[] {
   return disclosures;
 }
 
-export function ViewTable({ node, records, factory, pageEnd }: {
+export function ViewTable({ node, path = '', records, factory, pageEnd }: {
   node: TableNode;
+  /** The table's node path in the View, which names what the panel keeps for it. */
+  path?: string;
   records: readonly unknown[];
   factory: RecordsTableFactory | null;
   pageEnd?: ReactNode;
 }) {
   const interaction = useContext(ViewInteractionContext);
+  const tables = useContext(ViewTablesContext);
+  // Read once, when the table is drawn: it keeps the memory and slot it was drawn with.
+  const kept = useRef<{ memory?: ViewTableMemoryAccess; status?: TableToolbarSlot }>({});
+  const memory = tables?.tables.memory(path);
+  const status = tables?.records === path ? tables.tables.status : undefined;
+  kept.current = { ...(memory === undefined ? {} : { memory }), ...(status === undefined ? {} : { status }) };
   const visibility = useContext(ViewVisibilityContext);
   const hooked = interaction !== undefined;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -341,8 +361,10 @@ export function ViewTable({ node, records, factory, pageEnd }: {
       if (table === null) {
         displayed = next;
         const { columns, rows, keys, nowMs } = next.draw;
-        table = factory(columns, rows, { keys, nowMs, presentation, onOpen: () => {} });
+        table = factory(columns, rows, { keys, nowMs, presentation, onOpen: () => {}, ...kept.current });
         host.append(table.root);
+        // In the commit that draws it, before the frame is painted: where the last draw was scrolled.
+        table.live.restoreScroll();
         setScroller(table.live.scroller);
         table.live.setView();
       } else if (invalidations !== undefined || displayed?.key !== next.key) {

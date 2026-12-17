@@ -1,16 +1,18 @@
 //! The panel API as the tools call it.
 
+use std::sync::Arc;
+
 use combine_protocol::{DroppedNotice, TermId};
 
 use super::CancelKey;
 use crate::core::{
     ClientRender, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
-    EventType, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginEventTopics,
-    PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus, SelectedStatusRefusal,
-    SelectionContext, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed,
-    TopicList,
+    EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus,
+    SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal, StatusSelector,
+    SubscribeRefusal, Subscribed, TopicList,
 };
-use crate::model::EventCursor;
+use crate::model::{EventCursor, KindRef};
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
 
 /// One space's panel API as the tools call it. Each call blocks until the server loop answers.
@@ -125,6 +127,15 @@ pub trait PanelApi {
     /// What the run scheduler knows of the space's plugin panels, by ID.
     fn plugin_panels(&self) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
         Ok(Vec::new())
+    }
+    /// The kinds the space can fill: the built-in kinds, then the kinds of the plugins it can place.
+    fn list_kinds(&self) -> Result<Vec<ListedKind>, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// `reference` as a panel type naming it would fill it in the space. The outer error is the
+    /// call failing, the inner one why the reference doesn't resolve.
+    fn space_kind(&self, _reference: &KindRef) -> Result<Result<Arc<Kind>, String>, PanelApiError> {
+        Err(PanelApiError::Stopped)
     }
     /// Asks the scheduler to run the plugin panel's loader now, ahead of interval refreshes.
     fn refresh(&self, panel: &str) -> Result<Refreshed, RefreshRefusal> {

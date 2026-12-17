@@ -118,6 +118,11 @@ impl Kind {
         self.selection.as_ref()
     }
 
+    /// The kind file's `paging` member as written.
+    pub fn paging_json(&self) -> Option<&Value> {
+        self.definition.get("paging")
+    }
+
     pub fn paging(&self) -> Option<&Paging> {
         self.paging.as_ref()
     }

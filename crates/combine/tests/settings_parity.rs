@@ -36,6 +36,18 @@ fn file(entry: Value) -> String {
     json!({"version": 1, "cli": [entry]}).to_string()
 }
 
+fn pair(first: Value, second: Value) -> String {
+    json!({"version": 1, "cli": [first, second]}).to_string()
+}
+
+fn with_label(label: &str, extra: Value) -> Value {
+    let mut base = entry(label);
+    for (key, value) in extra.as_object().unwrap() {
+        base[key] = value.clone();
+    }
+    base
+}
+
 fn ok(name: &'static str, text: String, entries: usize) -> Fixture {
     Fixture {
         name,
@@ -171,6 +183,21 @@ fn fixtures() -> Vec<Fixture> {
         refused("a stream entry with output", file(with(json!({"mode": "stream", "output": "text"}))), "entry", "cli[0]: a stream entry takes no output, timeout_ms or ttl_ms"),
         refused("a stream entry with a timeout", file(with(json!({"mode": "stream", "timeout_ms": 5000}))), "entry", "cli[0]: a stream entry takes no output, timeout_ms or ttl_ms"),
         refused("a stream entry with a ttl", file(with(json!({"mode": "stream", "ttl_ms": 0}))), "entry", "cli[0]: a stream entry takes no output, timeout_ms or ttl_ms"),
+        ok("a not_found entry and its check", pair(with(json!({"not_found": {"status": 1, "check": "b"}})), entry("b")), 2),
+        ok("a not_found check earlier in the file", pair(entry("b"), with(json!({"not_found": {"status": 1, "check": "b"}}))), 2),
+        ok("not_found status 255", pair(with(json!({"not_found": {"status": 255, "check": "b"}})), entry("b")), 2),
+        refused("not_found status 0", pair(with(json!({"not_found": {"status": 0, "check": "b"}})), entry("b")), "entry", "cli[0].not_found.status must be from 1 to 255"),
+        refused("not_found status 256", pair(with(json!({"not_found": {"status": 256, "check": "b"}})), entry("b")), "entry", "cli[0].not_found.status must be from 1 to 255"),
+        refused("a stream entry with not_found", pair(with(json!({"mode": "stream", "not_found": {"status": 1, "check": "b"}})), entry("b")), "entry", "cli[0]: a stream entry takes no not_found"),
+        refused("not_found naming itself", file(with(json!({"not_found": {"status": 1, "check": "a"}}))), "entry", "cli[0].not_found.check must name another run entry with no slots and no not_found"),
+        refused("not_found naming no entry", file(with(json!({"not_found": {"status": 1, "check": "b"}}))), "entry", "cli[0].not_found.check must name another run entry with no slots and no not_found"),
+        refused("not_found naming an entry with slots", pair(with(json!({"not_found": {"status": 1, "check": "b"}})), with_label("b", json!({"slots": {"s": {"type": "integer", "min": 0, "max": 1}}, "args": ["{s}"]}))), "entry", "cli[0].not_found.check must name another run entry with no slots and no not_found"),
+        refused("not_found naming a stream entry", pair(with(json!({"not_found": {"status": 1, "check": "b"}})), with_label("b", json!({"mode": "stream"}))), "entry", "cli[0].not_found.check must name another run entry with no slots and no not_found"),
+        refused("two entries naming each other", pair(with(json!({"not_found": {"status": 1, "check": "b"}})), with_label("b", json!({"not_found": {"status": 1, "check": "a"}}))), "entry", "cli[0].not_found.check must name another run entry with no slots and no not_found"),
+        refused("an unknown field in not_found", pair(with(json!({"not_found": {"status": 1, "check": "b", "extra": 1}})), entry("b")), "schema", "settings.json doesn't follow the schema at line 1, column 53: a field is unknown, missing or of the wrong type"),
+        refused("not_found without check", pair(with(json!({"not_found": {"status": 1}})), entry("b")), "schema", "settings.json doesn't follow the schema at line 1, column 45: a field is unknown, missing or of the wrong type"),
+        refused("not_found as an array", pair(with(json!({"not_found": [1, "b"]})), entry("b")), "schema", "settings.json doesn't follow the schema at line 1, column 33: a field is unknown, missing or of the wrong type"),
+        refused("a negative not_found status", pair(with(json!({"not_found": {"status": -1, "check": "b"}})), entry("b")), "schema", "settings.json doesn't follow the schema at line 1, column 57: a field is unknown, missing or of the wrong type"),
         refused("an unknown mode", file(with(json!({"mode": "watch"}))), "schema", "settings.json doesn't follow the schema at line 1, column 35: a field is unknown, missing or of the wrong type"),
         refused("an upper-case approval hash", json!({"version": 1, "approvals": {"a": HASH.to_uppercase()}}).to_string(), "approvals", "an approval in approvals isn't 64 lowercase hex digits"),
         refused("a short approval hash", json!({"version": 1, "approvals": {"a": "abc"}}).to_string(), "approvals", "an approval in approvals isn't 64 lowercase hex digits"),
@@ -314,6 +341,27 @@ fn both_hash_mode_the_same_way() {
         assert_eq!(daemon.entries()[0].definition_hash, hex(pinned));
         assert_eq!(cli.entries()[0].definition_hash, hex(pinned));
     }
+}
+
+#[test]
+fn both_hash_not_found_the_same_way() {
+    let pinned = r#"{"args":[],"env":{},"label":"a","not_found":{"check":"b","status":1},"program":"/bin/date","slots":{}}"#;
+    let hex = |text: &str| {
+        Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let text = pair(
+        with(json!({"not_found": {"status": 1, "check": "b"}})),
+        entry("b"),
+    );
+    let daemon = model::parse_host_settings(&text).unwrap();
+    let cli = settings::parse(&text).unwrap();
+    assert_eq!(daemon.entries()[0].canonical_json(), pinned);
+    assert_eq!(cli.entries()[0].canonical_json(), pinned);
+    assert_eq!(daemon.entries()[0].definition_hash, hex(pinned));
+    assert_eq!(cli.entries()[0].definition_hash, hex(pinned));
 }
 
 fn mcp_stdio(label: &str) -> Value {

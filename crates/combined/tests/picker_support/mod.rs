@@ -18,7 +18,7 @@ use combined::model::{Scope, SpaceId};
 use combined::testing::{FixedHostTrust, HeldLoaderEngine, MemoryFileStore, WireClient};
 use serde_json::{json, Value};
 
-use crate::panel_support::{watch_panels, PanelRig, PanelServerConfig, START_WALL_MS, WAIT};
+use crate::panel_support::{watch_panels, PanelRig, PanelServerConfig, ANSWER_WAIT, START_WALL_MS};
 
 /// How long a test waits to be sure nothing is sent.
 pub const QUIET: Duration = Duration::from_millis(400);
@@ -165,7 +165,7 @@ impl Picker {
 
     /// The first listing, set aside, whose settings have been read.
     pub fn settled_listing(&self) -> SpacePlugins {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let listing = self
@@ -269,7 +269,7 @@ impl Picker {
 
     /// The message answering `request`, other messages skipped.
     pub fn answer(&self, request: RequestId) -> DaemonMessage {
-        self.next(WAIT, |message| {
+        self.next(ANSWER_WAIT, |message| {
             let answers = match message {
                 DaemonMessage::PanelCreated(created) => created.request == request,
                 DaemonMessage::SettingSaved(saved) => saved.request == request,
@@ -325,7 +325,7 @@ impl Picker {
 
     /// The manifest once the scheduler has one.
     pub fn wait_manifest(&mut self, panel: &str) -> ExecutionManifest {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             match self.manifest(panel) {
                 Ok(manifest) => return manifest,
@@ -344,7 +344,7 @@ impl Picker {
         panel: &str,
         until: impl Fn(&ExecutionManifest) -> bool,
     ) -> ExecutionManifest {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let manifest = self.wait_manifest(panel);
             if until(&manifest) {
@@ -401,7 +401,7 @@ impl Picker {
 
     /// Waits until the stored layout's tile `id` holds `panel`.
     pub fn wait_placed(&self, panel: &str, id: &str) {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let tiles = self.stored_tiles();
             let placed = tiles
@@ -421,7 +421,7 @@ impl Picker {
 
     /// The summary of `id` in the next `panels` that holds it and that `until` holds of.
     pub fn entry_until(&self, id: &str, until: impl Fn(&PanelSummary) -> bool) -> PanelSummary {
-        self.next(WAIT, |message| match message {
+        self.next(ANSWER_WAIT, |message| match message {
             DaemonMessage::Panels(panels) => panels
                 .panels
                 .iter()

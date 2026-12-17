@@ -4345,6 +4345,28 @@ impl Server {
                 self.add_stream_status(&space, &mut statuses);
                 PanelAnswer::PluginPanels(reply, Ok(statuses))
             }
+            PanelCall::ListKinds { space, reply } => {
+                self.sync_scheduler_space(&space);
+                let result = self
+                    .scheduler
+                    .kind_listing(&space)
+                    .ok_or(PanelApiError::SpaceLoading);
+                drop(reply.send(result));
+                return;
+            }
+            PanelCall::SpaceKind {
+                space,
+                reference,
+                reply,
+            } => {
+                self.sync_scheduler_space(&space);
+                let result = self
+                    .scheduler
+                    .space_kind(&space, &reference)
+                    .ok_or(PanelApiError::SpaceLoading);
+                drop(reply.send(result));
+                return;
+            }
             PanelCall::Refresh {
                 space,
                 panel,

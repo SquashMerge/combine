@@ -48,7 +48,7 @@ pub use sources::{
     approve_all, FakeMonotonic, FakeSourceRunner, FakeStreamRunner, FixedSettings, NoMcpRunner,
 };
 pub use wall_clock::FakeWallClock;
-pub use wire_client::{attach, read_until_tail, WireClient, RECV_TIMEOUT};
+pub use wire_client::{attach, read_until_tail, WireClient, ANSWER_WAIT};
 
 /// Opens every paint.
 pub const FAKE_PAINT_START: &[u8] = b"\x18\x1b[!p";

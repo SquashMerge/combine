@@ -13,14 +13,13 @@ use std::time::{Duration, Instant};
 use combine_cli::approvals::{run, ApprovalsAction, Confirm, ConfirmError};
 use combined::model::parse_host_settings;
 use combined::rpc::ServeOptions;
-use combined::testing::{approve_all, FakeWallClock};
+use combined::testing::{approve_all, FakeWallClock, ANSWER_WAIT};
 use serde_json::{json, Value};
 use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck};
 
 const LOG: &str = "combine/log@1";
 const OUTPUT: &str = "OUTPUT-155-TEXT";
 const ENV_VALUE: &str = "ENV-VALUE-155-SECRET";
-const WAIT: Duration = Duration::from_secs(20);
 
 /// The scratch config dir of the test, beside the daemon's `daemon.json`.
 struct Config {
@@ -135,7 +134,7 @@ export default async function load(ctx) {{
 
 /// Runs `source` until it succeeds, for a change the watcher has to pick up.
 fn run_until_ok(shim: &mut Shim, source: &str) -> Value {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let body = run_loader(shim, source);
         if body["outcome"] == "ok" {
@@ -147,7 +146,7 @@ fn run_until_ok(shim: &mut Shim, source: &str) -> Value {
 }
 
 fn run_until_not_approved(shim: &mut Shim, source: &str) {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let body = run_loader(shim, source);
         if body["outcome"] == "failed" && body["error"]["code"] == "not_approved" {

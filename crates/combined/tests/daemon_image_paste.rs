@@ -13,7 +13,7 @@ use combine_protocol::{
     AttachRequestOptions, AttachmentId, ClientMessage, DaemonMessage, Display, ErrorCode,
     ImageFormat, RequestId, RequestOwnership, TermId, MAX_IMAGE_CHUNK,
 };
-use combined::testing::{attach, FakeCall, FakeConfig, FakePutAnswer, WireClient};
+use combined::testing::{attach, FakeCall, FakeConfig, FakePutAnswer, WireClient, ANSWER_WAIT};
 use panel_support::{PanelServer, PanelServerConfig};
 
 const NOT_OWNER: &str = "only the terminal's input owner can paste an image; take input first";
@@ -160,7 +160,7 @@ fn paste_lines(server: &PanelServer) -> Vec<String> {
 }
 
 fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + ANSWER_WAIT;
     while !ready() {
         assert!(Instant::now() < deadline, "never: {what}");
         thread::sleep(Duration::from_millis(10));

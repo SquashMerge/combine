@@ -33,8 +33,9 @@ mod framed {
     use combined::rpc::ServeOptions;
     use combined::testing::{
         wait_until, FakeConfig, FixedHostTrust, HeldLoaderEngine, PanelServer, PanelServerConfig,
+        ANSWER_WAIT,
     };
-    use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, STREAM_WAIT};
+    use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire};
     use panel_support::{settled_read_count, PanelRig};
 
     const PLUGIN: &str = "plugin/build/ready";
@@ -73,7 +74,7 @@ mod framed {
 
     fn expect_idle_change(wire: &McpWire) {
         assert_eq!(
-            wire.recv_within(STREAM_WAIT),
+            wire.recv_within(ANSWER_WAIT),
             Some(json!({"jsonrpc": "2.0", "method": CHANGED})),
             "the idle channel must receive one bare catalogue change"
         );
@@ -91,7 +92,7 @@ mod framed {
         let first = store.stall(&rig.space, LOCK);
         rig.spawn_terminal();
         let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Modern);
-        assert!(wait_until(STREAM_WAIT, || store.entered()));
+        assert!(wait_until(ANSWER_WAIT, || store.entered()));
         let cold = wire.call("events/list", json!({}));
         let names = cold["result"]["events"].as_array().unwrap();
         assert!(names.iter().all(|event| event["name"] != PLUGIN));
@@ -117,7 +118,7 @@ mod framed {
         rig.spawn_terminal();
         let mut modern = McpWire::open(&rig, cwd_caller(&rig), Era::Modern);
         let mut legacy = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
-        assert!(wait_until(STREAM_WAIT, || store.entered()));
+        assert!(wait_until(ANSWER_WAIT, || store.entered()));
         first.release();
         let reads = settled_read_count(&rig.store, &rig.space, LOCK, 2);
         let visible = legacy.tool("list_event_topics", json!({}));
@@ -266,7 +267,7 @@ mod framed {
 
         let (entered, release) = rig.panels.hold_mcp_handoff().unwrap();
         moving.send_with_id(json!("s-pinned"), "events/list", json!({}));
-        entered.recv_timeout(STREAM_WAIT).unwrap();
+        entered.recv_timeout(ANSWER_WAIT).unwrap();
         rig.control.set_foreground_cwd(&terminal, away.to_str());
         expect_idle_change(&moving);
         drop(release);
@@ -282,7 +283,7 @@ mod framed {
         let mut first = McpWire::open(&rig, terminal_caller(&rig, &terminal), Era::Modern);
         let (entered, release) = rig.panels.hold_mcp_handoff().unwrap();
         first.send_with_id(json!("s-first-pinned"), "events/list", json!({}));
-        entered.recv_timeout(STREAM_WAIT).unwrap();
+        entered.recv_timeout(ANSWER_WAIT).unwrap();
         rig.control
             .set_foreground_cwd(&terminal, Some(&rig.space.0));
         expect_idle_change(&moving);
@@ -599,7 +600,7 @@ mod framed {
         expected.extend(install_large_catalogue(&trust));
         let late = expected.last().unwrap();
         assert!(
-            wait_until(STREAM_WAIT, || {
+            wait_until(ANSWER_WAIT, || {
                 let result = subscriber.tool("emit_event", json!({"topic":late,"payload":{}}));
                 if result.is_error {
                     assert!(
@@ -625,9 +626,7 @@ mod framed {
                     JsonRpcMessage::new(request_in(era, 1, "tools/call", &params.to_string()))
                         .unwrap();
                 client.send(&ClientMessage::Mcp(Mcp { message }));
-                let DaemonMessage::Mcp(reply) =
-                    client.recv_waiting(std::time::Duration::from_secs(30))
-                else {
+                let DaemonMessage::Mcp(reply) = client.recv_waiting(ANSWER_WAIT) else {
                     panic!("expected the encoded tool result");
                 };
                 let text = reply.message.as_str();
@@ -740,7 +739,7 @@ mod framed {
         if !running {
             wire.send_call_with_id(preceding.clone(), "list_event_topics", json!({}));
             entered
-                .recv_timeout(STREAM_WAIT)
+                .recv_timeout(ANSWER_WAIT)
                 .expect("preceding tool reached its handoff");
         }
         wire.send_raw(&format!(
@@ -749,7 +748,7 @@ mod framed {
         ));
         if running {
             entered
-                .recv_timeout(STREAM_WAIT)
+                .recv_timeout(ANSWER_WAIT)
                 .expect("emit reached its handoff");
         }
         wire.sync(); // The emit was offered while the thread was held.
@@ -848,7 +847,7 @@ mod framed {
             "emit_event",
             json!({"topic":PLUGIN,"payload":{"home":true}}),
         );
-        entered.recv_timeout(STREAM_WAIT).unwrap();
+        entered.recv_timeout(ANSWER_WAIT).unwrap();
 
         let moved = server.dir.path().join("moved");
         std::fs::create_dir_all(moved.join(".git")).unwrap();
@@ -958,7 +957,7 @@ mod framed {
             "unknown_topic"
         );
         assert!(
-            wait_until(STREAM_WAIT, || {
+            wait_until(ANSWER_WAIT, || {
                 let near = call(
                     &mut emitter,
                     "plugin/build/ready.near",
@@ -1038,7 +1037,7 @@ mod framed {
         );
         let mut manifest = None;
         assert!(
-            wait_until(STREAM_WAIT, || {
+            wait_until(ANSWER_WAIT, || {
                 let status = wire.tool("panel_status", json!({"panel":"build"}));
                 manifest = status.body["trust"]["manifest_hash"]
                     .as_str()

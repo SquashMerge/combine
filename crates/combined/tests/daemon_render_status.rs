@@ -12,13 +12,13 @@ use combine_protocol::{
 };
 use combined::core::{ClientRender, PanelUpdate};
 use daemon_support::{wait_until, WireClient};
-use panel_support::{markdown, PanelRig, WAIT};
+use panel_support::{markdown, PanelRig, ANSWER_WAIT};
 
 fn loaded_rig() -> PanelRig {
     let rig = PanelRig::new();
     rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
     rig
@@ -156,7 +156,7 @@ fn an_older_report_never_overwrites_the_current_one() {
         )
         .unwrap();
     let mut client = rig.client();
-    assert!(wait_until(WAIT, || {
+    assert!(wait_until(ANSWER_WAIT, || {
         matches!(rig.get(&id), Ok((view, _)) if view.revision > first && view.state == PanelState::Validated)
     }));
     let (view, _) = rig.get(&id).unwrap();
@@ -201,7 +201,7 @@ fn status_is_dropped_when_the_connection_closes() {
     drop(client);
 
     assert!(
-        wait_until(WAIT, || statuses(&rig, &id).is_empty()),
+        wait_until(ANSWER_WAIT, || statuses(&rig, &id).is_empty()),
         "the report of a closed connection is still kept"
     );
 }
@@ -228,7 +228,7 @@ fn status_is_dropped_after_a_malformed_frame() {
     client.send_bytes(&garbage);
 
     assert!(
-        wait_until(WAIT, || statuses(&rig, &id).is_empty()),
+        wait_until(ANSWER_WAIT, || statuses(&rig, &id).is_empty()),
         "the report of a connection that sent a malformed frame is still kept"
     );
 }

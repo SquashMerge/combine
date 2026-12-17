@@ -14,6 +14,7 @@ use combine_protocol::{
     ClientMessage, DaemonMessage, RequestId, TermId, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 use combined::model::{SpaceId, TermGroup};
+use combined::testing::ANSWER_WAIT;
 use daemon_support::WireClient;
 use panel_support::{PanelServer, PanelServerConfig};
 
@@ -42,7 +43,7 @@ fn wait_placed(server: &PanelServer, term: &TermId, space: &str) {
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
         request: RequestId(9),
     }));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         if let DaemonMessage::Terminals(list) = client.recv() {
             if list
@@ -63,7 +64,7 @@ fn wait_placed(server: &PanelServer, term: &TermId, space: &str) {
 
 /// Waits until the daemon's inactive spaces hold `space` exactly when `inactive` says so.
 fn wait_inactive(server: &PanelServer, space: &SpaceId, inactive: bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         let now = server.panels.inactive_spaces().unwrap();
         if now.contains(space) == inactive {
@@ -109,7 +110,7 @@ fn a_space_a_client_watches_stays_active_with_no_terminals() {
         request: RequestId(1),
         space: home.0.clone(),
     }));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + ANSWER_WAIT;
     while !matches!(client.recv(), DaemonMessage::Layout(_)) {
         assert!(Instant::now() < deadline, "no layout");
     }
