@@ -7743,7 +7743,6 @@ mod tests {
                 let mut witness_writer = HeldWriter::attach(&mut rig, witness);
                 let space = rig.space.0.clone();
                 hold_writer(&mut rig, owner, 4);
-                writer_row(&mut rig, owner, 5, source, 0);
                 for message in [
                     ClientMessage::GetExecutionManifest(GetExecutionManifest {
                         request: RequestId(6),
@@ -7763,6 +7762,7 @@ mod tests {
                 ] {
                     rig.server.handle_event(ConnEvent::Message(owner, message));
                 }
+                writer_row(&mut rig, owner, 5, source, 0);
                 let state = &rig.server.conns[&owner];
                 assert!(state.detail.proposal.is_some());
                 assert!(matches!(
@@ -7802,7 +7802,7 @@ mod tests {
                 assert_writer_error(&batch, 6, ErrorCode::InvalidRequest);
                 assert_writer_error(&batch, 7, ErrorCode::ResultGone);
                 assert_writer_error(&batch, 8, ErrorCode::InvalidRequest);
-                assert_writer_error(&batch, 9, ErrorCode::InvalidRequest);
+                assert_writer_error(&batch, 9, ErrorCode::ManifestChanged);
                 let state = &rig.server.conns[&owner].detail;
                 assert_eq!(state.active.as_ref().unwrap().row.request, RequestId(3));
                 assert!(state.proposal.is_none());
@@ -7834,7 +7834,6 @@ mod tests {
             let witness = rig.connect();
             let mut witness_writer = HeldWriter::attach(&mut rig, witness);
             hold_writer(&mut rig, owner, 4);
-            writer_row(&mut rig, owner, 5, source, 0);
             rig.server.handle_event(ConnEvent::Message(
                 owner,
                 ClientMessage::GetExecutionManifest(GetExecutionManifest {
@@ -7843,6 +7842,11 @@ mod tests {
                     panel: view.panel.clone(),
                 }),
             ));
+            assert!(matches!(
+                rig.server.conns[&owner].panel_out[0],
+                PanelOut::DetailManifest { .. }
+            ));
+            writer_row(&mut rig, owner, 5, source, 0);
             let captured = rig.server.conns[&owner]
                 .detail
                 .proposal
