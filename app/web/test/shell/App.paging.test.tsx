@@ -6,6 +6,7 @@ import type { LayoutSnapshot } from '../../src/model/layout';
 import { PanelRequestError, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { App } from '../../src/shell/App';
+import samplesKind from '../fixtures/m4-samples/kinds/samples.json';
 import { installIntersectionObserver } from '../support/fakeIntersectionObserver';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
@@ -113,6 +114,72 @@ async function mount(withNotes = false) {
 }
 
 const current = (node: Element) => node.getAttribute('aria-current') === 'true';
+
+describe('App paging with a plugin-owned kind', () => {
+  it('appends the next page in the authored View and selects a sample from it', async () => {
+    const { panels, authority } = await mount();
+    const scope = { hostId: HOST_A, space: PATH, panel: 'a' };
+    const firstId = '10' as DecimalU64;
+    const laterId = '11' as DecimalU64;
+    const recordType = 'm4-samples/samples@1';
+    const catalogue = {
+      id: scope.panel, title: 'Sample catalogue', renderer: 'records', revision: '1' as DecimalU64,
+      state: 'validated', error: null, lifetime: 'persistent', createdBy: null,
+      plugin: {
+        reference: 'm4-samples@1/samples', kind: { id: 'm4-samples/samples', hash: HASH }, manifestHash: 'manifest',
+        refresh: { policy: 'manual', intervalSecs: null },
+        announcement: {
+          resultId: firstId, generation: '1' as DecimalU64, targetGeneration: '1' as DecimalU64,
+          descriptorHash: 'descriptor', recordType, bytes: 128, records: 1, errors: 0,
+          recordsCapped: false, asOfMs: 1, finishedMs: 1, mark: 'current', freshPublication: true,
+        },
+      },
+    } satisfies PanelSummary;
+    const descriptor = parseDescriptor({ record_type: recordType })!;
+    const samplePage = (resultId: DecimalU64, record: JsonObject, nextCursor: string | null): PanelResultContent => ({
+      ...page(scope.panel, resultId, [record], nextCursor), descriptor,
+    });
+
+    authority([catalogue]);
+    const firstPull = { ...scope, resultId: firstId };
+    await waitFor(() => expect(panels.resultSends).toMatchObject([firstPull]));
+    await act(async () => panels.resultSends[0]!.resolve(
+      samplePage(firstId, { id: 'sample-a', label: 'Amber sample' }, 'second'),
+    ));
+    await waitFor(() => expect(panels.kindSends).toMatchObject([{ hostId: HOST_A, hash: HASH }]));
+    await act(async () => panels.kindSends[0]!.resolve(samplesKind));
+
+    const view = within(screen.getByTestId('kind-result-view'));
+    const sampleLabels = () => view.getAllByRole('listitem').map((item) => item.textContent);
+    expect(view.getByRole('heading', { name: 'M4-D3 sample cards' })).toBeTruthy();
+    expect(sampleLabels()).toEqual(['Amber sample']);
+    expect(view.queryByText('Cobalt sample')).toBeNull();
+    expect(panels.pageRequests).toHaveLength(0);
+
+    fireEvent.click(view.getByRole('button', { name: 'Load more' }));
+    expect(panels.pageRequests).toMatchObject([{ ...scope, cursor: 'second' }]);
+    await act(async () => panels.pageRequests[0]!.resolve({ outcome: 'published', resultId: laterId }));
+    authority([{
+      ...catalogue,
+      plugin: { ...catalogue.plugin, announcement: { ...catalogue.plugin.announcement, laterPages: [laterId] } },
+    }], false);
+    await waitFor(() => expect(panels.resultSends).toMatchObject([firstPull, { ...scope, resultId: laterId }]));
+    await act(async () => panels.resultSends[1]!.resolve(
+      samplePage(laterId, { id: 'sample-b', label: 'Cobalt sample' }, null),
+    ));
+
+    expect(sampleLabels()).toEqual(['Amber sample', 'Cobalt sample']);
+    expect(view.queryByTestId('view-load-more')).toBeNull();
+    expect(panels.pageRequests).toHaveLength(1);
+    expect(panels.kindSends).toHaveLength(1);
+    expect(panels.selections).toHaveLength(0);
+    fireEvent.click(view.getByText('Cobalt sample'));
+    expect(panels.selections).toMatchObject([{
+      hostId: HOST_A, nativeSession: NATIVE, space: PATH,
+      reason: 'gesture', key: 'selected_sample', valueJson: '"sample-b"',
+    }]);
+  });
+});
 
 describe('App paging and the selection', () => {
   it('keeps a page-2 selection through a refresh, and marks it again when Load more brings it back', async () => {
