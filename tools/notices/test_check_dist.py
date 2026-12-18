@@ -38,6 +38,7 @@ class Fixture:
         (self.ref / "pele-LICENSE").write_bytes(PELE)
         self.art = self.base / "art"
         self.art.mkdir()
+        self.deb_version = b"2.0\n"
 
     def app(self, name="Combine.app", license_bytes=LICENSE, notices=NOTICES, symlink=False):
         app = self.art / name
@@ -100,7 +101,7 @@ class Fixture:
         path = self.art / "combine_1.0.0_arm64.deb"
         out = b"!<arch>\n"
         parts = {
-            "debian-binary": b"2.0\n",
+            "debian-binary": self.deb_version,
             "control.tar.gz": gzip.compress(b""),
             "data": (data_name, data),
         }
@@ -112,7 +113,7 @@ class Fixture:
         path.write_bytes(out)
         return path
 
-    def run(self, *artifacts):
+    def run(self, *artifacts, timeout=60):
         return subprocess.run(
             [sys.executable, "-I", "-B", str(SCRIPT), "--ref", str(self.ref)]
             + [str(a) for a in artifacts],
@@ -120,6 +121,7 @@ class Fixture:
             stderr=subprocess.PIPE,
             universal_newlines=True,
             cwd=str(self.cwd),
+            timeout=timeout,
         )
 
 
@@ -205,7 +207,29 @@ class CheckDistTest(unittest.TestCase):
 
     def test_deb_fails_when_it_is_not_a_debian_package(self):
         self.assert_fails(self.fx.deb(members=("data",)), "not a Debian package")
-        self.assert_fails(self.fx.deb(members=("debian-binary", "data")), "expected one control.tar")
+        self.assert_fails(self.fx.deb(members=("debian-binary", "data")), "not a Debian package")
+        self.assert_fails(
+            self.fx.deb(members=("debian-binary", "data", "control.tar.gz")), "not a Debian package"
+        )
+
+    def test_deb_fails_on_a_wrong_format_marker(self):
+        self.fx.deb_version = b"9.9\n"
+        self.assert_fails(self.fx.deb(), "not a Debian package")
+
+    def test_deb_with_a_negative_member_size_fails_without_hanging(self):
+        deb = self.fx.deb()
+        raw = deb.read_bytes()
+        header = raw[8:68]
+        bad = header[:48] + b"%-10s" % b"-60" + header[58:]
+        deb.write_bytes(raw[:8] + bad + raw[68:])
+        result = self.fx.run(deb, timeout=20)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("corrupt ar member size", result.stderr)
+
+    def test_deb_fails_on_a_member_running_past_the_end(self):
+        deb = self.fx.deb()
+        deb.write_bytes(deb.read_bytes()[:-40])
+        self.assert_fails(deb, "check_dist:")
 
     def test_deb_fails_on_a_later_symlink_at_a_required_path(self):
         link = tarfile.TarInfo("usr/lib/Combine/THIRD-PARTY-NOTICES.txt")
@@ -227,6 +251,22 @@ class CheckDistTest(unittest.TestCase):
         link.type = tarfile.SYMTYPE
         link.linkname = "../nowhere"
         self.assert_fails(self.fx.tarball(extra=(link,)), "appears more than once")
+
+    def test_tarball_fails_on_an_alternate_spelling_of_a_required_path(self):
+        link = tarfile.TarInfo("combined-1.0.0-x/./THIRD-PARTY-NOTICES.txt")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../nowhere"
+        self.assert_fails(self.fx.tarball(extra=(link,)), "appears more than once")
+        twin = tarfile.TarInfo("combined-1.0.0-x//LICENSE")
+        twin.size = len(LICENSE)
+        tar = self.fx.tarball()
+        with tarfile.open(str(tar), "r:gz") as src:
+            members = [(m, src.extractfile(m).read() if m.isreg() else None) for m in src]
+        with tarfile.open(str(tar), "w:gz") as out:
+            for m, data in members:
+                out.addfile(m, io.BytesIO(data) if data is not None else None)
+            out.addfile(twin, io.BytesIO(LICENSE))
+        self.assert_fails(tar, "appears more than once")
 
     def test_tarball_fails_on_a_symlink_at_a_required_path(self):
         link = tarfile.TarInfo("./combined-1.0.0-x/THIRD-PARTY-NOTICES.txt")

@@ -20,6 +20,7 @@ Standard library only, and Python 3.9 compatible.
 import argparse
 import io
 import os
+import posixpath
 import stat
 import sys
 import tarfile
@@ -39,10 +40,9 @@ class Problem(Exception):
     pass
 
 
-def strip_dot(name):
-    while name.startswith("./"):
-        name = name[2:]
-    return name
+def archive_path(name):
+    """The member path as extraction resolves it: `./a//b/./c` and `a/b/c` are the same file."""
+    return posixpath.normpath("/" + name).lstrip("/")
 
 
 def tar_files(mode, wanted, path=None, data=None):
@@ -57,7 +57,7 @@ def tar_files(mode, wanted, path=None, data=None):
             files = {}
             problems = []
             for member in tar:
-                name = strip_dot(member.name)
+                name = archive_path(member.name)
                 if name not in wanted:
                     continue
                 if name in files:
@@ -120,16 +120,20 @@ def ar_members(data):
         raise Problem("not an ar archive")
     members = []
     pos = 8
-    while pos + 60 <= len(data):
+    while pos < len(data):
         header = data[pos : pos + 60]
+        if len(header) != 60 or header[58:60] != b"`\n":
+            raise Problem("corrupt ar header at byte %d" % pos)
+        field = header[48:58].decode("ascii", "replace").strip()
+        if not field.isdigit():
+            raise Problem("corrupt ar member size at byte %d" % pos)
+        size = int(field)
+        start = pos + 60
+        if start + size > len(data):
+            raise Problem("ar member at byte %d runs past the end" % pos)
         name = header[:16].decode("ascii", "replace").strip().rstrip("/")
-        try:
-            size = int(header[48:58].decode("ascii").strip())
-        except ValueError:
-            raise Problem("corrupt ar header")
-        pos += 60
-        members.append((name, data[pos : pos + size]))
-        pos += size + (size % 2)
+        members.append((name, data[start : start + size]))
+        pos = start + size + (size % 2)
     return members
 
 
@@ -140,15 +144,19 @@ def check_deb(path):
     except OSError as err:
         raise Problem("can't read the package: %s" % err)
     names = [name for name, _ in members]
-    # A Debian binary package: debian-binary first, then one control and one data archive.
-    if not names or names[0] != "debian-binary":
-        raise Problem("not a Debian package: debian-binary is not the first member")
-    if len([n for n in names if n.startswith("control.tar")]) != 1:
-        raise Problem("not a Debian package: expected one control.tar member")
-    data = [(name, body) for name, body in members if name.startswith("data.tar")]
-    if len(data) != 1:
-        raise Problem("expected one data.tar member, found %d" % len(data))
-    name, body = data[0]
+    # A Debian binary package: debian-binary ("2.x"), then control.tar*, then data.tar*.
+    if (
+        len(members) != 3
+        or names[0] != "debian-binary"
+        or not members[0][1].startswith(b"2.")
+        or not names[1].startswith("control.tar")
+        or not names[2].startswith("data.tar")
+    ):
+        raise Problem(
+            "not a Debian package: expected debian-binary (2.x), control.tar*, data.tar*; found %s"
+            % (", ".join(names) or "no members")
+        )
+    name, body = members[2]
     wanted = {"%s/%s" % (DEB_RESOURCE_DIR, n) for n in RESOURCE_NAMES}
     try:
         files = tar_files("r:*", wanted, data=body)
