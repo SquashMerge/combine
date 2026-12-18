@@ -23,29 +23,44 @@ LINUX = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 TARGETS = MAC + LINUX
 MIT_TEMPLATE = b"MIT License\n\nCopyright (c) <year> <copyright holders>\n\nSTANDARD MIT TEXT\n"
 BSD_TEMPLATE = b"Copyright (c) <year> <owner>.\n\nSTANDARD BSD TEXT\n"
-NORMAL = {"kind": None, "target": None}
-DEV = {"kind": "dev", "target": None}
-BUILD = {"kind": "build", "target": None}
+MIT_BODY = (
+    b"Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+    b"of this software ... The above copyright notice and this permission notice shall be\n"
+    b"included in all copies.\n"
+)
+APACHE_BODY = b"Apache License\nTERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n"
+DAEMON = ("combined", "combine@0.1.0")
+APP = ("combine-app",)
 
-# A stand-in for cargo: it logs its arguments, insists on an offline, locked metadata call, and
-# prints the fixture's metadata for the target (cargo-metadata/<target>.json beside the manifest).
-# A cargo-fail file makes it fail with that file's text, as cargo does when crates aren't fetched.
+# A stand-in for cargo: it logs its arguments, insists on --frozen, and prints the fixture's
+# `cargo metadata` (cargo-metadata.json) or `cargo tree` output (cargo-tree/<build>-<target>.txt)
+# beside the manifest. A cargo-fail file makes it fail with that file's text, as cargo does when
+# crates aren't fetched.
 FAKE_CARGO = """\
 import sys
 from pathlib import Path
 
 args = sys.argv[1:]
-root = Path(args[args.index("--manifest-path") + 1]).parent
+manifest = args.index("--manifest-path")
+root = Path(args[manifest + 1]).parent
+args = args[:manifest]
 with open(str(root / "cargo-calls.log"), "a") as log:
-    log.write(" ".join(args[: args.index("--manifest-path")]) + "\\n")
-if args[:3] != ["metadata", "--format-version", "1"] or "--locked" not in args or "--offline" not in args:
-    sys.exit("fake cargo: unexpected call %r" % args)
+    log.write(" ".join(args) + "\\n")
+if "--frozen" not in args:
+    sys.exit("fake cargo: not --frozen: %r" % args)
 fail = root / "cargo-fail"
 if fail.exists():
     sys.stderr.write(fail.read_text())
     sys.exit(101)
-target = args[args.index("--filter-platform") + 1]
-sys.stdout.write((root / "cargo-metadata" / (target + ".json")).read_text())
+if args[0] == "metadata":
+    sys.stdout.write((root / "cargo-metadata.json").read_text())
+elif args[0] == "tree":
+    specs = tuple(args[i + 1] for i, a in enumerate(args) if a == "-p")
+    build = {("combined", "combine@0.1.0"): "daemon", ("combine-app",): "app"}[specs]
+    target = args[args.index("--target") + 1]
+    sys.stdout.write((root / "cargo-tree" / ("%s-%s.txt" % (build, target))).read_text())
+else:
+    sys.exit("fake cargo: unexpected call %r" % args)
 """
 
 
@@ -57,136 +72,159 @@ def load_generator():
 
 
 class RustFixture:
-    """Workspace members, crates and edges, written as per-target `cargo metadata` output.
-
-    Each edge is (from, to, kinds, targets): cargo's --filter-platform keeps an edge only on the
-    targets it applies to, so the fixture drops it on the others the same way."""
+    """Workspace members and crates, written as `cargo metadata` output and as the `cargo tree`
+    output of each release build and target. A crate lists the builds and targets whose tree has
+    it; one with none is in the metadata only, as a crate that feature unification, a dev or a
+    build dependency, or another platform brings into the resolve but no release build compiles."""
 
     MEMBERS = ("combined", "combine", "combine-app", "combine-protocol", "xtask")
 
     def __init__(self, root):
         self.root = root
         self.crates = {}
-        self.edges = []
-        self.reverse_packages = set()
-        self.crate("serde", "1.0.0", "MIT OR Apache-2.0", files={
-            "LICENSE-MIT": b"serde mit\n",
-            "LICENSE-APACHE": b"serde apache, no newline",
+        self.members = list(self.MEMBERS)
+        self.decisions = {}
+        self.reverse = False
+        everywhere = {"daemon": TARGETS, "app": TARGETS}
+        self.crate("serde", "1.0.0", "MIT OR Apache-2.0", everywhere, files={
+            "LICENSE-MIT": b"serde mit\n" + MIT_BODY,
+            "LICENSE-APACHE": APACHE_BODY + b"serde apache, no newline",
             "NOTICE": b"serde notice\n",
             "license.json": b"{}\n",
-        }, dirs=("licenses",))
-        self.crate("protodep", "0.1.0", "MIT", files={"LICENSE": b"protodep\n"})
-        self.crate("devonly", "1.0.0", "MIT", files={"LICENSE": b"devonly\n"})
-        self.crate("cc", "1.0.0", "MIT", files={"LICENSE": b"cc\n"})
-        self.crate("shlex", "1.0.0", "MIT", files={"LICENSE": b"shlex\n"})
-        self.crate("both", "1.0.0", "MIT", files={"COPYING": b"both\n"})
-        self.crate("helperdep", "1.0.0", "MIT", files={"LICENSE": b"helperdep\n"})
-        self.crate("combine", "4.6.7", "MIT", files={"LICENSE": b"combine parser\n"})
+            "src/license.rs": b"// code\n",
+            "tests/LICENSE": b"test fixture license\n",
+            "benches/data/COPYING": b"bench data\n",
+        })
+        self.crate("protodep", "0.1.0", "MIT", everywhere, files={"LICENSE": MIT_BODY})
+        self.crate("both", "1.0.0", "MIT", {"daemon": TARGETS}, files={"COPYING": b"both\n" + MIT_BODY})
+        self.crate("derive", "1.0.0", "MIT", everywhere, files={"LICENSE": MIT_BODY}, proc_macro=True)
+        self.crate("combine", "4.6.7", "MIT", {"daemon": TARGETS}, files={"LICENSE": MIT_BODY})
+        self.crate("unified", "1.0.0", "MIT", {}, files={"LICENSE": MIT_BODY})
+        self.crate("devonly", "1.0.0", "MIT", {}, files={"LICENSE": MIT_BODY})
         self.crate(
-            "gtk",
-            "0.1.0",
-            "MIT",
+            "gtk", "0.1.0", "MIT", {"app": LINUX},
             repository="https://example.com/gtk",
             authors=["First Author <first@example.com>", "Second Author", "<only@example.com>"],
         )
-        self.crate("objc2", "0.6.0", "Zlib OR Apache-2.0 OR MIT")
-        self.crate("oldstyle", "0.2.0", "MIT/Apache-2.0", repository="https://example.com/old")
-        self.crate("bsdish", "0.4.0", "BSD-3-Clause", authors=["Bsd Author <bsd@example.com>"])
-        self.crate("mplish", "0.5.0", "MPL-2.0", authors=["Mpl Author"])
-        self.crate("multi", "0.9.0", "MIT", files={"LICENSE": b"multi 0.9\n"})
-        self.crate("multi", "0.10.0", "MIT", files={"LICENSE": b"multi 0.10\n"})
         self.crate(
-            "gitdep",
-            "0.3.0",
-            None,
-            files={"COPYRIGHT": b"gitdep terms\n"},
-            source="git+https://example.com/gitdep?rev=abc#0123abcd",
-            license_file="COPYRIGHT",
+            "gtkcopy", "0.2.0", "MIT", {"app": LINUX},
+            authors=["Gtk Author"],
+            files={"LICENSE": b"Copyright (c) 2020 the gtkcopy developers\n" + MIT_BODY,
+                   "COPYRIGHT": b"The gtkcopy developers hold the copyright.\n"},
         )
-        self.edge("combined", "serde")
-        self.edge("combined", "combine-protocol")
-        self.edge("combine-protocol", "protodep")
-        self.edge("combined", "devonly", [DEV])
-        self.edge("combined", "cc", [BUILD])
-        self.edge("cc", "shlex")
-        self.edge("combined", "both", [NORMAL, BUILD])
-        self.edge("combined", "oldstyle")
-        self.edge("combined", "bsdish")
-        self.edge("combined", "mplish")
-        self.edge("combined", "multi 0.9.0")
-        self.edge("combine", "combine 4.6.7")
-        self.edge("combine", "multi 0.10.0")
-        self.edge("combine-app", "serde")
-        self.edge("combine-app", "combine-protocol")
-        self.edge("combine-app", "gitdep")
-        self.edge("combine-app", "gtk", [{"kind": None, "target": "cfg(target_os = \"linux\")"}], LINUX)
-        self.edge("combine-app", "objc2", [{"kind": None, "target": "cfg(target_os = \"macos\")"}], MAC)
-        self.edge("xtask", "helperdep")
-        self.edge("xtask", "combined")
+        self.crate("objc2", "0.6.0", "Zlib OR Apache-2.0 OR MIT", {"app": MAC})
+        self.crate("oldstyle", "0.2.0", "MIT/Apache-2.0", {"daemon": TARGETS},
+                   repository="https://example.com/old")
+        self.crate("bsdish", "0.4.0", "BSD-3-Clause", {"daemon": TARGETS},
+                   authors=["Bsd Author <bsd@example.com>"])
+        self.crate("mplish", "0.5.0", "MPL-2.0", {"app": TARGETS}, authors=["Mpl Author"])
+        self.crate("multi", "0.9.0", "MIT", {"daemon": TARGETS}, files={"LICENSE": b"0.9\n" + MIT_BODY})
+        self.crate("multi", "0.10.0", "MIT", {"app": TARGETS}, files={"LICENSE": b"0.10\n" + MIT_BODY})
+        self.crate(
+            "gitdep", "0.3.0", None, {"app": TARGETS},
+            files={"legal/TERMS": b"gitdep terms\n"},
+            source="git+https://example.com/gitdep?rev=abc#0123abcd",
+            license_file="legal/TERMS",
+        )
+        self.crate("vendored", "1.0.0", "MIT AND BSD-3-Clause", {"daemon": TARGETS}, files={
+            "LICENSE": MIT_BODY,
+            "third/LICENSE": b"third party\nRedistribution and use in source and binary forms\n"
+                             b"... endorse or promote products ...\n",
+            "vendor/COPYING": b"vendored, not compiled\n",
+        })
+        self.decisions["vendored@1.0.0"] = {
+            "include": {"third/LICENSE": "compiled in"},
+            "ignore": {"vendor/COPYING": "not compiled"},
+            "supplements": {"vendored@1.0.0.extra.LICENSE": ["upstream extra/LICENSE", "left out"]},
+        }
+        (self.root / "tools" / "notices" / "texts").mkdir(parents=True, exist_ok=True)
+        (self.root / "tools" / "notices" / "texts" / "vendored@1.0.0.extra.LICENSE").write_bytes(
+            b"extra upstream text\n"
+        )
 
-    def crate(self, name, version, license_id, files=None, dirs=(), source=CRATES_IO,
-              repository=None, license_file=None, authors=()):
+    def crate(self, name, version, license_id, builds, files=None, source=CRATES_IO,
+              repository=None, license_file=None, authors=(), proc_macro=False):
         crate_dir = self.root / "registry" / ("%s-%s" % (name, version))
         crate_dir.mkdir(parents=True, exist_ok=True)
         (crate_dir / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
         for file_name, data in (files or {}).items():
+            (crate_dir / file_name).parent.mkdir(parents=True, exist_ok=True)
             (crate_dir / file_name).write_bytes(data)
-        for dir_name in dirs:
-            (crate_dir / dir_name).mkdir(exist_ok=True)
-            (crate_dir / dir_name / "LICENSE-INNER").write_bytes(b"inner\n")
         self.crates["%s %s" % (name, version)] = {
-            "name": name,
-            "version": version,
-            "id": "%s %s (%s)" % (name, version, source),
-            "source": source,
-            "license": license_id,
-            "license_file": license_file,
-            "repository": repository,
-            "authors": list(authors),
-            "manifest_path": str(crate_dir / "Cargo.toml"),
+            "package": {
+                "name": name,
+                "version": version,
+                "id": "%s %s (%s)" % (name, version, source),
+                "source": source,
+                "license": license_id,
+                "license_file": license_file,
+                "repository": repository,
+                "authors": list(authors),
+                "manifest_path": str(crate_dir / "Cargo.toml"),
+            },
+            "builds": builds,
+            "proc_macro": proc_macro,
         }
 
-    def edge(self, src, dst, kinds=None, targets=TARGETS):
-        self.edges.append((src, dst, kinds or [NORMAL], targets))
+    def member(self, name):
+        return {
+            "name": name,
+            "version": "0.1.0",
+            "id": "path+file:///ws/%s#0.1.0" % name,
+            "source": None,
+            "license": "BUSL-1.1",
+            "license_file": None,
+            "repository": None,
+            "authors": [],
+            "manifest_path": str(self.root / "ws" / name / "Cargo.toml"),
+        }
 
-    def package(self, key):
-        if key in self.MEMBERS:
-            return {
-                "name": key,
-                "version": "0.1.0",
-                "id": "path+file:///ws/%s#0.1.0" % key,
-                "source": None,
-                "license": "BUSL-1.1",
-                "license_file": None,
-                "repository": None,
-                "manifest_path": str(self.root / "ws" / key / "Cargo.toml"),
-            }
-        if key not in self.crates:
-            key = next(k for k in self.crates if k.split(" ")[0] == key)
-        return self.crates[key]
-
-    def metadata(self, target):
-        packages = [self.package(m) for m in self.MEMBERS] + list(self.crates.values())
-        deps = {p["id"]: [] for p in packages}
-        for src, dst, kinds, targets in self.edges:
-            if target in targets:
-                deps[self.package(src)["id"]].append(
-                    {"name": dst.split(" ")[0], "pkg": self.package(dst)["id"], "dep_kinds": kinds}
-                )
-        if target in self.reverse_packages:
+    def metadata(self):
+        packages = [self.member(m) for m in self.members]
+        packages += [c["package"] for c in self.crates.values()]
+        if self.reverse:
             packages = packages[::-1]
         return {
             "packages": packages,
-            "workspace_members": [self.package(m)["id"] for m in self.MEMBERS],
-            "resolve": {"nodes": [{"id": i, "deps": d} for i, d in deps.items()], "root": None},
+            "workspace_members": [self.member(m)["id"] for m in self.members],
+            "resolve": {"nodes": [{"id": p["id"], "deps": []} for p in packages], "root": None},
             "version": 1,
         }
 
+    def tree(self, build, target):
+        roots = {"daemon": ("combined", "combine"), "app": ("combine-app",)}[build]
+        lines = []
+        for root_name in roots:
+            lines.append("%s v0.1.0 (/ws/%s)" % (root_name, root_name))
+            lines.append("combine-protocol v0.1.0 (/ws/combine-protocol)")
+            for crate in self.crates.values():
+                if target in crate["builds"].get(build, ()):
+                    package = crate["package"]
+                    line = "%s v%s" % (package["name"], package["version"])
+                    source = package["source"]
+                    if source is None:
+                        line += " (/elsewhere/%s)" % package["name"]
+                    elif source.startswith("git+"):
+                        line += " (%s)" % source[len("git+"):]
+                    if crate["proc_macro"]:
+                        line += " (proc-macro)"
+                    lines.append(line)
+                    lines.append(line + " (*)")
+            lines.append("")
+        if self.reverse:
+            lines = lines[::-1]
+        return "\n".join(lines) + "\n"
+
     def write(self):
-        out = self.root / "cargo-metadata"
-        out.mkdir(exist_ok=True)
-        for target in TARGETS:
-            (out / ("%s.json" % target)).write_text(json.dumps(self.metadata(target)), encoding="utf-8")
+        (self.root / "cargo-metadata.json").write_text(json.dumps(self.metadata()), encoding="utf-8")
+        trees = self.root / "cargo-tree"
+        trees.mkdir(exist_ok=True)
+        for build in ("daemon", "app"):
+            for target in TARGETS:
+                (trees / ("%s-%s.txt" % (build, target))).write_text(
+                    self.tree(build, target), encoding="utf-8"
+                )
+        (self.root / "decisions.json").write_text(json.dumps(self.decisions), encoding="utf-8")
 
 
 def lock_entry(version, license_id="MIT", **extra):
@@ -266,6 +304,8 @@ class Scratch:
                 str(self.root),
                 "--cargo",
                 str(self.cargo),
+                "--decisions",
+                str(self.root / "decisions.json"),
                 *args,
             ],
             stdout=subprocess.PIPE,
@@ -402,18 +442,20 @@ class RustCratesTest(ScratchTest):
     def block(self, section, name, version):
         return section.split("\n%s %s\n" % (name, version), 1)[1].split("=" * 80, 1)[0]
 
-    def test_selection(self):
-        # Normal edges from the three roots, through workspace members, union over the targets:
-        # no dev or build-only crate (cc, and shlex behind it), nothing only xtask reaches, no
-        # workspace member, and the crates.io `combine` despite sharing a member's name.
+    def test_selection_is_what_the_release_builds_compile(self):
+        # The union of the release builds' trees over the targets: no crate the metadata alone
+        # has (unified, devonly), no workspace member, and the crates.io `combine` despite
+        # sharing a member's name; a crate in several trees, or marked (*), is listed once.
         self.assertEqual(
             self.crate_contents(self.section()),
             [
                 "  both 1.0.0 (MIT)",
                 "  bsdish 0.4.0 (BSD-3-Clause)",
                 "  combine 4.6.7 (MIT)",
-                "  gitdep 0.3.0 (see COPYRIGHT)",
+                "  derive 1.0.0 (MIT)",
+                "  gitdep 0.3.0 (see legal/TERMS)",
                 "  gtk 0.1.0 (MIT)",
+                "  gtkcopy 0.2.0 (MIT)",
                 "  mplish 0.5.0 (MPL-2.0)",
                 "  multi 0.9.0 (MIT)",
                 "  multi 0.10.0 (MIT)",
@@ -421,11 +463,24 @@ class RustCratesTest(ScratchTest):
                 "  oldstyle 0.2.0 (MIT/Apache-2.0)",
                 "  protodep 0.1.0 (MIT)",
                 "  serde 1.0.0 (MIT OR Apache-2.0)",
+                "  vendored 1.0.0 (MIT AND BSD-3-Clause)",
             ],
         )
         section = self.section()
-        for absent in ("devonly", "\ncc ", "shlex", "helperdep", "xtask", "combine-protocol 0.1.0"):
+        for absent in ("unified", "devonly", "xtask", "combine-protocol 0.1.0", "\ncombined 0.1.0"):
             self.assertNotIn(absent, section)
+
+    def test_cargo_calls_mirror_the_release_builds(self):
+        self.generate()
+        calls = (self.tree.root / "cargo-calls.log").read_text(encoding="utf-8").splitlines()
+        tree = "tree --frozen -e normal --target %s --prefix none --format {p} %s"
+        self.assertEqual(
+            calls,
+            ["metadata --format-version 1 --frozen "
+             + " ".join("--filter-platform %s" % t for t in TARGETS)]
+            + [tree % (t, "-p combined -p combine@0.1.0") for t in TARGETS]
+            + [tree % (t, "-p combine-app") for t in TARGETS],
+        )
 
     def test_platform_union_and_ships_in(self):
         section = self.section()
@@ -438,10 +493,14 @@ class RustCratesTest(ScratchTest):
             self.block(section, "objc2", "0.6.0"),
         )
         self.assertIn(
-            "Ships in: combined, combine-app on every release target\n",
+            "Ships in: combined, combine on every release target; "
+            "combine-app on every release target\n",
             self.block(section, "serde", "1.0.0"),
         )
-        self.assertIn("Ships in: combine on every release target\n", self.block(section, "combine", "4.6.7"))
+        self.assertIn(
+            "Ships in: combined, combine on every release target\n",
+            self.block(section, "combine", "4.6.7"),
+        )
 
     def test_multi_license_files_verbatim_and_sorted(self):
         serde = self.block(self.section(), "serde", "1.0.0")
@@ -449,15 +508,70 @@ class RustCratesTest(ScratchTest):
         order = [serde.index("-- %s --" % n) for n in ("LICENSE-APACHE", "LICENSE-MIT", "NOTICE")]
         self.assertEqual(order, sorted(order))
         self.assertIn("serde apache, no newline\n\n-- LICENSE-MIT --\n\nserde mit\n", serde)
-        self.assertNotIn("license.json", serde)
-        self.assertNotIn("inner", serde)
+        # Code files and the skipped test and bench directories are never looked at.
+        for absent in ("license.json", "license.rs", "test fixture license", "bench data"):
+            self.assertNotIn(absent, serde)
         self.assertIn("-- COPYING --\n\nboth\n", self.block(self.section(), "both", "1.0.0"))
+
+    def test_copyright_files_are_reproduced(self):
+        gtkcopy = self.block(self.section(), "gtkcopy", "0.2.0")
+        self.assertIn("-- COPYRIGHT --\n\nThe gtkcopy developers hold the copyright.\n", gtkcopy)
+        self.assertIn("-- LICENSE --\n\nCopyright (c) 2020 the gtkcopy developers\n", gtkcopy)
+        # Its own upstream text: never the standard text and its generated copyright line.
+        self.assertNotIn("standard text", gtkcopy)
+        self.assertNotIn("the gtkcopy authors", gtkcopy)
 
     def test_declared_license_file_and_git_source(self):
         gitdep = self.block(self.section(), "gitdep", "0.3.0")
-        self.assertIn("License: see COPYRIGHT\n", gitdep)
+        self.assertIn("License: see legal/TERMS\n", gitdep)
         self.assertIn("Source: https://example.com/gitdep?rev=abc#0123abcd\n", gitdep)
-        self.assertIn("-- COPYRIGHT --\n\ngitdep terms\n", gitdep)
+        self.assertIn("-- legal/TERMS --\n\ngitdep terms\n", gitdep)
+
+    def test_nested_files_and_supplements_follow_the_decision(self):
+        vendored = self.block(self.section(), "vendored", "1.0.0")
+        order = [
+            vendored.index("-- LICENSE --"),
+            vendored.index("-- third/LICENSE --\n\nthird party\n"),
+            vendored.index(
+                "-- upstream extra/LICENSE (not in the package; "
+                "tools/notices/texts/vendored@1.0.0.extra.LICENSE) --\n\nextra upstream text\n"
+            ),
+        ]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("vendored, not compiled", vendored)
+
+    def test_an_undecided_nested_license_file_fails(self):
+        nested = self.tree.root / "registry" / "serde-1.0.0" / "src" / "unicode" / "LICENSE-DATA"
+        nested.parent.mkdir(parents=True)
+        nested.write_bytes(b"data\n")
+        self.assert_input_error("crate serde 1.0.0 has src/unicode/LICENSE-DATA below its top")
+
+    def test_a_decision_for_a_missing_file_fails(self):
+        self.tree.rust.decisions["vendored@1.0.0"]["ignore"]["vendor/GONE"] = "gone"
+        self.tree.rust.write()
+        self.assert_input_error("names vendor/GONE, which the crate doesn't have")
+
+    def test_a_decision_for_a_crate_no_build_compiles_fails(self):
+        self.tree.rust.decisions["unified@1.0.0"] = {"ignore": {}}
+        self.tree.rust.write()
+        self.assert_input_error("RUST_DECISIONS lists unified@1.0.0, which no release build compiles")
+
+    def test_a_missing_supplement_fails(self):
+        (self.tree.root / "tools/notices/texts/vendored@1.0.0.extra.LICENSE").unlink()
+        self.assert_input_error("the supplement tools/notices/texts/vendored@1.0.0.extra.LICENSE")
+
+    def test_license_files_that_do_not_cover_the_expression_need_a_decision(self):
+        self.tree.rust.crates["protodep 0.1.0"]["package"]["license"] = "MIT AND Zlib"
+        self.tree.rust.write()
+        self.assert_input_error("crate protodep 0.1.0: its license files show MIT, which doesn't cover")
+        self.tree.rust.decisions["protodep@0.1.0"] = {"covered": "reviewed: the Zlib part is ..."}
+        self.tree.rust.write()
+        self.assertIn("\nprotodep 0.1.0\n", self.section())
+
+    def test_a_covered_decision_that_is_not_needed_fails(self):
+        self.tree.rust.decisions["protodep@0.1.0"] = {"covered": "no longer needed"}
+        self.tree.rust.write()
+        self.assert_input_error("says covered, but the license files evidently cover 'MIT'")
 
     def test_standard_text_when_the_crate_has_no_license_file(self):
         section = self.section()
@@ -505,17 +619,13 @@ class RustCratesTest(ScratchTest):
         objc2 = self.block(self.section(), "objc2", "0.6.0")
         self.assertLess(objc2.index("-- MIT (standard"), objc2.index("-- Zlib (standard"))
 
-    def test_output_is_world_readable(self):
-        self.generate()
-        self.assertEqual(self.tree.output.stat().st_mode & 0o777, 0o644)
-
     def test_no_license_file_and_no_text_fails(self):
-        self.tree.rust.crates["gtk 0.1.0"]["license"] = "BSD-2-Clause"
+        self.tree.rust.crates["gtk 0.1.0"]["package"]["license"] = "BSD-2-Clause"
         self.tree.rust.write()
         self.assert_input_error("crate gtk 0.1.0 publishes no license file")
 
     def test_an_and_needs_every_text(self):
-        self.tree.rust.crates["gtk 0.1.0"]["license"] = "MIT AND Zlib"
+        self.tree.rust.crates["gtk 0.1.0"]["package"]["license"] = "MIT AND Zlib"
         self.tree.rust.write()
         self.assert_input_error("covers 'MIT AND Zlib'")
         (self.tree.root / "tools/notices/texts/Zlib.txt").write_bytes(b"STANDARD ZLIB TEXT\n")
@@ -524,36 +634,34 @@ class RustCratesTest(ScratchTest):
         self.assertIn("STANDARD ZLIB TEXT", gtk)
 
     def test_unreadable_license_expression_fails(self):
-        self.tree.rust.crates["gtk 0.1.0"]["license"] = "MIT OR (Zlib"
+        self.tree.rust.crates["gtk 0.1.0"]["package"]["license"] = "MIT OR (Zlib"
         self.tree.rust.write()
         self.assert_input_error("crate gtk 0.1.0 publishes no license file, and its license")
 
     def test_no_license_declared_fails(self):
-        self.tree.rust.crates["serde 1.0.0"]["license"] = None
+        self.tree.rust.crates["serde 1.0.0"]["package"]["license"] = None
         self.tree.rust.write()
         self.assert_input_error("crate serde 1.0.0 declares neither license nor license-file")
 
     def test_path_dependency_outside_the_workspace_fails(self):
-        self.tree.rust.crates["protodep 0.1.0"]["source"] = None
+        self.tree.rust.crates["protodep 0.1.0"]["package"]["source"] = None
+        self.tree.rust.crates["protodep 0.1.0"]["package"]["id"] = "path+file:///elsewhere#0.1.0"
         self.tree.rust.write()
         self.assert_input_error("protodep 0.1.0 is a path dependency outside the workspace")
 
-    def test_missing_root_fails(self):
-        self.tree.rust.edges = [e for e in self.tree.rust.edges if "combine-app" not in e[:2]]
-        self.tree.rust.MEMBERS = ("combined", "combine", "combine-protocol", "xtask")
+    def test_a_tree_crate_the_metadata_lacks_fails(self):
+        del self.tree.rust.crates["unified 1.0.0"]
+        self.tree.rust.crates["devonly 1.0.0"]["builds"] = {"daemon": MAC}
         self.tree.rust.write()
-        self.assert_input_error("expected one workspace package named combine-app")
+        metadata = json.loads((self.tree.root / "cargo-metadata.json").read_text(encoding="utf-8"))
+        metadata["packages"] = [p for p in metadata["packages"] if p["name"] != "devonly"]
+        (self.tree.root / "cargo-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+        self.assert_input_error("cargo tree lists devonly 1.0.0, which cargo metadata has 0 of")
 
-    def test_cargo_runs_offline_and_locked_once_per_target(self):
-        self.generate()
-        calls = (self.tree.root / "cargo-calls.log").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(
-            calls,
-            [
-                "metadata --format-version 1 --locked --offline --filter-platform %s" % t
-                for t in TARGETS
-            ],
-        )
+    def test_missing_workspace_combine_fails(self):
+        self.tree.rust.members.remove("combine")
+        self.tree.rust.write()
+        self.assert_input_error("expected one workspace package named combine")
 
     def test_crates_not_fetched(self):
         (self.tree.root / "cargo-fail").write_text(
@@ -564,17 +672,21 @@ class RustCratesTest(ScratchTest):
         self.assertIn("failed to download `serde v1.0.0`", result.stderr)
         self.assertFalse(self.tree.output.exists())
 
-    def test_package_order_does_not_change_the_output(self):
+    def test_input_order_does_not_change_the_output(self):
         first = self.generate()
-        self.tree.rust.reverse_packages = set(TARGETS)
+        self.tree.rust.reverse = True
         self.tree.rust.write()
         self.assertEqual(self.generate(), first)
 
+    def test_output_is_world_readable(self):
+        self.generate()
+        self.assertEqual(self.tree.output.stat().st_mode & 0o777, 0o644)
+
     def test_check_fails_after_a_cargo_lock_change(self):
-        # A Cargo.lock bump changes what cargo metadata reports: serde 1.0.0 becomes 1.0.1.
+        # A Cargo.lock bump changes what cargo reports: serde 1.0.0 becomes 1.0.1.
         before = self.generate()
-        del self.tree.rust.crates["serde 1.0.0"]
-        self.tree.rust.crate("serde", "1.0.1", "MIT OR Apache-2.0", files={"LICENSE-MIT": b"serde mit\n"})
+        builds = self.tree.rust.crates.pop("serde 1.0.0")["builds"]
+        self.tree.rust.crate("serde", "1.0.1", "MIT OR Apache-2.0", builds, files={"LICENSE-MIT": MIT_BODY})
         self.tree.rust.write()
         result = self.tree.run("--check")
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -616,24 +728,69 @@ class LicenseExpressionTest(unittest.TestCase):
         tree = self.gen.parse_license("Apache-2.0 WITH LLVM-exception")
         self.assertFalse(self.gen.satisfied(tree, {"Apache-2.0"}))
 
+    def test_recognised_licenses(self):
+        recognise = self.gen.recognised_licenses
+        isc = (
+            b"// Copyright 2015 Someone.\n//\n// Permission to use, copy, modify, and/or distribute"
+            b" this software for any\n// purpose with or without fee is hereby granted, provided"
+            b" that the above\n// copyright notice and this permission notice appear in all copies.\n"
+        )
+        self.assertEqual(recognise(isc), {"ISC"})
+        self.assertEqual(recognise(MIT_BODY), {"MIT"})
+        self.assertEqual(recognise(APACHE_BODY + MIT_BODY), {"Apache-2.0", "MIT"})
+        # Naming a license is not carrying its text.
+        self.assertEqual(recognise(b"Licensed under Apache-2.0 or MIT, at your option.\n"), set())
+        self.assertEqual((self.gen.TEXTS, (REPO / self.gen.TEXTS).is_dir()), ("tools/notices/texts", True))
+        for name in ("MIT.txt", "BSD-3-Clause.txt", "MPL-2.0.txt"):
+            spdx = name[: -len(".txt")]
+            self.assertIn(spdx, recognise((REPO / self.gen.TEXTS / name).read_bytes()), name)
+
 
 class ReleaseTargetsTest(unittest.TestCase):
+    def setUp(self):
+        self.gen = load_generator()
+        self.build = (REPO / "tools" / "release" / "build").read_text(encoding="utf-8")
+
     def test_the_generator_covers_the_release_targets(self):
-        build = (REPO / "tools" / "release" / "build").read_text(encoding="utf-8")
         listed = set()
-        for line in build.splitlines():
+        for line in self.build.splitlines():
             match = re.search(r"\btargets=\"?([a-z0-9_ -]+?)\"?\s*;;", line)
             if match:
                 listed.update(match.group(1).split())
         self.assertEqual(listed, set(TARGETS))
-        self.assertEqual(load_generator().RUST_TARGETS, TARGETS)
+        self.assertEqual(self.gen.RUST_TARGETS, TARGETS)
 
-    def test_the_committed_standard_texts(self):
+    def test_the_generator_mirrors_the_release_builds(self):
+        self.assertIn('cargo build --release --locked --target "$target" --bin combined --bin combine', self.build)
+        self.assertIn('tauri build --target "$target"', self.build)
+        self.assertEqual(
+            self.gen.RUST_BUILDS,
+            (("combined, combine", ("combined", "combine@{version}")), ("combine-app", ("combine-app",))),
+        )
+
+    def test_the_reviewed_decisions_are_complete(self):
+        for key, decision in self.gen.RUST_DECISIONS.items():
+            self.assertTrue(set(decision) <= {"include", "ignore", "supplements", "covered"}, key)
+            for kind in ("include", "ignore"):
+                for path, reason in decision.get(kind, {}).items():
+                    self.assertTrue(reason.strip(), (key, path))
+            for name, (upstream, reason) in decision.get("supplements", {}).items():
+                self.assertTrue(upstream.strip() and reason.strip(), (key, name))
+                self.assertTrue((REPO / self.gen.TEXTS / name).is_file(), name)
+
+    def test_the_committed_texts(self):
         texts = REPO / "tools" / "notices" / "texts"
         self.assertEqual(
-            sorted(p.name for p in texts.iterdir()), ["BSD-3-Clause.txt", "MIT.txt", "MPL-2.0.txt"]
+            sorted(p.name for p in texts.iterdir()),
+            [
+                "BSD-3-Clause.txt",
+                "MIT.txt",
+                "MPL-2.0.txt",
+                "aws-lc-sys@0.47.0.jitterentropy.LICENSE",
+                "aws-lc-sys@0.47.0.s2n-bignum.LICENSE",
+            ],
         )
-        for path in texts.iterdir():
+        for path in texts.glob("*.txt"):
             data = path.read_bytes()
             self.assertTrue(data.endswith(b"\n") and not data.endswith(b"\n\n"), path.name)
             self.assertNotIn(b" \n", data, path.name)

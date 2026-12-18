@@ -6,9 +6,9 @@ Run it after `npm ci --prefix app/web --ignore-scripts` and `cargo fetch --locke
 texts are read from the installed packages and the fetched crate sources, byte for byte. With
 --check it writes nothing and fails when the committed file differs from what would be generated.
 
-The Rust part comes from `cargo metadata --locked --offline --filter-platform <target>`, run once
-per release target: it never touches the network or Cargo.lock. --cargo names the cargo to run
-(the tests use a stand-in).
+The Rust part comes from `cargo tree --frozen -e normal --target <target>` for each release build
+and target, with `cargo metadata --frozen` for the packages' details: it never touches the network
+or Cargo.lock. --cargo names the cargo to run (the tests use a stand-in).
 
 Exit status: 0 written or current, 1 --check found drift (or the file is missing), 2 an input
 problem (a runtime package or crate the generator can't place, a license file it can't find, a
@@ -78,25 +78,97 @@ RUST_TARGETS = (
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
 )
-# The workspace packages that ship binaries: the daemon and its CLI (the tarball) and the app.
-RUST_ROOTS = ("combined", "combine", "combine-app")
-# Standard license texts for crates that publish no license file: <SPDX id>.txt.
+# The release builds, as tools/release/build runs them: the daemon and its CLI in one cargo build
+# (`--bin combined --bin combine`), and the app (tauri build). "{version}" is the workspace
+# version; `combine@` keeps the package apart from any dependency of the same name.
+RUST_BUILDS = (
+    ("combined, combine", ("combined", "combine@{version}")),
+    ("combine-app", ("combine-app",)),
+)
+# Standard license texts for crates that publish no license file: <SPDX id>.txt. Supplements for
+# a crate's package live beside them.
 TEXTS = "tools/notices/texts"
 CRATES_IO = ("registry+https://github.com/rust-lang/crates.io-index", "sparse+https://index.crates.io/")
+# The Rust side also reproduces COPYRIGHT files: the gtk-rs crates keep their copyright statement
+# only there.
+RUST_LICENSE_FILE = re.compile(
+    r"^(licen[cs]e|copying|copyright|notice)([._-][A-Za-z0-9._-]*)?$", re.IGNORECASE
+)
+RUST_CODE_SUFFIXES = CODE_SUFFIXES + (".rs", ".c", ".h")
+# Directories whose code never reaches a binary; license-like files under them are not looked at.
+RUST_SKIP_DIRS = frozenset(("tests", "test", "benches", "examples", "target", ".git", "fuzz"))
+
+# Reviewed decisions for crates the rule above can't settle alone, keyed by name@version so a
+# version bump reopens them. Each nested license-like file (below the crate's top directory) must
+# be in "include" or "ignore", with the reason. "supplements" adds texts the package leaves out,
+# committed under TEXTS: file name -> (where upstream keeps it, why). "covered" says why license
+# files whose text the generator can't recognise still cover the crate's license expression.
+RUST_DECISIONS = {
+    "aws-lc-sys@0.47.0": {
+        "include": {
+            "aws-lc/third_party/fiat/LICENSE": "Fiat Cryptography, compiled into libcrypto",
+        },
+        "ignore": {
+            "aws-lc/LICENSE": "the same text as the crate's top-level LICENSE, which is "
+            "reproduced (it differs only by a trailing space)",
+        },
+        "supplements": {
+            "aws-lc-sys@0.47.0.jitterentropy.LICENSE": (
+                "aws-lc v5.12.0 third_party/jitterentropy/jitterentropy-library/LICENSE",
+                "the Jitter Entropy RNG is compiled into libcrypto, and the package carries its "
+                "sources but not its license, which the top-level LICENSE points to",
+            ),
+            "aws-lc-sys@0.47.0.s2n-bignum.LICENSE": (
+                "aws-lc v5.12.0 third_party/s2n-bignum/s2n-bignum-imported/LICENSE",
+                "s2n-bignum is compiled into libcrypto, and the package carries its sources but "
+                "not its license, which the top-level LICENSE points to",
+            ),
+        },
+    },
+    "libdbus-sys@0.2.7": {
+        "ignore": {
+            "vendor/dbus/COPYING": "the vendored libdbus sources build only with the `vendored` "
+            "feature, which no release build enables; the app links the system libdbus",
+            "vendor/dbus/cmake/modules/COPYING-CMAKE-SCRIPTS": "CMake build scripts of the "
+            "vendored libdbus, which no release build compiles",
+        },
+    },
+    "regex-syntax@0.8.12": {
+        "include": {
+            "src/unicode_tables/LICENSE-UNICODE": "the Unicode data tables compiled into the crate",
+        },
+    },
+    "rquickjs-sys@0.15.0": {
+        "include": {"quickjs/LICENSE": "QuickJS, the C engine the crate compiles"},
+        "ignore": {
+            "vendor/wasi-libc/NOTICE.md": "wasi-libc is linked only for wasm targets, not the "
+            "release targets",
+        },
+    },
+    "tracing-core@0.1.36": {
+        "ignore": {
+            "src/spin/LICENSE": "the vendored spin module compiles only without the `std` "
+            "feature, and every release build enables `std`",
+        },
+    },
+}
 
 RUST_HEADER = """\
 Rust crates
 ===========
 
-The crates below are compiled into combined, combine and the desktop app
-(combine-app), built --release --locked for the release targets
-aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu and
-aarch64-unknown-linux-gnu. They are the normal dependencies of those three
-packages, not dev- or build-only ones, as Cargo.lock resolves them; the
-workspace's own crates are part of Combine. Each crate's license files are
-reproduced as it publishes them. A crate that publishes none gets the standard
-text of its declared license from tools/notices/texts/, its copyright line
-naming the crate's authors as its Cargo.toml lists them.
+The crates below are compiled into the release binaries for the release
+targets aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu
+and aarch64-unknown-linux-gnu: combined and combine, built together for the
+daemon tarball, and the desktop app (combine-app). For each build and target
+they are what `cargo tree -e normal` lists with the features that build
+resolves, so no dev- or build-only dependency; the workspace's own crates are
+part of Combine. Each crate's license files are reproduced as it publishes
+them, nested ones included where the build compiles the code they cover. A
+license text the build compiles in but the package leaves out is added from
+the upstream repository. A crate that publishes no license file gets the
+standard text of its declared license from tools/notices/texts/, its
+copyright line naming the crate's authors as its Cargo.toml lists them.
 
 Contents
 
@@ -224,20 +296,9 @@ def render(root, cargo="cargo"):
     return head + b"\n".join(blocks) + b"\n" + render_rust(root, cargo)
 
 
-def cargo_metadata(root, cargo, target):
-    """`cargo metadata` for one target, offline and locked."""
-    command = [
-        cargo,
-        "metadata",
-        "--format-version",
-        "1",
-        "--locked",
-        "--offline",
-        "--filter-platform",
-        target,
-        "--manifest-path",
-        str(root / "Cargo.toml"),
-    ]
+def run_cargo(root, cargo, args):
+    """One offline, locked cargo command in the workspace; its standard output."""
+    command = [cargo] + list(args) + ["--manifest-path", str(root / "Cargo.toml")]
     try:
         proc = subprocess.run(
             command,
@@ -250,63 +311,73 @@ def cargo_metadata(root, cargo, target):
         raise InputError("can't run %s: %s" % (cargo, err))
     if proc.returncode != 0:
         raise InputError(
-            "cargo metadata for %s failed (crates not fetched, or Cargo.lock out of date):\n%s\n%s"
-            % (target, proc.stderr.decode("utf-8", "replace").strip(), CARGO_HINT)
+            "cargo %s failed (crates not fetched, or Cargo.lock out of date):\n%s\n%s"
+            % (" ".join(args), proc.stderr.decode("utf-8", "replace").strip(), CARGO_HINT)
         )
-    try:
-        return json.loads(proc.stdout.decode("utf-8"))
-    except ValueError as err:
-        raise InputError("cargo metadata for %s printed no JSON: %s" % (target, err))
+    return proc.stdout.decode("utf-8")
 
 
-def shipped_crates(metadata, target):
-    """The non-workspace packages in the release binaries' normal dependency graph for one
-    target, as {package id: set of root package names}. `metadata` is already filtered to the
-    target, so every edge left applies to it; an edge counts when one of its kinds is normal (not
-    dev, not build)."""
-    members = set(metadata["workspace_members"])
-    packages = {p["id"]: p for p in metadata["packages"]}
-    nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
-    shipped = {}
-    for root_name in RUST_ROOTS:
-        ids = [i for i in sorted(members) if packages[i]["name"] == root_name]
-        if len(ids) != 1:
-            raise InputError(
-                "%s: expected one workspace package named %s, found %d" % (target, root_name, len(ids))
-            )
-        seen = set()
-        stack = ids
-        while stack:
-            pkg = stack.pop()
-            if pkg in seen:
-                continue
-            seen.add(pkg)
-            for dep in nodes[pkg]["deps"]:
-                kinds = dep.get("dep_kinds")
-                if kinds is None:
-                    raise InputError("cargo metadata has no dep_kinds; cargo is too old")
-                if any(kind.get("kind") is None for kind in kinds):
-                    stack.append(dep["pkg"])
-        for pkg in seen - members:
-            if packages[pkg].get("source") is None:
-                raise InputError(
-                    "%s %s is a path dependency outside the workspace; the generator can't place it"
-                    % (packages[pkg]["name"], packages[pkg]["version"])
-                )
-            shipped.setdefault(pkg, set()).add(root_name)
-    return {pkg: (packages[pkg], roots) for pkg, roots in shipped.items()}
+TREE_LINE = re.compile(r"^(\S+) v(\S+)(?: \(.*\))?$")
 
 
 def rust_crates(root, cargo, targets=RUST_TARGETS):
-    """Every shipped crate across the targets, keyed by (name, version, source), with the package
-    and {root package name: set of targets}."""
-    crates = {}
+    """Every shipped crate, keyed by (name, version, source), with its `cargo metadata` package
+    and {build label: set of targets}. `cargo tree -e normal` for each release build and target
+    gives the selection, with the features that build resolves; metadata only describes the
+    packages it names."""
+    filters = []
     for target in targets:
-        for package, roots in shipped_crates(cargo_metadata(root, cargo, target), target).values():
-            key = (package["name"], package["version"], package["source"])
-            entry = crates.setdefault(key, (package, {}))
-            for root_name in roots:
-                entry[1].setdefault(root_name, set()).add(target)
+        filters += ["--filter-platform", target]
+    try:
+        metadata = json.loads(
+            run_cargo(root, cargo, ["metadata", "--format-version", "1", "--frozen"] + filters)
+        )
+    except ValueError as err:
+        raise InputError("cargo metadata printed no JSON: %s" % err)
+    members = set(metadata["workspace_members"])
+    packages = {}
+    for package in metadata["packages"]:
+        packages.setdefault((package["name"], package["version"]), []).append(package)
+    versions = [
+        p["version"] for p in metadata["packages"] if p["id"] in members and p["name"] == "combine"
+    ]
+    if len(versions) != 1:
+        raise InputError("expected one workspace package named combine, found %d" % len(versions))
+    crates = {}
+    for label, specs in RUST_BUILDS:
+        selected = []
+        for spec in specs:
+            selected += ["-p", spec.format(version=versions[0])]
+        for target in targets:
+            tree = run_cargo(
+                root,
+                cargo,
+                ["tree", "--frozen", "-e", "normal", "--target", target, "--prefix", "none",
+                 "--format", "{p}"] + selected,
+            )
+            for line in tree.splitlines():
+                if not line.strip():
+                    continue
+                match = TREE_LINE.match(line.strip())
+                if not match:
+                    raise InputError("can't read cargo tree's line %r" % line)
+                found = packages.get((match.group(1), match.group(2)), [])
+                if len(found) != 1:
+                    raise InputError(
+                        "cargo tree lists %s %s, which cargo metadata has %d of"
+                        % (match.group(1), match.group(2), len(found))
+                    )
+                package = found[0]
+                if package["id"] in members:
+                    continue
+                if package.get("source") is None:
+                    raise InputError(
+                        "%s %s is a path dependency outside the workspace; the generator can't "
+                        "place it" % (package["name"], package["version"])
+                    )
+                key = (package["name"], package["version"], package["source"])
+                entry = crates.setdefault(key, (package, {}))
+                entry[1].setdefault(label, set()).add(target)
     return crates
 
 
@@ -440,28 +511,130 @@ def standard_texts(root, label, expression, package):
     ]
 
 
-def crate_license_files(root, package, label):
-    """The (heading, bytes) pairs to reproduce for one crate: the files in its source directory
-    named as on the npm side, the declared license-file too, else the committed standard texts."""
+def license_like(name):
+    return bool(RUST_LICENSE_FILE.match(name)) and not name.lower().endswith(RUST_CODE_SUFFIXES)
+
+
+def nested_license_files(crate_dir):
+    """License-like files below the crate's top directory, as relative POSIX paths, outside
+    RUST_SKIP_DIRS."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(str(crate_dir)):
+        dirnames[:] = sorted(d for d in dirnames if d not in RUST_SKIP_DIRS)
+        relative = Path(dirpath).relative_to(crate_dir)
+        if relative == Path("."):
+            continue
+        for name in filenames:
+            if license_like(name) and os.path.isfile(os.path.join(dirpath, name)):
+                found.append((relative / name).as_posix())
+    return sorted(found)
+
+
+COMMENT = re.compile(r"^[ \t]*(?://+|#+|\*|/\*+|;+)[ \t]?", re.MULTILINE)
+
+
+def recognised_licenses(data):
+    """The SPDX ids whose full text (or the operative part of it) appears in a license file,
+    comment markers and line breaks aside. A file that only names a license recognises nothing."""
+    text = re.sub(r"\s+", " ", COMMENT.sub("", data.decode("utf-8", "replace")))
+    found = set()
+    if "Permission is hereby granted, free of charge, to any person obtaining a copy" in text:
+        if re.search(r"above copyright notice and this permission notice shall be included", text, re.I):
+            found.add("MIT")
+        else:
+            found.add("MIT-0")
+    if "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" in text:
+        found.add("Apache-2.0")
+    if re.search(
+        r"Permission to use, copy, modify, and(/or)? distribute this software for any purpose "
+        r"with or without fee is hereby granted",
+        text,
+    ):
+        found.add("ISC" if "hereby granted, provided that the above copyright notice" in text else "0BSD")
+    if "Redistribution and use in source and binary forms" in text:
+        found.add("BSD-3-Clause" if "endorse or promote products" in text else "BSD-2-Clause")
+    if re.search(r"Mozilla Public License,? [Vv]ersion 2\.0", text) and "Definitions" in text:
+        found.add("MPL-2.0")
+    if "Altered source versions must be plainly marked as such" in text:
+        found.add("Zlib")
+    if "This is free and unencumbered software released into the public domain" in text:
+        found.add("Unlicense")
+    if "Boost Software License - Version 1.0" in text:
+        found.add("BSL-1.0")
+    if "UNICODE LICENSE V3" in text:
+        found.add("Unicode-3.0")
+    if "UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE" in text:
+        found.add("Unicode-DFS-2016")
+    if "CC0 1.0 Universal" in text:
+        found.add("CC0-1.0")
+    return found
+
+
+def crate_license_files(root, package, label, key):
+    """The (heading, bytes) pairs to reproduce for one crate: the license-like files in its
+    source directory, the declared license-file, the nested files and supplements its reviewed
+    decision names; else, for a crate with none, the committed standard texts. The texts must
+    evidently cover the crate's license expression, or the decision must say why they do."""
+    decision = RUST_DECISIONS.get(key, {})
     crate_dir = Path(package["manifest_path"]).parent
     if not crate_dir.is_dir():
         raise InputError("%s: %s is missing; %s" % (label, crate_dir, CARGO_HINT))
-    files = {
-        p.name: p
-        for p in crate_dir.iterdir()
-        if p.is_file()
-        and LICENSE_FILE.match(p.name)
-        and not p.name.lower().endswith(CODE_SUFFIXES)
-    }
+    files = {p.name: p for p in crate_dir.iterdir() if p.is_file() and license_like(p.name)}
     declared = package.get("license_file")
     if declared:
         path = crate_dir / declared
         if not path.is_file():
             raise InputError("%s declares license-file %s, which is missing" % (label, declared))
-        files.setdefault(os.path.normpath(declared), path)
-    if files:
-        return [(name, files[name].read_bytes()) for name in sorted(files)]
-    return standard_texts(root, label, package["license"], package)
+        files.setdefault(Path(os.path.normpath(declared)).as_posix(), path)
+    include = decision.get("include", {})
+    ignore = decision.get("ignore", {})
+    nested = nested_license_files(crate_dir)
+    for path in nested:
+        if path in include:
+            files[path] = crate_dir / path
+        elif path not in ignore:
+            raise InputError(
+                "%s has %s below its top directory; decide it in RUST_DECISIONS[%r] "
+                "(include or ignore, with the reason)" % (label, path, key)
+            )
+    for path in sorted(set(include) | set(ignore)):
+        if path not in nested:
+            raise InputError(
+                "RUST_DECISIONS[%r] names %s, which the crate doesn't have below its top directory"
+                % (key, path)
+            )
+    out = [(name, files[name].read_bytes()) for name in sorted(files)]
+    for file_name, (upstream, _why) in sorted(decision.get("supplements", {}).items()):
+        path = root / TEXTS / file_name
+        if not path.is_file():
+            raise InputError("%s: the supplement %s/%s is missing" % (label, TEXTS, file_name))
+        out.append(("%s (not in the package; %s/%s)" % (upstream, TEXTS, file_name), path.read_bytes()))
+    if not out:
+        if "covered" in decision:
+            raise InputError("RUST_DECISIONS[%r] says covered, but the crate has no license file" % key)
+        return standard_texts(root, label, package["license"], package)
+    expression = package.get("license")
+    if expression:
+        try:
+            tree = parse_license(expression)
+        except ValueError as err:
+            raise InputError("%s: its license %s" % (label, err))
+        found = set()
+        for _heading, data in out:
+            found |= recognised_licenses(data)
+        covers = satisfied(tree, found)
+        if covers and "covered" in decision:
+            raise InputError(
+                "RUST_DECISIONS[%r] says covered, but the license files evidently cover %r; "
+                "drop it" % (key, expression)
+            )
+        if not covers and "covered" not in decision:
+            raise InputError(
+                "%s: its license files show %s, which doesn't cover %r; check them and record "
+                "a reviewed decision in RUST_DECISIONS[%r]"
+                % (label, ", ".join(sorted(found)) or "no license text the generator knows", expression, key)
+            )
+    return out
 
 
 def crate_source(package):
@@ -473,23 +646,14 @@ def crate_source(package):
     return source
 
 
-def crate_ships_in(roots, targets):
-    """Which binaries carry the crate and on which targets, grouped by target set."""
-    groups = []
-    for root_name in RUST_ROOTS:
-        if root_name not in roots:
-            continue
-        on = tuple(t for t in targets if t in roots[root_name])
-        for group in groups:
-            if group[1] == on:
-                group[0].append(root_name)
-                break
-        else:
-            groups.append(([root_name], on))
+def crate_ships_in(builds, targets):
+    """Which builds carry the crate and on which targets."""
     parts = []
-    for names, on in groups:
-        where = "every release target" if on == tuple(targets) else ", ".join(on)
-        parts.append("%s on %s" % (", ".join(names), where))
+    for label, _specs in RUST_BUILDS:
+        if label in builds:
+            on = tuple(t for t in targets if t in builds[label])
+            where = "every release target" if on == tuple(targets) else ", ".join(on)
+            parts.append("%s on %s" % (label, where))
     return "; ".join(parts)
 
 
@@ -497,14 +661,18 @@ def render_rust(root, cargo, targets=RUST_TARGETS):
     contents = []
     blocks = []
     crates = rust_crates(root, cargo, targets)
-    for key in sorted(crates, key=lambda k: (k[0], version_key(k[1]), k[1], k[2])):
-        package, roots = crates[key]
-        name, version = key[0], key[1]
+    keys = set("%s@%s" % (k[0], k[1]) for k in crates)
+    for key in sorted(RUST_DECISIONS):
+        if key not in keys:
+            raise InputError("RUST_DECISIONS lists %s, which no release build compiles" % key)
+    for crate in sorted(crates, key=lambda k: (k[0], version_key(k[1]), k[1], k[2])):
+        package, builds = crates[crate]
+        name, version = crate[0], crate[1]
         label = "crate %s %s" % (name, version)
         if not package.get("license") and not package.get("license_file"):
             raise InputError("%s declares neither license nor license-file" % label)
         license_id = package.get("license") or "see %s" % package["license_file"]
-        files = crate_license_files(root, package, label)
+        files = crate_license_files(root, package, label, "%s@%s" % (name, version))
         contents.append("  %s %s (%s)\n" % (name, version, license_id))
         block = [
             "%s\n" % RULE,
@@ -514,7 +682,7 @@ def render_rust(root, cargo, targets=RUST_TARGETS):
         ]
         if package.get("repository"):
             block.append("Repository: %s\n" % package["repository"])
-        block.append("Ships in: %s\n" % crate_ships_in(roots, targets))
+        block.append("Ships in: %s\n" % crate_ships_in(builds, targets))
         out = "".join(block).encode("utf-8")
         for heading, data in files:
             out += ("\n-- %s --\n\n" % heading).encode("utf-8")
@@ -562,8 +730,13 @@ def main(argv):
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--check", action="store_true", help="fail if the file is not current")
     parser.add_argument("--cargo", default="cargo", help="the cargo to run (default: cargo)")
+    # For the tests: a JSON file that stands in for RUST_DECISIONS.
+    parser.add_argument("--decisions", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     root = args.root.resolve()
+    if args.decisions:
+        RUST_DECISIONS.clear()
+        RUST_DECISIONS.update(json.loads(args.decisions.read_text(encoding="utf-8")))
     try:
         data = render(root, args.cargo)
     except InputError as err:
