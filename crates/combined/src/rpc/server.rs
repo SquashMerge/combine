@@ -74,10 +74,11 @@ use crate::model::{
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
-    LoaderPreflight, LoaderRequest, LoaderRun, LoaderView, LoaderViewKey, LoaderViewReceipt,
-    LoaderViewVerdict, PromptOutcome, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome,
-    StoreError, TerminalBackend, Trace, TrustWriteError, WallClock,
+    FileMark, HostTrust, HostTrustSnapshot, LoaderEngine, LoaderEngineError, LoaderEvents,
+    LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView, LoaderViewKey,
+    LoaderViewReceipt, LoaderViewVerdict, PromptOutcome, RunFence, ScheduledLoaderRequest,
+    ScheduledViewOutcome, StoreError, TerminalBackend, Trace, TrustState, TrustWriteError,
+    WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -298,7 +299,7 @@ struct DetailConnection {
     proposal: Option<DetailProposal>,
     active: Option<ActiveDetail>,
     retired: Option<DetailModalState>,
-    approvals: BTreeMap<RequestId, Arc<DetailWriteFence>>,
+    approvals: BTreeMap<RequestId, PendingDetailApproval>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -490,6 +491,12 @@ fn private_offers(snapshot: &DetailModalState) -> BTreeMap<String, ResultOffer> 
 #[derive(Default)]
 struct DetailWriteFence(std::sync::atomic::AtomicU8);
 
+struct PendingDetailApproval {
+    panel: String,
+    hash: String,
+    fence: Arc<DetailWriteFence>,
+}
+
 impl DetailWriteFence {
     fn claim(&self) -> bool {
         self.0
@@ -513,8 +520,8 @@ impl DetailConnection {
     }
 
     fn revoke_approvals(&self) {
-        for fence in self.approvals.values() {
-            fence.revoke();
+        for approval in self.approvals.values() {
+            approval.fence.revoke();
         }
     }
 }
@@ -828,6 +835,9 @@ struct Server {
     paste_names: u64,
     next_detail: u64,
     host_trust: Arc<dyn HostTrust>,
+    applied_host_trust: Option<HostTrustSnapshot>,
+    /// Serializes private write entry with trust revalidation, not with the trust write itself.
+    detail_approval_claim: Arc<Mutex<()>>,
     /// Which plugin panels' loaders run, when and with what: core decides, this loop runs them.
     scheduler: Scheduler,
     selections: SelectionStore,
@@ -1084,6 +1094,8 @@ pub async fn serve_watched(
         paste_names: 0,
         next_detail: 1,
         host_trust,
+        applied_host_trust: None,
+        detail_approval_claim: Arc::default(),
         scheduler: Scheduler::new_selection_aware(scheduler_settings, Default::default()),
         selections: SelectionStore::new().map_err(|error| ServeError::State(error.to_string()))?,
         accepted_selections: BTreeMap::new(),
@@ -1149,10 +1161,7 @@ pub async fn serve_watched(
     }
     let mut shutdown = std::pin::pin!(shutdown);
     let now = server.clock.now();
-    let snapshot = server.host_trust.current();
-    server
-        .scheduler
-        .trust_changed(snapshot, now, server.wall.now_unix_ms());
+    server.reread_host_trust();
     server.panels.start(now);
     server.add_terminal_spaces(now);
     // The start-up load runs before the first wake, so the timers are armed and a call that
@@ -1980,14 +1989,63 @@ impl Server {
     }
 
     fn reread_host_trust(&mut self) {
-        for state in self.conns.values() {
-            state.detail.revoke_approvals();
+        let claim = Arc::clone(&self.detail_approval_claim);
+        let _checking = claim.lock().unwrap();
+        let snapshot = self.host_trust.current();
+        // A write completion can install the snapshot before its notification is consumed.
+        if self
+            .applied_host_trust
+            .as_ref()
+            .is_some_and(|current| current.generation == snapshot.generation)
+        {
+            return;
         }
-        self.scheduler.trust_changed(
-            self.host_trust.current(),
-            self.clock.now(),
-            self.wall.now_unix_ms(),
-        );
+        let approvals_only = self.applied_host_trust.as_ref().is_some_and(|current| {
+            snapshot.state == TrustState::Loaded
+                && current.state == snapshot.state
+                && current.plugins == snapshot.plugins
+        });
+        if !approvals_only {
+            for state in self.conns.values() {
+                state.detail.revoke_approvals();
+            }
+        }
+        let wall = self.wall.now_unix_ms();
+        self.scheduler
+            .trust_changed(snapshot.clone(), self.clock.now(), wall);
+        self.applied_host_trust = Some(snapshot);
+
+        if !approvals_only
+            || self
+                .conns
+                .values()
+                .all(|state| state.detail.approvals.is_empty())
+        {
+            return;
+        }
+        // Even unrelated-looking records can displace the source's value-derived approval.
+        // Settle the new turn and recheck the exposed manifests before a worker can claim.
+        self.accept_selection_changes();
+        self.release_selection_changes();
+        self.reconcile_detail_modals();
+        for (owner, state) in &self.conns {
+            for approval in state.detail.approvals.values() {
+                let still_exposed = state.detail.active.as_ref().is_some_and(|active| {
+                    self.scheduler
+                        .approve_detail(
+                            &SpaceId(active.row.space.clone()),
+                            *owner,
+                            &approval.panel,
+                            &approval.hash,
+                            wall,
+                        )
+                        .is_ok()
+                });
+                if !still_exposed {
+                    approval.fence.revoke();
+                }
+            }
+        }
     }
 
     fn reconcile_detail_modals(&mut self) {
@@ -3593,11 +3651,23 @@ impl Server {
                 }
                 let fence = Arc::new(DetailWriteFence::default());
                 state.approvals += 1;
-                state.detail.approvals.insert(request, Arc::clone(&fence));
+                state.detail.approvals.insert(
+                    request,
+                    PendingDetailApproval {
+                        panel: panel.clone(),
+                        hash: hash.clone(),
+                        fence: Arc::clone(&fence),
+                    },
+                );
+                let claim = Arc::clone(&self.detail_approval_claim);
                 let trust = Arc::clone(&self.host_trust);
                 let done = self.approvals_tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    let result = fence.claim().then(|| trust.record(approval));
+                    let entered = {
+                        let _checking = claim.lock().unwrap();
+                        fence.claim()
+                    };
+                    let result = entered.then(|| trust.record(approval));
                     let _ = done.send(ApprovalDone {
                         conn,
                         request,
@@ -6941,9 +7011,7 @@ mod tests {
                         },
                     );
                 }
-                rig.server
-                    .scheduler
-                    .trust_changed(rig.trust.current(), now, START_WALL_MS);
+                rig.server.reread_host_trust();
                 rig.server.panels.start(now);
                 rig.server.add_terminal_spaces(now);
                 rig.drain_panels().await;
@@ -7092,11 +7160,7 @@ mod tests {
                         BTreeMap::new(),
                     );
                 }
-                self.server.scheduler.trust_changed(
-                    self.trust.current(),
-                    self.server.clock.now(),
-                    START_WALL_MS,
-                );
+                self.server.reread_host_trust();
                 self.server.accept_selection_changes();
                 self.server.release_selection_changes();
             }
@@ -7341,10 +7405,21 @@ mod tests {
         async fn detail_writer_source(
             page_cache_entries: Option<usize>,
         ) -> (Rig, ConnectionId, HeldWriter, u64) {
+            let (mut rig, conn, mut writer) = detail_writer_watch(page_cache_entries).await;
+            rig.approve();
+            let (result, messages) =
+                offer_detail_source(&mut rig, conn, &mut writer, page_cache_entries.is_some());
+            assert!(messages.iter().any(|message| matches!(message, DaemonMessage::Layout(layout) if layout.request == Some(RequestId(1)))));
+            (rig, conn, writer, result)
+        }
+
+        async fn detail_writer_watch(
+            page_cache_entries: Option<usize>,
+        ) -> (Rig, ConnectionId, HeldWriter) {
             let mut rig = Rig::with_issue_paging(page_cache_entries).await;
             rig.ready();
             let conn = rig.connect();
-            let mut writer = HeldWriter::attach(&mut rig, conn);
+            let writer = HeldWriter::attach(&mut rig, conn);
             rig.watch(conn, 1);
             let now = rig.server.clock.now();
             rig.server
@@ -7372,7 +7447,15 @@ mod tests {
                 )
                 .unwrap();
             rig.server.queue_layouts();
-            rig.approve();
+            (rig, conn, writer)
+        }
+
+        fn offer_detail_source(
+            rig: &mut Rig,
+            conn: ConnectionId,
+            writer: &mut HeldWriter,
+            paged: bool,
+        ) -> (u64, Vec<DaemonMessage>) {
             for order in rig.orders() {
                 if order.panel != "issues" {
                     rig.complete(&order);
@@ -7380,16 +7463,14 @@ mod tests {
                 }
                 let mut result =
                     json!({"type":"combine/issue@1","records":[issue_row(7), issue_row(8)]});
-                if page_cache_entries.is_some() {
+                if paged {
                     result["page"] = json!({"next_cursor":"second","truncated":false});
                 }
-                writer_finish(&mut rig, &order, result);
+                writer_finish(rig, &order, result);
             }
-            rig.server.flush(now);
-            let messages = writer.batch();
-            assert!(messages.iter().any(|message| matches!(message, DaemonMessage::Layout(layout) if layout.request == Some(RequestId(1)))));
+            rig.server.flush(rig.server.clock.now());
             let result = rig.server.conns[&conn].result_offers["issues"].result_id;
-            (rig, conn, writer, result)
+            (result, writer.batch())
         }
 
         fn issue_row(id: u64) -> Value {
@@ -8482,6 +8563,114 @@ mod tests {
             ) -> Result<(), TrustWriteError> {
                 self.trust.record_value(approval)
             }
+        }
+
+        #[test]
+        fn detail_writer_approval_checks_exposure_not_trust_wake_order() {
+            use crate::testing::ANSWER_WAIT;
+
+            #[derive(Debug)]
+            enum Refresh {
+                Repeated,
+                Unrelated,
+                SourceRevoked,
+            }
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                for refresh in [Refresh::Repeated, Refresh::Unrelated, Refresh::SourceRevoked] {
+                    let (mut rig, owner, mut writer) = detail_writer_watch(None).await;
+                    let list = rig
+                        .server
+                        .scheduler
+                        .execution_manifest(&rig.space, "issues")
+                        .unwrap();
+                    let space = rig.space.0.clone();
+                    let approve = |request, panel: String, manifest_hash: String| {
+                        ConnEvent::Message(owner, ClientMessage::ApprovePanel(ApprovePanel {
+                            request: RequestId(request), space: space.clone(), panel, manifest_hash,
+                        }))
+                    };
+                    rig.server.handle_event(approve(2, "issues".to_owned(), list.hash));
+                    let done = tokio::time::timeout(ANSWER_WAIT, rig.server.approvals.recv())
+                        .await.unwrap().unwrap();
+                    assert_eq!(done.result, Some(Ok(())));
+                    // Completion installs the source approval before its queued trust wake.
+                    rig.server.approval_done(done);
+                    rig.server.accept_selection_changes();
+                    rig.server.release_selection_changes();
+                    let (result, batch) = offer_detail_source(&mut rig, owner, &mut writer, false);
+                    assert!(batch.iter().any(|message| matches!(
+                        message, DaemonMessage::PanelApproved(reply) if reply.request == RequestId(2)
+                    )));
+                    writer_row(&mut rig, owner, 3, result, 0);
+                    rig.server.flush(rig.server.clock.now());
+                    assert_eq!(writer_receipt(&writer.batch(), 3).0, DetailOutcome::Opened);
+                    let view = &rig.server.conns[&owner].detail.active.as_ref().unwrap().sent.views[0];
+                    let panel = view.panel.clone();
+                    let hash = view.plugin.manifest_hash.clone().unwrap();
+
+                    if !matches!(refresh, Refresh::Repeated) {
+                        assert_eq!(rig.server.trust_wake.try_recv(), Ok(()));
+                        rig.server.reread_host_trust();
+                        rig.server.accept_selection_changes();
+                        rig.server.release_selection_changes();
+                    }
+                    let (entered, wait) = oneshot::channel();
+                    let (release, held) = std::sync::mpsc::channel();
+                    let blocker = tokio::task::spawn_blocking(move || {
+                        let _ = entered.send(());
+                        held.recv_timeout(ANSWER_WAIT).expect("release the worker");
+                    });
+                    tokio::time::timeout(ANSWER_WAIT, wait).await.unwrap().unwrap();
+                    rig.server.handle_event(approve(4, panel.clone(), hash.clone()));
+                    assert!(rig.server.conns[&owner].detail.approvals.contains_key(&RequestId(4)));
+                    match refresh {
+                        Refresh::Repeated => {}
+                        Refresh::Unrelated => {
+                            rig.trust.approve(&"abc0".repeat(16), &space, "unrelated", BTreeMap::new());
+                        }
+                        Refresh::SourceRevoked => {
+                            let trust = rig.trust.current();
+                            let installs = trust.file.plugins().iter().fold(
+                                crate::model::TrustFile::empty(),
+                                |file, install| file.with_install(install.clone()).unwrap(),
+                            );
+                            rig.trust.set(installs, trust.plugins.as_ref().clone());
+                        }
+                    }
+                    assert_eq!(rig.server.trust_wake.try_recv(), Ok(()));
+                    rig.server.reread_host_trust();
+                    release.send(()).unwrap();
+                    blocker.await.unwrap();
+
+                    let done = tokio::time::timeout(ANSWER_WAIT, rig.server.approvals.recv())
+                        .await.unwrap().unwrap();
+                    let revoked = matches!(refresh, Refresh::SourceRevoked);
+                    assert_eq!(
+                        done.result, (!revoked).then_some(Ok(())),
+                        "{refresh:?}: the worker must claim only a still-exposed approval"
+                    );
+                    rig.server.approval_done(done);
+                    rig.server.accept_selection_changes();
+                    rig.server.release_selection_changes();
+                    rig.server.flush(rig.server.clock.now());
+                    let batch = writer.batch();
+                    if revoked {
+                        assert_writer_error(&batch, 4, ErrorCode::UnknownPanel);
+                    } else {
+                        assert!(batch.iter().any(|message| matches!(
+                            message, DaemonMessage::PanelApproved(reply)
+                            if reply.request == RequestId(4) && reply.panel == panel && reply.manifest_hash == hash
+                        )), "{batch:?}");
+                    }
+                    assert_eq!(rig.trust.current().file.approval(&hash).is_some(), !revoked);
+                }
+            });
         }
 
         #[test]
