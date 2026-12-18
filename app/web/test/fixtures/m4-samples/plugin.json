@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "name": "m4-samples",
+  "release": "1.0.0",
+  "kinds": ["samples", "selection"],
+  "panels": {
+    "samples": {
+      "title": "Sample catalogue",
+      "kind": "m4-samples@1/samples",
+      "loader": "samples.js"
+    },
+    "selection": {
+      "title": "Sample selection",
+      "kind": "m4-samples@1/selection",
+      "loader": "selection.js",
+      "reads": ["m4-samples@1/samples"]
+    }
+  }
+}
