@@ -106,9 +106,17 @@ python3 -I -B tools/ci-verify/test_ci_verify.py
 step "tools: run-each.sh"
 python3 -I -B tools/run-each/test_run_each.py
 
+# The third-party notices tools: the generator, the artifact check and the license text. The real
+# artifact check runs in tools/release/build.
+step "tools: notices"
+python3 -I -B tools/notices/test_build_notices.py
+python3 -I -B tools/notices/test_check_dist.py
+python3 -I -B tools/notices/test_license_text.py
+
 if [ -f app/web/package-lock.json ]; then
   step "frontend: npm ci, typecheck, tests"
   npm ci --prefix app/web --ignore-scripts
+  python3 -I -B tools/notices/build_notices.py --check
   ./tools/build-binder --check
   node --test tools/build-binder.test.cjs
   node tools/build-view-guide.cjs --check
