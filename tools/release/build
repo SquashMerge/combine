@@ -116,6 +116,9 @@ check_dist() { python3 -I -B tools/notices/check_dist.py --ref "$ref" "$@"; }
 
 # The frontend is the same for every target; the app bundles app/web/dist.
 npm ci --prefix app/web --ignore-scripts </dev/null
+# The notices list the crates of all four release targets; build_notices.py reads them offline, and
+# a cargo build fetches only its own target's.
+cargo fetch --locked </dev/null
 python3 -I -B tools/notices/build_notices.py --check
 npm run build --prefix app/web </dev/null
 

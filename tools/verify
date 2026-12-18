@@ -116,6 +116,9 @@ python3 -I -B tools/notices/test_license_text.py
 if [ -f app/web/package-lock.json ]; then
   step "frontend: npm ci, typecheck, tests"
   npm ci --prefix app/web --ignore-scripts
+  # The notices list the crates of every release target, and a build fetches only its own
+  # target's; build_notices.py itself runs cargo offline.
+  cargo fetch --locked
   python3 -I -B tools/notices/build_notices.py --check
   ./tools/build-binder --check
   node --test tools/build-binder.test.cjs
