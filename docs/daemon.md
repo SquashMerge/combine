@@ -51,6 +51,8 @@ From the repository root:
 ```sh
 cargo build --release -p combined
 install -m 0755 target/release/combined /opt/homebrew/bin/combined
+mkdir -p /opt/homebrew/share/doc/combined
+install -m 0644 LICENSE THIRD-PARTY-NOTICES.txt /opt/homebrew/share/doc/combined/
 mkdir -p ~/Library/Logs
 sed "s#__HOME__#$HOME#g" crates/combined/launchd/com.squashmerge.combined.plist \
   > ~/Library/LaunchAgents/com.squashmerge.combined.plist
@@ -59,6 +61,8 @@ launchctl print gui/$(id -u)/com.squashmerge.combined
 ```
 
 The plist runs `/opt/homebrew/bin/combined serve` at load and keeps it running (`RunAtLoad`, `KeepAlive`, `ThrottleInterval` 10). Change the path in the installed copy if you put the binary elsewhere.
+
+`combined` has third-party code compiled in (Pele, under its MIT notice and Lucide's ISC notice), so keep `LICENSE` and `THIRD-PARTY-NOTICES.txt` with it. If the binary goes elsewhere, put both files in that prefix's `share/doc/combined/`.
 
 ## Uninstall
 

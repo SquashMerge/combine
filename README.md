@@ -28,7 +28,7 @@ substantially derived from it, to third parties as a commercial hosted service o
 product is outside the free grant and needs a commercial license. Each version converts to the
 Apache License 2.0 three years after it is first publicly distributed under BSL-1.1, and those
 restrictions then end.
-For commercial licensing, contact jcarreira@gmail.com. The [LICENSE](LICENSE) text governs; this
+The licensor is squashmerge.ai; for commercial licensing, contact support@squashmerge.ai. The [LICENSE](LICENSE) text governs; this
 summary does not.
 
-Third-party material is not part of the Licensed Work and keeps its own license.
+Third-party material is not part of the Licensed Work and keeps its own license; [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) lists what the app and the daemon ship, with each license text.

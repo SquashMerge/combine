@@ -4,7 +4,8 @@
 # GitHub Release holding them and SHA256SUMS; someone publishes the draft by hand. The tag must
 # match the workspace version in Cargo.toml and name a commit on main. A manual run
 # (workflow_dispatch) is a dry run, on a branch or a tag alike: it builds the same artifacts and
-# keeps them as workflow artifacts, and creates no release.
+# keeps them as workflow artifacts, and creates no release. The build also checks LICENSE and
+# THIRD-PARTY-NOTICES.txt in each tarball, macOS app and .deb against the built commit.
 #
 # Nothing is signed with a key: no Apple or Tauri signing secret is used or needed. The macOS app
 # is signed ad hoc (tauri.conf.json's signingIdentity "-"), which needs none.

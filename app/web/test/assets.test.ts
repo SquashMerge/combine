@@ -53,6 +53,28 @@ describe('bundled fonts', () => {
     }
   });
 
+  it('lists each OFL text in the third-party notices', () => {
+    const notices = readFileSync(join(webRoot, '../../THIRD-PARTY-NOTICES.txt'), 'utf8');
+    for (const [pkg] of PACKAGES) {
+      const original = readFileSync(join(webRoot, 'node_modules/@fontsource', pkg, 'LICENSE'), 'utf8');
+      expect(notices, pkg).toContain(original);
+    }
+  });
+
+  it('lists the vendored Pele notice in the third-party notices', () => {
+    const notices = readFileSync(join(webRoot, '../../THIRD-PARTY-NOTICES.txt'), 'utf8');
+    const vendored = readFileSync(
+      join(webRoot, '../../crates/combined/src/adapters/loader/vendor/LICENSE'),
+      'utf8',
+    );
+    expect(notices).toContain(vendored);
+  });
+
+  it('lists the installed Pele license in the third-party notices', () => {
+    const notices = readFileSync(join(webRoot, '../../THIRD-PARTY-NOTICES.txt'), 'utf8');
+    expect(notices).toContain(readFileSync(join(webRoot, 'node_modules/pele/LICENSE'), 'utf8'));
+  });
+
   it('names no remote font host', () => {
     const files = [...filesUnder(srcRoot, ['.css', '.ts', '.tsx', '.html']), join(webRoot, 'index.html')];
     for (const path of files) {
