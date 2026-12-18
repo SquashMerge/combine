@@ -15,7 +15,7 @@ use combined::adapters::{
     loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine},
     sources::{CliRunner, McpBroker},
 };
-use combined::core::{SourceBroker, SourceParts};
+use combined::core::{Scheduler, SourceBroker, SourceParts};
 use combined::model::{parse_host_settings, ManifestApproval, Origin, Scope, ValueApproval};
 use combined::ports::{ApprovedMcp, HostTrust, McpExecution, McpFailure, McpResult, McpRunner};
 use combined::testing::{
@@ -1672,6 +1672,29 @@ fn jira_mapped_defaults_must_match_at_their_own_provenance() {
             assert_eq!(site.from, ParamSource::Default);
         }
     }
+}
+
+#[test]
+fn append_winner_uses_highest_record_index() {
+    let wanted = [42; 32];
+    let other = [7; 32];
+    let page = [wanted, other, wanted];
+    assert!(
+        !Scheduler::append_winner_for_test(&page, 0, &wanted, std::iter::empty::<&[_]>()),
+        "the later occurrence in the same page wins"
+    );
+    assert!(Scheduler::append_winner_for_test(
+        &page,
+        2,
+        &wanted,
+        [[other]]
+    ));
+    assert!(!Scheduler::append_winner_for_test(
+        &page,
+        2,
+        &wanted,
+        [[wanted]]
+    ));
 }
 
 #[test]
