@@ -170,6 +170,17 @@ impl Scheduler {
         }
     }
 
+    /// Checks append precedence directly, including duplicates that page validation rejects.
+    #[cfg(feature = "test-support")]
+    pub fn append_winner_for_test(
+        page: &[RefDigest],
+        index: usize,
+        wanted: &RefDigest,
+        later: impl IntoIterator<Item = impl AsRef<[RefDigest]>>,
+    ) -> bool {
+        append_winner(page, index, wanted, later)
+    }
+
     /// A plan before selection counts its slots without requiring the clicked value
     /// to have won yet. The commit check uses the same resolver, with the committed context.
     pub(crate) fn detail_slots(
@@ -682,22 +693,4 @@ fn append_winner(
     page.get(index) == Some(wanted)
         && !page[index + 1..].contains(wanted)
         && !later.into_iter().any(|page| page.as_ref().contains(wanted))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::append_winner;
-
-    #[test]
-    fn append_winner_uses_highest_record_index() {
-        let wanted = [42; 32];
-        let other = [7; 32];
-        let page = [wanted, other, wanted];
-        assert!(
-            !append_winner(&page, 0, &wanted, std::iter::empty::<&[_]>()),
-            "the later occurrence in the same page wins"
-        );
-        assert!(append_winner(&page, 2, &wanted, [[other]]));
-        assert!(!append_winner(&page, 2, &wanted, [[wanted]]));
-    }
 }
