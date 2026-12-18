@@ -393,11 +393,9 @@ impl Scheduler {
             }
         }
         for (key, eval) in evaluated {
-            let entry = self
-                .details
-                .entries
-                .get_mut(&key)
-                .expect("evaluated detail still exists");
+            let Some(entry) = self.details.entries.get_mut(&key) else {
+                return false;
+            };
             entry.turn = Some(turn);
             entry.panel.eval = Some(eval);
             self.activate_detail_target(&TargetKey {
