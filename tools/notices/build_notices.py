@@ -95,7 +95,8 @@ aarch64-unknown-linux-gnu. They are the normal dependencies of those three
 packages, not dev- or build-only ones, as Cargo.lock resolves them; the
 workspace's own crates are part of Combine. Each crate's license files are
 reproduced as it publishes them. A crate that publishes none gets the standard
-text of its declared license from tools/notices/texts/.
+text of its declared license from tools/notices/texts/, its copyright line
+naming the crate's authors as its Cargo.toml lists them.
 
 Contents
 
@@ -388,10 +389,37 @@ def satisfied(tree, have):
     return any(satisfied(child, have) for child in tree[1])
 
 
-def standard_texts(root, label, expression):
+# A standard text's copyright template line: "Copyright (c) <year> <copyright holders>" (MIT) or
+# "Copyright (c) <year> <owner>." (BSD-3-Clause).
+COPYRIGHT_TEMPLATE = re.compile(rb"^Copyright \(c\) <year> <[^>\n]*>\.?$", re.MULTILINE)
+EMAIL = re.compile(r"\s*<[^>]*>")
+
+
+def copyright_line(package):
+    """The copyright line for a standard text, from the crate's own metadata: its authors without
+    their email addresses, else where to find them."""
+    authors = [EMAIL.sub("", a).strip() for a in package.get("authors") or []]
+    authors = [a for a in authors if a]
+    if authors:
+        return "Copyright (c) the %s authors: %s" % (package["name"], ", ".join(authors))
+    return "Copyright (c) the %s authors (see %s)" % (
+        package["name"],
+        package.get("repository") or crate_source(package),
+    )
+
+
+def fill_copyright(text, package):
+    """A standard text with its copyright template line filled in for the crate. A text with no
+    such line (MPL-2.0) is returned as it is."""
+    line = copyright_line(package).encode("utf-8")
+    return COPYRIGHT_TEMPLATE.sub(lambda _match: line, text)
+
+
+def standard_texts(root, label, expression, package):
     """For a crate with no license file: the committed standard text of every license its
-    expression names that has one under TEXTS, sorted by SPDX id. Those texts must satisfy the
-    expression: every part of an AND (and both sides of a WITH), at least one choice of an OR."""
+    expression names that has one under TEXTS, sorted by SPDX id, with the copyright line filled
+    in from the crate's metadata. Those texts must satisfy the expression: every part of an AND
+    (and both sides of a WITH), at least one choice of an OR."""
     try:
         tree = parse_license(expression)
     except ValueError as err:
@@ -406,7 +434,7 @@ def standard_texts(root, label, expression):
     return [
         (
             "%s (standard text, %s/%s.txt: the crate publishes no license file)" % (i, TEXTS, i),
-            (root / TEXTS / ("%s.txt" % i)).read_bytes(),
+            fill_copyright((root / TEXTS / ("%s.txt" % i)).read_bytes(), package),
         )
         for i in have
     ]
@@ -433,7 +461,7 @@ def crate_license_files(root, package, label):
         files.setdefault(os.path.normpath(declared), path)
     if files:
         return [(name, files[name].read_bytes()) for name in sorted(files)]
-    return standard_texts(root, label, package["license"])
+    return standard_texts(root, label, package["license"], package)
 
 
 def crate_source(package):
@@ -508,6 +536,7 @@ def version_key(version):
 def write_atomic(path, data):
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".notices-")
     try:
+        os.chmod(tmp, 0o644)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
         os.replace(tmp, str(path))

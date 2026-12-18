@@ -21,6 +21,8 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 MAC = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 LINUX = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 TARGETS = MAC + LINUX
+MIT_TEMPLATE = b"MIT License\n\nCopyright (c) <year> <copyright holders>\n\nSTANDARD MIT TEXT\n"
+BSD_TEMPLATE = b"Copyright (c) <year> <owner>.\n\nSTANDARD BSD TEXT\n"
 NORMAL = {"kind": None, "target": None}
 DEV = {"kind": "dev", "target": None}
 BUILD = {"kind": "build", "target": None}
@@ -80,9 +82,17 @@ class RustFixture:
         self.crate("both", "1.0.0", "MIT", files={"COPYING": b"both\n"})
         self.crate("helperdep", "1.0.0", "MIT", files={"LICENSE": b"helperdep\n"})
         self.crate("combine", "4.6.7", "MIT", files={"LICENSE": b"combine parser\n"})
-        self.crate("gtk", "0.1.0", "MIT", repository="https://example.com/gtk")
+        self.crate(
+            "gtk",
+            "0.1.0",
+            "MIT",
+            repository="https://example.com/gtk",
+            authors=["First Author <first@example.com>", "Second Author", "<only@example.com>"],
+        )
         self.crate("objc2", "0.6.0", "Zlib OR Apache-2.0 OR MIT")
-        self.crate("oldstyle", "0.2.0", "MIT/Apache-2.0")
+        self.crate("oldstyle", "0.2.0", "MIT/Apache-2.0", repository="https://example.com/old")
+        self.crate("bsdish", "0.4.0", "BSD-3-Clause", authors=["Bsd Author <bsd@example.com>"])
+        self.crate("mplish", "0.5.0", "MPL-2.0", authors=["Mpl Author"])
         self.crate("multi", "0.9.0", "MIT", files={"LICENSE": b"multi 0.9\n"})
         self.crate("multi", "0.10.0", "MIT", files={"LICENSE": b"multi 0.10\n"})
         self.crate(
@@ -101,6 +111,8 @@ class RustFixture:
         self.edge("cc", "shlex")
         self.edge("combined", "both", [NORMAL, BUILD])
         self.edge("combined", "oldstyle")
+        self.edge("combined", "bsdish")
+        self.edge("combined", "mplish")
         self.edge("combined", "multi 0.9.0")
         self.edge("combine", "combine 4.6.7")
         self.edge("combine", "multi 0.10.0")
@@ -113,7 +125,7 @@ class RustFixture:
         self.edge("xtask", "combined")
 
     def crate(self, name, version, license_id, files=None, dirs=(), source=CRATES_IO,
-              repository=None, license_file=None):
+              repository=None, license_file=None, authors=()):
         crate_dir = self.root / "registry" / ("%s-%s" % (name, version))
         crate_dir.mkdir(parents=True, exist_ok=True)
         (crate_dir / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
@@ -130,6 +142,7 @@ class RustFixture:
             "license": license_id,
             "license_file": license_file,
             "repository": repository,
+            "authors": list(authors),
             "manifest_path": str(crate_dir / "Cargo.toml"),
         }
 
@@ -223,7 +236,9 @@ class Scratch:
         self.cargo.chmod(0o755)
         texts = self.root / "tools" / "notices" / "texts"
         texts.mkdir(parents=True)
-        (texts / "MIT.txt").write_bytes(b"STANDARD MIT TEXT\n")
+        (texts / "MIT.txt").write_bytes(MIT_TEMPLATE)
+        (texts / "BSD-3-Clause.txt").write_bytes(BSD_TEMPLATE)
+        (texts / "MPL-2.0.txt").write_bytes(b"STANDARD MPL TEXT\n")
         self.rust = RustFixture(self.root)
         self.rust.write()
 
@@ -395,9 +410,11 @@ class RustCratesTest(ScratchTest):
             self.crate_contents(self.section()),
             [
                 "  both 1.0.0 (MIT)",
+                "  bsdish 0.4.0 (BSD-3-Clause)",
                 "  combine 4.6.7 (MIT)",
                 "  gitdep 0.3.0 (see COPYRIGHT)",
                 "  gtk 0.1.0 (MIT)",
+                "  mplish 0.5.0 (MPL-2.0)",
                 "  multi 0.9.0 (MIT)",
                 "  multi 0.10.0 (MIT)",
                 "  objc2 0.6.0 (Zlib OR Apache-2.0 OR MIT)",
@@ -446,22 +463,51 @@ class RustCratesTest(ScratchTest):
         section = self.section()
         heading = (
             "-- MIT (standard text, tools/notices/texts/MIT.txt: "
-            "the crate publishes no license file) --\n\nSTANDARD MIT TEXT\n"
+            "the crate publishes no license file) --\n\nMIT License\n\n"
         )
+        # Authors present: named, their email addresses stripped, an address-only entry dropped.
         gtk = self.block(section, "gtk", "0.1.0")
         self.assertIn("Repository: https://example.com/gtk\n", gtk)
-        self.assertIn(heading, gtk)
-        # One choice of an OR is enough; only the texts that are committed are included.
+        self.assertIn(
+            heading + "Copyright (c) the gtk authors: First Author, Second Author\n\n"
+            "STANDARD MIT TEXT\n",
+            gtk,
+        )
+        self.assertNotIn("@example.com", gtk)
+        self.assertNotIn("<year>", section)
+        # No authors: point at the repository, else the crates.io page. One choice of an OR is
+        # enough; only the texts that are committed are included.
         objc2 = self.block(section, "objc2", "0.6.0")
-        self.assertIn(heading, objc2)
+        self.assertIn(
+            heading + "Copyright (c) the objc2 authors (see https://crates.io/crates/objc2/0.6.0)\n",
+            objc2,
+        )
         self.assertEqual(objc2.count("standard text"), 1)
-        self.assertIn(heading, self.block(section, "oldstyle", "0.2.0"))
+        self.assertIn(
+            heading + "Copyright (c) the oldstyle authors (see https://example.com/old)\n",
+            self.block(section, "oldstyle", "0.2.0"),
+        )
+
+    def test_bsd_copyright_line_and_mpl_unchanged(self):
+        section = self.section()
+        self.assertIn(
+            "\n\nCopyright (c) the bsdish authors: Bsd Author\n\nSTANDARD BSD TEXT\n",
+            self.block(section, "bsdish", "0.4.0"),
+        )
+        self.assertIn(
+            "the crate publishes no license file) --\n\nSTANDARD MPL TEXT\n",
+            self.block(section, "mplish", "0.5.0"),
+        )
 
     def test_every_committed_text_of_an_or_is_included(self):
         texts = self.tree.root / "tools" / "notices" / "texts"
         (texts / "Zlib.txt").write_bytes(b"STANDARD ZLIB TEXT\n")
         objc2 = self.block(self.section(), "objc2", "0.6.0")
         self.assertLess(objc2.index("-- MIT (standard"), objc2.index("-- Zlib (standard"))
+
+    def test_output_is_world_readable(self):
+        self.generate()
+        self.assertEqual(self.tree.output.stat().st_mode & 0o777, 0o644)
 
     def test_no_license_file_and_no_text_fails(self):
         self.tree.rust.crates["gtk 0.1.0"]["license"] = "BSD-2-Clause"
@@ -591,6 +637,10 @@ class ReleaseTargetsTest(unittest.TestCase):
             data = path.read_bytes()
             self.assertTrue(data.endswith(b"\n") and not data.endswith(b"\n\n"), path.name)
             self.assertNotIn(b" \n", data, path.name)
+        # The generator fills in these template lines; MPL-2.0 has none.
+        self.assertIn(b"\nCopyright (c) <year> <copyright holders>\n", (texts / "MIT.txt").read_bytes())
+        self.assertTrue((texts / "BSD-3-Clause.txt").read_bytes().startswith(b"Copyright (c) <year> <owner>.\n"))
+        self.assertNotIn(b"<year>", (texts / "MPL-2.0.txt").read_bytes())
 
 
 if __name__ == "__main__":

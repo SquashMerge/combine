@@ -1659,7 +1659,8 @@ aarch64-unknown-linux-gnu. They are the normal dependencies of those three
 packages, not dev- or build-only ones, as Cargo.lock resolves them; the
 workspace's own crates are part of Combine. Each crate's license files are
 reproduced as it publishes them. A crate that publishes none gets the standard
-text of its declared license from tools/notices/texts/.
+text of its declared license from tools/notices/texts/, its copyright line
+naming the crate's authors as its Cargo.toml lists them.
 
 Contents
 
@@ -2331,7 +2332,7 @@ Ships in: combine-app on every release target
 
 -- BSD-3-Clause (standard text, tools/notices/texts/BSD-3-Clause.txt: the crate publishes no license file) --
 
-Copyright (c) <year> <owner>.
+Copyright (c) the alloc-stdlib authors: Daniel Reiter Horn
 
 Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
 
@@ -5532,7 +5533,7 @@ Ships in: combined, combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the block2 authors: Mads Marquart
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -12979,7 +12980,7 @@ Ships in: combined, combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the dispatch2 authors: Mads Marquart, Mary
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -13244,7 +13245,7 @@ Ships in: combine-app on x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the dlopen2 authors: Szymon Wieloch, Ahmed Masud, OpenByte
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -13272,7 +13273,7 @@ Ships in: combine-app on x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the dlopen2_derive authors: Szymon Wieloch, OpenByte
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -27252,7 +27253,7 @@ Ships in: combine-app on x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the libappindicator-sys authors (see https://crates.io/crates/libappindicator-sys/0.10.0)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30644,7 +30645,7 @@ Ships in: combined, combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2 authors: Mads Marquart
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30672,7 +30673,7 @@ Ships in: combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2-app-kit authors (see https://github.com/madsmtm/objc2)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30700,7 +30701,7 @@ Ships in: combined, combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2-core-foundation authors (see https://github.com/madsmtm/objc2)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30728,7 +30729,7 @@ Ships in: combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2-core-graphics authors (see https://github.com/madsmtm/objc2)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30756,7 +30757,7 @@ Ships in: combined on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2-core-services authors (see https://github.com/madsmtm/objc2)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30784,7 +30785,7 @@ Ships in: combined, combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2-encode authors: Mads Marquart
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30812,7 +30813,7 @@ Ships in: combined, combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2-exception-helper authors: Mads Marquart
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30840,7 +30841,7 @@ Ships in: combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2-foundation authors (see https://github.com/madsmtm/objc2)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30868,7 +30869,7 @@ Ships in: combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2-io-surface authors (see https://github.com/madsmtm/objc2)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30896,7 +30897,7 @@ Ships in: combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2-quartz-core authors (see https://github.com/madsmtm/objc2)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -30924,7 +30925,7 @@ Ships in: combine-app on aarch64-apple-darwin, x86_64-apple-darwin
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the objc2-web-kit authors (see https://github.com/madsmtm/objc2)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -38185,7 +38186,7 @@ Ships in: combined on every release target
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the rquickjs-core authors: Mees Delzenne, K.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
@@ -38213,7 +38214,7 @@ Ships in: combined on every release target
 
 MIT License
 
-Copyright (c) <year> <copyright holders>
+Copyright (c) the rquickjs-sys authors: Mees Delzenne
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
