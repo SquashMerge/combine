@@ -23,6 +23,8 @@ export type MemberKind =
   | 'columns'
   | 'fields'
   | 'on'
+  | 'plugin_topic'
+  | 'emit_payload'
   | 'state_key';
 
 export interface MemberSpec {
@@ -205,10 +207,22 @@ export const ACTIONS: ReadonlyMap<string, ActionSpec> = new Map<string, ActionSp
     },
   ],
   ['refresh', { gestureOnly: false, members: members([]) }],
+  [
+    'emit',
+    {
+      gestureOnly: true,
+      members: members([['topic', member('plugin_topic', true)], ['payload', member('emit_payload', true)]]),
+    },
+  ],
 ]);
 
 export const RESERVED_ACTIONS: ReadonlyMap<string, { gestureOnly: boolean; reason: string }> =
-  new Map([['emit', { gestureOnly: true, reason: 'plugin topics (E4, issue 245)' }]]);
+  new Map();
+
+/** Exact plugin topics use the daemon's ASCII plugin-name and topic-name grammar. */
+export function isPluginTopic(value: unknown): value is string {
+  return typeof value === 'string' && /^plugin\/[a-z][a-z0-9-]{0,31}\/[a-z0-9_.-]{1,64}(?![\s\S])/.test(value);
+}
 
 export const COLUMN_MEMBERS: ReadonlyMap<string, MemberSpec> = members([
   ['label', member('text', true)],
@@ -398,7 +412,8 @@ export type Action =
   | { type: 'open_url'; url: string }
   | { type: 'copy'; value: string }
   | { type: 'set_state'; key: string; value: string }
-  | { type: 'refresh' };
+  | { type: 'refresh' }
+  | { type: 'emit'; topic: string; payload: string | { [name: string]: unknown } };
 
 export interface Visibility {
   do: Action[];

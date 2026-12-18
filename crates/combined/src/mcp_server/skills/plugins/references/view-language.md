@@ -83,10 +83,15 @@ An action is an object with a required `type` string and only the arguments show
 | Action | Required arguments | Optional arguments | Gesture only |
 | --- | --- | --- | --- |
 | `copy` | `value`: `binding` | — | Yes |
+| `emit` | `payload`: `emit_payload`; `topic`: `plugin_topic` | — | Yes |
 | `open_url` | `url`: `pointer` | — | Yes |
 | `refresh` | — | — | No |
 | `select` | `value`: `pointer` | — | Yes |
 | `set_state` | `key`: `state_key`; `value`: `binding` | — | No |
+
+`emit` appends a space event to a literal `plugin/<plugin>/<name>` topic declared by the plugin that provides the kind, with `view` in its `emitters`. The daemon checks the declaration and payload schema. Built-in kinds and automatic triggers cannot emit. Use a trusted click, double click, context menu or configured key on the current drawn View; Enter on a list item or table row runs its click actions.
+
+Use a JSON object or an RFC 6901 pointer as `payload`. The pointer is relative to the current record or item; `""` names that whole context. Literal strings inside the object are not interpolated, and values keep their JSON types. The object may use up to 16384 UTF-8 bytes and 32 levels of objects and arrays. If a pointer does not resolve to an object within these limits, only that action is unavailable.
 
 - A `state_key` is a string matching `^[a-z][a-z0-9_]{0,63}$`.
 - `on` is a closed object with optional triggers. Each action list has 1–8 actions.
@@ -106,7 +111,6 @@ An action is an object with a required `type` string and only the arguments show
 | `animate` | Reserved node member | animations (V9, issue 248) |
 | `countdown` | Reserved node member | countdowns (V8, issue 247); gesture-only actions are also refused in `then` |
 | `timer` | Reserved node member | timers (V8, issue 247); gesture-only actions are also refused in `do` |
-| `emit` | Reserved action | plugin topics (E4, issue 245); gesture-only |
 
 ## Checking the View
 

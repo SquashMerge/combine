@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc};
 
-use crate::adapters::fs::host_trust::FsHostTrust;
+use crate::adapters::fs::host_trust::{check_event_schema, FsHostTrust};
 use crate::ports::{HostTrust, NoHostTrust, ViewCheck};
 
 /// Reads the initial snapshot without starting a watcher.
@@ -18,6 +18,7 @@ pub(super) fn prepare(
             dir,
             Arc::new(|line: &str| eprintln!("combined: {line}")),
             checker,
+            check_event_schema,
             stop,
         )
     })

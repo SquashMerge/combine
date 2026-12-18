@@ -95,10 +95,17 @@ fn open(
 /// What a pull emitted, as short words, and whether it was allowed to continue.
 fn pull(streams: &mut EventStreams<u32>, bus: &EventBus, c: u64, now: u64) -> Vec<String> {
     let mut seen = Vec::new();
-    streams.pull(conn(c), bus, Millis(now), now, |id, out| {
-        seen.push(word(id, out));
-        true
-    });
+    streams.pull(
+        conn(c),
+        bus,
+        Millis(now),
+        now,
+        |_, _| None,
+        |id, out| {
+            seen.push(word(id, out));
+            true
+        },
+    );
     seen
 }
 
@@ -116,7 +123,7 @@ fn word(id: &str, out: EventStreamOut<'_>) -> String {
             event_type,
             epoch,
             event,
-        } => format!("{id} event {event_type} {epoch}:{}", event.seq),
+        } => format!("{id} event {} {epoch}:{}", event_type.name(), event.seq),
         EventStreamOut::Heartbeat { cursor } => {
             format!("{id} heartbeat {}.{}", cursor.epoch, cursor.seq)
         }
@@ -336,11 +343,18 @@ fn a_refused_emit_stops_the_pull_without_advancing() {
 
     let mut taken = 0;
     let mut offered = Vec::new();
-    streams.pull(conn(1), &bus, Millis(2), 2, |id, out| {
-        offered.push(word(id, out));
-        taken += 1;
-        taken <= 2
-    });
+    streams.pull(
+        conn(1),
+        &bus,
+        Millis(2),
+        2,
+        |_, _| None,
+        |id, out| {
+            offered.push(word(id, out));
+            taken += 1;
+            taken <= 2
+        },
+    );
     assert_eq!(offered.len(), 3);
     assert!(offered[2].starts_with("1 event"));
     assert_eq!(
@@ -355,10 +369,17 @@ fn a_refused_emit_stops_the_pull_without_advancing() {
 
     let mut refused_first = Vec::new();
     open(&mut streams, &mut bus, 3, 1, spec(None, None), 3).unwrap();
-    streams.pull(conn(3), &bus, Millis(3), 3, |id, out| {
-        refused_first.push(word(id, out));
-        false
-    });
+    streams.pull(
+        conn(3),
+        &bus,
+        Millis(3),
+        3,
+        |_, _| None,
+        |id, out| {
+            refused_first.push(word(id, out));
+            false
+        },
+    );
     assert_eq!(refused_first.len(), 1);
     assert_eq!(pull(&mut streams, &bus, 3, 3).len(), 1);
 }

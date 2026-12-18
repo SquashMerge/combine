@@ -1,6 +1,6 @@
 import type { OpenUrlPort } from '../ipc/port';
-import { resolvePointer } from '../renderers/view/binder';
-import { ACTIONS, MAX_ACTIONS, STATE_KEY } from '../renderers/view/schema';
+import { resolvePointer, serializeEmitPayload } from '../renderers/view/binder';
+import { ACTIONS, MAX_ACTIONS, STATE_KEY, isPluginTopic } from '../renderers/view/schema';
 import { isViewGesture, isViewTrigger } from '../renderers/view/viewInteraction';
 import type { SelectionValue, ViewTrigger } from '../renderers/view/viewInteraction';
 
@@ -17,6 +17,8 @@ export interface ViewActionContext {
   };
   setState?(key: string, value: string, trigger: ViewTrigger): void | Promise<void>;
   refresh?(trigger: ViewTrigger): void | Promise<void>;
+  /** Only a committed authored plugin View supplies this draw-scoped sink. */
+  pluginEmit?(topic: string, payloadJson: string): void | Promise<void>;
 }
 
 type EffectResult = void | SelectionIntakeResult | Promise<void | SelectionIntakeResult>;
@@ -36,6 +38,7 @@ function dispatchAction(
   value: unknown,
   trigger: ViewTrigger,
   gesture: boolean,
+  trustedInput: boolean,
   context: ViewActionContext,
 ): EffectResult {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return;
@@ -43,7 +46,6 @@ function dispatchAction(
   const action = value as Record<string, unknown>;
   const type = action.type;
   if (typeof type !== 'string') return;
-  // The active schema excludes reserved actions, including emit.
   const spec = ACTIONS.get(type);
   if (spec === undefined || (spec.gestureOnly && !gesture)) return;
   if (Reflect.ownKeys(action).length !== spec.members.size + 1) return;
@@ -80,12 +82,19 @@ function dispatchAction(
     }
     case 'refresh':
       return context.refresh?.(trigger);
+    case 'emit': {
+      const { topic, payload } = action;
+      if (!trustedInput || context.pluginEmit === undefined || !isPluginTopic(topic)) return;
+      const payloadJson = serializeEmitPayload(payload);
+      if (payloadJson !== null) return context.pluginEmit(topic, payloadJson);
+      return;
+    }
   }
 }
 
 export function createViewActionDispatcher(readContext: () => ViewActionContext | null) {
   return {
-    dispatch(trigger: ViewTrigger, actions: unknown): void {
+    dispatch(trigger: ViewTrigger, actions: unknown, trustedInput?: true): void {
       silently(() => {
         if (!isViewTrigger(trigger) || !Array.isArray(actions)) return;
         const count = actions.length;
@@ -96,7 +105,7 @@ export function createViewActionDispatcher(readContext: () => ViewActionContext 
         for (let index = 0; index < count; index++) {
           silently(() => {
             if (Object.hasOwn(actions, index)) {
-              return dispatchAction(actions[index], trigger, gesture, context);
+              return dispatchAction(actions[index], trigger, gesture, trustedInput === true, context);
             }
           });
         }

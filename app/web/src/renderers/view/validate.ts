@@ -5,7 +5,7 @@
  * the same code. It reads the view as data and never reaches state or the host.
  */
 
-import { formatPointer, parseBinding, parsePointer } from './binder';
+import { EMIT_PAYLOAD_BYTES, EMIT_PAYLOAD_DEPTH, formatPointer, parseBinding, parsePointer, serializeEmitPayload } from './binder';
 import type { BoundNode, ViewError } from './binder';
 import {
   ACTIONS,
@@ -28,6 +28,7 @@ import {
   UNSUPPORTED_NODES,
   VISIBILITY_TRIGGERS,
   actionPhrase,
+  isPluginTopic,
   nodePhrase,
 } from './schema';
 import type { MemberSpec } from './schema';
@@ -117,6 +118,15 @@ function checkValue(
     case 'binding':
     case 'pointer':
       checkBinding(out, spec.kind, value, path);
+      return;
+    case 'plugin_topic':
+      if (!isPluginTopic(value)) fail(out, path, 'must be a literal plugin/<plugin>/<name> topic');
+      return;
+    case 'emit_payload':
+      if (typeof value === 'string') checkBinding(out, 'pointer', value, path);
+      else if (serializeEmitPayload(value) === null) {
+        fail(out, path, `must be a JSON object within ${EMIT_PAYLOAD_BYTES} bytes and ${EMIT_PAYLOAD_DEPTH} levels, or a pointer`);
+      }
       return;
     case 'text':
       if (typeof value !== 'string') fail(out, path, 'must be a string');

@@ -34,7 +34,8 @@ impl TrustState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedPlugin {
     pub install: PluginInstall,
-    /// The approved copy, or the reason the files can't be used.
+    /// The approved copy, including the manifest's checked event schemas as JSON, or the reason
+    /// the files can't be used.
     pub approved: Result<Arc<ApprovedPlugin>, String>,
 }
 

@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use crate::plugin_manifest::{ManifestError, ManifestErrorKind};
+use crate::plugin_manifest::{valid_plugin_name, ManifestError, ManifestErrorKind};
 use crate::schema_subset::load_schema;
 use crate::strict_json::StrictValue;
 
@@ -107,6 +107,7 @@ pub fn parse_on_event(t: &str, value: &StrictValue) -> Result<Vec<EventTrigger>,
 enum TriggerClass {
     Agent,
     BuiltIn,
+    Plugin,
 }
 
 fn is_prefix_pattern(pattern: &str) -> bool {
@@ -130,11 +131,40 @@ fn agent_topic(topic: &str) -> bool {
     }
 }
 
-/// Whether `pattern` is in the grammar. An exact pattern that an agent may emit as a topic always
-/// is, so `agent/build.` can be named exactly; prefix patterns follow the grammar alone.
+fn plugin_topic(topic: &str) -> bool {
+    topic.len() <= TOPIC_MAX_BYTES
+        && topic
+            .strip_prefix("plugin/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(plugin, name)| {
+                valid_plugin_name(plugin)
+                    && (1..=TOPIC_NAME_MAX_BYTES).contains(&name.len())
+                    && name.chars().all(name_char)
+            })
+}
+
+fn plugin_prefix(topic: &str) -> bool {
+    if topic == "plugin/*" {
+        return true;
+    }
+    if let Some(plugin) = topic
+        .strip_prefix("plugin/")
+        .and_then(|t| t.strip_suffix("/*"))
+    {
+        return valid_plugin_name(plugin);
+    }
+    topic.strip_suffix('*').is_some_and(|body| {
+        plugin_topic(body)
+            && body
+                .rsplit_once('/')
+                .is_some_and(|(_, name)| name.len() < TOPIC_NAME_MAX_BYTES)
+    })
+}
+
+/// Exact agent/plugin names such as `agent/build.` are allowed by the topic grammar.
 fn pattern_grammar(pattern: &str) -> bool {
     let prefix = is_prefix_pattern(pattern);
-    if !prefix && agent_topic(pattern) {
+    if !prefix && (agent_topic(pattern) || plugin_topic(pattern)) {
         return true;
     }
     let body = if prefix {
@@ -165,6 +195,9 @@ fn classify_trigger_topic(topic: &str) -> Option<TriggerClass> {
     if (!prefix && agent_topic(topic)) || (prefix && topic.starts_with("agent/")) {
         return Some(TriggerClass::Agent);
     }
+    if (prefix && plugin_prefix(topic)) || (!prefix && plugin_topic(topic)) {
+        return Some(TriggerClass::Plugin);
+    }
     let built_in = if prefix {
         let body = &topic[..topic.len() - 1];
         BUILT_IN_TOPICS
@@ -192,7 +225,7 @@ pub fn check_on_event(t: &str, triggers: &[EventTrigger]) -> Result<(), Manifest
         }
         let Some(class) = classify_trigger_topic(&trigger.topic) else {
             return Err(fail(format!(
-                "{at}.topic names no topic: give a built-in topic, an agent/<name> topic, or a prefix of them ending in .* or /*"
+                "{at}.topic names no topic: give a built-in, agent/<name> or plugin/<plugin>/<name> topic, or a prefix of them ending in .* or /*"
             )));
         };
         match (class, &trigger.schema) {
@@ -204,6 +237,11 @@ pub fn check_on_event(t: &str, triggers: &[EventTrigger]) -> Result<(), Manifest
             (TriggerClass::BuiltIn, Some(_)) => {
                 return Err(fail(format!(
                     "{at} listens to built-in topics, whose payloads are fixed, so it must not give a schema"
+                )))
+            }
+            (TriggerClass::Plugin, Some(_)) => {
+                return Err(fail(format!(
+                    "{at} listens to plugin/ topics, whose owning plugins supply the schemas, so it must not give a schema"
                 )))
             }
             _ => {}

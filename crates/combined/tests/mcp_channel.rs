@@ -9,7 +9,8 @@ mod daemon_support;
 mod mcp_support;
 mod panel_support;
 
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Cursor, Read, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
@@ -17,11 +18,12 @@ use combine_protocol::{
     WatchTerminals,
 };
 use combined::core::PanelApiError;
+use combined::model::Scope;
 use combined::rpc::ServeOptions;
-use combined::testing::ANSWER_WAIT;
+use combined::testing::{FixedHostTrust, ANSWER_WAIT};
 use daemon_support::{wait_until, WireClient, BEFORE_HANDSHAKE_TIMEOUT};
 use mcp_era::Era;
-use mcp_support::{cwd_caller, tool_result, wire_options, McpWire};
+use mcp_support::{cwd_caller, tool_result, wire_options, McpWire, RawMcp};
 use panel_support::{PanelServer, PanelServerConfig};
 use serde_json::json;
 use std::os::unix::net::UnixStream;
@@ -42,6 +44,129 @@ fn server() -> PanelServer {
 
 fn ping() -> serde_json::Value {
     json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+}
+
+#[test]
+fn a_blocked_writer_coalesces_a_catalogue_reversion_without_queueing_notices() {
+    blocked_writer_catalogue(false);
+}
+
+#[test]
+fn a_blocked_writer_sends_one_surviving_catalogue_notice_when_drained_without_requests() {
+    blocked_writer_catalogue(true);
+}
+
+fn blocked_writer_catalogue(survives: bool) {
+    const CHANGED: &str = "notifications/events/list_changed";
+    let trust = Arc::new(FixedHostTrust::new());
+    let install = |name: &str, events: serde_json::Value| {
+        trust.install(Scope::Host, &[("plugin.json", &json!({
+            "version":1, "name":name, "release":"1.0.0",
+            "panels":{"card":{"title":"Card","produces":"combine/log@1","loader":"card.js"}},
+            "events":events
+        }).to_string())]);
+    };
+    let declaration = json!({
+        "description":"Reply padding","schema":{"type":"object","properties":{"pad":{"const":"x".repeat(15_000)}}},"emitters":["agent"]
+    });
+    for n in 0..12 {
+        install(
+            &format!("large{n:02}"),
+            json!({
+                "a":declaration, "b":declaration, "c":declaration, "d":declaration
+            }),
+        );
+    }
+    let server = PanelServer::start(PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        options: ServeOptions {
+            write_timeout: Duration::from_secs(30),
+            ..wire_options()
+        },
+        ..PanelServerConfig::default()
+    });
+    server.spawn_terminal();
+    let mut witness = McpWire::open(&server, cwd_caller(&server), Era::Modern);
+    panel_support::settled_read_count(&server.store, &server.space, "plugins.lock.json", 2);
+    witness.call("tools/list", json!({}));
+
+    let buffers = RawMcp::connect(&server.socket).buffer_bytes();
+    let mut socket = daemon_support::connect_and_never_read(&server.socket);
+    socket.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
+    combine_protocol::write_message(
+        &mut socket,
+        &ClientMessage::McpOpen(McpOpen {
+            request: RequestId(1),
+            caller: cwd_caller(&server),
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        combine_protocol::read_message::<DaemonMessage, _>(&mut socket).unwrap(),
+        Some(DaemonMessage::McpOpened(_))
+    ));
+    let send =
+        |socket: &mut UnixStream, id, method| {
+            let message = JsonRpcMessage::new(json!({
+            "jsonrpc":"2.0", "id":id,"method":method, "params":{"_meta":mcp_era::modern_meta()}
+        }).to_string()).unwrap();
+            combine_protocol::write_message(socket, &ClientMessage::Mcp(Mcp { message })).unwrap();
+        };
+    send(&mut socket, 11, "events/list");
+    let mut header = [0; 4];
+    socket.read_exact(&mut header).unwrap();
+    let length = u32::from_be_bytes(header) as usize;
+    assert!(length > buffers + header.len(), "the list frame ({length}) must still be in progress after the header is read ({buffers} socket buffer bytes)");
+
+    // The witness proves each change was accepted while the first reply was still blocking
+    // the slow channel's writer. The slow channel sends no requests.
+    install(
+        "pulse",
+        json!({"ready":{"description":"Pulse","schema":{"type":"object"},"emitters":["agent"]}}),
+    );
+    assert_eq!(witness.recv()["method"], CHANGED);
+    if survives {
+        install(
+            "pulse",
+            json!({"later":{"description":"Final pulse","schema":{"type":"object"},"emitters":["agent"]}}),
+        );
+    } else {
+        trust.uninstall(&Scope::Host, "pulse");
+    }
+    assert_eq!(witness.recv()["method"], CHANGED);
+
+    let read = |input: &mut dyn Read| {
+        let Some(DaemonMessage::Mcp(frame)) =
+            combine_protocol::read_message::<DaemonMessage, _>(input).unwrap()
+        else {
+            panic!("expected a JSON-RPC frame");
+        };
+        serde_json::from_str::<serde_json::Value>(frame.message.as_str()).unwrap()
+    };
+    assert_eq!(read(&mut Cursor::new(header).chain(&mut socket))["id"], 11);
+    if survives {
+        assert_eq!(read(&mut socket), json!({"jsonrpc":"2.0","method":CHANGED}));
+        // Allow several housekeeping turns without any new frame or registry update.
+        socket
+            .set_read_timeout(Some(ServeOptions::default().housekeeping * 4))
+            .unwrap();
+        let error = socket.read(&mut [0]).expect_err("no second notice or EOF");
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        return;
+    }
+    for id in [12, 13] {
+        send(&mut socket, id, "tools/list");
+        assert_eq!(
+            read(&mut socket)["id"],
+            id,
+            "the net reversion must leave no notice"
+        );
+    }
+    install("pulse", json!({"ready":declaration}));
+    assert_eq!(read(&mut socket), json!({"jsonrpc":"2.0","method":CHANGED}));
 }
 
 #[test]

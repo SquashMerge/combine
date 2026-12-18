@@ -225,6 +225,7 @@ impl HeldLoaderEngine {
                     ScheduledLoaderRequest {
                         loader: request,
                         view: Some(view),
+                        emission: None,
                     },
                     RunFence::new(),
                 )

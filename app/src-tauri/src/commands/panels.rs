@@ -16,14 +16,15 @@
 
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
-    ErrorCode, ExecutionManifest, GetExecutionManifest, GetKind, GetPanel, GetPanelResult, HostId,
-    ManifestParam, PageRefusalCode, PageRequestedOutcome, Panel, PanelError, PanelKind,
-    PanelLifetime, PanelRefresh, PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelResult,
-    PanelResultAppend, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType,
-    PinPanel, PluginAvailability, PluginEntry, PluginPanel, PluginScope, RecordsJson, RefreshKind,
-    RenderStatus, Renderer, ReopenPanel, ReportRender, RequestPage, RequestPanelRefresh,
-    ResultAnnouncement, ResultDescriptor, ResultJson, ResultMark, SaveSetting, ScalarValue,
-    SettingsListing, SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat,
+    EmitEvent, ErrorCode, EventPayload, ExecutionManifest, GetExecutionManifest, GetKind, GetPanel,
+    GetPanelResult, HostId, ManifestParam, PageRefusalCode, PageRequestedOutcome, Panel,
+    PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelRefreshProvenance,
+    PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend, PanelState, PanelSummary,
+    PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability, PluginEntry,
+    PluginPanel, PluginScope, RecordsJson, RefreshKind, RenderStatus, Renderer, ReopenPanel,
+    ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement, ResultDescriptor,
+    ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
+    SkippedPlugin, SpacePlugins, StringFormat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -32,7 +33,9 @@ use tauri::{AppHandle, Emitter, Runtime, State};
 use super::spawn::IpcSkippedPanel;
 use crate::hosts::model::DecimalU64;
 use crate::hosts::outbound::{Outbound, RequestKind};
-use crate::hosts::panels::{PanelReply, RefreshOutcome, SelectionOutcome, SessionPanels};
+use crate::hosts::panels::{
+    EmitOutcome, PanelReply, RefreshOutcome, SelectionOutcome, SessionPanels,
+};
 use crate::hosts::record_bytes::{array_bytes, result_bytes, ResultBytes};
 use crate::hosts::service::HostsService;
 use crate::hosts::text::{display_text, is_blank, panel_error_text};
@@ -682,6 +685,31 @@ pub enum IpcPanelsEvent {
         code: ErrorCode,
         message: String,
     },
+    PanelEventEmitted {
+        host_id: String,
+        native_session: DecimalU64,
+        request: DecimalU64,
+        space: String,
+        panel: String,
+        token: String,
+        cursor: IpcEventCursor,
+    },
+    PanelEventEmitError {
+        host_id: String,
+        native_session: DecimalU64,
+        request: DecimalU64,
+        space: String,
+        panel: String,
+        token: String,
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IpcEventCursor {
+    epoch: DecimalU64,
+    seq: DecimalU64,
 }
 
 /// How a `request_page` ended, tagged by `outcome`.
@@ -943,6 +971,30 @@ pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> 
                 outcome,
             },
             RefreshOutcome::Error { code, message } => IpcPanelsEvent::PanelRefreshError {
+                host_id,
+                native_session: DecimalU64(pending.native_session),
+                request: pending.request.into(),
+                space: pending.space,
+                panel: pending.panel,
+                token: pending.token,
+                code,
+                message,
+            },
+        },
+        PanelReply::Emit { pending, outcome } => match outcome {
+            EmitOutcome::Appended(cursor) => IpcPanelsEvent::PanelEventEmitted {
+                host_id,
+                native_session: DecimalU64(pending.native_session),
+                request: pending.request.into(),
+                space: pending.space,
+                panel: pending.panel,
+                token: pending.token,
+                cursor: IpcEventCursor {
+                    epoch: DecimalU64(cursor.epoch),
+                    seq: DecimalU64(cursor.seq),
+                },
+            },
+            EmitOutcome::Error { code, message } => IpcPanelsEvent::PanelEventEmitError {
                 host_id,
                 native_session: DecimalU64(pending.native_session),
                 request: pending.request.into(),
@@ -1324,6 +1376,41 @@ pub fn request_panel_refresh(
                 result_id: result_id.0,
                 target_generation: target_generation.map(|generation| generation.0),
                 provenance,
+            }
+        })
+}
+
+/// Enqueues emission for a committed draw; `panels-changed` carries the append receipt.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn emit_panel_event(
+    service: State<'_, HostsService>,
+    host_id: String,
+    native_session: DecimalU64,
+    space: String,
+    panel: String,
+    result_id: DecimalU64,
+    target_generation: Option<DecimalU64>,
+    topic: String,
+    payload_json: String,
+    token: String,
+) -> Result<(), String> {
+    let invalid = || "the event payload must be a JSON object of at most 16384 bytes".to_owned();
+    let payload = EventPayload::new(&payload_json).map_err(|_| invalid())?;
+    if !payload.as_str().is_some_and(|raw| raw.starts_with('{')) {
+        return Err(invalid());
+    }
+    service
+        .outbound()
+        .send_emit(&HostId(host_id), native_session.0, token, |request| {
+            EmitEvent {
+                request,
+                space,
+                panel,
+                result_id: result_id.0,
+                target_generation: target_generation.map(|generation| generation.0),
+                topic,
+                payload,
             }
         })
 }
@@ -1833,7 +1920,7 @@ mod tests {
 
     #[test]
     fn v5_refresh_events_match_the_ipc_fixture() {
-        use crate::hosts::outbound::PendingRefresh;
+        use crate::hosts::outbound::PendingDraw;
 
         let fixture = fixture("refresh-event.json");
         let host = HostId(
@@ -1866,7 +1953,7 @@ mod tests {
                 &host,
                 2,
                 SessionPanels::Reply(PanelReply::Refresh {
-                    pending: PendingRefresh {
+                    pending: PendingDraw {
                         request: RequestId(9_007_199_254_740_993 + n),
                         native_session: 2,
                         space: "/work".to_owned(),
@@ -1877,6 +1964,49 @@ mod tests {
                 }),
             );
             assert_eq!(serde_json::to_value(event).unwrap(), fixture[key]);
+        }
+    }
+
+    #[test]
+    fn e4_emit_events_match_the_shared_ipc_fixture() {
+        use crate::hosts::outbound::PendingDraw;
+
+        let contract = fixture("ipc-contract.json");
+        let host = HostId("host-1".to_owned());
+        for (key, outcome) in [
+            (
+                "panelEventEmitted",
+                EmitOutcome::Appended(combine_protocol::EventCursor {
+                    epoch: 9_007_199_254_741_001,
+                    seq: 9_007_199_254_741_003,
+                }),
+            ),
+            (
+                "panelEventEmitError",
+                EmitOutcome::Error {
+                    code: ErrorCode::ResultGone,
+                    message: "the panel draw is no longer offered".to_owned(),
+                },
+            ),
+        ] {
+            let event = reply_event(
+                &host,
+                1,
+                PanelReply::Emit {
+                    pending: PendingDraw {
+                        request: RequestId(9_007_199_254_740_999),
+                        native_session: 1,
+                        space: "/work".to_owned(),
+                        panel: "issues".to_owned(),
+                        token: contract["emitPanelEventInvoke"]["args"]["token"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    },
+                    outcome,
+                },
+            );
+            assert_eq!(serde_json::to_value(event).unwrap(), contract[key], "{key}");
         }
     }
 

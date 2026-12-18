@@ -6,12 +6,15 @@ import {
   PanelRequestError,
   PanelFetchQueue,
   PanelReplies,
+  type PanelEmitOutcome,
+  type PanelEmitReply,
   type PanelRefreshOutcome,
   type PanelRefreshReply,
   type PanelRefreshRequest,
   type PanelResultContent,
   type PanelsEvent,
   type ScalarValue,
+  parsePanelEmitReply,
   parsePanelRefreshReply,
   parsePanelsChanged,
 } from '../model/panels';
@@ -19,6 +22,7 @@ import {
   APPROVE_PANEL_COMMAND,
   CLOSE_PANEL_COMMAND,
   CREATE_AND_PLACE_COMMAND,
+  EMIT_PANEL_EVENT_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_KIND_COMMAND,
   GET_PANEL_COMMAND,
@@ -41,19 +45,28 @@ function failureText(error: unknown): string {
 /** The daemon tolerates 4 unanswered `get_panel_result` requests per connection. */
 export const RESULT_FETCHES_IN_FLIGHT = 4;
 
-const REFRESH_IN_FLIGHT = 4;
-const REFRESH_TIMEOUT_MS = 5_000;
+const DRAW_REQUESTS_IN_FLIGHT = 4;
+const DRAW_REQUEST_TIMEOUT_MS = 5_000;
 
-function refreshToken(): string {
+function drawRequestToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-interface RefreshWait {
-  request: PanelRefreshRequest;
+type DrawOwner = Pick<PanelRefreshRequest, 'hostId' | 'nativeSession' | 'space' | 'panel'>;
+type DrawReply = PanelRefreshReply | PanelEmitReply;
+
+interface DrawWait<Reply> {
+  request: DrawOwner;
   sent: boolean;
-  finish(result: PanelRefreshOutcome | PanelRequestError): void;
-  receive(reply: PanelRefreshReply): void;
+  reject(error: PanelRequestError): void;
+  receive(reply: Reply): void;
+}
+
+function receiveDrawReply<Reply extends DrawReply>(waits: Map<string, DrawWait<Reply>>, reply: Reply): void {
+  const wait = waits.get(reply.token);
+  if (wait?.sent && wait.request.hostId === reply.hostId && wait.request.nativeSession === reply.nativeSession
+    && wait.request.space === reply.space && wait.request.panel === reply.panel) wait.receive(reply);
 }
 
 export function createTauriPanelPort(): PanelPort {
@@ -64,8 +77,9 @@ export function createTauriPanelPort(): PanelPort {
   // next session, even if the same request ID appears there.
   const generations = new Map<string, number>();
   const generation = (hostId: string): number => generations.get(hostId) ?? 0;
-  const refreshWaits = new Map<string, RefreshWait>();
-  const retiredRefreshSessions = new Map<string, DecimalU64>();
+  const refreshWaits = new Map<string, DrawWait<PanelRefreshReply>>();
+  const emitWaits = new Map<string, DrawWait<PanelEmitReply>>();
+  const retiredDrawSessions = new Map<string, DecimalU64>();
 
   const queue = new PanelFetchQueue(async (hostId, space, panel) => {
     await ensureListening();
@@ -137,66 +151,77 @@ export function createTauriPanelPort(): PanelPort {
     return id;
   }
 
-  async function requestPanelRefresh(
-    request: PanelRefreshRequest, signal: AbortSignal, isLive?: () => boolean,
-  ): Promise<PanelRefreshOutcome> {
-    const deadline = performance.now() + REFRESH_TIMEOUT_MS;
+  async function requestDrawEffect<Reply extends DrawReply, Outcome>(
+    operation: 'refresh' | 'event emit',
+    command: string,
+    waits: Map<string, DrawWait<Reply>>,
+    outcome: (reply: Reply) => Outcome | PanelRequestError,
+    request: DrawOwner,
+    signal: AbortSignal,
+    isLive?: () => boolean,
+  ): Promise<Outcome> {
+    const deadline = performance.now() + DRAW_REQUEST_TIMEOUT_MS;
     const { hostId, nativeSession } = request;
     const retired = () => {
-      const last = retiredRefreshSessions.get(hostId);
+      const last = retiredDrawSessions.get(hostId);
       return last !== undefined && compareDecimalU64(nativeSession, last) <= 0;
     };
     const cancelled = () => signal.aborted || isLive?.() === false;
-    const cancelledError = new PanelRequestError(null, 'The panel refresh was cancelled.');
+    const cancelledError = new PanelRequestError(null, `The panel ${operation} was cancelled.`);
     const disconnectedError = new PanelRequestError(null, 'The host disconnected.');
     if (cancelled()) throw cancelledError;
     if (retired()) throw disconnectedError;
     let active = 0;
-    for (const { request: pending } of refreshWaits.values()) {
+    for (const { request: pending } of waits.values()) {
       if (pending.hostId === hostId && pending.nativeSession === nativeSession) active++;
     }
-    if (active >= REFRESH_IN_FLIGHT) throw new PanelRequestError(null, 'Too many panel refresh requests.');
+    if (active >= DRAW_REQUESTS_IN_FLIGHT) throw new PanelRequestError(null, `Too many panel ${operation} requests.`);
 
     let token: string;
-    do { token = refreshToken(); } while (refreshWaits.has(token));
-    const timeout = new PanelRequestError(null, 'No refresh reply from the host within 5 s.');
-    return new Promise<PanelRefreshOutcome>((resolve, reject) => {
-      const wait: RefreshWait = {
+    do { token = drawRequestToken(); } while (waits.has(token));
+    const timeout = new PanelRequestError(null, `No ${operation} reply from the host within 5 s.`);
+    return new Promise<Outcome>((resolve, reject) => {
+      function release(): boolean {
+        if (waits.get(token) !== wait) return false;
+        waits.delete(token);
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+        return true;
+      }
+      const wait: DrawWait<Reply> = {
         request,
         sent: false,
-        finish(result) {
-          if (refreshWaits.get(token) !== wait) return;
-          refreshWaits.delete(token);
-          clearTimeout(timer);
-          signal.removeEventListener('abort', abort);
-          if (result instanceof PanelRequestError) reject(result);
-          else resolve(result);
+        reject(error) {
+          if (release()) reject(error);
         },
         receive(reply) {
-          if (cancelled()) wait.finish(cancelledError);
-          else if (performance.now() >= deadline) wait.finish(timeout);
-          else if (reply.kind === 'panel_refresh_error') wait.finish(new PanelRequestError(reply.code, reply.message));
-          else wait.finish({ outcome: reply.outcome });
+          if (cancelled()) wait.reject(cancelledError);
+          else if (performance.now() >= deadline) wait.reject(timeout);
+          else if (release()) {
+            const result = outcome(reply);
+            if (result instanceof PanelRequestError) reject(result);
+            else resolve(result);
+          }
         },
       };
-      const abort = () => wait.finish(cancelledError);
-      const timer = setTimeout(() => wait.finish(timeout), Math.max(0, deadline - performance.now()));
-      refreshWaits.set(token, wait);
+      const abort = () => wait.reject(cancelledError);
+      const timer = setTimeout(() => wait.reject(timeout), Math.max(0, deadline - performance.now()));
+      waits.set(token, wait);
       signal.addEventListener('abort', abort, { once: true });
 
       void enqueue();
       async function enqueue(): Promise<void> {
         try {
           await ensureListening();
-          if (refreshWaits.get(token) !== wait) return;
-          if (cancelled()) return wait.finish(cancelledError);
-          if (retired()) return wait.finish(disconnectedError);
-          if (performance.now() >= deadline) return wait.finish(timeout);
+          if (waits.get(token) !== wait) return;
+          if (cancelled()) return wait.reject(cancelledError);
+          if (retired()) return wait.reject(disconnectedError);
+          if (performance.now() >= deadline) return wait.reject(timeout);
           // The reply can arrive during invoke. Native already matched the wire request ID.
           wait.sent = true;
-          await invoke(REQUEST_PANEL_REFRESH_COMMAND, { ...request, token });
+          await invoke(command, { ...request, token });
         } catch (error) {
-          wait.finish(new PanelRequestError(null, failureText(error)));
+          wait.reject(new PanelRequestError(null, failureText(error)));
         }
       }
     });
@@ -208,24 +233,29 @@ export function createTauriPanelPort(): PanelPort {
         const payload = asRecord(event.payload, 'panels event');
         const refresh = parsePanelRefreshReply(payload);
         if (refresh !== null) {
-          const wait = refreshWaits.get(refresh.token);
-          if (wait?.sent && wait.request.hostId === refresh.hostId && wait.request.nativeSession === refresh.nativeSession
-            && wait.request.space === refresh.space && wait.request.panel === refresh.panel) wait.receive(refresh);
+          receiveDrawReply(refreshWaits, refresh);
           return;
         }
-        // A host without registration does not identify a disconnected refresh owner.
+        const emitted = parsePanelEmitReply(payload);
+        if (emitted !== null) {
+          receiveDrawReply(emitWaits, emitted);
+          return;
+        }
+        // A host without registration does not identify a disconnected draw owner.
         if (payload.kind === 'disconnected' && payload.nativeSession === undefined) return;
         const parsed = parsePanelsChanged(payload);
         replies.onEvent(parsed);
         if (parsed.kind === 'disconnected') {
           const { hostId, nativeSession } = parsed;
-          const previous = retiredRefreshSessions.get(hostId);
+          const previous = retiredDrawSessions.get(hostId);
           if (previous === undefined || compareDecimalU64(nativeSession, previous) > 0) {
-            retiredRefreshSessions.set(hostId, nativeSession);
+            retiredDrawSessions.set(hostId, nativeSession);
           }
-          for (const wait of refreshWaits.values()) {
-            if (wait.request.hostId === hostId && wait.request.nativeSession === nativeSession) {
-              wait.finish(new PanelRequestError(null, 'The host disconnected.'));
+          for (const waits of [refreshWaits, emitWaits]) {
+            for (const wait of waits.values()) {
+              if (wait.request.hostId === hostId && wait.request.nativeSession === nativeSession) {
+                wait.reject(new PanelRequestError(null, 'The host disconnected.'));
+              }
             }
           }
           generations.set(parsed.hostId, generation(parsed.hostId) + 1);
@@ -279,7 +309,24 @@ export function createTauriPanelPort(): PanelPort {
       const id = await send(REQUEST_PAGE_COMMAND, hostId, { hostId, space, panel, cursor });
       return replies.waitPage(hostId, id);
     },
-    requestPanelRefresh,
+    requestPanelRefresh(request, signal, isLive): Promise<PanelRefreshOutcome> {
+      return requestDrawEffect(
+        'refresh', REQUEST_PANEL_REFRESH_COMMAND, refreshWaits,
+        (reply) => reply.kind === 'panel_refresh_error' ? new PanelRequestError(reply.code, reply.message) : { outcome: reply.outcome },
+        request, signal, isLive,
+      );
+    },
+    emitPanelEvent({ hostId, nativeSession, space, panel, resultId, targetGeneration, topic, payloadJson }, signal, isLive): Promise<PanelEmitOutcome> {
+      const request = {
+        hostId, nativeSession, space, panel, resultId, topic, payloadJson,
+        ...(targetGeneration === undefined ? {} : { targetGeneration }),
+      };
+      return requestDrawEffect(
+        'event emit', EMIT_PANEL_EVENT_COMMAND, emitWaits,
+        (reply) => reply.kind === 'panel_event_emit_error' ? new PanelRequestError(reply.code, reply.message) : { cursor: reply.cursor },
+        request, signal, isLive,
+      );
+    },
     fetchExecutionManifest: fetchManifest,
     approvePanel: (hostId, space, panel, manifestHash) =>
       act(APPROVE_PANEL_COMMAND, hostId, { hostId, space, panel, manifestHash }),

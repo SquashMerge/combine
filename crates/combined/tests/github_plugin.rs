@@ -1063,6 +1063,7 @@ impl Fixture {
                         record_schema: order.record_schema(),
                     },
                     view: Some(view),
+                    emission: None,
                 },
                 RunFence::new(),
             )

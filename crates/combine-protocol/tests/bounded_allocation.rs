@@ -239,6 +239,24 @@ fn bounded<M: WireMessage + std::fmt::Debug>(
     slice
 }
 
+#[test]
+fn an_oversize_emit_payload_is_neither_copied_nor_parsed_into_a_tree() {
+    let head = r#"{"type":"emit_event","request":19,"space":"/work","panel":"issues","result_id":7,"topic":"plugin/issues/chosen","payload":"#;
+    let string = one_long_value(&format!(r#"{head}""#), br"\u00e9", "\"");
+    let array = full_control_frame(&format!("{head}["), |_| "null,".to_owned(), "null]");
+    for wire in [string, array] {
+        assert_eq!(wire.len(), FRAME_CAP + 4);
+        let usage = bounded::<ClientMessage>("oversize emit payload", &wire, FRAME_CAP, SLACK);
+        assert!(usage.largest <= SLACK, "{usage:?}");
+        assert!(usage.retained < 1024, "{usage:?}");
+        let (ClientMessage::EmitEvent(emit), _) = ClientMessage::decode(&wire).unwrap() else {
+            panic!("expected emit_event");
+        };
+        assert_eq!(emit.request, RequestId(19));
+        assert!(emit.payload.as_str().is_none());
+    }
+}
+
 /// Decodes `wire` both ways and expects `BadJson` with a capped detail. Checks the slice
 /// decode's live peak against `live_max` (the stream read's against that and its frame buffer),
 /// and what the error keeps against [`KEPT_ERROR`].

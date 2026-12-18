@@ -6,19 +6,28 @@ use combine_protocol::{DaemonMessage, Mcp};
 
 use super::Server;
 use crate::core::{
-    ConnectionId, EventBus, EventPoll, EventStreamEnded, EventStreamOpened, EventStreamRefusal,
-    EventStreamSpec, EventStreams, PanelApiError,
+    AppendTime, ConnectionId, EventBus, EventPoll, EventStreamEnded, EventStreamOpened,
+    EventStreamRefusal, EventStreamSpec, EventStreams, EventType, PanelApiError,
 };
 use crate::mcp_server::{event_stream_audit, stream_notification, CancelKey};
-use crate::model::{EventCursor, Millis, SpaceId};
+use crate::model::{ContentHash, EventCursor, SpaceId};
 
 impl Server {
     /// The space's head, creating its bus when it has none, and the events after `after`. With
     /// no cursor the poll starts at the head and carries no events.
-    pub(super) fn poll_events(&mut self, space: &SpaceId, after: Option<EventCursor>) -> EventPoll {
+    pub(super) fn poll_events(
+        &mut self,
+        space: &SpaceId,
+        event_type: &EventType,
+        after: Option<EventCursor>,
+    ) -> Option<EventPoll> {
+        let schema_digest = match event_type {
+            EventType::Plugin(name) => Some(self.plugin_event_schema(space, name)?),
+            _ => None,
+        };
         let at = self.append_time();
         let head = self.bus.head_cursor(space, at, self.driver.core_mut());
-        match after {
+        let mut poll = match after {
             Some(cursor) => {
                 let read = self.bus.read(space, Some(cursor));
                 EventPoll::from_read(head, read, at.time_ms)
@@ -28,8 +37,21 @@ impl Server {
                 events: Vec::new(),
                 missed: false,
                 now_ms: at.time_ms,
+                schema_digest: None,
             },
-        }
+        };
+        poll.schema_digest = schema_digest;
+        Some(poll)
+    }
+
+    pub(super) fn plugin_event_schema(&self, space: &SpaceId, name: &str) -> Option<ContentHash> {
+        Some(
+            self.scheduler
+                .plugin_events(space)?
+                .declarations
+                .get(name)?
+                .schema_digest,
+        )
     }
 
     /// Opens an `events/stream` of `space` for `conn`'s channel, and writes its `opened` line.
@@ -52,12 +74,23 @@ impl Server {
             return Err(PanelApiError::Stopped);
         };
         let cancelled = link.running_cancelled();
+        if cancelled {
+            return Ok(Err(EventStreamRefusal::Cancelled));
+        }
+        if let EventType::Plugin(name) = &spec.filter.event_type {
+            if self.plugin_event_schema(&space, name).is_none() {
+                return Ok(Err(EventStreamRefusal::UnknownTopic));
+            }
+        }
         let subscribed = spec
             .filter
             .own
             .as_ref()
             .is_some_and(|terminal| self.delivery.delivery_of(terminal).is_some());
-        let line = (spec.filter.own.clone(), spec.filter.event_type.name());
+        let line = (
+            spec.filter.own.clone(),
+            spec.filter.event_type.name().to_owned(),
+        );
         let at = self.append_time();
         let opened = self.event_streams.open(
             conn,
@@ -65,7 +98,7 @@ impl Server {
             id_text,
             space,
             spec,
-            cancelled,
+            false,
             subscribed,
             &mut self.bus,
             at,
@@ -76,7 +109,7 @@ impl Server {
             self.audit.record(&event_stream_audit(
                 &opened.space,
                 terminal.as_ref(),
-                name,
+                &name,
                 true,
             ));
         }
@@ -101,10 +134,15 @@ impl Server {
         self.audit.record(&event_stream_audit(
             &ended.space,
             ended.terminal.as_ref(),
-            ended.name,
+            &ended.name,
             false,
         ));
     }
+}
+
+pub(super) struct DirectEventBudget {
+    pub limit: usize,
+    pub used: usize,
 }
 
 /// Adds to `batch` what `conn`'s event streams have due, as `mcp` frames. `budget` bounds the
@@ -115,15 +153,15 @@ impl Server {
 pub(super) fn push_event_streams(
     streams: &mut EventStreams<CancelKey>,
     bus: &EventBus,
+    schema_for: impl Fn(&SpaceId, &str) -> Option<ContentHash>,
     conn: ConnectionId,
-    now: Millis,
-    wall_ms: u64,
-    budget: usize,
+    at: AppendTime,
+    budget: DirectEventBudget,
     batch: &mut Vec<DaemonMessage>,
 ) {
-    let mut remaining = budget;
-    let mut first = true;
-    streams.pull(conn, bus, now, wall_ms, |id_text, out| {
+    let mut remaining = budget.limit.saturating_sub(budget.used);
+    let mut first = budget.used == 0;
+    streams.pull(conn, bus, at.now, at.time_ms, schema_for, |id_text, out| {
         let Some(message) = stream_notification(id_text, &out) else {
             return true;
         };
@@ -144,7 +182,7 @@ mod tests {
     use serde_json::value::RawValue;
     use serde_json::Value;
 
-    use super::push_event_streams;
+    use super::{push_event_streams, DirectEventBudget};
     use crate::core::{
         AppendTime, ConnectionId, EventBus, EventFilter, EventLimits, EventStreamSpec,
         EventStreams, EventType, IdSource,
@@ -217,7 +255,18 @@ mod tests {
         budget: usize,
     ) -> Vec<(String, u64, usize)> {
         let mut batch = Vec::new();
-        push_event_streams(streams, bus, CONN, Millis(0), 0, budget, &mut batch);
+        push_event_streams(
+            streams,
+            bus,
+            |_, _| None,
+            CONN,
+            at(0),
+            DirectEventBudget {
+                limit: budget,
+                used: 0,
+            },
+            &mut batch,
+        );
         batch
             .into_iter()
             .map(|message| {

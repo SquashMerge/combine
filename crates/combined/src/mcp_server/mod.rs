@@ -23,15 +23,15 @@ mod skills;
 mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use combine_protocol::JsonRpcMessage;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::core::{EventLimits, PanelApiError, ResolvedCaller, TokenBucket};
-use crate::model::{Millis, SpaceId};
+use crate::core::{EventLimits, PanelApiError, ResolvedCaller};
+use crate::model::SpaceId;
 use era::{Caching, Era, EraRead};
 use jsonrpc::{
     clip, echoable_id, error_reply, nests_deeper_than, result_reply, salvage_id, Envelope,
@@ -42,7 +42,9 @@ pub use api::PanelApi;
 pub use audit::{McpAudit, StderrAudit};
 pub use cancel::{prescan, CancelKey, Prescan};
 pub use era::{MODERN_VERSIONS, PROTOCOL_VERSION_MAX_BYTES};
-pub use events::{event_stream_audit, id_in_flight_reply, stream_notification};
+pub use events::{
+    event_stream_audit, id_in_flight_reply, list_changed_notification, stream_notification,
+};
 
 /// The most bytes of one JSON-RPC message: the frame cap.
 pub const MCP_MESSAGE_MAX_BYTES: usize = 1 << 20;
@@ -148,10 +150,6 @@ pub struct McpServer {
     options: McpOptions,
     audit: Arc<dyn McpAudit>,
     events: EventLimits,
-    /// The channel's `emit_event` rate: one bucket per `McpServer`, which is one per channel.
-    emit_bucket: Mutex<TokenBucket>,
-    /// The bucket's zero: its clock counts from when the channel started.
-    origin: Instant,
 }
 
 #[derive(Deserialize, Default)]
@@ -171,15 +169,12 @@ struct CallParams<'a> {
 impl McpServer {
     pub fn new(caller: ResolvedCaller, options: McpOptions, audit: Arc<dyn McpAudit>) -> McpServer {
         let events = EventLimits::default();
-        let origin = Instant::now();
         McpServer {
             space: ChannelSpace::new(caller.space.clone()),
             caller,
             options,
             audit,
             events,
-            emit_bucket: Mutex::new(emit_bucket(&events)),
-            origin,
         }
     }
 
@@ -195,20 +190,10 @@ impl McpServer {
         self.space.get()
     }
 
-    /// Follows `events` instead of the default limits, with a full channel bucket.
+    /// Follows `events` instead of the default limits.
     pub fn with_events(mut self, events: EventLimits) -> McpServer {
-        self.emit_bucket = Mutex::new(emit_bucket(&events));
         self.events = events;
         self
-    }
-
-    /// Takes one token of the channel's `emit_event` bucket: `false` when it is empty.
-    fn take_emit_token(&self) -> bool {
-        let now = Millis(u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX));
-        self.emit_bucket
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take(now)
     }
 
     /// Answers one JSON-RPC message: `None` for a notification, a response, or a call
@@ -252,7 +237,12 @@ impl McpServer {
                 ));
             }
         };
-        if envelope.method.is_none() && (envelope.result.is_some() || envelope.error.is_some()) {
+        // Keep the existing methodless classification: only non-null replies are ignored.
+        if envelope.method.is_none()
+            && [envelope.result, envelope.error]
+                .into_iter()
+                .any(|field| field.is_some_and(|raw| raw.get() != "null"))
+        {
             return None;
         }
         let Some(raw_id) = envelope.id else {
@@ -292,7 +282,22 @@ impl McpServer {
         };
         match read {
             EraRead::Legacy => self.legacy(id, method, envelope.params, api, closed),
-            EraRead::Modern => self.modern(id, raw_id, method, envelope.params, api, closed),
+            EraRead::Modern => {
+                if !message.trim_start().starts_with('{')
+                    || envelope.result.is_some()
+                    || envelope.error.is_some()
+                {
+                    return Some(error_reply(
+                        Some(id),
+                        INVALID_REQUEST,
+                        "Invalid Request: expected a request object",
+                    ));
+                }
+                if let Err(error) = api.enroll_events() {
+                    return Some(events::api_error(id, &error));
+                }
+                self.modern(id, raw_id, method, envelope.params, api, closed)
+            }
             EraRead::Refused(reply) => Some(reply),
         }
     }
@@ -322,7 +327,7 @@ impl McpServer {
 
     /// Answers a modern request, whose version and capabilities `era::read` already checked.
     /// `ping` is gone in this era. `resources/*` and `skills/*` answer from the built-in skills.
-    /// `events/list` and `events/poll` answer from the space's bus, `events/stream` hands an event
+    /// `events/list` reads the space's catalogue; `events/poll` reads its bus. `events/stream` hands an event
     /// stream to the server loop and answers nothing once it is open; the webhook methods are
     /// refused.
     fn modern(
@@ -346,7 +351,13 @@ impl McpServer {
             "resources/read" => Some(resources::read(id, params, skills::catalog().resources())),
             "skills/list" => Some(skills::list_result(id, params)),
             "skills/get" => Some(skills::get_result(id, params)),
-            "events/list" => Some(events::list_result(id)),
+            "events/list" => Some(events::list_result(
+                id,
+                params,
+                api,
+                &self.space(),
+                self.events.list_topics_max,
+            )),
             "events/poll" => Some(self.events_poll(id, params, api)),
             "events/stream" => self.events_stream(id, raw_id, params, api),
             "events/subscribe" | "events/unsubscribe" => Some(events::webhook_refusal(id)),
@@ -393,8 +404,7 @@ impl McpServer {
                 &format!("Unknown tool: {}", clip(&name, NAME_TEXT_MAX)),
             ));
         };
-        let result = self.run_tool(tool, call.arguments, api, closed, id, era)?;
-        Some(result_reply(Some(id), &result))
+        self.run_tool(tool, call.arguments, api, closed, id, era)
     }
 }
 
@@ -404,10 +414,6 @@ fn method_not_found(id: &str, method: &str) -> JsonRpcMessage {
         METHOD_NOT_FOUND,
         &format!("Method not found: {}", clip(method, NAME_TEXT_MAX)),
     )
-}
-
-fn emit_bucket(events: &EventLimits) -> TokenBucket {
-    TokenBucket::full(events.emit_per_sec, events.emit_burst, Millis(0))
 }
 
 fn initialize_result(params: &InitializeParams) -> String {
