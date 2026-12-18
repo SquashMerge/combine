@@ -5,7 +5,9 @@
 DIR holds the reference files: LICENSE, THIRD-PARTY-NOTICES.txt and pele-LICENSE (the Pele
 notice). An ARTIFACT is a macOS Combine.app directory, a combined-*.tar.gz or a .deb. Each must
 hold LICENSE and the notices file as regular files, byte-equal to the references, and the
-notices file must contain the Pele notice.
+notices file must contain the Pele notice. In an app they sit in Contents/Resources (both real
+directories inside the app); in a .deb, in usr/lib/Combine/ of its one data archive; in an
+archive, each required path must appear exactly once.
 
 The checker only reads files: it never runs an artifact and never extracts an archive. An
 AppImage is refused, since reading it means running it.
@@ -24,6 +26,8 @@ import tarfile
 from pathlib import Path
 
 RESOURCE_NAMES = ("LICENSE", "THIRD-PARTY-NOTICES.txt")
+# Tauri's Debian bundler copies resources to usr/lib/<productName>/ (tauri.conf.json).
+DEB_RESOURCE_DIR = "usr/lib/Combine"
 REF_NAMES = ("LICENSE", "THIRD-PARTY-NOTICES.txt", "pele-LICENSE")
 
 
@@ -41,22 +45,46 @@ def strip_dot(name):
     return name
 
 
-def tar_files(mode, path=None, data=None):
-    """A name to bytes map of the regular members, read without extracting."""
+def tar_files(mode, wanted, path=None, data=None):
+    """A name to bytes map of the members named in `wanted`, read without extracting.
+
+    A wanted name must appear exactly once, as a regular file: a second entry at the same path
+    (which would replace the first when extracted) or a link, directory or other non-regular
+    entry there is a problem. Other members are ignored.
+    """
     try:
         with tarfile.open(path, mode, fileobj=io.BytesIO(data) if data is not None else None) as tar:
             files = {}
+            problems = []
             for member in tar:
-                if member.isreg():
-                    handle = tar.extractfile(member)
-                    files[strip_dot(member.name)] = handle.read() if handle else b""
-            return files
+                name = strip_dot(member.name)
+                if name not in wanted:
+                    continue
+                if name in files:
+                    problems.append("%s appears more than once" % name)
+                    continue
+                if not member.isreg():
+                    problems.append("%s is not a regular file" % name)
+                    files[name] = None
+                    continue
+                handle = tar.extractfile(member)
+                files[name] = handle.read() if handle else b""
     except (tarfile.TarError, OSError, EOFError) as err:
         raise Problem("can't read the archive: %s" % err)
+    if problems:
+        raise Problem("; ".join(problems))
+    return files
 
 
 def check_app(path):
     shipped = {}
+    for rel in ("Contents", "Contents/Resources"):
+        try:
+            mode = os.lstat(os.path.join(path, rel)).st_mode
+        except OSError:
+            raise Problem("%s is missing" % rel)
+        if not stat.S_ISDIR(mode):
+            raise Problem("%s is not a directory inside the app" % rel)
     plist = os.path.join(path, "Contents", "Info.plist")
     if not os.path.isfile(plist):
         raise Problem("Contents/Info.plist is missing")
@@ -76,7 +104,8 @@ def check_app(path):
 
 def check_tarball(path):
     top = os.path.basename(path)[: -len(".tar.gz")]
-    files = tar_files("r:gz", path=path)
+    wanted = {"%s/%s" % (top, name) for name in RESOURCE_NAMES + ("combined",)}
+    files = tar_files("r:gz", wanted, path=path)
     problems = []
     for name in RESOURCE_NAMES + ("combined",):
         if "%s/%s" % (top, name) not in files:
@@ -105,28 +134,30 @@ def ar_members(data):
 
 
 def check_deb(path):
-    with open(path, "rb") as handle:
-        members = ar_members(handle.read())
-    data = [(name, body) for name, body in members if name.startswith("data.tar")]
-    if not data:
-        raise Problem("no data.tar member")
-    name, body = data[0]
     try:
-        files = tar_files("r:*", data=body)
+        with open(path, "rb") as handle:
+            members = ar_members(handle.read())
+    except OSError as err:
+        raise Problem("can't read the package: %s" % err)
+    names = [name for name, _ in members]
+    # A Debian binary package: debian-binary first, then one control and one data archive.
+    if not names or names[0] != "debian-binary":
+        raise Problem("not a Debian package: debian-binary is not the first member")
+    if len([n for n in names if n.startswith("control.tar")]) != 1:
+        raise Problem("not a Debian package: expected one control.tar member")
+    data = [(name, body) for name, body in members if name.startswith("data.tar")]
+    if len(data) != 1:
+        raise Problem("expected one data.tar member, found %d" % len(data))
+    name, body = data[0]
+    wanted = {"%s/%s" % (DEB_RESOURCE_DIR, n) for n in RESOURCE_NAMES}
+    try:
+        files = tar_files("r:*", wanted, data=body)
     except Problem as err:
         raise Problem("%s: %s" % (name, err))
-    dirs = {}
-    for member_name, body in files.items():
-        parts = member_name.split("/")
-        if len(parts) == 4 and parts[:2] == ["usr", "lib"] and parts[3] in RESOURCE_NAMES:
-            dirs.setdefault(parts[2], {})[parts[3]] = body
-    complete = sorted(d for d, held in dirs.items() if len(held) == len(RESOURCE_NAMES))
-    if len(complete) != 1:
-        raise Problem(
-            "expected exactly one usr/lib/<dir>/ holding %s; found %s"
-            % (" and ".join(RESOURCE_NAMES), ", ".join(complete) or "none")
-        )
-    return dirs[complete[0]], "usr/lib/%s/" % complete[0]
+    missing = sorted(w for w in wanted if w not in files)
+    if missing:
+        raise Problem("%s: %s missing" % (name, ", ".join(missing)))
+    return {n: files["%s/%s" % (DEB_RESOURCE_DIR, n)] for n in RESOURCE_NAMES}, DEB_RESOURCE_DIR + "/"
 
 
 def load_refs(ref_dir):

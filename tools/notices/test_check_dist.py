@@ -59,7 +59,7 @@ class Fixture:
                 target.write_bytes(notices)
         return app
 
-    def tarball(self, top="combined-1.0.0-x", license_bytes=LICENSE, notices=NOTICES, binary=True):
+    def tarball(self, top="combined-1.0.0-x", license_bytes=LICENSE, notices=NOTICES, binary=True, extra=()):
         path = self.art / "combined-1.0.0-x.tar.gz"
         with tarfile.open(str(path), "w:gz") as tar:
             members = {"._LICENSE": b"appledouble", "combine": SCRIPT_BODY}
@@ -74,9 +74,11 @@ class Fixture:
                 info.size = len(data)
                 info.mode = 0o755
                 tar.addfile(info, io.BytesIO(data))
+            for info in extra:
+                tar.addfile(info)
         return path
 
-    def deb(self, dirs=None, license_bytes=LICENSE, notices=NOTICES, compression="gz"):
+    def deb(self, dirs=None, license_bytes=LICENSE, notices=NOTICES, compression="gz", members=None, extra=()):
         if dirs is None:
             dirs = {"Combine": ("LICENSE", "THIRD-PARTY-NOTICES.txt")}
         raw = io.BytesIO()
@@ -89,17 +91,22 @@ class Fixture:
                     info = tarfile.TarInfo("./usr/lib/%s/%s" % (folder, name))
                     info.size = len(data)
                     tar.addfile(info, io.BytesIO(data))
+            for info in extra:
+                tar.addfile(info)
         if compression == "gz":
             data_name, data = "data.tar.gz", gzip.compress(raw.getvalue())
         else:
             data_name, data = "data.tar.zst", b"\x28\xb5\x2f\xfd" + raw.getvalue()
         path = self.art / "combine_1.0.0_arm64.deb"
         out = b"!<arch>\n"
-        for name, body in (
-            ("debian-binary", b"2.0\n"),
-            ("control.tar.gz", gzip.compress(b"")),
-            (data_name, data),
-        ):
+        parts = {
+            "debian-binary": b"2.0\n",
+            "control.tar.gz": gzip.compress(b""),
+            "data": (data_name, data),
+        }
+        order = members if members is not None else ("debian-binary", "control.tar.gz", "data")
+        for key in order:
+            name, body = parts[key] if key == "data" else (key, parts[key])
             header = ("%-16s%-12s%-6s%-6s%-8s%-10d`\n" % (name + "/", "0", "0", "0", "100644", len(body)))
             out += header.encode("ascii") + body + (b"\n" if len(body) % 2 else b"")
         path.write_bytes(out)
@@ -148,7 +155,7 @@ class CheckDistTest(unittest.TestCase):
     def test_each_type_fails_on_a_missing_license(self):
         self.assert_fails(self.fx.app(license_bytes=None), "Resources/LICENSE is missing")
         self.assert_fails(self.fx.tarball(license_bytes=None), "/LICENSE is missing")
-        self.assert_fails(self.fx.deb(license_bytes=None), "expected exactly one usr/lib")
+        self.assert_fails(self.fx.deb(license_bytes=None), "usr/lib/Combine/LICENSE missing")
 
     def test_each_type_fails_on_a_license_off_by_one_byte(self):
         off = LICENSE[:-1] + b"!"
@@ -159,7 +166,7 @@ class CheckDistTest(unittest.TestCase):
     def test_each_type_fails_on_a_missing_notices_file(self):
         self.assert_fails(self.fx.app(notices=None), "THIRD-PARTY-NOTICES.txt is missing")
         self.assert_fails(self.fx.tarball(notices=None), "THIRD-PARTY-NOTICES.txt is missing")
-        self.assert_fails(self.fx.deb(notices=None), "expected exactly one usr/lib")
+        self.assert_fails(self.fx.deb(notices=None), "usr/lib/Combine/THIRD-PARTY-NOTICES.txt missing")
 
     def test_each_type_fails_on_a_differing_notices_file(self):
         other = NOTICES + b"x"
@@ -190,7 +197,57 @@ class CheckDistTest(unittest.TestCase):
 
     def test_deb_fails_when_files_sit_in_different_dirs(self):
         deb = self.fx.deb(dirs={"One": ("LICENSE",), "Two": ("THIRD-PARTY-NOTICES.txt",)})
-        self.assert_fails(deb, "found none")
+        self.assert_fails(deb, "usr/lib/Combine/LICENSE")
+
+    def test_deb_fails_when_the_files_sit_outside_the_app_dir(self):
+        deb = self.fx.deb(dirs={"Unrelated": ("LICENSE", "THIRD-PARTY-NOTICES.txt")})
+        self.assert_fails(deb, "usr/lib/Combine/LICENSE")
+
+    def test_deb_fails_when_it_is_not_a_debian_package(self):
+        self.assert_fails(self.fx.deb(members=("data",)), "not a Debian package")
+        self.assert_fails(self.fx.deb(members=("debian-binary", "data")), "expected one control.tar")
+
+    def test_deb_fails_on_a_later_symlink_at_a_required_path(self):
+        link = tarfile.TarInfo("usr/lib/Combine/THIRD-PARTY-NOTICES.txt")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../../../nowhere"
+        self.assert_fails(self.fx.deb(extra=(link,)), "appears more than once")
+
+    def test_a_missing_deb_is_reported_with_the_other_artifacts(self):
+        good = self.fx.tarball()
+        missing = self.fx.art / "combine_9.9.9_arm64.deb"
+        result = self.fx.run(good, missing)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("check_dist: ok %s" % good, result.stdout)
+        self.assertIn("check_dist: %s: can't read the package" % missing, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_tarball_fails_on_a_later_symlink_at_a_required_path(self):
+        link = tarfile.TarInfo("combined-1.0.0-x/THIRD-PARTY-NOTICES.txt")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../nowhere"
+        self.assert_fails(self.fx.tarball(extra=(link,)), "appears more than once")
+
+    def test_tarball_fails_on_a_symlink_at_a_required_path(self):
+        link = tarfile.TarInfo("./combined-1.0.0-x/THIRD-PARTY-NOTICES.txt")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../nowhere"
+        self.assert_fails(self.fx.tarball(notices=None, extra=(link,)), "is not a regular file")
+
+    def test_app_fails_on_a_symlinked_resources_dir(self):
+        app = self.fx.app()
+        resources = app / "Contents" / "Resources"
+        outside = self.fx.art / "outside"
+        shutil.move(str(resources), str(outside))
+        resources.symlink_to(outside)
+        self.assert_fails(app, "Contents/Resources is not a directory inside the app")
+
+    def test_app_fails_on_a_symlinked_contents_dir(self):
+        app = self.fx.app()
+        outside = self.fx.art / "outside-contents"
+        shutil.move(str(app / "Contents"), str(outside))
+        (app / "Contents").symlink_to(outside)
+        self.assert_fails(app, "Contents is not a directory inside the app")
 
     def test_deb_fails_on_an_unreadable_compression(self):
         self.assert_fails(self.fx.deb(compression="zst"), "data.tar.zst")
@@ -226,6 +283,7 @@ class CheckDistTest(unittest.TestCase):
             {"../../LICENSE": "LICENSE", "../../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt"},
         )
         self.assertEqual(tuple(resources.values()), module.RESOURCE_NAMES)
+        self.assertEqual(module.DEB_RESOURCE_DIR, "usr/lib/%s" % conf["productName"])
 
 
 if __name__ == "__main__":
