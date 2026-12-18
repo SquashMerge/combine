@@ -436,6 +436,9 @@ pub fn name_adopted_tabs(
         templates.error.is_none() && templates.skipped.is_empty(),
         "{templates:?}"
     );
+    bridge.close_stdin();
+    require_clean_exit("listing bridge", bridge.wait_exit())?;
+    drop(bridge);
     let source = |panel: &str| {
         let info = templates
             .templates
@@ -456,6 +459,7 @@ pub fn name_adopted_tabs(
     .into_iter()
     .enumerate()
     {
+        let (mut bridge, _) = BridgeClient::open(scratch, daemon.socket());
         let prior = read_layout(target)?;
         let request = RequestId(10 + index as u64 * 2);
         bridge.send(&ClientMessage::SpawnTerminal(SpawnTerminal {
@@ -511,6 +515,10 @@ pub fn name_adopted_tabs(
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        bridge.close_stdin();
+        require_clean_exit("spawn bridge", bridge.wait_exit())?;
+        drop(bridge);
+
         let mut next: Value =
             serde_json::from_str(prior.value.get()).map_err(|error| error.to_string())?;
         let mut tab = stand_in_tab(&format!("adopted-{index}"), address);
@@ -546,8 +554,6 @@ pub fn name_adopted_tabs(
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    bridge.close_stdin();
-    require_clean_exit("bridge", bridge.wait_exit())?;
     daemon.terminate();
     require_clean_exit("daemon", daemon.wait_exit())
 }

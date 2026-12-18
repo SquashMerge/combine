@@ -74,6 +74,8 @@ pub(super) struct Job {
     space: String,
     name: String,
     deadline: Instant,
+    #[cfg(all(test, feature = "test-support"))]
+    after_set_drain: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Job {
@@ -99,6 +101,8 @@ impl Job {
             space,
             name,
             deadline: started + TOTAL,
+            #[cfg(all(test, feature = "test-support"))]
+            after_set_drain: Default::default(),
         })
     }
 
@@ -155,6 +159,8 @@ impl Job {
             control,
             control_frames,
             subscription,
+            #[cfg(all(test, feature = "test-support"))]
+            after_set_drain: self.after_set_drain.lock().unwrap().take(),
         };
         self.on_pair(&mut pair, conflicts, first_read).await
     }
@@ -289,6 +295,8 @@ struct Pair {
     control: Connection,
     control_frames: mpsc::UnboundedReceiver<Frame>,
     subscription: Subscription,
+    #[cfg(all(test, feature = "test-support"))]
+    after_set_drain: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Pair {
@@ -309,19 +317,46 @@ impl Pair {
             .drive(&mut self.control_frames, deadline, self.control.reserve())
             .await?
             .ok_or(Interrupted::Lost)?;
-        // This subscription belongs to this pair only. Apply any queued invalidations again
-        // just before enqueue: a replacement subscription never gets to use this snapshot.
         self.subscription.drain(deadline)?;
-        if !matches!(
-            self.control_frames.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ) {
-            return Err(Interrupted::Lost.into());
+        #[cfg(all(test, feature = "test-support"))]
+        if write {
+            if let Some(reached) = self.after_set_drain.take() {
+                reached
+                    .send(())
+                    .expect("fake core waiting for the set cutoff");
+                timeout_at(deadline, async {
+                    while self.subscription.frames.is_empty()
+                        && !self.subscription.frames.is_closed()
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .map_err(|_| Interrupted::TimedOut)?;
+            }
         }
-        let call = self
-            .control
-            .enqueue_raw(permit, request, deadline)
-            .map_err(Interrupted::from)?;
+        let call = loop {
+            // Serialize the last validity check and enqueue with publication by this pair's
+            // subscription reader. Parse any queued frames outside the gate.
+            if let Some(_idle) = self
+                .subscription
+                .connection
+                .idle_raw_reader(&self.subscription.frames)
+                .map_err(Interrupted::from)?
+            {
+                if !matches!(
+                    self.control_frames.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ) {
+                    return Err(Interrupted::Lost.into());
+                }
+                break self
+                    .control
+                    .enqueue_raw(permit, request, deadline)
+                    .map_err(Interrupted::from)?;
+            }
+            self.subscription.drain(deadline)?;
+        };
         let id = call.id();
         match self
             .subscription
@@ -363,7 +398,7 @@ impl Pair {
 }
 
 struct Subscription {
-    _connection: Connection,
+    connection: Connection,
     writer: mpsc::Sender<Vec<u8>>,
     frames: mpsc::UnboundedReceiver<Frame>,
     channel: u32,
@@ -408,7 +443,7 @@ impl Subscription {
         }
         let writer = connection.sender().ok_or(Interrupted::Lost)?;
         Ok(Self {
-            _connection: connection,
+            connection,
             writer,
             frames,
             channel: snapshot.channel.get(),
@@ -879,6 +914,7 @@ mod tests {
         use combine_protocol::TermId;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::{UnixListener, UnixStream};
+        use tokio::sync::oneshot;
         use tokio::time::timeout;
 
         use super::*;
@@ -918,6 +954,7 @@ mod tests {
                     space: "s".into(),
                     name: "name".into(),
                     deadline: Instant::now() + TOTAL,
+                    after_set_drain: Default::default(),
                 }
             }
 
@@ -980,6 +1017,7 @@ mod tests {
                             control,
                             control_frames,
                             subscription,
+                            after_set_drain: None,
                         }
                     },
                     self.subscribed(0),
@@ -1128,10 +1166,13 @@ mod tests {
             }
 
             async fn quiet(&mut self) {
+                self.quiet_until(Instant::now() + Duration::from_millis(25))
+                    .await;
+            }
+
+            async fn quiet_until(&mut self, until: Instant) {
                 assert!(
-                    timeout(Duration::from_millis(25), self.0.fill_buf())
-                        .await
-                        .is_err(),
+                    timeout_at(until, self.0.fill_buf()).await.is_err(),
                     "unexpected traffic or close"
                 );
             }
@@ -1485,6 +1526,42 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn unadopted_document_times_out_without_polling_even_after_reconnect() {
+            async fn scenario(reconnect: bool) {
+                let core = Core::new();
+                let job = core.job();
+                let deadline = job.deadline;
+                let ((outcome, ended), ()) =
+                    tokio::join!(async { (job.name_tab().await, Instant::now()) }, async {
+                        let (mut control, mut stream) = core.subscribed(20).await;
+                        control.document(1, EMPTY).await;
+                        if reconnect {
+                            control.quiet_until(deadline - Duration::from_secs(7)).await;
+                            stream.bytes(&frame::close(CHANNEL)).await;
+                            tokio::join!(control.closed(), stream.closed());
+                            (control, stream) = core.subscribed(0).await;
+                            control.document(2, EMPTY).await;
+                        }
+                        // The valid layout does not contain the target. Until the original
+                        // deadline there must be neither another request nor an early close.
+                        control.quiet_until(deadline - Duration::from_secs(1)).await;
+                        timeout_at(deadline + OPERATION, async {
+                            tokio::join!(control.closed(), stream.closed());
+                        })
+                        .await
+                        .expect("both connections must close at the original job deadline");
+                    },);
+                assert_eq!(outcome, Outcome::Timeout);
+                assert!(
+                    ended >= deadline,
+                    "the job ended before its adoption deadline"
+                );
+            }
+
+            tokio::join!(scenario(false), scenario(true));
+        }
+
+        #[tokio::test]
         async fn adopted_tab_raw_replies_are_validated_before_use() {
             for result in [
                 r#"{"value":null}"#,
@@ -1643,7 +1720,45 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn adopted_tab_cas_splices_the_fresh_framed_value() {
+        async fn invalidation_after_drain_prevents_set_and_recovers_with_a_fresh_read() {
+            for close_frame in [true, false] {
+                let core = Core::new();
+                let mut job = core.job();
+                let (cutoff, reached) = oneshot::channel();
+                *job.after_set_drain.get_mut().unwrap() = Some(cutoff);
+                let (finished, mut outcome) = oneshot::channel();
+                tokio::join!(
+                    async { finished.send(job.name_tab().await).unwrap() },
+                    async {
+                        let (mut control, mut stream) = core.subscribed(20).await;
+                        control.document(3, ADOPTED).await;
+                        timeout(WAIT, reached).await.unwrap().unwrap();
+                        // The set has a writer permit and the final drain saw no frames.
+                        // Publish a real invalidation before it can enter the enqueue gate.
+                        if close_frame {
+                            stream.bytes(&frame::close(CHANNEL)).await;
+                        } else {
+                            stream.0.get_mut().shutdown().await.unwrap();
+                        }
+                        control.closed().await;
+                        stream.closed().await;
+
+                        let (mut control, mut stream) = tokio::select! {
+                            pair = core.subscribed(0) => pair,
+                            ended = &mut outcome => panic!("expected fresh read after pre-enqueue invalidation, got {:?}", ended.unwrap()),
+                        };
+                        control.document(8, ADOPTED).await;
+                        let (set, _) = control.set(8).await;
+                        control.result(&set, json!({"version":9})).await;
+                        control.closed().await;
+                        stream.closed().await;
+                        assert_eq!(outcome.await.unwrap(), Outcome::Named);
+                    },
+                );
+            }
+        }
+
+        fn set_value(bytes: &[u8]) -> &str {
             #[derive(Deserialize)]
             struct SetRequest<'a> {
                 #[serde(borrow)]
@@ -1654,6 +1769,43 @@ mod tests {
                 #[serde(borrow)]
                 value: &'a RawValue,
             }
+            let request: SetRequest<'_> = serde_json::from_slice(bytes).unwrap();
+            request.params.value.get()
+        }
+
+        #[tokio::test]
+        async fn adopted_tab_absent_name_splice_preserves_framed_bytes() {
+            let original = r#"{
+  "opaque" : {"array":[1.00e+0, -0, "a\u0020b"]},
+  "spaces":[{ "id":"s","tabs":[
+    {"id":"a","root":{"id":"b","type":"block","content":{"terminal":"t1"}},
+     "geometry" : [0.50, 99999999999999999999]  }
+  ] }]
+}"#;
+            let expected = r#"{
+  "opaque" : {"array":[1.00e+0, -0, "a\u0020b"]},
+  "spaces":[{ "id":"s","tabs":[
+    {"id":"a","root":{"id":"b","type":"block","content":{"terminal":"t1"}},
+     "geometry" : [0.50, 99999999999999999999]  ,"name":"name"}
+  ] }]
+}"#;
+            let core = Core::new();
+            let outcome = core
+                .run(async {
+                    let (mut control, mut stream) = core.subscribed(0).await;
+                    control.document(3, original).await;
+                    let (set, bytes) = control.set(3).await;
+                    assert_eq!(set_value(&bytes), expected);
+                    control.result(&set, json!({"version":4})).await;
+                    control.closed().await;
+                    stream.closed().await;
+                })
+                .await;
+            assert_eq!(outcome, Outcome::Named);
+        }
+
+        #[tokio::test]
+        async fn adopted_tab_cas_splices_the_fresh_framed_value() {
             let fresh = r#"{ "spaces": [{"id":"s","tabs":[
                 {"id":"a","root":{"type":"block","id":"b","content":{"terminal":"t2"}}},
                 {"id":"moved","\u006eame" : "", "root":{"id":"b","type":"block","content":{"terminal":"t\u0031"}},
@@ -1668,9 +1820,8 @@ mod tests {
                     control.conflict(&set).await;
                     control.document(7, fresh).await;
                     let (set, bytes) = control.set(7).await;
-                    let request: SetRequest<'_> = serde_json::from_slice(&bytes).unwrap();
                     assert_eq!(
-                        request.params.value.get(),
+                        set_value(&bytes),
                         fresh.replacen(r#""\u006eame" : """#, r#""\u006eame" : "name""#, 1)
                     );
                     control

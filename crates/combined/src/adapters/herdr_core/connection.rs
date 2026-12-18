@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -60,7 +60,7 @@ struct Pending {
 
 type SharedPending = Arc<Mutex<Pending>>;
 
-fn lock(pending: &SharedPending) -> std::sync::MutexGuard<'_, Pending> {
+fn lock(pending: &SharedPending) -> MutexGuard<'_, Pending> {
     pending.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -123,6 +123,11 @@ impl Drop for RawCall<'_> {
 pub(super) enum EnqueueError {
     Closed,
     TimedOut,
+}
+
+/// Holds a raw reader's publication gate across a synchronous enqueue on another connection.
+pub(super) struct IdleRawReader<'a> {
+    _pending: MutexGuard<'a, Pending>,
 }
 
 impl Connection {
@@ -218,6 +223,21 @@ impl Connection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = frame::rpc(&jsonrpc::raw_request(id, method, params)?);
         Ok(RawRequest { id, frame })
+    }
+
+    /// Check the queue and EOF under the same lock the raw reader uses to publish either.
+    /// If there are frames to handle, release the lock before decoding them.
+    pub(super) fn idle_raw_reader(
+        &self,
+        frames: &mpsc::UnboundedReceiver<Frame>,
+    ) -> Result<Option<IdleRawReader<'_>>, EnqueueError> {
+        let pending = lock(&self.pending);
+        if pending.closed {
+            return Err(EnqueueError::Closed);
+        }
+        Ok(frames
+            .is_empty()
+            .then_some(IdleRawReader { _pending: pending }))
     }
 
     /// The send cutoff. No await separates registering the id and making the frame visible
@@ -372,6 +392,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
             Ok(count) => decoder.push(&chunk[..count]),
         }
     }
+    // Publish EOF or a decoder failure through the raw reader's gate, before dropping frames.
     let mut pending = lock(&pending);
     pending.closed = true;
     pending.calls.clear();
@@ -403,6 +424,7 @@ fn route(frame: Frame, pending: &SharedPending, frames: &mpsc::UnboundedSender<F
         }
         return;
     }
+    let _publication = raw.then(|| lock(pending));
     let _ = frames.send(frame);
 }
 
