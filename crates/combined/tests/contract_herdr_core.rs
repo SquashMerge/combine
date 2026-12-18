@@ -330,6 +330,17 @@ fn image_paste_through_the_daemon_on_herdr_core() {
 }
 
 #[test]
+fn spawn_terminal_names_adopted_tabs_on_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    daemon_lane::run(
+        "spawn_terminal_names_adopted_tabs_on_herdr_core",
+        daemon_lane::name_adopted_tabs,
+    );
+}
+
+#[test]
 fn two_panels_recover_across_a_herdr_core_restart() {
     if herdr_core_target::lane().is_err() {
         return;

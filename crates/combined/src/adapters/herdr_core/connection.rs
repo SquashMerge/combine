@@ -13,11 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::{timeout_at, Instant};
 
 use super::frame::{self, Decoder, Frame, Kind};
 use super::jsonrpc::{self, Hello, RpcError};
@@ -52,6 +54,7 @@ impl CallError {
 #[derive(Default)]
 struct Pending {
     calls: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>,
+    raw: Option<(u64, oneshot::Sender<Vec<u8>>)>,
     closed: bool,
 }
 
@@ -84,6 +87,44 @@ pub(super) struct Connection {
 /// A connection and the receiving end of its non-RPC frames.
 pub(super) type Opened = (Connection, mpsc::UnboundedReceiver<Frame>);
 
+pub(super) struct RawRequest {
+    id: u64,
+    frame: Vec<u8>,
+}
+
+pub(super) struct RawCall<'a> {
+    pending: &'a SharedPending,
+    id: u64,
+    reply: oneshot::Receiver<Vec<u8>>,
+}
+
+impl RawCall<'_> {
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) async fn reply(self) -> Option<Vec<u8>> {
+        // Keep the registration armed while awaiting the reply.
+        let mut call = self;
+        (&mut call.reply).await.ok()
+    }
+}
+
+impl Drop for RawCall<'_> {
+    fn drop(&mut self) {
+        let mut pending = lock(self.pending);
+        if pending.raw.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            pending.raw = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EnqueueError {
+    Closed,
+    TimedOut,
+}
+
 impl Connection {
     /// Connects to the socket and runs the handshake. The caller passes a path it has checked.
     pub(super) async fn open(socket: &Path) -> BackendResult<Opened> {
@@ -94,17 +135,40 @@ impl Connection {
         Connection::from_stream(stream).await
     }
 
+    /// Naming uses a fresh deadline for each of connect and hello, both within the job budget.
+    pub(super) async fn open_raw(
+        socket: &Path,
+        deadline: Instant,
+        operation: Duration,
+    ) -> BackendResult<Opened> {
+        let stream = timeout_at(
+            deadline.min(Instant::now() + operation),
+            UnixStream::connect(socket),
+        )
+        .await
+        .map_err(|_| BackendError::Failed("connecting to herdr-core timed out".to_string()))?
+        .map_err(|error| BackendError::Failed(format!("connecting to herdr-core: {error}")))?;
+        Self::handshake(stream, deadline.min(Instant::now() + operation), true).await
+    }
+
     pub(super) async fn from_stream<S>(stream: S) -> BackendResult<Opened>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        Self::handshake(stream, Instant::now() + HELLO_TIMEOUT, false).await
+    }
+
+    async fn handshake<S>(stream: S, deadline: Instant, raw: bool) -> BackendResult<Opened>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         let (mut read, mut write) = tokio::io::split(stream);
-        let (hello, leftover) = tokio::time::timeout(HELLO_TIMEOUT, async {
+        let (hello, leftover) = timeout_at(deadline, async {
             write
                 .write_all(jsonrpc::hello_line().as_bytes())
                 .await
                 .map_err(|error| BackendError::Failed(format!("sending hello: {error}")))?;
-            read_hello(&mut read).await
+            read_hello(&mut read, raw).await
         })
         .await
         .map_err(|_| BackendError::Failed("herdr-core did not answer hello".to_string()))??;
@@ -112,7 +176,13 @@ impl Connection {
         let pending = SharedPending::default();
         let (frames_tx, frames_rx) = mpsc::unbounded_channel();
         let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_FRAMES);
-        let reader = tokio::spawn(read_loop(read, leftover, Arc::clone(&pending), frames_tx));
+        let reader = tokio::spawn(read_loop(
+            read,
+            leftover,
+            Arc::clone(&pending),
+            frames_tx,
+            raw,
+        ));
         let writer_task = tokio::spawn(write_loop(write, writer_rx));
         Ok((
             Connection {
@@ -134,6 +204,45 @@ impl Connection {
     /// The queue a handle sends encoded frames into.
     pub(super) fn sender(&self) -> Option<mpsc::Sender<Vec<u8>>> {
         self.writer.clone()
+    }
+
+    pub(super) async fn reserve(&self) -> Option<mpsc::Permit<'_, Vec<u8>>> {
+        reserve_slot(self.writer.as_ref()).await
+    }
+
+    pub(super) fn prepare_raw(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> serde_json::Result<RawRequest> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = frame::rpc(&jsonrpc::raw_request(id, method, params)?);
+        Ok(RawRequest { id, frame })
+    }
+
+    /// The send cutoff. No await separates registering the id and making the frame visible
+    /// to the writer. Once this returns a call, dropping it cannot retract the frame.
+    pub(super) fn enqueue_raw(
+        &self,
+        permit: mpsc::Permit<'_, Vec<u8>>,
+        request: RawRequest,
+        deadline: Instant,
+    ) -> Result<RawCall<'_>, EnqueueError> {
+        let mut pending = lock(&self.pending);
+        if Instant::now() >= deadline {
+            return Err(EnqueueError::TimedOut);
+        }
+        if pending.closed || pending.raw.is_some() {
+            return Err(EnqueueError::Closed);
+        }
+        let (tx, reply) = oneshot::channel();
+        pending.raw = Some((request.id, tx));
+        permit.send(request.frame);
+        Ok(RawCall {
+            pending: &self.pending,
+            id: request.id,
+            reply,
+        })
     }
 
     pub(super) async fn call(&self, method: &str, params: Value) -> Result<Value, CallError> {
@@ -198,13 +307,22 @@ impl Drop for Connection {
     }
 }
 
-async fn read_hello<R: AsyncRead + Unpin>(read: &mut R) -> BackendResult<(Hello, Vec<u8>)> {
+async fn read_hello<R: AsyncRead + Unpin>(
+    read: &mut R,
+    bounded: bool,
+) -> BackendResult<(Hello, Vec<u8>)> {
     let mut buffer = Vec::new();
     let mut chunk = vec![0u8; READ_CHUNK];
     loop {
         if let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+            if bounded && end > READ_CHUNK {
+                break;
+            }
             let hello = jsonrpc::parse_hello(&buffer[..end])?;
             return Ok((hello, buffer[end + 1..].to_vec()));
+        }
+        if bounded && buffer.len() > READ_CHUNK {
+            break;
         }
         let count = read
             .read(&mut chunk)
@@ -217,6 +335,9 @@ async fn read_hello<R: AsyncRead + Unpin>(read: &mut R) -> BackendResult<(Hello,
         }
         buffer.extend_from_slice(&chunk[..count]);
     }
+    Err(BackendError::Failed(
+        "herdr-core hello is too large".to_string(),
+    ))
 }
 
 async fn write_loop<W: AsyncWrite + Unpin>(mut write: W, mut queue: mpsc::Receiver<Vec<u8>>) {
@@ -233,6 +354,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     leftover: Vec<u8>,
     pending: SharedPending,
     frames: mpsc::UnboundedSender<Frame>,
+    raw: bool,
 ) {
     let mut decoder = Decoder::new();
     decoder.push(&leftover);
@@ -240,7 +362,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     'read: loop {
         loop {
             match decoder.next_frame() {
-                Ok(Some(frame)) => route(frame, &pending, &frames),
+                Ok(Some(frame)) => route(frame, &pending, &frames, raw),
                 Ok(None) => break,
                 Err(_) => break 'read,
             }
@@ -253,14 +375,28 @@ async fn read_loop<R: AsyncRead + Unpin>(
     let mut pending = lock(&pending);
     pending.closed = true;
     pending.calls.clear();
+    pending.raw = None;
 }
 
-fn route(frame: Frame, pending: &SharedPending, frames: &mpsc::UnboundedSender<Frame>) {
+fn route(frame: Frame, pending: &SharedPending, frames: &mpsc::UnboundedSender<Frame>, raw: bool) {
     if frame.channel == 0 {
         if frame.kind != Kind::Data {
             return;
         }
-        if let Some((id, result)) = jsonrpc::parse_response(&frame.payload) {
+        if raw {
+            if let Some(id) = jsonrpc::raw_response_id(&frame.payload) {
+                let mut pending = lock(pending);
+                if pending
+                    .raw
+                    .as_ref()
+                    .is_some_and(|(active, _)| *active == id)
+                {
+                    if let Some((_, reply)) = pending.raw.take() {
+                        let _ = reply.send(frame.payload);
+                    }
+                }
+            }
+        } else if let Some((id, result)) = jsonrpc::parse_response(&frame.payload) {
             if let Some(reply) = lock(pending).calls.remove(&id) {
                 let _ = reply.send(result);
             }
@@ -367,5 +503,68 @@ mod tests {
             (Kind::Resize, b"paint".to_vec())
         );
         let _server = serve.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn adopted_tab_raw_routing_and_cancellation() {
+        async fn request_id(server: &mut DuplexStream) -> u64 {
+            let mut header = [0; frame::HEADER_LEN];
+            server.read_exact(&mut header).await.unwrap();
+            let mut body = vec![0; u32::from_le_bytes(header[5..].try_into().unwrap()) as usize];
+            server.read_exact(&mut body).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()["id"]
+                .as_u64()
+                .unwrap()
+        }
+
+        let (client, mut server) = tokio::io::duplex(65_536);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        timeout_at(deadline, async {
+            let (opened, ()) = tokio::join!(Connection::handshake(client, deadline, true), async {
+                read_line(&mut server).await;
+                server.write_all(&hello_reply()).await.unwrap();
+            });
+            let (connection, _) = opened.unwrap();
+            let abandoned = connection.enqueue_raw(
+                connection.reserve().await.unwrap(),
+                connection.prepare_raw("doc.get", json!({})).unwrap(),
+                deadline,
+            ).unwrap();
+            let old_id = request_id(&mut server).await;
+            assert_eq!(abandoned.id(), old_id);
+            assert!(tokio::time::timeout(Duration::from_millis(10), abandoned.reply()).await.is_err());
+            assert!(lock(&connection.pending).raw.is_none());
+
+            let call = connection.enqueue_raw(
+                connection.reserve().await.unwrap(),
+                connection.prepare_raw("doc.get", json!({})).unwrap(),
+                deadline,
+            ).unwrap();
+            let id = request_id(&mut server).await;
+            assert_eq!(id, call.id());
+            let valid = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"value": {{ "n": 1.000e0 }},"version":1}}}}"#);
+            for reply in [
+                format!(r#"{{"jsonrpc":"2.0","id":{old_id},"result":null}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"id":{id},"result":null}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":"{id}","result":null}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":{id}.0,"result":null}}"#),
+                r#"{"jsonrpc":"2.0","id":null,"result":null}"#.to_owned(),
+                valid.clone(),
+            ] {
+                server.write_all(&frame::rpc(reply.as_bytes())).await.unwrap();
+            }
+            assert_eq!(call.reply().await.unwrap(), valid.as_bytes());
+            assert!(lock(&connection.pending).raw.is_none());
+
+            let call = connection.enqueue_raw(
+                connection.reserve().await.unwrap(),
+                connection.prepare_raw("doc.get", json!({})).unwrap(),
+                deadline,
+            ).unwrap();
+            request_id(&mut server).await;
+            drop(server);
+            assert!(call.reply().await.is_none());
+            assert!(lock(&connection.pending).raw.is_none());
+        }).await.expect("raw routing deadline");
     }
 }
