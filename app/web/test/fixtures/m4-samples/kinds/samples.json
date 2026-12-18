@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "title": "Sample catalogue",
+  "record": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "label": { "type": "string" }
+    },
+    "required": ["id", "label"],
+    "additionalProperties": false
+  },
+  "selection": {
+    "sets": "selected_sample",
+    "value": "/id",
+    "schema": {
+      "type": "string",
+      "enum": ["sample-a", "sample-b"]
+    }
+  },
+  "paging": { "mode": "append", "key": "/id" },
+  "view": {
+    "node": "section",
+    "title": "M4-D3 sample cards",
+    "collapsible": false,
+    "children": [
+      {
+        "node": "list",
+        "item": { "node": "text", "value": "/label" },
+        "paging": "button",
+        "on": { "click": [{ "type": "select", "value": "/id" }] }
+      }
+    ]
+  }
+}
