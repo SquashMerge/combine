@@ -29,7 +29,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "jira".to_owned(),
-        release: Release::parse("1.0.0").unwrap(),
+        release: Release::parse("2.1.0").unwrap(),
         hash: plugin_hash(&refs),
         at_ms: 1,
     };
@@ -37,8 +37,31 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         .unwrap_or_else(|refusal| panic!("{}", refusal.reason(&install)));
     assert_eq!(stored.files, files);
     assert_eq!(stored.manifest.name, "jira");
-    assert_eq!(stored.manifest.release, Release::parse("1.0.0").unwrap());
-    assert_eq!(stored.manifest.capabilities, ["jira-issues"]);
+    assert_eq!(stored.manifest.release, Release::parse("2.1.0").unwrap());
+    assert_eq!(
+        stored.manifest.capabilities,
+        [
+            "jira-auth-status",
+            "jira-issue-detail",
+            "jira-issues",
+            "jira-pr-view"
+        ]
+    );
     let types: Vec<&str> = stored.manifest.panels.keys().map(String::as_str).collect();
-    assert_eq!(types, ["open-issues"]);
+    assert_eq!(types, ["issue-detail", "issue-list"]);
+    let panel = &stored.manifest.panels["issue-list"];
+    assert_eq!(
+        panel.kind.as_ref().unwrap().to_string(),
+        "combine@1/issue-list"
+    );
+    assert!(panel.produces.is_none());
+    assert!(panel.columns.is_none());
+    assert!(panel.paging.is_none());
+    assert!(panel.reads.is_none());
+    let detail = &stored.manifest.panels["issue-detail"];
+    assert_eq!(
+        detail.kind.as_ref().unwrap().to_string(),
+        "combine@1/issue-detail"
+    );
+    assert!(detail.reads.is_some());
 }

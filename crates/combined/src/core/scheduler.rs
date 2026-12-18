@@ -13,21 +13,22 @@ use serde_json::{json, Value};
 
 use super::canonical::canonical_json;
 use super::effects::ConnectionId;
-use super::event_bus::{AppendTime, EventBus, PreparedAppend};
+use super::event_bus::{AppendTime, EventBus, PreparedAppend, TokenBucket};
 use super::event_delivery::pattern_matches;
 use super::event_projection::parse_topics_param;
 use super::event_triggers::{
     check_payload, compile_triggers, payload_passes, trigger_listeners, CompiledTrigger, EventGate,
     GateDecision, TableEntry, TriggerCursor, TriggerEvent, TriggerListeners, TriggerRejection,
 };
-use super::kinds::{find_kind, resolve_panel_kinds, Kind, KindIndex};
+use super::kinds::{find_kind, resolve_panel_kinds, space_kind, Kind, KindIndex};
 use super::panel_store::{PanelApiError, PluginPanelEntry, SelectionIncarnation};
 use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
-use super::plugin_listing::{list_plugins, SettingsView, SpaceListing};
+use super::plugin_listing::{list_kinds, list_plugins, ListedKind, SettingsView, SpaceListing};
 use super::plugins::{
-    events_descriptor, events_facts, events_param_schema, events_params_digest,
-    is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability, LockInput,
-    PluginFacts, Resolved,
+    chosen_install, events_descriptor, events_facts, events_param_schema, events_params_digest,
+    is_events_reference, kind_descriptor, panel_descriptor, resolve, usable_install, Availability,
+    EventDeclaration, EventIndex, EventInstall, LockInput, PluginEventTopics, PluginFacts,
+    Resolved,
 };
 use super::records::{
     paging_of, Descriptor, PagingMode, ResultPage, RunDescriptor, Schema, TABLE_RECORDS_MAX,
@@ -46,14 +47,14 @@ use super::trust::{
 use crate::model::EventTrigger;
 pub use crate::model::SelectionContext;
 use crate::model::{
-    parse_plugin_lock, parse_space_settings, ContentHash, EventAncestor, EventCursor,
-    ManifestApproval, Millis, Origin, PluginLock, PluginPanelFile, Provenance,
-    RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, SpaceFile, SpaceId,
-    SpaceSettings,
+    parse_plugin_lock, parse_space_settings, ContentHash, EventAncestor, EventCursor, EventEmitter,
+    EventSource, KindRef, ManifestApproval, Millis, Origin, PluginLock, PluginPanelFile,
+    Provenance, RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, Scope,
+    SpaceFile, SpaceId, SpaceSettings,
 };
 use crate::ports::{
-    HostTrustSnapshot, LoadedPlugin, McpAccess, PageContext, RecordSchema, StoreError, StoredFile,
-    StreamRequest, ENGINE_CONCURRENCY,
+    HostTrustSnapshot, LoadedPlugin, LoaderEmitError, McpAccess, PageContext, RecordSchema,
+    StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY,
 };
 use combine_protocol::{KindDefinition, PanelKind, PanelState};
 
@@ -175,6 +176,7 @@ pub struct RunOrder {
     /// The space's ring head when the run was dispatched: the newest event `ctx.events.recent`
     /// may read. `None` while the space had no bus.
     pub recent_through: Option<EventCursor>,
+    pub(crate) client_dependent: bool,
     /// The input snapshot and validation authority sealed by this admission.
     pub s2: S2RunOrder,
 }
@@ -186,6 +188,13 @@ impl RunOrder {
             RunDescriptor::Own(_) => self.kind.as_deref().map(Kind::record_schema),
         }
     }
+}
+
+pub(crate) struct LoaderEventAdmission {
+    pub space: SpaceId,
+    pub panel: String,
+    pub declaration: Arc<EventDeclaration>,
+    pub parent: Option<TriggerEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -467,21 +476,29 @@ pub struct LastGood {
     pub recent_through: Option<EventCursor>,
 }
 
-/// The wire identity and definition retained by a result, without its run's schema.
+/// The identity and definition retained by a result, without its run's schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultKind {
     pub hash: String,
     pub definition: KindDefinition,
+    pub provider: Option<Arc<EventInstall>>,
 }
 
 impl LastGood {
     fn retained_bytes(&self) -> usize {
         self.bytes
             + self.effective_input.as_ref().map_or(0, |input| input.len())
-            + self
-                .kind
-                .as_ref()
-                .map_or(0, |kind| kind.hash.len() + kind.definition.as_str().len())
+            + self.kind.as_ref().map_or(0, |kind| {
+                kind.hash.len()
+                    + kind.definition.as_str().len()
+                    + kind.provider.as_ref().map_or(0, |provider| {
+                        let project_bytes = match &provider.scope {
+                            Scope::Host => 0,
+                            Scope::Project(project) => project.len(),
+                        };
+                        provider.name.len() + provider.hash.len() + project_bytes
+                    })
+            })
     }
 }
 
@@ -826,6 +843,7 @@ enum LaunchKind {
         allowed_cli: Vec<String>,
         mcp_access: McpAccess,
         params_json: String,
+        install: Arc<EventInstall>,
     },
     /// The built-in Events panel: reads the ring for `patterns` and keeps the last `keep`.
     Projection {
@@ -857,6 +875,8 @@ struct Evaluation {
     input: Option<String>,
     reads: Vec<String>,
     fill: Option<Arc<Kind>>,
+    provider: Option<Arc<EventInstall>>,
+    view_emitter: bool,
     approved: Option<Origin>,
     /// Current resolved parameters for rechecking a missing-kind fallback. Present only if
     /// everything we could resolve still matches the last approved dependent manifest.
@@ -870,6 +890,17 @@ struct Evaluation {
 }
 
 impl Evaluation {
+    fn view_emitter(&self) -> Option<&Arc<EventInstall>> {
+        self.provider.as_ref().filter(|_| self.view_emitter)
+    }
+
+    fn loader_install(&self) -> Option<&Arc<EventInstall>> {
+        match &self.launch.as_ref()?.kind {
+            LaunchKind::Loader { install, .. } if self.runnable() => Some(install),
+            _ => None,
+        }
+    }
+
     fn runnable(&self) -> bool {
         !self.pending && self.problem.is_none() && self.launch.is_some()
     }
@@ -895,6 +926,8 @@ impl Evaluation {
             input: None,
             reads: Vec::new(),
             fill: None,
+            provider: None,
+            view_emitter: false,
             approved: None,
             fallback_params: None,
             shared_fallback_params: None,
@@ -915,6 +948,8 @@ impl Evaluation {
             input: None,
             reads: Vec::new(),
             fill: None,
+            provider: None,
+            view_emitter: false,
             approved: None,
             fallback_params: None,
             shared_fallback_params: None,
@@ -996,6 +1031,7 @@ struct PanelSched {
     prev_runnable_input: Option<String>,
     /// Admission of matching events: the last event run's start and the drops since.
     gate: EventGate,
+    emit_bucket: Option<TokenBucket>,
     /// An Events panel's projection: wanted, or being made off the server loop.
     projection: ProjectionState,
 }
@@ -1031,6 +1067,9 @@ struct TargetState {
     fresh_result: Option<u64>,
     pages: TargetPages,
 }
+
+/// The panel revision, target generation and first result ID in a connection's offer.
+type FirstPageOffer = (u64, u64, u64);
 
 impl TargetState {
     /// The IDs of the later pages the target keeps under its current input, oldest first.
@@ -1146,6 +1185,21 @@ fn effective_input(
         ("params".to_owned(), json!(manifest.params)),
         ("page".to_owned(), json!(page)),
     ]);
+    if let Some(provider) = eval.view_emitter() {
+        let project = match &provider.scope {
+            Scope::Host => None,
+            Scope::Project(project) => Some(project),
+        };
+        input.insert(
+            "view_provider".to_owned(),
+            json!([
+                project,
+                provider.name,
+                provider.release.to_string(),
+                provider.hash
+            ]),
+        );
+    }
     Some(Arc::from(canonical_json(&Value::Object(input))))
 }
 
@@ -1202,6 +1256,7 @@ struct SpaceSched {
     settings: FileSlot<SpaceSettings>,
     lock: FileSlot<PluginLock>,
     lock_accepted: bool,
+    plugin_events: PluginEventTopics,
     panels: BTreeMap<String, PanelSched>,
     running: usize,
     marks: BTreeMap<String, CreationMark>,
@@ -1224,6 +1279,7 @@ struct Ran {
     effective_input: Option<Arc<str>>,
     descriptor: Arc<RunDescriptor>,
     kind: Option<Arc<Kind>>,
+    provider: Option<Arc<EventInstall>>,
     event: Option<EventCursor>,
     recent_through: Option<EventCursor>,
 }
@@ -1237,8 +1293,11 @@ struct RunSlot {
     manifest_hash: String,
     descriptor: Arc<RunDescriptor>,
     kind: Option<Arc<Kind>>,
+    provider: Option<Arc<EventInstall>>,
     /// Whether [`SchedulerEffect::Cancel`] went out for it.
     withdrawn: bool,
+    /// The dispatched shared load's verified install, never renewed for this ticket.
+    emitter_install: Option<Arc<EventInstall>>,
     /// The event the run was admitted for, kept for a push-back.
     trigger: Option<TriggerEvent>,
     recent_through: Option<EventCursor>,
@@ -1264,6 +1323,7 @@ impl RunSlot {
             },
             descriptor: Arc::clone(&self.descriptor),
             kind: self.kind.clone(),
+            provider: self.provider.clone(),
             event: self.trigger.as_ref().map(|trigger| trigger.cursor),
             recent_through: self.recent_through,
         }
@@ -1311,6 +1371,7 @@ pub struct Scheduler {
     next_projection: u64,
     trust: HostTrustSnapshot,
     trust_accepted: bool,
+    event_index: EventIndex,
     /// The kinds of the loaded plugins and the built-in kinds, as of `trust`.
     kinds: KindIndex,
     overlay: BTreeMap<String, ManifestApproval>,
@@ -1365,6 +1426,40 @@ fn settings_input(slot: &FileSlot<SpaceSettings>) -> SettingsInput<'_> {
     }
 }
 
+fn view_provider(
+    resolved: &Resolved<'_>,
+    fill: Option<&Kind>,
+    space: &SpaceId,
+    plugins: &[LoadedPlugin],
+    lock: &LockInput<'_>,
+) -> Option<(Arc<EventInstall>, bool)> {
+    // An empty view delegates drawing to the record type and has no View actions.
+    fill?.view()?.as_object().filter(|view| !view.is_empty())?;
+    let reference = resolved.panel_type.kind.as_ref()?;
+    if reference.plugin == "combine" {
+        return None;
+    }
+    // Use the same major and scope as the kind resolver, not the winning event namespace
+    // (which can choose a different major) or the plugin running the loader.
+    let loaded = chosen_install(&reference.plugin, reference.major, &space.0, plugins)?;
+    let plugin = usable_install(loaded, lock).ok()?;
+    let install = &loaded.install;
+    let emits = plugin
+        .manifest
+        .events
+        .values()
+        .any(|event| event.emitters.contains(&EventEmitter::View));
+    Some((
+        Arc::new(EventInstall {
+            scope: install.scope.clone(),
+            name: install.name.clone(),
+            release: install.release,
+            hash: install.hash.clone(),
+        }),
+        emits,
+    ))
+}
+
 fn evaluate(
     space: &SpaceId,
     panel: &str,
@@ -1392,6 +1487,9 @@ fn evaluate(
     let policy = Some(resolved.panel_type.refresh.clone());
     let settings = settings_input(&sp.settings);
     let (fill, reads) = resolved.panel_kinds(&space.0, &trust.plugins, &lock, kinds);
+    let (provider, view_emitter) =
+        view_provider(&resolved, fill.as_deref(), space, &trust.plugins, &lock)
+            .map_or((None, false), |(install, emits)| (Some(install), emits));
     let view = TrustView {
         file: &trust.file,
         overlay,
@@ -1421,6 +1519,8 @@ fn evaluate(
             stopped.fallback_params = fallback_params;
             stopped.shared_fallback_params = shared_fallback_params;
             stopped.fill = fill;
+            stopped.provider = provider;
+            stopped.view_emitter = view_emitter;
             return stopped;
         }
     };
@@ -1429,6 +1529,8 @@ fn evaluate(
         Err(problem) => {
             let mut stopped = Evaluation::stopped(resolved.facts, policy, problem);
             stopped.fill = fill;
+            stopped.provider = provider;
+            stopped.view_emitter = view_emitter;
             return stopped;
         }
     };
@@ -1506,6 +1608,8 @@ fn evaluate(
         input: Some(input),
         reads,
         fill,
+        provider,
+        view_emitter,
         approved,
         fallback_params: None,
         shared_fallback_params: None,
@@ -1517,6 +1621,12 @@ fn evaluate(
                 allowed_cli: manifest.capabilities.clone(),
                 mcp_access: McpAccess::Declared(manifest.mcp_capabilities.clone().into()),
                 params_json: resolution.json,
+                install: Arc::new(EventInstall {
+                    name: resolved.install.name.clone(),
+                    scope: resolved.install.scope.clone(),
+                    release: resolved.install.release,
+                    hash: resolved.install.hash.clone(),
+                }),
             },
             triggers,
             declared,
@@ -1616,6 +1726,8 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
         input: Some(events_params_digest(&resolution.json)),
         reads: Vec::new(),
         fill: None,
+        provider: None,
+        view_emitter: false,
         approved: None,
         fallback_params: None,
         shared_fallback_params: None,
@@ -1689,6 +1801,7 @@ impl Scheduler {
             next_projection: 1,
             trust: HostTrustSnapshot::missing(),
             trust_accepted: false,
+            event_index: EventIndex::default(),
             kinds: KindIndex::new(),
             overlay: BTreeMap::new(),
             effects: Vec::new(),
@@ -1895,6 +2008,19 @@ impl Scheduler {
     /// a newer run or request, or its generation moved on (it stopped being runnable, or its
     /// manifest changed).
     fn withdraw_stale(&mut self) {
+        for slot in self.running.values_mut() {
+            if slot.emitter_install.is_some()
+                && self
+                    .spaces
+                    .get(&slot.key.panel.0)
+                    .and_then(|sp| sp.panels.get(&slot.key.panel.1))
+                    .and_then(|panel| panel.eval.as_ref())
+                    .and_then(Evaluation::loader_install)
+                    != slot.emitter_install.as_ref()
+            {
+                slot.emitter_install = None;
+            }
+        }
         let stale: Vec<RunTicket> = self
             .running
             .iter()
@@ -2123,6 +2249,11 @@ impl Scheduler {
                 settings,
                 lock,
                 lock_accepted: false,
+                plugin_events: if readable {
+                    PluginEventTopics::default()
+                } else {
+                    self.event_index.project(None, LockInput::Missing)
+                },
                 panels: BTreeMap::new(),
                 running: 0,
                 marks: BTreeMap::new(),
@@ -2136,6 +2267,66 @@ impl Scheduler {
             },
         );
         self.listing_changed.insert(space.clone());
+    }
+
+    /// Readers keep the last accepted projection throughout a lockfile reread.
+    pub fn plugin_events(&self, space: &SpaceId) -> Option<&PluginEventTopics> {
+        self.spaces.get(space).map(|sp| &sp.plugin_events)
+    }
+
+    pub(crate) fn plugin_events_loading(&self, space: &SpaceId) -> bool {
+        !self.trust_accepted || self.spaces.get(space).is_none_or(|sp| sp.lock.in_flight)
+    }
+
+    pub(crate) fn authorize_loader_event(
+        &mut self,
+        ticket: RunTicket,
+        topic: &str,
+        now: Millis,
+    ) -> Result<LoaderEventAdmission, LoaderEmitError> {
+        use LoaderEmitError::*;
+        let slot = self.running.get(&ticket).ok_or(StaleRun)?;
+        if slot.withdrawn || slot.reply.is_some() || !self.current(slot, ticket) {
+            return Err(StaleRun);
+        }
+        if slot.key.audience != Audience::Shared {
+            return Err(ClientDependent);
+        }
+        let install = slot.emitter_install.as_ref().ok_or(StaleRun)?;
+        let (space, id) = &slot.key.panel;
+        if self.plugin_events_loading(space) {
+            return Err(StaleRun);
+        }
+        let sp = self.spaces.get_mut(space).ok_or(StaleRun)?;
+        let panel = sp.panels.get_mut(id).ok_or(StaleRun)?;
+        if sp.settings.in_flight
+            || panel.dependent
+            || panel.eval.as_ref().and_then(Evaluation::loader_install) != Some(install)
+        {
+            return Err(StaleRun);
+        }
+        let declaration = sp
+            .plugin_events
+            .declarations
+            .get(topic)
+            .ok_or(UnknownTopic)?;
+        if &declaration.install != install || !declaration.emitters.contains(&EventEmitter::Loader)
+        {
+            return Err(ForbiddenTopic);
+        }
+        if !panel
+            .emit_bucket
+            .get_or_insert_with(|| TokenBucket::full(1, 5, now))
+            .take(now)
+        {
+            return Err(RateLimited);
+        }
+        Ok(LoaderEventAdmission {
+            space: space.clone(),
+            panel: id.clone(),
+            declaration: Arc::clone(declaration),
+            parent: slot.trigger.clone(),
+        })
     }
 
     /// The first accepted lock and host snapshots gate selection. Subsequent reads don't
@@ -2923,7 +3114,7 @@ impl Scheduler {
         panel: &str,
         connection: ConnectionId,
         draw: (u64, Option<u64>, Provenance),
-        offer: Option<(u64, u64, u64)>,
+        offer: Option<FirstPageOffer>,
         now: Millis,
     ) -> Result<Option<Refreshed>, SelectionRefreshRefusal> {
         use SelectionRefreshRefusal::{Evaluation, Exhausted, Input};
@@ -3032,6 +3223,109 @@ impl Scheduler {
                 .map(Some),
             Cause::Automatic => self.admit_target(key, priority, cause, now).map(Some),
         }
+    }
+
+    /// Authorizes the draw named by this connection's last offer, not a result ID that
+    /// merely exists in a cache. A paged draw is the whole offered assembly.
+    pub(crate) fn view_event_provider(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        connection: ConnectionId,
+        draw: (u64, Option<u64>),
+        offer: Option<(FirstPageOffer, &[u64])>,
+    ) -> Result<&Arc<EventInstall>, SelectionReadRefusal> {
+        use SelectionReadRefusal::{Gone, InvalidInput, NotReady};
+
+        let inputs = self.spaces.get(space).ok_or(NotReady)?;
+        if inputs.settings.in_flight
+            || self.plugin_events_loading(space)
+            || !self.selection_ready(space)
+        {
+            return Err(NotReady);
+        }
+        let entry = self
+            .refreshable(&(space.clone(), panel.to_owned()))
+            .map_err(|_| NotReady)?;
+        let eval = entry
+            .eval
+            .as_ref()
+            .filter(|eval| eval.runnable())
+            .ok_or(NotReady)?;
+        let (result_id, generation) = draw;
+        let ((revision, offered_generation, base), later) = offer.ok_or(Gone)?;
+        if revision != entry.revision
+            || later.last().copied().unwrap_or(base) != result_id
+            || (entry.dependent && generation.is_none())
+            || generation.is_some_and(|generation| generation != offered_generation)
+        {
+            return Err(Gone);
+        }
+        let (target, good) = if entry.dependent {
+            let target = self.current_client_target(space, panel, connection)?;
+            if !target.eligible
+                || target.generation != offered_generation
+                || target.drawn != Some(base)
+            {
+                return Err(Gone);
+            }
+            (
+                target,
+                self.retained_client_result(space, panel, connection, base)?,
+            )
+        } else {
+            let target = &entry.shared;
+            let good = entry
+                .last_good
+                .as_ref()
+                .filter(|good| {
+                    good.result_id == base && good.effective_input == target.effective_input
+                })
+                .ok_or(Gone)?;
+            // A same-input refresh advances the shared run, not the offered draw.
+            // Unlike a dependent target, a supplied stamp only has to match the offer.
+            (target, good)
+        };
+        let input = effective_input(eval, revision, target.selection.as_ref(), None)
+            .filter(|input| target.effective_input.as_ref() == Some(input))
+            .ok_or(NotReady)?;
+        let kept = target.pages.kept(Some(&input));
+        if !kept
+            .iter()
+            .map(|page| page.result_id)
+            .eq(later.iter().copied())
+        {
+            return Err(Gone);
+        }
+        let same_kind = |result: &LastGood| {
+            result
+                .kind
+                .as_ref()
+                .zip(good.kind.as_ref())
+                .is_some_and(|(page, first)| {
+                    page.hash == first.hash && page.provider == first.provider
+                })
+        };
+        for page in kept {
+            // The target only keeps IDs published by its runs under this base input.
+            // The cache cannot substitute a different result for one of those IDs.
+            self.selection
+                .pages
+                .get_by_id(space, panel, page.result_id)
+                .filter(|hit| hit.value.generation == page.generation && same_kind(&hit.value))
+                .ok_or(Gone)?;
+        }
+        let provider = eval.view_emitter().ok_or(InvalidInput)?;
+        let kind = good.kind.as_ref().ok_or(Gone)?;
+        if kind.provider.as_ref() != Some(provider)
+            || eval
+                .fill
+                .as_ref()
+                .is_none_or(|fill| fill.kind_hash() != kind.hash)
+        {
+            return Err(Gone);
+        }
+        Ok(provider)
     }
 
     /// `admit` fences work on exhaustion. A View refusal must instead leave all counters,
@@ -3265,6 +3559,11 @@ impl Scheduler {
                 };
                 sp.lock.in_flight = false;
                 sp.lock_accepted = true;
+                if self.trust_accepted {
+                    sp.plugin_events = self
+                        .event_index
+                        .project(Some(&space.0), lock_input(&sp.lock));
+                }
             }
         }
         self.listing_changed.insert(space.clone());
@@ -3321,6 +3620,7 @@ impl Scheduler {
                                 last_good_manifest: None,
                                 prev_runnable_input: None,
                                 gate: EventGate::default(),
+                                emit_bucket: None,
                                 projection: ProjectionState::default(),
                             },
                         );
@@ -3352,6 +3652,18 @@ impl Scheduler {
     }
 
     fn apply_trust(&mut self, snapshot: HostTrustSnapshot, now: Millis, wall: u64) {
+        if !self.trust_accepted || self.trust.plugins != snapshot.plugins {
+            self.event_index = EventIndex::new(&snapshot.plugins);
+            for (space, sp) in &mut self.spaces {
+                if !Path::new(&space.0).is_absolute() {
+                    sp.plugin_events = self.event_index.project(None, LockInput::Missing);
+                } else if sp.lock_accepted && !sp.lock.in_flight {
+                    sp.plugin_events = self
+                        .event_index
+                        .project(Some(&space.0), lock_input(&sp.lock));
+                }
+            }
+        }
         self.trust = snapshot;
         self.kinds.refresh(&self.trust.plugins);
         self.trust_accepted = true;
@@ -3603,15 +3915,31 @@ impl Scheduler {
                 continue;
             }
             for (cursor, event) in sp.events.advance(bus, space) {
+                // Compatibility affects firing only. The cursor has already advanced,
+                // and historical readers still see the retained event.
+                if event.topic.starts_with("plugin/")
+                    && !self
+                        .spaces
+                        .get(space)
+                        .and_then(|sp| sp.plugin_events.declarations.get(&event.topic))
+                        .is_some_and(|decl| {
+                            event.schema_digest.as_ref() == Some(&decl.schema_digest)
+                        })
+                {
+                    continue;
+                }
                 let producer = matches!(
                     event.topic.as_str(),
                     "issue.refreshed" | "pull_request.refreshed"
                 )
                 .then(|| serde_json::from_str::<Value>(&event.payload).ok())
                 .flatten();
-                let producer = producer
-                    .as_ref()
-                    .and_then(|payload| payload.get("panel")?.as_str());
+                let producer = match &event.source {
+                    EventSource::Loader { panel } => Some(panel.as_str()),
+                    _ => producer
+                        .as_ref()
+                        .and_then(|payload| payload.get("panel")?.as_str()),
+                };
                 let mut admitted = Vec::new();
                 if let Some(sp) = self.spaces.get_mut(space) {
                     for (id, panel) in &mut sp.panels {
@@ -4156,11 +4484,12 @@ impl Scheduler {
             overlay: &self.overlay,
         };
         let keep_shared = shared_kind_fallback_approved(&view, panel, &key.1, &eval);
+        let keep_dependent = dependent
+            && is_kind_missing(&eval)
+            && self.kind_fallback_approved(&key.1, panel, &eval);
         let switched = panel.dependent != dependent;
         let invalid = panel.approved_manifest.as_ref().is_some_and(|approved| {
-            !eval.pending
-                && (!runnable || Some(&approved.hash) != hash.as_ref())
-                && !self.kind_fallback_approved(&key.1, panel, &eval)
+            !eval.pending && (!runnable || Some(&approved.hash) != hash.as_ref()) && !keep_dependent
         });
         let authoritative_input = effective_input(&eval, panel.revision, None, None);
         let input = authoritative_input
@@ -4169,6 +4498,8 @@ impl Scheduler {
             .or_else(|| eval.input.clone());
         let prev_runnable = panel.eval.as_ref().is_some_and(Evaluation::runnable);
         let prev_input = panel.eval.as_ref().and_then(|prev| prev.input.as_ref());
+        let provider_changed =
+            panel.eval.as_ref().and_then(Evaluation::view_emitter) != eval.view_emitter();
         let advance =
             !runnable && !dependent && (prev_runnable || prev_input != eval.input.as_ref());
         if switched {
@@ -4178,7 +4509,10 @@ impl Scheduler {
         }
         if dependent
             && !switched
-            && (invalid || (!eval.pending && !runnable) || eval.resolved_independent())
+            && (provider_changed
+                || invalid
+                || (!eval.pending && !runnable)
+                || eval.resolved_independent())
         {
             // A definite refusal closes the old fence now. A second trust change before
             // the S1 turn cannot make an admission live again, even for the same manifest.
@@ -4198,7 +4532,10 @@ impl Scheduler {
                 }
             }
         }
-        if switched || invalid {
+        // An authorized missing kind can still show its grey draw. It has no current
+        // input or pages, and the next provider change purges those retained results
+        // before a client can reuse them, even when the original install returns.
+        if switched || invalid || (provider_changed && !keep_dependent) {
             self.purge_dependent(key);
         }
         let shared = TargetKey::shared(key);
@@ -4225,8 +4562,14 @@ impl Scheduler {
         if invalid {
             panel.approved_manifest = None;
         }
+        if provider_changed && !keep_shared {
+            panel.last_good = None;
+            panel.last_good_manifest = None;
+            panel.shared.fresh_result = None;
+        }
         if dependent && runnable && !eval.resolved_independent() {
-            if created
+            if provider_changed
+                || created
                 || (!prev_runnable && panel.eval.as_ref().is_some_and(|eval| eval.hash.is_some()))
             {
                 panel.selection_priority = Priority::Jump;
@@ -4635,6 +4978,7 @@ impl Scheduler {
             allowed_cli,
             mcp_access,
             params_json,
+            install,
         } = &launch.kind
         else {
             return;
@@ -4642,12 +4986,14 @@ impl Scheduler {
         let manifest_hash = eval.hash.clone().unwrap_or_default();
         let descriptor = Arc::new(launch.descriptor.clone());
         let kind = eval.fill.clone();
+        let provider = eval.provider.clone();
         let loader = Arc::clone(loader);
         let params = params_json.clone();
         let allowed_cli = allowed_cli.clone();
         let mcp_access = mcp_access.clone();
         let declared = Arc::clone(&launch.declared);
         let revision = panel.revision;
+        let emitter_install = (key.audience == Audience::Shared).then(|| Arc::clone(install));
         let paged = paging_of(&launch.descriptor).is_some();
         let page_run = panel
             .target(key.audience)
@@ -4709,6 +5055,7 @@ impl Scheduler {
             trigger: trigger.clone().map(Box::new),
             declared,
             recent_through,
+            client_dependent: key.audience != Audience::Shared,
             s2,
         };
         target.running = Some(ticket);
@@ -4724,7 +5071,9 @@ impl Scheduler {
                 manifest_hash,
                 descriptor,
                 kind,
+                provider,
                 withdrawn: false,
+                emitter_install,
                 trigger,
                 recent_through,
                 automatic,
@@ -5056,22 +5405,30 @@ impl Scheduler {
         if let Some(append) = prepared {
             append.commit();
         } else if let (Some(topic), Some(parent)) = (topic, &slot.trigger) {
-            let mut chain = parent
-                .cause
-                .as_ref()
-                .map_or_else(Vec::new, |cause| cause.chain().to_vec());
-            chain.push(EventAncestor {
-                seq: parent.cursor.seq,
-                topic: parent.topic.clone(),
-            });
-            let chain = serde_json::to_string(&chain).unwrap_or_default();
-            self.effects.push(SchedulerEffect::Log(format!(
-                "event loop dropped space={:?} topic={} chain={chain}",
-                key.0 .0,
-                topic.name()
-            )));
+            self.log_event_loop_drop(&key.0, topic.name(), parent);
         }
         true
+    }
+
+    pub(crate) fn log_event_loop_drop(
+        &mut self,
+        space: &SpaceId,
+        topic: &str,
+        parent: &TriggerEvent,
+    ) {
+        let mut chain = parent
+            .cause
+            .as_ref()
+            .map_or_else(Vec::new, |cause| cause.chain().to_vec());
+        chain.push(EventAncestor {
+            seq: parent.cursor.seq,
+            topic: parent.topic.clone(),
+        });
+        let chain = serde_json::to_string(&chain).unwrap_or_default();
+        self.effects.push(SchedulerEffect::Log(format!(
+            "event loop dropped space={:?} topic={topic} chain={chain}",
+            space.0
+        )));
     }
 
     /// The engine skipped a withdrawn run: its permits come back, once, and nothing is
@@ -5164,6 +5521,7 @@ impl Scheduler {
                 effective_input: None,
                 descriptor: Arc::new(RunDescriptor::Registry(order.descriptor.clone())),
                 kind: None,
+                provider: None,
                 event: order.trigger,
                 recent_through: through,
             };
@@ -5471,6 +5829,7 @@ fn last_good(ran: &Ran, result: &ScheduledResult, now: Millis) -> LastGood {
         kind: ran.kind.as_deref().map(|kind| ResultKind {
             hash: kind.kind_hash().to_owned(),
             definition: kind.raw_definition().clone(),
+            provider: ran.provider.clone(),
         }),
         event: ran.event,
         recent_through: ran.recent_through,
@@ -5878,6 +6237,40 @@ impl Scheduler {
             plugins: list_plugins(&space.0, &self.trust.plugins, &lock, &self.kinds),
             settings,
         }
+    }
+
+    /// The kinds a panel type in `space` can fill (`list_kinds`), or `None` until the host's
+    /// trust snapshot is accepted and the space's plugin lockfile has had its first read.
+    pub fn kind_listing(&self, space: &SpaceId) -> Option<Vec<ListedKind>> {
+        let lock = self.kinds_lock(space)?;
+        Some(list_kinds(
+            &space.0,
+            &self.trust.plugins,
+            &lock,
+            &self.kinds,
+        ))
+    }
+
+    /// `reference` as a panel type of another plugin naming it would fill it in `space`
+    /// (`get_kind`); `None` as for `kind_listing`.
+    pub fn space_kind(
+        &self,
+        space: &SpaceId,
+        reference: &KindRef,
+    ) -> Option<Result<Arc<Kind>, String>> {
+        let lock = self.kinds_lock(space)?;
+        Some(space_kind(
+            reference,
+            &space.0,
+            &self.trust.plugins,
+            &lock,
+            &self.kinds,
+        ))
+    }
+
+    fn kinds_lock(&self, space: &SpaceId) -> Option<LockInput<'_>> {
+        let sp = self.spaces.get(space)?;
+        (self.trust_accepted && !sp.lock.unread()).then(|| lock_input(&sp.lock))
     }
 
     /// The spaces whose plugin listing may have changed since the last call.

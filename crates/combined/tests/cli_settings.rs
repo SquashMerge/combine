@@ -2,7 +2,7 @@
 //! hash, the approvals and how a loader's args fill a template.
 
 use combined::model::{
-    parse_host_settings, ArgWord, CliEntry, EntryState, HostSettings, OutputFormat,
+    parse_host_settings, ArgWord, CliEntry, EntryState, HostSettings, NotFoundExit, OutputFormat,
     SettingsErrorKind, Slot, SourceMode,
 };
 use serde_json::{json, Value};
@@ -529,4 +529,29 @@ fn a_stream_entry_takes_no_output_timeout_or_ttl() {
         &settings_with(json!({"label": "a", "program": "/bin/a", "mode": "watch"})).to_string(),
     );
     assert_eq!(kind, SettingsErrorKind::Schema);
+}
+
+#[test]
+fn a_not_found_exit_parses_and_changes_the_definition_hash_only_when_set() {
+    let plain = json!({"label": "look", "program": "/bin/look"});
+    let declared = json!({
+        "label": "look", "program": "/bin/look",
+        "not_found": {"status": 1, "check": "probe"}
+    });
+    let probe = json!({"label": "probe", "program": "/bin/probe"});
+    let settings = parse(&json!({"version": 1, "cli": [declared, probe]})).expect("valid");
+    let look = settings.entry("look").unwrap();
+    assert_eq!(
+        look.not_found,
+        Some(NotFoundExit {
+            status: 1,
+            check: "probe".to_owned()
+        })
+    );
+    assert!(look
+        .canonical_json()
+        .contains(r#""not_found":{"check":"probe","status":1}"#));
+    let bare = entry_of(plain);
+    assert!(!bare.canonical_json().contains("not_found"));
+    assert_ne!(bare.definition_hash, look.definition_hash);
 }

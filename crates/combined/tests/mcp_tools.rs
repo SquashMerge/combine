@@ -9,6 +9,7 @@ mod daemon_support;
 mod mcp_support;
 mod panel_support;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -16,9 +17,10 @@ use std::time::Duration;
 use combine_protocol::{
     ClientMessage, DaemonMessage, LayoutOp, MutateLayout, PanelState, RequestId,
 };
-use combined::core::{LayoutTiming, LAYOUT_FILE, SCRATCH_TTL_MS};
-use combined::model::ACTIVE_TERMINAL_TAB;
+use combined::core::{panel_reply, LayoutTiming, LAYOUT_FILE, SCRATCH_TTL_MS};
+use combined::model::{Lifetime, ACTIVE_TERMINAL_TAB};
 use combined::ports::{ScratchDir, StoreError};
+use combined::testing::ANSWER_WAIT;
 use daemon_support::wait_until;
 use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
@@ -105,7 +107,7 @@ fn tile_panels(rig: &PanelRig, id: &str) -> Option<Vec<String>> {
 
 fn wait_tile(rig: &PanelRig, id: &str, expected: &[&str]) {
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(ANSWER_WAIT, || {
             tile_panels(rig, id).is_some_and(|panels| panels == expected)
         }),
         "tile {id} never held {expected:?}; it holds {:?}",
@@ -130,7 +132,7 @@ fn a_repeated_key_makes_a_new_panel_after_a_scratch_expiry(era: Era) {
 
     rig.wall.advance(SCRATCH_TTL_MS + 1);
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(ANSWER_WAIT, || {
             matches!(rig.panels.status(&rig.space, &id), Ok(view) if view.state == PanelState::Removed)
         }),
         "the scratch panel never expired"
@@ -238,6 +240,9 @@ fn run_loader_states_the_result_caps_and_asks_for_one_page(era: Era) {
     );
     for text in [description, props["type"]["description"].as_str().unwrap()] {
         assert_caps(text);
+        assert!(
+            text.contains("Zero records with source errors fails the run with empty_with_errors.")
+        );
         for phrase in [
             "validated result",
             "20 whole records and five errors",
@@ -284,7 +289,8 @@ fn assert_caps(text: &str) {
         "960 KiB per result",
         "256 KiB per detail or diff record",
         "8 KiB per other record",
-        "exactly one record",
+        "at most one record",
+        "zero records without errors is valid",
         "diff or table result",
         "1,000 records",
         "1,000 points",
@@ -327,6 +333,7 @@ fn create_panel_states_the_records_form(era: Era) {
         properties["records"]["description"].as_str().unwrap(),
     ] {
         assert_caps(text);
+        assert!(text.contains("A static detail result cannot contain errors without a record."));
         assert!(text.contains("no default records view"));
         for ty in [
             "combine/issue_detail@1",
@@ -347,29 +354,61 @@ fn create_panel_states_the_records_form(era: Era) {
 
 both_eras!(create_panel_states_the_records_form);
 
-fn create_panel_refuses_an_empty_detail_even_with_source_errors(era: Era) {
-    let (rig, mut wire) = rig_and_wire(era);
-    let reply = wire.tool(
-        "create_panel",
-        json!({
-            "renderer": "records",
-            "records": {
-                "type": "combine/issue_detail@1",
-                "records": [],
-                "errors": [{"source": "issue", "code": "not_found", "message": "Missing"}],
-            }
-        }),
-    );
-    assert!(reply.is_error);
-    assert_eq!(reply.code(), "invalid_field");
-    assert_eq!(reply.body["error"]["field"], "records");
-    assert!(reply.body["error"]["message"].as_str().unwrap().contains(
-        "/records: the value at the pointer holds 0 records; a detail result holds exactly 1"
-    ));
-    assert!(rig.list_ids().is_empty());
+fn create_panel_applies_static_detail_count_and_error_policy(era: Era) {
+    let fixture: BTreeMap<String, [Value; 2]> =
+        serde_json::from_str(include_str!("fixtures/detail-admission.json")).unwrap();
+    for (ty, items) in fixture {
+        let (rig, mut wire) = rig_and_wire(era);
+        let create = |wire: &mut McpWire, id, result: &Value| {
+            wire.tool(
+                "create_panel",
+                json!({"id": id, "renderer": "records", "records": result}),
+            )
+        };
+        for (id, count) in [("empty", 0), ("one", 1)] {
+            let result = json!({"type": ty, "records": items[..count]});
+            let created = create(&mut wire, id, &result);
+            assert!(!created.is_error, "{created:?}");
+            assert_eq!(created.body["panel"], id);
+            let (view, source) = rig.get(id).unwrap();
+            assert_eq!(
+                (view.state, view.lifetime),
+                (PanelState::Validated, Lifetime::Scratch)
+            );
+            let reply = panel_reply(RequestId(1), &view, &source).unwrap();
+            assert_eq!(reply.descriptor.unwrap().record_type, ty);
+            assert_eq!(
+                serde_json::from_str::<Value>(reply.result.unwrap().as_str()).unwrap(),
+                result
+            );
+        }
+        let panels = rig.list_ids();
+        assert_eq!(panels.len(), 2);
+        for (id, result, diagnostic) in [
+            (
+                "two",
+                json!({"type": ty, "records": items}),
+                "/records: the value at the pointer holds 2 records; a detail result holds at most one record",
+            ),
+            (
+                "error-only",
+                json!({"type": ty, "records": [], "errors": [
+                    {"source": "detail", "code": "not_found", "message": "Missing"}
+                ]}),
+                "/records: the value at the pointer cannot be empty: a static detail result cannot contain errors without a record",
+            ),
+        ] {
+            let refused = create(&mut wire, id, &result);
+            assert!(refused.is_error, "{refused:?}");
+            assert_eq!(refused.code(), "invalid_field");
+            assert_eq!(refused.body["error"]["field"], "records");
+            assert!(refused.body["error"]["message"].as_str().unwrap().contains(diagnostic));
+            assert_eq!(rig.list_ids(), panels);
+        }
+    }
 }
 
-both_eras!(create_panel_refuses_an_empty_detail_even_with_source_errors);
+both_eras!(create_panel_applies_static_detail_count_and_error_policy);
 
 // AC13
 
@@ -690,8 +729,7 @@ fn list_panels_reports_dropped_until_the_next_mutation(era: Era) {
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, OVERLAPPING.as_bytes().to_vec());
     assert!(
-        wait_until(Duration::from_secs(5), || dropped_of(&mut wire)
-            != Value::Null),
+        wait_until(ANSWER_WAIT, || dropped_of(&mut wire) != Value::Null),
         "the dropped placement was never reported"
     );
     let dropped = dropped_of(&mut wire);
@@ -774,7 +812,7 @@ fn a_title_update_while_panel_json_is_invalid_is_panel_file_invalid(era: Era) {
     rig.store
         .write_outside(&rig.space, &file_path("p"), b"{not json".to_vec());
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(ANSWER_WAIT, || {
             matches!(rig.panels.status(&rig.space, "p"), Ok(view) if view.file_error.is_some())
         }),
         "the invalid panel.json was never seen"

@@ -1,6 +1,7 @@
 //! Terminal-only CLI source and MCP server/tool grants in settings.json. Agent discovery
 //! proposes snapshots; only a confirmed host write makes one a stored, approved definition.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -194,8 +195,14 @@ pub fn display_entry(entry: &Entry, state: EntryState) -> String {
             marked(entry.ttl_ms, entry.ttl_ms_or_default()),
         ),
     };
+    let not_found = entry.not_found.as_ref().map_or_else(String::new, |nf| {
+        format!(
+            "  not found: exit status {} doesn't back off while {} has no failure on record\n",
+            nf.status, nf.check
+        )
+    });
     format!(
-        "{label}: {state}\n  {command}\n  cwd: the space directory\n  {details}\n  definition hash: {hash}\n",
+        "{label}: {state}\n  {command}\n  cwd: the space directory\n  {details}\n{not_found}  definition hash: {hash}\n",
         label = entry.label,
         command = words.join(" "),
         hash = entry.definition_hash,
@@ -510,6 +517,16 @@ fn env_names(server: &McpServer) -> String {
     }
 }
 
+/// How many proposals carry each source name, counted in one pass so `mcp list` finds
+/// same-name collisions in linear time.
+fn name_counts<'a>(names: impl IntoIterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::new();
+    for name in names {
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    counts
+}
+
 fn proposal_metadata(proposal: &Proposal, settings: &Settings) -> String {
     let origins = proposal
         .origins
@@ -735,9 +752,10 @@ fn run_mcp(
             session.say("discovered MCP proposals:");
             let proposals =
                 mcp_discovery::variants(&discovery.expect("list discovery").proposals, None);
+            let counts = name_counts(proposals.iter().map(|p| p.name.as_str()));
             for proposal in &proposals {
                 session.say(proposal_metadata(proposal, settings).trim_end());
-                if proposals.iter().filter(|p| p.name == proposal.name).count() > 1 {
+                if counts[proposal.name.as_str()] > 1 {
                     session.say("  ambiguous source; use --from claude|opencode");
                 }
             }
@@ -1009,5 +1027,81 @@ mod tests {
             .file_name()
             .to_string_lossy()
             .ends_with(".tmp")));
+    }
+
+    #[test]
+    fn listing_many_distinct_proposals_reads_each_name_once() {
+        struct NoPrompt;
+        impl Confirm for NoPrompt {
+            fn confirm(&mut self, _: &str) -> Result<bool, ConfirmError> {
+                panic!("listing never prompts")
+            }
+        }
+        const DISTINCT: usize = 10_000;
+        let dir = combined::testing::ShortTempDir::new();
+        let project = dir.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let servers = (0..DISTINCT)
+            .map(|i| {
+                (
+                    format!("s{i:05}"),
+                    serde_json::json!({"type":"http","url":"https://example.test/mcp"}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let claude = serde_json::json!({ "mcpServers": servers }).to_string();
+        assert!(claude.len() <= SETTINGS_MAX_BYTES);
+        std::fs::write(project.join(".mcp.json"), claude).unwrap();
+        // One unequal same-name variant from the other family keeps a collision in the list.
+        let opencode =
+            serde_json::json!({"mcp":{"s00000":{"type":"remote","url":"https://other.test/mcp"}}});
+        std::fs::write(project.join("opencode.json"), opencode.to_string()).unwrap();
+        let inputs = Inputs {
+            home: None,
+            xdg_config_home: None,
+            path: None,
+            cwd: project,
+        };
+
+        let proposals = mcp_discovery::variants(
+            &mcp_discovery::discover(None, &inputs).unwrap().proposals,
+            None,
+        );
+        assert_eq!(proposals.len(), DISTINCT + 1);
+        let mut reads = 0;
+        let counts = name_counts(proposals.iter().map(|p| {
+            reads += 1;
+            p.name.as_str()
+        }));
+        assert_eq!(reads, proposals.len(), "each name is read exactly once");
+        assert_eq!(counts.len(), DISTINCT);
+        for (name, count) in &counts {
+            assert_eq!(*count, if *name == "s00000" { 2 } else { 1 }, "{name}");
+        }
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with_inputs(
+            &ApprovalsAction::Mcp(McpAction::List { project: None }),
+            &dir.path().join("settings.json"),
+            &mut NoPrompt,
+            &mut out,
+            &mut err,
+            &inputs,
+        );
+        assert_eq!(code, 0);
+        let out = String::from_utf8(out).unwrap();
+        let blocks = out.split("\nsource ").skip(1).collect::<Vec<_>>();
+        assert_eq!(blocks.len(), DISTINCT + 1);
+        for (index, block) in blocks.iter().enumerate() {
+            let expected = format!("s{:05}:", index.saturating_sub(1));
+            assert!(block.starts_with(&expected), "{index}: {block}");
+            assert_eq!(
+                block
+                    .trim_end()
+                    .ends_with("\n  ambiguous source; use --from claude|opencode"),
+                index < 2,
+                "{index}: {block}"
+            );
+        }
     }
 }

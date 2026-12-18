@@ -1,15 +1,18 @@
 //! The panel API as the tools call it.
 
+use std::sync::Arc;
+
 use combine_protocol::{DroppedNotice, TermId};
 
 use super::CancelKey;
 use crate::core::{
     ClientRender, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
-    PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginPanelStatus,
-    RefreshRefusal, Refreshed, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
-    SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList,
+    EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus,
+    SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal, StatusSelector,
+    SubscribeRefusal, Subscribed, TopicList,
 };
-use crate::model::EventCursor;
+use crate::model::{EventCursor, KindRef};
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
 
 /// One space's panel API as the tools call it. Each call blocks until the server loop answers.
@@ -74,9 +77,26 @@ pub trait PanelApi {
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
+    /// Enrolls the live channel, not the request's pinned space, before its first modern call.
+    fn enroll_events(&self) -> Result<(), PanelApiError> {
+        Ok(())
+    }
+    /// The accepted plugin declarations in the request's pinned space.
+    fn event_catalogue(&self) -> Result<PluginEventTopics, PanelApiError> {
+        Ok(PluginEventTopics::default())
+    }
+    /// Checks a plugin name when invalid params preclude a read or an open.
+    fn plugin_event_known(&self, _name: &str) -> Result<bool, PanelApiError> {
+        Ok(false)
+    }
     /// Reads the space's bus for an `events/poll`: its head, creating the bus when it has none,
     /// and the events after `after`.
-    fn poll_events(&self, _after: Option<EventCursor>) -> Result<EventPoll, PanelApiError> {
+    /// `None` means the plugin topic is absent. The schema and read are from the same turn.
+    fn poll_events(
+        &self,
+        _event_type: &EventType,
+        _after: Option<EventCursor>,
+    ) -> Result<Option<EventPoll>, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
     /// Hands the server loop an `events/stream` to open on the space, keyed by its request id.
@@ -107,6 +127,15 @@ pub trait PanelApi {
     /// What the run scheduler knows of the space's plugin panels, by ID.
     fn plugin_panels(&self) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
         Ok(Vec::new())
+    }
+    /// The kinds the space can fill: the built-in kinds, then the kinds of the plugins it can place.
+    fn list_kinds(&self) -> Result<Vec<ListedKind>, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// `reference` as a panel type naming it would fill it in the space. The outer error is the
+    /// call failing, the inner one why the reference doesn't resolve.
+    fn space_kind(&self, _reference: &KindRef) -> Result<Result<Arc<Kind>, String>, PanelApiError> {
+        Err(PanelApiError::Stopped)
     }
     /// Asks the scheduler to run the plugin panel's loader now, ahead of interval refreshes.
     fn refresh(&self, panel: &str) -> Result<Refreshed, RefreshRefusal> {

@@ -11,7 +11,7 @@ use combined::core::{parse_view_panel, EventLimits, BUILT_IN_TYPES};
 use combined::model::{BusEvent, EventSource, Provenance, SpaceId};
 use combined::ports::{DiagramCheck, DiagramFailure, DiagramVerdict, FailureCode, ScratchDir};
 use combined::rpc::ServeOptions;
-use combined::testing::{attach, read_until_tail, wait_until, FakeConfig, WireClient};
+use combined::testing::{attach, read_until_tail, wait_until, FakeConfig, WireClient, ANSWER_WAIT};
 use serde_json::{json, Value};
 use shim_support::{
     tool_reply, PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck, MODERN_META,
@@ -25,7 +25,6 @@ const BROKEN: &str = "graph TD; A-->";
 const PELE_BROKEN: &str =
     "classDiagram\n  class Animal {\n    +String name\n  }\n  Animal <|-- Dog\n  @@@ not a statement\n";
 const PELE_VALID: &str = "classDiagram\n  class Animal\n  class Dog\n  Animal <|-- Dog\n";
-const EXIT_WAIT: Duration = Duration::from_secs(10);
 
 fn options(mcp_wait: Duration) -> ServeOptions {
     ServeOptions {
@@ -89,7 +88,7 @@ fn status_of(shim: &mut Shim, panel: &str) -> Value {
 // AC1
 
 #[test]
-fn tools_list_through_the_shim_is_exactly_thirteen() {
+fn tools_list_through_the_shim_is_exactly_fifteen() {
     let server = server();
     let mut shim = shim_for(&server);
     let reply = shim.request("tools/list", json!({}));
@@ -114,7 +113,9 @@ fn tools_list_through_the_shim_is_exactly_thirteen() {
             "list_sources",
             "subscribe_events",
             "unsubscribe_events",
-            "refresh_panel"
+            "refresh_panel",
+            "list_kinds",
+            "get_kind"
         ]
     );
     for tool in reply["result"]["tools"].as_array().unwrap().iter().skip(6) {
@@ -141,7 +142,7 @@ fn a_dual_era_client_probes_server_discover_and_works_in_the_modern_era() {
 
     let listed = shim.request_modern("tools/list", json!({}));
     assert_eq!(listed["result"]["resultType"], "complete", "{listed}");
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 15);
 
     // A cancel for an id the server doesn't know gets no reply and doesn't disturb the channel.
     shim.send(&json!({
@@ -181,7 +182,7 @@ fn a_dual_era_client_retries_after_32022() {
     meta["io.modelcontextprotocol/protocolVersion"] = supported[0].clone();
     let retried = shim.request("tools/list", json!({"_meta": meta}));
     assert_eq!(retried["result"]["resultType"], "complete", "{retried}");
-    assert_eq!(retried["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(retried["result"]["tools"].as_array().unwrap().len(), 15);
 }
 
 #[test]
@@ -203,7 +204,7 @@ fn a_legacy_client_still_works() {
 
     let listed = shim.request("tools/list", json!({}));
     assert!(listed["result"].get("resultType").is_none(), "{listed}");
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 15);
 
     let created = shim.request(
         "tools/call",
@@ -253,7 +254,7 @@ fn broken_mermaid_fails_with_line_and_column_within_5s_with_pele() {
     assert!(!shown.is_error, "{shown:?}");
     let id = shown.body["panel"].as_str().unwrap().to_string();
     assert!(
-        wait_until(Duration::from_secs(30), || {
+        wait_until(ANSWER_WAIT, || {
             let status = status_of(&mut warm, &id);
             status["state"] == "validated"
         }),
@@ -303,7 +304,7 @@ fn idempotency_holds_across_a_daemon_restart() {
     assert!(!created.is_error, "{created:?}");
     let id = created.body["panel"].as_str().unwrap().to_string();
     first.close_stdin();
-    assert!(first.wait_exit(EXIT_WAIT).success());
+    assert!(first.wait_exit(ANSWER_WAIT).success());
 
     server.restart();
     server.wait_listed(std::path::Path::new(&server.space.0));
@@ -357,7 +358,7 @@ fn the_caller_resolves_by_terminal_only_on_the_daemons_socket() {
 
     // (b) another socket and a working directory in no space: nobody.
     let mut refused = Shim::spawn(&server, terminal(&wrong_socket));
-    let status = refused.wait_exit(EXIT_WAIT);
+    let status = refused.wait_exit(ANSWER_WAIT);
     assert_eq!(status.code(), Some(1), "{}", refused.stderr());
     assert!(
         refused
@@ -409,7 +410,7 @@ fn a_slow_validator_answers_validating_then_status_validated() {
 
     hold.release();
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(ANSWER_WAIT, || {
             status_of(&mut shim, &id)["state"] == "validated"
         }),
         "the panel never validated"
@@ -447,7 +448,7 @@ fn terminal_output_flows_while_a_tool_waits() {
         );
     }
     let reply = shim
-        .reply(id, Duration::from_secs(20))
+        .reply(id, ANSWER_WAIT)
         .expect("the create never answered");
     assert_eq!(reply["result"]["isError"], false, "{reply}");
 }
@@ -483,7 +484,7 @@ fn created_by_is_agent_with_null_slot_and_no_terminal_id_is_written() {
     // The working directory is outside every space, so only the terminal's space can resolve.
     let outside = server.dir.path().join("outside");
     assert!(!outside.starts_with(&server.space.0));
-    assert!(wait_until(Duration::from_secs(10), || {
+    assert!(wait_until(ANSWER_WAIT, || {
         let (mut client, _) = WireClient::open(&server.socket);
         client.send(&ClientMessage::McpOpen(McpOpen {
             request: RequestId(1),
@@ -514,7 +515,7 @@ fn created_by_is_agent_with_null_slot_and_no_terminal_id_is_written() {
     let scratch = shim.call_tool("show_diagram", json!({"id": "shown", "source": MERMAID}));
     assert!(!scratch.is_error, "{scratch:?}");
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(ANSWER_WAIT, || {
             server
                 .store
                 .bytes(&server.space, "panels/kept/panel.json")
@@ -566,7 +567,7 @@ fn the_mcp_cap_refuses_the_third_shim_and_frees_slots() {
     assert_eq!(stats.mcp_channels(), 2);
 
     let mut third = Shim::spawn(&server, ShimEnv::new(&server));
-    let status = third.wait_exit(EXIT_WAIT);
+    let status = third.wait_exit(ANSWER_WAIT);
     assert_eq!(status.code(), Some(1), "{}", third.stderr());
     assert!(
         third
@@ -577,9 +578,9 @@ fn the_mcp_cap_refuses_the_third_shim_and_frees_slots() {
     );
 
     first.close_stdin();
-    assert!(first.wait_exit(EXIT_WAIT).success());
+    assert!(first.wait_exit(ANSWER_WAIT).success());
     assert!(
-        wait_until(Duration::from_secs(5), || stats.mcp_channels() == 1),
+        wait_until(ANSWER_WAIT, || stats.mcp_channels() == 1),
         "the closed shim's slot was never freed"
     );
     let mut fourth = shim_for(&server);
@@ -611,7 +612,7 @@ fn padded_ping(id: u64, len: usize) -> Vec<u8> {
 fn the_shim_answers_malformed_lines_itself_and_keeps_going() {
     let server = server();
     let mut shim = shim_for(&server);
-    let wait = Duration::from_secs(10);
+    let wait = ANSWER_WAIT;
 
     shim.send_line(b"this is not json");
     assert_error(&shim.next_line(wait), -32700, &Value::Null);
@@ -636,7 +637,7 @@ fn the_shim_answers_malformed_lines_itself_and_keeps_going() {
 // AC19
 
 fn assert_closed_with_exit_1(shim: &mut Shim) {
-    let status = shim.wait_exit(Duration::from_secs(5));
+    let status = shim.wait_exit(ANSWER_WAIT);
     assert_eq!(status.code(), Some(1), "stderr: {}", shim.stderr());
     assert!(
         shim.stderr().contains("closed the connection"),
@@ -657,7 +658,7 @@ fn the_shim_exits_1_when_the_daemon_stops() {
     let hold = busy.check.hold(MERMAID);
     let call = shim.start_call("create_panel", mermaid(MERMAID));
     assert!(
-        wait_until(Duration::from_secs(10), || busy.check.in_flight() == 1),
+        wait_until(ANSWER_WAIT, || busy.check.in_flight() == 1),
         "the check never started"
     );
     assert!(busy.server.shutdown().is_none());
@@ -679,7 +680,7 @@ fn the_shim_exits_0_when_stdin_closes() {
     let server = server();
     let mut shim = shim_for(&server);
     shim.close_stdin();
-    let status = shim.wait_exit(EXIT_WAIT);
+    let status = shim.wait_exit(ANSWER_WAIT);
     assert_eq!(status.code(), Some(0), "stderr: {}", shim.stderr());
     assert_eq!(shim.stderr(), "");
     assert!(shim.unread().is_empty());

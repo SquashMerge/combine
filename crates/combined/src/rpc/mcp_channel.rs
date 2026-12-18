@@ -4,6 +4,7 @@
 //! a waiting request, or marks the running one so only its reply is dropped; the call itself is
 //! never cut short.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io;
 #[cfg(feature = "test-support")]
@@ -19,12 +20,13 @@ use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
     sample_lines_json, CallerMatch, ClientRender, ConnectionId, EmitRefusal, EventLimits,
-    EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, PanelApiError, PanelCreate,
-    PanelList, PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed,
-    ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
+    EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind,
+    PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginEventTopics,
+    PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller, SubscribeRefusal, Subscribed,
+    TokenBucket, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
-use crate::model::{EventCursor, SpaceId};
+use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId};
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
 };
@@ -38,6 +40,10 @@ pub(super) struct McpLink {
     /// For a channel opened for a verified terminal: the terminal, whose space the server loop
     /// moves the channel's with. `None` for a channel that keeps its space.
     follows: Option<TermId>,
+    /// Debited only by the server loop. A new binding is still the same channel.
+    pub(super) emit_bucket: TokenBucket,
+    /// `None` until enrollment; an enrolled channel can have an empty catalogue (`Some(None)`).
+    pub(super) events_baseline: Option<Option<ContentHash>>,
 }
 
 /// What became of a request offered to the tool thread.
@@ -223,16 +229,18 @@ impl McpLink {
         self.queue.cancel(key);
     }
 
-    /// Moves a channel opened for a verified terminal to the space the terminal is listed in
-    /// now, as `space_of` gives it; a space that isn't an absolute folder holds no panels and is
-    /// not followed. A channel that keeps its space, and one whose terminal is no longer listed,
-    /// stay where they are.
-    pub(super) fn follow(&self, space_of: impl Fn(&TermId) -> Option<SpaceId>) {
-        if let Some(terminal) = &self.follows {
-            if let Some(now) = space_of(terminal).filter(|now| now.0.starts_with('/')) {
-                self.space.set(now);
-            }
-        }
+    /// The new space of a channel whose verified terminal moved to another absolute folder.
+    /// The loop prepares that space before moving the channel.
+    pub(super) fn next_space(
+        &self,
+        space_of: impl Fn(&TermId) -> Option<SpaceId>,
+    ) -> Option<SpaceId> {
+        space_of(self.follows.as_ref()?)
+            .filter(|now| now.0.starts_with('/') && *now != self.space())
+    }
+
+    pub(super) fn move_to(&self, space: SpaceId) {
+        self.space.set(space);
     }
 
     /// The space the channel answers for now.
@@ -266,6 +274,7 @@ pub(super) struct ChannelStart {
     pub options: McpOptions,
     /// The space event bounds the channel's limiter follows.
     pub events: EventLimits,
+    pub now: Millis,
     /// How many requests may wait for the thread.
     pub queue: usize,
     /// Test builds only: counts the `events/stream` requests the thread hands to the loop.
@@ -285,6 +294,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         wall,
         options,
         events,
+        now,
         queue,
         #[cfg(feature = "test-support")]
         event_stream_handoffs,
@@ -312,6 +322,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
                 handle: panels,
                 loader,
                 wall,
+                events_enrolled: Cell::new(false),
                 #[cfg(feature = "test-support")]
                 event_stream_handoffs,
             };
@@ -329,6 +340,8 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         closed,
         space: link_space,
         follows,
+        emit_bucket: TokenBucket::full(events.emit_per_sec, events.emit_burst, now),
+        events_baseline: None,
     })
 }
 
@@ -395,6 +408,7 @@ struct SpacePanels {
     handle: PanelHandle,
     loader: Arc<dyn LoaderEngine>,
     wall: Arc<dyn WallClock>,
+    events_enrolled: Cell<bool>,
     #[cfg(feature = "test-support")]
     event_stream_handoffs: Arc<AtomicUsize>,
 }
@@ -453,16 +467,48 @@ impl PanelApi for SpacePanels {
         payload: &str,
         terminal: Option<&TermId>,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
-        self.handle
-            .emit(&self.space.get(), topic, payload, terminal.cloned())
+        self.handle.emit_from_mcp(
+            self.conn,
+            self.space.get(),
+            topic,
+            payload,
+            terminal.cloned(),
+        )
     }
 
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
+        #[cfg(feature = "test-support")]
+        self.handle.await_mcp_handoff();
         self.handle.list_topics(&self.space.get())
     }
 
-    fn poll_events(&self, after: Option<EventCursor>) -> Result<EventPoll, PanelApiError> {
-        self.handle.poll_events(&self.space.get(), after)
+    fn enroll_events(&self) -> Result<(), PanelApiError> {
+        if !self.events_enrolled.get() {
+            #[cfg(feature = "test-support")]
+            self.handle.await_mcp_handoff();
+            self.handle.enroll_events(self.conn)?;
+            self.events_enrolled.set(true);
+        }
+        Ok(())
+    }
+
+    fn event_catalogue(&self) -> Result<PluginEventTopics, PanelApiError> {
+        #[cfg(feature = "test-support")]
+        self.handle.await_mcp_handoff();
+        self.handle.event_catalogue(&self.space.get())
+    }
+
+    fn plugin_event_known(&self, name: &str) -> Result<bool, PanelApiError> {
+        self.handle.plugin_event_known(&self.space.get(), name)
+    }
+
+    fn poll_events(
+        &self,
+        event_type: &EventType,
+        after: Option<EventCursor>,
+    ) -> Result<Option<EventPoll>, PanelApiError> {
+        self.handle
+            .poll_events(&self.space.get(), event_type, after)
     }
 
     fn open_event_stream(
@@ -496,6 +542,14 @@ impl PanelApi for SpacePanels {
 
     fn plugin_panels(&self) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
         self.handle.plugin_panels(&self.space.get())
+    }
+
+    fn list_kinds(&self) -> Result<Vec<ListedKind>, PanelApiError> {
+        self.handle.list_kinds(&self.space.get())
+    }
+
+    fn space_kind(&self, reference: &KindRef) -> Result<Result<Arc<Kind>, String>, PanelApiError> {
+        self.handle.space_kind(&self.space.get(), reference)
     }
 
     fn refresh(&self, panel: &str) -> Result<Refreshed, RefreshRefusal> {

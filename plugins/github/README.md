@@ -1,14 +1,18 @@
 # The github plugin
 
-A first-party Combine plugin with three table panels for a space's GitHub repository. Each one runs `gh`, the GitHub CLI, on the space's host and refreshes every 60 seconds.
+A first-party Combine plugin with seven panel types: three tables for a space's GitHub repository, a detail panel for the selected GitHub.com issue, and three panels for the selected GitHub.com pull request. Each one runs `gh`, the GitHub CLI, on the space's host and refreshes every 60 seconds.
 
-| Panel type | Reference | Shows | Columns |
+| Panel type | Reference | Shows | Fields |
 | --- | --- | --- | --- |
 | `issues` | `github@2/issues` | Open issues | ID, Title, State, Assignees, Labels, Updated |
 | `pull-requests` | `github@2/pull-requests` | Open pull requests | ID, Title, State, Author, Assignees, Checks, Review, Updated |
 | `action-runs` | `github@2/action-runs` | The latest GitHub Actions workflow runs | Workflow, Branch, Event, Status, Started, Link |
+| `issue-detail` | `github@2/issue-detail` | The selected GitHub.com issue | Issue fields, Markdown body and comments, comment coverage |
+| `pr-detail` | `github@2/pr-detail` | The selected GitHub.com pull request | Pull request fields, Markdown body and comments |
+| `checks` | `github@2/checks` | Checks on the selected PR | Name, State, Subject, Finished |
+| `diff` | `github@2/diff` | Changed files on the selected PR | Per-file patch; Load more for additional files |
 
-Issues and Pull requests use the shared `combine@1/issue-list` and `combine@1/pr-list` kinds. Clicking a row selects the issue (`selected_issue`) or pull request (`selected_pr`) for other panels; the GitHub URL stays in the record but the row doesn't open it. Assignees and Labels appear as chips. Action runs still opens its rows on GitHub and fetches at most 50 runs with no paging.
+Issues, Pull requests and Issue detail fill the shared `combine@1/issue-list`, `combine@1/pr-list` and `combine@1/issue-detail` kinds. Clicking a list row selects the issue (`selected_issue`) or pull request (`selected_pr`) for other panels; the GitHub URL stays in the record but the row doesn't open it. Assignees and Labels appear as chips. Action runs has no kind or paging, opens its rows on GitHub and fetches at most 50 runs.
 
 - **State** shows `Draft` for a draft pull request.
 - **Review** shows the PR review decision: `Approved`, `ChangesRequested`, `ReviewRequired` or `None`.
@@ -17,7 +21,7 @@ Issues and Pull requests use the shared `combine@1/issue-list` and `combine@1/pr
 
 ## Which repository
 
-By default `gh` runs in the space's folder, so each space shows its own repository with no setup. That folder must be a git checkout whose remote is on GitHub. If it has several remotes, run `gh repo set-default` there once.
+For Issues, Pull requests and Action runs, `gh` runs in the space's folder by default. That folder must be a git checkout whose remote is on GitHub. If it has several remotes, run `gh repo set-default` there once.
 
 To show another repository, give the panels `owner/name` in one of two ways. Either way, the panel then calls the `-repo` allowlist entries below, which need their own approval.
 
@@ -29,6 +33,23 @@ To show another repository, give the panels `owner/name` in one of two ways. Eit
 
   If the file already exists, add the key to its `settings` and keep the rest. The daemon picks up the change, and each panel of the space that now reads the value has a new execution manifest, so it is untrusted until you approve it (Review and approve in its header, or `combine trust approve <manifest hash>`). Approving a manifest also approves the setting values it reads. After that, a panel you place from the picker that reads the same value is approved by placing it. Setting the value to `""` shows the space's own repository again, and a value you haven't approved before needs approval again.
 - **For one panel: its `repo` parameter.** Ask the space's agent to make the panel with the `create_panel` tool, `plugin` `github@2/issues` (or `github@2/pull-requests`, `github@2/action-runs`) and `params` `{ "repo": "owner/name" }`. A panel's own value wins over the space setting, so such a panel doesn't read `github.repo`. Its other bindings still apply: `github.assignee` and both page-size settings for the lists, and the two Jira settings for Issues. The agent's call approves the panel's first manifest (recorded as the agent's) only when every setting value it reads is already approved; otherwise the panel waits for your approval. Approve the `-repo` CLI entries separately.
+
+## Issue detail
+
+Issue detail follows its kind's default `selected_issue` read, including a restored selection. It has no `repo` parameter and reads no space settings. A GitHub.com issue opens from the repository in its selected Ref, even when that differs from the space's repository. The explicit `--repo github.com/owner/name` overrides `GH_REPO` and avoids default-host routing. No selection, a different backend or an unsupported site gives an empty panel without calling `gh`.
+
+For this panel, use **`gh 2.106.1`** at the absolute path in the `github-issue-detail` entry. With these JSON fields, [that version fetches all comment pages before exporting](https://github.com/cli/cli/blob/v2.106.1/pkg/cmd/issue/view/view.go#L116-L164) and fails the command if a page fails. The flat JSON array doesn't say whether pagination completed; the coverage guarantee is for that verified version. The other panels' setup is unchanged.
+
+The detail keeps the issue URL and displays the body and comments as Markdown. Long titles and issue bodies are clipped; a comment is kept whole or omitted. The panel shows the source comment count when local size or count limits omit comments, and “All comments shown” otherwise. A failed fetch is not an empty detail: the last good draw stays.
+
+## Pull request detail, checks and diff
+
+Place any of these panels independently. They fill `combine@1/pr-detail`, `combine@1/checks` and `combine@1/diff` and follow `selected_pr`, including after a restore. They read no parameters or space settings: the selected Ref's `owner/name` supplies the repository even if the space is in another checkout. The explicit `--repo github.com/owner/name` overrides `GH_REPO`. A selection from another backend or site shows the kind's empty view without calling `gh`. A failed fetch or an unusable response is an error and keeps the last good draw; a CLI approval refusal remains `not_approved`.
+
+- **Pull request detail** uses `gh pr view --json` and verifies the returned number and URL against the selection. It keeps the accepted URL, clips display strings and the Markdown body, and keeps comments whole in export order. Deleted authors appear as `ghost`: the 2.106.1 PR author sentinel is `{"is_bot":true,"login":"app/"}`, not a real `app/<login>`. For comments, a null actor or empty login still means `ghost`. The comment count, when present, is the number exported by `gh` before Combine's local omissions. The 2.106.1 PR exporter provides a flat array of the returned nodes, not a server total; Combine doesn't fetch more PR comments.
+- **Checks** uses `gh pr checks --json`. In 2.106.1, the JSON exporter can return pending and failing checks successfully. A nonzero exit, including when `gh` finds no checks before reaching the exporter, is a source failure. Only a successful `[]` is an empty export. The exporter has no check ID, so refs use the check's position in the response, not a stable GitHub ID. A blank check link points back to the PR.
+- **Diff** uses `gh pr diff --color never`. The CLI broker accepts up to **2,000,000 bytes** of stdout. Beyond that it refuses the entire output: no partial patch or Load more offer. The loader rejects a missing patch body when blob IDs or similarity metadata show changed content, and rejects overlapping or reversed hunks on either side. Git's empty-blob index still allows a header-only empty addition or deletion. Each file's patch is clipped at a Unicode scalar boundary to fit **196,608 encoded bytes** and the **262,144-byte** record cap. The file shows its truncation marker; its line counts are still for the full text section. A Git file-type replacement at the same path (adjacent delete then add with different file-type bits, such as a regular file replaced by a symlink) is one `Modified` result with both sections in order. Binary sections contribute zero line counts.
+- **Load more** returns the next consecutive files, up to **1,000 files** or **960 KiB (983,040 compact JSON bytes)** per result including its cursor. It does not shorten a file to fit a page or split a file-type replacement. A page may offer more files even when an individual patch is clipped. Loading more re-fetches the approved diff; if it has changed, refresh to start again. The cursor's FNV-1a fingerprint is a change detector, not collision-proof or an approval boundary.
 
 ## Filtering by assignee
 
@@ -70,9 +91,9 @@ You need `gh` installed and signed in on each host whose spaces show these panel
 
 ### 1. Add the allowlist entries
 
-Add these entries to the `cli` list of the host's `settings.json` (in the folder of the daemon's `daemon.json`, usually `~/.config/combine/settings.json`). `program` must be the absolute path of `gh` on that host. Run `which gh` to find it: it is `/opt/homebrew/bin/gh` on Apple silicon with Homebrew, which the entries below use, and `/usr/local/bin/gh` on an Intel Mac. Change all fourteen `program` values on a host where it differs.
+Add these entries to the `cli` list of the host's `settings.json` (in the folder of the daemon's `daemon.json`, usually `~/.config/combine/settings.json`). Before approval, change each `program` to the actual absolute path of `gh` on that host. Run `which gh` to find it: the example uses `/opt/homebrew/bin/gh` (Apple silicon with Homebrew); an Intel Mac may use `/usr/local/bin/gh`. The selection panels use the verified version above.
 
-Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults. The `-repo` entries are needed only when a panel sets a repository, the `-assigned` entries only for an `@me` or login assignee, and the `-unassigned` entries only for `none`. A panel whose entry is missing or unapproved fails with `not_approved`, and the others keep working.
+The default entries are `github-issues`, `github-prs` and `github-runs` for the tables. Issue detail, Pull request detail, Checks and Diff use `github-issue-detail`, `github-pr-detail`, `github-pr-checks` and `github-pr-diff` respectively. The `-repo` entries are needed only when a table names a repository, the `-assigned` entries only for an `@me` or login assignee, and the `-unassigned` entries only for `none`. A panel whose entry is missing or unapproved fails with `not_approved`, and the others keep working.
 
 ```json
 {
@@ -253,12 +274,72 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
       },
       "output": "json",
       "timeout_ms": 8000
+    },
+    {
+      "label": "github-issue-detail",
+      "program": "/opt/homebrew/bin/gh",
+      "args": ["issue", "view", "{number}", "--json", "number,title,state,assignees,labels,updatedAt,url,body,comments", "--repo", "{repo}"],
+      "slots": {
+        "number": { "type": "integer", "min": 1, "max": 2147483647 },
+        "repo": {
+          "type": "string",
+          "pattern": "github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000,
+      "ttl_ms": 0
+    },
+    {
+      "label": "github-pr-detail",
+      "program": "/opt/homebrew/bin/gh",
+      "args": ["pr", "view", "{number}", "--json", "number,title,state,isDraft,author,url,headRefName,baseRefName,updatedAt,assignees,reviewDecision,statusCheckRollup,additions,deletions,body,comments", "--repo", "{repo}"],
+      "slots": {
+        "number": { "type": "integer", "min": 1, "max": 2147483647 },
+        "repo": {
+          "type": "string",
+          "pattern": "github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000,
+      "ttl_ms": 0
+    },
+    {
+      "label": "github-pr-checks",
+      "program": "/opt/homebrew/bin/gh",
+      "args": ["pr", "checks", "{number}", "--json", "name,state,link,startedAt,completedAt,bucket", "--repo", "{repo}"],
+      "slots": {
+        "number": { "type": "integer", "min": 1, "max": 2147483647 },
+        "repo": {
+          "type": "string",
+          "pattern": "github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000,
+      "ttl_ms": 0
+    },
+    {
+      "label": "github-pr-diff",
+      "program": "/opt/homebrew/bin/gh",
+      "args": ["pr", "diff", "{number}", "--color", "never", "--repo", "{repo}"],
+      "slots": {
+        "number": { "type": "integer", "min": 1, "max": 2147483647 },
+        "repo": {
+          "type": "string",
+          "pattern": "github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "text",
+      "timeout_ms": 8000,
+      "ttl_ms": 0
     }
   ]
 }
 ```
 
-For a fresh install, add these fourteen entries to the file's `cli` list and keep the rest of the file. If 1.x entries are already there, follow [Upgrading to 2.0.0](#upgrading-to-200) instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
+For a fresh install, add these eighteen entries to the file's `cli` list and keep the rest of the file. On upgrade, merge by label instead of appending the block. Each label may appear only once: duplicates make the file invalid. The daemon then keeps its last good allowlist (empty at start) and `combine approvals` refuses the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
 
 ### 2. Approve the entries
 
@@ -268,6 +349,10 @@ In your own terminal on that host, approve each entry. Each command shows the en
 combine approvals approve github-issues
 combine approvals approve github-prs
 combine approvals approve github-runs
+combine approvals approve github-issue-detail
+combine approvals approve github-pr-detail
+combine approvals approve github-pr-checks
+combine approvals approve github-pr-diff
 # only if a panel sets a repository:
 combine approvals approve github-issues-repo
 combine approvals approve github-prs-repo
@@ -286,7 +371,7 @@ combine approvals approve github-prs-unassigned-repo
 
 `combine approvals list` shows each entry's state. An entry you edit later is `changed` and runs again only once you approve it again.
 
-When upgrading, approve the changed and new entries you use as described in [Upgrading to 2.0.0](#upgrading-to-200). The two Action runs entries are unchanged and keep their approvals.
+Only the host owner can approve a CLI source's actual definition hash. Installing the plugin, placing a panel, or approving its execution manifest does not approve the source.
 
 ### 3. Install the plugin
 
@@ -296,17 +381,31 @@ From a checkout of this repository:
 combine plugin install plugins/github
 ```
 
-It shows every file with its SHA-256, the three panel types and the fourteen capabilities, then asks `Approve? [y/N]`. Add `--project <path>` to install it for one project only, and `--config <daemon.json>` when the daemon uses another config. Installing again after the files change shows what changed and asks again.
+It shows every file with its SHA-256, the seven panel types and the eighteen CLI capabilities, then asks `Approve? [y/N]`. Add `--project <path>` to install it for one project only, and `--config <daemon.json>` when the daemon uses another config. Installing again after the files change shows what changed and asks again.
 
 ### 4. Add the panels
 
-In the app, open the panel picker (or the tile chooser's Plugin option) and pick **Issues**, **Pull requests** or **Action runs** under `github`. There is no form: all parameters are optional, so the picker places the panel at once.
+In the app, open the panel picker (or the tile chooser's Plugin option) and pick **Issues**, **Pull requests**, **Action runs**, **Issue detail**, **Pull request detail**, **Checks** or **Diff** under `github`. There is no form: the list and run parameters are optional and the selection panels have none.
 
 Placing a panel from the picker approves its new execution manifest only when every space setting value it reads is one you have approved. Absent settings don't count; configured settings that lose page-size precedence or produce no Jira links still count. Otherwise the panel is untrusted until you approve its execution manifest: use **Review and approve** in its header, or `combine trust list` and `combine trust approve <manifest hash>` in your terminal. This does not approve CLI entries.
 
-## Upgrading to 2.0.0
+## Upgrading from 2.1.0 to 2.2.0
 
-Merge the 2.0.0 allowlist above into the host's `settings.json` **by label**, preserving unrelated entries. Do not append the whole list. Use the column for your installed version:
+1. Merge `github-pr-detail`, `github-pr-checks` and `github-pr-diff` by label into the host's `settings.json`. Use the actual absolute path to `gh` (the export behavior above is for 2.106.1). Keep all fifteen existing definitions and their approvals. Approve each new definition in your own terminal on that host with `combine approvals approve <label>`.
+2. Reinstall with `combine plugin install plugins/github` in the same scope. Existing `github@2/...` references and panel layouts stay valid. If `.workspace/plugins.lock.json` pins `github`, set `release` to `2.2.0` and `hash` to the actual installed hash. A stale pin fails with `lockfile_mismatch`, without fallback.
+3. Approve the new execution manifests with **Review and approve** or `combine trust approve <manifest hash>`, including for existing Action runs: the plugin hash changed even for panels whose code did not. Add the new panels from the picker.
+
+For a direct upgrade from an older version, also merge the definitions called out in the historical steps below; reinstall and update the pin to 2.2.0 only once.
+
+## Historical: upgrading from 2.0.0 to 2.1.0
+
+1. Merge just `github-issue-detail` by label into the host's `settings.json`, with the actual absolute path to `gh 2.106.1`. Keep the other fourteen definitions and their approvals. In your own terminal on that host, run `combine approvals approve github-issue-detail` and review the definition and hash before confirming.
+2. Reinstall with `combine plugin install plugins/github` in the same host or project scope. Existing `github@2/...` references stay valid. If `.workspace/plugins.lock.json` pins `github`, update its `release` to `2.1.0` and its `hash` to the actual installed hash. A stale pin fails with `lockfile_mismatch`, without fallback.
+3. Approve the new execution manifests for existing panels, including Action runs, with **Review and approve** or `combine trust approve <manifest hash>`. The plugin hash changed even for panels whose loader did not. Add **Issue detail** from the picker.
+
+## Historical: upgrading to 2.0.0
+
+The 2.0.0 upgrade merged its fourteen CLI definitions by label into the host's `settings.json`, preserving unrelated entries. This table describes that upgrade; when installing 2.1.0 from an older release, apply the same changes to those fourteen definitions and add and approve `github-issue-detail` separately.
 
 | Labels | From 1.0.0 | From 1.1.x |
 | --- | --- | --- |
@@ -318,15 +417,15 @@ Merge the 2.0.0 allowlist above into the host's `settings.json` **by label**, pr
 | `github-prs-unassigned`, `github-prs-unassigned-repo` | Add | Replace |
 | `github-runs`, `github-runs-repo` | Keep | Keep |
 
-Approve the changed or new entries you use with `combine approvals approve <label>`. Replaced entries with an old approval are `changed` and new entries are `pending` until approved. Keep both Action runs definitions and their existing approvals.
+The owner approved changed or new entries with `combine approvals approve <label>`. Replaced entries with an old approval were `changed` and new entries were `pending` until approved. Both Action runs definitions kept their approvals.
 
-Reinstall with `combine plugin install plugins/github` in the intended scope (add `--project <path>` for a project install). After replacement, if no matching major-1 install remains in scope, all existing `github@1/...` panels, including Action runs, show `plugin_wrong_major`. Don't edit their panel files. Re-place each panel individually from the picker as `github@2/...`. Each needs its new execution manifest approved: the picker approves it when all setting values it reads are already user-approved; otherwise use **Review and approve** or `combine trust approve <manifest hash>`. CLI entry approvals are independent.
+After reinstalling, without a matching major-1 install, existing `github@1/...` panels, including Action runs, reported `plugin_wrong_major`. The owner re-placed them individually from the picker as `github@2/...`, without rewriting panel files. Each needed its new execution manifest approved, independently of CLI entry approvals.
 
-If `.workspace/plugins.lock.json` pins `github`, update its `release` to `2.0.0` and its `hash` to the new plugin hash shown by the install. A stale pin on an otherwise resolved install stops it with `lockfile_mismatch`.
+Pins in `.workspace/plugins.lock.json` had to name the installed 2.0.0 release and hash. For 2.1.0 use the actual installed release and hash as above.
 
 ### Historical: 1.0.0 → 1.1.0
 
-The 1.1.0 upgrade kept `github-issues`, `github-issues-repo`, `github-runs` and `github-runs-repo`; it replaced `github-prs` and `github-prs-repo` to request assignees and added the eight filtered `-assigned` and `-unassigned` forms (with and without `-repo`). This describes the old upgrade, not the 2.0.0 block above.
+The 1.1.0 upgrade kept `github-issues`, `github-issues-repo`, `github-runs` and `github-runs-repo`; it replaced `github-prs` and `github-prs-repo` to request assignees and added the eight filtered `-assigned` and `-unassigned` forms (with and without `-repo`).
 
 ## When gh fails
 

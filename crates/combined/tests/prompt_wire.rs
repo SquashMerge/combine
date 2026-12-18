@@ -16,7 +16,7 @@ use combined::core::{check_prompt_text, DeliveryLimits};
 use combined::model::{AgentState, AgentStatus};
 use combined::ports::BackendError;
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeConfig, FakePromptEnd, FakeSendAnswer, WireClient};
+use combined::testing::{FakeConfig, FakePromptEnd, FakeSendAnswer, WireClient, ANSWER_WAIT};
 use daemon_support::wait_until;
 use mcp_era::Era;
 use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire};
@@ -415,7 +415,7 @@ fn a_closed_connection_leaves_the_prompt_running() {
     );
     drop(hold);
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        wait_until(ANSWER_WAIT, || {
             server.control.prompts()[0].end == FakePromptEnd::Answered
         }),
         "the send never finished"
@@ -449,7 +449,7 @@ fn a_prompt_past_its_slot_deadline_is_stopped_and_answered_internal() {
         "the terminal didn't answer within 200 ms; the prompt may have been typed",
     );
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        wait_until(ANSWER_WAIT, || {
             server.control.prompts()[0].end == FakePromptEnd::Cancelled
         }),
         "the send was never stopped"

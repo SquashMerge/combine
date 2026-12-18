@@ -13,7 +13,7 @@ use combine_protocol::{
 };
 use combined::model::{AgentState, AgentStatus, BusEvent, EventSource, SpaceId};
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeConfig, WireClient};
+use combined::testing::{FakeConfig, WireClient, ANSWER_WAIT};
 use serde_json::{json, Value};
 use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck, MODERN_META};
 
@@ -191,7 +191,7 @@ fn subscribe_and_unsubscribe_events_are_listed_tools() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 13, "{names:?}");
+    assert_eq!(names.len(), 15, "{names:?}");
     assert!(names.contains(&"list_sources"));
     assert!(names.contains(&"subscribe_events"));
     assert!(names.contains(&"unsubscribe_events"));
@@ -216,7 +216,7 @@ fn an_events_stream_through_the_real_shim_carries_notifications_and_tool_replies
     server.wait_listed(Path::new(&server.space.0));
     let mut a = shim_in(&server, Path::new(&server.space.0));
     let mut b = shim_in(&server, Path::new(&server.space.0));
-    let timeout = Duration::from_secs(10);
+    let timeout = ANSWER_WAIT;
 
     a.send_modern_with_id(
         json!("s-e2e"),
@@ -324,7 +324,7 @@ fn a_multiline_payload_reaches_the_shims_stdout_as_one_line_per_message() {
     server.spawn_terminal();
     server.wait_listed(Path::new(&server.space.0));
     let mut shim = shim_in(&server, Path::new(&server.space.0));
-    let timeout = Duration::from_secs(10);
+    let timeout = ANSWER_WAIT;
     let agents = json!({"name": "space.agent_events", "input": {"topics": ["agent/*"]}});
 
     let mut stream = agents.clone();

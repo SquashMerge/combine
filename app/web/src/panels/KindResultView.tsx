@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { OpenUrlPort } from '../ipc/port';
 import type { ViewPaging } from '../renderers/view/LoadMore';
 import { View, type ViewReadiness } from '../renderers/view/View';
+import type { ViewTables } from '../renderers/view/ViewTable';
 import type { ViewInteraction, ViewVisibilityActions } from '../renderers/view/viewInteraction';
 import type { KindDraw, PreparedView } from './dataPanelMachine';
 import { attachRenderedLinks } from './renderedLinks';
@@ -13,11 +14,13 @@ const localZone = (instantMs: number): number => -new Date(instantMs).getTimezon
 
 export interface KindViewActions {
   isShown(): boolean;
-  readSession(): Pick<ViewActionContext, 'selection' | 'setState' | 'refresh'> | null;
+  readSession(): Pick<ViewActionContext, 'selection' | 'setState' | 'refresh' | 'pluginEmit'> | null;
   selection?: ViewInteraction['selection'];
 }
 
-export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging }: {
+export function KindResultView({
+  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, tables,
+}: {
   draw: KindDraw;
   preparing: boolean;
   visible: boolean;
@@ -28,6 +31,8 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
   /** The records to draw and click on, when they aren't the draw's own first page. */
   records?: readonly unknown[];
   paging?: ViewPaging;
+  /** What the panel keeps for the View's tables across its draws. */
+  tables?: ViewTables;
 }) {
   const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -79,7 +84,7 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
     selection: actions?.selection,
     visibility: activeVisibility,
     send(request) {
-      if (request.kind === 'actions') dispatcher.dispatch(request.trigger, request.actions);
+      if (request.kind === 'actions') dispatcher.dispatch(request.trigger, request.actions, request.trustedInput);
       else dispatcher.clearSelection(request.trigger);
     },
   }), [enabled, dispatcher, actions?.selection, activeVisibility]);
@@ -115,6 +120,7 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
         onRelativeBoundary={preparing ? undefined : setBoundary}
         interaction={interaction}
         paging={paging}
+        tables={tables}
       />
     </div>
   );

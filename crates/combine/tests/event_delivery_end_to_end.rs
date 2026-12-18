@@ -13,7 +13,7 @@ use combined::core::{prompt_header, DeliveryLimits};
 use combined::model::{AgentState, AgentStatus, BusEvent, SpaceId};
 use combined::rpc::ServeOptions;
 use combined::testing::{
-    attach, read_until_tail, wait_until, FakeConfig, FakePromptEnd, WireClient,
+    attach, read_until_tail, wait_until, FakeConfig, FakePromptEnd, WireClient, ANSWER_WAIT,
 };
 use serde_json::{json, Value};
 use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck};
@@ -272,7 +272,7 @@ fn closing_the_shim_ends_it() {
     let mut sub = terminal_shim(&server, &term, &work);
     subscribe(&mut sub, json!(["agent/*"]));
     sub.close_stdin();
-    sub.wait_exit(Duration::from_secs(10));
+    sub.wait_exit(ANSWER_WAIT);
     server.wait_delivery(|view| view.subscriptions.is_empty());
     let mut emitter = cwd_shim(&server, &work);
     assert_nothing_sent(&server, &mut emitter, 0);
@@ -361,7 +361,7 @@ fn terminal_output_flows_while_a_send_is_held() {
 
     hold.release();
     server.wait_audit(|line| line.starts_with("event delivery ") && line.ends_with("result=ok"));
-    assert!(wait_until(Duration::from_secs(5), || server
+    assert!(wait_until(ANSWER_WAIT, || server
         .delivery()
         .slots
         .is_empty()));

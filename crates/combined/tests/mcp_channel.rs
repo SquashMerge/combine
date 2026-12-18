@@ -9,7 +9,8 @@ mod daemon_support;
 mod mcp_support;
 mod panel_support;
 
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Cursor, Read, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
@@ -17,10 +18,12 @@ use combine_protocol::{
     WatchTerminals,
 };
 use combined::core::PanelApiError;
+use combined::model::Scope;
 use combined::rpc::ServeOptions;
-use daemon_support::{wait_until, WireClient};
+use combined::testing::{FixedHostTrust, ANSWER_WAIT};
+use daemon_support::{wait_until, WireClient, BEFORE_HANDSHAKE_TIMEOUT};
 use mcp_era::Era;
-use mcp_support::{cwd_caller, tool_result, wire_options, McpWire};
+use mcp_support::{cwd_caller, tool_result, wire_options, McpWire, RawMcp};
 use panel_support::{PanelServer, PanelServerConfig};
 use serde_json::json;
 use std::os::unix::net::UnixStream;
@@ -41,6 +44,129 @@ fn server() -> PanelServer {
 
 fn ping() -> serde_json::Value {
     json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+}
+
+#[test]
+fn a_blocked_writer_coalesces_a_catalogue_reversion_without_queueing_notices() {
+    blocked_writer_catalogue(false);
+}
+
+#[test]
+fn a_blocked_writer_sends_one_surviving_catalogue_notice_when_drained_without_requests() {
+    blocked_writer_catalogue(true);
+}
+
+fn blocked_writer_catalogue(survives: bool) {
+    const CHANGED: &str = "notifications/events/list_changed";
+    let trust = Arc::new(FixedHostTrust::new());
+    let install = |name: &str, events: serde_json::Value| {
+        trust.install(Scope::Host, &[("plugin.json", &json!({
+            "version":1, "name":name, "release":"1.0.0",
+            "panels":{"card":{"title":"Card","produces":"combine/log@1","loader":"card.js"}},
+            "events":events
+        }).to_string())]);
+    };
+    let declaration = json!({
+        "description":"Reply padding","schema":{"type":"object","properties":{"pad":{"const":"x".repeat(15_000)}}},"emitters":["agent"]
+    });
+    for n in 0..12 {
+        install(
+            &format!("large{n:02}"),
+            json!({
+                "a":declaration, "b":declaration, "c":declaration, "d":declaration
+            }),
+        );
+    }
+    let server = PanelServer::start(PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        options: ServeOptions {
+            write_timeout: Duration::from_secs(30),
+            ..wire_options()
+        },
+        ..PanelServerConfig::default()
+    });
+    server.spawn_terminal();
+    let mut witness = McpWire::open(&server, cwd_caller(&server), Era::Modern);
+    panel_support::settled_read_count(&server.store, &server.space, "plugins.lock.json", 2);
+    witness.call("tools/list", json!({}));
+
+    let buffers = RawMcp::connect(&server.socket).buffer_bytes();
+    let mut socket = daemon_support::connect_and_never_read(&server.socket);
+    socket.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
+    combine_protocol::write_message(
+        &mut socket,
+        &ClientMessage::McpOpen(McpOpen {
+            request: RequestId(1),
+            caller: cwd_caller(&server),
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        combine_protocol::read_message::<DaemonMessage, _>(&mut socket).unwrap(),
+        Some(DaemonMessage::McpOpened(_))
+    ));
+    let send =
+        |socket: &mut UnixStream, id, method| {
+            let message = JsonRpcMessage::new(json!({
+            "jsonrpc":"2.0", "id":id,"method":method, "params":{"_meta":mcp_era::modern_meta()}
+        }).to_string()).unwrap();
+            combine_protocol::write_message(socket, &ClientMessage::Mcp(Mcp { message })).unwrap();
+        };
+    send(&mut socket, 11, "events/list");
+    let mut header = [0; 4];
+    socket.read_exact(&mut header).unwrap();
+    let length = u32::from_be_bytes(header) as usize;
+    assert!(length > buffers + header.len(), "the list frame ({length}) must still be in progress after the header is read ({buffers} socket buffer bytes)");
+
+    // The witness proves each change was accepted while the first reply was still blocking
+    // the slow channel's writer. The slow channel sends no requests.
+    install(
+        "pulse",
+        json!({"ready":{"description":"Pulse","schema":{"type":"object"},"emitters":["agent"]}}),
+    );
+    assert_eq!(witness.recv()["method"], CHANGED);
+    if survives {
+        install(
+            "pulse",
+            json!({"later":{"description":"Final pulse","schema":{"type":"object"},"emitters":["agent"]}}),
+        );
+    } else {
+        trust.uninstall(&Scope::Host, "pulse");
+    }
+    assert_eq!(witness.recv()["method"], CHANGED);
+
+    let read = |input: &mut dyn Read| {
+        let Some(DaemonMessage::Mcp(frame)) =
+            combine_protocol::read_message::<DaemonMessage, _>(input).unwrap()
+        else {
+            panic!("expected a JSON-RPC frame");
+        };
+        serde_json::from_str::<serde_json::Value>(frame.message.as_str()).unwrap()
+    };
+    assert_eq!(read(&mut Cursor::new(header).chain(&mut socket))["id"], 11);
+    if survives {
+        assert_eq!(read(&mut socket), json!({"jsonrpc":"2.0","method":CHANGED}));
+        // Allow several housekeeping turns without any new frame or registry update.
+        socket
+            .set_read_timeout(Some(ServeOptions::default().housekeeping * 4))
+            .unwrap();
+        let error = socket.read(&mut [0]).expect_err("no second notice or EOF");
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        return;
+    }
+    for id in [12, 13] {
+        send(&mut socket, id, "tools/list");
+        assert_eq!(
+            read(&mut socket)["id"],
+            id,
+            "the net reversion must leave no notice"
+        );
+    }
+    install("pulse", json!({"ready":declaration}));
+    assert_eq!(read(&mut socket), json!({"jsonrpc":"2.0","method":CHANGED}));
 }
 
 #[test]
@@ -140,7 +266,7 @@ fn wait_listed(server: &PanelServer, term: &combine_protocol::TermId) {
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
         request: RequestId(1),
     }));
-    let listed = wait_until(Duration::from_secs(5), || {
+    let listed = wait_until(ANSWER_WAIT, || {
         matches!(
             client.recv_within(Duration::from_millis(50)),
             Some(DaemonMessage::Terminals(list)) if list.terminals.iter().any(|t| t.id == *term)
@@ -203,7 +329,7 @@ fn mcp_connections_take_no_client_slot() {
     assert!(matches!(client.recv(), DaemonMessage::Terminals(_)));
 
     let third = WireClient::connect(&server.socket);
-    third.expect_closed();
+    third.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
 }
 
 fn a_connection_that_queues_more_than_16_requests_is_disconnected(era: Era) {
@@ -220,7 +346,7 @@ fn a_connection_that_queues_more_than_16_requests_is_disconnected(era: Era) {
         json!({"renderer": "mermaid", "content": "graph TD; A-->B"}),
     );
     assert!(
-        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        wait_until(ANSWER_WAIT, || server.check.in_flight() == 1),
         "the first call never reached its wait"
     );
 
@@ -296,7 +422,7 @@ fn a_closed_connections_queued_calls_never_run_and_its_slot_frees(era: Era) {
     wire.send_call("remove_panel", json!({"panel": "keep"}));
 
     assert!(
-        wait_until(Duration::from_secs(5), || server
+        wait_until(ANSWER_WAIT, || server
             .panels
             .status(&server.space, "q1")
             .is_ok()),
@@ -305,6 +431,8 @@ fn a_closed_connections_queued_calls_never_run_and_its_slot_frees(era: Era) {
     drop(wire.into_client());
 
     assert!(
+        // Tight on purpose: the call's 30 s wait would also free the slot, so a long bound
+        // couldn't tell a prompt release on close from one at the call's deadline.
         wait_until(Duration::from_secs(1), || stats.mcp_channels() == 0),
         "the closed connection's tool thread kept its slot"
     );
@@ -360,7 +488,7 @@ fn a_cancelled_waiting_request_is_dropped_unrun(era: Era) {
         json!({"id": "c1", "renderer": "mermaid", "content": HELD}),
     );
     assert!(
-        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        wait_until(ANSWER_WAIT, || server.check.in_flight() == 1),
         "the first call never reached its wait"
     );
     let c2 = wire.send_call(
@@ -395,7 +523,7 @@ fn a_cancelled_running_call_finishes_and_sends_no_reply(era: Era) {
         json!({"id": "r1", "renderer": "mermaid", "content": HELD}),
     );
     assert!(
-        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        wait_until(ANSWER_WAIT, || server.check.in_flight() == 1),
         "the call never reached its wait"
     );
     wire.cancel(json!(r1));
@@ -450,7 +578,7 @@ fn cancels_never_wait_or_count_toward_the_16(era: Era) {
         json!({"id": "q1", "renderer": "mermaid", "content": HELD}),
     );
     assert!(
-        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        wait_until(ANSWER_WAIT, || server.check.in_flight() == 1),
         "the call never reached its wait"
     );
     // Notifications fill the 16 waiting slots without 16 replies, which a slow reader of this
@@ -499,7 +627,7 @@ fn a_cancel_matches_a_string_id_by_its_decoded_text(era: Era) {
         json!({"id": "s0", "renderer": "mermaid", "content": HELD}),
     );
     assert!(
-        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        wait_until(ANSWER_WAIT, || server.check.in_flight() == 1),
         "the first call never reached its wait"
     );
     wire.send_raw(&raw_create(era, r#""\u0061b""#, "s1"));
@@ -559,9 +687,7 @@ fn a_closing_mcp_connection_keeps_its_slot_until_its_socket_closes() {
     let stats = server.server.stats();
     let panels = server.server.panels();
     assert!(
-        wait_until(Duration::from_secs(5), || panels
-            .list(&server.space)
-            .is_ok()),
+        wait_until(ANSWER_WAIT, || panels.list(&server.space).is_ok()),
         "the space never loaded"
     );
     for n in 0..99 {
@@ -585,9 +711,7 @@ fn a_closing_mcp_connection_keeps_its_slot_until_its_socket_closes() {
 
     // A peer that never reads: the list reply fills the socket and the writer keeps its batch.
     let mut stream = UnixStream::connect(&server.socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     combine_protocol::client_handshake(&mut reader, &mut stream).unwrap();
     combine_protocol::write_message(
@@ -620,7 +744,7 @@ fn a_closing_mcp_connection_keeps_its_slot_until_its_socket_closes() {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_panel","arguments":{"renderer":"mermaid","content":"graph TD; A-->B"}}}"#,
     );
     assert!(
-        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        wait_until(ANSWER_WAIT, || server.check.in_flight() == 1),
         "the create never reached the check"
     );
 
@@ -637,9 +761,15 @@ fn a_closing_mcp_connection_keeps_its_slot_until_its_socket_closes() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // Draining the old socket lets the writer finish and close it, which frees the slot.
+    // Draining the old socket lets the writer finish and close it, which frees the slot. The
+    // drain's reads stay tight (as on main): a socket left open well past the drain would
+    // otherwise pass on the long read timeout before the slot check even starts.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     while let Ok(Some(_)) = combine_protocol::read_message::<DaemonMessage, _>(&mut reader) {}
     assert!(
+        // Under the daemon's 10 s write timeout, which would also free the slot.
         wait_until(Duration::from_secs(5), || stats.mcp_channels() == 0),
         "the closed socket's slot was never freed"
     );
@@ -654,7 +784,7 @@ fn wait_placed(server: &PanelServer, term: &combine_protocol::TermId, space: &st
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
         request: RequestId(9),
     }));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + ANSWER_WAIT;
     loop {
         if let DaemonMessage::Terminals(list) = client.recv() {
             if list
@@ -796,10 +926,7 @@ fn a_create_in_flight_when_its_terminal_moves_stays_in_its_space() {
         "create_panel",
         json!({"id": "notes", "renderer": "mermaid", "content": source, "title": "origin"}),
     );
-    assert!(wait_until(Duration::from_secs(10), || server
-        .check
-        .in_flight()
-        == 1));
+    assert!(wait_until(ANSWER_WAIT, || server.check.in_flight() == 1));
     server
         .control
         .set_foreground_cwd(&term, Some(moved.to_str().unwrap()));

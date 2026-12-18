@@ -10,19 +10,19 @@ use std::io;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc as thread_channel, Arc, Mutex, Weak};
 use std::time::Duration;
 
 use combine_protocol::{
-    ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EndTerminal,
-    ErrorCode, ErrorMessage, GetExecutionManifest, GetKind, GetPanel, GetPanelResult, HostId,
-    JsonRpcMessage, Kind, KindDefinition, Layout, Mcp, McpOpen, McpOpened, PageRefusalCode,
-    PageRequested, PageRequestedOutcome, PanelApproved, PanelClosed, PanelRefreshProvenance,
-    PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResultAppend,
-    PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus, Renderer, ReopenPanel,
-    ReportRender, RequestId, RequestPage, RequestPanelRefresh, SpacePlugins, SubscriptionDelivery,
-    TermId, WireMessage,
+    ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EmitEvent,
+    EndTerminal, ErrorCode, ErrorMessage, EventEmitted, GetExecutionManifest, GetKind, GetPanel,
+    GetPanelResult, HostId, JsonRpcMessage, Kind, KindDefinition, Layout, Mcp, McpOpen, McpOpened,
+    PageRefusalCode, PageRequested, PageRequestedOutcome, PanelApproved, PanelClosed,
+    PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened,
+    PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus,
+    Renderer, ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh, SpacePlugins,
+    SubscriptionDelivery, TermId, WireMessage,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -47,37 +47,42 @@ use crate::core::{
     panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer, render,
     resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn, ActionEffect,
     ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience, AutomaticClear,
-    BuiltIn, BuiltInNote, ClearReason, ClientRender, ConnectionId, CreateLanding, DeleteFailure,
-    DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal, EventBus, EventDelivery,
-    EventStreams, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
-    ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
-    PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
-    PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
-    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
-    ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
-    ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
-    SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefreshRefusal,
-    SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
-    StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
-    TerminalActions, TerminalList, TopicList, UserApproval, ValidatedScheduledCompletion,
-    WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
+    BuiltIn, BuiltInNote, CheckedPluginEvent, ClearReason, ClientRender, ConnectionId,
+    CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal,
+    EventAttribution, EventBus, EventDelivery, EventStreams, LayoutEffect, LayoutOp, Layouts,
+    ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError, NonNullSelectionValue,
+    PageRefusal, PageRunState, PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect,
+    PanelEvent, PanelList, PanelStore, PanelView, PendingAppends, PluginPanelStatus, ProjectOrder,
+    ProjectionInput, RecordType, RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded,
+    RenderStatuses, ResultOutcome, ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder,
+    RunOutcome, RunReport, RunTicket, ScheduledPreparation, ScheduledResult, Scheduler,
+    SchedulerEffect, SelectedEvent, SelectionOperation, SelectionOutcome, SelectionReadRefusal,
+    SelectionRefreshRefusal, SelectionRefusal, SelectionStore, SendTicket, SpaceListing,
+    SpawnEffect, SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest,
+    Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList, TopicRefusal,
+    UserApproval, ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE,
+    MANIFEST_STILL_READING, PAGES_MAX, PANELS_DIR,
 };
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
-    EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile,
-    SpaceId, TermEvent, TermInfo, TileId,
+    parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, LayoutRevision,
+    Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile, SpaceId, TermEvent, TermInfo,
+    TileId,
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
-    LoaderPreflight, LoaderRequest, LoaderRun, LoaderView, LoaderViewKey, LoaderViewReceipt,
-    LoaderViewVerdict, PromptOutcome, RunFence, ScheduledLoaderRequest, ScheduledViewOutcome,
-    StoreError, TerminalBackend, Trace, TrustWriteError, WallClock,
+    FileMark, HostTrust, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError,
+    LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
+    LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, PromptOutcome, RunFence,
+    ScheduledLoaderRequest, ScheduledViewOutcome, StoreError, TerminalBackend, Trace,
+    TrustWriteError, WallClock,
 };
+#[cfg(feature = "test-support")]
+use crate::ports::{LoaderEmitProbe, LoaderMailbox};
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
 use image_paste::{ImagePaste, ImagePutDone, ImagePuts};
-use mcp_events::push_event_streams;
+use mcp_events::{push_event_streams, DirectEventBudget};
 use picker::{ClientCreateAnswer, ClientCreateCall};
 use prompt::PromptCall;
 use streams::{StreamHost, StreamWake};
@@ -108,6 +113,8 @@ const SETTING_SAVES_MAX: usize = 4;
 const PROMPT_REQUESTS_MAX: usize = 4;
 /// The `request_page` requests a connection may have admitted and not answered.
 const PAGE_REQUESTS_MAX: usize = 4;
+/// The number of View emit debits in any rolling second for a panel and connection.
+const VIEW_EMITS_PER_SECOND: usize = 10;
 
 /// Why the server stopped.
 #[derive(Debug)]
@@ -151,6 +158,7 @@ struct PageAsk {
 
 struct ConnState {
     writer: mpsc::Sender<WriterCmd>,
+    batches_unwritten: Arc<AtomicUsize>,
     socket: StdUnixStream,
     watching: bool,
     answers: VecDeque<RequestId>,
@@ -209,6 +217,8 @@ struct ConnState {
     /// the space has loaded.
     panels_loading_sent: bool,
     result_offers: BTreeMap<String, ResultOffer>,
+    /// Rolling debits for panels in the current watch's space, including across renewal.
+    view_emits: BTreeMap<String, VecDeque<Millis>>,
     /// The request of a `watch_layout` whose answer has not been flushed. No `panels` push
     /// precedes that answer.
     watch_unanswered: Option<RequestId>,
@@ -326,6 +336,7 @@ enum Wake {
     ImagePut(ImagePutDone),
     /// A scheduled loader run ended, or the engine had no place for it.
     RunDone(RunDone),
+    LoaderEmit(LoaderEmitIntent),
     /// A stream's process, inbox or lines run reported.
     Stream(StreamWake),
     /// The earliest stream deadline came.
@@ -345,6 +356,107 @@ enum Wake {
     SetupDone(Result<WatchSetup, JoinError>),
     Housekeeping,
     WatchRetry,
+}
+
+type EmitRemaining = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+/// One synchronous host call from a loader worker. Timeout can abandon the intent
+/// until the loop takes the final commit fence, even if preparation has started.
+struct LoaderEmitIntent {
+    ticket: RunTicket,
+    topic: String,
+    payload: String,
+    remaining: EmitRemaining,
+    run: Weak<()>,
+    state: Arc<AtomicU8>,
+    reply: thread_channel::Sender<Result<EventCursor, LoaderEmitError>>,
+}
+
+const EMIT_PENDING: u8 = 0;
+const EMIT_CLAIMED: u8 = 1;
+const EMIT_COMMITTING: u8 = 2;
+const EMIT_ABANDONED: u8 = 3;
+
+struct AbandonIntent(Arc<AtomicU8>);
+
+impl Drop for AbandonIntent {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state < EMIT_COMMITTING).then_some(EMIT_ABANDONED)
+            });
+    }
+}
+
+#[derive(Clone)]
+struct LoaderEmitMailbox {
+    sender: mpsc::Sender<LoaderEmitIntent>,
+    #[cfg(feature = "test-support")]
+    probe: Option<Arc<dyn LoaderEmitProbe>>,
+}
+
+impl LoaderEmitMailbox {
+    fn send(
+        &self,
+        ticket: RunTicket,
+        topic: String,
+        payload: String,
+        remaining: EmitRemaining,
+        run: Weak<()>,
+    ) -> Result<EventCursor, LoaderEmitError> {
+        use LoaderEmitError::*;
+        if run.strong_count() == 0 || remaining().is_zero() {
+            return Err(StaleRun);
+        }
+        let waiting = AbandonIntent(Arc::new(AtomicU8::new(EMIT_PENDING)));
+        let (reply, answer) = thread_channel::channel();
+        self.sender
+            .try_send(LoaderEmitIntent {
+                ticket,
+                topic,
+                payload,
+                remaining: Arc::clone(&remaining),
+                run,
+                state: Arc::clone(&waiting.0),
+                reply,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => RateLimited,
+                mpsc::error::TrySendError::Closed(_) => Stopped,
+            })?;
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &self.probe {
+            probe.queued();
+        }
+        match answer.recv_timeout(remaining()) {
+            Ok(result) => result,
+            Err(thread_channel::RecvTimeoutError::Timeout) => Err(StaleRun),
+            Err(thread_channel::RecvTimeoutError::Disconnected) => Err(Stopped),
+        }
+    }
+
+    fn expired(&self, intent: &LoaderEmitIntent, _committing: bool) -> bool {
+        #[cfg(feature = "test-support")]
+        if let Some(expired) = self
+            .probe
+            .as_ref()
+            .and_then(|probe| probe.expiry_override(_committing))
+        {
+            return expired;
+        }
+        (intent.remaining)().is_zero()
+    }
+}
+
+impl LoaderEmitIntent {
+    fn advance(&self, from: u8, to: u8, expired: impl FnOnce() -> bool) -> bool {
+        self.state
+            .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            && self.run.strong_count() != 0
+            && !expired()
+    }
 }
 
 /// An Events panel's projection, made off the loop: `through` is the ring head it was read at.
@@ -575,6 +687,8 @@ struct Server {
     /// How a spawned loader run reports back; the loop keeps a sender so the receiver stays open.
     runs_tx: mpsc::UnboundedSender<RunDone>,
     runs: mpsc::UnboundedReceiver<RunDone>,
+    loader_emit_tx: LoaderEmitMailbox,
+    loader_emits: Option<mpsc::Receiver<LoaderEmitIntent>>,
     /// The streams this server runs; `None` when the server was given none.
     stream_host: Option<StreamHost>,
     /// How the streams' threads report back; the loop keeps the sender so the receiver stays open.
@@ -765,6 +879,12 @@ pub async fn serve_watched(
         let _ = trust_tx.try_send(());
     }));
     let (runs_tx, runs) = mpsc::unbounded_channel();
+    let (loader_emit_tx, loader_emits) = mpsc::channel(4);
+    let loader_emit_tx = LoaderEmitMailbox {
+        sender: loader_emit_tx,
+        #[cfg(feature = "test-support")]
+        probe: loader_engine.emit_probe(),
+    };
     let (projections_tx, projections) = mpsc::unbounded_channel();
     let (stream_tx, stream_rx) = mpsc::unbounded_channel();
     let stream_host = streams.map(|parts| {
@@ -828,6 +948,8 @@ pub async fn serve_watched(
         accepted_selections: BTreeMap::new(),
         runs_tx,
         runs,
+        loader_emit_tx,
+        loader_emits: Some(loader_emits),
         stream_host,
         _stream_tx: stream_tx,
         stream_rx,
@@ -901,6 +1023,7 @@ pub async fn serve_watched(
         Some(Err(error)) => Err(error),
         Some(Ok(())) => server.run(shutdown.as_mut()).await,
     };
+    drop(server.loader_emits.take());
     // The panel file work in flight is awaited, so nothing is left running on a blocking
     // thread. Nothing more starts.
     if let Some(running) = server.panel_running.take() {
@@ -1014,6 +1137,7 @@ async fn run_order(
     order: RunOrder,
     events: LoaderEvents,
     fence: RunFence,
+    emit: Option<LoaderEmitMailbox>,
 ) -> RunDone {
     let record_schema = order.record_schema();
     let RunOrder {
@@ -1071,11 +1195,25 @@ async fn run_order(
             }
             None => (None, None),
         };
+    let live = Arc::new(());
+    let emission = emit.map(|sender| {
+        if order.client_dependent {
+            LoaderEmission::ClientDependent
+        } else {
+            let run = Arc::downgrade(&live);
+            LoaderEmission::Shared(Box::new(move |topic, payload, remaining| {
+                sender.send(ticket, topic, payload, remaining, run.clone())
+            }))
+        }
+    });
     let request = ScheduledLoaderRequest {
         loader: request,
         view,
+        emission,
     };
-    match engine.run_scheduled(space.clone(), request, fence).await {
+    let reply = engine.run_scheduled(space.clone(), request, fence).await;
+    drop(live);
+    match reply {
         Ok(reply) => {
             let (run, view) = reply.into_parts();
             let unavailable = || s2.validation.unavailable(run.finished_ms);
@@ -1530,6 +1668,7 @@ impl Server {
         tokio::pin!(shutdown);
         let clock = self.clock;
         loop {
+            let loader_mailbox_ready = self.loader_mailbox_ready();
             let wake = tokio::select! {
                 () = &mut shutdown => Wake::Shutdown,
                 accepted = self.listener.accept() => Wake::Accept(accepted.map(|(stream, _)| stream)),
@@ -1546,6 +1685,7 @@ impl Server {
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
                 Some(done) = self.image_puts.next(), if !self.image_puts.is_empty() => Wake::ImagePut(done),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
+                Some(intent) = async { self.loader_emits.as_mut()?.recv().await }, if loader_mailbox_ready => Wake::LoaderEmit(intent),
                 Some(wake) = self.stream_rx.recv() => Wake::Stream(wake),
                 () = &mut self.stream_timer, if self.stream_armed => Wake::StreamTimer,
                 Some(done) = self.projections.recv() => Wake::Projected(done),
@@ -1654,6 +1794,7 @@ impl Server {
                     }
                 }
                 Wake::ImagePut(done) => self.image_put_done(done),
+                Wake::LoaderEmit(intent) => self.loader_emit(intent),
                 Wake::RunDone(done) => {
                     let now = self.clock.now();
                     match done {
@@ -1794,6 +1935,7 @@ impl Server {
         let conn = self.driver.core_mut().connect();
         let (writer, commands) = mpsc::channel(WRITER_QUEUE);
         let results_unwritten = Arc::new(AtomicUsize::new(0));
+        let batches_unwritten = Arc::new(AtomicUsize::new(0));
         let started = connection::spawn(connection::Spawn {
             conn,
             stream,
@@ -1803,6 +1945,7 @@ impl Server {
             handshake_timeout: self.options.handshake_timeout,
             admitted,
             results_unwritten: Arc::clone(&results_unwritten),
+            batches_unwritten: Arc::clone(&batches_unwritten),
         });
         if let Err(error) = started {
             eprintln!("combined: cannot start a connection thread: {error}");
@@ -1813,6 +1956,7 @@ impl Server {
             conn,
             ConnState {
                 writer,
+                batches_unwritten,
                 socket,
                 watching: false,
                 answers: VecDeque::new(),
@@ -1839,6 +1983,7 @@ impl Server {
                 panels_stale: false,
                 panels_loading_sent: false,
                 result_offers: BTreeMap::new(),
+                view_emits: BTreeMap::new(),
                 watch_unanswered: None,
                 watch_generation: 0,
                 selected_watch_generation: 0,
@@ -1886,6 +2031,7 @@ impl Server {
                             state.watch_unanswered = None;
                             state.stream_appends.clear();
                             state.result_offers.clear();
+                            state.view_emits.clear();
                         }
                     }
                     ClientMessage::MutateLayout(mutate) => self.mutate_layout(conn, mutate, now),
@@ -1916,6 +2062,7 @@ impl Server {
                     ClientMessage::RequestPanelRefresh(refresh) => {
                         self.request_panel_refresh(conn, refresh, now)
                     }
+                    ClientMessage::EmitEvent(emit) => self.emit_from_view(conn, emit, now),
                     ClientMessage::GetExecutionManifest(get) => {
                         self.get_execution_manifest(conn, get)
                     }
@@ -1996,6 +2143,7 @@ impl Server {
                 if let Some(state) = self.conns.get_mut(&conn) {
                     state.stream_appends.clear();
                     state.result_offers.clear();
+                    state.view_emits.clear();
                 }
                 self.spawns.disconnect(conn);
                 self.terminal_actions.disconnect(conn);
@@ -2118,7 +2266,7 @@ impl Server {
                 "no terminal or space matches the caller",
             );
         };
-        let space = caller.space.0.clone();
+        let space = caller.space.clone();
         let started = mcp_channel::start(ChannelStart {
             conn,
             caller,
@@ -2132,6 +2280,7 @@ impl Server {
                 poll: self.options.mcp_poll,
             },
             events: self.options.events,
+            now: self.clock.now(),
             queue: self.options.watch_answer_limit,
             #[cfg(feature = "test-support")]
             event_stream_handoffs: Arc::clone(&self.options.event_stream_handoffs),
@@ -2149,7 +2298,14 @@ impl Server {
         state.mcp = Some(link);
         self.mcp_slots += 1;
         self.stats.mcp_started();
-        self.queue_mcp_out(conn, DaemonMessage::McpOpened(McpOpened { request, space }));
+        self.ensure_mcp_space(&space);
+        self.queue_mcp_out(
+            conn,
+            DaemonMessage::McpOpened(McpOpened {
+                request,
+                space: space.0,
+            }),
+        );
     }
 
     /// Hands an `mcp` frame to the connection's tool thread, except a `notifications/cancelled`,
@@ -2247,6 +2403,7 @@ impl Server {
                 if let Some(state) = self.conns.get_mut(&conn) {
                     if !same_space {
                         state.watch_generation = state.watch_generation.wrapping_add(1);
+                        state.view_emits.clear();
                     }
                     state.selected_watch_generation =
                         state.selected_watch_generation.wrapping_add(1);
@@ -2558,39 +2715,10 @@ impl Server {
             provenance,
         } = refresh;
         let space = SpaceId(space);
+        let revision = self.view_panel_revision(conn, state, &space, &panel);
         let outcome = (|| {
-            if let Some(why) = panel_folder_refusal(&panel) {
-                return Err((
-                    ErrorCode::InvalidRequest,
-                    format!("the panel ID isn't valid: {why}"),
-                ));
-            }
-            if !self.terminals.space_listed(&space) {
-                return Err((
-                    ErrorCode::UnknownSpace,
-                    "the host lists no such space".to_owned(),
-                ));
-            }
-            let revision =
-                plugin_target(&self.panels, &self.layouts, conn, &space, &panel, || {
-                    format!("the panel {panel} has no loader result; get_panel fetches it")
-                })?;
-            if state.watch_unanswered.is_some() {
-                return Err((
-                    ErrorCode::InvalidRequest,
-                    "the connection's watch is still loading".to_owned(),
-                ));
-            }
-            if self.scheduler_dirty.contains(&space)
-                || self.scheduler.selection_dirty(&space)
-                || !self.scheduler.selection_ready(&space)
-            {
-                return Err((
-                    ErrorCode::InvalidRequest,
-                    "the space's panel or selection inputs aren't settled".to_owned(),
-                ));
-            }
-            let mut offer = state
+            let revision = revision?;
+            let mut offer = self.conns[&conn]
                 .result_offers
                 .get(&panel)
                 .filter(|offer| offer.revision == revision)
@@ -2633,6 +2761,162 @@ impl Server {
                     },
                 },
             )),
+            Err((code, message)) => PanelOut::Error(ErrorMessage {
+                code,
+                message,
+                request: Some(request),
+                attachment: None,
+            }),
+        };
+        self.queue_panel_out(conn, item);
+    }
+
+    fn view_panel_revision(
+        &self,
+        conn: ConnectionId,
+        state: &ConnState,
+        space: &SpaceId,
+        panel: &str,
+    ) -> Result<u64, (ErrorCode, String)> {
+        if let Some(why) = panel_folder_refusal(panel) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!("the panel ID isn't valid: {why}"),
+            ));
+        }
+        if !self.terminals.space_listed(space) {
+            return Err((
+                ErrorCode::UnknownSpace,
+                "the host lists no such space".to_owned(),
+            ));
+        }
+        let revision = plugin_target(&self.panels, &self.layouts, conn, space, panel, || {
+            format!("the panel {panel} has no loader result; get_panel fetches it")
+        })?;
+        if state.watch_unanswered.is_some() {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "the connection's watch is still loading".to_owned(),
+            ));
+        }
+        if self.scheduler_dirty.contains(space)
+            || self.scheduler.selection_dirty(space)
+            || !self.scheduler.selection_ready(space)
+        {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "the space's panel or selection inputs aren't settled".to_owned(),
+            ));
+        }
+        Ok(revision)
+    }
+
+    /// Like a View refresh, this owes an answer before it can have an effect. A receipt
+    /// records an append, not a client claim about who produced the draw or the input.
+    fn emit_from_view(&mut self, conn: ConnectionId, emit: EmitEvent, now: Millis) {
+        let Some(state) = self.conns.get(&conn).filter(|state| {
+            !state.closing && state.panel_out.len() < self.options.watch_answer_limit
+        }) else {
+            return;
+        };
+        let EmitEvent {
+            request,
+            space,
+            panel,
+            result_id,
+            target_generation,
+            topic,
+            payload,
+        } = emit;
+        let space = SpaceId(space);
+        let revision = self.view_panel_revision(conn, state, &space, &panel);
+        let invalid = |message: &str| (ErrorCode::InvalidRequest, message.to_owned());
+        let outcome = (|| {
+            let revision = revision?;
+            let offer = self.conns[&conn]
+                .result_offers
+                .get(&panel)
+                .filter(|offer| offer.revision == revision)
+                .map(|offer| (offer.first_page(), offer.later_pages.as_slice()));
+            let provider = self
+                .scheduler
+                .view_event_provider(&space, &panel, conn, (result_id, target_generation), offer)
+                .map_err(|why| match why {
+                    SelectionReadRefusal::Gone => (
+                        ErrorCode::ResultGone,
+                        "the panel draw is no longer offered".to_owned(),
+                    ),
+                    SelectionReadRefusal::NotReady => {
+                        invalid("the space's panel or selection inputs aren't settled or runnable")
+                    }
+                    SelectionReadRefusal::InvalidInput => {
+                        invalid("the panel's View can't emit events")
+                    }
+                })?;
+            let declaration = self
+                .scheduler
+                .plugin_events(&space)
+                .and_then(|topics| topics.declarations.get(&topic))
+                .filter(|decl| {
+                    &decl.install == provider && decl.emitters.contains(&EventEmitter::View)
+                })
+                .ok_or_else(|| invalid("the panel's View can't emit that topic"))?;
+            let raw = payload
+                .as_str()
+                .ok_or_else(|| invalid("event payload exceeds 16384 bytes"))?;
+            let invalid_payload = || invalid("invalid event payload");
+            if parse_strict(raw.as_bytes())
+                .ok()
+                .is_none_or(|value| value.as_object().is_none())
+            {
+                return Err(invalid_payload());
+            }
+            let state = self
+                .conns
+                .get_mut(&conn)
+                .expect("live connection checked this turn");
+            let debits = state.view_emits.entry(panel.clone()).or_default();
+            while debits
+                .front()
+                .is_some_and(|time| now.0.saturating_sub(time.0) >= 1_000)
+            {
+                debits.pop_front();
+            }
+            if debits.len() >= VIEW_EMITS_PER_SECOND {
+                return Err(invalid("the panel's View is emitting events too quickly"));
+            }
+            debits.push_back(now);
+            let event = CheckedPluginEvent::check(declaration, raw, self.bus.limits())
+                .map_err(|_| invalid_payload())?;
+            self.bus
+                .emit_plugin(
+                    &space,
+                    event,
+                    EventAttribution {
+                        source: EventSource::Panel {
+                            panel,
+                            connection: conn.0,
+                        },
+                        provenance: Provenance::Gesture,
+                        cause: None,
+                    },
+                    AppendTime {
+                        now,
+                        time_ms: self.wall.now_unix_ms(),
+                    },
+                    self.driver.core_mut(),
+                )
+                .map_err(|_| invalid("the space can't accept another event now"))
+        })();
+        let item = match outcome {
+            Ok(cursor) => PanelOut::Answer(DaemonMessage::EventEmitted(EventEmitted {
+                request,
+                space: space.0,
+                cursor: combine_protocol::EventCursor {
+                    epoch: cursor.epoch,
+                    seq: cursor.seq,
+                },
+            })),
             Err((code, message)) => PanelOut::Error(ErrorMessage {
                 code,
                 message,
@@ -2975,11 +3259,36 @@ impl Server {
 
     /// Moves each MCP channel opened for a verified terminal to the space its terminal is listed
     /// in now, so its next panel and event calls go there.
-    fn follow_mcp_terminals(&self) {
-        for state in self.conns.values() {
-            if let Some(link) = &state.mcp {
-                link.follow(|terminal| self.terminals.space_of_terminal(terminal));
+    fn follow_mcp_terminals(&mut self) {
+        let moves: Vec<_> = self
+            .conns
+            .iter()
+            .filter_map(|(&conn, state)| {
+                if state.closing {
+                    return None;
+                }
+                let space = state
+                    .mcp
+                    .as_ref()?
+                    .next_space(|term| self.terminals.space_of_terminal(term))?;
+                Some((conn, space))
+            })
+            .collect();
+        for (conn, space) in moves {
+            self.ensure_mcp_space(&space);
+            if let Some(link) = self.conns.get(&conn).and_then(|state| state.mcp.as_ref()) {
+                link.move_to(space);
             }
+        }
+    }
+
+    fn ensure_mcp_space(&mut self, space: &SpaceId) {
+        self.scheduler.add_space(space);
+        if space.0.starts_with('/')
+            && !self.ever_watched.contains(space)
+            && !self.unwatched.contains_key(space)
+        {
+            self.queue_watch(space.clone());
         }
     }
 
@@ -3094,6 +3403,7 @@ impl Server {
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || (state.plugins_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
+                || Self::events_list_changed(state, &self.scheduler).is_some()
                 || (!state.stream_appends.is_empty() && state.watch_unanswered.is_none())
                 || (!state.closing && self.event_streams.pending(*conn, &self.bus, now))
         })
@@ -3561,6 +3871,7 @@ impl Server {
                     let dispatched_ms = wall.now_unix_ms();
                     let done = self.runs_tx.clone();
                     let fence = fence_for(&mut self.run_fences, order.ticket);
+                    let emit = self.loader_emit_tx.clone();
                     let events = loader_events(
                         &self.bus,
                         &order.space,
@@ -3570,7 +3881,16 @@ impl Server {
                     );
                     tokio::spawn(async move {
                         let _ = done.send(
-                            run_order(&*engine, &*wall, dispatched_ms, order, events, fence).await,
+                            run_order(
+                                &*engine,
+                                &*wall,
+                                dispatched_ms,
+                                order,
+                                events,
+                                fence,
+                                Some(emit),
+                            )
+                            .await,
                         );
                     });
                 }
@@ -3659,6 +3979,164 @@ impl Server {
             self.panels.add_space(&space, now);
             self.scheduler.add_space(&space);
         }
+    }
+
+    fn loader_emit(&mut self, intent: LoaderEmitIntent) {
+        use LoaderEmitError::*;
+        let result = (|| {
+            if !intent.advance(EMIT_PENDING, EMIT_CLAIMED, || {
+                self.loader_emit_tx.expired(&intent, false)
+            }) {
+                return Err(StaleRun);
+            }
+            let at = self.append_time();
+            let panel_time = at.now;
+            #[cfg(feature = "test-support")]
+            let panel_time = self
+                .loader_emit_tx
+                .probe
+                .as_ref()
+                .and_then(|probe| probe.panel_time())
+                .unwrap_or(panel_time);
+            let emission =
+                self.scheduler
+                    .authorize_loader_event(intent.ticket, &intent.topic, panel_time)?;
+            let event = CheckedPluginEvent::check(
+                &emission.declaration,
+                &intent.payload,
+                self.bus.limits(),
+            )
+            .map_err(|_| InvalidPayload)?;
+            let cause = emission
+                .parent
+                .as_ref()
+                .map(|parent| {
+                    EventCause::from_parent(parent.cause.as_ref(), parent.cursor.seq, &parent.topic)
+                        .map_err(|_| {
+                            self.scheduler.log_event_loop_drop(
+                                &emission.space,
+                                &intent.topic,
+                                parent,
+                            );
+                            LoopLimit
+                        })
+                })
+                .transpose()?;
+            let append = self
+                .bus
+                .prepare_plugin(
+                    &emission.space,
+                    event,
+                    EventAttribution {
+                        source: EventSource::Loader {
+                            panel: emission.panel,
+                        },
+                        provenance: Provenance::Automatic,
+                        cause,
+                    },
+                    at,
+                    self.driver.core_mut(),
+                )
+                .map_err(|_| RateLimited)?;
+            // Preparation leaves the ring untouched. The final fence races the worker's
+            // abandonment and samples the deadline immediately before the append.
+            if !intent.advance(EMIT_CLAIMED, EMIT_COMMITTING, || {
+                self.loader_emit_tx.expired(&intent, true)
+            }) {
+                return Err(StaleRun);
+            }
+            Ok(append.commit())
+        })();
+        // The loop owns admission, not delivery of the receipt. A committed append stands.
+        #[cfg(feature = "test-support")]
+        if result.is_ok()
+            && self
+                .loader_emit_tx
+                .probe
+                .as_ref()
+                .is_some_and(|probe| !probe.deliver_receipt())
+        {
+            return;
+        }
+        let _ = intent.reply.send(result);
+    }
+
+    fn loader_mailbox_ready(&mut self) -> bool {
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &self.loader_emit_tx.probe {
+            match probe.mailbox() {
+                LoaderMailbox::Read => {}
+                LoaderMailbox::Hold => return false,
+                LoaderMailbox::Close => drop(self.loader_emits.take()),
+            }
+        }
+        self.loader_emits.is_some()
+    }
+
+    fn emit_event(
+        &mut self,
+        channel: Option<ConnectionId>,
+        space: &SpaceId,
+        topic: &str,
+        payload: &str,
+        terminal: Option<TermId>,
+    ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
+        // Don't consult request cancellation here. A started tool still executes;
+        // only a closed channel loses authority to append.
+        if channel.is_some_and(|conn| !self.channel_open(conn)) {
+            return Err(PanelApiError::Stopped);
+        }
+        let at = self.append_time();
+        let result = (|| {
+            let declaration = if channel.is_some() && topic.starts_with("plugin/") {
+                let declaration = self
+                    .scheduler
+                    .plugin_events(space)
+                    .and_then(|topics| topics.declarations.get(topic))
+                    .ok_or(EmitRefusal::Topic(TopicRefusal::Unknown))?;
+                if !declaration.emitters.contains(&EventEmitter::Agent) {
+                    return Err(EmitRefusal::PluginEmitterForbidden);
+                }
+                if self.scheduler.plugin_events_loading(space) {
+                    return Err(EmitRefusal::SpaceLoading);
+                }
+                Some(declaration)
+            } else {
+                check_emit(topic, payload, self.bus.limits())?;
+                None
+            };
+            if let Some(conn) = channel {
+                let link = self
+                    .conns
+                    .get_mut(&conn)
+                    .and_then(|state| state.mcp.as_mut())
+                    .expect("live channel checked this turn");
+                if !link.emit_bucket.take(at.now) {
+                    return Err(EmitRefusal::ChannelRateLimited);
+                }
+            }
+            if let Some(declaration) = declaration {
+                let event = CheckedPluginEvent::check(declaration, payload, self.bus.limits())?;
+                return self.bus.emit_plugin(
+                    space,
+                    event,
+                    EventAttribution {
+                        source: EventSource::Agent { terminal },
+                        provenance: Provenance::Agent,
+                        cause: None,
+                    },
+                    at,
+                    self.driver.core_mut(),
+                );
+            }
+            self.sync_scheduler_space(space);
+            self.scheduler
+                .check_payload(space, topic, payload)
+                .map_err(|rejection| EmitRefusal::Rejected(Box::new(rejection)))?;
+            self.bus
+                .emit(space, topic, payload, terminal, at, self.driver.core_mut())
+        })();
+        Ok(result)
     }
 
     /// Runs one call of the panel API. A new space's listing and first reads are applied before
@@ -3760,45 +4238,62 @@ impl Server {
                 PanelAnswer::Dropped(reply, Ok(notice))
             }
             PanelCall::Emit {
+                conn,
                 space,
                 terminal,
                 topic,
                 payload,
                 reply,
-            } => {
-                let at = self.append_time();
-                self.sync_scheduler_space(&space);
-                let refused = check_emit(&topic, &payload, self.bus.limits())
-                    .err()
-                    .or_else(|| {
-                        self.scheduler
-                            .check_payload(&space, &topic, &payload)
-                            .err()
-                            .map(|rejection| EmitRefusal::Rejected(Box::new(rejection)))
-                    });
-                let result = match refused {
-                    Some(refusal) => Err(refusal),
-                    None => self.bus.emit(
-                        &space,
-                        &topic,
-                        &payload,
-                        terminal,
-                        at,
-                        self.driver.core_mut(),
-                    ),
-                };
-                PanelAnswer::Emitted(reply, Ok(result))
-            }
+            } => PanelAnswer::Emitted(
+                reply,
+                self.emit_event(conn, &space, &topic, &payload, terminal),
+            ),
             PanelCall::ListTopics { space, reply } => {
                 self.sync_scheduler_space(&space);
                 PanelAnswer::Topics(reply, Ok(self.topic_list(&space)))
             }
+            PanelCall::EnrollEvents { conn, reply } => {
+                let result = self
+                    .conns
+                    .get_mut(&conn)
+                    .filter(|state| !state.closing)
+                    .and_then(|state| state.mcp.as_mut())
+                    .ok_or(PanelApiError::Stopped)
+                    .map(|link| {
+                        if link.events_baseline.is_none() {
+                            link.events_baseline = Some(
+                                self.scheduler
+                                    .plugin_events(&link.space())
+                                    .and_then(|topics| topics.digest),
+                            );
+                        }
+                    });
+                drop(reply.send(result));
+                return;
+            }
+            PanelCall::EventCatalogue { space, reply } => {
+                let catalogue = self
+                    .scheduler
+                    .plugin_events(&space)
+                    .map(|topics| crate::core::PluginEventTopics {
+                        declarations: topics.declarations.clone(),
+                        digest: topics.digest,
+                    })
+                    .unwrap_or_default();
+                drop(reply.send(Ok(catalogue)));
+                return;
+            }
+            PanelCall::PluginEventKnown { space, name, reply } => {
+                drop(reply.send(Ok(self.plugin_event_schema(&space, &name).is_some())));
+                return;
+            }
             PanelCall::PollEvents {
                 space,
+                event_type,
                 after,
                 reply,
             } => {
-                let poll = self.poll_events(&space, after);
+                let poll = self.poll_events(&space, &event_type, after);
                 drop(reply.send(Ok(poll)));
                 return;
             }
@@ -3856,6 +4351,28 @@ impl Server {
                 self.add_stream_status(&space, &mut statuses);
                 PanelAnswer::PluginPanels(reply, Ok(statuses))
             }
+            PanelCall::ListKinds { space, reply } => {
+                self.sync_scheduler_space(&space);
+                let result = self
+                    .scheduler
+                    .kind_listing(&space)
+                    .ok_or(PanelApiError::SpaceLoading);
+                drop(reply.send(result));
+                return;
+            }
+            PanelCall::SpaceKind {
+                space,
+                reference,
+                reply,
+            } => {
+                self.sync_scheduler_space(&space);
+                let result = self
+                    .scheduler
+                    .space_kind(&space, &reference)
+                    .ok_or(PanelApiError::SpaceLoading);
+                drop(reply.send(result));
+                return;
+            }
             PanelCall::Refresh {
                 space,
                 panel,
@@ -3888,6 +4405,12 @@ impl Server {
                 reply,
             } => {
                 drop(reply.send(Ok(self.bus.read(&space, after))));
+                return;
+            }
+            #[cfg(feature = "test-support")]
+            PanelCall::HoldMcpHandoff { hold, reply } => {
+                self.mcp_panels.arm_mcp_handoff(hold);
+                drop(reply.send(Ok(())));
                 return;
             }
         };
@@ -4043,12 +4566,16 @@ impl Server {
     /// The space's topics with who listens to them, agents by subscription and panels and
     /// loaders by trigger, and the payload type each trigger schema gives an `agent/` topic.
     fn topic_list(&self, space: &SpaceId) -> TopicList {
+        let plugins = self.scheduler.plugin_events(space);
         let mut candidates: BTreeSet<String> = self
             .scheduler
             .trigger_topics(space)
             .into_iter()
             .filter(|topic| classify_topic(topic).is_ok())
             .collect();
+        if let Some(plugins) = plugins {
+            candidates.extend(plugins.declarations.keys().cloned());
+        }
         let subscribed = self.delivery.listened_with(space, &candidates);
         candidates.extend(
             BUILT_IN_TOPICS
@@ -4082,7 +4609,10 @@ impl Server {
                     .insert(info.topic.clone(), payload_type(&schemas));
             }
         }
-        list
+        match plugins {
+            Some(plugins) => list.with_plugins(plugins, &listened),
+            None => list,
+        }
     }
 
     fn sync_scheduler_space(&mut self, space: &SpaceId) {
@@ -4137,6 +4667,14 @@ impl Server {
         }
     }
 
+    fn retire_view_emits(&mut self, space: &SpaceId, panel: &str) {
+        for conn in self.layouts.subscribers(space) {
+            if let Some(state) = self.conns.get_mut(&conn) {
+                state.view_emits.remove(panel);
+            }
+        }
+    }
+
     /// Takes the panels a close or remove deleted out of the layout. It runs at an idle point,
     /// when each call's file work has finished, so a remove that conflicted keeps its tab.
     fn answer_panel_requests(&mut self) {
@@ -4146,6 +4684,7 @@ impl Server {
                 Ok((view, _)) if view.state == PanelState::Removed
             );
             if removed {
+                self.retire_view_emits(&space, &panel);
                 self.unplace(&space, &panel);
             }
         }
@@ -4297,14 +4836,45 @@ impl Server {
         match outcome {
             LaneOutcome::Watched { space, result } => self.watched(&space, result),
             LaneOutcome::Listed { space, listing } => {
-                self.panels.apply_listing(&space, listing, now)
+                self.panels.apply_listing(&space, listing, now);
+                // A listing can drop workspace panels as well as a missing panel.json.
+                // Retire them before the lane takes another write to the same folder.
+                for conn in self.layouts.subscribers(&space) {
+                    if let Some(state) = self.conns.get_mut(&conn) {
+                        state.view_emits.retain(|panel, _| {
+                            self.removals
+                                .iter()
+                                .any(|(root, id)| root == &space && id == panel)
+                                || self
+                                    .panels
+                                    .get(&space, panel)
+                                    .is_ok_and(|(view, _)| view.state != PanelState::Removed)
+                        });
+                    }
+                }
             }
             LaneOutcome::ScratchListed { listing } => {
                 self.panels.apply_scratch_listing(listing, now)
             }
             LaneOutcome::Read { at, file, read } => {
                 self.panels
-                    .apply_read(&at, file, read, now, self.driver.core_mut())
+                    .apply_read(&at, file, read, now, self.driver.core_mut());
+                if let crate::core::PanelFolder::Workspace { space, panel } = at {
+                    // A provisional remove is settled by answer_panel_requests; a
+                    // conflict can leave the panel live. An ordinary reread also keeps
+                    // its budget, regardless of revision or loader changes.
+                    if !self
+                        .removals
+                        .iter()
+                        .any(|(root, id)| root == &space && id == &panel)
+                        && !self
+                            .panels
+                            .get(&space, &panel)
+                            .is_ok_and(|(view, _)| view.state != PanelState::Removed)
+                    {
+                        self.retire_view_emits(&space, &panel);
+                    }
+                }
             }
             LaneOutcome::Saved { ticket, report } => self.panels.apply_saved(ticket, report, now),
             LaneOutcome::Deleted { ticket, report } => {
@@ -4380,6 +4950,7 @@ impl Server {
                                 && view.lifetime == Lifetime::Scratch
                         );
                     if expired {
+                        self.retire_view_emits(&space, &panel);
                         self.unplace(&space, &panel);
                     }
                     space
@@ -4532,6 +5103,23 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// The digest a changed catalogue would advertise to an enrolled channel with an idle
+    /// writer. A busy writer is checked again at housekeeping, not on a new flush timer.
+    fn events_list_changed(
+        state: &ConnState,
+        scheduler: &Scheduler,
+    ) -> Option<Option<ContentHash>> {
+        let link = state
+            .mcp
+            .as_ref()
+            .filter(|_| !state.closing && state.batches_unwritten.load(Ordering::SeqCst) == 0)?;
+        let baseline = link.events_baseline?;
+        let current = scheduler
+            .plugin_events(&link.space())
+            .and_then(|topics| topics.digest);
+        (baseline != current).then_some(current)
     }
 
     /// One flush pass: for each connection whose writer is idle, its `terminals` answers, then
@@ -4761,13 +5349,34 @@ impl Server {
                 false
             });
             batch.extend(state.mcp_out.drain(..));
+            let list_changed = Self::events_list_changed(state, &self.scheduler);
+            let mut direct = DirectEventBudget {
+                limit: self.options.events.stream_flush_bytes,
+                used: 0,
+            };
+            if list_changed.is_some() {
+                let message = crate::mcp_server::list_changed_notification();
+                direct.used = message.as_str().len();
+                batch.push(DaemonMessage::Mcp(combine_protocol::Mcp { message }));
+            }
             push_event_streams(
                 &mut self.event_streams,
                 &self.bus,
+                |space, name| {
+                    Some(
+                        self.scheduler
+                            .plugin_events(space)?
+                            .declarations
+                            .get(name)?
+                            .schema_digest,
+                    )
+                },
                 conn,
-                now,
-                wall_ms,
-                self.options.events.stream_flush_bytes,
+                AppendTime {
+                    now,
+                    time_ms: wall_ms,
+                },
+                direct,
                 &mut batch,
             );
             batch.extend(self.driver.core_mut().pull(conn, max_bytes, now));
@@ -4801,8 +5410,12 @@ impl Server {
                 messages: batch,
                 results,
             };
+            state.batches_unwritten.fetch_add(1, Ordering::SeqCst);
             if state.writer.try_send(command).is_err() {
+                state.batches_unwritten.fetch_sub(1, Ordering::SeqCst);
                 let _ = state.socket.shutdown(Shutdown::Both);
+            } else if let (Some(link), Some(digest)) = (&mut state.mcp, list_changed) {
+                link.events_baseline = Some(digest);
             }
         }
         for (conn, space, announcements) in offered {
@@ -5561,7 +6174,9 @@ mod tests {
     #[cfg(feature = "test-support")]
     mod acceptance {
         use super::*;
-        use crate::core::{PanelFolder, PanelRead, PANEL_FILE};
+        use crate::core::{
+            DependentCacheLimits, PanelFolder, PanelRead, SchedulerSettings, PANEL_FILE,
+        };
         use crate::model::{PluginPanelFile, PluginRef, Scope, SpawnSpec};
         use crate::ports::FileStore;
         use crate::testing::{
@@ -5604,6 +6219,10 @@ mod tests {
             }
 
             async fn with_issue_selection_schema(schema: Value) -> Self {
+                Self::with_issue_view(schema, false).await
+            }
+
+            async fn with_issue_view(schema: Value, emits: bool) -> Self {
                 let dir = ShortTempDir::new();
                 let space = SpaceId(dir.path().join("work").to_str().unwrap().to_owned());
                 std::fs::create_dir_all(&space.0).unwrap();
@@ -5623,26 +6242,52 @@ mod tests {
                 let store = Arc::new(MemoryFileStore::new());
                 let trust = Arc::new(FixedHostTrust::new());
                 let engine = HeldLoaderEngine::new();
-                let setter = json!({
-                    "version":1, "title":"Issues", "record":"combine/issue@1", "view":{},
+                let view = if emits {
+                    json!({"node":"table","paging":"infinite","columns":[
+                        {"label":"Title","cell":{"node":"text","value":"{/title}"}}
+                    ]})
+                } else {
+                    json!({})
+                };
+                let mut setter = json!({
+                    "version":1, "title":"Issues", "record":"combine/issue@1", "view":view,
                     "selection":{"sets":"selected_issue","value":"/ref","schema":schema}
-                })
-                .to_string();
+                });
+                if emits {
+                    setter["paging"] = json!({"mode":"append","key":"/ref"});
+                }
                 let wrong = json!({
                     "version":1, "title":"Wrong", "record":"combine/log@1", "view":{},
                     "selection":{"sets":"selected_issue","value":"/text","schema":{"type":"string"}}
                 })
                 .to_string();
-                trust.install(Scope::Host, &[
-                    ("plugin.json", r#"{"version":1,"name":"focus","release":"1.0.0","kinds":["issue","wrong","detail"],"panels":{
+                let detail_view = if emits {
+                    json!({"node":"text","value":"Detail"})
+                } else {
+                    json!({})
+                };
+                let detail = json!({"version":1,"title":"Detail","record":"combine/log@1","view":detail_view});
+                let mut manifest: Value = serde_json::from_str(r#"{"version":1,"name":"focus","release":"1.0.0","kinds":["issue","wrong","detail"],"panels":{
                         "issues":{"title":"Issues","kind":"focus@1/issue","loader":"l.js"},
                         "detail":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/issue"],"loader":"l.js","refresh":{"interval_secs":60}},
                         "wrong":{"title":"Wrong","kind":"focus@1/wrong","loader":"l.js"},
-                        "log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#),
-                    ("l.js", "export default function load() { return []; }"),
-                    ("kinds/issue.json", &setter), ("kinds/wrong.json", &wrong),
-                    ("kinds/detail.json", r#"{"version":1,"title":"Detail","record":"combine/log@1","view":{}}"#),
-                ]);
+                        "log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#).unwrap();
+                if emits {
+                    manifest["events"] = json!({"chosen":{
+                        "description":"Chosen", "emitters":["view"],
+                        "schema":{"type":"object","additionalProperties":false}
+                    }});
+                }
+                trust.install(
+                    Scope::Host,
+                    &[
+                        ("plugin.json", &manifest.to_string()),
+                        ("l.js", "export default function load() { return []; }"),
+                        ("kinds/issue.json", &setter.to_string()),
+                        ("kinds/wrong.json", &wrong),
+                        ("kinds/detail.json", &detail.to_string()),
+                    ],
+                );
                 for (panel, plugin) in [
                     ("issues", "issues"),
                     ("detail", "detail"),
@@ -5701,6 +6346,15 @@ mod tests {
                     peers: Vec::new(),
                     _dir: dir,
                 };
+                if emits {
+                    rig.server.scheduler = Scheduler::new_selection_aware(
+                        SchedulerSettings::production(),
+                        DependentCacheLimits {
+                            max_entries: 1,
+                            ..Default::default()
+                        },
+                    );
+                }
                 let now = rig.server.clock.now();
                 rig.server
                     .scheduler
@@ -5725,6 +6379,32 @@ mod tests {
                     self.server.apply_lane_outcome(outcome);
                 }
                 panic!("panel lane did not settle in 64 outcomes");
+            }
+
+            async fn read_outside_change(&mut self, path: &str) {
+                self.server
+                    .panel_change(self.space.clone(), path.to_owned());
+                self.server.panels.tick(
+                    self.server
+                        .clock
+                        .now()
+                        .saturating_add(Millis(TEST_TIMING.max_wait_ms + 1)),
+                    START_WALL_MS,
+                );
+                self.drain_panels().await;
+                self.server.accept_selection_changes();
+                self.server.release_selection_changes();
+            }
+
+            fn emit(&mut self, conn: ConnectionId, intent: EmitEvent, at: Millis) -> PanelOut {
+                self.server.emit_from_view(conn, intent, at);
+                self.server
+                    .conns
+                    .get_mut(&conn)
+                    .unwrap()
+                    .panel_out
+                    .pop_front()
+                    .expect("correlated reply")
             }
 
             fn ready(&mut self) {
@@ -5880,12 +6560,17 @@ mod tests {
                 } else {
                     "combine/log@1"
                 };
+                let mut output = json!({"type":record,"records":[]});
+                if order.page.is_some() {
+                    output["page"] = json!({"next_cursor":null,"truncated":false});
+                }
+                self.complete_text(order, &output.to_string());
+            }
+
+            fn complete_text(&mut self, order: &RunOrder, text: &str) {
                 let completion = order.s2.validation.validate(
                     RecordTypeRegistry::shipped().unwrap(),
-                    &HeldLoaderEngine::returned(
-                        &json!({"type":record,"records":[]}).to_string(),
-                        START_WALL_MS + 1_000,
-                    ),
+                    &HeldLoaderEngine::returned(text, START_WALL_MS + 1_000),
                 );
                 self.server
                     .complete_run(order.ticket, completion, self.server.clock.now());
@@ -6804,7 +7489,10 @@ mod tests {
         }
 
         async fn refresh_draw() -> (Rig, ConnectionId, RequestPanelRefresh) {
-            let mut rig = Rig::new().await;
+            offer_first_draw(Rig::new().await)
+        }
+
+        fn offer_first_draw(mut rig: Rig) -> (Rig, ConnectionId, RequestPanelRefresh) {
             rig.ready();
             let conn = rig.connect();
             rig.watch(conn, 1);
@@ -6812,8 +7500,20 @@ mod tests {
             for order in rig.orders() {
                 rig.complete(&order);
             }
+            capture_offer(&mut rig, conn, RequestId(1));
+            let refresh = RequestPanelRefresh {
+                request: RequestId(2),
+                space: rig.space.0.clone(),
+                panel: "issues".to_owned(),
+                result_id: rig.server.conns[&conn].result_offers["issues"].result_id,
+                target_generation: None,
+                provenance: PanelRefreshProvenance::Gesture,
+            };
+            (rig, conn, refresh)
+        }
+
+        fn capture_offer(rig: &mut Rig, conn: ConnectionId, request: RequestId) {
             let now = rig.server.clock.now();
-            let state = rig.server.conns.get_mut(&conn).unwrap();
             panels_for(
                 PanelReadWorld {
                     panels: &rig.server.panels,
@@ -6823,19 +7523,439 @@ mod tests {
                 &mut BTreeMap::new(),
                 &mut Vec::new(),
                 conn,
-                state,
+                rig.server.conns.get_mut(&conn).unwrap(),
                 &rig.space,
-                Some(RequestId(1)),
+                Some(request),
             );
-            let refresh = RequestPanelRefresh {
-                request: RequestId(2),
-                space: rig.space.0.clone(),
-                panel: "issues".to_owned(),
-                result_id: state.result_offers["issues"].result_id,
+        }
+
+        #[tokio::test]
+        async fn e4_emit_wire_shared_offer_generation_survives_a_same_input_refresh_attempt() {
+            let definition = RecordTypeRegistry::shipped().unwrap();
+            let schema = definition.schema(RecordType::Issue).json()["properties"]["ref"].clone();
+            let (mut rig, conn, refresh) =
+                offer_first_draw(Rig::with_issue_view(schema, true).await);
+            let state = rig.server.conns.get_mut(&conn).unwrap();
+            state.watch_unanswered = None;
+            let offered = state.result_offers["issues"].target_generation;
+            let now = rig.server.clock.now();
+            rig.server.request_panel_refresh(conn, refresh.clone(), now);
+            assert!(
+                matches!(rig.server.conns.get_mut(&conn).unwrap().panel_out.pop_front(),
+                Some(PanelOut::Answer(DaemonMessage::PanelRefreshRequested(reply)))
+                    if reply.outcome == PanelRefreshRequestedOutcome::Admitted)
+            );
+            let order = rig
+                .orders()
+                .pop()
+                .expect("a new attempt is dispatched without a new result");
+            assert!(order.generation > offered);
+            let emit = EmitEvent {
+                request: RequestId(60),
+                space: refresh.space,
+                panel: refresh.panel,
+                result_id: refresh.result_id,
                 target_generation: None,
-                provenance: PanelRefreshProvenance::Gesture,
+                topic: "plugin/focus/chosen".to_owned(),
+                payload: combine_protocol::EventPayload::new("{}").unwrap(),
             };
-            (rig, conn, refresh)
+            let head = rig.server.bus.head(&rig.space).unwrap();
+            for (offset, generation) in [None, Some(offered)].into_iter().enumerate() {
+                let request = RequestId(60 + offset as u64);
+                let intent = EmitEvent {
+                    request,
+                    target_generation: generation,
+                    ..emit.clone()
+                };
+                assert!(matches!(rig.emit(conn, intent, now),
+                    PanelOut::Answer(DaemonMessage::EventEmitted(reply))
+                        if reply.request == request && reply.cursor.seq == head.seq + 1 + offset as u64));
+            }
+            assert!(matches!(rig.emit(conn, EmitEvent {
+                request: RequestId(62), target_generation: Some(order.generation), ..emit
+            }, now), PanelOut::Error(error) if error.request == Some(RequestId(62)) && error.code == ErrorCode::ResultGone));
+            assert_eq!(rig.server.bus.head(&rig.space).unwrap().seq, head.seq + 2);
+        }
+
+        #[tokio::test]
+        async fn e4_emit_wire_dependent_offer_still_needs_its_live_generation() {
+            let definition = RecordTypeRegistry::shipped().unwrap();
+            let schema = definition.schema(RecordType::Issue).json()["properties"]["ref"].clone();
+            let (mut rig, conn, _) = offer_first_draw(Rig::with_issue_view(schema, true).await);
+            rig.server.conns.get_mut(&conn).unwrap().watch_unanswered = None;
+            rig.select(conn, "7", combine_protocol::SelectionReason::Gesture);
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            let order = rig
+                .orders()
+                .pop()
+                .expect("selection queues the dependent loader");
+            assert_eq!(order.panel, "detail");
+            rig.complete(&order);
+            capture_offer(&mut rig, conn, RequestId(1));
+            let offer = &rig.server.conns[&conn].result_offers["detail"];
+            let now = rig.server.clock.now();
+            let emit = EmitEvent {
+                request: RequestId(64),
+                space: rig.space.0.clone(),
+                panel: "detail".to_owned(),
+                result_id: offer.result_id,
+                target_generation: Some(offer.target_generation),
+                topic: "plugin/focus/chosen".to_owned(),
+                payload: combine_protocol::EventPayload::new("{}").unwrap(),
+            };
+            assert!(matches!(rig.emit(conn, emit.clone(), now),
+                PanelOut::Answer(DaemonMessage::EventEmitted(reply)) if reply.request == emit.request));
+            let prior = rig.server.bus.head(&rig.space);
+            rig.server.request_panel_refresh(
+                conn,
+                RequestPanelRefresh {
+                    request: RequestId(65),
+                    space: emit.space.clone(),
+                    panel: emit.panel.clone(),
+                    result_id: emit.result_id,
+                    target_generation: emit.target_generation,
+                    provenance: PanelRefreshProvenance::Gesture,
+                },
+                now,
+            );
+            assert!(
+                matches!(rig.server.conns.get_mut(&conn).unwrap().panel_out.pop_front(),
+                Some(PanelOut::Answer(DaemonMessage::PanelRefreshRequested(reply)))
+                    if reply.outcome == PanelRefreshRequestedOutcome::Admitted)
+            );
+            let refresh = rig.orders().pop().expect("a new dependent attempt is held");
+            assert!(refresh.generation > order.generation);
+            for generation in [None, emit.target_generation, Some(refresh.generation)] {
+                let intent = EmitEvent {
+                    request: RequestId(66),
+                    target_generation: generation,
+                    ..emit.clone()
+                };
+                assert!(matches!(rig.emit(conn, intent, now),
+                    PanelOut::Error(error) if error.code == ErrorCode::ResultGone && error.request == Some(RequestId(66))));
+            }
+            assert_eq!(rig.server.bus.head(&rig.space), prior);
+        }
+
+        #[tokio::test]
+        async fn e4_emit_wire_retires_debits_on_panel_removal_but_not_an_ordinary_write() {
+            let definition = RecordTypeRegistry::shipped().unwrap();
+            let schema = &definition.schema(RecordType::Issue).json()["properties"]["ref"];
+            let path = "panels/issues/panel.json";
+            let panel_file = json!({"version":1,"plugin":"focus@1/issues","title":"Renamed"});
+            for removal in ["close", "mcp", "outside"] {
+                let (mut rig, conn, first) =
+                    offer_first_draw(Rig::with_issue_view(schema.clone(), true).await);
+                rig.server.conns.get_mut(&conn).unwrap().watch_unanswered = None;
+                let time = Millis(10_000);
+                let mut intent = EmitEvent {
+                    request: RequestId(70),
+                    space: first.space,
+                    panel: first.panel,
+                    result_id: first.result_id,
+                    target_generation: None,
+                    topic: "plugin/focus/chosen".to_owned(),
+                    payload: combine_protocol::EventPayload::new("{}").unwrap(),
+                };
+                for request in 70..80 {
+                    intent.request = RequestId(request);
+                    assert!(matches!(rig.emit(conn, intent.clone(), time),
+                        PanelOut::Answer(DaemonMessage::EventEmitted(reply)) if reply.request == intent.request));
+                }
+                rig.store
+                    .write_quiet(&rig.space, path, panel_file.to_string().into_bytes());
+                rig.read_outside_change(path).await;
+                for order in rig.orders() {
+                    rig.complete(&order);
+                }
+                capture_offer(&mut rig, conn, RequestId(1));
+                let updated = &rig.server.conns[&conn].result_offers["issues"];
+                assert_ne!(
+                    updated.result_id, intent.result_id,
+                    "ordinary writes can replace the draw"
+                );
+                intent.result_id = updated.result_id;
+                let revision = updated.revision;
+                intent.request = RequestId(80);
+                let last = rig.server.bus.head(&rig.space).unwrap();
+                let PanelOut::Error(error) = rig.emit(conn, intent.clone(), time) else {
+                    panic!("ordinary writes must not reset the budget");
+                };
+                assert_eq!(
+                    error.message,
+                    "the panel's View is emitting events too quickly"
+                );
+                assert_eq!(rig.server.bus.head(&rig.space), Some(last));
+
+                match removal {
+                    "close" => {
+                        rig.server.handle_event(ConnEvent::Message(
+                            conn,
+                            ClientMessage::ClosePanel(ClosePanel {
+                                request: RequestId(81),
+                                space: rig.space.0.clone(),
+                                panel: "issues".to_owned(),
+                                revision,
+                            }),
+                        ));
+                        rig.drain_panels().await;
+                        let state = rig.server.conns.get_mut(&conn).unwrap();
+                        assert!(matches!(
+                            state.panel_out.pop_front(),
+                            Some(PanelOut::Answer(DaemonMessage::PanelClosed(_)))
+                        ));
+                    }
+                    "mcp" => {
+                        let (reply, answer) = oneshot::channel();
+                        rig.server.panel_call(PanelCall::Remove {
+                            space: rig.space.clone(),
+                            id: "issues".to_owned(),
+                            reply,
+                        });
+                        rig.drain_panels().await;
+                        let removed = answer.await.unwrap().unwrap();
+                        assert_eq!(removed.state, PanelState::Removed);
+                    }
+                    "outside" => {
+                        rig.store.remove_quiet(&rig.space, path);
+                        rig.read_outside_change(path).await;
+                    }
+                    _ => unreachable!(),
+                }
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                assert!(
+                    !rig.server.conns[&conn].view_emits.contains_key("issues"),
+                    "{removal} retires the old budget"
+                );
+                intent.request = RequestId(82);
+                assert!(
+                    matches!(rig.emit(conn, intent.clone(), time),
+                    PanelOut::Error(error) if error.request == Some(RequestId(82))),
+                    "{removal} revokes the old draw"
+                );
+                assert_eq!(rig.server.bus.head(&rig.space), Some(last));
+
+                if removal == "close" {
+                    rig.server.handle_event(ConnEvent::Message(
+                        conn,
+                        ClientMessage::ReopenPanel(ReopenPanel {
+                            request: RequestId(83),
+                            space: rig.space.0.clone(),
+                            panel: "issues".to_owned(),
+                            tile: None,
+                        }),
+                    ));
+                    rig.drain_panels().await;
+                    let state = rig.server.conns.get_mut(&conn).unwrap();
+                    assert!(matches!(
+                        state.panel_out.pop_front(),
+                        Some(PanelOut::Answer(DaemonMessage::PanelReopened(_)))
+                    ));
+                } else {
+                    rig.store
+                        .write_quiet(&rig.space, path, panel_file.to_string().into_bytes());
+                    rig.read_outside_change(path).await;
+                }
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                for order in rig.orders() {
+                    rig.complete(&order);
+                }
+                capture_offer(&mut rig, conn, RequestId(1));
+                let reopened = rig.server.conns[&conn].result_offers["issues"].result_id;
+                assert_ne!(reopened, intent.result_id);
+                assert!(matches!(rig.emit(conn, intent.clone(), time),
+                    PanelOut::Error(error) if error.code == ErrorCode::ResultGone));
+                let prior = rig.server.bus.head(&rig.space).unwrap();
+                assert!(
+                    matches!(rig.emit(conn, EmitEvent {
+                    request: RequestId(84), result_id: reopened, ..intent
+                }, time), PanelOut::Answer(DaemonMessage::EventEmitted(reply))
+                    if reply.request == RequestId(84) && reply.cursor.seq == prior.seq + 1),
+                    "{removal}: a new offer under the same ID receives a fresh rate budget"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn e4_emit_wire_refuses_an_offered_tail_with_an_evicted_intermediate_page() {
+            let definition = RecordTypeRegistry::shipped().unwrap();
+            let schema = definition.schema(RecordType::Issue).json()["properties"]["ref"].clone();
+            let mut rig = Rig::with_issue_view(schema, true).await;
+            rig.ready();
+            let conn = rig.connect();
+            rig.watch(conn, 1);
+            rig.approve();
+            let page = |next: Option<&str>| {
+                json!({
+                    "type":"combine/issue@1",
+                    "records":[],
+                    "page":{"next_cursor":next,"truncated":false}
+                })
+                .to_string()
+            };
+            for order in rig.orders() {
+                if order.panel == "issues" {
+                    rig.complete_text(&order, &page(Some("c2")));
+                } else {
+                    rig.complete(&order);
+                }
+            }
+            rig.server.conns.get_mut(&conn).unwrap().watch_unanswered = None;
+            for (cursor, next) in [("c2", Some("c3")), ("c3", None)] {
+                rig.server.request_page(
+                    conn,
+                    RequestPage {
+                        request: RequestId(2),
+                        space: rig.space.0.clone(),
+                        panel: "issues".to_owned(),
+                        cursor: cursor.to_owned(),
+                    },
+                );
+                let order = rig.orders().pop().expect("page request starts a run");
+                assert_eq!(order.page.as_ref().unwrap().cursor.as_deref(), Some(cursor));
+                rig.complete_text(&order, &page(next));
+            }
+            capture_offer(&mut rig, conn, RequestId(1));
+            let offer = &rig.server.conns[&conn].result_offers["issues"];
+            assert_eq!(offer.later_pages.len(), 2);
+            let retained =
+                rig.server
+                    .scheduler
+                    .kept_pages(&rig.space, "issues", Audience::Client(conn));
+            assert!(
+                retained[0].result.is_none(),
+                "the first later page was evicted"
+            );
+            assert!(
+                retained[1].result.is_some(),
+                "the offered tail itself is retained"
+            );
+            let before = rig.server.bus.head(&rig.space);
+            let now = rig.server.clock.now();
+            rig.server.emit_from_view(
+                conn,
+                EmitEvent {
+                    request: RequestId(3),
+                    space: rig.space.0.clone(),
+                    panel: "issues".to_owned(),
+                    result_id: offer.later_pages[1],
+                    target_generation: None,
+                    topic: "plugin/focus/chosen".to_owned(),
+                    payload: combine_protocol::EventPayload::new("{}").unwrap(),
+                },
+                now,
+            );
+            assert!(matches!(rig.server.conns[&conn].panel_out.front(),
+                Some(PanelOut::Error(error)) if error.code == ErrorCode::ResultGone
+                    && error.request == Some(RequestId(3))));
+            assert_eq!(rig.server.bus.head(&rig.space), before);
+        }
+
+        #[tokio::test]
+        async fn e4_emit_wire_reserves_reply_capacity_and_keeps_the_rolling_budget_on_renewal() {
+            let definition = RecordTypeRegistry::shipped().unwrap();
+            let schema = definition.schema(RecordType::Issue).json()["properties"]["ref"].clone();
+            let (mut rig, conn, draw) = offer_first_draw(Rig::with_issue_view(schema, true).await);
+            let emit = EmitEvent {
+                request: draw.request,
+                space: draw.space,
+                panel: draw.panel,
+                result_id: draw.result_id,
+                target_generation: None,
+                topic: "plugin/focus/chosen".to_owned(),
+                payload: combine_protocol::EventPayload::new("{}").unwrap(),
+            };
+            let now = rig.server.clock.now();
+            let later = |ms| Millis(now.0 + ms);
+            let before = rig.server.bus.head(&rig.space);
+            let state = rig.server.conns.get_mut(&conn).unwrap();
+            state.watch_unanswered = None;
+            let limit = rig.server.options.watch_answer_limit;
+            let prior = invalid_request(RequestId(42), "already queued".to_owned());
+            state
+                .panel_out
+                .resize_with(limit, || PanelOut::Error(prior.clone()));
+            rig.server.emit_from_view(conn, emit.clone(), now);
+            let state = rig.server.conns.get_mut(&conn).unwrap();
+            assert_eq!(state.panel_out.len(), limit);
+            assert!(state
+                .panel_out
+                .iter()
+                .all(|reply| matches!(reply, PanelOut::Error(error) if error == &prior)));
+            state.panel_out.clear();
+            state.closing = true;
+            rig.server.emit_from_view(conn, emit.clone(), now);
+            let state = rig.server.conns.get_mut(&conn).unwrap();
+            assert!(state.closing && state.panel_out.is_empty() && state.view_emits.is_empty());
+            assert_eq!(rig.server.bus.head(&rig.space), before);
+            state.closing = false;
+
+            let send = |server: &mut Server, request: EmitEvent, at| {
+                server.emit_from_view(conn, request, at);
+                server
+                    .conns
+                    .get_mut(&conn)
+                    .unwrap()
+                    .panel_out
+                    .pop_front()
+                    .expect("correlated reply")
+            };
+            let schema_invalid = EmitEvent {
+                payload: combine_protocol::EventPayload::new(r#"{"id":7}"#).unwrap(),
+                ..emit.clone()
+            };
+            assert!(matches!(send(&mut rig.server, schema_invalid.clone(), now),
+                PanelOut::Error(error) if error.message == "invalid event payload"));
+            assert_eq!(
+                rig.server.bus.head(&rig.space),
+                before,
+                "schema refusal only takes a debit"
+            );
+            for _ in 0..9 {
+                assert!(matches!(
+                    send(&mut rig.server, emit.clone(), now),
+                    PanelOut::Answer(DaemonMessage::EventEmitted(_))
+                ));
+            }
+            let last = rig.server.bus.head(&rig.space).unwrap();
+            rig.watch(conn, 43);
+            assert!(matches!(send(&mut rig.server, emit.clone(), later(900)),
+                PanelOut::Error(error) if error.message == "the connection's watch is still loading"));
+            rig.server.conns.get_mut(&conn).unwrap().watch_unanswered = None;
+            capture_offer(&mut rig, conn, RequestId(43));
+            let wrong_topic = EmitEvent {
+                topic: "plugin/focus/unknown".to_owned(),
+                ..emit.clone()
+            };
+            let wrong_shape = EmitEvent {
+                payload: combine_protocol::EventPayload::new("[]").unwrap(),
+                ..emit.clone()
+            };
+            for (intent, expected) in [
+                (wrong_topic, "the panel's View can't emit that topic"),
+                (wrong_shape, "invalid event payload"),
+                (
+                    schema_invalid,
+                    "the panel's View is emitting events too quickly",
+                ),
+            ] {
+                assert!(matches!(send(&mut rig.server, intent, later(999)),
+                    PanelOut::Error(error) if error.request == Some(emit.request) && error.message == expected));
+            }
+            assert_eq!(rig.server.bus.head(&rig.space), Some(last));
+            assert!(matches!(send(&mut rig.server, emit.clone(), later(1_000)),
+                PanelOut::Answer(DaemonMessage::EventEmitted(reply)) if reply.cursor.seq == last.seq + 1));
+            rig.server
+                .scheduler
+                .space_file_changed(&rig.space, SpaceFile::Settings);
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            assert!(matches!(send(&mut rig.server, emit, later(1_001)),
+                PanelOut::Error(error) if error.code == ErrorCode::InvalidRequest));
+            assert_eq!(rig.server.bus.head(&rig.space).unwrap().seq, last.seq + 1);
         }
 
         #[tokio::test]
@@ -7828,6 +8948,7 @@ mod tests {
             order(1),
             LoaderEvents::default(),
             RunFence::new(),
+            None,
         ));
         assert!((&mut running).now_or_never().is_none());
         let held = engine.run(0);

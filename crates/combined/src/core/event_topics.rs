@@ -1,10 +1,11 @@
-//! The built-in space event topics: their descriptions, their schemas as fixed text, and the
-//! `.d.ts` that types them. No schema is parsed here; `list_event_topics` hands the text on.
+//! The space event topic listing and its `.d.ts`: fixed built-ins, accepted plugin declarations,
+//! and listened agent topics.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::plugins::PluginEventTopics;
 use super::records::Schema;
 use crate::model::{RefreshedTopic, SpaceId};
 
@@ -25,7 +26,7 @@ pub struct Listeners {
     pub agents: Vec<String>,
 }
 
-/// An `agent/` topic someone listens to.
+/// A topic someone listens to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenedTopic {
     pub topic: String,
@@ -49,9 +50,47 @@ pub struct TopicInfo {
 pub struct TopicList {
     pub space: SpaceId,
     pub topics: Vec<TopicInfo>,
-    /// The TypeScript payload type of each `agent/` topic a trigger's schema types, by topic;
-    /// a topic without an entry is `unknown`.
+    /// TypeScript payload types from declarations or `agent/` trigger schemas, by topic.
+    /// A topic without an entry is `unknown`.
     pub payload_types: BTreeMap<String, String>,
+}
+
+impl TopicList {
+    /// Inserts the accepted declarations between the built-ins and the listened agent topics.
+    pub(crate) fn with_plugins(
+        mut self,
+        plugins: &PluginEventTopics,
+        listened: &[ListenedTopic],
+    ) -> Self {
+        let listeners: BTreeMap<_, _> = listened
+            .iter()
+            .map(|row| (&row.topic, &row.listeners))
+            .collect();
+        let rows = plugins.declarations.values().map(|decl| {
+            let schema = decl.schema.json();
+            self.payload_types
+                .insert(decl.topic.clone(), schema_ts(schema));
+            TopicInfo {
+                topic: decl.topic.clone(),
+                owner: format!("{}@{}", decl.install.name, decl.install.release.major),
+                description: decl.description.clone(),
+                schema: Some(schema.to_string()),
+                to: "space".to_owned(),
+                emitters: decl
+                    .emitters
+                    .iter()
+                    .map(|e| e.as_str().to_owned())
+                    .collect(),
+                listeners: listeners
+                    .get(&decl.topic)
+                    .map(|row| (*row).clone())
+                    .unwrap_or_default(),
+            }
+        });
+        self.topics
+            .splice(BUILT_IN_TOPICS.len()..BUILT_IN_TOPICS.len(), rows);
+        self
+    }
 }
 
 /// What an `agent/` topic is.
@@ -188,8 +227,8 @@ export interface Topics {
 /// The last lines of the `.d.ts`.
 pub const TYPES_END: &str = "}\nexport type Topic = keyof Topics;\n";
 
-/// The space's topics: the built-ins in catalogue order, then each listened topic that isn't a
-/// built-in, sorted by name in byte order. A listened built-in is merged into its entry.
+/// The built-ins in catalogue order, then the listened `agent/` topics by name.
+/// A listened built-in is merged into its entry.
 pub fn topic_list(space: &SpaceId, listened: &[ListenedTopic]) -> TopicList {
     let mut topics: Vec<TopicInfo> = BUILT_IN_TOPICS
         .iter()
@@ -209,11 +248,7 @@ pub fn topic_list(space: &SpaceId, listened: &[ListenedTopic]) -> TopicList {
         .collect();
     let mut agents: Vec<&ListenedTopic> = listened
         .iter()
-        .filter(|entry| {
-            !BUILT_IN_TOPICS
-                .iter()
-                .any(|built_in| built_in.topic == entry.topic)
-        })
+        .filter(|entry| entry.topic.starts_with("agent/"))
         .collect();
     agents.sort_by(|a, b| a.topic.as_bytes().cmp(b.topic.as_bytes()));
     topics.extend(agents.into_iter().map(|agent| TopicInfo {
@@ -236,9 +271,12 @@ pub fn topic_list(space: &SpaceId, listened: &[ListenedTopic]) -> TopicList {
 /// like.
 pub const CTX_TYPES: &str = r##"export type Provenance = "gesture" | "automatic" | "agent" | "backend" | "daemon";
 export interface EventCause { hops: number; chain: { seq: number; topic: string }[] }
-export interface BusEvent<T extends Topic = Topic> { seq: number; topic: T; v: number; time_ms: number; source: { type: string; [key: string]: unknown }; provenance: Provenance; cause: EventCause | null; payload: Topics[T] }
+export type EventSource = { type: "agent"; terminal: string | null } | { type: "client"; connection: number } | { type: "panel"; panel: string; connection: number } | { type: "loader"; panel: string } | { type: "daemon" };
+export interface BusEvent<T extends Topic = Topic> { seq: number; topic: T; v: number; time_ms: number; source: EventSource; provenance: Provenance; cause: EventCause | null; payload: Topics[T] }
 export interface TriggerEvent<T extends Topic = Topic> extends BusEvent<T> { coalesced: number }
-export interface CtxEvents { on<R>(topic: string, handler: (event: TriggerEvent) => R): R | undefined; recent(topics: string[], limit?: number): BusEvent[] }
+export interface LoaderTopics {}
+export interface EventCursor { epoch: number; seq: number }
+export interface CtxEvents { emit<T extends keyof LoaderTopics>(topic: T, payload: LoaderTopics[T]): Promise<EventCursor>; on<R>(topic: string, handler: (event: TriggerEvent) => R): R | undefined; recent(topics: string[], limit?: number): BusEvent[] }
 "##;
 
 /// The TypeScript type of a payload schema in the subset. `const` and `enum` become scalar
@@ -404,6 +442,18 @@ pub fn topics_dts_typed(topics: &[TopicInfo], payload_types: &BTreeMap<String, S
         text.push_str(";\n");
     }
     text.push_str(TYPES_END);
+    let mut emittable = topics
+        .iter()
+        .filter(|row| row.emitters.iter().any(|e| e == "loader"))
+        .peekable();
+    if emittable.peek().is_some() {
+        text.push_str("export interface LoaderTopics {\n");
+        for topic in emittable {
+            let name = serde_json::to_string(&topic.topic).unwrap_or_else(|_| "\"\"".to_owned());
+            text.push_str(&format!("  {name}: Topics[{name}];\n"));
+        }
+        text.push_str("}\n");
+    }
     text.push_str(CTX_TYPES);
     text
 }

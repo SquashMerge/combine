@@ -19,13 +19,13 @@ use combine_protocol::PanelState;
 use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{LayoutTiming, PanelTiming, LAYOUT_FILE, SCRATCH_TTL_MS};
 use combined::ports::FileStore;
+use combined::testing::ANSWER_WAIT;
 use daemon_support::{wait_until, ShortTempDir};
 use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{watch_panels, PanelRig, PanelServerConfig, TEST_TIMING};
 use serde_json::{json, Value};
 
-const WAIT: Duration = Duration::from_secs(10);
 /// How long a test waits to be sure nothing more happens.
 const QUIET: Duration = Duration::from_millis(400);
 const MERMAID: &str = "graph TD; A-->B";
@@ -119,7 +119,7 @@ fn tile(id: &str, panels: &[&str], active: Option<&str>) -> Tile {
 /// Waits until the stored layout is `expected`.
 fn wait_stored(rig: &PanelRig, expected: &[Tile]) {
     assert!(
-        wait_until(WAIT, || stored(rig).as_deref() == Some(expected)),
+        wait_until(ANSWER_WAIT, || stored(rig).as_deref() == Some(expected)),
         "the layout never became {expected:?}; it is {:?}",
         stored(rig)
     );
@@ -127,7 +127,10 @@ fn wait_stored(rig: &PanelRig, expected: &[Tile]) {
 
 fn wait_read(rig: &PanelRig) {
     assert!(
-        wait_until(WAIT, || rig.store.read_count(&rig.space, LAYOUT_FILE) >= 1),
+        wait_until(ANSWER_WAIT, || rig
+            .store
+            .read_count(&rig.space, LAYOUT_FILE)
+            >= 1),
         "the layout was never read"
     );
 }
@@ -286,7 +289,8 @@ fn a_placement_in_an_unwritable_project_writes_the_fallback() {
     assert!(!shown.is_error, "{shown:?}");
 
     assert!(
-        wait_until(WAIT, || files_named(&fallback, LAYOUT_FILE).len() == 1),
+        wait_until(ANSWER_WAIT, || files_named(&fallback, LAYOUT_FILE).len()
+            == 1),
         "no fallback layout was written"
     );
     let written = fs::read(&files_named(&fallback, LAYOUT_FILE)[0]).unwrap();
@@ -305,7 +309,9 @@ fn settle_without_the_tab(rig: &PanelRig) -> u64 {
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, TWO_TILES.as_bytes().to_vec());
     assert!(
-        wait_until(WAIT, || rig.store.read_count(&rig.space, LAYOUT_FILE)
+        wait_until(ANSWER_WAIT, || rig
+            .store
+            .read_count(&rig.space, LAYOUT_FILE)
             > reads),
         "the daemon never read the edited layout"
     );

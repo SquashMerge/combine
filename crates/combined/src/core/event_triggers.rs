@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::event_bus::{classify_topic, EventBus};
+use super::event_bus::{classify_topic, is_plugin_topic, EventBus, TOPIC_NAME_MAX_BYTES};
 use super::event_delivery::{check_patterns, pattern_matches};
 use super::event_topics::BUILT_IN_TOPICS;
 use super::records::{Schema, SchemaError, Violation};
 use crate::model::{
-    BusEvent, EventCause, EventCursor, EventTrigger, ManifestError, ManifestErrorKind, Millis,
-    Provenance, SpaceId,
+    valid_plugin_name, BusEvent, EventCause, EventCursor, EventTrigger, ManifestError,
+    ManifestErrorKind, Millis, Provenance, SpaceId,
 };
 use crate::ports::{LoaderEvents, RecentEvent, TriggerContext};
 
@@ -36,14 +36,36 @@ pub enum TriggerClass {
     Agent,
     /// Built-in topics: fixed payloads, no schema.
     BuiltIn,
+    /// Manifest-owned topics: the producer's declaration supplies the schema.
+    Plugin,
 }
 
-/// What a trigger topic names: an `agent/<name>` topic or a prefix starting with `agent/`, an
-/// exact built-in topic, or a prefix that is a proper prefix of at least one built-in name.
+fn plugin_prefix(topic: &str) -> bool {
+    if topic == "plugin/*" {
+        return true;
+    }
+    if let Some(plugin) = topic
+        .strip_prefix("plugin/")
+        .and_then(|t| t.strip_suffix("/*"))
+    {
+        return valid_plugin_name(plugin);
+    }
+    topic.strip_suffix('*').is_some_and(|body| {
+        is_plugin_topic(body)
+            && body
+                .rsplit_once('/')
+                .is_some_and(|(_, name)| name.len() < TOPIC_NAME_MAX_BYTES)
+    })
+}
+
+/// What a trigger names, independent of which plugins are currently installed.
 pub fn classify_trigger_topic(topic: &str) -> Option<TriggerClass> {
     let prefix = topic.ends_with(".*") || topic.ends_with("/*");
     if (!prefix && classify_topic(topic).is_ok()) || (prefix && topic.starts_with("agent/")) {
         return Some(TriggerClass::Agent);
+    }
+    if (prefix && plugin_prefix(topic)) || (!prefix && is_plugin_topic(topic)) {
+        return Some(TriggerClass::Plugin);
     }
     let built_in = if prefix {
         let body = &topic[..topic.len() - 1];
@@ -69,7 +91,7 @@ pub fn check_on_event(t: &str, triggers: &[EventTrigger]) -> Result<(), Manifest
         }
         let Some(class) = classify_trigger_topic(&trigger.topic) else {
             return Err(fail(format!(
-                "{at}.topic names no topic: give a built-in topic, an agent/<name> topic, or a prefix of them ending in .* or /*"
+                "{at}.topic names no topic: give a built-in, agent/<name> or plugin/<plugin>/<name> topic, or a prefix of them ending in .* or /*"
             )));
         };
         match (class, &trigger.schema) {
@@ -81,6 +103,11 @@ pub fn check_on_event(t: &str, triggers: &[EventTrigger]) -> Result<(), Manifest
             (TriggerClass::BuiltIn, Some(_)) => {
                 return Err(fail(format!(
                     "{at} listens to built-in topics, whose payloads are fixed, so it must not give a schema"
+                )))
+            }
+            (TriggerClass::Plugin, Some(_)) => {
+                return Err(fail(format!(
+                    "{at} listens to plugin/ topics, whose owning plugins supply the schemas, so it must not give a schema"
                 )))
             }
             _ => {}

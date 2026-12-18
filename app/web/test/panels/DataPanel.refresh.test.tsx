@@ -325,7 +325,9 @@ describe('a data panel refreshing', () => {
     expect(mounted.section().querySelector('[role="log"]')).toBe(shown);
     expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(2);
     expect(mounted.section().textContent).not.toContain('line 2');
-    expect(shown?.closest('.data-panel-content')?.getAttribute('data-greyed')).toBe('true');
+    // Pulled and waiting for its kind: not greyed, only the status says so.
+    expect(shown?.closest('.data-panel-content')?.hasAttribute('data-greyed')).toBe(false);
+    expect(pending(mounted.section())).toBe('· loading newer…');
     await act(async () => mounted.port.kindSends[0]?.reject(new PanelRequestError('invalid_request', 'definition gone')));
     expect(screen.getByRole('alert').textContent).toContain("Couldn't load the newer result: definition gone");
     expect(mounted.section().querySelector('[role="log"]')).toBe(shown);
@@ -462,7 +464,8 @@ describe('a data panel refreshing', () => {
     mounted.rerender(kindEntry('7', HASH_B));
     const oldStillShown = () => {
       expect(screen.getByText('last good')).toBe(old);
-      expect(old.closest('[data-testid="kind-result-view"]')?.getAttribute('data-greyed')).toBe('true');
+      expect(old.closest('[data-testid="kind-result-view"]')?.hasAttribute('data-greyed')).toBe(false);
+      expect(pending(mounted.section())).toBe('· loading newer…');
       expect(screen.queryByText(/^(retired pair|wrong definition|wrong result|mixed pair)$/)).toBeNull();
     };
     const retiredReply = () => act(async () => port.kindSends[1]?.resolve(
@@ -555,7 +558,8 @@ describe('a data panel refreshing', () => {
       mounted.rerender(kindEntry(nextId, HASH_A), session);
     });
     expect(screen.getByTestId('kind-result-view')).toBe(old);
-    expect(old.dataset.greyed).toBe('true');
+    expect(old.dataset.greyed).toBeUndefined();
+    expect(pending(mounted.section())).toBe('· loading newer…');
     expect(mounted.section().querySelector('.data-panel-detail')?.textContent).toBe('· updated 10 min ago');
     expect(screen.queryByText('retired customer')).toBeNull();
     expect(screen.queryByText(/Showing the first/)).toBeNull();
@@ -808,7 +812,8 @@ describe('a data panel refreshing', () => {
     await act(async () => port.kindSends[1]?.resolve(ownDefinition({ node: 'markdown', value: '/customer' })));
     const obsolete = screen.getAllByTestId('kind-result-view').find((node) => node !== old);
     expect(obsolete?.dataset.viewPhase).toBe('preparing');
-    expect(old.dataset.greyed).toBe('true');
+    expect(old.dataset.greyed).toBeUndefined();
+    expect(pending(mounted.section())).toBe('· loading newer…');
     expect(mounted.section().querySelector('.data-panel-detail')?.textContent).toBe(age);
 
     mounted.rerender(kindEntry('7', HASH_B));

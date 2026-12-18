@@ -12,15 +12,14 @@ mod plugin_support;
 
 use std::time::{Duration, Instant};
 
+use combined::testing::ANSWER_WAIT;
 use plugin_support::World;
 use serde_json::{json, Value};
-
-const WAIT: Duration = Duration::from_secs(5);
 
 impl World {
     /// `panel_status` of `id`, polled until `until` holds of it.
     fn status_until(&mut self, id: &str, until: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let status = self.mcp.tool("panel_status", json!({"panel": id}));
             if !status.is_error && until(&status.body) {
@@ -179,7 +178,7 @@ fn a_direct_automatic_refresh_neither_matches_an_event_nor_counts_a_drop() {
             provenance: PanelRefreshProvenance::Automatic,
         }));
     assert_eq!(
-        world.next(&world.client, WAIT, |message| match message {
+        world.next(&world.client, ANSWER_WAIT, |message| match message {
             DaemonMessage::PanelRefreshRequested(answer) if answer.request == request =>
                 Some(answer.clone()),
             _ => None,

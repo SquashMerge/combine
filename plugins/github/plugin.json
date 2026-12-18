@@ -1,8 +1,8 @@
 {
   "version": 1,
   "name": "github",
-  "release": "2.0.0",
-  "description": "Open issues, open pull requests and recent Actions runs of the space's GitHub repository, through gh; issues and pull requests can be filtered by assignee",
+  "release": "2.2.0",
+  "description": "Open issues, open pull requests, recent Actions runs, and details, checks and diffs for selected GitHub.com items, through gh",
   "capabilities": {
     "cli": [
       "github-issues",
@@ -18,7 +18,11 @@
       "github-prs-unassigned",
       "github-prs-unassigned-repo",
       "github-runs",
-      "github-runs-repo"
+      "github-runs-repo",
+      "github-issue-detail",
+      "github-pr-detail",
+      "github-pr-checks",
+      "github-pr-diff"
     ]
   },
   "panels": {
@@ -85,6 +89,30 @@
           "shared_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "paging.page_size" }
         }
       }
+    },
+    "issue-detail": {
+      "title": "Issue detail",
+      "kind": "combine@1/issue-detail",
+      "loader": "issue-detail.js",
+      "refresh": { "interval_secs": 60 }
+    },
+    "pr-detail": {
+      "title": "Pull request detail",
+      "kind": "combine@1/pr-detail",
+      "loader": "pr-detail.js",
+      "refresh": { "interval_secs": 60 }
+    },
+    "checks": {
+      "title": "Checks",
+      "kind": "combine@1/checks",
+      "loader": "checks.js",
+      "refresh": { "interval_secs": 60 }
+    },
+    "diff": {
+      "title": "Diff",
+      "kind": "combine@1/diff",
+      "loader": "diff.js",
+      "refresh": { "interval_secs": 60 }
     },
     "action-runs": {
       "title": "Action runs",

@@ -339,3 +339,192 @@ fn check_plugin_refuses_a_bad_descriptor() {
         assert_eq!((kind, got.as_str()), (panel, detail.as_str()));
     }
 }
+
+#[cfg(feature = "test-support")]
+mod event_namespace {
+    use super::*;
+    use combined::core::{DependentCacheLimits, Scheduler, SchedulerSettings};
+    use combined::model::{ContentHash, Millis, SpaceFile, SpaceId, SpaceSettings};
+    use combined::ports::{HostTrust, StoreRevision, StoredFile};
+    use combined::testing::FixedHostTrust;
+
+    fn install(trust: &FixedHostTrust, scope: Scope, release: &str, name: Option<&str>) -> String {
+        let mut manifest = manifest_json("jira", release);
+        if let Some(name) = name {
+            manifest["events"] = json!({
+                name: {"description":"A test event","schema":{"type":"object"},"emitters":["agent"]}
+            });
+        }
+        trust.install(scope, &[("plugin.json", &manifest.to_string())])
+    }
+
+    fn lock(release: &str, hash: &str) -> StoredFile {
+        let bytes = json!({"version":1, "plugins":{"jira":{"release":release,"hash":hash}}})
+            .to_string()
+            .into_bytes();
+        StoredFile {
+            bytes,
+            revision: StoreRevision(0),
+            hash: ContentHash([0; 32]),
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn a_pin_selects_a_major_before_matching_the_winning_install() {
+        let mut scheduler = Scheduler::new_selection_aware(
+            SchedulerSettings::production(),
+            DependentCacheLimits::default(),
+        );
+        let space = SpaceId(SPACE.into());
+        let project = Scope::Project(SPACE.into());
+        let trust = FixedHostTrust::new();
+        let host_hash = install(&trust, Scope::Host, "1.1.0", Some("host"));
+        let project_hash = install(&trust, project.clone(), "2.0.0", Some("project"));
+
+        scheduler.add_space(&space);
+        scheduler.trust_changed(trust.current(), Millis(0), 0);
+        assert!(scheduler
+            .plugin_events(&space)
+            .unwrap()
+            .declarations
+            .is_empty());
+        scheduler.apply_space_file(&space, SpaceFile::Lock, Ok(None), Millis(0), 0);
+        let topics = &scheduler.plugin_events(&space).unwrap().declarations;
+        assert_eq!(topics.keys().collect::<Vec<_>>(), ["plugin/jira/project"]);
+        let install_id = &topics["plugin/jira/project"].install;
+        assert_eq!(
+            (&install_id.scope, &install_id.hash),
+            (&project, &project_hash)
+        );
+
+        scheduler.space_file_changed(&space, SpaceFile::Lock);
+        scheduler.apply_space_file(
+            &space,
+            SpaceFile::Lock,
+            Ok(Some(lock("1.1.0", &host_hash))),
+            Millis(0),
+            0,
+        );
+        let topics = &scheduler.plugin_events(&space).unwrap().declarations;
+        assert_eq!(topics.keys().collect::<Vec<_>>(), ["plugin/jira/host"]);
+        assert_eq!(topics["plugin/jira/host"].install.scope, Scope::Host);
+
+        // At the same major the project wins first, even when the pin matches the host exactly.
+        let project_hash = install(&trust, project.clone(), "1.1.0", Some("project"));
+        scheduler.trust_changed(trust.current(), Millis(0), 0);
+        assert!(scheduler
+            .plugin_events(&space)
+            .unwrap()
+            .declarations
+            .is_empty());
+        scheduler.space_file_changed(&space, SpaceFile::Lock);
+        scheduler.apply_space_file(
+            &space,
+            SpaceFile::Lock,
+            Ok(Some(lock("1.1.0", &project_hash))),
+            Millis(0),
+            0,
+        );
+        assert_eq!(
+            scheduler
+                .plugin_events(&space)
+                .unwrap()
+                .declarations
+                .keys()
+                .collect::<Vec<_>>(),
+            ["plugin/jira/project"]
+        );
+
+        scheduler.space_file_changed(&space, SpaceFile::Lock);
+        scheduler.apply_space_file(&space, SpaceFile::Lock, Ok(None), Millis(0), 0);
+        trust.break_plugin(&project_hash, "unavailable");
+        scheduler.trust_changed(trust.current(), Millis(0), 0);
+        assert!(scheduler
+            .plugin_events(&space)
+            .unwrap()
+            .declarations
+            .is_empty());
+        install(&trust, project, "1.1.0", None);
+        scheduler.trust_changed(trust.current(), Millis(0), 0);
+        assert!(scheduler
+            .plugin_events(&space)
+            .unwrap()
+            .declarations
+            .is_empty());
+    }
+
+    #[test]
+    fn equivalent_catalogues_keep_the_digest_but_not_old_install_authority() {
+        let mut scheduler = Scheduler::new_selection_aware(
+            SchedulerSettings::production(),
+            DependentCacheLimits::default(),
+        );
+        let space = SpaceId(SPACE.into());
+        let no_project = SpaceId("unplaced".into());
+        let trust = FixedHostTrust::new();
+        let hash = install(&trust, Scope::Host, "1.0.0", Some("ready"));
+        let topic = "plugin/jira/ready";
+        scheduler.add_space(&space);
+        scheduler.add_space(&no_project);
+        scheduler.apply_space_file(&space, SpaceFile::Lock, Ok(None), Millis(0), 0);
+        assert!(scheduler
+            .plugin_events(&space)
+            .unwrap()
+            .declarations
+            .is_empty());
+        scheduler.trust_changed(trust.current(), Millis(0), 0);
+        let accepted = scheduler.plugin_events(&space).unwrap();
+        let digest = accepted.digest.unwrap();
+        let original = accepted.declarations[topic].clone();
+        assert_eq!(original.install.hash, hash);
+        assert!(Arc::ptr_eq(
+            &original,
+            &scheduler.plugin_events(&no_project).unwrap().declarations[topic],
+        ));
+
+        // A direct trust refresh sees the new install, but a lock read in flight holds the
+        // previous projection in its own space until that read is accepted.
+        scheduler.space_file_changed(&space, SpaceFile::Lock);
+        let new_hash = install(&trust, Scope::Host, "1.0.1", Some("ready"));
+        scheduler.setting_saved(
+            &space,
+            SpaceSettings::default(),
+            ContentHash([0; 32]),
+            Some(trust.current()),
+            Millis(0),
+            0,
+        );
+        assert!(Arc::ptr_eq(
+            &original,
+            &scheduler.plugin_events(&space).unwrap().declarations[topic]
+        ));
+        assert_eq!(
+            scheduler.plugin_events(&no_project).unwrap().declarations[topic]
+                .install
+                .hash,
+            new_hash
+        );
+        scheduler.apply_space_file(&space, SpaceFile::Lock, Ok(None), Millis(0), 0);
+        let accepted = scheduler.plugin_events(&space).unwrap();
+        assert_eq!(accepted.digest, Some(digest));
+        assert_eq!(accepted.declarations[topic].install.hash, new_hash);
+
+        // A defensive compile refusal disables the whole winner, including declarations
+        // that would otherwise still compile. A prior valid copy isn't a fallback.
+        let snapshot = trust.current();
+        let mut broken = (*snapshot.plugins).clone();
+        let approved = Arc::make_mut(broken[0].approved.as_mut().unwrap());
+        let mut bad = approved.manifest.events[topic].clone();
+        bad.schema = json!({"type":"string"});
+        approved
+            .manifest
+            .events
+            .insert("plugin/jira/z-bad".to_owned(), bad);
+        trust.set((*snapshot.file).clone(), broken);
+        scheduler.trust_changed(trust.current(), Millis(0), 0);
+        let refused = scheduler.plugin_events(&space).unwrap();
+        assert!(refused.declarations.is_empty());
+        assert_eq!(refused.digest, None);
+    }
+}

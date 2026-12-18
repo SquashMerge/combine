@@ -14,7 +14,7 @@ use combine_cli::approvals::{
     ConfirmError, McpAction,
 };
 use combine_cli::settings::{self, EntryState};
-use combined::testing::ShortTempDir;
+use combined::testing::{ShortTempDir, ANSWER_WAIT};
 use serde_json::{json, Value};
 
 const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -511,7 +511,7 @@ fn terminal_approval(
     };
     drop(command);
     let mut shown = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + ANSWER_WAIT;
     while !shown.ends_with(b"Approve? [y/N] ") {
         if Instant::now() >= deadline {
             panic!("no terminal prompt before the deadline");
@@ -541,7 +541,7 @@ fn terminal_approval(
     }
     during(&shown);
     child.master.as_mut().unwrap().write_all(answer).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + ANSWER_WAIT;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -684,6 +684,26 @@ fn approving_a_changed_entry_records_the_new_hash() {
     );
     let entry = parsed.entry("gh-prs").unwrap();
     assert!(display_entry(entry, EntryState::Approved).starts_with("gh-prs: approved\n"));
+}
+
+#[test]
+fn the_display_shows_a_not_found_exit() {
+    let text = json!({"version": 1, "cli": [
+        {"label": "look", "program": "/usr/bin/look", "args": ["x"], "ttl_ms": 0,
+         "output": "text", "not_found": {"status": 1, "check": "probe"}},
+        {"label": "probe", "program": "/usr/bin/probe"}
+    ]})
+    .to_string();
+    let parsed = settings::parse(&text).unwrap();
+    let look = display_entry(parsed.entry("look").unwrap(), EntryState::Pending);
+    assert!(
+        look.contains(
+            "  output: text; timeout: 8000 ms (default); ttl: 0 ms\n  not found: exit status 1 doesn't back off while probe has no failure on record\n  definition hash: "
+        ),
+        "{look}"
+    );
+    let probe = display_entry(parsed.entry("probe").unwrap(), EntryState::Pending);
+    assert!(!probe.contains("not found:"), "{probe}");
 }
 
 #[test]

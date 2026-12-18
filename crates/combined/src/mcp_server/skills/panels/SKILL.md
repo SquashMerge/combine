@@ -6,13 +6,13 @@ description: Show Mermaid diagrams and Markdown notes as Combine panels next to 
 
 ## What a panel is
 
-A panel is a tab beside this terminal in the Combine app. It belongs to this terminal's space, which is fixed when the MCP connection opens. Three renderers draw static content:
+Most panels are tabs beside this terminal in the Combine app. A panel belongs to this terminal's space, which is fixed when the MCP connection opens. Three renderers take static input:
 
 - `mermaid`: Mermaid 12.1.0 syntax, checked by Pele 1.13.0, the renderer the app uses.
 - `markdown`: CommonMark without raw HTML.
 - `records`: records you pass in, drawn as a table, a log or a chart for supported types. It opens in a window over the app rather than in a tab: see Show records.
 
-Another kind, the plugin panel, runs a loader and has no content, and the built-in Events panel shows space events. See `skill://combine/plugins/SKILL.md`.
+A plugin panel runs a loader instead of taking static content, and the built-in Events panel shows space events. See `skill://combine/plugins/SKILL.md`.
 
 ## Draw and repair a diagram
 
@@ -35,7 +35,7 @@ update_panel {"panel": "panel-1", "content": "flowchart TD\n  A[Start] --> B[Fin
 `create_panel` with `renderer` "records" and `records` accepts data you already have.
 
 - `records` is a result envelope, `{type, records, as_of, errors}`, of a record type Combine ships, the shape a loader returns. `combine/row@1` also needs `columns` and `combine/series@1` needs `x_axis`, declared as for `run_loader`. The optional `title`, `id` and `idempotency_key` work as for any panel. See `skill://combine/loaders/SKILL.md` for the record types and their schemas.
-- The result is capped at 960 KiB, with 256 KiB per detail or diff record and 8 KiB per other record. An issue or pull request detail result must hold exactly one record. A diff or table result holds at most 1,000 records, and a series result holds at most 1,000 points across all its series. A refusal is `invalid_field` with field `records`, `columns` or `x_axis`. Ask the source for one page and only the fields you show.
+- The result is capped at 960 KiB, with 256 KiB per detail or diff record and 8 KiB per other record. An issue or pull request detail result holds at most one record; zero records without errors is valid. A static detail result cannot contain errors without a record. A diff or table result holds at most 1,000 records, and a series result holds at most 1,000 points across all its series. A refusal is `invalid_field` with field `records`, `columns` or `x_axis`. Ask the source for one page and only the fields you show.
 - The panel is `validated` at once. It is always scratch, so `lifetime` "persistent" is refused with `invalid_field`, and it is never placed in a tile, so `placement` is refused with `invalid_field`. `content` and `params` are refused.
 - The panel opens in a window over the app: rows, issues, pull requests and checks draw as a table, logs as a log and series as a chart. `combine/issue_detail@1`, `combine/pull_request_detail@1` and `combine/diff@1` are admitted but have no default records view. The user closes the panel, which deletes it, or pins it, which keeps it in the project and puts it in the focused tile. Until then it expires 7 days after its last change, like any scratch panel.
 - `update_panel` changes only its title. To show other records, create a new panel.
@@ -72,7 +72,11 @@ Give `create_panel` or `show_diagram` an `idempotency_key` of 1 to 256 bytes whe
 
 ## Placement
 
+There are no panel groups, group definitions, or group placement. Place each eligible panel individually, from the app's panel picker or with `create_panel`.
+
 `placement` is the ID of a layout tile, a hint. The new panel becomes a tab, the active one, in that tile, or in the first tile when none is named or the named tile is gone from the layout. It never makes a new tile. A records panel takes no `placement`.
+
+Panels from different plugins can follow the selection keys their panel types read or react to space events. That works wherever the panels sit; putting them together in a tile doesn't link them. See `skill://combine/plugins/SKILL.md` and `skill://combine/space-events/SKILL.md`.
 
 ## IDs, titles and updates
 

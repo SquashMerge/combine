@@ -1,5 +1,5 @@
 import type { LogPause } from '../../model/logPause';
-import type { TableSession } from '../../model/tableSession';
+import type { TableSession, TableToolbarSlot } from '../../model/tableSession';
 import { rowIdentities } from '../../model/tableView';
 import type { RenderOutcome } from '../../model/render';
 import {
@@ -27,6 +27,8 @@ interface RecordsOptions {
   logPause?: LogPause<DocumentFragment>;
   /** Where a table's view state and live table live, so they outlast this drawing. */
   table?: TableSession<DocumentFragment>;
+  /** The panel's slot on a table's toolbar line, right after the row count, for its status. */
+  status?: TableToolbarSlot;
 }
 
 function wrapRecords(content: HTMLElement): HTMLElement {
@@ -64,6 +66,7 @@ export async function renderRecords(
           nowMs: options.nowMs,
           keys: rowIdentities(result.records, rows),
           session: options.table,
+          ...(options.status === undefined ? {} : { status: options.status }),
         }).root;
         break;
       }

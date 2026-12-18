@@ -15,7 +15,7 @@ use combine_protocol::{
     UnwatchLayout,
 };
 use combined::testing::WireClient;
-use panel_support::{watch_panels, WAIT};
+use panel_support::{watch_panels, ANSWER_WAIT};
 use plugin_support::{World, QUIET};
 use serde_json::json;
 
@@ -82,7 +82,9 @@ fn answer(
     refresh: &RequestPanelRefresh,
 ) -> Result<PanelRefreshRequestedOutcome, ErrorCode> {
     match world
-        .next(client, WAIT, |message| response(message, refresh.request))
+        .next(client, ANSWER_WAIT, |message| {
+            response(message, refresh.request)
+        })
         .expect("correlated reply")
     {
         Ok(answer) => {
@@ -120,7 +122,7 @@ fn manual_automatic_is_ignored_but_a_gesture_answers_while_the_loader_is_held() 
         .client
         .send(&ClientMessage::RequestPanelRefresh(automatic.clone()));
     assert_eq!(
-        world.next(&world.client, WAIT, |message| response(
+        world.next(&world.client, ANSWER_WAIT, |message| response(
             message,
             automatic.request
         )),
@@ -142,7 +144,7 @@ fn manual_automatic_is_ignored_but_a_gesture_answers_while_the_loader_is_held() 
         .client
         .send(&ClientMessage::RequestPanelRefresh(gesture.clone()));
     assert_eq!(
-        world.next(&world.client, WAIT, |message| response(
+        world.next(&world.client, ANSWER_WAIT, |message| response(
             message,
             gesture.request
         )),

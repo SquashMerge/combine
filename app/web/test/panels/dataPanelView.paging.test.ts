@@ -20,6 +20,17 @@ describe('paging notices', () => {
     expect(view(table.state).notices).toEqual(['Showing the first 2 records.', LOADED_ROWS_COPY]);
   });
 
+  it('marks the routine notes a table toolbar folds into its count, and never a problem', () => {
+    const table = drawnFirstPage('10', pageContent('10', [issue(1), issue(2)], 'c2'), { kind: PAGED_TABLE_KIND('append'), hasTable: true });
+    expect(view(table.state).showing).toEqual({ count: 2, notes: ['Showing the first 2 records.', LOADED_ROWS_COPY] });
+    const list = drawnFirstPage('10', pageContent('10', [issue(1), issue(2)], 'c2'));
+    expect(view(list.state).showing).toEqual({ count: 2, notes: ['Showing the first 2 records.'] });
+    const missing = withPages(table.state, { announced: ['11' as DecimalU64], gone: ['11' as DecimalU64] });
+    expect(view(missing, ['11']).showing?.notes).not.toContain(PAGES_MISSING_COPY);
+    const end = drawnFirstPage('10', pageContent('10', [issue(1)], null));
+    expect(view(end.state).showing).toBeNull();
+  });
+
   it('counts the records after the merge removed duplicates', () => {
     const listed = drive(drawnFirstPage('10', pageContent('10', [issue(1), issue(2), issue(3)], 'c2')).state,
       { kind: 'sync', entry: pagedEntry('10', ['11']), session: 1, connected: true, focused: false });

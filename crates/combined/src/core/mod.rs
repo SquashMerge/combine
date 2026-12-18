@@ -55,6 +55,7 @@ pub use event_bus::{
     EventLimits, EventRead, StatusChange, TokenBucket, TopicRefusal, BUILT_IN_PAYLOAD_MAX,
     BUILT_IN_TEXT_MAX, CUT_MARK, RESERVED_NAMESPACES, TOPIC_MAX_BYTES, TOPIC_NAME_MAX_BYTES,
 };
+pub(crate) use event_bus::{check_mcp_emit, CheckedPluginEvent, EventAttribution};
 pub use event_delivery::{
     check_patterns, check_prompt_text, escape_text, event_from, event_line, one_line_json,
     pattern_matches, prompt_header, prompt_timeout_message, prompt_unverified_message,
@@ -95,9 +96,9 @@ pub(crate) use kinds::{
     check_kind_view, parse_plugin_kinds, shipped_kinds, KindViewRefusal, KIND_VIEW_BUDGET,
 };
 pub use kinds::{
-    check_plugin_kinds, parse_kind, resolve_panel_kinds, Kind, KindError, KindIndex, KindNotFound,
-    KindRecord, KindRefusal, KindRegistry, KindSelection, RegisterRefusal, BUILT_IN_KINDS,
-    BUILT_IN_KIND_MAJOR, KIND_FILE_MAX_BYTES,
+    check_plugin_kinds, parse_kind, resolve_panel_kinds, space_kind, Kind, KindError, KindIndex,
+    KindNotFound, KindRecord, KindRefusal, KindRegistry, KindSelection, RegisterRefusal,
+    BUILT_IN_KINDS, BUILT_IN_KIND_MAJOR, KIND_FILE_MAX_BYTES,
 };
 pub use layout::{
     apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,
@@ -146,12 +147,14 @@ pub use params::{
     ResolvedParam, SettingsInput, RESOLVED_PARAMS_MAX_BYTES,
 };
 pub use plugin_listing::{
-    list_plugins, ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
+    list_kinds, list_plugins, ListedAvailability, ListedKind, ListedPlugin, ListedType,
+    SettingsView, SpaceListing,
 };
 pub use plugins::{
     check_plugin, chosen_install, events_descriptor, events_facts, events_param_schema,
     events_params_digest, is_events_reference, kind_descriptor, panel_descriptor, resolve,
-    usable_install, Availability, LockInput, PluginFacts, Resolved, EVENTS_REFERENCE,
+    usable_install, Availability, EventDeclaration, EventInstall, LockInput, PluginEventTopics,
+    PluginFacts, Resolved, EVENTS_REFERENCE,
 };
 pub use records::{
     check_result, check_result_records, descriptor_canonical, descriptor_hash,

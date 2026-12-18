@@ -19,7 +19,7 @@ use combine_protocol::{
     WatchTerminals,
 };
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeBackend, FakeConfig};
+use combined::testing::{FakeBackend, FakeConfig, ANSWER_WAIT};
 use common::{request_options, spawn_spec};
 use daemon_support::{
     combined_command, fake_server, run_to_exit, wait_until, work_dir, BridgeClient, DaemonPaths,
@@ -119,7 +119,7 @@ fn attach_replay_and_resume_through_combined_connect() {
 
     first.kill();
     assert!(
-        wait_until(Duration::from_secs(5), || stats.connections() == 0),
+        wait_until(ANSWER_WAIT, || stats.connections() == 0),
         "the daemon kept the connection of the killed bridge"
     );
     control.emit(&term, b"three");
@@ -176,7 +176,7 @@ fn combined_connect_relays_only_frames_and_exits_0_when_the_daemon_closes() {
     let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
 
     let (mut bridge, welcome) = BridgeClient::open(&scratch, &socket);
-    assert_eq!(welcome.protocol_version, 21);
+    assert_eq!(welcome.protocol_version, 22);
     // An undecodable frame makes the daemon answer and close; stdin stays open.
     bridge.send_bytes(&frame(1, b"not json"));
     match bridge.recv() {
@@ -196,7 +196,7 @@ fn combined_connect_without_a_daemon_fails_on_stderr_only() {
         .args(["connect", "--socket"])
         .arg(&socket)
         .stdin(Stdio::null());
-    let output = run_to_exit(command, Duration::from_secs(10));
+    let output = run_to_exit(command, ANSWER_WAIT);
 
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
@@ -213,7 +213,7 @@ fn older_clients_through_combined_connect_get_version_mismatch_before_close() {
     let _server = fake_server(&scratch, "d", backend, HOST, ServeOptions::default());
     let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
 
-    for older in [19, 20] {
+    for older in [19, 20, 21] {
         let mut bridge = BridgeClient::spawn(&scratch, &socket);
         bridge.send(&ClientMessage::Hello(combine_protocol::Hello {
             protocol_version: older,
@@ -222,7 +222,7 @@ fn older_clients_through_combined_connect_get_version_mismatch_before_close() {
             bridge.recv(),
             DaemonMessage::Error(ErrorMessage {
                 code: ErrorCode::VersionMismatch,
-                message: format!("protocol version mismatch: client {older}, daemon 21"),
+                message: format!("protocol version mismatch: client {older}, daemon 22"),
                 request: None,
                 attachment: None,
             })
@@ -278,7 +278,7 @@ fn combined_connect_exits_1_when_stdin_cannot_be_read() {
         .args(["connect", "--socket"])
         .arg(&socket)
         .stdin(Stdio::from(unreadable));
-    let runner = thread::spawn(move || run_to_exit(command, Duration::from_secs(10)));
+    let runner = thread::spawn(move || run_to_exit(command, ANSWER_WAIT));
     let (_daemon_side, _) = listener.accept().unwrap();
     let output = runner.join().unwrap();
 
@@ -375,10 +375,7 @@ fn combined_connect_exits_0_when_input_reaches_a_socket_the_daemon_already_close
     stdin.write_all(b"after the close").unwrap();
     drop(stdin);
     assert!(
-        wait_until(Duration::from_secs(10), || trace_has(
-            &scratch,
-            "input write failed"
-        )),
+        wait_until(ANSWER_WAIT, || trace_has(&scratch, "input write failed")),
         "the input thread never wrote to the closed socket"
     );
 
@@ -418,10 +415,7 @@ fn combined_connect_exits_0_when_the_half_close_reaches_a_socket_the_daemon_alre
     drop(child.stdin.take());
     if cfg!(target_os = "macos") {
         assert!(
-            wait_until(Duration::from_secs(10), || trace_has(
-                &scratch,
-                "half-close failed"
-            )),
+            wait_until(ANSWER_WAIT, || trace_has(&scratch, "half-close failed")),
             "the half-close never failed on the closed socket"
         );
     }

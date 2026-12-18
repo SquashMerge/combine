@@ -1,33 +1,36 @@
-//! The thirteen tools: their arguments, the wait for a verdict, the remove read-back, the event
-//! checks, the loader run, the source list, the subscriptions, the plugin panel refresh, the
-//! results and the audit lines.
+//! The fifteen tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! checks, the loader run, the source list, the subscriptions, the plugin panel refresh, the kind
+//! list and lookup, the results and the audit lines.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use combine_protocol::{CreatedBy, PanelError, PanelState, RenderStatus, Renderer};
+use combine_protocol::{CreatedBy, JsonRpcMessage, PanelError, PanelState, RenderStatus, Renderer};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::api::PanelApi;
 use super::era::{Caching, Era};
-use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
+use super::jsonrpc::{
+    clip, error_reply, fits, present, quoted, result_reply, INTERNAL_ERROR, SERDE_TEXT_MAX,
+};
 use super::{tool_error_code, McpServer};
 use crate::core::{
-    check_emit, check_patterns, finish_lines_run, finish_run, records_file, topics_dts_typed,
-    unverified_app_message, CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal,
-    DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun, PanelApiError, PanelCreate,
-    PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry,
-    RefreshRefusal, ResolvedParam, ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus,
-    SelectedStatusRefusal, SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal,
-    StatusSelector, SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult,
-    BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
+    canonical_json, check_mcp_emit, check_patterns, finish_lines_run, finish_run, records_file,
+    topics_dts_typed, unverified_app_message, CallerMatch, ClientRender, ColumnSpec, Descriptor,
+    DescriptorRefusal, DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun,
+    ListedAvailability, ListedKind, PanelApiError, PanelCreate, PanelUpdate, PanelView,
+    PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal, ResolvedParam,
+    ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal,
+    SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector,
+    SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS,
+    PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
 };
 use crate::model::{
-    valid_param_name, ArgWord, EventCursor, Lifetime, PanelBody, PluginPanelFile, PluginRef,
-    RefreshPolicy, Slot, SourceMode, PARAMS_MAX,
+    valid_param_name, ArgWord, EventCursor, KindRef, Lifetime, PanelBody, PluginPanelFile,
+    PluginRef, RefreshPolicy, Slot, SourceMode, PARAMS_MAX,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
@@ -66,6 +69,11 @@ const RUN_LOADER_RECORDS: usize = 20;
 const RUN_LOADER_ERRORS: usize = 5;
 /// The most bytes of the `list_sources` tool result in the request's era, MCP text wrapper included.
 const LIST_SOURCES_MAX: usize = 786_432;
+/// The most bytes of the `list_kinds` tool result in the request's era, MCP text wrapper included.
+const LIST_KINDS_MAX: usize = 786_432;
+const KINDS_LOADING: &str =
+    "this space's plugin lockfile or this host's plugins are still being read; try again";
+const KIND_REFERENCE_RULE: &str = "kind must be <plugin>@<major>/<kind>, the form a panel type's kind takes; Combine's built-in kinds are combine@1/<kind>";
 const SUBSCRIBE_ARGUMENTS: &str =
     "subscribe_events takes {topics}: topics an array of 1 to 16 strings, and no other field";
 const UNSUBSCRIBE_ARGUMENTS: &str = "unsubscribe_events takes no arguments";
@@ -86,6 +94,8 @@ pub(super) enum Tool {
     Subscribe,
     Unsubscribe,
     RefreshPanel,
+    ListKinds,
+    GetKind,
 }
 
 impl Tool {
@@ -104,6 +114,8 @@ impl Tool {
             "subscribe_events" => Some(Tool::Subscribe),
             "unsubscribe_events" => Some(Tool::Unsubscribe),
             "refresh_panel" => Some(Tool::RefreshPanel),
+            "list_kinds" => Some(Tool::ListKinds),
+            "get_kind" => Some(Tool::GetKind),
             _ => None,
         }
     }
@@ -123,6 +135,8 @@ impl Tool {
             Tool::Subscribe => "subscribe_events",
             Tool::Unsubscribe => "unsubscribe_events",
             Tool::RefreshPanel => "refresh_panel",
+            Tool::ListKinds => "list_kinds",
+            Tool::GetKind => "get_kind",
         }
     }
 }
@@ -270,6 +284,12 @@ struct RemoveArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetKindArgs {
+    kind: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1104,24 +1124,27 @@ impl McpServer {
         closed: &AtomicBool,
         id: &str,
         era: Era,
-    ) -> Option<String> {
+    ) -> Option<JsonRpcMessage> {
+        let answer = |result: String| result_reply(Some(id), &result);
         let (reply, entry) = match tool {
             Tool::Create => self.create(arguments, api, closed),
             Tool::Update => self.update(arguments, api, closed),
             Tool::Show => self.show(arguments, api, closed),
             Tool::Remove => self.remove(arguments, api, closed),
-            Tool::Status => return Some(self.status(arguments, api).result(era)),
-            Tool::List => return Some(self.list(arguments, api, id, era)),
-            Tool::Emit => return Some(self.emit_event(arguments, api, era)),
+            Tool::Status => return Some(answer(self.status(arguments, api).result(era))),
+            Tool::List => return Some(answer(self.list(arguments, api, id, era))),
+            Tool::Emit => return Some(answer(self.emit_event(arguments, api, era))),
             Tool::ListTopics => return Some(self.list_event_topics(arguments, api, id, era)),
-            Tool::RunLoader => return Some(self.run_loader(arguments, api, era)),
-            Tool::ListSources => return Some(self.list_sources(arguments, api, id, era)),
-            Tool::Subscribe => return Some(self.subscribe_events(arguments, api, era)),
-            Tool::Unsubscribe => return Some(self.unsubscribe_events(arguments, api, era)),
+            Tool::RunLoader => return Some(answer(self.run_loader(arguments, api, era))),
+            Tool::ListSources => return Some(answer(self.list_sources(arguments, api, id, era))),
+            Tool::Subscribe => return Some(answer(self.subscribe_events(arguments, api, era))),
+            Tool::Unsubscribe => return Some(answer(self.unsubscribe_events(arguments, api, era))),
+            Tool::ListKinds => return Some(answer(self.list_kinds(arguments, api, id, era))),
+            Tool::GetKind => return Some(answer(self.get_kind(arguments, api, era))),
             Tool::RefreshPanel => self.refresh_panel(arguments, api),
         };
         self.audit_call(tool, &entry);
-        reply.map(|reply| reply.result(era))
+        reply.map(|reply| answer(reply.result(era)))
     }
 
     fn audit_call(&self, tool: Tool, entry: &Entry) {
@@ -1616,18 +1639,8 @@ impl McpServer {
             return self.emit_refused(topic, ToolError::required("payload"), era);
         };
         let payload = raw.get();
-        if let Err(refusal) = check_emit(named, payload, &self.events) {
+        if let Err(refusal) = check_mcp_emit(named, payload, &self.events) {
             return self.emit_refused(topic, emit_refusal(refusal, &self.events), era);
-        }
-        if !self.take_emit_token() {
-            let error = ToolError::new(
-                "rate_limited",
-                format!(
-                    "more than {} emit_event calls a second (burst {}) on this connection; try again later",
-                    self.events.emit_per_sec, self.events.emit_burst
-                ),
-            );
-            return self.emit_refused(topic, error, era);
         }
         match api.emit(named, payload, self.caller.terminal.as_ref()) {
             Ok(Ok(cursor)) => {
@@ -2068,26 +2081,163 @@ impl McpServer {
         result
     }
 
-    /// The result JSON of `list_event_topics`: the built-in topics and the largest prefix of the
-    /// listened `agent/` topics whose encoded result stays under the cap and fits one frame.
-    fn list_event_topics(
+    /// The result JSON of `list_kinds`: the built-in kinds and the largest prefix of the plugin
+    /// kinds whose encoded result stays under the cap and fits one frame. It writes no audit line.
+    fn list_kinds(
         &self,
         arguments: Option<&RawValue>,
         api: &dyn PanelApi,
         id: &str,
         era: Era,
     ) -> String {
-        let args: ListTopicsArgs = match parse_args(arguments) {
+        if let Err(error) = parse_args::<ListArgs>(arguments) {
+            return error.reply().result(era);
+        }
+        let listed = match api.list_kinds() {
+            Ok(listed) => listed,
+            Err(error) => return kinds_refusal(&error).reply().result(era),
+        };
+        let entries: Vec<String> = listed.iter().map(kind_entry_json).collect();
+        let built_ins = listed
+            .iter()
+            .take_while(|entry| entry.availability.is_none())
+            .count();
+        let count = entries.len();
+        let result_of = |kept: usize| {
+            Reply {
+                text: format!(
+                    r#"{{"space":{},"kinds":[{}],"truncated":{}}}"#,
+                    quoted(&self.space().0),
+                    entries[..kept].join(","),
+                    kept < count
+                ),
+                is_error: false,
+            }
+            .result(era)
+        };
+        let ok = |result: &str| result.len() < LIST_KINDS_MAX && fits(Some(id), result);
+        let full = result_of(count);
+        if ok(&full) {
+            return full;
+        }
+        let (mut fitting, mut over) = (built_ins.min(count), count);
+        while over - fitting > 1 {
+            let middle = fitting + (over - fitting) / 2;
+            if ok(&result_of(middle)) {
+                fitting = middle;
+            } else {
+                over = middle;
+            }
+        }
+        result_of(fitting)
+    }
+
+    /// The result JSON of `get_kind`: the kind's definition as canonical JSON, with its
+    /// selection and hashes. A kind file is at most 64 KiB, so the result always fits one frame.
+    /// It writes no audit line.
+    fn get_kind(&self, arguments: Option<&RawValue>, api: &dyn PanelApi, era: Era) -> String {
+        let args: GetKindArgs = match parse_args(arguments) {
             Ok(args) => args,
             Err(error) => return error.reply().result(era),
         };
+        let Some(text) = args.kind else {
+            return ToolError::required("kind").reply().result(era);
+        };
+        let Some(reference) = KindRef::parse(&text) else {
+            return ToolError::invalid_field("kind", KIND_REFERENCE_RULE)
+                .reply()
+                .result(era);
+        };
+        let kind = match api.space_kind(&reference) {
+            Ok(Ok(kind)) => kind,
+            Ok(Err(reason)) => {
+                return ToolError::new(
+                    "unknown_kind",
+                    format!("{reference} isn't a kind this space can fill: {reason}"),
+                )
+                .reply()
+                .result(era)
+            }
+            Err(error) => return kinds_refusal(&error).reply().result(era),
+        };
+        let selection = kind.selection().map_or_else(
+            || "null".to_owned(),
+            |selection| {
+                format!(
+                    r#"{{"sets":{},"value":{},"schema":{},"reads":{}}}"#,
+                    quoted_or_null(selection.sets()),
+                    quoted_or_null(selection.value()),
+                    selection
+                        .schema()
+                        .map_or_else(|| "null".to_owned(), |schema| canonical_json(schema.json())),
+                    quoted_or_null(selection.reads())
+                )
+            },
+        );
+        let paging = kind
+            .paging_json()
+            .map_or_else(|| "null".to_owned(), canonical_json);
+        Reply {
+            text: format!(
+                r#"{{"kind":{},"plugin":{},"major":{},"record_type":{},"kind_hash":{},"contract_hash":{},"selection":{},"paging":{},"definition":{}}}"#,
+                quoted(&reference.to_string()),
+                quoted(&reference.plugin),
+                reference.major,
+                quoted(&kind.record_type_name()),
+                quoted(kind.kind_hash()),
+                quoted(kind.contract_hash()),
+                selection,
+                paging,
+                canonical_json(kind.definition())
+            ),
+            is_error: false,
+        }
+        .result(era)
+    }
+
+    /// The built-ins and the largest prefix of plugin and listened `agent/` topics whose
+    /// encoded result stays under the cap and fits one frame.
+    fn list_event_topics(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        id: &str,
+        era: Era,
+    ) -> JsonRpcMessage {
+        let args: ListTopicsArgs = match parse_args(arguments) {
+            Ok(args) => args,
+            Err(error) => return result_reply(Some(id), &error.reply().result(era)),
+        };
         let list = match api.list_topics() {
             Ok(list) => list,
-            Err(error) => return ToolError::api(&error).reply().result(era),
+            Err(error) => {
+                return result_reply(Some(id), &ToolError::api(&error).reply().result(era))
+            }
         };
         let typescript = args.typescript == Some(true);
-        let entries: Vec<String> = list.topics.iter().map(topic_json).collect();
-        let count = entries.len();
+        let count = list.topics.len();
+        let minimum = BUILT_IN_TOPICS.len().min(count);
+        let cap = self.events.list_topics_max;
+        let mut raw_bytes = 0;
+        let entries: Vec<_> = list
+            .topics
+            .iter()
+            .map(topic_json)
+            .take_while(|row| {
+                raw_bytes += row.len();
+                raw_bytes < cap
+            })
+            .collect();
+        let overflow = || {
+            error_reply(
+                Some(id),
+                INTERNAL_ERROR,
+                "Internal error: built-in event topics cannot fit in the result",
+            )
+        };
+        if entries.len() < minimum {
+            return overflow();
+        }
         let result_of = |kept: usize| {
             let mut text = format!(
                 r#"{{"space":{},"topics":[{}],"truncated":{}"#,
@@ -2108,22 +2258,29 @@ impl McpServer {
             }
             .result(era)
         };
-        let ok =
-            |result: &str| result.len() < self.events.list_topics_max && fits(Some(id), result);
-        let full = result_of(count);
-        if ok(&full) {
-            return full;
+        let ok = |result: &str| result.len() < cap && fits(Some(id), result);
+        // The raw rows are a lower bound. Search their best prefix using the actual era wrapper
+        // and the generated types, which can both add considerable escaping overhead.
+        let largest = result_of(entries.len());
+        if ok(&largest) {
+            return result_reply(Some(id), &largest);
         }
-        let (mut fitting, mut over) = (BUILT_IN_TOPICS.len().min(count), count);
+        let (mut fitting, mut over) = (minimum, entries.len());
+        let mut best = result_of(fitting);
+        if !ok(&best) {
+            return overflow();
+        }
         while over - fitting > 1 {
             let middle = fitting + (over - fitting) / 2;
-            if ok(&result_of(middle)) {
+            let result = result_of(middle);
+            if ok(&result) {
                 fitting = middle;
+                best = result;
             } else {
                 over = middle;
             }
         }
-        result_of(fitting)
+        result_reply(Some(id), &best)
     }
 }
 
@@ -2143,8 +2300,18 @@ fn emit_refusal(refusal: EmitRefusal, events: &EventLimits) -> ToolError {
         EmitRefusal::NotAnObject => {
             ToolError::new("invalid_payload", "the payload must be a JSON object")
         }
+        EmitRefusal::InvalidPluginPayload => ToolError::new("invalid_payload", "invalid event payload"),
+        EmitRefusal::PluginEmitterForbidden => ToolError::new(
+            "forbidden_topic", "the plugin's declaration doesn't allow agents to emit this topic",
+        ),
+        EmitRefusal::SpaceLoading => ToolError::new(
+            "space_loading", "the space's plugin lockfile is still being read; try again",
+        ),
         EmitRefusal::Topic(TopicRefusal::Invalid) => ToolError::invalid(
             "a topic is agent/<name>, where <name> is 1 to 64 bytes of a-z, 0-9, _, . and -",
+        ),
+        EmitRefusal::InvalidPluginTopic => ToolError::invalid(
+            "a plugin topic is plugin/<plugin>/<name>, with a valid plugin name and 1 to 64 bytes of a-z, 0-9, _, . and - for <name>",
         ),
         EmitRefusal::Topic(TopicRefusal::Forbidden) => ToolError::new(
             "forbidden_topic",
@@ -2152,7 +2319,14 @@ fn emit_refusal(refusal: EmitRefusal, events: &EventLimits) -> ToolError {
         ),
         EmitRefusal::Topic(TopicRefusal::Unknown) => ToolError::new(
             "unknown_topic",
-            "an agent emits agent/<name> topics; plugin topics come with milestone M4",
+            "an agent emits agent/<name> or declared plugin/<plugin>/<name> topics",
+        ),
+        EmitRefusal::ChannelRateLimited => ToolError::new(
+            "rate_limited",
+            format!(
+                "more than {} emit_event calls a second (burst {}) on this connection; try again later",
+                events.emit_per_sec, events.emit_burst
+            ),
         ),
         EmitRefusal::RateLimited => ToolError::new(
             "rate_limited",
@@ -2192,6 +2366,41 @@ fn subscribe_refusal(refusal: SubscribeRefusal) -> ToolError {
             "this terminal receives events through an events/stream push; a terminal gets events as typed prompts or by push, not both: cancel the stream (notifications/cancelled) first, then subscribe",
         ),
     }
+}
+
+/// The tool error of a kind call the server loop couldn't answer.
+fn kinds_refusal(error: &PanelApiError) -> ToolError {
+    match error {
+        PanelApiError::SpaceLoading => ToolError::new("space_loading", KINDS_LOADING),
+        other => ToolError::api(other),
+    }
+}
+
+/// One entry of `list_kinds`: the metamodel's accessors only.
+fn kind_entry_json(entry: &ListedKind) -> String {
+    let kind = &entry.kind;
+    let selection = kind.selection();
+    let availability = match entry.availability {
+        None => "built_in",
+        Some(ListedAvailability::Available) => "available",
+        Some(ListedAvailability::LockfileMismatch) => "lockfile_mismatch",
+        Some(ListedAvailability::LockfileUnusable) => "lockfile_unusable",
+        Some(ListedAvailability::PluginUnavailable) => "plugin_unavailable",
+    };
+    format!(
+        r#"{{"kind":{},"plugin":{},"major":{},"title":{},"description":{},"record_type":{},"sets":{},"reads":{},"kind_hash":{},"contract_hash":{},"availability":{}}}"#,
+        quoted(&entry.reference.to_string()),
+        quoted(&entry.reference.plugin),
+        entry.reference.major,
+        quoted(kind.title()),
+        quoted_or_null(kind.description()),
+        quoted(&kind.record_type_name()),
+        quoted_or_null(selection.and_then(|selection| selection.sets())),
+        quoted_or_null(selection.and_then(|selection| selection.reads())),
+        quoted(kind.kind_hash()),
+        quoted(kind.contract_hash()),
+        quoted(availability)
+    )
 }
 
 /// One topic of `list_event_topics`. The schema is the topic's own JSON text.

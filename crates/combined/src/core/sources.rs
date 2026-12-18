@@ -1,5 +1,5 @@
 //! The CLI and MCP source broker: approval, args, the source cache and its in-flight dedup, freshness,
-//! per-key backoff and the source permit pool (SPEC.md, Data sources, Refresh and cache,
+//! per-key backoff and not-found exits, and the source permit pool (SPEC.md, Data sources, Refresh and cache,
 //! Limits). All execution goes through the CLI and MCP runner ports. No I/O: it reads time
 //! through Monotonic and WallClock, and an MCP call's deadlines come from its caller, the
 //! sources adapter's broker, which owns the waits, timers and tasks.
@@ -380,6 +380,13 @@ enum Failure {
 
 type Outcome = Result<(CliValue, u64), Failure>;
 
+/// An entry's declared not-found exit: the exit status, and the key of the check entry whose
+/// failure on record switches the exemption off.
+struct NotFoundRule {
+    status: i32,
+    check: Key,
+}
+
 struct Fetch {
     key: Key,
     label: String,
@@ -390,6 +397,7 @@ struct Fetch {
     cancelled: bool,
     /// Its definition is no longer approved.
     stale: bool,
+    not_found: Option<NotFoundRule>,
     outcome: Option<Outcome>,
     running: Option<Box<dyn RunningCommand>>,
 }
@@ -834,6 +842,20 @@ fn failure_answer(label: &str, failure: Failure, timeout_ms: u64) -> CliAnswer {
     }
 }
 
+/// Whether `failure` is a not-found exit: the entry's declared status, while its check entry is
+/// approved and has no failure on record. Such a failure clears the key's backoff instead of
+/// counting.
+fn is_not_found_exit(state: &State, rule: Option<&NotFoundRule>, failure: &Failure) -> bool {
+    match (rule, failure) {
+        (Some(rule), Failure::Command(CommandFailure::Status(status))) => {
+            rule.status == *status
+                && state.admits(&rule.check)
+                && !state.backoff.contains_key(&rule.check)
+        }
+        _ => false,
+    }
+}
+
 /// Whether a failed fetch counts toward its key's backoff.
 fn counts_toward_backoff(failure: Failure) -> bool {
     !matches!(failure, Failure::Cancelled)
@@ -989,6 +1011,19 @@ impl Shared {
             hash: entry.definition_hash.clone(),
         };
         let key = Key::Cli(cli_key.clone());
+        let not_found = entry.not_found.as_ref().and_then(|declared| {
+            let check = settings.entry(&declared.check)?;
+            let argv = check.resolve(None).ok()?;
+            Some(NotFoundRule {
+                status: i32::from(declared.status),
+                check: Key::Cli(CliKey {
+                    space: cli_key.space.clone(),
+                    label: check.label.clone(),
+                    argv,
+                    hash: check.definition_hash.clone(),
+                }),
+            })
+        });
 
         // The settings may have changed while the args and the folder were checked: read them
         // again, outside the lock, before the first admission.
@@ -1059,6 +1094,7 @@ impl Shared {
                         waiters: 1,
                         cancelled: false,
                         stale: false,
+                        not_found,
                         outcome: None,
                         running: None,
                     },
@@ -1188,6 +1224,10 @@ impl Shared {
         }
         if counted {
             state.forget_backoff(now);
+            let not_found_exit = outcome.as_ref().err().is_some_and(|failure| {
+                let rule = state.fetches.get(&id).and_then(|f| f.not_found.as_ref());
+                is_not_found_exit(&state, rule, failure)
+            });
             match &outcome {
                 Ok((value, fetched_unix_ms)) => {
                     state.backoff.remove(&key);
@@ -1202,6 +1242,9 @@ impl Shared {
                         };
                         state.insert_cache(key, cached, now, &self.limits);
                     }
+                }
+                Err(_) if not_found_exit => {
+                    state.backoff.remove(&key);
                 }
                 Err(failure) if counts_toward_backoff(*failure) => {
                     state.fail(&key, now, self.limits.backoff_keys)

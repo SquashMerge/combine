@@ -40,13 +40,15 @@ pub use loader_engine::{HeldLoaderEngine, HeldRun, ScriptedLinesEngine};
 pub use panel_server::{
     launch, AuditLog, PanelServer, PanelServerConfig, TestDiagramCheck, START_WALL_MS, TEST_TIMING,
 };
-pub use scratch_dir::{check_in_scratch, fresh_dir, wait_until, work_dir, ShortTempDir};
+pub use scratch_dir::{
+    check_in_scratch, fresh_dir, wait_until, work_dir, write_executable, ShortTempDir,
+};
 pub use scratch_store::MemoryScratchStore;
 pub use sources::{
     approve_all, FakeMonotonic, FakeSourceRunner, FakeStreamRunner, FixedSettings, NoMcpRunner,
 };
 pub use wall_clock::FakeWallClock;
-pub use wire_client::{attach, read_until_tail, WireClient, RECV_TIMEOUT};
+pub use wire_client::{attach, read_until_tail, WireClient, ANSWER_WAIT};
 
 /// Opens every paint.
 pub const FAKE_PAINT_START: &[u8] = b"\x18\x1b[!p";

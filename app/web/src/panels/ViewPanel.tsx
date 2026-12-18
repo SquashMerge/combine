@@ -6,6 +6,7 @@ import type { RenderOutcome, RendererName } from '../model/render';
 import { renderSource } from '../renderers/lazy';
 import { MarkedTextView } from './MarkedTextView';
 import { attachRenderedLinks } from './renderedLinks';
+import { forgetViewTables } from './viewTableMemory';
 import {
   type Effect,
   type Input,
@@ -109,6 +110,13 @@ export function ViewPanel({
   }, [dispatch, entry, session, connected, focused]);
 
   useEffect(() => () => dispatch({ kind: 'unmount' }), [dispatch]);
+
+  // A drawn revision of a Markdown or Mermaid body is a committed draw of no kind: the View tables
+  // the panel drew as a records panel lose what they kept (SPEC.md, Refresh in place).
+  const committed = state.drawn !== null;
+  useEffect(() => {
+    if (committed) forgetViewTables(hostId, space, panelId);
+  }, [hostId, space, panelId, committed]);
 
   useEffect(() => {
     const element = content.current;

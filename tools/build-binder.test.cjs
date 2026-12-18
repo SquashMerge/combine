@@ -61,9 +61,9 @@ test('canonical check requires installed tools at their locked versions', (t) =>
   const rolldown = path.join(modules, 'rolldown');
   fs.mkdirSync(rolldown, { recursive: true });
   fs.symlinkSync(path.join(root, 'app/web/node_modules/typescript'), path.join(modules, 'typescript'), 'dir');
-  fs.writeFileSync(path.join(rolldown, 'package.json'), JSON.stringify({ name: 'rolldown', version: '1.3.0' }));
+  fs.writeFileSync(path.join(rolldown, 'package.json'), JSON.stringify({ name: 'rolldown', version: '1.4.0' }));
   const mismatch = check(checkout);
   assert.equal(mismatch.status, 1, mismatch.error?.message ?? mismatch.stderr);
-  assert.match(mismatch.stderr, /expected rolldown 1\.4\.0/);
+  assert.match(mismatch.stderr, /expected rolldown 1\.5\.0/);
   assert.match(mismatch.stderr, install);
 });

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, HostId, McpCaller, McpOpen, RequestId, TermId,
+    ClientMessage, DaemonMessage, HostId, McpCaller, McpOpen, RequestId, TermId, WatchTerminals,
 };
 
 use super::{
@@ -358,6 +358,32 @@ impl PanelServer {
                 other => panic!("{} never became a caller: {other:?}", cwd.display()),
             }
         }
+    }
+
+    /// Waits for a terminal's placement using only the terminal watch, without opening MCP.
+    pub fn wait_terminal_in_space(&self, terminal: &TermId, space: &SpaceId) {
+        let (mut client, _) = WireClient::open(&self.socket);
+        client.send(&ClientMessage::WatchTerminals(WatchTerminals {
+            request: RequestId(1),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(message) =
+            client.recv_within(deadline.saturating_duration_since(Instant::now()))
+        {
+            if let DaemonMessage::Terminals(list) = message {
+                if list
+                    .spaces
+                    .iter()
+                    .any(|listed| listed.id == space.0 && listed.terminals.contains(terminal))
+                {
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        panic!("{} was never listed in {}", terminal.0, space.0);
     }
 }
 

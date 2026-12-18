@@ -11,13 +11,13 @@ use combine_protocol::{
 };
 use combined::core::PanelApiError;
 use daemon_support::{wait_until, WireClient};
-use panel_support::{markdown, PanelRig, WAIT};
+use panel_support::{markdown, PanelRig, ANSWER_WAIT};
 
 fn loaded_rig() -> PanelRig {
     let rig = PanelRig::new();
     rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
     rig

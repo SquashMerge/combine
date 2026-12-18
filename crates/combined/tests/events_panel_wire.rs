@@ -9,7 +9,7 @@ mod panel_support;
 mod picker_support;
 
 use combine_protocol::{ClientMessage, DaemonMessage, ErrorCode, GetPanelResult, Renderer};
-use panel_support::WAIT;
+use panel_support::ANSWER_WAIT;
 use picker_support::Picker;
 use serde_json::json;
 
@@ -30,7 +30,7 @@ fn an_events_panel_placed_from_the_picker_is_a_log_records_panel() {
     let mut created = None;
     let mut announced = None;
     picker
-        .next_within(WAIT, |message| {
+        .next_within(ANSWER_WAIT, |message| {
             match message {
                 DaemonMessage::PanelCreated(reply) if reply.request == request => {
                     created = Some(reply.panel.clone());
@@ -70,7 +70,7 @@ fn an_events_panel_placed_from_the_picker_is_a_log_records_panel() {
             result_id,
         }));
     let result = picker
-        .next_within(WAIT, |message| match message {
+        .next_within(ANSWER_WAIT, |message| match message {
             DaemonMessage::PanelResult(result) if result.request == request => Some(result.clone()),
             _ => None,
         })

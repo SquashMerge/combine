@@ -22,7 +22,9 @@ use combine_protocol::{
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::model::SpaceId;
-use combined::testing::{HeldLoaderEngine, PanelServer, PanelServerConfig, ShortTempDir};
+use combined::testing::{
+    HeldLoaderEngine, PanelServer, PanelServerConfig, ShortTempDir, ANSWER_WAIT,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -35,7 +37,6 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
 const LOADER: &str = "export default function load(ctx) { return []; }";
 const SETTINGS: &str = r#"{"version":1,"settings":{"jira.project":"PROJ"}}"#;
 const PANEL: &str = r#"{"version":1,"plugin":"jira@1/proj"}"#;
-const WAIT: Duration = Duration::from_secs(10);
 
 /// A confirmation that answers `answer`.
 struct Scripted {
@@ -172,7 +173,7 @@ impl World {
 
     /// `panel_status` of `id` in `space` once the panel has a manifest.
     fn status(&self, space: &Path, id: &str) -> Value {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             if let Ok(mut channel) = Channel::open(self.socket(), space.to_str().unwrap()) {
                 if let Ok(reply) = channel.call("panel_status", json!({ "panel": id })) {

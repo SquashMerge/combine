@@ -19,7 +19,7 @@ use combine_protocol::{
 use combined::model::{Scope, SpaceId};
 use combined::ports::PageContext;
 use combined::testing::WireClient;
-use panel_support::WAIT;
+use panel_support::ANSWER_WAIT;
 use plugin_support::{entry, World, LOADER, QUIET};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -111,7 +111,7 @@ fn pager_in(mut world: World, panels: &[&str]) -> World {
 
 /// The announcement of `id` as a fresh watch reads it, once there is one.
 fn announcement(world: &mut World, id: &str) -> ResultAnnouncement {
-    let deadline = std::time::Instant::now() + WAIT;
+    let deadline = std::time::Instant::now() + ANSWER_WAIT;
     loop {
         let (_, panels) = world.rewatch();
         let found = panels
@@ -145,7 +145,7 @@ fn announcement_until(
     id: &str,
     until: impl Fn(&ResultAnnouncement) -> bool,
 ) -> ResultAnnouncement {
-    let deadline = std::time::Instant::now() + WAIT;
+    let deadline = std::time::Instant::now() + ANSWER_WAIT;
     let mut request = 1_000;
     loop {
         request += 1;
@@ -182,7 +182,7 @@ fn page_answer(
     request: u64,
 ) -> Result<PageRequested, ErrorMessage> {
     world
-        .next(client, WAIT, |message| match message {
+        .next(client, ANSWER_WAIT, |message| match message {
             DaemonMessage::PageRequested(answer) if answer.request == RequestId(request) => {
                 Some(Ok(answer.clone()))
             }
@@ -250,7 +250,7 @@ fn pull(
         result_id,
     }));
     world
-        .next(client, WAIT, |message| match message {
+        .next(client, ANSWER_WAIT, |message| match message {
             DaemonMessage::PanelResult(result) if result.request == RequestId(request) => {
                 Some(Ok(result.clone()))
             }
@@ -280,7 +280,7 @@ fn watch(world: &World, client: &mut WireClient, request: u64) -> Panels {
         space: world.space.0.clone(),
     }));
     let DaemonMessage::Panels(panels) = world
-        .next(client, WAIT, |message| match message {
+        .next(client, ANSWER_WAIT, |message| match message {
             DaemonMessage::Panels(panels) if panels.request == Some(request) => {
                 Some(DaemonMessage::Panels(panels.clone()))
             }
@@ -294,7 +294,7 @@ fn watch(world: &World, client: &mut WireClient, request: u64) -> Panels {
         return panels;
     }
     let DaemonMessage::Panels(loaded) = world
-        .next(client, WAIT, |message| match message {
+        .next(client, ANSWER_WAIT, |message| match message {
             DaemonMessage::Panels(panels) if panels.error.is_none() => {
                 Some(DaemonMessage::Panels(panels.clone()))
             }
@@ -324,7 +324,7 @@ fn set_selection(
         expected: expected.map(|value| SelectionJson::new(value.to_string()).unwrap()),
     }));
     let DaemonMessage::SelectionSet(reply) = world
-        .next(client, WAIT, |message| match message {
+        .next(client, ANSWER_WAIT, |message| match message {
             DaemonMessage::SelectionSet(reply) if reply.request == RequestId(request) => {
                 Some(DaemonMessage::SelectionSet(reply.clone()))
             }
@@ -757,7 +757,7 @@ fn a_followed_panel_pages_the_connections_own_target() {
     a.send_bytes(&bytes);
     for request in [114, 115] {
         let answer = world
-            .next(&a, WAIT, |message| match message {
+            .next(&a, ANSWER_WAIT, |message| match message {
                 DaemonMessage::PanelResult(result) if result.request == RequestId(request) => {
                     Some(Ok(result.clone()))
                 }

@@ -7,7 +7,8 @@ mod daemon_support;
 use std::fs;
 use std::os::unix::net::UnixListener;
 use std::process::Command;
-use std::time::Duration;
+
+use combined::testing::ANSWER_WAIT;
 
 use daemon_support::{
     refuse_default_herdr_core, wait_until, DaemonPaths, DaemonProcess, ShortTempDir,
@@ -61,7 +62,7 @@ fn serve_exits_zero_on_sigterm_while_herdr_core_never_answers_hello() {
     let mut daemon = DaemonProcess::spawn(&scratch, &paths, "herdr-core");
     let mut accepted = None;
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        wait_until(ANSWER_WAIT, || {
             accepted = listener.accept().ok();
             accepted.is_some()
         }),

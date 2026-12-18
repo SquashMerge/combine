@@ -1,26 +1,47 @@
 {
   "version": 1,
   "name": "jira",
-  "release": "1.0.0",
-  "description": "Open work items of a Jira project, through the Atlassian CLI (acli), optionally filtered by assignee",
+  "release": "2.1.0",
+  "description": "Jira work items through the Atlassian CLI (acli): a project's open work items, and the Jira issue behind the selected issue or pull request",
   "capabilities": {
-    "cli": ["jira-issues"]
+    "cli": ["jira-auth-status", "jira-issue-detail", "jira-issues", "jira-pr-view"]
   },
   "panels": {
-    "open-issues": {
-      "title": "Open issues",
-      "produces": "combine/row@1",
-      "loader": "open-issues.js",
+    "issue-detail": {
+      "title": "Issue detail",
+      "kind": "combine@1/issue-detail",
+      "reads": ["combine@1/issue-list", "combine@1/pr-list"],
+      "loader": "issue-detail.js",
       "refresh": { "interval_secs": 60 },
-      "columns": [
-        { "id": "key", "label": "Key", "type": "text" },
-        { "id": "type", "label": "Type", "type": "text" },
-        { "id": "summary", "label": "Summary", "type": "text" },
-        { "id": "status", "label": "Status", "type": "state" },
-        { "id": "priority", "label": "Priority", "type": "text" },
-        { "id": "assignee", "label": "Assignee", "type": "user" },
-        { "id": "link", "label": "Link", "type": "url" }
-      ],
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["site"],
+        "properties": {
+          "project": {
+            "type": "string",
+            "title": "Project",
+            "description": "Optional: the key of the Jira project whose keys count in a pull request's title, branch and body, such as PROJ.",
+            "maxLength": 10,
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}$",
+            "x-combine-setting": "jira.project"
+          },
+          "site": {
+            "type": "string",
+            "title": "Jira site",
+            "description": "The host name of the Jira site whose issues the panel shows, such as your-company.atlassian.net.",
+            "maxLength": 253,
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$",
+            "x-combine-setting": "jira.site"
+          }
+        }
+      }
+    },
+    "issue-list": {
+      "title": "Open issues",
+      "kind": "combine@1/issue-list",
+      "loader": "issue-list.js",
+      "refresh": { "interval_secs": 60 },
       "params": {
         "type": "object",
         "additionalProperties": false,
@@ -49,7 +70,10 @@
             "maxLength": 254,
             "pattern": "^(|@me|none|[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\\.[A-Za-z0-9-]{1,63}){1,8}|[0-9a-f]{24}|[0-9]{1,10}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
             "x-combine-setting": "jira.assignee"
-          }
+          },
+          "page_size": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "jira_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "jira.page_size" },
+          "shared_page_size": { "type": "integer", "minimum": 1, "maximum": 200, "x-combine-setting": "paging.page_size" }
         }
       }
     }

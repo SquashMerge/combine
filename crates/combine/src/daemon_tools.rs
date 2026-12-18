@@ -245,7 +245,46 @@ fn reply_to(text: &str, id: u64) -> Option<Result<ToolReply, ToolsError>> {
 
 #[cfg(test)]
 mod tests {
+    use combine_protocol::{write_message, EventCursor, EventEmitted};
+
     use super::*;
+
+    #[test]
+    fn e4_emit_wire_a_receipt_cannot_answer_a_tool_call() {
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        let timeout = Duration::from_secs(5);
+        for socket in [&stream, &daemon] {
+            socket.set_read_timeout(Some(timeout)).unwrap();
+            socket.set_write_timeout(Some(timeout)).unwrap();
+        }
+        let mut channel = Channel {
+            reader: BufReader::new(stream.try_clone().unwrap()),
+            stream,
+            next_id: 0,
+        };
+        let receipt = DaemonMessage::EventEmitted(EventEmitted {
+            request: RequestId(1),
+            space: "/work".into(),
+            cursor: EventCursor { epoch: 2, seq: 3 },
+        });
+        let answer = DaemonMessage::Mcp(Mcp {
+            message: JsonRpcMessage::new(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"isError": false, "content": [{"type": "text", "text": "[7]"}]}
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        });
+        write_message(&mut daemon, &receipt).unwrap();
+        write_message(&mut daemon, &answer).unwrap();
+
+        let reply = channel.call("list_panels", json!({})).unwrap();
+        assert!(!reply.is_error);
+        assert_eq!(reply.body, json!([7]));
+    }
 
     #[test]
     fn a_reply_is_matched_by_its_id() {

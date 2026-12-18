@@ -15,12 +15,12 @@ afterEach(() => {
 it('draws missing issue times blank and keeps those rows last, in load order, in both directions', async () => {
   const { inputs, cases } = JSON.parse(readFileSync(
     resolve(import.meta.dirname, '../../fixtures/starter-kinds.json'), 'utf8',
-  )) as { inputs: BindInputs; cases: { name: string; kind: string; records: unknown[]; view_only?: true }[] };
+  )) as { inputs: BindInputs; cases: { name: string; kind: string; records: unknown[]; view_only?: true; page?: unknown }[] };
   const fixture = cases.find(({ name }) => name === 'issue-list-missing-updated-at');
-  if (fixture?.kind !== 'combine/issue-list' || fixture.view_only !== true) {
-    throw new Error('Expected the View-only issue-list fixture');
+  if (fixture?.kind !== 'combine/issue-list' || fixture.view_only === true) {
+    throw new Error('Expected the admitted issue-list fixture');
   }
-  expect(fixture).not.toHaveProperty('page');
+  expect(fixture.page).toEqual({ next_cursor: null, truncated: false });
   const { view } = JSON.parse(readFileSync(
     resolve(import.meta.dirname, '../../../../../crates/combined/src/core/kinds/issue-list.json'), 'utf8',
   )) as { view: unknown };
@@ -63,4 +63,55 @@ it('draws missing issue times blank and keeps those rows last, in load order, in
   expect(displayed()).toEqual([
     ['20', '2026-01-02 03:05'], ['17', '2026-01-02 03:04'], ['18', ''], ['19', ''],
   ]);
+});
+
+it('draws Jira-backed issues with the same compiled View as GitHub issues', async () => {
+  const { inputs, cases } = JSON.parse(readFileSync(
+    resolve(import.meta.dirname, '../../fixtures/starter-kinds.json'), 'utf8',
+  )) as { inputs: BindInputs; cases: { name: string; kind: string; records: unknown[] }[] };
+  const { view } = JSON.parse(readFileSync(
+    resolve(import.meta.dirname, '../../../../../crates/combined/src/core/kinds/issue-list.json'), 'utf8',
+  )) as { view: unknown };
+  const bind = (name: string) => {
+    const fixture = cases.find((c) => c.name === name);
+    if (fixture === undefined) throw new Error(`No fixture ${name}`);
+    const bound = bindView(view, fixture.records, inputs);
+    if (!bound.ok || bound.tree?.node !== 'table') throw new Error('Expected a bound issue table');
+    return { records: fixture.records, tree: bound.tree };
+  };
+  const jira = bind('issue-list-jira');
+  const github = bind('issue-list-admitted');
+  expect(jira.tree.columns).toEqual(github.tree.columns);
+  expect(jira.tree.paging).toEqual(github.tree.paging);
+  jira.tree.rows.forEach((row, i) => {
+    expect(row.on).toEqual({ click: [{ type: 'select', value: `/${i}/ref` }] });
+  });
+
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(640);
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(240);
+  vi.stubGlobal('ResizeObserver', class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  render(<ViewTable node={jira.tree} records={jira.records} factory={await loadRecordsTable()} />);
+
+  const grid = within(screen.getByRole('grid'));
+  const updated = grid.getByRole('columnheader', { name: /^Updated\b/ });
+  const headers = grid.getAllByRole('columnheader');
+  const idColumn = headers.indexOf(grid.getByRole('columnheader', { name: /^ID\b/ }));
+  const updatedColumn = headers.indexOf(updated);
+  const displayed = () => grid.getAllByRole('row').slice(1).map((row) => {
+    const cells = within(row).getAllByRole('gridcell');
+    return [cells[idColumn]?.textContent, cells[updatedColumn]?.textContent];
+  });
+  const loadOrder = [['PROJ-101', ''], ['PROJ-102', ''], ['PROJ-103', '']];
+
+  expect(displayed()).toEqual(loadOrder);
+  fireEvent.click(updated);
+  expect(updated.getAttribute('aria-sort')).toBe('ascending');
+  expect(displayed()).toEqual(loadOrder);
+  fireEvent.click(updated);
+  expect(updated.getAttribute('aria-sort')).toBe('descending');
+  expect(displayed()).toEqual(loadOrder);
 });

@@ -1,38 +1,80 @@
 #![cfg(feature = "test-support")]
 //! The shipped GitHub plugin through the real store, loader engine and result checks.
-//! The CLI answers are scripted: nothing here runs `gh`.
+//! CLI answers are scripted or supplied by local stand-ins: nothing here runs `gh`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use combined::adapters::fs::host_trust::FsHostTrust;
+use combine_protocol::HostId;
+use combined::adapters::fs::{host_trust::FsHostTrust, project_dirs::FsProjectDirs};
 use combined::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
+use combined::adapters::sources::CliRunner;
 use combined::core::{
     check_plugin, check_plugin_kinds, check_result, check_value, creation_approval,
     finish_scheduled_run, format_rfc3339_ms, kind_descriptor, panel_descriptor, resolve,
-    resolve_panel_kinds, resolve_params, ExecutionManifest, KindIndex, LockInput, PagingMode,
-    PanelKinds, ParamLevel, ParamResolution, Problem, ProblemCode, RecordTypeRegistry, Resolved,
-    ResultOutcome, RunDescriptor, RunFailure, RunReport, SettingsInput, TrustView, ValidResult,
+    resolve_panel_kinds, resolve_params, ConnectionId, EventBus, ExecutionManifest, IdSource,
+    KindIndex, LockInput, ManifestRead, NonNullSelectionValue, PagingMode, PanelFolder, PanelKinds,
+    PanelRead, PanelStore, ParamLevel, ParamResolution, Problem, ProblemCode, RecordTypeRegistry,
+    Resolved, ResultOutcome, ResultShape, RunDescriptor, RunFailure, RunOrder, RunReport,
+    ScheduledPreparation, Scheduler, SchedulerEffect, SchedulerSettings, SelectionOperation,
+    SelectionStore, SettingsInput, SourceBroker, SourceParts, TrustView, ValidResult, PANEL_FILE,
     RECORD_MAX_BYTES, RESULT_MAX_BYTES,
 };
 use combined::model::{
     check_loader_files, parse_host_settings, parse_plugin_lock, parse_plugin_manifest,
-    parse_space_settings, plugin_hash, ArgWord, EntryState, Origin, OutputFormat, ParamKind,
-    PluginInstall, PluginManifest, PluginRef, RefreshPolicy, Release, Scope, Slot, SpaceId,
-    TrustFile, ValueApproval,
+    parse_space_settings, plugin_hash, ArgWord, ContentHash, EntryState, Millis, Origin,
+    OutputFormat, ParamKind, PluginInstall, PluginManifest, PluginRef, RefreshPolicy, Scope,
+    SelectionContext, Slot, SourceMode, SpaceFile, SpaceId, TrustFile, ValueApproval,
 };
 use combined::ports::{
-    CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, HostTrust, HostTrustSnapshot,
-    LoaderEngine, LoaderEvents, LoaderOutput, LoaderRequest, LoaderRun, PageContext, RunErrorCode,
-    SourceCatalog, TraceOutcome, WallClock,
+    CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, DirListing, EntryKind, HostTrust,
+    HostTrustSnapshot, ListedEntry, LoaderEngine, LoaderEvents, LoaderOutput, LoaderPreflight,
+    LoaderRequest, LoaderRun, LoaderView, LoaderViewVerdict, PageContext, RunErrorCode, RunFence,
+    ScheduledLoaderRequest, ScheduledViewOutcome, SourceCatalog, TraceOutcome, WallClock,
 };
-use combined::testing::ShortTempDir;
+use combined::testing::{
+    write_executable, FakeSourceRunner, FixedSettings, NoMcpRunner, ShortTempDir,
+};
+use combined::wiring::clock::MonotonicClock;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const NOW: u64 = 1_800_000_000_000;
 const SPACE: &str = "/work/space";
+const DETAIL_PANEL: &str = "issue-detail";
+const DETAIL_SOURCE: &str = "github-issue-detail";
+const DETAIL_TYPE: &str = "combine/issue_detail@1";
+const DETAIL_FIELDS: &str = "number,title,state,assignees,labels,updatedAt,url,body,comments";
+const PR_DETAIL_FIELDS: &str = "number,title,state,isDraft,author,url,headRefName,baseRefName,updatedAt,assignees,reviewDecision,statusCheckRollup,additions,deletions,body,comments";
+const CHECK_FIELDS: &str = "name,state,link,startedAt,completedAt,bucket";
+const PR_DETAIL: PrFill = PrFill {
+    panel: "pr-detail",
+    title: "Pull request detail",
+    source: "github-pr-detail",
+    record: "combine/pull_request_detail@1",
+    command: ["view", "--json", PR_DETAIL_FIELDS],
+    output: OutputFormat::Json,
+};
+const CHECKS: PrFill = PrFill {
+    panel: "checks",
+    title: "Checks",
+    source: "github-pr-checks",
+    record: "combine/check@1",
+    command: ["checks", "--json", CHECK_FIELDS],
+    output: OutputFormat::Json,
+};
+const DIFF: PrFill = PrFill {
+    panel: "diff",
+    title: "Diff",
+    source: "github-pr-diff",
+    record: "combine/diff@1",
+    command: ["diff", "--color", "never"],
+    output: OutputFormat::Text,
+};
+const PR_FILLS: [PrFill; 3] = [PR_DETAIL, CHECKS, DIFF];
+const G1_README: &str = include_str!("fixtures/github-g1/README.md");
 const ISSUES: List = List {
     panel: "issues",
     label: "github-issues",
@@ -69,6 +111,16 @@ struct List {
     item: fn(u64) -> Value,
 }
 
+#[derive(Clone, Copy)]
+struct PrFill {
+    panel: &'static str,
+    title: &'static str,
+    source: &'static str,
+    record: &'static str,
+    command: [&'static str; 3],
+    output: OutputFormat,
+}
+
 fn plugin_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/github")
 }
@@ -78,11 +130,14 @@ fn file_text(name: &str) -> String {
 }
 
 fn readme_settings() -> String {
-    let readme = file_text("README.md");
+    allowlist(&file_text("README.md")).to_owned()
+}
+
+fn allowlist(readme: &str) -> &str {
     let (_, block) = readme.split_once("```json\n").unwrap();
     let (settings, rest) = block.split_once("```").unwrap();
     assert!(!rest.contains("```json\n"), "one pasteable allowlist");
-    settings.to_owned()
+    settings
 }
 
 const CLI_BASES: [(&str, &str, &[&str]); 3] = [
@@ -106,7 +161,8 @@ const FILTERS: [(&str, &[&str]); 3] = [
 ];
 
 #[test]
-fn the_readme_defines_exactly_the_fourteen_allowlist_entries() {
+fn github_allowlist_preserves_g1_and_resolves_the_detail_entry() {
+    let old = parse_host_settings(allowlist(G1_README)).unwrap();
     let settings = parse_host_settings(&readme_settings()).unwrap();
     let mut found = BTreeSet::new();
     for (panel, base, words) in CLI_BASES {
@@ -117,6 +173,7 @@ fn the_readme_defines_exactly_the_fourteen_allowlist_entries() {
                 let repo_suffix = if with_repo { "-repo" } else { "" };
                 let label = format!("{base}{filter}{repo_suffix}");
                 let entry = settings.entry(&label).unwrap();
+                assert_eq!(Some(entry), old.entry(&label), "{label}");
                 found.insert(label.clone());
                 let mut argv = words.to_vec();
                 argv.extend_from_slice(suffix);
@@ -206,8 +263,58 @@ fn the_readme_defines_exactly_the_fourteen_allowlist_entries() {
             }
         }
     }
-    assert_eq!(settings.entries().len(), 14);
+    assert_eq!(old.entries().len(), 14);
     assert_eq!(found.len(), 14);
+    assert_eq!(settings.entries().len(), 18);
+    found.insert(DETAIL_SOURCE.to_owned());
+    let detail = settings.entry(DETAIL_SOURCE).unwrap();
+    for fill in PR_FILLS {
+        let entry = settings.entry(fill.source).unwrap();
+        found.insert(fill.source.to_owned());
+        let [command, flag, fields] = fill.command;
+        assert_eq!(
+            entry.args,
+            [
+                ArgWord::Literal("pr".into()),
+                ArgWord::Literal(command.into()),
+                ArgWord::Slot("number".into()),
+                ArgWord::Literal(flag.into()),
+                ArgWord::Literal(fields.into()),
+                ArgWord::Literal("--repo".into()),
+                ArgWord::Slot("repo".into()),
+            ]
+        );
+        assert_eq!(entry.program, detail.program);
+        assert_eq!(entry.slots, detail.slots);
+        assert_eq!(entry.output, Some(fill.output));
+        assert_eq!(entry.timeout_ms, Some(8000));
+        assert_eq!(entry.ttl_ms, Some(0));
+        assert!(entry.env.is_empty() && entry.mode.is_none());
+        for number in [1, 2147483647] {
+            let args = json!({"number": number, "repo": "github.com/Other/Widgets"});
+            assert_eq!(
+                entry.resolve(Some(&args.to_string())).unwrap(),
+                [
+                    "pr",
+                    command,
+                    &number.to_string(),
+                    flag,
+                    fields,
+                    "--repo",
+                    "github.com/Other/Widgets"
+                ]
+            );
+        }
+        for args in [
+            json!({"number": 0, "repo": "github.com/other/widgets"}),
+            json!({"number": 2147483648_u64, "repo": "github.com/other/widgets"}),
+            json!({"number": "42", "repo": "github.com/other/widgets"}),
+            json!({"number": 42, "repo": "other/widgets"}),
+            json!({"number": 42, "repo": "github.com/other/widgets --flag"}),
+        ] {
+            assert!(entry.resolve(Some(&args.to_string())).is_err(), "{args}");
+        }
+    }
     assert_eq!(
         found,
         manifest(&plugin_files())
@@ -215,6 +322,87 @@ fn the_readme_defines_exactly_the_fourteen_allowlist_entries() {
             .into_iter()
             .collect::<BTreeSet<_>>()
     );
+    assert_detail_entry(detail);
+}
+
+fn assert_detail_entry(entry: &combined::model::CliEntry) {
+    assert_eq!(entry.program, "/opt/homebrew/bin/gh");
+    assert_eq!(
+        entry.args,
+        [
+            ArgWord::Literal("issue".into()),
+            ArgWord::Literal("view".into()),
+            ArgWord::Slot("number".into()),
+            ArgWord::Literal("--json".into()),
+            ArgWord::Literal(DETAIL_FIELDS.into()),
+            ArgWord::Literal("--repo".into()),
+            ArgWord::Slot("repo".into()),
+        ]
+    );
+    assert_eq!(entry.slots.len(), 2);
+    assert_eq!(
+        entry.slots["number"],
+        Slot::Integer {
+            min: 1,
+            max: 2147483647
+        }
+    );
+    let Slot::String(repo) = &entry.slots["repo"] else {
+        panic!("expected string repo slot");
+    };
+    assert_eq!(repo.text(), format!(r"github\.com/{REPO_PATTERN}"));
+    assert_eq!(entry.output, Some(OutputFormat::Json));
+    assert_eq!(entry.timeout_ms, Some(8000));
+    assert_eq!(entry.ttl_ms, Some(0));
+    assert!(entry.mode.is_none() && entry.env.is_empty());
+    assert_eq!(entry.mode_or_default(), SourceMode::Run);
+
+    let resolve = |slots: Value| entry.resolve(Some(&slots.to_string()));
+    for (number, repo) in [
+        (1, "github.com/Acme/Widgets"),
+        (2147483647, "github.com/owner/.github"),
+    ] {
+        assert_eq!(
+            resolve(json!({"number":number, "repo":repo})).unwrap(),
+            [
+                "issue",
+                "view",
+                &number.to_string(),
+                "--json",
+                DETAIL_FIELDS,
+                "--repo",
+                repo
+            ]
+        );
+    }
+    for number in [json!(0), json!(2147483648_i64), json!(1.5), json!("42")] {
+        assert!(resolve(json!({"number":number, "repo":"github.com/owner/repo"})).is_err());
+    }
+    for repo in [
+        "owner/repo",
+        "git.example.org/owner/repo",
+        "github.com/owner/.",
+        "github.com/owner/..",
+        "--repo",
+        "github.com/-owner/repo",
+        "github.com/owner/-repo",
+        "github.com/owner/repo/extra",
+        "github.com/owner/repo ",
+        "github.com/owner/repo\n",
+    ] {
+        assert!(
+            resolve(json!({"number":1, "repo":repo})).is_err(),
+            "{repo:?}"
+        );
+    }
+    for bad in [
+        json!({"number":1}),
+        json!({"repo":"github.com/owner/repo"}),
+        json!({"number":1,"repo":"github.com/owner/repo","extra":1}),
+    ] {
+        assert!(resolve(bad).is_err());
+    }
+    assert!(entry.resolve(None).is_err());
 }
 
 fn plugin_files() -> BTreeMap<String, Vec<u8>> {
@@ -230,6 +418,40 @@ fn plugin_files() -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+fn frozen_g1() -> BTreeMap<String, Vec<u8>> {
+    let files: BTreeMap<_, _> = [
+        ("README.md", G1_README.as_bytes().to_vec()),
+        (
+            "plugin.json",
+            include_bytes!("fixtures/github-g1/plugin.json").to_vec(),
+        ),
+        (
+            "action-runs.js",
+            fs::read(plugin_dir().join("action-runs.js")).unwrap(),
+        ),
+        (
+            "issues.js",
+            fs::read(plugin_dir().join("issues.js")).unwrap(),
+        ),
+        (
+            "pull-requests.js",
+            fs::read(plugin_dir().join("pull-requests.js")).unwrap(),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, bytes)| (name.to_owned(), bytes))
+    .collect();
+    let refs: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    assert_eq!(
+        plugin_hash(&refs),
+        include_str!("fixtures/github-g1/plugin.sha256").trim()
+    );
+    files
+}
+
 fn manifest(files: &BTreeMap<String, Vec<u8>>) -> PluginManifest {
     let refs: Vec<_> = files
         .iter()
@@ -242,8 +464,7 @@ fn manifest(files: &BTreeMap<String, Vec<u8>>) -> PluginManifest {
     manifest
 }
 
-fn install() -> HostTrustSnapshot {
-    let files = plugin_files();
+fn install(files: BTreeMap<String, Vec<u8>>) -> HostTrustSnapshot {
     let manifest = manifest(&files);
     let refs: Vec<_> = files
         .iter()
@@ -259,7 +480,7 @@ fn install() -> HostTrustSnapshot {
     let record = PluginInstall {
         scope: Scope::Host,
         name: "github".to_owned(),
-        release: Release::parse("2.0.0").unwrap(),
+        release: manifest.release,
         hash: hash.clone(),
         at_ms: 1,
     };
@@ -289,7 +510,7 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
     let installed = &fixture.store.plugins[0];
     let manifest = &installed.approved.as_ref().unwrap().manifest;
     assert_eq!(manifest.name, "github");
-    assert_eq!(manifest.release, Release::parse("2.0.0").unwrap());
+    assert_eq!(manifest.release.to_string(), "2.2.0");
     assert!(manifest.kinds.is_empty());
     assert_eq!(
         manifest
@@ -297,7 +518,15 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        PANELS
+        [
+            "action-runs",
+            "checks",
+            "diff",
+            DETAIL_PANEL,
+            "issues",
+            "pr-detail",
+            "pull-requests"
+        ]
     );
     assert_eq!(
         installed
@@ -308,8 +537,48 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["action-runs.js", "issues.js", "pull-requests.js"]
+        [
+            "action-runs.js",
+            "checks.js",
+            "diff.js",
+            "issue-detail.js",
+            "issues.js",
+            "pr-detail.js",
+            "pull-requests.js"
+        ]
     );
+    for fill in PR_FILLS {
+        let (resolved, kinds) = fixture.resolve(fill.panel).unwrap();
+        let declaration = resolved.panel_type;
+        assert_eq!(declaration.title, fill.title);
+        assert_eq!(declaration.loader, format!("{}.js", fill.panel));
+        assert_eq!(
+            declaration.kind.as_ref().unwrap().to_string(),
+            format!("combine@1/{}", fill.panel)
+        );
+        assert_eq!(declaration.refresh, RefreshPolicy::Interval { secs: 60 });
+        assert!(declaration.params.required.is_empty() && declaration.params.properties.is_empty());
+        assert!(
+            declaration.produces.is_none()
+                && declaration.reads.is_none()
+                && declaration.paging.is_none()
+        );
+        assert_eq!(
+            kinds.reads,
+            [ManifestRead::Default {
+                key: "selected_pr".to_owned()
+            }]
+        );
+        let kind = kinds.filled.unwrap();
+        assert_eq!(kind.record_type_name(), fill.record);
+        if fill.panel == DIFF.panel {
+            let paging = kind.paging().unwrap();
+            assert_eq!(paging.mode, PagingMode::Append);
+            assert_eq!(paging.key, "/path");
+        } else {
+            assert!(kind.paging().is_none());
+        }
+    }
     for panel in PANELS {
         let (resolved, kinds) = fixture.resolve(panel).unwrap();
         let declaration = resolved.panel_type;
@@ -406,8 +675,9 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
         let current = PluginRef::parse(&format!("github@2/{panel}")).unwrap();
         for (release, hash, matches) in [
             ("1.1.0", installed.install.hash.as_str(), false),
-            ("2.0.0", &"0".repeat(64), false),
-            ("2.0.0", installed.install.hash.as_str(), true),
+            ("2.1.0", installed.install.hash.as_str(), false),
+            ("2.2.0", &"0".repeat(64), false),
+            ("2.2.0", installed.install.hash.as_str(), true),
         ] {
             let pin =
                 json!({"version": 1, "plugins": {"github": {"release": release, "hash": hash}}});
@@ -508,7 +778,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let store = install();
+        let store = install(plugin_files());
         let sources = Arc::new(Scripted::default());
         let engine = QuickJsLoaderEngine::start_with_sources(
             LoaderLimits::default(),
@@ -544,7 +814,7 @@ impl Fixture {
         let (resolved, kinds) = self.resolve(panel)?;
         let params = resolved_params(&resolved, params, settings)?.json;
         Ok(self
-            .execute(&resolved, &kinds, params, cursor, answer)
+            .execute(&resolved, &kinds, params, cursor, None, answer)
             .await)
     }
 
@@ -557,7 +827,7 @@ impl Fixture {
         answer: CliAnswer,
     ) -> Executed {
         let (resolved, kinds) = self.resolve(panel).unwrap();
-        self.execute(&resolved, &kinds, params.to_string(), cursor, answer)
+        self.execute(&resolved, &kinds, params.to_string(), cursor, None, answer)
             .await
     }
 
@@ -567,6 +837,7 @@ impl Fixture {
         kinds: &PanelKinds,
         params: String,
         cursor: Option<&str>,
+        selection: Option<SelectionContext>,
         answer: CliAnswer,
     ) -> Executed {
         let plugin = &resolved.plugin;
@@ -592,7 +863,7 @@ impl Fixture {
                     page,
                     source: plugin.loaders[&panel.loader].to_string(),
                     params,
-                    selection: None,
+                    selection,
                     allowed_cli: Some(plugin.manifest.capabilities.clone()),
                     mcp_access: combined::ports::McpAccess::Denied,
                     events: LoaderEvents::default(),
@@ -625,6 +896,1310 @@ impl Fixture {
         .await
         .unwrap()
     }
+
+    async fn detail(&self, selection: Option<SelectionContext>, answer: CliAnswer) -> Executed {
+        let (resolved, kinds) = self.resolve(DETAIL_PANEL).unwrap();
+        let settings = space_settings(json!({"github.repo": "acme/space-repo"}));
+        let params = resolved_params(&resolved, json!({}), Some(&settings)).unwrap();
+        assert_eq!(params.json, "{}");
+        self.execute(&resolved, &kinds, params.json, None, selection, answer)
+            .await
+    }
+
+    async fn selected_detail(&self, answer: CliAnswer) -> Executed {
+        let result = self
+            .detail(
+                Some(selection(selected_issue(), Some("selected_issue"))),
+                answer,
+            )
+            .await;
+        assert_call(
+            &result,
+            DETAIL_SOURCE,
+            Some(json!({"number":42, "repo":"github.com/other/widgets"})),
+        );
+        result
+    }
+
+    /// Get a dispatch seal from the real resolved fill. The list supplies the selection
+    /// contract but does not need to run; restore supplies the selected Ref.
+    fn pr_order(&self, space: &SpaceId, fill: PrFill) -> RunOrder {
+        let (resolved, kinds) = self.resolve(fill.panel).unwrap();
+        let settings = space_settings(json!({"github.repo": "acme/space-repo"}));
+        let params = resolved_params(&resolved, json!({}), Some(&settings)).unwrap();
+        let manifest = ExecutionManifest::from_resolution(&space.0, &resolved, &params, &kinds);
+        let approval = creation_approval(
+            &manifest,
+            fill.panel,
+            &resolved.plugin.hash,
+            Origin::User,
+            NOW,
+            &TrustView {
+                file: &self.store.file,
+                overlay: &BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        let mut trust = self.store.clone();
+        trust.file = Arc::new(trust.file.with_approval(approval));
+
+        let now = Millis(0);
+        let mut scheduler =
+            Scheduler::new_selection_aware(SchedulerSettings::production(), Default::default());
+        let mut panels = PanelStore::new(Default::default());
+        let mut selections = SelectionStore::new().unwrap();
+        let mut bus = EventBus::new(HostId("github-test".into()), Default::default());
+        let mut ids = TestIds(0);
+        let connection = ConnectionId(1);
+        let names = [PRS.panel, fill.panel];
+        scheduler.trust_changed(trust, now, NOW);
+        scheduler.add_space(space);
+        scheduler.connect_selection(connection);
+        panels.start(now);
+        panels.add_space(space, now);
+        panels.apply_listing(
+            space,
+            Ok(Some(DirListing {
+                entries: names
+                    .iter()
+                    .map(|&name| ListedEntry {
+                        name: name.into(),
+                        kind: EntryKind::Directory,
+                    })
+                    .collect(),
+                truncated: false,
+            })),
+            now,
+        );
+        for name in names {
+            let text = json!({"version": 1, "plugin": format!("github@2/{name}")}).to_string();
+            panels.apply_read(
+                &PanelFolder::Workspace {
+                    space: space.clone(),
+                    panel: name.into(),
+                },
+                PANEL_FILE,
+                PanelRead::Found {
+                    hash: ContentHash(Sha256::digest(text.as_bytes()).into()),
+                    bytes: text.into_bytes(),
+                },
+                now,
+                &mut ids,
+            );
+        }
+        scheduler.set_panels(space, panels.plugin_panels(space), now, NOW);
+        for file in [SpaceFile::Settings, SpaceFile::Lock] {
+            scheduler.apply_space_file(space, file, Ok(None), now, NOW);
+        }
+        let mut turn = selections
+            .scheduling_turn(space, &panels, &mut scheduler)
+            .unwrap();
+        assert!(turn
+            .apply(
+                connection,
+                "selected_pr",
+                SelectionOperation::Restore(
+                    NonNullSelectionValue::from_json(pr_ref("acme/space-repo")).unwrap(),
+                )
+            )
+            .is_some());
+        let batch = turn.seal();
+        scheduler
+            .apply_selection_turn(
+                batch,
+                now,
+                Scheduler::publication_context(&mut bus, NOW, &mut || Some(1)),
+            )
+            .unwrap();
+        scheduler
+            .drain_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                SchedulerEffect::Run(order) if order.panel == fill.panel => Some(order),
+                _ => None,
+            })
+            .expect("dispatch the approved PR fill after restore")
+    }
+
+    async fn scheduled_pr(
+        &self,
+        order: &RunOrder,
+        selection: Option<SelectionContext>,
+        cursor: Option<&str>,
+        answer: Option<CliAnswer>,
+    ) -> (Executed, Option<LoaderViewVerdict>) {
+        let registry = RecordTypeRegistry::shipped().unwrap();
+        let kind = order.kind.as_deref().unwrap();
+        let validation = order.s2.validation.clone();
+        let (view, key) =
+            LoaderView::new(kind.view().unwrap().to_string().into(), NOW, move |run| {
+                match validation.prepare(registry, run) {
+                    ScheduledPreparation::Refused(_) => LoaderPreflight::Refused,
+                    ScheduledPreparation::Admitted(prepared) => match prepared.shape() {
+                        ResultShape::BareArray => LoaderPreflight::BareArray,
+                        ResultShape::EnvelopeRecords => LoaderPreflight::EnvelopeRecords,
+                    },
+                }
+            });
+        let mut page = order.page.clone();
+        if let Some(cursor) = cursor {
+            page.as_mut().unwrap().cursor = Some(cursor.into());
+        }
+        *self.sources.answer.lock().unwrap() = answer;
+        let (run, outcome) = self
+            .engine
+            .run_scheduled(
+                order.space.clone(),
+                ScheduledLoaderRequest {
+                    loader: LoaderRequest {
+                        source: order.loader.to_string(),
+                        params: order.params.clone(),
+                        page,
+                        selection,
+                        allowed_cli: Some(order.allowed_cli.clone()),
+                        mcp_access: order.mcp_access.clone(),
+                        events: LoaderEvents::default(),
+                        may_stream: false,
+                        record_schema: order.record_schema(),
+                    },
+                    view: Some(view),
+                    emission: None,
+                },
+                RunFence::new(),
+            )
+            .await
+            .unwrap()
+            .into_parts();
+        let verdict = match outcome {
+            ScheduledViewOutcome::Checked(receipt) => Some(receipt.verdict_for(&key).unwrap()),
+            ScheduledViewOutcome::Unchecked => None,
+            other => panic!("scheduled View did not complete: {other:?}"),
+        };
+        let report = finish_scheduled_run(registry, &order.descriptor, Some(kind), &run);
+        let calls = std::mem::take(&mut *self.sources.calls.lock().unwrap())
+            .into_iter()
+            .map(|call| {
+                (
+                    call.label,
+                    call.args.map(|args| serde_json::from_str(&args).unwrap()),
+                )
+            })
+            .collect();
+        (Executed { run, report, calls }, verdict)
+    }
+}
+
+struct TestIds(u64);
+
+impl IdSource for TestIds {
+    fn take_id(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+}
+
+fn pr_ref(scope: &str) -> Value {
+    json!({"backend": "github", "site": "github.com", "scope": scope, "id": "42"})
+}
+
+fn pr_selection(value: Value, last: Option<&str>) -> SelectionContext {
+    SelectionContext {
+        state: BTreeMap::from([("selected_pr".into(), value)]),
+        last: last.map(str::to_owned),
+    }
+}
+
+fn pr_export(scope: &str) -> Value {
+    let mut data = pull(42);
+    data["url"] = json!(format!("https://GitHub.com/{scope}/pull/42"));
+    data["additions"] = json!(81);
+    data["deletions"] = json!(4);
+    data["body"] = json!("This is the PR body.");
+    data["comments"] = json!([]);
+    data
+}
+
+fn check_export(state: &str, bucket: &str) -> Value {
+    json!({"name":"build", "state":state, "bucket":bucket, "link":"",
+        "startedAt":"0001-01-01T00:00:00Z", "completedAt":"0001-01-01T00:00:00Z"})
+}
+
+fn diff_answer(text: &str) -> CliAnswer {
+    CliAnswer::value(
+        DIFF.source,
+        CliValue::Text(text.into()),
+        NOW - 1000,
+        TraceOutcome::Ok,
+    )
+}
+
+fn added_diff(path: &str, line: &str) -> String {
+    format!("diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..abcd123\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n")
+}
+
+const TERMINAL_PAGE: &str = r#"{"next_cursor":null,"truncated":false}"#;
+
+fn assert_pr_page(fill: PrFill, result: &Executed) {
+    let envelope = result.envelope();
+    if fill.panel == DIFF.panel {
+        assert_eq!(
+            envelope["page"],
+            serde_json::from_str::<Value>(TERMINAL_PAGE).unwrap()
+        );
+    } else {
+        assert!(envelope.get("page").is_none());
+    }
+}
+
+#[tokio::test]
+async fn github_g3_selected_pr_routes_all_fills() {
+    let fixture = Fixture::new();
+    for fill in PR_FILLS {
+        let order = fixture.pr_order(&SpaceId(SPACE.into()), fill);
+        assert_eq!(
+            order.s2.selection.as_deref(),
+            Some(&pr_selection(pr_ref("acme/space-repo"), None))
+        );
+        for (scope, last) in [
+            ("acme/space-repo", Some("selected_pr")),
+            ("Other/Widgets", None),
+        ] {
+            let mut selected = pr_ref(scope);
+            selected["backend"] = json!("GitHub");
+            selected["site"] = json!("GitHub.COM");
+            let answer = match fill.panel {
+                "pr-detail" => gh_json(fill.source, &pr_export(scope)),
+                "checks" => gh_json(fill.source, &json!([check_export("SUCCESS", "pass")])),
+                "diff" => diff_answer(&added_diff("file", "new")),
+                _ => unreachable!(),
+            };
+            let (result, verdict) = fixture
+                .scheduled_pr(
+                    &order,
+                    Some(pr_selection(selected, last)),
+                    None,
+                    Some(answer),
+                )
+                .await;
+            assert_call(
+                &result,
+                fill.source,
+                Some(json!({
+                    "number":42, "repo": format!("github.com/{}", scope.to_ascii_lowercase()),
+                })),
+            );
+            assert_eq!(result.valid().records.len(), 1);
+            assert_eq!(verdict, Some(LoaderViewVerdict::Passed), "{}", fill.panel);
+        }
+        let mut foreign_backend = pr_ref("other/widgets");
+        foreign_backend["backend"] = json!("jira");
+        let mut foreign_site = pr_ref("other/widgets");
+        foreign_site["site"] = json!("github.example");
+        let mut bad_id = pr_ref("other/widgets");
+        bad_id["id"] = json!("042");
+        let bad_scope = pr_ref("github.com/other/widgets");
+        for input in [
+            Some(foreign_backend),
+            Some(foreign_site),
+            Some(bad_id),
+            Some(bad_scope),
+            None,
+        ] {
+            let (result, verdict) = fixture
+                .scheduled_pr(
+                    &order,
+                    input.map(|value| pr_selection(value, None)),
+                    None,
+                    None,
+                )
+                .await;
+            assert!(result.calls.is_empty() && result.run.trace.entries().is_empty());
+            assert_eq!(result.envelope()["type"], fill.record);
+            assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+            assert!(result.valid().records.is_empty() && result.valid().errors.is_empty());
+            assert_pr_page(fill, &result);
+            assert_eq!(verdict, Some(LoaderViewVerdict::Passed), "{}", fill.panel);
+        }
+    }
+}
+
+impl Fixture {
+    async fn pr_reply(
+        &self,
+        order: &RunOrder,
+        cursor: Option<&str>,
+        answer: Option<CliAnswer>,
+    ) -> (Executed, Option<LoaderViewVerdict>) {
+        self.scheduled_pr(
+            order,
+            order.s2.selection.as_deref().cloned(),
+            cursor,
+            answer,
+        )
+        .await
+    }
+
+    async fn pr_process(
+        &mut self,
+        fill: PrFill,
+        stdout: &str,
+        status: i32,
+    ) -> (Executed, Option<LoaderViewVerdict>) {
+        let scratch = ShortTempDir::new();
+        let cwd = scratch.path().join("space");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(cwd.join("response"), stdout).unwrap();
+        let program = scratch.path().join("fixture-gh");
+        let stderr = if status == 0 {
+            ""
+        } else {
+            "echo g3-private-stderr >&2\n"
+        };
+        write_executable(
+            &program,
+            &format!("#!/bin/sh\n/bin/cat ./response || exit 93\n{stderr}exit {status}\n"),
+        );
+
+        let readme: Value = serde_json::from_str(&readme_settings()).unwrap();
+        let mut entry = readme["cli"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["label"] == fill.source)
+            .unwrap()
+            .clone();
+        entry["program"] = json!(program);
+        let mut settings = json!({"version": 1, "cli": [entry]});
+        let pending = parse_host_settings(&settings.to_string()).unwrap();
+        let definition = pending.entry(fill.source).unwrap();
+        assert_eq!(pending.state(definition), EntryState::Pending);
+        settings["approvals"] = json!({fill.source: definition.definition_hash});
+        let approved = parse_host_settings(&settings.to_string()).unwrap();
+        assert_eq!(
+            approved.state(approved.entry(fill.source).unwrap()),
+            EntryState::Approved
+        );
+        let broker = SourceBroker::new(SourceParts {
+            settings: Arc::new(FixedSettings::loaded(&settings.to_string())),
+            runner: Arc::new(CliRunner::new(Some(scratch.path().to_owned()))),
+            mcp_runner: Arc::new(NoMcpRunner),
+            dirs: Arc::new(FsProjectDirs),
+            clock: Arc::new(MonotonicClock::new()),
+            wall: Arc::new(FixedClock),
+        });
+        self.engine = QuickJsLoaderEngine::start_with_sources(
+            LoaderLimits::default(),
+            Arc::new(FixedClock),
+            Arc::new(broker),
+        );
+        let order = self.pr_order(&SpaceId(cwd.to_str().unwrap().into()), fill);
+        self.pr_reply(&order, None, None).await
+    }
+}
+
+fn passed(observation: &(Executed, Option<LoaderViewVerdict>)) -> &ValidResult {
+    let valid = observation.0.valid();
+    assert_eq!(observation.1, Some(LoaderViewVerdict::Passed));
+    assert_eq!(valid.outcome(), ResultOutcome::Complete);
+    assert!(valid.errors.is_empty());
+    valid
+}
+
+fn assert_pr_error(
+    observation: &(Executed, Option<LoaderViewVerdict>),
+    fill: PrFill,
+    code: &str,
+    message: &str,
+) {
+    let (result, verdict) = observation;
+    let valid = result.valid();
+    assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
+    assert_eq!(*verdict, Some(LoaderViewVerdict::PreflightRefused));
+    let envelope = result.envelope();
+    assert_eq!(envelope["type"], fill.record);
+    assert_eq!(envelope["records"], json!([]));
+    assert_eq!(
+        envelope["errors"],
+        json!([{"source":fill.source, "code":code, "message":message}])
+    );
+    assert!(envelope.get("as_of").is_none());
+    assert_pr_page(fill, result);
+}
+
+const BAD_PR: &str = "gh pr view returned unusable data.";
+const BAD_CHECKS: &str = "gh pr checks returned unusable data.";
+const BAD_DIFF: &str = "gh pr diff returned an unsupported or malformed diff.";
+
+#[tokio::test]
+async fn github_g3_source_errors_are_not_empty_draws() {
+    let fixture = Fixture::new();
+    for fill in PR_FILLS {
+        let order = fixture.pr_order(&SpaceId(SPACE.into()), fill);
+        let observation = fixture
+            .pr_reply(&order, None, Some(CliAnswer::denied()))
+            .await;
+        assert_failure(&observation.0, RunErrorCode::NotApproved);
+        assert_eq!(observation.1, None);
+
+        let status = format!("{}: the command exited with status 4", fill.source);
+        let overflow = format!(
+            "{}: the command wrote more than 2000000 bytes; its output was refused",
+            fill.source
+        );
+        let generic = match fill.panel {
+            "pr-detail" => "gh couldn't fetch pull request detail",
+            "checks" => "gh couldn't fetch pull request checks",
+            "diff" => "gh couldn't fetch pull request diff",
+            _ => unreachable!(),
+        };
+        for (source_code, broker_message, code, message) in [
+            (
+                CliErrorCode::SourceTimeout,
+                "a timeout",
+                "source_timeout",
+                "gh didn't answer in time",
+            ),
+            (
+                CliErrorCode::RateLimited,
+                "a backoff",
+                "rate_limited",
+                "gh is waiting out its backoff",
+            ),
+            (CliErrorCode::BadArgs, &status, "source_failed", generic),
+            (
+                CliErrorCode::SourceFailed,
+                &status,
+                "auth_required",
+                "gh isn't signed in to GitHub on this host: run gh auth login",
+            ),
+            (
+                CliErrorCode::SourceFailed,
+                &overflow,
+                "source_failed",
+                &overflow,
+            ),
+            (
+                CliErrorCode::SourceFailed,
+                "the command couldn't be started",
+                "source_failed",
+                "the command couldn't be started",
+            ),
+        ] {
+            let answer = CliAnswer::refused(fill.source, source_code, broker_message.to_owned());
+            let observation = fixture.pr_reply(&order, None, Some(answer)).await;
+            assert_pr_error(&observation, fill, code, message);
+            assert_call(
+                &observation.0,
+                fill.source,
+                Some(json!({"number":42, "repo":"github.com/acme/space-repo"})),
+            );
+        }
+    }
+}
+
+fn charged_bytes(value: &str) -> usize {
+    value
+        .chars()
+        .map(|c| match c {
+            '\0'..='\u{1f}' => 6,
+            '"' | '\\' => 2,
+            _ => c.len_utf8(),
+        })
+        .sum()
+}
+
+fn assert_clipped_prefix(input: &str, output: &Value, limit: usize) {
+    let output = output.as_str().unwrap();
+    let tail = input.strip_prefix(output).expect("a scalar-aligned prefix");
+    let next = tail.chars().next().expect("omitted at least one scalar");
+    let bytes = charged_bytes(output);
+    assert!(bytes <= limit && bytes + charged_bytes(next.encode_utf8(&mut [0; 4])) > limit);
+}
+
+#[tokio::test]
+async fn github_g3_pr_detail_maps_and_bounds_export() {
+    let fixture = Fixture::new();
+    let order = fixture.pr_order(&SpaceId(SPACE.into()), PR_DETAIL);
+    let run = |data: &Value| fixture.pr_reply(&order, None, Some(gh_json(PR_DETAIL.source, data)));
+    let base = pr_export("Acme/Space-Repo");
+    let mut data = base.clone();
+    data["statusCheckRollup"] = json!([
+        {"status":"COMPLETED", "conclusion":"NeUtRaL"},
+        {"state":"ERROR"},
+        {"status":"IN_PROGRESS"}
+    ]);
+    data["reviewDecision"] = json!("changes_requested");
+    data["comments"] = json!([
+        gh_comment("octocat", DETAIL_UPDATED, "first"),
+        {"author":null, "createdAt":DETAIL_UPDATED, "body":"second"},
+        gh_comment("", DETAIL_UPDATED, "third"),
+        gh_comment("app/", DETAIL_UPDATED, "fourth")
+    ]);
+    for (native, draft, mapped, actor, author) in [
+        ("oPeN", true, "Draft", json!({"login":"octocat"}), "octocat"),
+        ("ClOsEd", true, "Closed", Value::Null, "ghost"),
+        ("MERGED", false, "Merged", json!({"login":""}), "ghost"),
+        (
+            "OPEN",
+            false,
+            "Open",
+            json!({"is_bot":true, "login":"app/"}),
+            "ghost",
+        ),
+        (
+            "OPEN",
+            false,
+            "Open",
+            json!({"is_bot":true, "login":"app/dependabot"}),
+            "app/dependabot",
+        ),
+        (
+            "OPEN",
+            false,
+            "Open",
+            json!({"is_bot":false, "login":"app/"}),
+            "app/",
+        ),
+    ] {
+        data["state"] = json!(native);
+        data["isDraft"] = json!(draft);
+        data["author"] = actor;
+        let observation = run(&data).await;
+        let detail = &passed(&observation).records[0];
+        assert_eq!(
+            detail["pull_request"],
+            json!({
+                "ref":pr_ref("acme/space-repo"), "title":"Pull 42", "url":base["url"],
+                "state":mapped, "author":author, "head":"feature/topic", "base":"main",
+                "updated_at":base["updatedAt"], "assignees":["hubot","octocat"],
+                "review":{"state":"ChangesRequested"},
+                "checks":{"state":"Failing","total":3,"failed":1},
+                "additions":81, "deletions":4
+            })
+        );
+        assert_eq!(detail["body_markdown"], base["body"]);
+        assert_eq!(
+            detail["comments"],
+            json!([
+                detail_comment("octocat", DETAIL_UPDATED, "first"),
+                detail_comment("ghost", DETAIL_UPDATED, "second"),
+                detail_comment("ghost", DETAIL_UPDATED, "third"),
+                detail_comment("app/", DETAIL_UPDATED, "fourth")
+            ])
+        );
+        assert!(detail.get("comments_total").is_none());
+    }
+    for (assignees, comments) in [(Value::Null, json!([])), (json!([]), Value::Null)] {
+        data = base.clone();
+        data["assignees"] = assignees;
+        data["comments"] = comments;
+        data["statusCheckRollup"] = Value::Null;
+        let observation = run(&data).await;
+        let detail = &passed(&observation).records[0];
+        assert_eq!(detail["pull_request"]["assignees"], json!([]));
+        assert_eq!(
+            detail["pull_request"]["checks"],
+            json!({"state":"None","total":0,"failed":0})
+        );
+        assert_eq!(detail["comments"], json!([]));
+        assert!(detail.get("comments_total").is_none());
+    }
+    for (field, bad) in [
+        ("number", json!(41)),
+        ("number", json!("42")),
+        ("url", json!("https://github.com/acme/space-repo/pull/41")),
+        ("url", json!("https://github.com/other/space-repo/pull/42")),
+        ("url", json!("https://github.com/acme/space-repo/pull/42?x")),
+        (
+            "url",
+            json!("https://github.com:443/acme/space-repo/pull/42"),
+        ),
+        (
+            "url",
+            json!("https://user@github.com/acme/space-repo/pull/42"),
+        ),
+        ("state", json!("DRAFT")),
+        ("title", json!("")),
+        ("headRefName", Value::Null),
+        ("isDraft", json!(1)),
+        ("reviewDecision", Value::Null),
+        ("additions", json!(-1)),
+        ("deletions", json!(1.2)),
+        ("author", json!({})),
+        ("author", json!({"login":null})),
+        ("assignees", json!({"nodes":[]})),
+        ("assignees", json!([{"login":""}])),
+        ("comments", json!({"nodes":[]})),
+        (
+            "comments",
+            json!([{"body":"missing author", "createdAt":DETAIL_UPDATED}]),
+        ),
+        (
+            "comments",
+            json!([{"author":{}, "body":"missing login", "createdAt":DETAIL_UPDATED}]),
+        ),
+        ("statusCheckRollup", json!([{"state":null}])),
+    ] {
+        let mut malformed = base.clone();
+        malformed[field] = bad;
+        assert_pr_error(&run(&malformed).await, PR_DETAIL, "source_failed", BAD_PR);
+    }
+    for field in PR_DETAIL_FIELDS.split(',') {
+        let mut malformed = base.clone();
+        assert!(malformed.as_object_mut().unwrap().remove(field).is_some());
+        assert_pr_error(&run(&malformed).await, PR_DETAIL, "source_failed", BAD_PR);
+    }
+
+    let mut large = base.clone();
+    let display = "🔔é\\\"\t".repeat(1000);
+    large["title"] = json!(&display);
+    large["author"]["login"] = json!(&display);
+    large["headRefName"] = json!(format!("h{display}"));
+    large["baseRefName"] = json!(format!("b{display}"));
+    let body = "👋é\\\"\t".repeat(5000);
+    large["body"] = json!(&body);
+    let comments: Vec<_> = (0..20)
+        .map(|index| {
+            gh_comment(
+                "octocat",
+                DETAIL_UPDATED,
+                &format!("{index} {}", "é".repeat(8000)),
+            )
+        })
+        .collect();
+    large["comments"] = json!(comments);
+    large["comments"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, gh_comment("big", DETAIL_UPDATED, &"🔔".repeat(4100)));
+    let observation = run(&large).await;
+    let detail = &passed(&observation).records[0];
+    let embedded = &detail["pull_request"];
+    assert!(embedded.to_string().len() <= RECORD_MAX_BYTES);
+    assert_eq!(embedded["ref"], pr_ref("acme/space-repo"));
+    assert_eq!(embedded["url"], base["url"]);
+    assert_eq!(embedded["updated_at"], base["updatedAt"]);
+    assert_clipped_prefix(&display, &embedded["title"], 512);
+    assert_clipped_prefix(&display, &embedded["author"], 4096);
+    assert!(large["headRefName"]
+        .as_str()
+        .unwrap()
+        .starts_with(embedded["head"].as_str().unwrap()));
+    assert!(embedded["head"].as_str().unwrap().starts_with('h'));
+    assert!(embedded["base"].as_str().unwrap().starts_with('b'));
+    assert_clipped_prefix(&body, &detail["body_markdown"], 65536);
+    assert!(detail.to_string().len() <= 262144);
+    assert_eq!(detail["comments_total"], 21);
+    let retained = detail["comments"].as_array().unwrap();
+    assert!(!retained.is_empty() && retained.len() < 20);
+    for (record, original) in retained.iter().zip(&comments) {
+        assert_eq!(
+            *record,
+            detail_comment(
+                "octocat",
+                DETAIL_UPDATED,
+                original["body"].as_str().unwrap()
+            )
+        );
+    }
+    large["comments"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"author":null, "createdAt":false, "body":"too late"}));
+    assert_pr_error(&run(&large).await, PR_DETAIL, "source_failed", BAD_PR);
+
+    let mut many = base.clone();
+    let logins: Vec<_> = (0..65).map(|index| format!("user-{index}")).collect();
+    many["assignees"] = json!(logins
+        .iter()
+        .map(|login| json!({"login":login}))
+        .collect::<Vec<_>>());
+    many["comments"] = json!(vec![gh_comment("", DETAIL_UPDATED, "comment"); 101]);
+    let observation = run(&many).await;
+    let detail = &passed(&observation).records[0];
+    assert_eq!(detail["pull_request"]["assignees"], json!(logins[..64]));
+    assert_eq!(detail["comments"].as_array().unwrap().len(), 100);
+    assert_eq!(detail["comments_total"], 101);
+    many["assignees"][64] = json!({"login":17});
+    assert_pr_error(&run(&many).await, PR_DETAIL, "source_failed", BAD_PR);
+    let mut invalid_date = base;
+    invalid_date["comments"] = json!([gh_comment("octocat", "not a date", "body")]);
+    assert_failure(&run(&invalid_date).await.0, RunErrorCode::InvalidOutput);
+}
+
+#[tokio::test]
+async fn github_g3_checks_map_export_and_refuse_bad_results() {
+    let fixture = Fixture::new();
+    let order = fixture.pr_order(&SpaceId(SPACE.into()), CHECKS);
+    let run = |data: &Value| fixture.pr_reply(&order, None, Some(gh_json(CHECKS.source, data)));
+    let cases = [
+        ("SUCCESS", "pass", "Passed"),
+        ("FAILURE", "fail", "Failed"),
+        ("CANCELLED", "cancel", "Cancelled"),
+        ("SKIPPED", "skipping", "Skipped"),
+        ("IN_PROGRESS", "pending", "Running"),
+        ("PENDING", "pending", "Queued"),
+    ];
+    let mut exports: Vec<_> = cases
+        .iter()
+        .map(|(state, bucket, _)| check_export(state, bucket))
+        .collect();
+    for export in &mut exports[..3] {
+        export["link"] = json!("https://ci.example/build");
+        export["startedAt"] = json!(DETAIL_UPDATED);
+        export["completedAt"] = json!("2024-02-29T10:40:00Z");
+    }
+    let observation = run(&json!(exports)).await;
+    let checks = &passed(&observation).records;
+    assert_eq!(checks.len(), cases.len());
+    for (index, (record, (native, _, state))) in checks.iter().zip(cases).enumerate() {
+        assert_eq!(record["state"], state);
+        assert_eq!(record["native_state"], native);
+        assert_eq!(record["name"], "build");
+        assert_eq!(
+            record["subject"],
+            json!({"type":"pull_request", "ref":pr_ref("acme/space-repo")})
+        );
+        let mut check_ref = pr_ref("acme/space-repo");
+        check_ref["id"] = json!(format!("pr-42-check-{}", index + 1));
+        assert_eq!(record["ref"], check_ref);
+        if index < 3 {
+            assert_eq!(record["url"], "https://ci.example/build");
+            assert_eq!(record["started_at"], DETAIL_UPDATED);
+            assert_eq!(record["finished_at"], "2024-02-29T10:40:00Z");
+        } else {
+            assert_eq!(record["url"], "https://github.com/acme/space-repo/pull/42");
+            assert!(record.get("started_at").is_none() && record.get("finished_at").is_none());
+        }
+    }
+    assert!(passed(&run(&json!([])).await).records.is_empty());
+    let base = check_export("SUCCESS", "pass");
+    for data in [json!({}), json!([null]), json!([{"name":"build"}])] {
+        assert_pr_error(&run(&data).await, CHECKS, "source_failed", BAD_CHECKS);
+    }
+    for (field, bad) in [
+        ("name", json!("")),
+        ("state", json!("")),
+        ("bucket", json!("unknown")),
+        ("link", Value::Null),
+        ("startedAt", json!(0)),
+        ("completedAt", Value::Null),
+    ] {
+        let mut malformed = base.clone();
+        malformed[field] = bad;
+        assert_pr_error(
+            &run(&json!([malformed])).await,
+            CHECKS,
+            "source_failed",
+            BAD_CHECKS,
+        );
+    }
+    assert_eq!(
+        passed(&run(&json!(vec![base.clone(); 1000])).await)
+            .records
+            .len(),
+        1000
+    );
+    assert_pr_error(
+        &run(&json!(vec![base.clone(); 1001])).await,
+        CHECKS,
+        "source_failed",
+        "gh pr checks returned more than 1000 checks.",
+    );
+    for (field, value) in [("link", "not a URI"), ("startedAt", "not RFC 3339")] {
+        let mut invalid = base.clone();
+        invalid[field] = json!(value);
+        assert_failure(&run(&json!([invalid])).await.0, RunErrorCode::InvalidOutput);
+    }
+    let mut large = base;
+    large["name"] = json!("x".repeat(4096));
+    large["state"] = json!("y".repeat(4096));
+    let observation = run(&json!([large])).await;
+    assert!(assert_failure(&observation.0, RunErrorCode::InvalidOutput)
+        .summary
+        .contains("8192"));
+    large["state"] = json!("SUCCESS");
+    let observation = run(&json!(vec![large; 250])).await;
+    assert!(assert_failure(&observation.0, RunErrorCode::InvalidOutput)
+        .summary
+        .contains("983040"));
+}
+
+#[tokio::test]
+async fn github_g3_checks_nonzero_is_source_failed() {
+    let mut fixture = Fixture::new();
+    let mut failure = check_export("FAILURE", "fail");
+    failure["name"] = json!("g3-private-check-output");
+    let data = json!([failure, check_export("IN_PROGRESS", "pending")]).to_string();
+    let good = fixture.pr_process(CHECKS, &data, 0).await;
+    let rows = &passed(&good).records;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["state"], "Failed");
+    assert_eq!(rows[1]["state"], "Running");
+    let failed = fixture.pr_process(CHECKS, &data, 1).await;
+    assert_pr_error(
+        &failed,
+        CHECKS,
+        "source_failed",
+        "github-pr-checks: the command exited with status 1",
+    );
+    let envelope = failed.0.envelope().to_string();
+    assert!(!envelope.contains("g3-private") && !envelope.contains("valid JSON"));
+}
+
+fn deleted_diff(path: &str, line: &str) -> String {
+    format!("diff --git a/{path} b/{path}\ndeleted file mode 100644\nindex abcd123..0000000\n--- a/{path}\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-{line}\n")
+}
+
+fn symlink_diff(path: &str, target: &str) -> String {
+    added_diff(path, target)
+        .replacen("new file mode 100644", "new file mode 120000", 1)
+        .replacen(&format!("+++ b/{path}\n"), &format!("+++ b/{path}\t\n"), 1)
+        + "\\ No newline at end of file\n"
+}
+
+fn diff_record(path: &str, status: &str, patch: &str, binary: bool, counts: [u64; 2]) -> Value {
+    let [additions, deletions] = counts;
+    json!({"path":path, "status":status, "binary":binary, "additions":additions,
+        "deletions":deletions, "patch":patch, "truncated":false})
+}
+
+#[tokio::test]
+async fn github_g3_diff_parses_git_sections() {
+    let fixture = Fixture::new();
+    let order = fixture.pr_order(&SpaceId(SPACE.into()), DIFF);
+    let run = |text: &str| fixture.pr_reply(&order, None, Some(diff_answer(text)));
+    let mode =
+        "diff --git a/file with b/side b/file with b/side\nold mode 100644\nnew mode 100755\n";
+    let empty_add = "diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n";
+    let empty_delete =
+        "diff --git a/gone b/gone\ndeleted file mode 100644\nindex e69de29..0000000\n";
+    let rename = "diff --git a/old b/side b/new and space\nsimilarity index 100%\nrename from old b/side\nrename to new and space\n";
+    let copy = concat!(
+        "diff --git \"a/caf\\303\\251\\\\tab\\t\\\"\" \"b/caf\\303\\251-copy\"\n",
+        "similarity index 100%\ncopy from \"caf\\303\\251\\\\tab\\t\\\"\"\ncopy to \"caf\\303\\251-copy\"\n",
+    );
+    let binary = "diff --git a/bin b/bin\nindex 9c7a64d..15b41e9 100644\nBinary files a/bin and b/bin differ\n";
+    let binary_space = concat!(
+        "diff --git a/bin and /dev/null b/bin and /dev/null\n",
+        "Binary files a/bin and /dev/null and b/bin and /dev/null differ\n",
+    );
+    let binary_blocks = concat!(
+        "diff --git a/data b/data\nindex 9c7a64d..15b41e9 100644\nGIT binary patch\n",
+        "literal 3\nKcmZQz0000200961\n\ndelta 3\nKcmZQz0000200961\n\n",
+    );
+    let edited = concat!(
+        "diff --git a/é with space b/é with space\r\nindex 1111111..2222222 100644\r\n",
+        "--- a/é with space\t\r\n+++ b/é with space\t\r\n@@ -1,3 +1,3 @@ a heading\r\n",
+        " keep\r\n---data\r\n+++data\r\n keep too\r\n@@ -7 +7 @@\r\n-old\r\n",
+        "\\ No newline at end of file\r\n+new\r\n\\ No newline at end of file",
+    );
+    let adjacent = concat!(
+        "diff --git a/adjacent b/adjacent\n--- a/adjacent\n+++ b/adjacent\n",
+        "@@ -1 +1 @@\n-old\n+new\n@@ -2 +2 @@\n-before\n+after\n",
+    );
+    let anchored = concat!(
+        "diff --git a/anchored b/anchored\n--- a/anchored\n+++ b/anchored\n",
+        "@@ -0,0 +1 @@\n+intro\n@@ -1 +2 @@\n-old\n+new\n",
+        "@@ -2 +2,0 @@\n-removed\n@@ -2,0 +3 @@\n+tail\n",
+    );
+    let mut renamed = diff_record("new and space", "Renamed", rename, false, [0, 0]);
+    renamed["old_path"] = json!("old b/side");
+    let mut copied = diff_record("café-copy", "Copied", copy, false, [0, 0]);
+    copied["old_path"] = json!("café\\tab\t\"");
+    let observation = run(&[
+        mode,
+        empty_add,
+        empty_delete,
+        rename,
+        copy,
+        binary,
+        binary_space,
+        binary_blocks,
+        adjacent,
+        anchored,
+        edited,
+    ]
+    .concat())
+    .await;
+    assert_eq!(
+        passed(&observation).records,
+        [
+            diff_record("file with b/side", "Modified", mode, false, [0, 0]),
+            diff_record("empty", "Added", empty_add, false, [0, 0]),
+            diff_record("gone", "Deleted", empty_delete, false, [0, 0]),
+            renamed,
+            copied,
+            diff_record("bin", "Modified", binary, true, [0, 0]),
+            diff_record("bin and /dev/null", "Modified", binary_space, true, [0, 0]),
+            diff_record("data", "Modified", binary_blocks, true, [0, 0]),
+            diff_record("adjacent", "Modified", adjacent, false, [2, 2]),
+            diff_record("anchored", "Modified", anchored, false, [3, 2]),
+            diff_record("é with space", "Modified", edited, false, [2, 2]),
+        ]
+    );
+    assert_pr_page(DIFF, &observation.0);
+    let observation = run("").await;
+    assert!(passed(&observation).records.is_empty());
+    assert_pr_page(DIFF, &observation.0);
+
+    let sha256 = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813";
+    let sha256_add = empty_add.replace("e69de29", &sha256[..7]);
+    let sha256_delete = empty_delete
+        .replace("0000000", &"0".repeat(64))
+        .replace("e69de29", sha256);
+    let observation = run(&[sha256_add.as_str(), &sha256_delete].concat()).await;
+    assert_eq!(
+        passed(&observation).records,
+        [
+            diff_record("empty", "Added", &sha256_add, false, [0, 0]),
+            diff_record("gone", "Deleted", &sha256_delete, false, [0, 0]),
+        ]
+    );
+    let same_index = "index abcd123..abcd123\n";
+    let same_mode = [mode, same_index].concat();
+    let same_rename = [rename, same_index].concat();
+    let same_copy = [copy, same_index].concat();
+    let observation = run(&[same_mode.as_str(), &same_rename, &same_copy].concat()).await;
+    let records = &passed(&observation).records;
+    assert_eq!(records.len(), 3);
+    for (record, (status, patch)) in records.iter().zip([
+        ("Modified", &same_mode),
+        ("Renamed", &same_rename),
+        ("Copied", &same_copy),
+    ]) {
+        assert_eq!(record["status"], status);
+        assert_eq!(record["patch"], patch.as_str());
+        assert_eq!(record["additions"], 0);
+        assert_eq!(record["deletions"], 0);
+    }
+
+    // Absent an index, the change score alone still requires a body.
+    for (header, markers, status, old_path, path) in [
+        (
+            rename.replace("100%", "90%"),
+            "--- a/old b/side\t\n+++ b/new and space\t\n",
+            "Renamed",
+            Some("old b/side"),
+            "new and space",
+        ),
+        (
+            copy.replace("100%", "90%"),
+            "--- \"a/caf\\303\\251\\\\tab\\t\\\"\"\n+++ \"b/caf\\303\\251-copy\"\n",
+            "Copied",
+            Some("café\\tab\t\""),
+            "café-copy",
+        ),
+        (
+            [mode, "dissimilarity index 60%\n"].concat(),
+            "--- a/file with b/side\t\n+++ b/file with b/side\t\n",
+            "Modified",
+            None,
+            "file with b/side",
+        ),
+    ] {
+        assert_pr_error(&run(&header).await, DIFF, "source_failed", BAD_DIFF);
+        let patch = format!("{header}{markers}@@ -1 +1 @@\n-old\n+new\n");
+        let mut expected = diff_record(path, status, &patch, false, [1, 1]);
+        if let Some(old_path) = old_path {
+            expected["old_path"] = json!(old_path);
+        }
+        let observation = run(&patch).await;
+        assert_eq!(passed(&observation).records, [expected]);
+        assert_pr_page(DIFF, &observation.0);
+    }
+
+    let before = added_diff("neighbor", "first");
+    let path = "file with b/side";
+    let delete = deleted_diff(path, "regular file");
+    let add = symlink_diff(path, "target");
+    let replacement = [&delete[..], &add].concat();
+    let observation = run(&[&before[..], &replacement, empty_add].concat()).await;
+    assert_eq!(
+        passed(&observation).records,
+        [
+            diff_record("neighbor", "Added", &before, false, [1, 0]),
+            diff_record(path, "Modified", &replacement, false, [1, 1]),
+            diff_record("empty", "Added", empty_add, false, [0, 0]),
+        ]
+    );
+    let binary_delete = "diff --git a/file with b/side b/file with b/side\ndeleted file mode 100644\nindex abcd123..0000000\nBinary files a/file with b/side and /dev/null differ\n";
+    let mixed = [binary_delete, &add].concat();
+    assert_eq!(
+        passed(&run(&mixed).await).records,
+        [diff_record(path, "Modified", &mixed, true, [1, 0]),]
+    );
+    let long_delete = deleted_diff(path, &"x".repeat(100_000));
+    let long_add = symlink_diff(path, &"é".repeat(50_000));
+    for section in [&long_delete, &long_add] {
+        assert_eq!(passed(&run(section).await).records[0]["truncated"], false);
+    }
+    let combined = [long_delete, long_add].concat();
+    let observation = run(&combined).await;
+    let records = &passed(&observation).records;
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["status"], "Modified");
+    assert_eq!(record["additions"], 1);
+    assert_eq!(record["deletions"], 1);
+    assert_eq!(record["truncated"], true);
+    assert_clipped_prefix(&combined, &record["patch"], 196608);
+    assert_pr_page(DIFF, &observation.0);
+
+    for bad in [
+        "preamble\n".to_owned() + mode,
+        edited.replace("diff --git", "diff --cc"),
+        edited.replace("@@ -1,3", "@@ -1,4"),
+        adjacent.replace("@@ -2 +2 @@", "@@ -2 +1 @@"),
+        adjacent.replace("@@ -2 +2 @@", "@@ -1 +2 @@"),
+        adjacent.replace("@@ -1 +1 @@", "@@ -3 +1 @@"),
+        adjacent.replace("@@ -1 +1 @@", "@@ -1 +3 @@"),
+        anchored.replace("@@ -2,0 +3 @@", "@@ -1,0 +3 @@"),
+        anchored.replace("@@ -2 +2,0 @@", "@@ -2 +1,0 @@"),
+        edited.replace("@@ -7", "@@ -9007199254740992"),
+        edited.replace("\\ No newline at end of file", "\\ No newline"),
+        edited.replace("+++ b/é with space", "+++ b/wrong"),
+        edited
+            .replace("+++ b/é with space\t", "+++ /dev/null")
+            .replace("--- a/é with space\t", "--- /dev/null"),
+        edited.replace("@@ -7", "@@ -0"),
+        mode.replace("new mode 100755", "new file mode 100755"),
+        mode.replace("old mode 100644\n", ""),
+        mode.replace("new mode 100755", "new mode 100644"),
+        empty_add.replace("e69de29", "abcd123"),
+        empty_delete.replace("e69de29", "abcd123"),
+        empty_add.replace("e69de29", "e69"),
+        empty_delete.replace("e69de29", "e69de29f"),
+        sha256_add.replace("473a0f4", "473a0f5"),
+        empty_add.replace("index 0000000..e69de29\n", ""),
+        same_mode.replace("..abcd123", "..abcd124"),
+        same_rename.replace("..abcd123", "..abcd124"),
+        same_copy.replace("..abcd123", "..abcd124"),
+        copy.replace("\\303\\251", "\\377"),
+        copy.replace("\\303\\251", "\\000"),
+        copy.replace("\\303\\251", "\\q"),
+        copy.replace("copy to", "rename to"),
+        rename.replace("rename to new and space\n", ""),
+        binary.replace("and b/bin differ", "and b/wrong differ"),
+        binary_blocks.replace("literal 3\nKcmZQz0000200961", "literal 3\n"),
+        format!(
+            "{binary}{edited}{}",
+            mode.replace("file with b/side", "bin")
+        ),
+        format!("{delete}{}", added_diff(path, "same type")),
+        format!("{add}{delete}"),
+        format!("{delete}{before}{add}"),
+        format!("{replacement}{add}"),
+        format!("{mode}{mode}"),
+    ] {
+        assert_pr_error(&run(&bad).await, DIFF, "source_failed", BAD_DIFF);
+    }
+    let off_page = (0..1001)
+        .map(|i| added_diff(&format!("file-{i}"), "new"))
+        .collect::<String>();
+    for bad_tail in [
+        added_diff("file-0", "duplicate"),
+        "not a patch\n".to_owned(),
+    ] {
+        assert_pr_error(
+            &run(&format!("{off_page}{bad_tail}")).await,
+            DIFF,
+            "source_failed",
+            BAD_DIFF,
+        );
+    }
+}
+
+#[tokio::test]
+async fn github_g3_diff_real_runner_stdout_cap() {
+    let mut fixture = Fixture::new();
+    let order = fixture.pr_order(&SpaceId(SPACE.into()), DIFF);
+    let path = "huge";
+    let prefix = "g3-private-diff-output";
+    // Git blob IDs for the three complete one-line files (including the file's LF).
+    let large_diff = |bytes, blob| {
+        let overhead = added_diff(path, prefix).len();
+        let text = added_diff(path, &format!("{prefix}{}", "x".repeat(bytes - overhead)))
+            .replacen("abcd123", blob, 1);
+        assert_eq!(text.len(), bytes);
+        assert!(text.is_ascii() && text.ends_with('\n'));
+        text
+    };
+    let over = large_diff(2_000_001, "2a8559e");
+    let injected = fixture
+        .pr_reply(&order, None, Some(diff_answer(&over)))
+        .await;
+    let assert_large_file = |observation: &(Executed, Option<LoaderViewVerdict>),
+                             full_text: &str| {
+        let records = &passed(observation).records;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["path"], path);
+        assert_eq!(records[0]["status"], "Added");
+        assert_eq!(records[0]["additions"], 1);
+        assert_eq!(records[0]["deletions"], 0);
+        assert_eq!(records[0]["truncated"], true);
+        assert_clipped_prefix(full_text, &records[0]["patch"], 196608);
+        assert_pr_page(DIFF, &observation.0);
+    };
+    assert_large_file(&injected, &over);
+    for (bytes, blob) in [(1_999_999, "5bd1627"), (2_000_000, "aca4810")] {
+        let text = large_diff(bytes, blob);
+        let result = fixture.pr_process(DIFF, &text, 0).await;
+        assert_large_file(&result, &text);
+    }
+    let result = fixture.pr_process(DIFF, &over, 0).await;
+    assert_pr_error(
+        &result,
+        DIFF,
+        "source_failed",
+        "github-pr-diff: the command wrote more than 2000000 bytes; its output was refused",
+    );
+    assert!(!result.0.envelope().to_string().contains(prefix));
+}
+
+fn diff_cursor(text: &str, index: usize) -> String {
+    let hash = "acme/space-repo\0"
+        .encode_utf16()
+        .chain("42\0".encode_utf16())
+        .chain(text.encode_utf16())
+        .fold(0x811c9dc5_u32, |hash, unit| {
+            (hash ^ u32::from(unit)).wrapping_mul(0x01000193)
+        });
+    format!("d1.{hash:08x}.{index:07}")
+}
+
+fn assert_diff_offer(result: &Executed, expected: Option<&str>) {
+    let page = json!({"next_cursor":expected, "truncated":false});
+    assert_eq!(result.envelope()["page"], page);
+    assert_eq!(result.valid().page.as_ref(), Some(&page));
+}
+
+#[tokio::test]
+async fn github_g3_diff_encoded_budgets_and_continuation() {
+    let fixture = Fixture::new();
+    let order = fixture.pr_order(&SpaceId(SPACE.into()), DIFF);
+    let run = async |text: &str, cursor: Option<&str>| {
+        fixture
+            .pr_reply(&order, cursor, Some(diff_answer(text)))
+            .await
+    };
+    let escaped = added_diff("escaped", &"\"\\\t😀".repeat(16_000));
+    let observation = run(&escaped, None).await;
+    let record = &passed(&observation).records[0];
+    assert_clipped_prefix(&escaped, &record["patch"], 196608);
+    assert!(record.to_string().len() <= 262144);
+    assert_eq!(record["truncated"], true);
+    assert_diff_offer(&observation.0, None);
+
+    let mut patches: Vec<_> = (0..5)
+        .map(|i| {
+            let path = format!("f-{i}");
+            let patch = added_diff(&path, &"x".repeat(if i < 4 { 196_440 } else { 0 }));
+            (path, patch)
+        })
+        .collect();
+    let records: Vec<_> = patches
+        .iter()
+        .map(|(path, patch)| diff_record(path, "Added", patch, false, [1, 0]))
+        .collect();
+    let size_without_padding = json!({"type": DIFF.record, "records": records, "page": {
+        "next_cursor": "d1.00000000.0000005", "truncated":false
+    }})
+    .to_string()
+    .len();
+    let padding = RESULT_MAX_BYTES - size_without_padding;
+    let path = "replacement b/dir";
+    let replacement = [deleted_diff(path, "before"), symlink_diff(path, "after")].concat();
+    let successor = added_diff("successor", "end");
+    for extra in [0, 1] {
+        patches[4].1 = added_diff(&patches[4].0, &"x".repeat(padding + extra));
+        assert!(charged_bytes(&patches[4].1) <= 196608);
+        let source: String = patches
+            .iter()
+            .map(|(_, patch)| patch.as_str())
+            .chain([replacement.as_str(), successor.as_str()])
+            .collect();
+        let first = run(&source, None).await;
+        let count = 5 - extra;
+        let expected = diff_cursor(&source, count);
+        let records = &passed(&first).records;
+        assert_eq!(records.len(), count);
+        for (record, (path, patch)) in records.iter().zip(&patches) {
+            assert_eq!(*record, diff_record(path, "Added", patch, false, [1, 0]));
+        }
+        if extra == 0 {
+            let LoaderOutput::Returned(text) = &first.0.run.output else {
+                unreachable!()
+            };
+            assert_eq!(text.len(), RESULT_MAX_BYTES);
+        } else {
+            let mut would_fit = first.0.envelope();
+            would_fit["records"]
+                .as_array_mut()
+                .unwrap()
+                .push(diff_record(
+                    &patches[4].0,
+                    "Added",
+                    &patches[4].1,
+                    false,
+                    [1, 0],
+                ));
+            assert_eq!(would_fit.to_string().len(), RESULT_MAX_BYTES + 1);
+        }
+        assert_diff_offer(&first.0, Some(&expected));
+        let later = run(&source, Some(&expected)).await;
+        let mut remainder: Vec<_> = patches[count..]
+            .iter()
+            .map(|(path, patch)| diff_record(path, "Added", patch, false, [1, 0]))
+            .collect();
+        remainder.push(diff_record(path, "Modified", &replacement, false, [1, 1]));
+        remainder.push(diff_record("successor", "Added", &successor, false, [1, 0]));
+        assert_eq!(passed(&later).records, remainder);
+        assert_diff_offer(&later.0, None);
+        if extra == 0 {
+            let changed = source.replacen("+after\n", "+different\n", 1);
+            let message = "Diff continuation is no longer valid; refresh to load the first page.";
+            assert_pr_error(
+                &run(&changed, Some(&expected)).await,
+                DIFF,
+                "source_failed",
+                message,
+            );
+            for bad in [
+                diff_cursor(&source, 0),
+                diff_cursor(&source, 7),
+                diff_cursor(&source, 8),
+                expected.replace("d1.", "d2."),
+                expected[..expected.len() - 1].to_owned(),
+            ] {
+                assert_pr_error(
+                    &run(&source, Some(&bad)).await,
+                    DIFF,
+                    "source_failed",
+                    message,
+                );
+            }
+        }
+    }
+
+    let edge: String = (0..1000)
+        .map(|i| added_diff(&format!("file-{i}"), "new"))
+        .collect();
+    let complete = run(&edge, None).await;
+    assert_eq!(passed(&complete).records.len(), 1000);
+    assert_diff_offer(&complete.0, None);
+    let last = added_diff("last", "new");
+    let source = edge + &last;
+    let first = run(&source, None).await;
+    assert_eq!(passed(&first).records.len(), 1000);
+    let cursor = diff_cursor(&source, 1000);
+    assert_diff_offer(&first.0, Some(&cursor));
+    let later = run(&source, Some(&cursor)).await;
+    assert_eq!(
+        passed(&later).records,
+        [diff_record("last", "Added", &last, false, [1, 0])]
+    );
+    assert_diff_offer(&later.0, None);
 }
 
 fn resolved_params(
@@ -746,6 +2321,248 @@ fn picker_approval_requires_every_read_setting_even_if_it_does_not_affect_the_re
     }
 }
 
+#[tokio::test]
+async fn github_minor_upgrade_preserves_refs_but_changes_pins_and_execution_manifests() {
+    let old = install(frozen_g1());
+    let mut fixture = Fixture::new();
+    let old_install = &old.plugins[0].install;
+    let new_install = &fixture.store.plugins[0].install;
+    assert_eq!(old_install.release.to_string(), "2.0.0");
+    assert_eq!(new_install.release.to_string(), "2.2.0");
+    assert_ne!(old_install.hash, new_install.hash);
+
+    let pin = |install: &PluginInstall| {
+        parse_plugin_lock(
+            json!({"version":1,"plugins":{"github":{"release":install.release.to_string(),"hash":install.hash}}})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap()
+    };
+    let old_pin = pin(old_install);
+    let new_pin = pin(new_install);
+    let overlay = BTreeMap::new();
+    let settings = space_settings(json!({"github.repo":"acme/space-repo"}));
+    let mut old_trust = old.file.as_ref().clone();
+    let mut current = Vec::new();
+    for panel in PANELS {
+        let reference = PluginRef::parse(&format!("github@2/{panel}")).unwrap();
+        let old_resolved = resolve(
+            &reference,
+            SPACE,
+            &old.plugins,
+            &LockInput::Loaded(&old_pin),
+        )
+        .unwrap();
+        let old_kinds = resolve_panel_kinds(
+            &old_resolved,
+            SPACE,
+            &old.plugins,
+            &LockInput::Loaded(&old_pin),
+            &fixture.kinds,
+        )
+        .unwrap();
+        let (resolved, kinds) = fixture.resolve(panel).unwrap();
+        assert_eq!(old_resolved.panel_type, resolved.panel_type);
+        let params = json!({"repo":"acme/panel-repo"});
+        let old_params = resolved_params(&old_resolved, params.clone(), Some(&settings)).unwrap();
+        let new_params = resolved_params(&resolved, params, Some(&settings)).unwrap();
+        let previous =
+            ExecutionManifest::from_resolution(SPACE, &old_resolved, &old_params, &old_kinds);
+        let next = ExecutionManifest::from_resolution(SPACE, &resolved, &new_params, &kinds);
+        assert_ne!(previous.manifest_hash(), next.manifest_hash(), "{panel}");
+        let mut expected = next.clone();
+        expected.plugin_hash.clone_from(&old_install.hash);
+        expected.plugin_release = old_install.release;
+        expected.capabilities.retain(|label| {
+            label != DETAIL_SOURCE && !PR_FILLS.iter().any(|fill| label == fill.source)
+        });
+        assert_eq!(previous, expected, "{panel}");
+        assert_eq!(next.kind.is_none(), panel == "action-runs");
+
+        let approval = creation_approval(
+            &previous,
+            panel,
+            &old_install.hash,
+            Origin::User,
+            NOW,
+            &TrustView {
+                file: &old_trust,
+                overlay: &overlay,
+            },
+        )
+        .unwrap();
+        assert_eq!(approval.hash, previous.manifest_hash());
+        old_trust = old_trust.with_approval(approval);
+        current.push((previous, next));
+
+        assert_eq!(
+            resolve(
+                &reference,
+                SPACE,
+                &fixture.store.plugins,
+                &LockInput::Loaded(&old_pin)
+            )
+            .unwrap_err()
+            .1
+            .code,
+            ProblemCode::LockfileMismatch
+        );
+        let pinned = resolve(
+            &reference,
+            SPACE,
+            &fixture.store.plugins,
+            &LockInput::Loaded(&new_pin),
+        )
+        .unwrap();
+        assert_eq!(pinned.plugin.hash, new_install.hash);
+        assert_eq!(pinned.install.release, new_install.release);
+    }
+
+    let mut trust = old_trust.with_install(new_install.clone()).unwrap();
+    for (previous, next) in current {
+        let view = TrustView {
+            file: &trust,
+            overlay: &overlay,
+        };
+        assert_eq!(view.approval(&previous.manifest_hash()), Some(Origin::User));
+        assert_eq!(
+            view.approval(&next.manifest_hash()),
+            None,
+            "{}",
+            next.panel_type
+        );
+        assert!(creation_approval(
+            &next,
+            &next.panel_type,
+            &old_install.hash,
+            Origin::User,
+            NOW,
+            &view
+        )
+        .is_none());
+        let approval = creation_approval(
+            &next,
+            &next.panel_type,
+            &new_install.hash,
+            Origin::User,
+            NOW,
+            &view,
+        )
+        .unwrap();
+        assert_eq!(approval.hash, next.manifest_hash());
+        trust = trust.with_approval(approval);
+        assert_eq!(
+            (TrustView {
+                file: &trust,
+                overlay: &overlay
+            })
+            .approval(&next.manifest_hash()),
+            Some(Origin::User)
+        );
+    }
+
+    let (detail, kinds) = fixture.resolve(DETAIL_PANEL).unwrap();
+    assert_eq!(detail.panel_type.title, "Issue detail");
+    assert_eq!(detail.panel_type.loader, "issue-detail.js");
+    assert_eq!(
+        detail.panel_type.refresh,
+        RefreshPolicy::Interval { secs: 60 }
+    );
+    assert_eq!(
+        detail.panel_type.kind.as_ref().unwrap().to_string(),
+        "combine@1/issue-detail"
+    );
+    assert!(detail.panel_type.reads.is_none() && detail.panel_type.paging.is_none());
+    assert!(detail.panel_type.produces.is_none() && detail.panel_type.params.properties.is_empty());
+    assert_eq!(
+        kinds.filled.as_ref().unwrap().record_type_name(),
+        DETAIL_TYPE
+    );
+    assert_eq!(
+        kinds.reads,
+        [ManifestRead::Default {
+            key: "selected_issue".to_owned()
+        }]
+    );
+    let params = resolved_params(&detail, json!({}), Some(&settings)).unwrap();
+    assert_eq!(
+        resolved_params(&detail, json!({"repo":"acme/override"}), Some(&settings))
+            .unwrap_err()
+            .code,
+        ProblemCode::InvalidParams
+    );
+    let manifest = ExecutionManifest::from_resolution(SPACE, &detail, &params, &kinds);
+    assert!(manifest.settings.is_empty() && manifest.params.is_empty());
+
+    let mut settings: Value = serde_json::from_str(&readme_settings()).unwrap();
+    let old_cli = parse_host_settings(allowlist(G1_README)).unwrap();
+    settings["approvals"] = json!(old_cli
+        .entries()
+        .iter()
+        .map(|entry| (&entry.label, &entry.definition_hash))
+        .collect::<BTreeMap<_, _>>());
+    let pending = settings.to_string();
+    let cli = parse_host_settings(&pending).unwrap();
+    let entry = cli.entry(DETAIL_SOURCE).unwrap();
+    assert_eq!(cli.state(entry), EntryState::Pending);
+    settings["approvals"][DETAIL_SOURCE] = json!(entry.definition_hash);
+    let approved = parse_host_settings(&settings.to_string()).unwrap();
+    assert_eq!(
+        approved.state(approved.entry(DETAIL_SOURCE).unwrap()),
+        EntryState::Approved
+    );
+    let view = TrustView {
+        file: &trust,
+        overlay: &overlay,
+    };
+    assert_eq!(
+        view.approval(&manifest.manifest_hash()),
+        None,
+        "CLI approval must not grant panel approval"
+    );
+    trust = trust.with_approval(
+        creation_approval(
+            &manifest,
+            DETAIL_PANEL,
+            &new_install.hash,
+            Origin::User,
+            NOW,
+            &view,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        (TrustView {
+            file: &trust,
+            overlay: &overlay
+        })
+        .approval(&manifest.manifest_hash()),
+        Some(Origin::User)
+    );
+
+    // Run the installed loader through the real broker with the CLI source still pending.
+    let runner = Arc::new(FakeSourceRunner::new());
+    let broker = SourceBroker::new(SourceParts {
+        settings: Arc::new(FixedSettings::loaded(&pending)),
+        runner: runner.clone(),
+        mcp_runner: Arc::new(NoMcpRunner),
+        dirs: Arc::new(FsProjectDirs),
+        clock: Arc::new(MonotonicClock::new()),
+        wall: Arc::new(FixedClock),
+    });
+    fixture.engine = QuickJsLoaderEngine::start_with_sources(
+        LoaderLimits::default(),
+        Arc::new(FixedClock),
+        Arc::new(broker),
+    );
+    let refused = fixture
+        .detail(Some(selection(selected_issue(), None)), CliAnswer::denied())
+        .await;
+    assert_failure(&refused, RunErrorCode::NotApproved);
+    assert_eq!(runner.starts(), 0);
+}
+
 fn issue(number: u64) -> Value {
     json!({
         "number": number,
@@ -841,6 +2658,508 @@ fn assert_list_error(result: &Executed, list: List, label: &str, code: &str) -> 
         envelope["errors"].as_array().unwrap().as_slice()
     );
     message.to_owned()
+}
+
+const DETAIL_URL: &str = "https://GitHub.com/Other/Widgets/issues/42";
+const DETAIL_UPDATED: &str = "2024-02-29T10:30:00.123456789+02:00";
+const DETAIL_BODY: &str = "Read the [guide](https://example.org/guide).";
+
+fn selected_issue() -> Value {
+    json!({"backend":"github", "site":"github.com", "scope":"OTHER/Widgets", "id":"42"})
+}
+
+fn selection(value: Value, last: Option<&str>) -> SelectionContext {
+    SelectionContext {
+        state: BTreeMap::from([("selected_issue".to_owned(), value)]),
+        last: last.map(str::to_owned),
+    }
+}
+
+fn gh_detail() -> Value {
+    json!({
+        "number": 42, "title": "The selected issue", "state": "OPEN",
+        "assignees": [{"login":"octocat"}], "labels": [{"name":"bug"}],
+        "updatedAt": DETAIL_UPDATED, "url": DETAIL_URL,
+        "body": DETAIL_BODY, "comments": []
+    })
+}
+
+fn gh_comment(author: &str, created: &str, body: &str) -> Value {
+    json!({"author":{"login":author}, "createdAt":created, "body":body})
+}
+
+fn detail_comment(author: &str, created: &str, body: &str) -> Value {
+    json!({"author":author, "created_at":created, "body_markdown":body})
+}
+
+fn detail_record(result: &Executed) -> &Value {
+    let valid = result.valid();
+    assert_eq!(valid.outcome(), ResultOutcome::Complete);
+    assert!(valid.errors.is_empty() && valid.page.is_none());
+    let [detail] = valid.records.as_slice() else {
+        panic!(
+            "expected one issue detail, got {} records",
+            valid.records.len()
+        );
+    };
+    assert_eq!(result.envelope()["type"], DETAIL_TYPE);
+    detail
+}
+
+#[tokio::test]
+async fn github_issue_detail_for_another_repository() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    data["comments"] = json!([gh_comment("octocat", DETAIL_UPDATED, DETAIL_BODY)]);
+    for (native, state) in [("OPEN", "Open"), ("CLOSED", "Closed"), ("cLoSeD", "Closed")] {
+        data["state"] = json!(native);
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        assert_eq!(
+            detail_record(&result),
+            &json!({
+                "issue": {
+                    "ref": {"backend":"github", "site":"github.com", "scope":"other/widgets", "id":"42"},
+                    "title": "The selected issue", "state": state, "native_state": native,
+                    "url": DETAIL_URL, "assignees": ["octocat"], "labels": ["bug"], "updated_at": DETAIL_UPDATED
+                },
+                "body_markdown": DETAIL_BODY,
+                "comments": [detail_comment("octocat", DETAIL_UPDATED, DETAIL_BODY)]
+            })
+        );
+        assert!(result.envelope().get("as_of").is_none());
+        assert_eq!(result.valid().as_of, format_rfc3339_ms(NOW - 1_000));
+    }
+}
+
+#[tokio::test]
+async fn github_issue_detail_distinguishes_absent_empty_restored_and_incompatible_selection() {
+    let fixture = Fixture::new();
+    let mut snapshots = vec![None, Some(SelectionContext::default())];
+    for (key, value) in [
+        ("backend", "jira"),
+        ("site", "github.example.org"),
+        ("scope", "github.com/other/widgets"),
+        ("scope", "other/.."),
+        ("id", "042"),
+        ("id", "+42"),
+        ("id", "0"),
+        ("id", "2147483648"),
+    ] {
+        let mut invalid = selected_issue();
+        invalid[key] = json!(value);
+        snapshots.push(Some(selection(invalid, Some("selected_issue"))));
+    }
+    for snapshot in snapshots {
+        let result = fixture.detail(snapshot.clone(), CliAnswer::denied()).await;
+        assert!(result.calls.is_empty(), "{snapshot:?}: {:?}", result.calls);
+        assert_eq!(
+            result.envelope(),
+            json!({"type": DETAIL_TYPE, "records":[]}),
+            "{snapshot:?}"
+        );
+        assert_eq!(result.valid().outcome(), ResultOutcome::Complete);
+        assert!(result.valid().records.is_empty() && result.valid().errors.is_empty());
+    }
+    let restored = fixture
+        .detail(
+            Some(selection(selected_issue(), None)),
+            gh_json(DETAIL_SOURCE, &gh_detail()),
+        )
+        .await;
+    assert_call(
+        &restored,
+        DETAIL_SOURCE,
+        Some(json!({"number":42,"repo":"github.com/other/widgets"})),
+    );
+    assert_eq!(detail_record(&restored)["issue"]["ref"]["id"], "42");
+
+    let mut upper = selected_issue();
+    upper["backend"] = json!("GitHub");
+    upper["site"] = json!("GITHUB.COM");
+    let mixed = fixture
+        .detail(
+            Some(selection(upper, Some("selected_issue"))),
+            gh_json(DETAIL_SOURCE, &gh_detail()),
+        )
+        .await;
+    assert_eq!(mixed.calls, restored.calls);
+    assert_eq!(detail_record(&mixed), detail_record(&restored));
+}
+
+#[tokio::test]
+async fn github_issue_detail_maps_complete_comments_in_order() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let earlier = "2024-02-28T07:01:00Z";
+    let later = "2024-02-29T18:00:00.1234Z";
+    data["comments"] = json!([
+        gh_comment("octocat", later, DETAIL_BODY),
+        gh_comment("", earlier, "**A deleted account**"),
+        gh_comment("hubot", later, "")
+    ]);
+    data["comments"][0]["isMinimized"] = json!(false);
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let detail = detail_record(&result);
+    assert_eq!(
+        detail["comments"],
+        json!([
+            detail_comment("octocat", later, DETAIL_BODY),
+            detail_comment("Unknown author", earlier, "**A deleted account**"),
+            detail_comment("hubot", later, "")
+        ])
+    );
+    assert!(detail.get("comments_total").is_none());
+}
+
+#[tokio::test]
+async fn github_issue_detail_with_empty_optional_arrays() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    data["body"] = json!("");
+    for empty in [Value::Null, json!([])] {
+        for key in ["assignees", "labels", "comments"] {
+            data[key] = empty.clone();
+        }
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        let detail = detail_record(&result);
+        assert_eq!(detail["issue"]["assignees"], json!([]));
+        assert_eq!(detail["issue"]["labels"], json!([]));
+        assert_eq!(detail["body_markdown"], "");
+        assert_eq!(detail["comments"], json!([]));
+        assert!(detail.get("comments_total").is_none());
+    }
+    data.as_object_mut().unwrap().remove("comments");
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    assert_invalid_detail(&result);
+}
+
+fn assert_invalid_detail(result: &Executed) {
+    assert_detail_error(
+        result,
+        "source_failed",
+        "gh returned invalid issue detail data",
+    );
+}
+
+fn assert_detail_error(result: &Executed, code: &str, message: &str) {
+    let errors = json!([{"source":DETAIL_SOURCE, "code":code, "message":message}]);
+    assert_eq!(
+        result.envelope(),
+        json!({"type":DETAIL_TYPE, "records":[], "errors":errors})
+    );
+    let valid = result.valid();
+    assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
+    assert!(valid.records.is_empty());
+    assert_eq!(&valid.errors, errors.as_array().unwrap());
+}
+
+#[tokio::test]
+async fn github_issue_detail_omits_individually_oversized_comments() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let long_author = "🧪".repeat(1025);
+    let long_body = "\"".repeat(8193);
+    data["comments"] = json!([
+        gh_comment("first", DETAIL_UPDATED, DETAIL_BODY),
+        gh_comment(&long_author, DETAIL_UPDATED, "Body from oversized author"),
+        gh_comment("third", DETAIL_UPDATED, &long_body),
+        gh_comment("last", DETAIL_UPDATED, "Kept whole")
+    ]);
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let detail = detail_record(&result);
+    assert_eq!(detail["comments_total"], 4);
+    assert_eq!(
+        detail["comments"],
+        json!([
+            detail_comment("first", DETAIL_UPDATED, DETAIL_BODY),
+            detail_comment("last", DETAIL_UPDATED, "Kept whole")
+        ])
+    );
+}
+
+#[tokio::test]
+async fn github_issue_detail_omits_comments_at_the_count_cap() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let bodies = (1..=101)
+        .map(|i| format!("Comment {i}"))
+        .collect::<Vec<_>>();
+    data["comments"] = json!(bodies
+        .iter()
+        .map(|body| gh_comment("octocat", DETAIL_UPDATED, body))
+        .collect::<Vec<_>>());
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let detail = detail_record(&result);
+    assert_eq!(detail["comments_total"], 101);
+    assert_eq!(
+        detail["comments"],
+        json!(bodies[..100]
+            .iter()
+            .map(|body| detail_comment("octocat", DETAIL_UPDATED, body))
+            .collect::<Vec<_>>())
+    );
+}
+
+#[tokio::test]
+async fn github_issue_detail_omits_comments_at_the_compact_cap() {
+    const CAP: usize = 262144;
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let escaped = "🧪é\"\\\u{0001}";
+    let body = escaped.repeat(4090);
+    data["body"] = json!(body);
+    let empty = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let mut expected = detail_record(&empty).clone();
+    assert_eq!(expected["body_markdown"], body);
+
+    let mut bodies = (1..=12)
+        .map(|i| format!("Comment {i}: {}", escaped.repeat(938)))
+        .collect::<Vec<_>>();
+    expected["comments"] = json!(bodies
+        .iter()
+        .map(|body| detail_comment("octocat", DETAIL_UPDATED, body))
+        .collect::<Vec<_>>());
+
+    // Make the next intact comment fit exactly with no total, but overflow with the total.
+    let mut with_next = expected.clone();
+    with_next["comments"]
+        .as_array_mut()
+        .unwrap()
+        .push(detail_comment("octocat", DETAIL_UPDATED, ""));
+    let left = CAP - with_next.to_string().len();
+    assert!((1..=16384).contains(&left));
+    let next = "x".repeat(left);
+    with_next["comments"][12]["body_markdown"] = json!(next);
+    assert_eq!(with_next.to_string().len(), CAP);
+    bodies.extend([
+        next,
+        "Small, but after the first comment that cannot fit".to_owned(),
+    ]);
+    data["comments"] = json!(bodies
+        .iter()
+        .map(|body| gh_comment("octocat", DETAIL_UPDATED, body))
+        .collect::<Vec<_>>());
+    expected["comments_total"] = json!(bodies.len());
+    with_next["comments_total"] = expected["comments_total"].clone();
+    assert!(with_next.to_string().len() > CAP);
+
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let detail = detail_record(&result);
+    assert!(detail.to_string().len() <= CAP);
+    assert_eq!(detail, &expected);
+}
+
+#[tokio::test]
+async fn github_issue_detail_rejects_a_malformed_comment_after_the_cap() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let mut comments = vec![gh_comment("octocat", DETAIL_UPDATED, DETAIL_BODY); 100];
+    let mut malformed = gh_comment("octocat", DETAIL_UPDATED, DETAIL_BODY);
+    malformed["body"] = json!(false);
+    comments.push(malformed);
+    data["comments"] = json!(comments);
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    assert_invalid_detail(&result);
+}
+
+#[tokio::test]
+async fn github_issue_detail_clips_issue_text_and_budgets_embedded_tags() {
+    let fixture = Fixture::new();
+    let mut data = gh_detail();
+    let escaped = "🧪é\"\\\u{0001}";
+    let mixed = format!("{escaped}\n");
+    let text = mixed.repeat(3000);
+    let tag = escaped.repeat(257);
+    let wide = "w".repeat(4096);
+    let label = "l".repeat(3000);
+    data["title"] = json!(text);
+    data["body"] = json!(text);
+    data["assignees"] = json!([{"login":tag}, {"login":wide}, {"login":"would fit"}]);
+    data["labels"] = json!([{"name":label}, {"name":wide}, {"name":"would fit"}]);
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let detail = detail_record(&result);
+    let issue = &detail["issue"];
+    let title = format!("{}🧪é", mixed.repeat(23));
+    let body = format!("{}{escaped}", mixed.repeat(2978));
+    let kept_tag = escaped.repeat(256);
+    assert_eq!(issue["title"], title);
+    assert_eq!(detail["body_markdown"], body);
+    assert_eq!(issue["assignees"], json!([kept_tag]));
+    assert_eq!(issue["labels"], json!([label]));
+    for (raw, prefix, limit) in [
+        (&text, &title, 512),
+        (&text, &body, 65536),
+        (&tag, &kept_tag, 4096),
+    ] {
+        let next = raw.strip_prefix(prefix).unwrap().chars().next().unwrap();
+        assert!(encoded_content_bytes(prefix) <= limit);
+        assert!(encoded_content_bytes(&format!("{prefix}{next}")) > limit);
+    }
+    assert_eq!(
+        issue["ref"],
+        json!({"backend":"github","site":"github.com","scope":"other/widgets","id":"42"})
+    );
+    assert_eq!(issue["state"], "Open");
+    assert_eq!(issue["native_state"], "OPEN");
+    assert_eq!(issue["url"], DETAIL_URL);
+    assert_eq!(issue["updated_at"], DETAIL_UPDATED);
+    assert!(issue.to_string().len() <= RECORD_MAX_BYTES);
+    for key in ["assignees", "labels"] {
+        let mut over = issue.clone();
+        let tags = over[key].as_array_mut().unwrap();
+        tags.push(json!(wide));
+        assert!(over.to_string().len() > RECORD_MAX_BYTES);
+        over[key][1] = json!("would fit");
+        assert!(over.to_string().len() <= RECORD_MAX_BYTES);
+    }
+
+    let mut data = gh_detail();
+    let tags = (1..=65).map(|i| format!("tag-{i}")).collect::<Vec<_>>();
+    data["assignees"] = json!(tags
+        .iter()
+        .map(|tag| json!({"login":tag}))
+        .collect::<Vec<_>>());
+    data["labels"] = json!(tags
+        .iter()
+        .map(|tag| json!({"name":tag}))
+        .collect::<Vec<_>>());
+    let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+    let issue = &detail_record(&result)["issue"];
+    assert_eq!(issue["assignees"], json!(tags[..64]));
+    assert_eq!(issue["labels"], json!(tags[..64]));
+    assert!(issue.to_string().len() < RECORD_MAX_BYTES);
+}
+
+#[tokio::test]
+async fn github_issue_detail_reports_source_refusal_or_bad_payload() {
+    let fixture = Fixture::new();
+    let denied = fixture.selected_detail(CliAnswer::denied()).await;
+    assert_failure(&denied, RunErrorCode::NotApproved);
+    assert!(matches!(denied.run.output, LoaderOutput::Failed(_)));
+
+    for (error, detail, code, message) in [
+        (
+            CliErrorCode::SourceTimeout,
+            "the command timed out",
+            "source_timeout",
+            "gh didn't answer in time",
+        ),
+        (
+            CliErrorCode::RateLimited,
+            "the source is backing off",
+            "rate_limited",
+            "gh is waiting out its backoff",
+        ),
+        (
+            CliErrorCode::SourceFailed,
+            "the command exited with status 4",
+            "auth_required",
+            "gh isn't signed in to GitHub on this host: run gh auth login",
+        ),
+        (
+            CliErrorCode::SourceFailed,
+            "not found: private/issue",
+            "source_failed",
+            "gh couldn't fetch issue detail",
+        ),
+        (
+            CliErrorCode::SourceFailed,
+            "the output isn't valid JSON",
+            "source_failed",
+            "gh couldn't fetch issue detail",
+        ),
+        (
+            CliErrorCode::BadArgs,
+            "slot repo refused some payload",
+            "source_failed",
+            "gh couldn't fetch issue detail",
+        ),
+    ] {
+        let answer = CliAnswer::refused(DETAIL_SOURCE, error, detail.to_owned());
+        let result = fixture.selected_detail(answer).await;
+        assert_detail_error(&result, code, message);
+    }
+
+    for url in [
+        "https://github.com/Other/Widgets/pull/42",
+        "https://github.example.org/Other/Widgets/issues/42",
+        "https://github.com/Acme/Space-Repo/issues/42",
+        "https://github.com/Other/Widgets/issues/43",
+        "https://github.com/Other/Widgets/issues/042",
+        "https://github.com@elsewhere.test/Other/Widgets/issues/42",
+        "https://octocat@github.com/Other/Widgets/issues/42",
+        "https://github.com:443/Other/Widgets/issues/42",
+        "http://github.com/Other/Widgets/issues/42",
+        "https://github.com/Other/%57idgets/issues/42",
+        "https://github.com/Other/Widgets/issues/42?foo=1",
+        "https://github.com/Other/Widgets/issues/42#foo",
+        "https://github.com/Other/Widgets/issues/42/",
+        "https://github.com/Other/Widgets/issues/42\n",
+    ] {
+        let mut data = gh_detail();
+        data["url"] = json!(url);
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        assert_invalid_detail(&result);
+    }
+    for (key, value) in [
+        ("number", json!(43)),
+        ("number", json!("42")),
+        ("number", json!(42.5)),
+        ("title", json!(false)),
+        ("state", json!("MERGED")),
+        ("assignees", json!([{"login":""}])),
+        ("labels", json!([{"name":12}])),
+        ("updatedAt", json!("2026-02-29T12:30:00Z")),
+        ("updatedAt", json!("0001-01-01T00:00:00Z")),
+        ("updatedAt", json!("2016-12-31T23:59:60Z")),
+        ("updatedAt", json!("2024-02-29T10:30:00.1234567890Z")),
+        ("updatedAt", json!("2024-02-29T10:30:00+24:00")),
+        ("body", Value::Null),
+        ("comments", json!({"nodes":[]})),
+        (
+            "comments",
+            json!([{"author":"octocat","createdAt":DETAIL_UPDATED,"body":"invalid author"}]),
+        ),
+        (
+            "comments",
+            json!([{"author":{"login":null},"createdAt":DETAIL_UPDATED,"body":"invalid login"}]),
+        ),
+        (
+            "comments",
+            json!([gh_comment(
+                "octocat",
+                "2024-02-30T10:30:00Z",
+                "invalid date"
+            )]),
+        ),
+    ] {
+        let mut data = gh_detail();
+        data[key] = value;
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        assert_invalid_detail(&result);
+    }
+    for key in gh_detail().as_object().unwrap().keys() {
+        let mut data = gh_detail();
+        data.as_object_mut().unwrap().remove(key);
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        assert_invalid_detail(&result);
+    }
+    for data in [Value::Null, json!([gh_detail()])] {
+        let result = fixture.selected_detail(gh_json(DETAIL_SOURCE, &data)).await;
+        assert_invalid_detail(&result);
+    }
+
+    // The surrogate lies past the title's retained prefix, but must still be refused.
+    let mut data = gh_detail();
+    data["title"] = json!(format!("{}SURROGATE", "x".repeat(512)));
+    let answer = CliAnswer::value(
+        DETAIL_SOURCE,
+        CliValue::Json(data.to_string().replace("SURROGATE", r"\ud800").into()),
+        NOW - 1000,
+        TraceOutcome::Ok,
+    );
+    let result = fixture.selected_detail(answer).await;
+    assert_invalid_detail(&result);
 }
 
 #[tokio::test]
@@ -2228,15 +4547,14 @@ const HISTORICAL_ENTRIES: [(&str, Option<&str>, &str); 14] = [
 
 #[test]
 fn cli_approvals_keep_replace_or_add_by_label_on_both_upgrades() {
-    let text = readme_settings();
-    let fresh = parse_host_settings(&text).unwrap();
+    let text = allowlist(G1_README);
+    let fresh = parse_host_settings(text).unwrap();
     assert_eq!(fresh.entries().len(), 14);
     for entry in fresh.entries() {
         assert_eq!(fresh.state(entry), EntryState::Pending);
     }
 
-    let readme = file_text("README.md");
-    let (_, upgrade) = readme.split_once("## Upgrading to 2.0.0").unwrap();
+    let (_, upgrade) = G1_README.split_once("## Upgrading to 2.0.0").unwrap();
     let (matrix, history) = upgrade.split_once("### Historical: 1.0.0 → 1.1.0").unwrap();
     let actions: BTreeMap<_, _> = matrix
         .lines()
@@ -2276,7 +4594,7 @@ fn cli_approvals_keep_replace_or_add_by_label_on_both_upgrades() {
 
     for (from_1_0, approvals) in [(true, old_10), (false, old_11)] {
         // Host settings after merging by label: the 2.0.0 definitions and the old approvals.
-        let mut merged: Value = serde_json::from_str(&text).unwrap();
+        let mut merged: Value = serde_json::from_str(text).unwrap();
         merged["approvals"] = json!(approvals);
         let settings = parse_host_settings(&merged.to_string()).unwrap();
         let mut counts = [0; 3];

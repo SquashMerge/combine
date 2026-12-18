@@ -1,0 +1,6 @@
+# actionlint's settings. The `verify` job in workflows/verify.yml runs on the repository's
+# self-hosted runner, combine-local-mac, which carries this custom label as well as the standard
+# self-hosted, macOS and ARM64 ones.
+self-hosted-runner:
+  labels:
+    - combine-local

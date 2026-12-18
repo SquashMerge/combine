@@ -11,8 +11,8 @@ csp-probe = []
 
 [dependencies]
 combine-protocol = { path = "../../crates/combine-protocol" }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 tauri = { version = "=2.13.0", features = [] }
 url = "=2.5.9"
 

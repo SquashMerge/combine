@@ -24,7 +24,7 @@ use combined::model::{
 };
 use daemon_support::{wait_until, WireClient};
 use panel_support::{
-    markdown, named, next_panels, watch_panels, PanelRig, PanelServerConfig, WAIT,
+    markdown, named, next_panels, watch_panels, PanelRig, PanelServerConfig, ANSWER_WAIT,
 };
 use plugin_support::{World, LOADER};
 use serde_json::{json, Value};
@@ -52,7 +52,7 @@ fn loaded_rig() -> PanelRig {
     });
     rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
     rig.wait_panels_served();
@@ -85,7 +85,7 @@ fn write_plugin(rig: &PanelRig, id: &str) {
     rig.store
         .write_outside(&rig.space, &json_path(id), PLUGIN_JSON.as_bytes().to_vec());
     assert!(
-        wait_until(WAIT, || is_plugin(rig, id)),
+        wait_until(ANSWER_WAIT, || is_plugin(rig, id)),
         "the plugin panel {id} was never read"
     );
 }
@@ -250,7 +250,7 @@ fn close_and_reopen_run_for_a_plugin_panel() {
         panel: "plug".to_owned(),
         revision,
     }));
-    let closed = next_panels(&client, WAIT).expect("no push after the close");
+    let closed = next_panels(&client, ANSWER_WAIT).expect("no push after the close");
     assert_eq!(closed_ids(&closed), ["plug"]);
     assert!(closed.panels.is_empty());
 
@@ -263,7 +263,7 @@ fn close_and_reopen_run_for_a_plugin_panel() {
     let mut reopened = false;
     let mut placed = false;
     let mut listed_again = false;
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while !(reopened && placed && listed_again) && Instant::now() < deadline {
         match client.recv_within(Duration::from_millis(100)) {
             Some(DaemonMessage::PanelReopened(done)) => {
@@ -282,7 +282,8 @@ fn close_and_reopen_run_for_a_plugin_panel() {
     assert!(listed_again, "the panel wasn't listed again");
     assert!(placed || stored_names(&rig) == Some(vec!["plug".to_owned()]));
     assert!(
-        wait_until(WAIT, || stored_names(&rig) == Some(vec!["plug".to_owned()])),
+        wait_until(ANSWER_WAIT, || stored_names(&rig)
+            == Some(vec!["plug".to_owned()])),
         "the stored layout is {:?}",
         stored_names(&rig)
     );
@@ -417,7 +418,7 @@ fn a_plugin_panel_change_pushes_panels() {
     watch_panels(&mut client, &rig.space, 1);
 
     let made = rig.create_when_loaded(plugin_create("plug")).unwrap();
-    let created = next_panels(&client, WAIT).expect("no push for the new panel");
+    let created = next_panels(&client, ANSWER_WAIT).expect("no push for the new panel");
     assert_eq!(listed_ids(&created), ["plug"]);
 
     rig.panels
@@ -431,7 +432,7 @@ fn a_plugin_panel_change_pushes_panels() {
         )
         .unwrap();
     let renamed = loop {
-        let push = next_panels(&client, WAIT).expect("no push for the new title");
+        let push = next_panels(&client, ANSWER_WAIT).expect("no push for the new title");
         if push.panels.first().and_then(|panel| panel.title.as_deref()) == Some("Renamed") {
             break push;
         }
@@ -440,7 +441,7 @@ fn a_plugin_panel_change_pushes_panels() {
 
     rig.panels.remove(&rig.space, "plug").unwrap();
     let removed = loop {
-        let push = next_panels(&client, WAIT).expect("no push for the removal");
+        let push = next_panels(&client, ANSWER_WAIT).expect("no push for the removal");
         if push.panels.is_empty() {
             break push;
         }
@@ -485,7 +486,7 @@ fn a_static_panel_turned_plugin_changes_its_entry_once() {
     );
     rig.store
         .write_outside(&rig.space, "panels/flip/content.md", b"# one".to_vec());
-    assert!(wait_until(WAIT, || {
+    assert!(wait_until(ANSWER_WAIT, || {
         rig.panels
             .get(&rig.space, "flip")
             .is_ok_and(|(view, _)| view.state == PanelState::Validated)
@@ -503,7 +504,7 @@ fn a_static_panel_turned_plugin_changes_its_entry_once() {
     );
 
     let push = loop {
-        let push = next_panels(&client, WAIT).expect("the entry never changed");
+        let push = next_panels(&client, ANSWER_WAIT).expect("the entry never changed");
         if push
             .panels
             .first()
@@ -543,7 +544,7 @@ fn a_plugin_panel_turned_static_changes_its_entry_once() {
 
     let mut joined = None;
     while joined.is_none() {
-        let push = next_panels(&client, WAIT).expect("the entry never changed");
+        let push = next_panels(&client, ANSWER_WAIT).expect("the entry never changed");
         assert_eq!(push.request, None);
         joined = push
             .panels
@@ -578,7 +579,7 @@ fn skipped_lists_a_malformed_plugin_panel_json_only() {
         &json_path("both"),
         br#"{"version":1,"plugin":"jira@1/issue-list","renderer":"markdown"}"#.to_vec(),
     );
-    assert!(wait_until(WAIT, || {
+    assert!(wait_until(ANSWER_WAIT, || {
         rig.panels
             .list(&rig.space)
             .is_ok_and(|list| list.skipped.len() == 2)
@@ -634,13 +635,14 @@ fn a_panel_that_turns_plugin_during_its_reopen_is_reopened_and_placed() {
     let doc = rig.create(named("doc", markdown("# one"))).unwrap();
     rig.wait_state(&doc.id, PanelState::Validated);
     assert!(
-        wait_until(WAIT, || stored_names(&rig) == Some(vec!["doc".to_owned()])),
+        wait_until(ANSWER_WAIT, || stored_names(&rig)
+            == Some(vec!["doc".to_owned()])),
         "the stored layout is {:?}",
         stored_names(&rig)
     );
     rig.panels.close(&rig.space, "doc").unwrap();
     assert!(
-        wait_until(WAIT, || stored_names(&rig) == Some(Vec::new())),
+        wait_until(ANSWER_WAIT, || stored_names(&rig) == Some(Vec::new())),
         "the stored layout is {:?}",
         stored_names(&rig)
     );
@@ -677,7 +679,8 @@ fn a_panel_that_turns_plugin_during_its_reopen_is_reopened_and_placed() {
         other => panic!("the reopen was answered {other:?}"),
     }
     assert!(
-        wait_until(WAIT, || stored_names(&rig) == Some(vec!["doc".to_owned()])),
+        wait_until(ANSWER_WAIT, || stored_names(&rig)
+            == Some(vec!["doc".to_owned()])),
         "the stored layout is {:?}",
         stored_names(&rig)
     );

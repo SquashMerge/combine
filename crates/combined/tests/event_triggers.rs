@@ -143,7 +143,7 @@ fn phase_two_messages_and_their_order() {
     );
     assert_eq!(
         meaning(&[trigger("deploy/x", schema.clone())]),
-        "panels.build.refresh.on_event[0].topic names no topic: give a built-in topic, an agent/<name> topic, or a prefix of them ending in .* or /*"
+        "panels.build.refresh.on_event[0].topic names no topic: give a built-in, agent/<name> or plugin/<plugin>/<name> topic, or a prefix of them ending in .* or /*"
     );
     assert_eq!(
         meaning(&[trigger("agent/x", None)]),

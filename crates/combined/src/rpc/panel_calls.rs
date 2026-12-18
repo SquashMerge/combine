@@ -1,19 +1,23 @@
 //! The panel API's seam: calls queued to the server loop, answered from it.
 
+use std::sync::Arc;
+#[cfg(feature = "test-support")]
+use std::sync::{mpsc as thread, Mutex, PoisonError};
+
 use combine_protocol::{DroppedNotice, TermId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
     ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal,
-    EventStreamSpec, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus, SelectedStatusRefusal,
-    SelectionContext, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed,
-    TopicList,
+    EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList,
+    PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed,
+    SelectedPanelStatus, SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal,
+    StatusSelector, SubscribeRefusal, Subscribed, TopicList,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
 use crate::mcp_server::CancelKey;
-use crate::model::{EventCursor, SpaceId};
+use crate::model::{EventCursor, KindRef, SpaceId};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
 /// and sends the answer after the call's file work has run.
@@ -85,6 +89,7 @@ pub enum PanelCall {
     /// Appends an agent event to the space's bus. The outer error is the call failing, the inner
     /// one the bus refusing the event.
     Emit {
+        conn: Option<ConnectionId>,
         space: SpaceId,
         terminal: Option<TermId>,
         topic: String,
@@ -96,12 +101,26 @@ pub enum PanelCall {
         space: SpaceId,
         reply: oneshot::Sender<Result<TopicList, PanelApiError>>,
     },
+    EnrollEvents {
+        conn: ConnectionId,
+        reply: oneshot::Sender<Result<(), PanelApiError>>,
+    },
+    EventCatalogue {
+        space: SpaceId,
+        reply: oneshot::Sender<Result<PluginEventTopics, PanelApiError>>,
+    },
+    PluginEventKnown {
+        space: SpaceId,
+        name: String,
+        reply: oneshot::Sender<Result<bool, PanelApiError>>,
+    },
     /// Reads the space's bus for an `events/poll`: its head, creating the bus when it has none,
     /// and the events after `after`.
     PollEvents {
         space: SpaceId,
+        event_type: EventType,
         after: Option<EventCursor>,
-        reply: oneshot::Sender<Result<EventPoll, PanelApiError>>,
+        reply: oneshot::Sender<Result<Option<EventPoll>, PanelApiError>>,
     },
     /// Opens an `events/stream` of the space for the MCP channel of `conn`, as the request `key`
     /// whose id is `id_text`. The outer error is the call failing, the inner one the loop
@@ -135,6 +154,18 @@ pub enum PanelCall {
         space: SpaceId,
         reply: oneshot::Sender<Result<Vec<PluginPanelStatus>, PanelApiError>>,
     },
+    /// Answers with the kinds the space can fill; SpaceLoading until its first reads.
+    ListKinds {
+        space: SpaceId,
+        reply: oneshot::Sender<Result<Vec<ListedKind>, PanelApiError>>,
+    },
+    /// Answers with the kind a reference names in the space. The outer error is the call
+    /// failing, the inner one why the reference doesn't resolve.
+    SpaceKind {
+        space: SpaceId,
+        reference: KindRef,
+        reply: oneshot::Sender<Result<Result<Arc<Kind>, String>, PanelApiError>>,
+    },
     /// Asks the scheduler to run a plugin panel's loader now. The outer error is the call
     /// failing, the inner one the scheduler or the store refusing the request.
     Refresh {
@@ -166,12 +197,26 @@ pub enum PanelCall {
         after: Option<EventCursor>,
         reply: oneshot::Sender<Result<EventRead, PanelApiError>>,
     },
+    #[cfg(feature = "test-support")]
+    HoldMcpHandoff {
+        hold: HeldMcpHandoff,
+        reply: oneshot::Sender<Result<(), PanelApiError>>,
+    },
+}
+
+#[cfg(feature = "test-support")]
+pub struct HeldMcpHandoff {
+    entered: thread::Sender<()>,
+    release: thread::Receiver<()>,
 }
 
 /// A way to call the panel API of a running server. The plain methods block until the server
 /// answers: call them from outside a runtime. The `_async` methods may be awaited inside one.
 #[derive(Clone)]
-pub struct PanelHandle(mpsc::Sender<PanelCall>);
+pub struct PanelHandle(
+    mpsc::Sender<PanelCall>,
+    #[cfg(feature = "test-support")] Arc<Mutex<Option<HeldMcpHandoff>>>,
+);
 
 fn stopped() -> PanelApiError {
     PanelApiError::Stopped
@@ -179,7 +224,11 @@ fn stopped() -> PanelApiError {
 
 impl PanelHandle {
     pub(super) fn new(calls: mpsc::Sender<PanelCall>) -> PanelHandle {
-        PanelHandle(calls)
+        PanelHandle(
+            calls,
+            #[cfg(feature = "test-support")]
+            Arc::default(),
+        )
     }
 
     fn call<T>(
@@ -317,12 +366,65 @@ impl PanelHandle {
         terminal: Option<TermId>,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         self.call(|reply| PanelCall::Emit {
+            conn: None,
             space: space.clone(),
             terminal,
             topic: topic.to_owned(),
             payload: payload.to_owned(),
             reply,
         })
+    }
+
+    pub(super) fn emit_from_mcp(
+        &self,
+        conn: ConnectionId,
+        space: SpaceId,
+        topic: &str,
+        payload: &str,
+        terminal: Option<TermId>,
+    ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
+        #[cfg(feature = "test-support")]
+        self.await_mcp_handoff();
+        self.call(|reply| PanelCall::Emit {
+            conn: Some(conn),
+            space,
+            terminal,
+            topic: topic.to_owned(),
+            payload: payload.to_owned(),
+            reply,
+        })
+    }
+
+    /// Holds the next MCP emit or topic listing after the thread has started the request,
+    /// but before sending the call to the loop. Dropping the release sender also unblocks it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_mcp_handoff(
+        &self,
+    ) -> Result<(thread::Receiver<()>, thread::Sender<()>), PanelApiError> {
+        let (entered, reached) = thread::channel();
+        let (release, wait) = thread::channel();
+        self.call(|reply| PanelCall::HoldMcpHandoff {
+            hold: HeldMcpHandoff {
+                entered,
+                release: wait,
+            },
+            reply,
+        })?;
+        Ok((reached, release))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn arm_mcp_handoff(&self, hold: HeldMcpHandoff) {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn await_mcp_handoff(&self) {
+        let hold = self.1.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(hold) = hold {
+            let _ = hold.entered.send(());
+            let _ = hold.release.recv();
+        }
     }
 
     /// The space's event topics.
@@ -333,14 +435,42 @@ impl PanelHandle {
         })
     }
 
+    pub(super) fn enroll_events(&self, conn: ConnectionId) -> Result<(), PanelApiError> {
+        self.call(|reply| PanelCall::EnrollEvents { conn, reply })
+    }
+
+    pub(super) fn event_catalogue(
+        &self,
+        space: &SpaceId,
+    ) -> Result<PluginEventTopics, PanelApiError> {
+        self.call(|reply| PanelCall::EventCatalogue {
+            space: space.clone(),
+            reply,
+        })
+    }
+
+    pub(super) fn plugin_event_known(
+        &self,
+        space: &SpaceId,
+        name: &str,
+    ) -> Result<bool, PanelApiError> {
+        self.call(|reply| PanelCall::PluginEventKnown {
+            space: space.clone(),
+            name: name.to_owned(),
+            reply,
+        })
+    }
+
     /// Reads the space's bus for an `events/poll`.
     pub fn poll_events(
         &self,
         space: &SpaceId,
+        event_type: &EventType,
         after: Option<EventCursor>,
-    ) -> Result<EventPoll, PanelApiError> {
+    ) -> Result<Option<EventPoll>, PanelApiError> {
         self.call(|reply| PanelCall::PollEvents {
             space: space.clone(),
+            event_type: event_type.clone(),
             after,
             reply,
         })
@@ -391,6 +521,28 @@ impl PanelHandle {
     pub fn plugin_panels(&self, space: &SpaceId) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
         self.call(|reply| PanelCall::PluginPanels {
             space: space.clone(),
+            reply,
+        })
+    }
+
+    /// The kinds the space can fill.
+    pub fn list_kinds(&self, space: &SpaceId) -> Result<Vec<ListedKind>, PanelApiError> {
+        self.call(|reply| PanelCall::ListKinds {
+            space: space.clone(),
+            reply,
+        })
+    }
+
+    /// `reference` as a panel type naming it would fill it in the space. The outer error is the
+    /// call failing, the inner one why the reference doesn't resolve.
+    pub fn space_kind(
+        &self,
+        space: &SpaceId,
+        reference: &KindRef,
+    ) -> Result<Result<Arc<Kind>, String>, PanelApiError> {
+        self.call(|reply| PanelCall::SpaceKind {
+            space: space.clone(),
+            reference: reference.clone(),
             reply,
         })
     }
@@ -571,6 +723,7 @@ impl PanelHandle {
         terminal: Option<TermId>,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         self.call_async(|reply| PanelCall::Emit {
+            conn: None,
             space: space.clone(),
             terminal,
             topic: topic.to_owned(),

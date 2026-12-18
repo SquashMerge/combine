@@ -23,8 +23,8 @@ pub use agent::{
 };
 pub use cli_settings::{
     parse_host_settings, valid_mcp_tool, ArgWord, CliEntry, EntryState, HostSettings, McpLaunch,
-    McpServer, McpTransport, OutputFormat, SettingsError, SettingsErrorKind, Slot, SlotPattern,
-    SourceMode, CLI_ARGS_MAX_BYTES, CLI_ARGS_WORDS_MAX, CLI_ENTRIES_MAX, CLI_ENV_MAX,
+    McpServer, McpTransport, NotFoundExit, OutputFormat, SettingsError, SettingsErrorKind, Slot,
+    SlotPattern, SourceMode, CLI_ARGS_MAX_BYTES, CLI_ARGS_WORDS_MAX, CLI_ENTRIES_MAX, CLI_ENV_MAX,
     CLI_ENV_NAME_MAX_BYTES, CLI_ONE_OF_MAX, CLI_PATTERN_MAX_BYTES, CLI_SLOTS_MAX,
     CLI_TIMEOUT_MAX_MS, CLI_TTL_DEFAULT_MS, CLI_TTL_MAX_MS, CLI_WORD_MAX_BYTES, SETTINGS_MAX_BYTES,
     SETTINGS_VERSION,
@@ -44,15 +44,16 @@ pub use layout::{
 };
 pub use panel::{Lifetime, PanelBody, PluginPanelFile, ViewPanelFile};
 pub use plugin_manifest::{
-    check_loader_files, file_list_text, param_string_len, parse_plugin_manifest, plugin_hash,
-    settings_key_reserved, settings_key_shape, valid_cli_label, valid_panel_type, valid_param_name,
-    valid_plugin_name, valid_plugin_path, valid_plugin_segment, valid_settings_key, ApprovedPlugin,
-    ManifestError, ManifestErrorKind, PanelType, ParamFormat, ParamKind, ParamPattern,
-    ParamProperty, ParamSchema, PluginManifest, PluginRef, RefreshPolicy, Release,
-    CAPABILITIES_MAX, DESCRIPTION_MAX_BYTES, ENUM_MAX, INTERVAL_MAX_SECS, INTERVAL_MIN_SECS,
-    KINDS_MAX, PANEL_TYPES_MAX, PARAMS_MAX, PARAM_PATTERN_MAX_BYTES, PARAM_STRING_MAX_BYTES,
-    PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
-    PLUGIN_MANIFEST_MAX_BYTES, PLUGIN_MANIFEST_VERSION, PLUGIN_PATH_MAX_BYTES, TITLE_MAX_BYTES,
+    check_loader_files, file_list_text, param_string_len, parse_plugin_manifest,
+    parse_plugin_manifest_with_events, plugin_hash, settings_key_reserved, settings_key_shape,
+    valid_cli_label, valid_panel_type, valid_param_name, valid_plugin_name, valid_plugin_path,
+    valid_plugin_segment, valid_settings_key, ApprovedPlugin, EventEmitter, ManifestError,
+    ManifestErrorKind, PanelType, ParamFormat, ParamKind, ParamPattern, ParamProperty, ParamSchema,
+    PluginEvent, PluginManifest, PluginRef, RefreshPolicy, Release, CAPABILITIES_MAX,
+    DESCRIPTION_MAX_BYTES, ENUM_MAX, INTERVAL_MAX_SECS, INTERVAL_MIN_SECS, KINDS_MAX,
+    PANEL_TYPES_MAX, PARAMS_MAX, PARAM_PATTERN_MAX_BYTES, PARAM_STRING_MAX_BYTES, PLUGIN_BYTES_MAX,
+    PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, PLUGIN_MANIFEST_MAX_BYTES,
+    PLUGIN_MANIFEST_VERSION, PLUGIN_PATH_MAX_BYTES, TITLE_MAX_BYTES,
 };
 pub use selection::SelectionContext;
 pub use space::{RootKind, Space, SpaceId};

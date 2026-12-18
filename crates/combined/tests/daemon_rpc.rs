@@ -32,17 +32,16 @@ use combined::rpc::connect::relay_input;
 use combined::rpc::flush::{FlushAt, FlushSchedule};
 use combined::rpc::socket::{bind, BindError};
 use combined::rpc::{ServeOptions, ServerHandle, ServerStats};
-use combined::testing::{FakeBackend, FakeConfig, FakeControl};
+use combined::testing::{FakeBackend, FakeConfig, FakeControl, ANSWER_WAIT};
 use common::{request_options, spawn_spec};
 use daemon_support::{
     connect_and_never_read, fake_server, wait_until, work_dir, DaemonPaths, ShortTempDir,
-    WireClient,
+    WireClient, BEFORE_HANDSHAKE_TIMEOUT, BEFORE_WRITE_TIMEOUT,
 };
 use futures::executor::block_on;
 use futures::stream::BoxStream;
 
 const HOST: &str = "5b0c1f3e-6a3d-4c52-9d0e-2f7a1b8c4d90";
-const WAIT: Duration = Duration::from_secs(5);
 
 // ---- binding ----
 
@@ -267,9 +266,14 @@ impl Env {
     }
 
     fn wait_connections(&self, count: usize) {
+        self.wait_connections_within(count, ANSWER_WAIT);
+    }
+
+    /// [`Env::wait_connections`] with its own bound.
+    fn wait_connections_within(&self, count: usize, bound: Duration) {
         let stats = self.stats();
         assert!(
-            wait_until(WAIT, || stats.connections() == count),
+            wait_until(bound, || stats.connections() == count),
             "connections() is {}, expected {count}",
             stats.connections()
         );
@@ -289,18 +293,17 @@ impl Env {
 
     /// Like [`Env::wait_listed`], but `done` sees every message the probe gets, errors included.
     fn wait_message(&self, what: &str, done: impl Fn(&DaemonMessage) -> bool) {
-        const LISTED: Duration = Duration::from_secs(20);
         let mut probe = self.client();
         watch(&mut probe, 1);
-        let deadline = Instant::now() + LISTED;
+        let deadline = Instant::now() + ANSWER_WAIT;
         loop {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                panic!("the daemon never listed {what} within {LISTED:?}");
+                panic!("the daemon never listed {what} within {ANSWER_WAIT:?}");
             };
             match probe.recv_within(left) {
                 Some(message) if done(&message) => return,
                 Some(_) => {}
-                None => panic!("the daemon never listed {what} within {LISTED:?}"),
+                None => panic!("the daemon never listed {what} within {ANSWER_WAIT:?}"),
             }
         }
     }
@@ -448,7 +451,7 @@ fn two_attachments_on_one_connection_keep_their_order() {
     };
     let mut seen: [(Vec<u8>, Vec<Cursor>); 2] = Default::default();
     let tails = [expected('a'), expected('b')];
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + ANSWER_WAIT;
     while seen
         .iter()
         .zip(&tails)
@@ -494,7 +497,7 @@ fn first_frame_gets_malformed_then_close(bytes: &[u8], half_close: bool) -> Stri
         client.shutdown_write();
     }
     let message = expect_error(&client, ErrorCode::Malformed);
-    client.expect_closed();
+    client.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     env.wait_connections(0);
     message
 }
@@ -538,7 +541,7 @@ fn non_hello_first_message_gets_invalid_request_then_close() {
     }));
     let message = expect_error(&client, ErrorCode::InvalidRequest);
     assert_eq!(message, "expected hello, got watch_terminals");
-    client.expect_closed();
+    client.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     env.wait_connections(0);
 }
 
@@ -573,13 +576,15 @@ fn truncated_frame_after_handshake_gets_malformed_then_close() {
 
 #[test]
 fn handshake_timeout_closes_a_silent_connection() {
+    // Long enough that a loaded machine still sees the connection counted before the deadline
+    // closes it, and well inside `expect_closed`'s 5 s wait.
     let env = Env::with(ServeOptions {
-        handshake_timeout: Duration::from_millis(200),
+        handshake_timeout: Duration::from_millis(1_500),
         ..ServeOptions::default()
     });
     let client = WireClient::connect(&env.socket);
     env.wait_connections(1);
-    client.expect_closed();
+    client.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     env.wait_connections(0);
 }
 
@@ -610,7 +615,7 @@ fn handshake_deadline_is_absolute_not_per_read() {
         closed_after < Duration::from_millis(900),
         "closed after {closed_after:?}"
     );
-    client.expect_closed();
+    client.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     env.wait_connections(0);
 }
 
@@ -658,7 +663,7 @@ fn connections_over_the_limit_are_closed() {
     env.wait_connections(2);
 
     let third = WireClient::connect(&env.socket);
-    third.expect_closed();
+    third.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     assert_eq!(env.stats().connections(), 2);
 
     first.send(&ClientMessage::WatchTerminals(WatchTerminals {
@@ -694,7 +699,7 @@ fn a_closing_connection_still_counts_toward_the_limit_until_its_writer_is_done()
     let mut refused = 0;
     while malformed_at.elapsed() < WRITE_TIMEOUT / 2 {
         assert_eq!(env.stats().connections(), 1);
-        WireClient::connect(&env.socket).expect_closed();
+        WireClient::connect(&env.socket).expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
         refused += 1;
     }
     assert!(refused >= 1);
@@ -724,7 +729,7 @@ fn removed_connection_is_counted_once_and_its_queued_messages_are_dropped() {
     burst.extend(combine_protocol::WireMessage::encode(&attach).unwrap());
     std::io::Write::write_all(&mut stream, &burst).unwrap();
 
-    env.wait_connections(0);
+    env.wait_connections_within(0, BEFORE_WRITE_TIMEOUT);
     let (_fresh, welcome) = WireClient::open(&env.socket);
     assert_eq!(welcome.host_id, HostId(HOST.to_string()));
     env.wait_connections(1);
@@ -755,7 +760,7 @@ fn v1_hello_gets_version_mismatch_then_close() {
         message,
         format!("protocol version mismatch: client 1, daemon {PROTOCOL_VERSION}")
     );
-    client.expect_closed();
+    client.expect_closed_within(BEFORE_HANDSHAKE_TIMEOUT);
     env.wait_connections(0);
 }
 
@@ -881,7 +886,7 @@ fn unread_watch_answers_over_the_bound_disconnect() {
     let burst: Vec<u8> = (1..=64).flat_map(watch_frame).collect();
     std::io::Write::write_all(&mut stream, &burst).unwrap();
 
-    env.wait_connections(0);
+    env.wait_connections_within(0, BEFORE_WRITE_TIMEOUT);
 }
 
 #[test]
@@ -1024,7 +1029,7 @@ fn scripted_agent_states_reach_a_watching_client_within_the_bound() {
         let scripted = Instant::now();
         env.control.set_agent(&term, Some(agent));
         let (arrived, terminals) =
-            terminals_timed(&client, WAIT).expect("no terminals message arrived");
+            terminals_timed(&client, ANSWER_WAIT).expect("no terminals message arrived");
         let info = first_agent(&terminals).expect("no agent listed");
         assert_eq!(info.state, state);
         assert_eq!(info.kind, kind);
@@ -1078,7 +1083,7 @@ fn status_only_changes_push_at_most_once_per_250_ms() {
         ..status(AgentState::Blocked)
     };
     env.control.set_agent(&term, Some(blocked));
-    let (arrived, terminals) = terminals_timed(&client, WAIT).expect("no push for blocked");
+    let (arrived, terminals) = terminals_timed(&client, ANSWER_WAIT).expect("no push for blocked");
     assert_eq!(first_agent(&terminals).unwrap().state, WireState::Blocked);
     let late = arrived.saturating_duration_since(scripted);
     assert!(
@@ -1122,7 +1127,7 @@ fn status_only_changes_wait_and_other_pushes_go_at_once() {
         }),
     );
     env.control.set_cwd(&term, moved.to_str().unwrap());
-    let (arrived, terminals) = terminals_timed(&client, WAIT).expect("no push for the cwd");
+    let (arrived, terminals) = terminals_timed(&client, ANSWER_WAIT).expect("no push for the cwd");
     assert!(arrived.saturating_duration_since(scripted) <= ARRIVES);
     assert_eq!(terminals.terminals[0].cwd, moved.to_str().unwrap());
     assert_eq!(first_agent(&terminals).unwrap().state, WireState::Blocked);
@@ -1137,7 +1142,7 @@ fn status_only_changes_wait_and_other_pushes_go_at_once() {
     let asked = Instant::now();
     watch(&mut client, 9);
     let (arrived, terminals) = loop {
-        let left = (asked + WAIT)
+        let left = (asked + ANSWER_WAIT)
             .checked_duration_since(Instant::now())
             .expect("no answer to request 9");
         let (arrived, terminals) = terminals_timed(&client, left).expect("no answer to request 9");
@@ -1253,7 +1258,7 @@ fn a_backend_without_agent_state_always_lists_agent_null() {
 
     control.set_agent(&term, Some(status(AgentState::Working)));
     control.set_title(&term, Some("renamed".to_string()));
-    let (_, terminals) = terminals_timed(&client, WAIT).expect("no push for the title");
+    let (_, terminals) = terminals_timed(&client, ANSWER_WAIT).expect("no push for the title");
     assert_eq!(terminals.terminals[0].title.as_deref(), Some("renamed"));
     assert!(first_agent(&terminals).is_none());
 }
@@ -1318,7 +1323,7 @@ fn worst_case_agent_text_fits_one_frame_up_to_the_bound() {
     // The daemon learns of each change from the backend's watch, so ask until it has caught up.
     let mut client = env.client();
     let mut request = 10;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + ANSWER_WAIT;
     let answer = loop {
         request += 1;
         match answer_to(&mut client, request) {

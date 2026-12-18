@@ -24,7 +24,7 @@ use combined::rpc::ServeOptions;
 use daemon_support::{wait_until, WireClient};
 use panel_support::{
     attach, read_until_tail, settled_read_count, watch_panels, PanelRig, PanelServerConfig,
-    StallingStore, StoreOp, WAIT,
+    StallingStore, StoreOp, ANSWER_WAIT,
 };
 use spawn_support::{expect_spawned, expect_templates, terminal_panel_json};
 
@@ -77,7 +77,7 @@ fn rig_with(layout_timing: LayoutTiming) -> (PanelRig, Arc<StallingStore>, TermI
 /// Waits until the space's panels were read and the panel lane watched it.
 fn wait_for_setup(rig: &PanelRig) {
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()
             && rig.store.watch_count(&rig.space) >= 1),
         "the space's panels were never read"
     );
@@ -88,7 +88,7 @@ fn wait_for_setup(rig: &PanelRig) {
 fn watched_layout(rig: &PanelRig, client: &mut WireClient) -> Layout {
     let (layout, _) = watch_panels(client, &rig.space, 1);
     assert!(
-        wait_until(WAIT, || rig.store.watch_count(&rig.space) >= 2),
+        wait_until(ANSWER_WAIT, || rig.store.watch_count(&rig.space) >= 2),
         "the layout was never watched"
     );
     settled_read_count(&rig.store, &rig.space, LAYOUT_FILE, 2);
@@ -149,7 +149,7 @@ fn split_written(rig: &PanelRig, client: &mut WireClient) {
         1
     );
     assert!(
-        wait_until(WAIT, || rig.write_count(LAYOUT_FILE) == 1),
+        wait_until(ANSWER_WAIT, || rig.write_count(LAYOUT_FILE) == 1),
         "the split was never written"
     );
     settled_read_count(&rig.store, &rig.space, LAYOUT_FILE, 4);
@@ -165,7 +165,7 @@ fn ratio_of(root: &LayoutNode) -> f64 {
 /// Waits for the push of an outside edit to ratio `ratio`.
 fn expect_push_with_ratio(client: &WireClient, ratio: f64) {
     loop {
-        match client.recv_within(WAIT) {
+        match client.recv_within(ANSWER_WAIT) {
             Some(DaemonMessage::Layout(push))
                 if push.request.is_none() && ratio_of(&push.layout.root) == ratio =>
             {
@@ -246,7 +246,7 @@ fn release_later(
     let released = Arc::clone(released);
     thread::spawn(move || {
         assert!(
-            wait_until(WAIT, || store.entered()),
+            wait_until(ANSWER_WAIT, || store.entered()),
             "the stalled call never started"
         );
         thread::sleep(QUIET);
@@ -267,7 +267,7 @@ fn a_stalled_layout_read_leaves_terminal_frames_flowing() {
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, OUTSIDE.as_bytes().to_vec());
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled read never started"
     );
 
@@ -300,7 +300,7 @@ fn a_stalled_comparing_read_leaves_terminal_frames_flowing() {
         2
     );
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled comparing read never started"
     );
 
@@ -315,7 +315,7 @@ fn a_stalled_comparing_read_leaves_terminal_frames_flowing() {
 
     stall.release();
     assert!(
-        wait_until(WAIT, || rig.write_count(LAYOUT_FILE) == 2),
+        wait_until(ANSWER_WAIT, || rig.write_count(LAYOUT_FILE) == 2),
         "the second write never happened"
     );
     assert_eq!(stored(&rig)["root"]["ratio"], 0.7);
@@ -331,7 +331,7 @@ fn a_stalled_template_listing_leaves_terminal_frames_flowing() {
     let stall = store.stall_list(&rig.space, "panels");
     list_templates(&rig, &mut client, 7);
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled listing never started"
     );
 
@@ -365,7 +365,7 @@ fn a_stalled_template_read_in_a_listing_leaves_terminal_frames_flowing() {
     let stall = store.stall(&rig.space, TEMPLATE_FILE);
     list_templates(&rig, &mut client, 7);
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled template read never started"
     );
 
@@ -414,7 +414,7 @@ fn a_stalled_template_read_in_a_spawn_leaves_terminal_frames_flowing() {
         },
     }));
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled template read never started"
     );
 
@@ -441,7 +441,7 @@ fn template_work_of_a_closed_connection_is_dropped_before_it_starts() {
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, OUTSIDE.as_bytes().to_vec());
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled read never started"
     );
 
@@ -450,7 +450,7 @@ fn template_work_of_a_closed_connection_is_dropped_before_it_starts() {
     list_templates(&rig, &mut other, 7);
     drop(other);
     assert!(
-        wait_until(WAIT, || rig.connections() < open),
+        wait_until(ANSWER_WAIT, || rig.connections() < open),
         "the connection never closed"
     );
     let listings = rig.store.list_count(&rig.space, "panels");
@@ -475,7 +475,7 @@ fn overlapping_layout_work_keeps_an_outside_edit() {
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, EDIT.as_bytes().to_vec());
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled read never started"
     );
     mutate(&rig, &mut client, 3, 1, set_ratio(0.7));
@@ -496,7 +496,7 @@ fn overlapping_layout_work_keeps_an_outside_edit() {
 
     stall.release();
     assert!(
-        wait_until(WAIT, || rig.write_count(LAYOUT_FILE) == 2),
+        wait_until(ANSWER_WAIT, || rig.write_count(LAYOUT_FILE) == 2),
         "the second write never happened"
     );
     let layout = stored(&rig);
@@ -518,14 +518,14 @@ fn the_echo_of_a_stalled_write_is_not_an_outside_edit() {
         .layout
         .layout_revision;
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled write never started"
     );
     assert_output_flows(&rig, &mut marker, attachment, &term, "a write was stalled");
 
     stall.release();
     assert!(
-        wait_until(WAIT, || rig.write_count(LAYOUT_FILE) == 2),
+        wait_until(ANSWER_WAIT, || rig.write_count(LAYOUT_FILE) == 2),
         "the second write never happened"
     );
     assert!(
@@ -575,7 +575,7 @@ fn shutdown_finishes_held_lane_work_and_the_write_queued_behind_it() {
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, EDIT.as_bytes().to_vec());
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled read never started"
     );
     mutate(&rig, &mut client, 3, 1, set_ratio(0.7));
@@ -616,7 +616,7 @@ fn shutdown_after_a_running_write_writes_ops_rebased_by_a_conflict() {
         1
     );
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the split's write never started"
     );
     assert_eq!(
@@ -659,7 +659,7 @@ fn watches_waiting_for_a_held_first_read_count_toward_the_reply_limit() {
     let (rig, store, _term) = rig_with(PROMPT);
     let mut other = rig.client();
     let mut greedy = rig.client();
-    assert!(wait_until(WAIT, || rig.connections() == 2));
+    assert!(wait_until(ANSWER_WAIT, || rig.connections() == 2));
     let stall = store.stall(&rig.space, LAYOUT_FILE);
     let watch = |client: &mut WireClient, request: u64| {
         client.send(&ClientMessage::WatchLayout(combine_protocol::WatchLayout {
@@ -669,7 +669,7 @@ fn watches_waiting_for_a_held_first_read_count_toward_the_reply_limit() {
     };
     watch(&mut other, 100);
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the first read never started"
     );
     for request in 1..=16 {
@@ -683,7 +683,7 @@ fn watches_waiting_for_a_held_first_read_count_toward_the_reply_limit() {
     );
     watch(&mut greedy, 17);
     assert!(
-        wait_until(WAIT, || rig.connections() == 1),
+        wait_until(ANSWER_WAIT, || rig.connections() == 1),
         "the connection was not disconnected while the first read was held"
     );
 
@@ -707,7 +707,7 @@ fn a_stalled_watch_setup_leaves_terminal_frames_flowing() {
     let stall = store.stall_watch(&rig.space);
     watch_panels(&mut client, &rig.space, 1);
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled watch setup never started"
     );
 
@@ -721,7 +721,7 @@ fn a_stalled_watch_setup_leaves_terminal_frames_flowing() {
 
     stall.release();
     assert!(
-        wait_until(WAIT, || rig.store.watch_count(&rig.space) >= 2),
+        wait_until(ANSWER_WAIT, || rig.store.watch_count(&rig.space) >= 2),
         "the layout was never watched"
     );
 }
@@ -734,7 +734,7 @@ fn an_edit_made_during_the_watch_setup_reaches_the_client() {
     let stall = store.stall_watch(&rig.space);
     watch_panels(&mut client, &rig.space, 1);
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled watch setup never started"
     );
 
@@ -765,7 +765,7 @@ fn a_stalled_watch_retry_leaves_terminal_frames_flowing() {
     );
     let term = rig.spawn_terminal();
     assert!(
-        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        wait_until(ANSWER_WAIT, || rig.panels.list(&rig.space).is_ok()),
         "the space's panels were never read"
     );
     let mut marker = rig.client();
@@ -774,7 +774,7 @@ fn a_stalled_watch_retry_leaves_terminal_frames_flowing() {
     let stall = store.stall_watch(&rig.space);
     rig.store.fail_watch(&rig.space, None);
     assert!(
-        wait_until(WAIT, || store.entered()),
+        wait_until(ANSWER_WAIT, || store.entered()),
         "the stalled watch retry never started"
     );
 
@@ -789,7 +789,7 @@ fn a_stalled_watch_retry_leaves_terminal_frames_flowing() {
 
     stall.release();
     assert!(
-        wait_until(WAIT, || rig.store.list_count(&rig.space, "panels")
+        wait_until(ANSWER_WAIT, || rig.store.list_count(&rig.space, "panels")
             > listings),
         "the panels were never read again after the watch recovered"
     );

@@ -44,6 +44,7 @@ export const SAVE_SETTING_COMMAND = 'save_setting';
 export const SET_SELECTION_COMMAND = 'set_selection';
 export const REQUEST_PAGE_COMMAND = 'request_page';
 export const REQUEST_PANEL_REFRESH_COMMAND = 'request_panel_refresh';
+export const EMIT_PANEL_EVENT_COMMAND = 'emit_panel_event';
 export const TERMINAL_ACTIONS_EVENT = 'terminal-actions';
 export const END_TERMINAL_COMMAND = 'end_terminal';
 export const REMOVE_TERMINAL_COMMAND = 'remove_terminal';
