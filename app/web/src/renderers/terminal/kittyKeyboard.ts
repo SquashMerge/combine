@@ -46,20 +46,24 @@ export class KittyFlagStack {
     }
   }
 
-  /**
-   * A pop of one or of none, not knowing which: pops one, then keeps at each level only the flags
-   * of both the entry there and the one above it, so whichever happened, the flags at every
-   * level are a subset of the core's at the same level.
-   */
-  popOneOrNone(): void {
-    const before = [...this.entries];
-    for (let depth = 1; depth < DEPTH; depth += 1) {
-      const at = (this.index - depth + DEPTH) % DEPTH;
-      const above = (at + 1) % DEPTH;
-      this.entries[at] = (before[at] ?? 0) & (before[above] ?? 0);
-    }
-    this.entries[this.index] = 0;
-    this.index = (this.index + DEPTH - 1) % DEPTH;
+  /** The flags at each level, the one in force first. */
+  levels(): number[] {
+    return Array.from({ length: DEPTH }, (_, depth) => this.entries[this.at(depth)] ?? 0);
+  }
+
+  /** Sets the flags at each level, the one in force first. */
+  setLevels(levels: readonly number[]): void {
+    for (let depth = 0; depth < DEPTH; depth += 1) this.entries[this.at(depth)] = levels[depth] ?? 0;
+  }
+
+  clone(): KittyFlagStack {
+    const copy = new KittyFlagStack();
+    copy.setLevels(this.levels());
+    return copy;
+  }
+
+  private at(depth: number): number {
+    return (this.index - depth + DEPTH) % DEPTH;
   }
 
   /** Mode 1 replaces the flags in force, 2 sets the given bits, 3 clears them. */
@@ -79,68 +83,83 @@ export class KittyFlagStack {
 /** A CSI's parameters as xterm hands them to a handler. */
 export type CsiParams = (number | number[])[];
 
-/**
- * The parameters as numbers, or null when one has sub-parameters (`:`), which the kitty mode
- * sequences never use: such a sequence changes nothing. xterm reads a missing parameter as 0, so
- * `CSI > u` arrives as `[0]`, as `CSI > 0 u` does.
- */
-function plain(params: CsiParams): number[] | null {
-  const numbers: number[] = [];
-  for (const param of params) {
-    if (typeof param !== 'number') return null;
-    numbers.push(param);
-  }
-  return numbers;
-}
+/** Ghostty's `Parser.MAX_PARAMS`: a CSI with this many separators or more is ignored. */
+const MAX_PARAMS = 24;
 
 /** A flags value Ghostty accepts, or null for one out of range, which it ignores. */
 function flagsValue(value: number): number | null {
   return value >= 0 && value <= MAX_FLAGS ? value : null;
 }
 
+/** A kitty mode sequence: `CSI > … u` push, `CSI < … u` pop, `CSI = … u` set. */
+export type KittyOperation = '>' | '<' | '=';
+
 /**
- * `CSI > flags u`, as Ghostty's stream parser reads it: one parameter is the flags, ignored when
- * out of range; any other count pushes 0.
+ * Applies one sequence to `stack` with the parameters Ghostty's parser produced, as Ghostty's
+ * `stream.zig` (pinned commit 1e5cdb86) dispatches it:
+ * - push: one parameter is the flags, ignored when out of range; any other count pushes 0;
+ * - pop: one parameter is the count (0 pops none, 8 or more clears); any other count pops one;
+ * - set: flags (0 when missing, ignored when out of range) and mode 1 (also when missing), 2 or
+ *   3; any other mode, 0 included, is ignored.
  */
-export function kittyPush(stack: KittyFlagStack, params: CsiParams): void {
-  const numbers = plain(params);
-  if (numbers === null) return;
-  if (numbers.length !== 1) {
-    stack.push(0);
-    return;
+export function applyGhostty(stack: KittyFlagStack, operation: KittyOperation, params: readonly number[]): void {
+  if (operation === '>') {
+    if (params.length !== 1) {
+      stack.push(0);
+      return;
+    }
+    const flags = flagsValue(params[0] ?? 0);
+    if (flags !== null) stack.push(flags);
+  } else if (operation === '<') {
+    stack.pop(params.length === 1 ? (params[0] ?? 0) : 1);
+  } else {
+    const flags = flagsValue(params.length >= 1 ? (params[0] ?? 0) : 0);
+    const mode = params.length >= 2 ? params[1] : 1;
+    if (flags === null || (mode !== 1 && mode !== 2 && mode !== 3)) return;
+    stack.set(flags, mode);
   }
-  const flags = flagsValue(numbers[0] ?? 0);
-  if (flags !== null) stack.push(flags);
 }
 
 /**
- * `CSI < count u`. Ghostty pops one for `CSI < u` and none for `CSI < 0 u`, which xterm reads
- * alike, so that one is `popOneOrNone`. Any other single count pops that many; more than one
- * parameter pops one, as in Ghostty.
+ * The parameter lists Ghostty's parser could have produced for the bytes xterm parsed into
+ * `params`, or [] when Ghostty ignores the sequence. xterm reads an empty field as 0, as Ghostty
+ * does for every field but the last, which Ghostty keeps only when it has digits: so a final 0
+ * may have been an empty field Ghostty dropped (`CSI = 0 ; u` is `[0]` to Ghostty, `[0, 0]` to
+ * xterm; `CSI < u` is `[]`, and `[0]` to xterm). Ghostty ignores a CSI with `MAX_PARAMS`
+ * separators or more, and any with sub-parameters (`:`) outside SGR. Values too large for
+ * Ghostty's 16 bits saturate there, which changes no outcome here: such flags and modes are out
+ * of range, and such counts clear the stack, either way.
  */
-export function kittyPop(stack: KittyFlagStack, params: CsiParams): void {
-  const numbers = plain(params);
-  if (numbers === null) return;
-  if (numbers.length !== 1) {
-    stack.pop(1);
-    return;
+export function ghosttyReadings(params: CsiParams): number[][] {
+  const numbers: number[] = [];
+  for (const param of params) {
+    if (typeof param !== 'number') return [];
+    numbers.push(param);
   }
-  const count = numbers[0] ?? 0;
-  if (count === 0) stack.popOneOrNone();
-  else stack.pop(count);
+  if (numbers.length > MAX_PARAMS) return [];
+  if (numbers.length === 0) return [[]];
+  const readings = [numbers];
+  if (numbers[numbers.length - 1] === 0) readings.push(numbers.slice(0, -1));
+  return readings;
 }
 
 /**
- * `CSI = flags ; mode u`: mode 1 (also when missing), 2 or 3. Out-of-range flags and any other
- * mode, an explicit 0 included, are ignored, as Ghostty ignores them.
+ * Applies a kitty mode sequence xterm parsed. When the parameters have more than one Ghostty
+ * reading, the stack keeps at each level only the flags every reading's outcome has there: the
+ * adapter's flags at every level stay a subset of the core's, so it never encodes a key the
+ * core's flags don't ask for.
  */
-export function kittySet(stack: KittyFlagStack, params: CsiParams): void {
-  const numbers = plain(params);
-  if (numbers === null) return;
-  const flags = flagsValue(numbers[0] ?? 0);
-  const mode = numbers.length >= 2 ? numbers[1] : 1;
-  if (flags === null || (mode !== 1 && mode !== 2 && mode !== 3)) return;
-  stack.set(flags, mode);
+export function applyKitty(stack: KittyFlagStack, operation: KittyOperation, params: CsiParams): void {
+  const readings = ghosttyReadings(params);
+  if (readings.length === 0) return;
+  let common: number[] | null = null;
+  for (const reading of readings) {
+    const outcome = stack.clone();
+    applyGhostty(outcome, operation, reading);
+    const levels = outcome.levels();
+    common = common === null ? levels : common.map((flags, depth) => flags & (levels[depth] ?? 0));
+  }
+  if (common !== null) stack.setLevels(common);
 }
 
 /** How every herdr-core paint begins: CAN, then DECSTR (SPEC.md, "Terminal backends"). */

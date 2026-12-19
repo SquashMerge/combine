@@ -7,10 +7,8 @@ import type { TerminalLook } from '../../model/look';
 import {
   DISAMBIGUATE,
   encodeDisambiguated,
+  applyKitty,
   KittyFlagStack,
-  kittyPop,
-  kittyPush,
-  kittySet,
   PaintStartScanner,
 } from './kittyKeyboard';
 import { isSgrMotionReport, isX10MotionReport } from './mouseReport';
@@ -92,10 +90,11 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
 
   // The kitty keyboard protocol (#393). xterm.js ignores its mode sequences, so the adapter keeps
   // the flags as Ghostty does: a ring of eight per screen, main and alternate, picked by the
-  // screen active when the sequence is parsed, with Ghostty's reading of the parameters
-  // (`kittyKeyboard.ts`). herdr-core relays push, pop and set unchanged, and answers the `CSI ? u`
-  // query itself. Each handler returns false, so xterm's own handling of the sequence (none) is
-  // unchanged. Like Ghostty, DECSTR leaves the flags alone and RIS clears both screens'.
+  // screen active when the sequence is parsed, applied as Ghostty's parser and dispatch would
+  // apply it; where xterm's parameters don't say what Ghostty read, only the flags every reading
+  // leaves are kept (`applyKitty`). herdr-core relays push, pop and set unchanged, and answers
+  // the `CSI ? u` query itself. Each handler returns false, so xterm's own handling of the
+  // sequence (none) is unchanged. Like Ghostty, DECSTR leaves the flags alone and RIS clears both screens'.
   const kittyMain = new KittyFlagStack();
   const kittyAlternate = new KittyFlagStack();
   const kittyStack = (): KittyFlagStack =>
@@ -106,15 +105,15 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     return false;
   };
   terminal.parser.registerCsiHandler({ prefix: '>', final: 'u' }, (params) => {
-    kittyPush(kittyStack(), params);
+    applyKitty(kittyStack(), '>', params);
     return false;
   });
   terminal.parser.registerCsiHandler({ prefix: '<', final: 'u' }, (params) => {
-    kittyPop(kittyStack(), params);
+    applyKitty(kittyStack(), '<', params);
     return false;
   });
   terminal.parser.registerCsiHandler({ prefix: '=', final: 'u' }, (params) => {
-    kittySet(kittyStack(), params);
+    applyKitty(kittyStack(), '=', params);
     return false;
   });
   terminal.parser.registerEscHandler({ final: 'c' }, kittyReset);

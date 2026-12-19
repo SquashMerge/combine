@@ -597,11 +597,91 @@ describe('createXtermAdapter', () => {
       h.adapter.dispose();
     });
 
+    it('a trailing empty field, which Ghostty drops and xterm reads as 0, never leaves flags on', async () => {
+      const h = make();
+      // Ghostty reads `CSI = 0 ; u` as `[0]`: replace with 0.
+      await write(h.adapter, '\x1b[>1u\x1b[=0;u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      // Ghostty reads `CSI < 2 ; u` as `[2]`: both pushes popped.
+      await write(h.adapter, '\x1bc\x1b[>1u\x1b[>0u\x1b[<2;u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      // An explicit final 0 that both readings agree on still applies.
+      await write(h.adapter, '\x1bc\x1b[=1;0u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1bc\x1b[>0u\x1b[=1;1u');
+      expect(ctrlEnter(h)).toBe(ON);
+      h.adapter.dispose();
+    });
+
+    it('a CSI with 24 separators or more, which Ghostty ignores, changes nothing', async () => {
+      const h = make();
+      await write(h.adapter, `\x1b[=1;1${';0'.repeat(24)}u`);
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, `\x1b[>1u\x1b[<1${';0'.repeat(24)}u`);
+      expect(ctrlEnter(h)).toBe(ON);
+      h.adapter.dispose();
+    });
+
+    it('through xterm, every small parameter list leaves Ctrl+Enter encoded only when the core has flag 1', async () => {
+      // The core's flag 1 after `start` pushes and one sequence, from Ghostty's parser (digits
+      // and `;`; the last field kept only with digits; 24 separators or more ignored) and
+      // dispatch, kept apart from the adapter's model.
+      const core = (start: number[], operation: string, raw: string): boolean => {
+        const stack = [0, ...start];
+        const fields = raw.split(';');
+        let params: number[] | null = fields.slice(0, -1).map((f) => (f === '' ? 0 : Number(f)));
+        const last = fields[fields.length - 1] ?? '';
+        if (last !== '') params.push(Number(last));
+        if (fields.length - 1 >= 24) params = null;
+        if (params !== null) {
+          if (operation === '>') {
+            if (params.length !== 1) stack.push(0);
+            else if ((params[0] ?? 0) <= 31) stack.push(params[0] ?? 0);
+          } else if (operation === '<') {
+            const count = params.length === 1 ? (params[0] ?? 0) : 1;
+            if (count >= 8) stack.splice(0, stack.length, 0);
+            else for (let n = 0; n < count; n += 1) stack.length > 1 ? stack.pop() : (stack[0] = 0);
+          } else {
+            const flags = params[0] ?? 0;
+            const mode = params.length >= 2 ? params[1] : 1;
+            const top = stack.length - 1;
+            const now = stack[top] ?? 0;
+            if (flags <= 31 && mode === 1) stack[top] = flags;
+            else if (flags <= 31 && mode === 2) stack[top] = now | flags;
+            else if (flags <= 31 && mode === 3) stack[top] = now & ~flags;
+          }
+        }
+        return ((stack[stack.length - 1] ?? 0) & 1) !== 0;
+      };
+      const h = make();
+      const fields = ['', '0', '1', '2', '33'];
+      let lists = fields.map((field) => [field]);
+      const raws: string[] = [];
+      for (let count = 1; count <= 3; count += 1) {
+        raws.push(...lists.map((list) => list.join(';')));
+        lists = lists.flatMap((list) => fields.map((field) => [...list, field]));
+      }
+      const wrong: string[] = [];
+      for (const start of [[1], [1, 0], [0, 1], [1, 1]]) {
+        const prefix = start.map((f) => `\x1b[>${f}u`).join('');
+        for (const operation of ['>', '<', '=']) {
+          for (const raw of raws) {
+            await write(h.adapter, `\x1bc${prefix}\x1b[${operation}${raw}u`);
+            if (ctrlEnter(h) === ON && !core(start, operation, raw)) {
+              wrong.push(`${start} ${operation}${raw}`);
+            }
+          }
+        }
+      }
+      expect(wrong).toEqual([]);
+      h.adapter.dispose();
+    });
+
     it('out-of-range flags and unsupported set modes change nothing', async () => {
       const h = make();
       await write(h.adapter, '\x1b[>33u\x1b[=33u\x1b[=1;0u\x1b[=1;4u');
       expect(ctrlEnter(h)).toBe(OFF);
-      await write(h.adapter, '\x1b[>1u\x1b[=0;0u\x1b[=32;1u');
+      await write(h.adapter, '\x1b[>1u\x1b[=0;4u\x1b[=32;1u');
       expect(ctrlEnter(h)).toBe(ON);
       h.adapter.dispose();
     });

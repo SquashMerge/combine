@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   DISAMBIGUATE,
   encodeDisambiguated,
+  applyGhostty,
+  applyKitty,
+  ghosttyReadings,
   KittyFlagStack,
-  kittyPop,
-  kittyPush,
-  kittySet,
+  type KittyOperation,
   PaintStartScanner,
 } from '../../src/renderers/terminal/kittyKeyboard';
 
@@ -82,74 +83,168 @@ describe('KittyFlagStack (#393)', () => {
   });
 });
 
-describe('the mode sequences\' parameters, as Ghostty reads them (#393)', () => {
-  function stackOf(flags: number[]): KittyFlagStack {
-    const stack = new KittyFlagStack();
-    for (const f of flags) stack.push(f);
-    return stack;
+/**
+ * Ghostty's CSI parameter parsing (`Parser.zig` at the pinned commit), kept apart from the
+ * adapter's model: `;` stores the field read so far (0 when empty) unless 24 are stored already;
+ * digits accumulate, saturating at 16 bits; at the final byte the last field is stored only if
+ * it had digits, and a CSI with 24 fields stored or more is ignored (null).
+ */
+function ghosttyParse(raw: string): number[] | null {
+  const params: number[] = [];
+  let acc = 0;
+  let digits = 0;
+  for (const c of raw) {
+    if (c === ';') {
+      if (params.length >= 24) continue;
+      params.push(acc);
+      acc = 0;
+      digits = 0;
+    } else {
+      acc = Math.min(acc * 10 + Number(c), 65535);
+      digits += 1;
+    }
   }
+  if (params.length >= 24) return null;
+  if (digits > 0) params.push(acc);
+  return params;
+}
 
+/** xterm's: every field, empty ones as 0 (its zero default mode). */
+function xtermParse(raw: string): number[] {
+  return raw.split(';').map((field) => (field === '' ? 0 : Number(field)));
+}
+
+function stackOf(flags: number[]): KittyFlagStack {
+  const stack = new KittyFlagStack();
+  for (const f of flags) stack.push(f);
+  return stack;
+}
+
+/** The flags `raw` leaves at the top of `start`, in Combine and in the core. */
+function both(start: number[], operation: KittyOperation, raw: string): [number[], number[]] {
+  const combine = stackOf(start);
+  applyKitty(combine, operation, xtermParse(raw));
+  const core = stackOf(start);
+  const params = ghosttyParse(raw);
+  if (params !== null) applyGhostty(core, operation, params);
+  return [combine.levels(), core.levels()];
+}
+
+describe('the mode sequences\' parameters, as Ghostty reads them (#393)', () => {
   it('push: one parameter is the flags; out of range is ignored; any other count pushes 0', () => {
     const stack = new KittyFlagStack();
-    kittyPush(stack, [1]);
+    applyKitty(stack, '>', [1]);
     expect(stack.current()).toBe(1);
-    kittyPush(stack, [33]);
-    kittyPush(stack, [32]);
+    applyKitty(stack, '>', [33]);
+    applyKitty(stack, '>', [32]);
     expect(stack.current()).toBe(1);
-    kittyPush(stack, [31]);
+    applyKitty(stack, '>', [31]);
     expect(stack.current()).toBe(31);
-    kittyPush(stack, [1, 2]);
+    applyKitty(stack, '>', [1, 2]);
     expect(stack.current()).toBe(0);
-    kittyPop(stack, [2]);
+    applyKitty(stack, '<', [2]);
     expect(stack.current()).toBe(1);
-    // Sub-parameters: the sequence changes nothing.
-    kittyPush(stack, [[1, 2]]);
+    // Sub-parameters: Ghostty ignores the sequence.
+    applyKitty(stack, '>', [[1, 2]]);
     expect(stack.current()).toBe(1);
   });
 
-  it('set: mode 1 when missing, 2 and 3; out-of-range flags and other modes, 0 included, are ignored', () => {
+  it('set: mode 1 when missing, 2 and 3; out-of-range flags and other modes are ignored', () => {
     const stack = stackOf([1]);
-    kittySet(stack, [33]);
-    kittySet(stack, [0, 0]);
-    kittySet(stack, [0, 4]);
+    applyKitty(stack, '=', [33]);
+    applyKitty(stack, '=', [0, 4]);
+    applyKitty(stack, '=', [1, 0, 0]);
     expect(stack.current()).toBe(1);
-    kittySet(stack, [4]);
+    applyKitty(stack, '=', [4]);
     expect(stack.current()).toBe(4);
-    kittySet(stack, [1, 2]);
+    applyKitty(stack, '=', [1, 2]);
     expect(stack.current()).toBe(5);
-    kittySet(stack, [4, 3]);
+    applyKitty(stack, '=', [4, 3]);
     expect(stack.current()).toBe(1);
-    kittySet(stack, [0, 1, 7]);
+    applyKitty(stack, '=', [0, 1, 7]);
     expect(stack.current()).toBe(0);
   });
 
   it('pop: a count pops that many; more than one parameter pops one', () => {
     const stack = stackOf([1, 2, 3, 4]);
-    kittyPop(stack, [2]);
+    applyKitty(stack, '<', [2]);
     expect(stack.current()).toBe(2);
-    kittyPop(stack, [5, 9]);
+    applyKitty(stack, '<', [5, 9]);
     expect(stack.current()).toBe(1);
   });
 
-  it('`CSI < u` and `CSI < 0 u` read alike: one is popped, and no level keeps flags either reading lacks', () => {
-    // Push 1, push 0 then a pop of none: the core stays at 0. Combine must not uncover the 1.
+  it('a final 0 may be an empty field Ghostty dropped: only flags both readings leave are kept', () => {
+    expect(ghosttyReadings([0])).toEqual([[0], []]);
+    expect(ghosttyReadings([0, 0])).toEqual([[0, 0], [0]]);
+    expect(ghosttyReadings([2, 0])).toEqual([[2, 0], [2]]);
+    expect(ghosttyReadings([0, 1])).toEqual([[0, 1]]);
+    // `CSI < u` pops one in Ghostty, `CSI < 0 u` none.
     const none = stackOf([1, 0]);
-    kittyPop(none, [0]);
+    applyKitty(none, '<', [0]);
     expect(none.current()).toBe(0);
-    // Push 1 then a pop of one over nothing: both readings agree.
-    const one = stackOf([1]);
-    kittyPop(one, [0]);
-    expect(one.current()).toBe(0);
-    // Nested pushes of the same flags still come back.
     const nested = stackOf([1, 1]);
-    kittyPop(nested, [0]);
+    applyKitty(nested, '<', [0]);
     expect(nested.current()).toBe(1);
-    // Deeper levels stay a subset of the core's under both readings.
-    const deep = stackOf([1, 0, 1]);
-    kittyPop(deep, [0]);
-    expect(deep.current()).toBe(0);
-    kittyPop(deep, [1]);
-    expect(deep.current()).toBe(0);
+    // `CSI = 0 ; u` after a push of 1: Ghostty reads [0], replacing the flags with 0.
+    const set = stackOf([1]);
+    applyKitty(set, '=', [0, 0]);
+    expect(set.current()).toBe(0);
+    // `CSI < 2 ; u` after pushes of 1 then 0: Ghostty reads [2], popping both.
+    const pop = stackOf([1, 0]);
+    applyKitty(pop, '<', [2, 0]);
+    expect(pop.current()).toBe(0);
+  });
+
+  it('Ghostty ignores a CSI with 24 separators or more, and xterm reads a trailing empty field as 0', () => {
+    const over = `1;1${';0'.repeat(24)}`;
+    expect(ghosttyParse(over)).toBeNull();
+    const stack = new KittyFlagStack();
+    applyKitty(stack, '=', xtermParse(over));
+    expect(stack.current()).toBe(0);
+    expect(ghosttyReadings(xtermParse(`1;1${';0'.repeat(22)}`))).toHaveLength(2);
+    expect(ghosttyParse('0;')).toEqual([0]);
+    expect(xtermParse('0;')).toEqual([0, 0]);
+  });
+
+  it('never leaves a flag at any level that the core lacks there, for every small parameter list', () => {
+    // Every list of one to three fields, each empty, 0, 1, 2 or 33 (one empty field is no
+    // parameters at all).
+    const fields = ['', '0', '1', '2', '33'];
+    let lists = fields.map((field) => [field]);
+    const all: string[] = [];
+    for (let count = 1; count <= 3; count += 1) {
+      all.push(...lists.map((list) => list.join(';')));
+      lists = lists.flatMap((list) => fields.map((field) => [...list, field]));
+    }
+    expect(new Set(all).size).toBe(155);
+    const starts = [[], [1], [1, 0], [0, 1], [1, 1], [3, 1, 0], [1, 0, 1], [0, 0, 1, 1]];
+    let checked = 0;
+    for (const start of starts) {
+      for (const operation of ['>', '<', '='] as const) {
+        for (const raw of all) {
+          const [combine, core] = both(start, operation, raw);
+          const extra = combine.map((flags, depth) => flags & ~(core[depth] ?? 0));
+          expect([start, operation, raw, extra]).toEqual([start, operation, raw, new Array(8).fill(0)]);
+          checked += 1;
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(3000);
+  });
+
+  it('matches Ghostty exactly when the parameters leave no doubt', () => {
+    for (const [start, operation, raw] of [
+      [[1], '<', '1'],
+      [[1, 0], '<', '2'],
+      [[1], '=', '0;1'],
+      [[0], '=', '1;2'],
+      [[3], '=', '1;3'],
+      [[], '>', '1'],
+      [[], '>', '33'],
+    ] as Array<[number[], KittyOperation, string]>) {
+      const [combine, core] = both(start, operation, raw);
+      expect([start, operation, raw, combine]).toEqual([start, operation, raw, core]);
+    }
   });
 });
 
