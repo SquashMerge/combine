@@ -31,9 +31,9 @@ function viewEntry(view: DetailView): PanelEntry {
   };
 }
 
-function DetailViewBody({ scope, view, port, openUrlPort, onReview }: {
+function DetailViewBody({ scope, view, port, openUrlPort, onReviewPrivateApprove }: {
   scope: DetailScope; view: DetailView; port: DetailPanelPort; openUrlPort?: OpenUrlPort;
-  onReview(panel: string, opener: HTMLButtonElement): void;
+  onReviewPrivateApprove(invoker: HTMLButtonElement): void;
 }) {
   const latest = useRef<DetailView | null>(view);
   latest.current = view;
@@ -51,7 +51,7 @@ function DetailViewBody({ scope, view, port, openUrlPort, onReview }: {
   return <DataPanel
     hostId={scope.hostId} space={scope.space} panelId={view.panel} nativeSession={scope.nativeSession}
     session={0} entry={viewEntry(view)} port={port} focused connected privateView pageAttempts={attempts}
-    onReviewApprove={onReview} {...(openUrlPort === undefined ? {} : { openUrlPort })}
+    onReviewPrivateApprove={onReviewPrivateApprove} {...(openUrlPort === undefined ? {} : { openUrlPort })}
   />;
 }
 
@@ -63,7 +63,7 @@ export function DetailModal({ scope, views, port, openUrlPort, claim, ownerIsLiv
   const multi = tabs.length > 1;
   const [index, setIndex] = useState(0);
   const [tabStop, setTabStop] = useState(0);
-  const [review, setReview] = useState<{ panel: string; opener: HTMLElement } | null>(null);
+  const [review, setReview] = useState<{ panel: string; invoker: HTMLButtonElement } | null>(null);
   const [ownsFocus, setOwnsFocus] = useState(false);
   const reviewing = review !== null && views.some((view) => view.panel === review.panel) ? review : null;
   const returnFromReview = useRef<typeof review>(null);
@@ -84,7 +84,7 @@ export function DetailModal({ scope, views, port, openUrlPort, claim, ownerIsLiv
     const returned = returnFromReview.current;
     returnFromReview.current = null;
     if (returned !== null && ownerIsLive?.() !== false && views.some((view) => view.panel === returned.panel)) {
-      giveFocusTo(dialog.current, viewElementIsLive(returned.opener) ? returned.opener : heading.current);
+      giveFocusTo(dialog.current, viewElementIsLive(returned.invoker) ? returned.invoker : heading.current);
     }
   }, [ownerIsLive, review, reviewing, views]);
   useEffect(() => {
@@ -118,7 +118,6 @@ export function DetailModal({ scope, views, port, openUrlPort, claim, ownerIsLiv
   }
 
   const view = views[index];
-  const reviewView = (panel: string, opener: HTMLElement) => setReview({ panel, opener });
   return (
     <>
       <div
@@ -178,7 +177,8 @@ export function DetailModal({ scope, views, port, openUrlPort, claim, ownerIsLiv
               data-testid={index === at ? 'detail-body' : undefined} role={multi ? 'tabpanel' : undefined}
               aria-labelledby={multi ? `${id}-tab-${at}` : undefined} tabIndex={multi && index === at ? 0 : undefined}>
               {index === at && <DetailViewBody key={view.panel} scope={scope} view={view} port={port}
-                onReview={reviewView} {...(openUrlPort === undefined ? {} : { openUrlPort })} />}
+                onReviewPrivateApprove={(invoker) => setReview({ panel: view.panel, invoker })}
+                {...(openUrlPort === undefined ? {} : { openUrlPort })} />}
             </div>
           ))}
         </div>

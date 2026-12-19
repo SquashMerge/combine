@@ -753,7 +753,7 @@ describe('App private detail from the committed row', () => {
     // A changed followed value is daemon authority: the webview receives this terminal
     // snapshot on the owner, not a new local gesture or a new activation to display.
     const { detailModal: { stateRetired } } = JSON.parse(readFileSync(
-      resolve(import.meta.dirname, '../fixtures/panels-event.json'), 'utf8',
+      resolve(import.meta.dirname, '../fixtures/ipc-contract.json'), 'utf8',
     ));
     const { event } = parseDetailEvent(stateRetired);
     if (event.type !== 'state') throw new Error('Expected a terminal modal snapshot');

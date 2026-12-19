@@ -94,7 +94,9 @@ export interface DataPanelProps {
   privateView?: boolean;
   openUrlPort?: OpenUrlPort;
   /** Asked for by the Review and approve button of an untrusted panel. */
-  onReviewApprove?: (panel: string, opener: HTMLButtonElement) => void;
+  onReviewApprove?: (panel: string) => void;
+  /** Private Views return focus to the invoking button after review. */
+  onReviewPrivateApprove?: (invoker: HTMLButtonElement) => void;
   /**
    * Told the revision a static panel shows on screen, the last that drew, or null while none has:
    * a newer revision that failed to draw is reported to the host but is not this one.
@@ -155,6 +157,7 @@ function DataPanelInstance({
   privateView = false,
   openUrlPort,
   onReviewApprove,
+  onReviewPrivateApprove,
   onShownRevision,
   storedTable,
   onTableView,
@@ -798,8 +801,11 @@ function DataPanelInstance({
             <button
               type="button"
               className="data-panel-review"
-              disabled={onReviewApprove === undefined || !connected}
-              onClick={(event) => onReviewApprove?.(panelId, event.currentTarget)}
+              disabled={!connected || (privateView ? onReviewPrivateApprove === undefined : onReviewApprove === undefined)}
+              onClick={(event) => {
+                if (privateView) onReviewPrivateApprove?.(event.currentTarget);
+                else onReviewApprove?.(panelId);
+              }}
             >
               Review and approve
             </button>
