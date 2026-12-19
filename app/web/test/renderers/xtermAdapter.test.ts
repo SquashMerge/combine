@@ -472,6 +472,308 @@ describe('createXtermAdapter', () => {
     h.adapter.dispose();
   });
 
+  describe('kitty keyboard, disambiguate (#393)', () => {
+    function key(init: KeyboardEventInit & { keyCode?: number }): KeyboardEvent {
+      return new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+    }
+
+    /** Each key [name, init] the table covers. */
+    const KEYS: Array<[string, KeyboardEventInit & { keyCode: number }]> = [
+      ['Enter', { key: 'Enter', code: 'Enter', keyCode: 13 }],
+      ['Shift+Enter', { key: 'Enter', code: 'Enter', keyCode: 13, shiftKey: true }],
+      ['Alt+Enter', { key: 'Enter', code: 'Enter', keyCode: 13, altKey: true }],
+      ['Ctrl+Enter', { key: 'Enter', code: 'Enter', keyCode: 13, ctrlKey: true }],
+      ['Ctrl+Shift+Enter', { key: 'Enter', code: 'Enter', keyCode: 13, ctrlKey: true, shiftKey: true }],
+      ['Tab', { key: 'Tab', code: 'Tab', keyCode: 9 }],
+      ['Shift+Tab', { key: 'Tab', code: 'Tab', keyCode: 9, shiftKey: true }],
+      ['Ctrl+Tab', { key: 'Tab', code: 'Tab', keyCode: 9, ctrlKey: true }],
+      ['Backspace', { key: 'Backspace', code: 'Backspace', keyCode: 8 }],
+      ['Alt+Backspace', { key: 'Backspace', code: 'Backspace', keyCode: 8, altKey: true }],
+      ['Ctrl+Backspace', { key: 'Backspace', code: 'Backspace', keyCode: 8, ctrlKey: true }],
+      ['Escape', { key: 'Escape', code: 'Escape', keyCode: 27 }],
+      ['Alt+Escape', { key: 'Escape', code: 'Escape', keyCode: 27, altKey: true }],
+      ['Ctrl+Escape', { key: 'Escape', code: 'Escape', keyCode: 27, ctrlKey: true }],
+    ];
+    /** What xterm sends for each with no flags: what Combine always sent. */
+    const LEGACY = [
+      '\r', '\r', '\x1b\r', '\r', '\r',
+      '\t', '\x1b[Z', '\t',
+      '\x7f', '\x1b\x7f', '\b',
+      '\x1b', '\x1b\x1b', '\x1b',
+    ];
+    /** Ghostty's encoding of each under flag 1. */
+    const KITTY = [
+      '\r', '\x1b[13;2u', '\x1b[13;3u', '\x1b[13;5u', '\x1b[13;6u',
+      '\t', '\x1b[9;2u', '\x1b[9;5u',
+      '\x7f', '\x1b[127;3u', '\x1b[127;5u',
+      '\x1b[27u', '\x1b[27;3u', '\x1b[27;5u',
+    ];
+
+    function typeAll(h: Harness): void {
+      for (const [, init] of KEYS) h.term().dispatchEvent(key(init));
+    }
+
+    /** Ctrl+Enter's bytes: the probe for "is disambiguate on for the screen shown". */
+    function ctrlEnter(h: Harness): string | undefined {
+      const before = h.inputs.length;
+      h.term().dispatchEvent(key({ key: 'Enter', code: 'Enter', keyCode: 13, ctrlKey: true }));
+      expect(h.inputs.length).toBe(before + 1);
+      return h.inputs[before];
+    }
+    const ON = '\x1b[13;5u';
+    const OFF = '\r';
+
+    it('with no flags every key sends the legacy bytes it always did', async () => {
+      const h = make();
+      typeAll(h);
+      expect(h.inputs).toEqual(LEGACY);
+      // Flags that never include disambiguate change nothing either.
+      await write(h.adapter, '\x1b[>2u');
+      h.inputs.length = 0;
+      typeAll(h);
+      expect(h.inputs).toEqual(LEGACY);
+      h.adapter.dispose();
+    });
+
+    it('a push of flag 1 encodes the table, and each key is cancelled and sent once', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u');
+      const events: KeyboardEvent[] = [];
+      for (const [, init] of KEYS) {
+        const event = key(init);
+        events.push(event);
+        h.term().dispatchEvent(event);
+      }
+      expect(h.inputs).toEqual(KITTY);
+      expect(events.every((event) => event.defaultPrevented)).toBe(true);
+      expect(h.replies).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    it('xterm\'s keypress fallback sends nothing more for a key swapped', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u');
+      for (const init of [
+        { key: 'Enter', code: 'Enter', keyCode: 13, shiftKey: true },
+        { key: 'Enter', code: 'Enter', keyCode: 13, ctrlKey: true },
+      ]) {
+        h.term().dispatchEvent(key(init));
+        h.term().dispatchEvent(
+          new KeyboardEvent('keypress', { ...init, charCode: 13, bubbles: true, cancelable: true }),
+        );
+        h.term().dispatchEvent(new KeyboardEvent('keyup', { ...init, bubbles: true }));
+      }
+      expect(h.inputs).toEqual(['\x1b[13;2u', '\x1b[13;5u']);
+      // The next key's keypress is xterm's again.
+      h.term().dispatchEvent(
+        new KeyboardEvent('keypress', { key: 'a', charCode: 97, bubbles: true, cancelable: true }),
+      );
+      expect(h.inputs).toEqual(['\x1b[13;2u', '\x1b[13;5u', 'a']);
+      h.adapter.dispose();
+    });
+
+    it('pop restores the flags beneath; a pop with no count pops one', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u\x1b[>0u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[<u');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[<1u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[>1u\x1b[>1u\x1b[<8u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      h.adapter.dispose();
+    });
+
+    it('set replaces (1, the default), ORs (2) or clears (3)', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[=1u');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[=0;1u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[=2u\x1b[=1;2u');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[=2;3u');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[=1;3u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[=3u\x1b[=2;1u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      h.adapter.dispose();
+    });
+
+    it('the main and alternate screens keep flags of their own', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[?1049h');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[>1u');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[?1049l');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[<u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[?1049h');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[<u\x1b[?1049l\x1b[>1u');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[?1049h');
+      expect(ctrlEnter(h)).toBe(OFF);
+      h.adapter.dispose();
+    });
+
+    it('RIS clears both screens', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u\x1b[?1049h\x1b[>1u\x1bc');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[?1049h');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[?1049l\x1b[>1u');
+      expect(ctrlEnter(h)).toBe(ON);
+      h.adapter.dispose();
+    });
+
+    /**
+     * How a herdr-core paint begins, as herdr-core 0.1.23 sends it (shortened: the real one
+     * turns off more modes and sets the tab stops).
+     */
+    const PAINT_START =
+      '\x18\x1b[!p\x1b[?2026l\x1b[?1004l\x1b[?2004l\x1b[=0;1u\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[H\x1b[2J';
+    /** The main screen with its flags, then the alternate screen with its own, if the program is there. */
+    function paint(main: number, alternate?: number): string {
+      const flags = (f: number): string => (f === 0 ? '' : `\x1b[=${f};1u`);
+      const alt =
+        alternate === undefined ? '' : `\x1b[?1049h\x1b[!p     ALT\x1b[0m${flags(alternate)}`;
+      return `${PAINT_START}MAIN\x1b[0m${flags(main)}${alt}\x1b[?9001l`;
+    }
+
+    it('a paint of the main screen restores its flags and clears the alternate screen\'s', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1049h\x1b[>1u');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, paint(1));
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[?1049h');
+      expect(ctrlEnter(h)).toBe(OFF);
+      h.adapter.dispose();
+    });
+
+    it('a paint of the alternate screen restores both screens\' flags', async () => {
+      const h = make();
+      await write(h.adapter, paint(1, 3));
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[<u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      // The second DECSTR, on the switch to the alternate screen, left the main flags alone.
+      await write(h.adapter, '\x1b[?1049l');
+      expect(ctrlEnter(h)).toBe(ON);
+      h.adapter.dispose();
+    });
+
+    it('a paint leaves no stale main flags when this viewer was on the alternate screen', async () => {
+      const h = make();
+      // The viewer saw the program push flag 1 on the main screen and switch to the alternate
+      // screen, then fell behind while the program popped it.
+      await write(h.adapter, '\x1b[>1u\x1b[?1049h');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, paint(0, 1));
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[?1049l');
+      expect(ctrlEnter(h)).toBe(OFF);
+      h.adapter.dispose();
+    });
+
+    it('a paint with no flags turns the encoding off on both screens', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u\x1b[?1049h\x1b[>1u');
+      await write(h.adapter, paint(0));
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[?1049h');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[>1u\x1b[?1049l');
+      await write(h.adapter, paint(0, 0));
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[?1049l');
+      expect(ctrlEnter(h)).toBe(OFF);
+      h.adapter.dispose();
+    });
+
+    it('a program\'s own DECSTR clears the flags, towards legacy keys', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u\x1b[!p');
+      expect(ctrlEnter(h)).toBe(OFF);
+      // Right after a switch to the alternate screen, only that screen's.
+      await write(h.adapter, '\x1b[>1u\x1b[?1049h\x1b[>1u');
+      await write(h.adapter, '\x1b[?1049l\x1b[?1049h\x1b[!p');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[?1049l');
+      expect(ctrlEnter(h)).toBe(ON);
+      h.adapter.dispose();
+    });
+
+    it('Cmd combinations stay the app\'s', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u');
+      for (const [, init] of KEYS) {
+        const event = key({ ...init, metaKey: true });
+        h.term().dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(false);
+      }
+      expect(h.inputs).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    it('a key the IME is composing stays the IME\'s', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u');
+      h.term().dispatchEvent(key({ key: 'Process', keyCode: 229, isComposing: true }));
+      h.term().dispatchEvent(
+        key({ key: 'Enter', code: 'Enter', keyCode: 229, ctrlKey: true, isComposing: true }),
+      );
+      expect(h.inputs).toEqual([]);
+      // A keydown marked composing that xterm still types keeps its legacy bytes.
+      h.term().dispatchEvent(
+        key({ key: 'Enter', code: 'Enter', keyCode: 13, ctrlKey: true, isComposing: true }),
+      );
+      expect(h.inputs).toEqual(['\r']);
+      h.adapter.dispose();
+    });
+
+    it('comes after a composition xterm commits on that keydown', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u');
+      const term = h.term();
+      term.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+      term.value = 'あ';
+      term.dispatchEvent(new CompositionEvent('compositionupdate', { data: 'あ' }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      term.dispatchEvent(new CompositionEvent('compositionend', { data: 'あ' }));
+      // Before xterm's commit timer runs.
+      term.dispatchEvent(key({ key: 'Enter', code: 'Enter', keyCode: 13, ctrlKey: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(h.inputs).toEqual(['あ', '\x1b[13;5u']);
+      h.adapter.dispose();
+    });
+
+    it('Ctrl+V still goes to onControlV, and nothing is sent with input disabled', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>1u');
+      h.term().dispatchEvent(key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true }));
+      expect(h.controlVs).toEqual([0]);
+      const terminal = terminals[terminals.length - 1] as unknown as {
+        options: { disableStdin?: boolean };
+      };
+      terminal.options.disableStdin = true;
+      h.term().dispatchEvent(key({ key: 'Enter', code: 'Enter', keyCode: 13, ctrlKey: true }));
+      terminal.options.disableStdin = false;
+      await Promise.resolve();
+      h.adapter.paste('\r');
+      expect(h.inputs).toEqual(['\r']);
+      h.adapter.dispose();
+    });
+  });
+
   describe('Ctrl+V', () => {
     function key(init: KeyboardEventInit & { keyCode?: number }): KeyboardEvent {
       return new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
