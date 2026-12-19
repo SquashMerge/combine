@@ -590,9 +590,9 @@ struct Node<'a> {
     _id: String,
     #[serde(rename = "type")]
     kind: String,
-    #[serde(borrow)]
+    #[serde(borrow, default, deserialize_with = "present")]
     content: Option<&'a RawValue>,
-    #[serde(borrow)]
+    #[serde(borrow, default, deserialize_with = "present")]
     children: Option<&'a RawValue>,
     #[serde(borrow)]
     active: Option<&'a RawValue>,
@@ -663,8 +663,8 @@ impl Membership {
                 }
             }
             match node.kind.as_str() {
-                "block" => membership.count(node.content?, address)?,
-                "row" | "column" | "stack" => {
+                "block" if node.children.is_none() => membership.count(node.content?, address)?,
+                "row" | "column" | "stack" if node.content.is_none() => {
                     if node.kind == "stack" {
                         if let Some(active) = node.active {
                             serde_json::from_str::<Option<String>>(active.get()).ok()?;
@@ -1644,6 +1644,34 @@ mod tests {
                     })
                     .await;
                 assert_eq!(outcome, Outcome::InvalidRead, "{body}");
+            }
+        }
+
+        #[tokio::test]
+        async fn contradictory_node_members_prevent_a_write() {
+            let target = block(json!({"terminal":"t1"}));
+            let mut roots = vec![
+                json!({"id":"b","type":"block","content":{"terminal":"t1"},
+                    "children":[block(json!({"terminal":"t2"}))]}),
+                json!({"id":"b","type":"block","content":{"terminal":"t1"},"children":null}),
+            ];
+            for kind in ["row", "column", "stack"] {
+                for content in [json!({"terminal":"t2"}), Value::Null] {
+                    roots.push(json!({"id":"c","type":kind,"children":[target],"content":content}));
+                }
+            }
+            for root in roots {
+                let doc = layout(root).to_string();
+                let core = Core::new();
+                let outcome = core
+                    .run(async {
+                        let (mut control, mut stream) = core.subscribed(0).await;
+                        control.document(1, &doc).await;
+                        control.closed().await;
+                        stream.closed().await;
+                    })
+                    .await;
+                assert_eq!(outcome, Outcome::InvalidLayout, "{doc}");
             }
         }
 
