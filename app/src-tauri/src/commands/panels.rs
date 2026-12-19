@@ -2194,7 +2194,7 @@ mod tests {
         }
         events.insert("errors".into(), Value::Object(errors));
         let events = Value::Object(events);
-        let fixture = fixture("panels-event.json");
+        let fixture = fixture("ipc-contract.json");
         assert_eq!(
             events,
             fixture["detailModal"],
@@ -2640,7 +2640,6 @@ mod tests {
                 "approved",
                 "closed",
                 "created",
-                "detailModal",
                 "disconnected",
                 "error",
                 "kind",

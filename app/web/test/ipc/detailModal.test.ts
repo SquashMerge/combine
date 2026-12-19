@@ -12,14 +12,15 @@ vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 const fixture = (name: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, '../fixtures', name), 'utf8'));
 type InvokeCase = { args: Record<string, unknown>; ack: string | null };
+const ipcContract = fixture('ipc-contract.json');
 const {
   detailSelectionInvoke: selection, detailModalCallInvokes: calls, commands,
-} = fixture('ipc-contract.json') as {
+} = ipcContract as {
   detailSelectionInvoke: { args: SelectionMutation & { detail: DetailSource & { token: string } }; ack: string };
   detailModalCallInvokes: Record<string, InvokeCase>;
   commands: Record<string, string>;
 };
-const events = fixture('panels-event.json');
+const events = { ...fixture('panels-event.json'), detailModal: ipcContract.detailModal };
 const { detail: { token, ...source }, ...mutation } = selection.args;
 const scope: DetailScope = { hostId: mutation.hostId, space: mutation.space, nativeSession: mutation.nativeSession };
 let emit: (payload: unknown) => void;

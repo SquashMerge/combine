@@ -9,5 +9,253 @@
     "approve_panel":{"args":{"hostId":"host-1","nativeSession":"1","space":"/work","token":"0123456789abcdef0123456789abcdef","call":{"type":"approve_panel","callId":4,"panel":"@detail/7/0","manifestHash":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}},"ack":"9223372036854775814"},
     "request_panel_refresh":{"args":{"hostId":"host-1","nativeSession":"1","space":"/work","token":"0123456789abcdef0123456789abcdef","call":{"type":"request_panel_refresh","callId":5,"panel":"@detail/7/0","resultId":"9007199254740993","targetGeneration":"18446744073709551614","provenance":"gesture"}},"ack":"9223372036854775815"},
     "request_page":{"args":{"hostId":"host-1","nativeSession":"1","space":"/work","token":"0123456789abcdef0123456789abcdef","call":{"type":"request_page","callId":6,"panel":"@detail/7/0","cursor":"next"}},"ack":"9223372036854775816"}
+  },
+  "detailModal": {
+    "admissionOpened": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": { "type": "admission", "mutation": "gesture-1", "request": "2", "detailOutcome": "opened" }
+    },
+    "admissionRefused": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": { "type": "admission", "mutation": "gesture-1", "request": "2", "detailOutcome": null }
+    },
+    "stateActive": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "state",
+        "views": [
+          {
+            "panel": "@detail/7/0",
+            "title": "Issue detail",
+            "state": "failed",
+            "error": {
+              "code": "loader_failed",
+              "message": "issue detail refresh failed",
+              "line": 7,
+              "column": 5,
+              "snippet": "    line"
+            },
+            "plugin": {
+              "reference": "gh@2/issue-detail",
+              "kind": {
+                "id": "gh/issues",
+                "hash": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+              },
+              "refresh": { "policy": "interval", "intervalSecs": 60 },
+              "manifestHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+              "announcement": {
+                "resultId": "9007199254740993",
+                "generation": "4",
+                "targetGeneration": "4",
+                "descriptorHash": "abababababababababababababababababababababababababababababababab",
+                "recordType": "combine/row@1",
+                "bytes": 2048,
+                "records": 12,
+                "errors": 1,
+                "recordsCapped": false,
+                "asOfMs": 1767225600000,
+                "finishedMs": 1767225601500,
+                "mark": "current",
+                "freshPublication": true,
+                "laterPages": ["9007199254740993", "9007199254740995"]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "stateRetired": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": { "type": "state", "views": [] }
+    },
+    "result": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "reply", "callId": 1, "operation": "get_panel_result",
+        "payload": {
+          "request": "9223372036854775811",
+          "result": {
+            "space": "/work",
+            "panel": "@detail/7/0",
+            "resultId": "9007199254740993",
+            "descriptorHash": "abababababababababababababababababababababababababababababababab",
+            "kindHash": null,
+            "descriptor": {
+              "record_type": "combine/row@1",
+              "columns": [
+                { "id": "title", "label": "Title", "type": "text" },
+                { "id": "state", "label": "State", "type": "state" }
+              ],
+              "x_axis": null
+            },
+            "result": {
+              "schema": "combine/row@1",
+              "records": [{ "title": "Fix it", "state": "open" }],
+              "errors": []
+            },
+            "recordBytes": [33],
+            "envelopeBytes": 49,
+            "appended": "12",
+            "linesDropped": "3"
+          }
+        }
+      }
+    },
+    "kind": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "reply", "callId": 2, "operation": "get_kind",
+        "payload": {
+          "request": "9223372036854775812",
+          "hash": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+          "definitionJson": "{\"version\":1, \"title\":\"Issues\", \"record\":\"combine/log@1\", \"view\":{}}"
+        }
+      }
+    },
+    "manifest": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "reply", "callId": 3, "operation": "get_execution_manifest",
+        "payload": {
+          "request": "9223372036854775813",
+          "manifest": {
+            "space": "/work",
+            "panel": "@detail/7/0",
+            "manifestHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "approved": false,
+            "manifest": "{\"version\":1}",
+            "params": [{ "name": "state", "value": "open", "from": "setting", "setting": "gh.state" }],
+            "unapprovedSettings": ["gh.state"],
+            "also": ["issues"]
+          }
+        }
+      }
+    },
+    "approved": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "reply", "callId": 4, "operation": "approve_panel",
+        "payload": {
+          "request": "9223372036854775814",
+          "panel": "@detail/7/0",
+          "manifestHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    },
+    "refreshAdmitted": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "reply", "callId": 5, "operation": "request_panel_refresh",
+        "payload": { "request": "9223372036854775815", "panel": "@detail/7/0", "outcome": "admitted" }
+      }
+    },
+    "refreshIgnored": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "reply", "callId": 5, "operation": "request_panel_refresh",
+        "payload": { "request": "9223372036854775815", "panel": "@detail/7/0", "outcome": "ignored" }
+      }
+    },
+    "pagePublished": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "reply", "callId": 6, "operation": "request_page",
+        "payload": {
+          "request": "9223372036854775816", "panel": "@detail/7/0", "outcome": "published",
+          "resultId": "9007199254740995"
+        }
+      }
+    },
+    "pageFailed": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "reply", "callId": 6, "operation": "request_page",
+        "payload": {
+          "request": "9223372036854775816", "panel": "@detail/7/0", "outcome": "failed",
+          "code": "loader_failed", "message": "the loader exited with status 1"
+        }
+      }
+    },
+    "pageSuperseded": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "reply", "callId": 6, "operation": "request_page",
+        "payload": { "request": "9223372036854775816", "panel": "@detail/7/0", "outcome": "superseded" }
+      }
+    },
+    "pageRefused": {
+      "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+      "event": {
+        "type": "reply", "callId": 6, "operation": "request_page",
+        "payload": {
+          "request": "9223372036854775816", "panel": "@detail/7/0", "outcome": "refused",
+          "code": "not_offered", "message": "the cursor isn't the panel's next page; the list has changed since it was shown"
+        }
+      }
+    },
+    "errors": {
+      "get_panel_result": {
+        "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+        "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+        "event": {
+          "type": "error", "callId": 1, "operation": "get_panel_result",
+          "code": "result_gone", "message": "the result is gone"
+        }
+      },
+      "get_kind": {
+        "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+        "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+        "event": {
+          "type": "error", "callId": 2, "operation": "get_kind",
+          "code": "invalid_request", "message": "the kind was not offered"
+        }
+      },
+      "get_execution_manifest": {
+        "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+        "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+        "event": {
+          "type": "error", "callId": 3, "operation": "get_execution_manifest",
+          "code": "unknown_panel", "message": "the detail panel is gone"
+        }
+      },
+      "approve_panel": {
+        "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+        "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+        "event": {
+          "type": "error", "callId": 4, "operation": "approve_panel",
+          "code": "manifest_changed", "message": "the execution manifest changed"
+        }
+      },
+      "request_panel_refresh": {
+        "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+        "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+        "event": {
+          "type": "error", "callId": 5, "operation": "request_panel_refresh",
+          "code": "unknown_panel", "message": "the detail panel is gone"
+        }
+      },
+      "request_page": {
+        "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+        "token": "0123456789abcdef0123456789abcdef", "activation": "2",
+        "event": {
+          "type": "error", "callId": 6, "operation": "request_page",
+          "code": "unknown_space", "message": "the space is gone"
+        }
+      }
+    }
   }
 }
