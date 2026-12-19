@@ -288,7 +288,10 @@ Once the app has quit and the core is stopped, define the cleanup below in the l
 can touch only `com.squashmerge.combine.m4d3`: every path and the preferences domain are spelled
 from that fixed name, never from a variable, and it refuses to build any path until the account's
 home from the directory service is a non-empty absolute path to an existing directory (not a
-link) with a `Library` folder. Without an argument it only prints what it would remove.
+link) with a `Library` folder. Without an argument it only prints what it would remove. With
+`--delete` it tries every item and exits nonzero if any removal (`rm` or `defaults delete`)
+failed, even when the items after it were absent; then the cleanup is incomplete, so look at what
+it named.
 
 ```sh
 m4d3_webkit_cleanup() (
@@ -309,6 +312,7 @@ m4d3_webkit_cleanup() (
     exit 1
   fi
   lib="$home/Library"
+  failed=0
   for path in "$lib/WebKit/com.squashmerge.combine.m4d3" \
     "$lib/Caches/com.squashmerge.combine.m4d3" \
     "$lib/HTTPStorages/com.squashmerge.combine.m4d3" \
@@ -316,7 +320,12 @@ m4d3_webkit_cleanup() (
     "$lib/Saved Application State/com.squashmerge.combine.m4d3.savedState"; do
     if [ -e "$path" ] || [ -L "$path" ]; then
       if [ -n "$delete" ]; then
-        /bin/rm -rf -- "$path" && echo "removed $path"
+        if /bin/rm -rf -- "$path" && [ ! -e "$path" ] && [ ! -L "$path" ]; then
+          echo "removed $path"
+        else
+          echo "could not remove $path" >&2
+          failed=1
+        fi
       else
         echo "would remove $path"
       fi
@@ -324,12 +333,17 @@ m4d3_webkit_cleanup() (
   done
   if [ -e "$lib/Preferences/com.squashmerge.combine.m4d3.plist" ]; then
     if [ -n "$delete" ]; then
-      /usr/bin/defaults delete com.squashmerge.combine.m4d3 &&
+      if /usr/bin/defaults delete com.squashmerge.combine.m4d3; then
         echo "deleted the preferences of com.squashmerge.combine.m4d3"
+      else
+        echo "could not delete the preferences of com.squashmerge.combine.m4d3" >&2
+        failed=1
+      fi
     else
       echo "would delete the preferences of com.squashmerge.combine.m4d3"
     fi
   fi
+  exit "$failed"
 )
 m4d3_webkit_cleanup
 ```
