@@ -103,6 +103,8 @@ impl Lane {
         assert!(!daemon.join("wire.sock").exists());
         assert!(!daemon.join("trust.json").exists());
         assert!(!daemon.join("plugins").exists());
+        // The installer helper's lock, which the launcher waits on before removing the root.
+        assert!(fs::symlink_metadata(root.join("install.lock")).is_ok_and(|meta| meta.is_file()));
         let config: Value =
             serde_json::from_slice(&fs::read(daemon.join("daemon.json")).unwrap()).unwrap();
         assert_eq!(
@@ -492,6 +494,8 @@ fn install_fixture(lane: &Lane, config: &Path) -> String {
         .arg(&fixture)
         .arg(config.join("daemon.json"))
         .arg(lane.root.join("home"))
+        .arg(std::process::id().to_string())
+        .arg(lane.root.join("install.lock"))
         .output()
         .unwrap();
     assert!(

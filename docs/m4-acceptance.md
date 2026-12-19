@@ -281,35 +281,68 @@ don't get the app's environment. WebKit writes under the bundle identifier:
 Those are the folders another dedicated bundle of this app (the CSP probe's
 `com.squashmerge.combine.cspprobe`) left behind. None of it belongs to the installed app
 (`com.squashmerge.combine`), and the next run works either way, but nothing should outlive the
-run. Once the app has quit and the core is stopped, list what the run left, then remove it. The
-identifier check guards the paths; never widen the names to a pattern.
+run. The other places listed below are the per-bundle ones macOS can also use (cookies, window
+state restoration, preferences); this app's bundles haven't written them so far.
+
+Once the app has quit and the core is stopped, define the cleanup below in the launch shell. It
+can touch only `com.squashmerge.combine.m4d3`: every path and the preferences domain are spelled
+from that fixed name, never from a variable, and it refuses to build any path until the account's
+home from the directory service is a non-empty absolute path to an existing directory (not a
+link) with a `Library` folder. Without an argument it only prints what it would remove.
 
 ```sh
-account_home=$(/usr/bin/dscl . -read "/Users/$(/usr/bin/id -un)" NFSHomeDirectory |
-  /usr/bin/sed -n 's/^NFSHomeDirectory: //p')
-lib="$account_home/Library"
-test "$identifier" = com.squashmerge.combine.m4d3 && test -d "$lib" &&
-  ls -d "$lib/WebKit/$identifier" "$lib/Caches/$identifier" \
-    "$lib/HTTPStorages/$identifier" "$lib/HTTPStorages/$identifier.binarycookies" \
-    "$lib/Saved Application State/$identifier.savedState" \
-    "$lib/Preferences/$identifier.plist" 2>/dev/null
+m4d3_webkit_cleanup() (
+  case $# in
+    0) delete= ;;
+    1) [ "$1" = --delete ] || { echo 'usage: m4d3_webkit_cleanup [--delete]' >&2; exit 2; }
+      delete=1 ;;
+    *) echo 'usage: m4d3_webkit_cleanup [--delete]' >&2; exit 2 ;;
+  esac
+  home=$(/usr/bin/dscl -plist . -read "/Users/$(/usr/bin/id -un)" NFSHomeDirectory |
+    /usr/bin/plutil -extract 'dsAttrTypeStandard:NFSHomeDirectory.0' raw -o - -) || home=
+  case $home in
+    /*) ;;
+    *) echo "no absolute account home: '$home'; nothing removed" >&2; exit 1 ;;
+  esac
+  if [ ! -d "$home" ] || [ -L "$home" ] || [ ! -d "$home/Library" ] || [ -L "$home/Library" ]; then
+    echo "the account home $home is not a directory with a Library folder; nothing removed" >&2
+    exit 1
+  fi
+  lib="$home/Library"
+  for path in "$lib/WebKit/com.squashmerge.combine.m4d3" \
+    "$lib/Caches/com.squashmerge.combine.m4d3" \
+    "$lib/HTTPStorages/com.squashmerge.combine.m4d3" \
+    "$lib/HTTPStorages/com.squashmerge.combine.m4d3.binarycookies" \
+    "$lib/Saved Application State/com.squashmerge.combine.m4d3.savedState"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      if [ -n "$delete" ]; then
+        /bin/rm -rf -- "$path" && echo "removed $path"
+      else
+        echo "would remove $path"
+      fi
+    fi
+  done
+  if [ -e "$lib/Preferences/com.squashmerge.combine.m4d3.plist" ]; then
+    if [ -n "$delete" ]; then
+      /usr/bin/defaults delete com.squashmerge.combine.m4d3 &&
+        echo "deleted the preferences of com.squashmerge.combine.m4d3"
+    else
+      echo "would delete the preferences of com.squashmerge.combine.m4d3"
+    fi
+  fi
+)
+m4d3_webkit_cleanup
 ```
 
-Expect the first two. The others are the per-bundle places macOS can also use (cookies, window
-state restoration, preferences); this app's bundles haven't written them so far, so look at any
-that appears before removing it, and record it in the results. Then:
+Expect the WebKit and Caches folders. Look at anything else it lists before going on, and
+record it in the results. Then delete:
 
 ```sh
-test "$identifier" = com.squashmerge.combine.m4d3 && test -d "$lib" &&
-  rm -rf -- "$lib/WebKit/$identifier" "$lib/Caches/$identifier" \
-    "$lib/HTTPStorages/$identifier" "$lib/HTTPStorages/$identifier.binarycookies" \
-    "$lib/Saved Application State/$identifier.savedState"
-if [ -f "$lib/Preferences/$identifier.plist" ]; then
-  /usr/bin/defaults delete "$identifier"
-fi
+m4d3_webkit_cleanup --delete
 ```
 
-`defaults delete` rather than `rm`, because the preferences daemon caches the file.
+The preferences go through `defaults delete`, not `rm`, because the preferences daemon caches
+the file.
 
 ### Packaged-app results
 

@@ -11,10 +11,13 @@
 # It builds the combine CLI and the test binary, then creates /tmp/chc.XXXXXX with its own
 # HC_SESSION, XDG paths and HOME, starts a core there and pins that core's id. The test binary
 # runs as this script's own child under an `env -i` allowlist. On exit, INT or TERM it stops that
-# child (TERM, then KILL, each only after `lane_check_own_child` on a fresh `ps` look), then stops
-# the core only after a fresh status reply carries the pinned, non-default id, and removes the
-# root. A root whose cleanup can't be verified is kept and named. Nothing here touches the
-# default core: every `hc` call goes through lane_hc against the private session only.
+# child (TERM, then KILL, each only after `lane_check_own_child` on a fresh `ps` look), waits for
+# the test's installer helper and its installer to be gone (install.lock, below), then stops the
+# core only after a fresh status reply carries the pinned, non-default id, and removes the root.
+# Every `hc` call runs under a deadline (within.py), so cleanup ends within about a minute even
+# when the core stops answering. A root whose cleanup can't be verified is kept and named.
+# Nothing here touches the default core: every `hc` call goes through lane_hc against the
+# private session only.
 set -eu
 umask 077
 
@@ -25,6 +28,7 @@ fail() {
 
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
 cd "$root"
+within="$root/crates/combined/tests/m4_plugin_kind/within.py"
 
 build_only=
 case $# in
@@ -84,9 +88,23 @@ pinned=
 test_pid=
 shown=0
 
+# hc_within SECONDS lane_hc|lane_hc_socket ARGS...: that `hc` call, in the lane's one
+# environment, given up after SECONDS (status 124; within.py kills and reaps its own `hc` child).
+hc_within() {
+  limit=$1
+  call=$2
+  shift 2
+  real_hc=$LANE_HC
+  LANE_HC=$python
+  hc_status=0
+  "$call" -I "$within" "$limit" "$real_hc" "$@" || hc_status=$?
+  LANE_HC=$real_hc
+  return "$hc_status"
+}
+
 core_id() {
   lane_check_kind "$LANE_SOCKET" socket || return 1
-  output=$(lane_hc_socket server status --json) || return 1
+  output=$(hc_within 5 lane_hc_socket server status --json) || return 1
   printf '%s\n' "$output" | "$python" -I -c '
 import json, re, sys
 core = json.load(sys.stdin)["core"]["id"]
@@ -95,41 +113,56 @@ if not re.fullmatch(r"[0-9a-f]{32}", core):
 print(core)'
 }
 
-# Stops the private core, only after a fresh status reply carries the pinned, non-default id,
-# then removes the root. Fails, keeping the root, when it can't verify that.
-core_down() {
+# Stops the private core, only when it was pinned at start and a fresh status reply carries that
+# pin, which is not a default id. Fails when it can't verify the stop.
+core_stop() {
+  [ -n "$pinned" ] || return 1
   lane_check_root "$LANE_ROOT" && lane_check_kind "$LANE_ROOT" dir &&
     lane_check_socket_path "$LANE_SOCKET" "$LANE_ROOT" "$LANE_SESSION" "$HOME" || return 1
-  if [ "$started" = 1 ]; then
-    # A start that was interrupted may still be bringing its socket up.
-    waited=0
-    while [ "$waited" -lt 100 ] && ! lane_check_kind "$LANE_SOCKET" socket; do
-      sleep 0.1
-      waited=$((waited + 1))
-    done
-    id=$(core_id) || return 1
-    # A core this script started in its fresh root before it read the id is its own.
-    if [ -z "$pinned" ]; then pinned=$id; fi
-    lane_check_not_default "$id" "$default_extra" && lane_check_core_id "$id" "$pinned" || return 1
-    output=$(lane_hc_socket server stop --json) || return 1
-    printf '%s\n' "$output" | "$python" -I -c '
-import json, sys
-sys.exit(0 if json.load(sys.stdin)["stopped"] is True else 1)' || return 1
-    # Do not ask for status again: hc can start a core when none is running.
-    waited=0
-    while [ "$waited" -lt 100 ] && [ -S "$LANE_SOCKET" ]; do
-      sleep 0.1
-      waited=$((waited + 1))
-    done
-    [ ! -e "$LANE_SOCKET" ] && [ ! -L "$LANE_SOCKET" ] || return 1
-  fi
-  # An interrupted test's installer helper (install-pty.py) stops within a moment of the test,
-  # and until then may still write into the root.
+  # A start that was interrupted may still be bringing its socket up.
   waited=0
-  while ! rm -rf -- "$LANE_ROOT" 2>/dev/null && [ "$waited" -lt 50 ]; do
+  while [ "$waited" -lt 100 ] && ! lane_check_kind "$LANE_SOCKET" socket; do
     sleep 0.1
     waited=$((waited + 1))
   done
+  id=$(core_id) || return 1
+  lane_check_not_default "$id" "$default_extra" && lane_check_core_id "$id" "$pinned" || return 1
+  output=$(hc_within 10 lane_hc_socket server stop --json) || return 1
+  printf '%s\n' "$output" | "$python" -I -c '
+import json, sys
+sys.exit(0 if json.load(sys.stdin)["stopped"] is True else 1)' || return 1
+  # Do not ask for status again: hc can start a core when none is running.
+  waited=0
+  while [ "$waited" -lt 100 ] && [ -S "$LANE_SOCKET" ]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  [ ! -e "$LANE_SOCKET" ] && [ ! -L "$LANE_SOCKET" ]
+}
+
+# True when no installer helper (install-pty.py) or installer holds install.lock: each takes it
+# before the installer starts and keeps it until it exits. A helper that takes it later finds the
+# test gone and starts nothing. Waits up to 10 s.
+helpers_gone() {
+  [ -f "$LANE_ROOT/install.lock" ] || return 0
+  "$python" -I -c '
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR)
+deadline = time.monotonic() + 10
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.1)' "$LANE_ROOT/install.lock"
+}
+
+# Removes the root: only this script's own fresh /tmp/chc.XXXXXX directory.
+root_remove() {
+  lane_check_root "$LANE_ROOT" && lane_check_kind "$LANE_ROOT" dir || return 1
+  rm -rf -- "$LANE_ROOT"
   [ ! -e "$LANE_ROOT" ]
 }
 
@@ -184,22 +217,33 @@ show_output() {
   shown=1
 }
 
-# On exit, INT or TERM: the test binary first, then the pinned core and the root.
+# On exit, INT or TERM: the test binary, its helpers, then the pinned core and the root. Bounded:
+# about 15 s for the test, 10 s for the helpers, and 45 s for the core.
 teardown() {
   rc=$?
   trap '' INT TERM
   trap - EXIT
-  keep=0
+  keep=
   if ! stop_test; then
     echo "m4-plugin-kind: could not stop the test binary $test_pid" >&2
-    keep=1
+    keep="the test binary may still run"
   fi
   show_output
   if [ -n "$LANE_ROOT" ]; then
-    if [ "$keep" = 0 ] && core_down; then
-      echo "m4-plugin-kind: checked the core pin, stopped the private core and removed $LANE_ROOT"
+    if [ -z "$keep" ] && ! helpers_gone; then
+      keep="the installer helper or its installer may still run"
+    fi
+    if [ "$started" = 1 ]; then
+      if core_stop; then
+        echo "m4-plugin-kind: checked the core pin and stopped the private core"
+      else
+        keep="${keep:+$keep; }its core may still run: the stop could not be verified"
+      fi
+    fi
+    if [ -z "$keep" ] && root_remove; then
+      echo "m4-plugin-kind: removed $LANE_ROOT"
     else
-      echo "m4-plugin-kind: cleanup could not be verified; kept $LANE_ROOT (session $LANE_SESSION)" >&2
+      echo "m4-plugin-kind: kept $LANE_ROOT (session ${LANE_SESSION:-none}): ${keep:-it could not be removed}" >&2
       if [ "$rc" -eq 0 ]; then rc=1; fi
     fi
   fi
@@ -211,10 +255,10 @@ trap 'exit 143' TERM
 
 LANE_ROOT=$(mktemp -d /tmp/chc.XXXXXX)
 lane_check_root "$LANE_ROOT" || fail "unexpected root $LANE_ROOT"
-lane_check_kind "$LANE_ROOT" dir
-[ "$(stat -f %Lp "$LANE_ROOT")" = 700 ]
 LANE_SESSION=c$(lane_root_suffix "$LANE_ROOT")
 LANE_SOCKET=$(lane_expected_socket "$LANE_ROOT" "$LANE_SESSION")
+lane_check_kind "$LANE_ROOT" dir
+[ "$(stat -f %Lp "$LANE_ROOT")" = 700 ]
 HOME="$LANE_ROOT/home"
 TMPDIR="$LANE_ROOT/tmp"
 lane_check_session "$LANE_SESSION" "$LANE_ROOT"
@@ -225,10 +269,21 @@ mkdir -m 700 "$LANE_ROOT/config/herdr-core"
 printf 'headless = "200x120"\nnotes = false\n' >"$LANE_ROOT/config/herdr-core/config.toml"
 printf '{"version":1,"backend":"herdr-core","herdr_core_socket":"%s","data_dir":"%s","socket":"%s"}\n' \
   "$LANE_SOCKET" "$LANE_ROOT/data" "$LANE_ROOT/daemon/wire.sock" >"$LANE_ROOT/daemon/daemon.json"
+: >"$LANE_ROOT/install.lock"
 
+# Start and pin as one step: an INT or TERM meanwhile is held until the pin is read, so
+# teardown never stops a core without a pin read at start.
+interrupted=
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
 started=1
-lane_hc server start --json >/dev/null
-pinned=$(core_id) || fail "the private core did not answer its status"
+if hc_within 20 lane_hc server start --json >/dev/null; then
+  pinned=$(core_id) || pinned=
+fi
+trap 'exit 130' INT
+trap 'exit 143' TERM
+[ -z "$interrupted" ] || exit "$interrupted"
+[ -n "$pinned" ] || fail "the private core did not start or answer its status"
 lane_check_not_default "$pinned" "$default_extra" || fail "refusing to use a default core"
 echo "m4-plugin-kind: lane $LANE_ROOT, session $LANE_SESSION, core $pinned"
 
