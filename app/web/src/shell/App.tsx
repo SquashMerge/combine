@@ -180,7 +180,6 @@ interface DetailOrigin {
   space: SpaceKey;
   watch(): boolean;
   panel: string;
-  tile: string | undefined;
   kindHash: string;
   collection: string;
   value: SelectionValue;
@@ -1907,9 +1906,7 @@ export function App({
     const collection = viewRowSite(gesture.element);
     if (collection === undefined) return;
     const origin = {
-      watch, space, panel: request.panelId, kindHash: request.kindHash, value,
-      tile: gesture.element.closest<HTMLElement>('[data-tile-id]')?.dataset.tileId,
-      collection,
+      watch, space, panel: request.panelId, kindHash: request.kindHash, value, collection,
     };
     const serial = detailSerial.current;
     if (gesture.via === 'enter') enterFence.current = true;
@@ -1992,9 +1989,9 @@ export function App({
     }
     const current = () => currentSpace() && origin.watch();
     const findOrigin = () => {
+      // Panel IDs are unique in this space's layout, even when a panel moves between tiles.
       const panel = [...canvas.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]')].find((node) =>
-        node.dataset.panelId === origin.panel && node.closest<HTMLElement>('[data-tile-id]')?.dataset.tileId === origin.tile
-        && viewElementIsLive(node));
+        node.dataset.panelId === origin.panel && viewElementIsLive(node));
       const draw = [...(panel?.querySelectorAll<HTMLElement>('[data-view-phase="drawn"]') ?? [])].find((node) =>
         node.dataset.kindHash === origin.kindHash && viewElementIsLive(node));
       return { panel, collection: draw === undefined ? null : findViewRows(draw, origin.collection) };

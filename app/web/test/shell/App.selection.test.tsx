@@ -414,6 +414,42 @@ describe('App private detail from the committed row', () => {
     expect(app.state.writes.at(-1)).toMatchObject({ state: { selectionState: { selected_issue: JSON.stringify(anotherRecord.ref) } } });
   });
 
+  it('returns focus to the originating Ref after its panel moves to another tile in the same watch', async () => {
+    const panels = new MemoryPanelPort();
+    const owners = holdDetailActivations(panels);
+    const app = await lists({ panels });
+    const oldRow = app.row('a').closest<HTMLElement>('[role="listitem"]')!;
+    expect(oldRow.closest('[data-tile-id="left"]')).not.toBeNull();
+    fireEvent.click(oldRow);
+    const [owner] = owners;
+    await finishDetail(owner!, panels);
+
+    const resultCount = panels.resultSends.length;
+    const kindCount = panels.kindSends.length;
+    act(() => app.layout.push(HOST_A, {
+      ...tileLayout, layoutRevision: '2' as DecimalU64,
+      root: { type: 'split', dir: 'h', ratio: 0.5,
+        a: { type: 'tile', id: 'left', panels: [], active: null },
+        b: { type: 'tile', id: 'right', panels: ['b', 'a'], active: 'a' } },
+    }));
+    await waitFor(() => expect(panels.resultSends[resultCount]).toMatchObject({ panel: 'a', resultId: '10' }));
+    await act(async () => panels.resultSends[resultCount]!.resolve(result('a', '10', [ROW])));
+    await act(async () => panels.kindSends[kindCount]!.resolve(definition()));
+    const movedRow = (await screen.findByText(ROW.title)).closest<HTMLElement>('[role="listitem"]')!;
+    expect(movedRow.closest('[data-tile-id="right"]')).not.toBeNull();
+    expect(oldRow.isConnected).toBe(false);
+    expect(app.layout.calls.filter((call) => call.kind === 'watch')).toHaveLength(1);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Issue detail' }));
+
+    const savedWrites = app.state.writes.length;
+    fireEvent.click(screen.getByTestId('detail-close'));
+    expect(document.activeElement).toBe(movedRow);
+    expect(owner!.retired).toBe(true);
+    expect(panels.selections).toHaveLength(1);
+    expect(panels.selections[0]?.valueJson).toBe(JSON.stringify(ROW.ref));
+    expect(app.state.writes).toHaveLength(savedWrites);
+  });
+
   it.each(['snapshot', 'append'] as const)('uses the winning %s result and index, not the recycled list position', async (mode) => {
     measureRows();
     const first = { ...firstRecord, title: 'Old offer' };

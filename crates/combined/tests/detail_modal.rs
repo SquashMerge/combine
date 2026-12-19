@@ -322,6 +322,17 @@ impl Draw {
         value: Value,
         pr: bool,
     ) -> Self {
+        Self::with_rows(trust, source, panel_params, settings, &[value], pr)
+    }
+
+    fn with_rows(
+        trust: Arc<FixedHostTrust>,
+        source: &str,
+        panel_params: Value,
+        settings: Value,
+        values: &[Value],
+        pr: bool,
+    ) -> Self {
         let engine = HeldLoaderEngine::new();
         let server = PanelServer::start(PanelServerConfig {
             host_trust: Some(trust.clone()),
@@ -365,21 +376,32 @@ impl Draw {
             _ => None,
         });
         assert!(engine.wait_for_runs(1));
-        let (record, key) = if pr {
-            (
-                json!({"type":"combine/pull_request@1","page":{"next_cursor":null,"truncated":false},"records":[{"ref":value,"title":"A change","state":"Open",
-                "author":"dev","url":"https://github.com/acme/other/pull/7","head":"feature","base":"main",
-                "updated_at":"2026-12-01T00:00:00Z"}]}),
-                "selected_pr",
-            )
+        let (record_type, key) = if pr {
+            ("combine/pull_request@1", "selected_pr")
         } else {
-            (
-                json!({"type":"combine/issue@1","page":{"next_cursor":(matches!(source, "append-fixture@1/list" | "future@1/list")).then_some("more"),"truncated":false},"records":[{"ref":value,"title":"A bug","state":"Open","native_state":"open",
-                "url":"https://example.test/item/7","labels":[],"assignees":[]}]}),
-                "selected_issue",
-            )
+            ("combine/issue@1", "selected_issue")
         };
-        held_result(&engine, 0, record);
+        let records: Vec<_> = values
+            .iter()
+            .map(|value| {
+                let id = value["id"].as_str().unwrap();
+                if pr {
+                    let scope = value["scope"].as_str().unwrap();
+                    json!({"ref":value,"title":"A change","state":"Open",
+                        "author":"dev","url":format!("https://github.com/{scope}/pull/{id}"),
+                        "head":"feature","base":"main","updated_at":"2026-12-01T00:00:00Z"})
+                } else {
+                    json!({"ref":value,"title":"A bug","state":"Open","native_state":"open",
+                        "url":format!("https://example.test/item/{id}"),"labels":[],"assignees":[]})
+                }
+            })
+            .collect();
+        let cursor = matches!(source, "append-fixture@1/list" | "future@1/list").then_some("more");
+        held_result(
+            &engine,
+            0,
+            json!({"type":record_type,"page":{"next_cursor":cursor,"truncated":false},"records":records}),
+        );
         let first = source_panel(&owner, |panel| panel.announcement.is_some())
             .announcement
             .unwrap();
@@ -390,24 +412,132 @@ impl Draw {
             trust,
             layout,
             first,
-            value,
+            value: values[0].clone(),
             key,
         }
     }
 
     fn row(&mut self, id: u64, index: u16) {
-        self.owner
-            .send(&ClientMessage::SelectDetailRow(SelectDetailRow::new(
-                RequestId(id),
-                self.server.space.0.clone(),
-                self.key.to_owned(),
-                SelectionJson::new(self.value.to_string()).unwrap(),
-                "list".to_owned(),
-                self.first.result_id,
-                self.first.result_id,
-                index,
-                self.first.target_generation,
-            )));
+        let row = self.row_message(id, index, &self.value);
+        self.owner.send(&row);
+    }
+
+    fn row_message(&self, id: u64, index: u16, value: &Value) -> ClientMessage {
+        ClientMessage::SelectDetailRow(SelectDetailRow::new(
+            RequestId(id),
+            self.server.space.0.clone(),
+            self.key.to_owned(),
+            SelectionJson::new(value.to_string()).unwrap(),
+            "list".to_owned(),
+            self.first.result_id,
+            self.first.result_id,
+            index,
+            self.first.target_generation,
+        ))
+    }
+}
+
+fn assert_inactive_tab(layout: &LayoutSnapshot, follower: &str) {
+    assert!(
+        matches!(&layout.root, LayoutNode::Tile { panels, active, .. }
+        if active.as_deref() == Some("list") && panels.iter().any(|panel| panel == follower))
+    );
+}
+
+fn assert_pinned_follower(
+    draw: &mut Draw,
+    panel: &str,
+    loader: &str,
+    record_type: &str,
+    next: &Value,
+    request: u64,
+) {
+    assert_ne!(&draw.value, next);
+    let space = draw.server.space.0.clone();
+    let row = draw.row_message(request + 2, 1, next);
+    let first_run = draw.engine.runs();
+    let shown = manifest(&mut draw.owner, &space, panel, request);
+    assert!(!shown.approved);
+    let notices = approve(
+        &mut draw.owner,
+        &space,
+        panel,
+        shown.manifest_hash,
+        request + 1,
+    );
+    assert!(notices.iter().all(|notice| notice.views.is_empty()));
+
+    let finish_run = |slot, reference: &Value| {
+        assert!(draw.engine.wait_for_runs(slot + 1), "{panel} did not run");
+        let run = draw.engine.run(slot);
+        assert_eq!(run.request.source, loader);
+        let selection = run.request.selection.unwrap();
+        assert_eq!(selection.last.as_deref(), Some(draw.key));
+        assert_eq!(&selection.state[draw.key], reference);
+        held_result(&draw.engine, slot, json!({"type":record_type,"records":[]}));
+    };
+    let public_result = |client: &WireClient, previous| {
+        receive(client, ANSWER_WAIT, |message| match message {
+            DaemonMessage::Panels(panels) => {
+                let follower = panels.panels.iter().find(|item| item.id == panel)?;
+                assert_ne!(follower.state, PanelState::Failed, "{:?}", follower.error);
+                let result = follower.plugin.as_ref()?.announcement.as_ref()?;
+                (result.mark == ResultMark::Current && Some(result.result_id) != previous)
+                    .then_some(result.result_id)
+            }
+            DaemonMessage::DetailModalState(state) if !state.views.is_empty() => {
+                panic!("a placed follower must not open a modal: {state:?}")
+            }
+            _ => None,
+        })
+    };
+    finish_run(first_run, &draw.value);
+    let first_result = public_result(&draw.owner, None);
+
+    draw.owner.send(&row);
+    let selected = receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::DetailRowSelected(reply) if reply.request == RequestId(request + 2) => {
+            Some(reply)
+        }
+        DaemonMessage::Error(error) if error.request == Some(RequestId(request + 2)) => {
+            panic!("{error:?}")
+        }
+        DaemonMessage::DetailModalState(state) if !state.views.is_empty() => {
+            panic!("a placed follower must not open a modal: {state:?}")
+        }
+        _ => None,
+    });
+    assert_eq!(selected.space, space);
+    assert_eq!(selected.key, draw.key);
+    let DetailRowSelectedOutcome::Applied {
+        value,
+        detail_outcome,
+    } = selected.outcome
+    else {
+        panic!("a different winning Ref must update the ordinary selection: {selected:?}");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(value.as_str()).unwrap(),
+        *next
+    );
+    assert_eq!(detail_outcome, DetailOutcome::Pinned);
+
+    finish_run(first_run + 1, next);
+    public_result(&draw.owner, Some(first_result));
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while let Some(message) = draw
+        .owner
+        .recv_within(deadline.saturating_duration_since(Instant::now()))
+    {
+        if let DaemonMessage::DetailModalState(state) = message {
+            assert!(
+                state.views.is_empty(),
+                "unexpected private activation: {state:?}"
+            );
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
     }
 }
 
@@ -422,16 +552,21 @@ fn changing_watched_space_supersedes_an_owed_private_page() {
 }
 
 fn private_diff_page_lifetime(switch_space: bool) {
-    let mut draw = Draw::open(
-        "github",
+    let trust = Arc::new(FixedHostTrust::new());
+    install(&trust, "github");
+    let selected = json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"});
+    let mut next = selected.clone();
+    next["id"] = json!("8");
+    let mut draw = Draw::with_rows(
+        trust,
         "github@2/pull-requests",
         json!({}),
         json!({}),
-        json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"}),
+        &[selected, next.clone()],
         true,
     );
     let space = draw.server.space.0.clone();
-    draw.row(3, 1);
+    draw.row(3, 2);
     assert_eq!(outcome(&draw.owner, 3), DetailOutcome::StaleSource);
     draw.row(4, 0);
     assert_eq!(outcome(&draw.owner, 4), DetailOutcome::Opened);
@@ -722,18 +857,34 @@ fn private_diff_page_lifetime(switch_space: bool) {
             },
         ],
     }));
-    receive(&draw.owner, PROGRESS, |message| match message {
-        DaemonMessage::PageRequested(page) if page.request == RequestId(81) => {
-            assert_eq!(page.outcome, PageRequestedOutcome::Superseded);
-            Some(())
+    let (mut placed, mut superseded) = (false, false);
+    receive(&draw.owner, PROGRESS, |message| {
+        match message {
+            DaemonMessage::Layout(reply) if reply.request == Some(RequestId(6)) => {
+                assert_inactive_tab(&reply.layout, "checks");
+                placed = true;
+            }
+            DaemonMessage::PageRequested(page) if page.request == RequestId(81) => {
+                assert_eq!(page.outcome, PageRequestedOutcome::Superseded);
+                superseded = true;
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(6)) => {
+                panic!("{error:?}")
+            }
+            _ => {}
         }
-        DaemonMessage::Error(error) if error.request == Some(RequestId(6)) => panic!("{error:?}"),
-        _ => None,
+        (placed && superseded).then_some(())
     });
     held_result(&draw.engine, 4, diff("b.txt", None));
     barrier(&mut draw.owner, 13);
-    draw.row(14, 0);
-    assert_eq!(outcome(&draw.owner, 14), DetailOutcome::Pinned);
+    assert_pinned_follower(
+        &mut draw,
+        "checks",
+        include_str!("../../../plugins/github/checks.js"),
+        "combine/check@1",
+        &next,
+        14,
+    );
     for (i, call) in calls(50, result, generation).iter().enumerate() {
         draw.owner.send(call);
         refused(
@@ -1558,7 +1709,14 @@ fn jira_detail_counts_as_an_inactive_pin_for_both_read_keys() {
         if pr {
             install(&trust, "github");
         }
-        let mut draw = Draw::with_install(
+        let selected = if pr {
+            json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"})
+        } else {
+            json!({"backend":"jira","site":"company.atlassian.net","scope":"LIST","id":"LIST-7"})
+        };
+        let mut next = selected.clone();
+        next["id"] = if pr { json!("8") } else { json!("LIST-8") };
+        let mut draw = Draw::with_rows(
             trust,
             if pr {
                 "github@2/pull-requests"
@@ -1571,11 +1729,7 @@ fn jira_detail_counts_as_an_inactive_pin_for_both_read_keys() {
                 json!({"project":"LIST","site":"company.atlassian.net"})
             },
             json!({}),
-            if pr {
-                json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"})
-            } else {
-                json!({"backend":"jira","site":"company.atlassian.net","scope":"LIST","id":"LIST-7"})
-            },
+            &[selected, next.clone()],
             pr,
         );
         draw.server.store.write_outside(
@@ -1613,19 +1767,33 @@ fn jira_detail_counts_as_an_inactive_pin_for_both_read_keys() {
                 },
             ],
         }));
-        receive(&draw.owner, PROGRESS, |message| match message {
-            DaemonMessage::DetailModalState(state)
-                if state.activation == RequestId(3) && state.views.is_empty() =>
-            {
-                Some(())
+        let (mut placed, mut retired) = (false, false);
+        receive(&draw.owner, PROGRESS, |message| {
+            match message {
+                DaemonMessage::Layout(reply) if reply.request == Some(RequestId(4)) => {
+                    assert_inactive_tab(&reply.layout, "jira");
+                    placed = true;
+                }
+                DaemonMessage::DetailModalState(state)
+                    if state.activation == RequestId(3) && state.views.is_empty() =>
+                {
+                    retired = true;
+                }
+                DaemonMessage::Error(error) if error.request == Some(RequestId(4)) => {
+                    panic!("{error:?}")
+                }
+                _ => {}
             }
-            DaemonMessage::Error(error) if error.request == Some(RequestId(4)) => {
-                panic!("{error:?}")
-            }
-            _ => None,
+            (placed && retired).then_some(())
         });
-        draw.row(5, 0);
-        assert_eq!(outcome(&draw.owner, 5), DetailOutcome::Pinned);
+        assert_pinned_follower(
+            &mut draw,
+            "jira",
+            include_str!("../../../plugins/jira/issue-detail.js"),
+            "combine/issue_detail@1",
+            &next,
+            5,
+        );
     }
 }
 
@@ -1924,6 +2092,176 @@ fn future_read_contract_and_pinned_role() {
         draw.row(4, 0);
         assert_eq!(outcome(&draw.owner, 4), expected, "{read:?} {member}");
     }
+}
+
+#[test]
+fn unresolved_detail_role_only_gates_when_reads_could_match() {
+    let trust = Arc::new(FixedHostTrust::new());
+    install(&trust, "github");
+    let contract = trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"pending-contract","release":"1.0.0","kinds":["list"]}"#,
+            ),
+            (
+                "kinds/list.json",
+                include_str!("../src/core/kinds/issue-list.json"),
+            ),
+        ],
+    );
+    trust.break_plugin(&contract, "the declared source kind is unavailable");
+    trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"future-pin","release":"1.0.0","kinds":["detail"],
+                    "detail_panels":[{"source":"source","targets":["other","matching","pending"]}],
+                    "panels":{
+                        "source":{"title":"Source","kind":"pending-contract@1/list","loader":"loader.js"},
+                        "other":{"title":"Other","kind":"future-pin@1/detail","loader":"loader.js",
+                            "reads":["combine@1/pr-list"]},
+                        "matching":{"title":"Matching","kind":"future-pin@1/detail","loader":"loader.js",
+                            "reads":["combine@1/issue-list"]},
+                        "pending":{"title":"Pending","kind":"future-pin@1/detail","loader":"loader.js",
+                            "reads":["pending-contract@1/list"]}
+                    }}"#,
+            ),
+            (
+                "kinds/detail.json",
+                include_str!("../src/core/kinds/issue-detail.json"),
+            ),
+            ("loader.js", "export default () => [];"),
+        ],
+    );
+    let mut draw = Draw::with_install(
+        trust,
+        "github@2/issues",
+        json!({}),
+        json!({}),
+        json!({"backend":"github","site":"github.com","scope":"acme/other","id":"7"}),
+        false,
+    );
+    let space = draw.server.space.0.clone();
+    for (id, panel_type) in [
+        ("other", "other"),
+        ("another", "other"),
+        ("matching", "matching"),
+        ("pending", "pending"),
+    ] {
+        draw.server.store.write_outside(
+            &draw.server.space,
+            &format!("panels/{id}/panel.json"),
+            json!({"version":1,"plugin":format!("future-pin@1/{panel_type}")})
+                .to_string()
+                .into_bytes(),
+        );
+    }
+    receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Panels(panels)
+            if ["other", "another", "matching", "pending"]
+                .iter()
+                .all(|id| panels.panels.iter().any(|panel| panel.id == *id)) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    let place = |draw: &mut Draw, request, add: Option<&str>, remove: Option<&str>| {
+        let mut ops = Vec::new();
+        if let Some(panel) = remove {
+            ops.push(LayoutOp::RemovePanel {
+                panel: panel.to_owned(),
+            });
+        }
+        if let Some(panel) = add {
+            ops.push(LayoutOp::AddPanel {
+                panel: panel.to_owned(),
+                tile: Some("main".to_owned()),
+            });
+        }
+        draw.owner.send(&ClientMessage::MutateLayout(MutateLayout {
+            request: RequestId(request),
+            space: space.clone(),
+            base_layout_revision: draw.layout.layout_revision,
+            ops,
+        }));
+        draw.layout = receive(&draw.owner, ANSWER_WAIT, |message| match message {
+            DaemonMessage::Layout(layout) if layout.request == Some(RequestId(request)) => {
+                Some(layout.layout)
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                panic!("{error:?}")
+            }
+            _ => None,
+        });
+        assert!(matches!(&draw.layout.root, LayoutNode::Tile { panels, .. }
+            if add.is_none_or(|id| panels.iter().any(|panel| panel == id))
+                && remove.is_none_or(|id| panels.iter().all(|panel| panel != id))));
+    };
+    place(&mut draw, 3, Some("other"), None);
+    let shown = manifest(&mut draw.owner, &space, "other", 4);
+    let text: Value = serde_json::from_str(&shown.manifest).unwrap();
+    assert_eq!(text["reads"].as_array().unwrap().len(), 1);
+    assert_eq!(text["reads"][0]["key"], "selected_pr");
+
+    draw.row(5, 0);
+    assert_eq!(
+        outcome(&draw.owner, 5),
+        DetailOutcome::Opened,
+        "settled reads omit the clicked key even though the declared source is unavailable"
+    );
+    let opened = snapshot(&draw.owner, 5, |state| !state.views.is_empty());
+    let view = &opened.views[0];
+    let hash = view.plugin.manifest_hash.as_ref().unwrap();
+    let approve_view = |request| {
+        ClientMessage::ApprovePanel(ApprovePanel {
+            request: RequestId(request),
+            space: space.clone(),
+            panel: view.panel.clone(),
+            manifest_hash: hash.clone(),
+        })
+    };
+
+    place(&mut draw, 6, Some("another"), None);
+    let shown = manifest(&mut draw.owner, &space, &view.panel, 7);
+    assert_eq!(&shown.manifest_hash, hash);
+    assert!(!shown.approved);
+
+    for (request, candidate, remove) in [(8, "matching", None), (11, "pending", Some("matching"))] {
+        place(&mut draw, request, Some(candidate), remove);
+        draw.row(request + 1, 0);
+        assert_eq!(
+            outcome(&draw.owner, request + 1),
+            DetailOutcome::NotReady,
+            "{candidate} could still be a matching pin"
+        );
+        draw.owner.send(&approve_view(request + 2));
+        receive(&draw.owner, PROGRESS, |message| match message {
+            DaemonMessage::Error(error) if error.request == Some(RequestId(request + 2)) => {
+                assert_eq!(error.code, ErrorCode::ManifestChanged, "{error:?}");
+                Some(())
+            }
+            DaemonMessage::PanelApproved(reply) if reply.request == RequestId(request + 2) => {
+                panic!("{candidate} did not fence the active modal's approval")
+            }
+            _ => None,
+        });
+        assert_eq!(draw.engine.runs(), 1);
+        assert!(draw
+            .trust
+            .recorded()
+            .iter()
+            .all(|approval| approval.panel == "list"));
+    }
+
+    place(&mut draw, 14, None, Some("pending"));
+    approve(&mut draw.owner, &space, &view.panel, hash.clone(), 15);
+    assert!(draw.engine.wait_for_runs(2));
+    let selection = draw.engine.run(1).request.selection.unwrap();
+    assert_eq!(selection.state[draw.key], draw.value);
 }
 
 #[test]
