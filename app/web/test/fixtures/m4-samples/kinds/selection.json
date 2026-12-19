@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "title": "Sample selection",
+  "record": {
+    "type": "object",
+    "properties": {
+      "applied": { "type": "string" }
+    },
+    "required": ["applied"],
+    "additionalProperties": false
+  },
+  "view": {
+    "node": "text",
+    "value": "/applied",
+    "empty": { "node": "empty", "text": "No sample selected" }
+  }
+}
