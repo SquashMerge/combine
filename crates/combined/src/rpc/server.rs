@@ -54,7 +54,7 @@ use crate::core::{
     ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience, AutomaticClear,
     BuiltIn, BuiltInNote, ClearReason, ClientRender, ConnectionId, CreateLanding, DeleteFailure,
     DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal, EventBus, EventDelivery,
-    EventStreams, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
+    EventStreams, LastGood, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
     ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
     PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
     PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
@@ -186,8 +186,8 @@ struct ConnState {
     /// A page run in a space of one of `page_asks` ended, or something announced there changed,
     /// since the last flush, so an ask may be answerable.
     page_asks_due: bool,
-    /// The `get_panel_result` requests not answered yet. A flush answers the oldest one, after
-    /// the connection's terminal output, once the writer has written the answer before it.
+    /// The `get_panel_result` requests not answered yet. A flush answers the oldest answerable
+    /// pull, after the connection's terminal output, once the preceding answer is written.
     /// With `results_unwritten`, at most [`RESULT_REQUESTS_MAX`].
     result_out: VecDeque<ResultOut>,
     /// The result answers handed to the writer whose frames it hasn't written yet, 0 or 1:
@@ -287,7 +287,59 @@ struct ResultOut {
     result_id: u64,
     selected_watch_generation: u64,
     offer: Option<ResultOffer>,
-    private: Option<RequestId>,
+    /// The private activation and its checked watch epoch.
+    private: Option<(RequestId, u64)>,
+}
+
+enum PrivateResult<'a> {
+    Waiting,
+    Current(&'a LastGood),
+    Gone,
+    Refused(ErrorCode, &'static str),
+}
+
+impl ResultOut {
+    fn private_result<'a>(
+        &self,
+        terminals: &TerminalList,
+        layouts: &Layouts,
+        scheduler: &'a Scheduler,
+        conn: ConnectionId,
+        epoch: u64,
+        active: Option<&ActiveDetail>,
+    ) -> PrivateResult<'a> {
+        let (activation, admitted_epoch) = self.private.expect("private result pull");
+        let active = match detail_scope(
+            terminals,
+            layouts,
+            conn,
+            &self.space,
+            &self.panel,
+            active.filter(|_| epoch == admitted_epoch),
+            Some(activation),
+        ) {
+            Ok(active) => active,
+            Err((code, message)) => return PrivateResult::Refused(code, message),
+        };
+        let Some(offer) = self.offer.as_ref().filter(|asked| {
+            active.offers.get(&self.panel).is_some_and(|latest| {
+                asked.first_page() == latest.first_page() && latest.names(self.result_id)
+            })
+        }) else {
+            return PrivateResult::Gone;
+        };
+        match scheduler.detail_offered_result(
+            &self.space,
+            conn,
+            &self.panel,
+            offer.first_page(),
+            self.result_id,
+        ) {
+            Ok(good) => PrivateResult::Current(good),
+            Err(SelectionReadRefusal::NotReady) => PrivateResult::Waiting,
+            Err(_) => PrivateResult::Gone,
+        }
+    }
 }
 
 const DETAIL_HANDLES_MAX: usize = 64;
@@ -3082,7 +3134,7 @@ impl Server {
             result_id: get.result_id,
             selected_watch_generation: state.selected_watch_generation,
             offer,
-            private: private.map(|active| active.row.request),
+            private: private.map(|active| (active.row.request, state.detail.epoch)),
         });
     }
 
@@ -3963,7 +4015,22 @@ impl Server {
                     ) != active.sent.views
                 })
                 || state.page_asks_due
-                || !state.result_out.is_empty()
+                // A queue of fenced pulls alone must not arm another flush. The turn that
+                // settles or invalidates their authority checks the queue again.
+                || state.result_out.iter().any(|ask| {
+                    ask.private.is_none()
+                        || !matches!(
+                            ask.private_result(
+                                &self.terminals,
+                                &self.layouts,
+                                &self.scheduler,
+                                *conn,
+                                state.detail.epoch,
+                                state.detail.active.as_ref(),
+                            ),
+                            PrivateResult::Waiting
+                        )
+                })
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || (state.plugins_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
@@ -5834,24 +5901,41 @@ impl Server {
             // going out, so this is what keeps terminal output behind at most one result frame
             // of about 1 MiB. The answer counts as unanswered until the writer has written it.
             let mut results = 0;
-            let ask = if state.results_unwritten.load(Ordering::SeqCst) == 0 {
-                state.result_out.pop_front()
-            } else {
-                None
-            };
-            if let Some(ask) = ask {
-                results = 1;
-                state.results_unwritten.fetch_add(1, Ordering::SeqCst);
-                batch.push(result_answer(
-                    panel_world,
-                    &self.layouts,
-                    &self.terminals,
-                    self.stream_host.as_ref(),
-                    conn,
-                    state.selected_watch_generation,
-                    ask,
-                    private,
-                ));
+            if state.results_unwritten.load(Ordering::SeqCst) == 0 {
+                let answer = state
+                    .result_out
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, ask)| {
+                        let message = if ask.private.is_some() {
+                            let result = ask.private_result(
+                                &self.terminals,
+                                &self.layouts,
+                                &self.scheduler,
+                                conn,
+                                state.detail.epoch,
+                                private,
+                            );
+                            private_result_answer(ask, result)?
+                        } else {
+                            result_answer(
+                                panel_world,
+                                &self.layouts,
+                                &self.terminals,
+                                self.stream_host.as_ref(),
+                                conn,
+                                state.selected_watch_generation,
+                                ask,
+                            )
+                        };
+                        Some((index, message))
+                    });
+                if let Some((index, answer)) = answer {
+                    state.result_out.remove(index);
+                    results = 1;
+                    state.results_unwritten.fetch_add(1, Ordering::SeqCst);
+                    batch.push(answer);
+                }
             }
             if batch.is_empty() {
                 continue;
@@ -6159,8 +6243,26 @@ fn page_refusal_answer(
     }
 }
 
-/// The answer to a `get_panel_result`, read from the scheduler at the flush.
-#[allow(clippy::too_many_arguments)]
+fn private_result_answer(ask: &ResultOut, result: PrivateResult<'_>) -> Option<DaemonMessage> {
+    Some(match result {
+        PrivateResult::Waiting => return None,
+        PrivateResult::Current(good) => {
+            panel_result(ask.request, &ask.space, &ask.panel, good, None)
+                .map(DaemonMessage::PanelResult)
+                .unwrap_or_else(|why| {
+                    detail_error(ask.request, ErrorCode::Internal, why.to_string())
+                })
+        }
+        PrivateResult::Gone => detail_error(
+            ask.request,
+            ErrorCode::ResultGone,
+            format!("the result {} is no longer offered", ask.result_id),
+        ),
+        PrivateResult::Refused(code, message) => detail_error(ask.request, code, message),
+    })
+}
+
+/// The answer to an ordinary `get_panel_result`, read from the scheduler at the flush.
 fn result_answer(
     world: PanelReadWorld<'_>,
     layouts: &Layouts,
@@ -6168,8 +6270,7 @@ fn result_answer(
     streams: Option<&StreamHost>,
     conn: ConnectionId,
     selected_watch_generation: u64,
-    ask: ResultOut,
-    active: Option<&ActiveDetail>,
+    ask: &ResultOut,
 ) -> DaemonMessage {
     let PanelReadWorld {
         panels,
@@ -6183,8 +6284,9 @@ fn result_answer(
         result_id,
         selected_watch_generation: admitted_watch,
         offer,
-        private,
+        ..
     } = ask;
+    let (request, result_id) = (*request, *result_id);
     let refused = |code, message| {
         DaemonMessage::Error(ErrorMessage {
             code,
@@ -6193,68 +6295,24 @@ fn result_answer(
             attachment: None,
         })
     };
-    if let Some(activation) = private {
-        let active = match detail_scope(
-            terminals,
-            layouts,
-            conn,
-            &space,
-            &panel,
-            active,
-            Some(activation),
-        ) {
-            Ok(active) => active,
-            Err((code, message)) => return refused(code, message.to_owned()),
-        };
-        let accepted =
-            offer
-                .as_ref()
-                .zip(active.offers.get(&panel))
-                .is_some_and(|(asked, latest)| {
-                    asked.first_page() == latest.first_page() && latest.names(result_id)
-                });
-        let current = scheduler.detail_views(&space, conn, std::slice::from_ref(&panel));
-        let still_offered = current
-            .first()
-            .and_then(|view| view.plugin.announcement.as_ref())
-            .is_some_and(|actual| {
-                offer.as_ref().is_some_and(|offer| {
-                    actual.result_id == offer.result_id
-                        && actual.target_generation == Some(offer.target_generation)
-                        && (actual.result_id == result_id
-                            || actual.later_pages.contains(&result_id))
-                })
-            });
-        if accepted && still_offered {
-            if let Some(good) = scheduler.detail_result(&space, conn, &panel, result_id) {
-                return panel_result(request, &space, &panel, good, None)
-                    .map(DaemonMessage::PanelResult)
-                    .unwrap_or_else(|why| refused(ErrorCode::Internal, why.to_string()));
-            }
-        }
-        return refused(
-            ErrorCode::ResultGone,
-            format!("the result {result_id} is no longer offered"),
-        );
-    }
     let no_result = || format!("the panel {panel} has no loader result; get_panel fetches it");
-    if !terminals.space_listed(&space) {
+    if !terminals.space_listed(space) {
         return refused(
             ErrorCode::UnknownSpace,
             "the host lists no such space".to_owned(),
         );
     }
-    if let Err((code, message)) = plugin_target(panels, layouts, conn, &space, &panel, no_result) {
+    if let Err((code, message)) = plugin_target(panels, layouts, conn, space, panel, no_result) {
         return refused(code, message);
     }
-    let dependent = scheduler.is_dependent(&space, &panel);
+    let dependent = scheduler.is_dependent(space, panel);
     if dependent {
         // A selected pull, of the first page or of a later page the offer listed, is tied to
         // that offer and to the watch it was admitted under (Version 20, Selected result pulls).
-        let announcements = scheduler.client_announcements(&space, conn, now);
-        let actual = announcements.get(&panel).and_then(|announced| {
+        let announcements = scheduler.client_announcements(space, conn, now);
+        let actual = announcements.get(panel).and_then(|announced| {
             let result = announced.result.as_ref()?;
-            let revision = panels.get(&space, &panel).ok()?.0.revision;
+            let revision = panels.get(space, panel).ok()?.0.revision;
             Some((
                 revision,
                 result.target_generation.unwrap_or(result.generation),
@@ -6262,15 +6320,15 @@ fn result_answer(
             ))
         });
         let current = actual.is_some() && offer.as_ref().map(ResultOffer::first_page) == actual;
-        if !current || admitted_watch != selected_watch_generation {
+        if !current || *admitted_watch != selected_watch_generation {
             return refused(
                 ErrorCode::ResultGone,
                 format!("the result {result_id} is no longer the panel's current result"),
             );
         }
     }
-    if let Some(good) = scheduler.kept_page(&space, &panel, Audience::Client(conn), result_id) {
-        return match panel_result(request, &space, &panel, good, None) {
+    if let Some(good) = scheduler.kept_page(space, panel, Audience::Client(conn), result_id) {
+        return match panel_result(request, space, panel, good, None) {
             Ok(result) => DaemonMessage::PanelResult(result),
             Err(detail) => refused(
                 ErrorCode::Internal,
@@ -6292,13 +6350,13 @@ fn result_answer(
         });
     let good = if dependent {
         scheduler
-            .current_client_result(&space, &panel, conn, result_id)
+            .current_client_result(space, panel, conn, result_id)
             .ok()
     } else {
-        scheduler.current_result(&space, &panel, result_id).ok()
+        scheduler.current_result(space, panel, result_id).ok()
     };
     match good {
-        Some(good) => match panel_result(request, &space, &panel, good, stream) {
+        Some(good) => match panel_result(request, space, panel, good, stream) {
             Ok(result) => DaemonMessage::PanelResult(result),
             Err(detail) => refused(
                 ErrorCode::Internal,
@@ -7396,6 +7454,24 @@ mod tests {
                 };
                 messages
             }
+
+            async fn result_batch(&mut self, rig: &Rig, conn: ConnectionId) -> Vec<DaemonMessage> {
+                let Some(WriterCmd::Batch { messages, results }) =
+                    tokio::time::timeout(crate::testing::ANSWER_WAIT, self.queue.recv())
+                        .await
+                        .expect("the pull gets a writer batch")
+                else {
+                    panic!("expected a writer batch");
+                };
+                assert_eq!(results, 1);
+                // The test holds the writer, so draining the batch takes it off the in-flight count.
+                let state = &rig.server.conns[&conn];
+                assert_eq!(
+                    state.results_unwritten.fetch_sub(results, Ordering::SeqCst),
+                    1
+                );
+                messages
+            }
         }
 
         async fn detail_writer_draw() -> (Rig, ConnectionId, HeldWriter, u64) {
@@ -8151,7 +8227,7 @@ mod tests {
             ));
             assert_eq!(
                 state.result_out.front().unwrap().private,
-                Some(RequestId(3))
+                Some((RequestId(3), state.detail.epoch))
             );
             writer_row(&mut rig, owner, 9, source, 0);
             writer_barrier(&mut rig, witness, &mut witness_writer, 50);
@@ -8199,6 +8275,210 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn detail_writer_result_pull_resumes_after_layout_reread() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let mut issue = issue_row(7);
+            issue["updated_at"] = json!("2026-01-01T00:00:00Z");
+            let payload = json!({"type":"combine/issue_detail@1","records":[{
+                "issue":issue,"body_markdown":"Private issue body","comments":[]
+            }]});
+            let view = publish_private_draw(&mut rig, owner, &mut writer, source, payload.clone());
+            let offered = view.plugin.announcement.unwrap();
+            rig.server.layouts.apply_change(&rig.space);
+            assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+            rig.server.reconcile_detail_modals();
+            assert!(rig
+                .server
+                .scheduler
+                .detail_result(&rig.space, owner, &view.panel, offered.result_id)
+                .is_none());
+
+            let request = RequestId(4);
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::GetPanelResult(GetPanelResult {
+                    request,
+                    space: rig.space.0.clone(),
+                    panel: view.panel.clone(),
+                    result_id: offered.result_id,
+                }),
+            ));
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::WatchTerminals(combine_protocol::WatchTerminals {
+                    request: RequestId(5),
+                }),
+            ));
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            assert!(batch.iter().any(|message| matches!(
+                message, DaemonMessage::Terminals(list) if list.request == Some(RequestId(5))
+            )));
+            assert!(
+                !batch.iter().any(|message| matches!(message, DaemonMessage::PanelResult(_))
+                    || matches!(message, DaemonMessage::Error(error) if error.request == Some(request))),
+                "a paused pull must neither send its payload nor report eviction: {batch:?}"
+            );
+            assert!(!rig.server.has_pending(rig.server.clock.now()));
+
+            rig.server.apply_layout_outcome(LayoutOutcome::Read {
+                space: rig.space.clone(),
+                read: crate::core::LayoutRead::Missing,
+            });
+            assert!(rig.server.layouts.authoritative(&rig.space).is_some());
+            rig.server.reconcile_detail_modals();
+            assert!(rig.server.has_pending(rig.server.clock.now()));
+            rig.server.flush(rig.server.clock.now());
+            let messages = writer.result_batch(&rig, owner).await;
+            let [DaemonMessage::PanelResult(reply)] = messages.as_slice() else {
+                panic!("expected a result reply without a new offer: {messages:?}");
+            };
+            assert_eq!(reply.request, request);
+            assert_eq!(reply.space, rig.space.0);
+            assert_eq!(reply.panel, view.panel);
+            assert_eq!(reply.result_id, offered.result_id);
+            assert_eq!(
+                serde_json::from_str::<Value>(reply.result.as_str()).unwrap(),
+                payload
+            );
+            let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+            assert_eq!(active.row.request, RequestId(3));
+            assert_eq!(
+                active.sent.views[0].plugin.announcement.as_ref(),
+                Some(&offered)
+            );
+        }
+
+        #[tokio::test]
+        async fn detail_writer_result_pull_eviction_and_retirement_stay_terminal() {
+            let (mut rig, owner, mut writer, source) = detail_writer_source(Some(1)).await;
+            let diff = |path, next| {
+                json!({"type":"combine/diff@1","records":[{
+                    "path":path,"status":"Added","binary":false,"additions":1,"deletions":0,
+                    "patch":"@@ -0,0 +1 @@\n+text\n","truncated":false
+                }], "page":{"next_cursor":next,"truncated":false}})
+            };
+            let view = publish_private_draw(
+                &mut rig,
+                owner,
+                &mut writer,
+                source,
+                diff("base", Some("later")),
+            );
+            let load_page = |rig: &mut Rig, request, panel: &str, cursor: &str, payload| {
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::RequestPage(RequestPage {
+                        request: RequestId(request),
+                        space: rig.space.0.clone(),
+                        panel: panel.to_owned(),
+                        cursor: cursor.to_owned(),
+                    }),
+                ));
+                rig.server.scheduler.tick(rig.server.clock.now());
+                let order = rig
+                    .orders()
+                    .into_iter()
+                    .find(|order| order.panel == panel)
+                    .expect("the exact offered cursor was admitted");
+                writer_finish(rig, &order, payload);
+            };
+            load_page(&mut rig, 4, &view.panel, "later", diff("later", None));
+            rig.server.flush(rig.server.clock.now());
+            writer.batch();
+            let base = view.plugin.announcement.unwrap().result_id;
+            let later = rig.server.conns[&owner]
+                .detail
+                .active
+                .as_ref()
+                .unwrap()
+                .offers[&view.panel]
+                .later_pages[0];
+            assert_eq!(
+                rig.server.scheduler.page_cache_ids(&rig.space, &view.panel),
+                [later]
+            );
+
+            rig.server.layouts.apply_change(&rig.space);
+            for (request, panel, result_id) in [
+                (5, view.panel.as_str(), later),
+                (6, view.panel.as_str(), base),
+                (7, "issues", source),
+                (8, view.panel.as_str(), u64::MAX),
+                (9, "issues", source),
+            ] {
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::GetPanelResult(GetPanelResult {
+                        request: RequestId(request),
+                        space: rig.space.0.clone(),
+                        panel: panel.to_owned(),
+                        result_id,
+                    }),
+                ));
+            }
+            assert_eq!(
+                rig.server.conns[&owner].result_out.len(),
+                RESULT_REQUESTS_MAX
+            );
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.result_batch(&rig, owner).await;
+            assert_writer_error(&batch, 9, ErrorCode::InvalidRequest);
+            assert!(batch.iter().any(|message| matches!(message, DaemonMessage::PanelResult(reply)
+                if reply.request == RequestId(7) && reply.panel == "issues" && reply.result_id == source)));
+            rig.server.flush(rig.server.clock.now());
+            assert_writer_error(
+                &writer.result_batch(&rig, owner).await,
+                8,
+                ErrorCode::ResultGone,
+            );
+            assert!(!rig.server.has_pending(rig.server.clock.now()));
+
+            // The public append evicts the private page from the one-entry page cache. No new
+            // snapshot has withdrawn the owner's offer, and the layout is still fenced.
+            load_page(
+                &mut rig,
+                10,
+                "issues",
+                "second",
+                json!({"type":"combine/issue@1","records":[issue_row(9)],
+                    "page":{"next_cursor":null,"truncated":false}}),
+            );
+            assert!(rig
+                .server
+                .scheduler
+                .page_cache_ids(&rig.space, &view.panel)
+                .is_empty());
+            assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+            rig.server.flush(rig.server.clock.now());
+            assert_writer_error(
+                &writer.result_batch(&rig, owner).await,
+                5,
+                ErrorCode::ResultGone,
+            );
+            assert_eq!(
+                rig.server.conns[&owner].result_out.front().unwrap().request,
+                RequestId(6)
+            );
+
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::RetireDetailModal(RetireDetailModal {
+                    space: rig.space.0.clone(),
+                    activation: RequestId(3),
+                }),
+            ));
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.result_batch(&rig, owner).await;
+            assert_writer_error(&batch, 6, ErrorCode::UnknownPanel);
+            assert!(batch.iter().any(
+                |message| matches!(message, DaemonMessage::DetailModalState(state)
+                if state.activation == RequestId(3) && state.views.is_empty())
+            ));
+            assert!(rig.server.conns[&owner].result_out.is_empty());
+        }
+
+        #[tokio::test]
         async fn detail_writer_dirty_inputs_fence_admission_and_pending_reads() {
             for layout in [true, false] {
                 let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
@@ -8235,7 +8515,7 @@ mod tests {
                 ));
                 assert_eq!(
                     state.result_out.front().unwrap().private,
-                    Some(RequestId(3))
+                    Some((RequestId(3), state.detail.epoch))
                 );
 
                 rig.server.revoke_detail_approvals(&rig.space);
@@ -8264,7 +8544,12 @@ mod tests {
                 let batch = writer.batch();
                 assert_eq!(writer_receipt(&batch, 5).0, DetailOutcome::NotReady);
                 assert_writer_error(&batch, 6, ErrorCode::InvalidRequest);
-                assert_writer_error(&batch, 7, ErrorCode::ResultGone);
+                assert!(!batch.iter().any(|message| matches!(message, DaemonMessage::PanelResult(_))
+                    || matches!(message, DaemonMessage::Error(error) if error.request == Some(RequestId(7)))));
+                assert_eq!(
+                    rig.server.conns[&owner].result_out.front().unwrap().request,
+                    RequestId(7)
+                );
                 assert_writer_error(&batch, 8, ErrorCode::InvalidRequest);
                 assert_writer_error(&batch, 9, ErrorCode::ManifestChanged);
                 let state = &rig.server.conns[&owner].detail;
