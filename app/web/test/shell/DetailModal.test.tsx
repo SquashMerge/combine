@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { createTauriPanelPort } from '../../src/ipc/panels';
 import { parseDecimalU64 } from '../../src/model/ids';
 import { type DetailView, type ExecutionManifest, type PanelResultContent } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
@@ -9,6 +10,10 @@ import { DetailModal } from '../../src/shell/DetailModal';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_A } from '../support/snapshots';
 import { FakeResizeObserver } from '../support/terminalDom';
+
+const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 const scope = { hostId: HOST_A, nativeSession: parseDecimalU64('1'), space: '/work' };
 const zero = parseDecimalU64('0');
@@ -68,7 +73,7 @@ function renderModal(views: readonly DetailView[]) {
   return { ...rendered, port, close, claim, draw, update: (next: readonly DetailView[]) => rendered.rerender(dialog(next)) };
 }
 
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 it.each(['github', 'jira', 'linear'] as const)('draws the existing issue detail View for the supplied %s fill', async (backend) => {
   const source = view(0, 'issue-detail', 'combine/issue_detail@1');
@@ -170,22 +175,135 @@ it('shows ordinary loading, empty and failed-without-result states without appro
   expect(modal.port.actions).toEqual([]);
 });
 
-it('draws an offered result when its pending pull settles without a new snapshot or activation', async () => {
-  const source = view(0, 'issue-detail', 'combine/issue_detail@1');
-  const modal = renderModal([source]);
-  await waitFor(() => expect(modal.port.resultSends).toHaveLength(1));
-  const close = screen.getByRole('button', { name: 'Close' });
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+async function mountNativeDetail(resultAckDelay = 0) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const fixture = (file: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, '../fixtures', file), 'utf8'));
+  const { commands, detailSelectionInvoke: selection, detailModalCallInvokes: calls, detailModal: events } =
+    fixture('ipc-contract.json');
+  const { detail: { token: _fixtureToken, ...source }, ...mutation } = selection.args;
+  const scope = { hostId: mutation.hostId, nativeSession: mutation.nativeSession, space: mutation.space };
+  let dispatch!: (payload: unknown) => void;
+  listen.mockReset().mockImplementation(async (_name, handler) => {
+    dispatch = (payload) => handler({ payload });
+    return () => undefined;
+  });
+  let token!: string;
+  invoke.mockReset().mockImplementation(async (command, args) => {
+    if (command === commands.setSelection) {
+      token = args.detail.token;
+      return selection.ack;
+    }
+    const operation = args.call.type;
+    if (operation === 'get_panel_result' && resultAckDelay > 0) {
+      return new Promise((resolve) => setTimeout(() => resolve(calls[operation].ack), resultAckDelay));
+    }
+    return calls[operation].ack;
+  });
+  const emit = (event: Record<string, unknown>) => dispatch({ ...event, token });
+  const call = (operation: 'adopt' | 'retire' | 'get_panel_result' | 'get_kind') =>
+    [commands.detailModalCall, { ...calls[operation].args, token }];
+  const port = createTauriPanelPort();
+  const update = vi.fn<(views: readonly DetailView[]) => void>();
+  const owner = port.beginDetail!(scope, source, update);
+  const stop = await port.onPanelsEvent((event) => { if (event.kind === 'selection_reply') owner.receipt(event); });
+  const opening = owner.adopt(() => true);
+  await owner.enqueue(mutation, () => true);
+  const [offered] = events.stateActive.event.views;
+  const { laterPages: _laterPages, ...announcement } = offered.plugin.announcement;
+  emit({ ...events.stateActive, event: { type: 'state', views: [
+    { ...offered, state: 'validated', error: null, plugin: { ...offered.plugin, announcement } },
+  ] } });
+  dispatch(fixture('panels-event.json').selectionApplied);
+  emit(events.admissionOpened);
+  const claim = vi.fn(() => owner.claim() !== null);
+  const onClose = () => owner.retire();
+  const dialog = (views: readonly DetailView[]) =>
+    <DetailModal scope={scope} views={views} port={owner.port} claim={claim} onClose={onClose} />;
+  const mounted = render(dialog(await opening));
+  stop();
+  update.mockImplementation((views) => mounted.rerender(dialog(views)));
+  await advance(0);
+  const openingCalls = [
+    [commands.setSelection, { ...mutation, detail: { ...source, token } }],
+    call('adopt'), call('get_panel_result'),
+  ];
+  expect(invoke.mock.calls).toEqual(openingCalls);
+
+  const resultEvent = events.result.event;
+  const kindEvent = events.kind.event;
+  const { result } = resultEvent.payload;
+  // Use the fixture's correlation and row, with a kind that renders that row.
+  const reply = async () => {
+    await act(async () => emit({ ...events.result, event: { ...resultEvent, payload: {
+      ...resultEvent.payload, result: { ...result, kindHash: kindEvent.payload.hash },
+    } } }));
+    await act(async () => emit({ ...events.kind, event: { ...kindEvent, payload: {
+      ...kindEvent.payload, definitionJson: JSON.stringify({
+        version: 1, title: 'Issues', record: result.result.schema,
+        view: { node: 'list', item: { node: 'text', value: '/title' } },
+      }),
+    } } }));
+  };
+  return { ...mounted, owner, claim, update, openingCalls, call, reply, title: result.result.records[0].title };
+}
+
+it('draws a private result after the old 30 s deadline without a new snapshot or activation', async () => {
+  const modal = await mountNativeDetail();
+  const close = screen.getByTestId('detail-close');
   close.focus();
   expect(screen.getByText('Loading…')).toBeTruthy();
-  expect(screen.queryByText(issue.title)).toBeNull();
-
-  // The daemon can keep a pull pending across a temporary authority reread. It sends the
-  // same request's result once the offer is readable, without advertising a different offer.
-  await modal.draw(source, 'issue-detail', [{ issue, body_markdown: 'Still offered', comments: [] }]);
-  expect(await screen.findByText(issue.title)).toBeTruthy();
-  expect(modal.port.resultSends).toHaveLength(1);
+  expect(screen.queryByText(modal.title)).toBeNull();
+  await advance(31_000);
+  await modal.reply();
+  expect(screen.getByText(modal.title)).toBeTruthy();
+  await advance(30_000);
+  expect(invoke.mock.calls).toEqual([...modal.openingCalls, modal.call('get_kind')]);
+  expect(modal.update).not.toHaveBeenCalled();
   expect(modal.claim).toHaveBeenCalledTimes(1);
   expect(document.activeElement).toBe(close);
+});
+
+it('retires an unanswered private result 60 s after its ack and ignores late data', async () => {
+  const modal = await mountNativeDetail(10_000);
+  const close = screen.getByTestId('detail-close');
+  close.focus();
+  await advance(10_000);
+  await advance(59_999);
+  expect(modal.owner.isLive()).toBe(true);
+  expect(invoke.mock.calls).toEqual(modal.openingCalls);
+  await advance(1);
+  expect(modal.owner.isLive()).toBe(false);
+  expect(modal.update).toHaveBeenCalledExactlyOnceWith([]);
+  expect(screen.getByText('This detail is no longer available.')).toBeTruthy();
+  await modal.reply();
+  expect(screen.queryByText(modal.title)).toBeNull();
+  expect(invoke.mock.calls).toEqual([...modal.openingCalls, modal.call('retire')]);
+  expect(document.activeElement).toBe(close);
+});
+
+it('still times out a private result whose invoke has not acknowledged by 30 s', async () => {
+  const modal = await mountNativeDetail(31_000);
+  await advance(29_999);
+  expect(screen.getByText('Loading…')).toBeTruthy();
+  await advance(1);
+  expect(screen.getByText(/Couldn't load the result: No reply from the detail view/)).toBeTruthy();
+  await advance(61_000);
+  await modal.reply();
+  expect(modal.owner.isLive()).toBe(true);
+  expect(invoke.mock.calls).toEqual(modal.openingCalls);
+  expect(screen.queryByText(modal.title)).toBeNull();
+});
+
+it('cancels the result watchdog when the mounted View aborts its pull', async () => {
+  const modal = await mountNativeDetail();
+  modal.unmount();
+  await advance(60_000);
+  await modal.reply();
+  expect(modal.owner.isLive()).toBe(true);
+  expect(modal.update).not.toHaveBeenCalled();
+  expect(invoke.mock.calls).toEqual(modal.openingCalls);
 });
 
 it('retains the ordinary stale and partial notices alongside the matching record', async () => {

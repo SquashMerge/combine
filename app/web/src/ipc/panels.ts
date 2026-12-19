@@ -349,6 +349,7 @@ interface DetailPending {
 }
 
 const DETAIL_TIMEOUT_MS = 5_000;
+const DETAIL_RESULT_WATCHDOG_MS = 60_000;
 const DETAIL_ENDED = 'The detail view is no longer available.';
 
 function sameDetailScope(a: Omit<DetailScope, 'hostId'> & { hostId: string }, b: DetailScope): boolean {
@@ -544,7 +545,7 @@ class NativeDetail implements DetailActivation, DetailReceiver {
       const abort = () => complete(new PanelRequestError(null, DETAIL_ENDED));
       const timeout = call.type === 'request_page' ? PAGE_REQUEST_TIMEOUT_MS
         : call.type === 'request_panel_refresh' ? REFRESH_TIMEOUT_MS : PANEL_FETCH_TIMEOUT_MS;
-      const timer = setTimeout(() => complete(new PanelRequestError(null, 'No reply from the detail view.')), timeout);
+      let timer = setTimeout(() => complete(new PanelRequestError(null, 'No reply from the detail view.')), timeout);
       const receive = (reply: PrivateAnswer) => {
         if (reply.operation !== call.type) return;
         const result = reply.type === 'reply' ? read(reply) : new PanelRequestError(reply.code, reply.message);
@@ -561,7 +562,14 @@ class NativeDetail implements DetailActivation, DetailReceiver {
       this.pending.set(callId, { receive, reject: complete });
       signal?.addEventListener('abort', abort, { once: true });
       void this.invoke({ ...call, callId }).then((ack) => {
+        if (!this.pending.has(callId)) return;
         request = parseDecimalU64(ack);
+        if (call.type === 'get_panel_result') {
+          // Keep the 30 s invoke ack deadline. Authority rereads can delay an acknowledged
+          // result, so retire the activation only if that result is still owed 60 s after ack.
+          clearTimeout(timer);
+          timer = setTimeout(() => this.retire(), DETAIL_RESULT_WATCHDOG_MS);
+        }
         const buffered = earlyError ?? early.get(request);
         early.clear();
         earlyError = undefined;
