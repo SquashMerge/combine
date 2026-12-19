@@ -925,6 +925,45 @@ describe('createXtermAdapter', () => {
       h.adapter.dispose();
     });
 
+    it('an alternate-screen paint split anywhere lifts it too, with both screens\' flags', async () => {
+      const h = make();
+      const stream = paint(1, 3);
+      for (let cut = 0; cut <= stream.length; cut += 1) {
+        await write(h.adapter, '\x1bc\u009b?1049h');
+        expect([cut, ctrlEnter(h)]).toEqual([cut, OFF]);
+        await writeCut(h, stream, cut);
+        expect([cut, await screens(h, true)]).toEqual([cut, [ON, ON]]);
+      }
+      h.adapter.dispose();
+    });
+
+    it('a program\'s own CAN and DECSTR don\'t lift it (review 432)', async () => {
+      const h = make();
+      // Ghostty ignores the C1 and stays on main; xterm goes to the alternate screen.
+      await write(h.adapter, '\u009b?1049h');
+      await write(h.adapter, '\x18\x1b[!p\x1b[>1u\x1b[?1049h');
+      expect(ctrlEnter(h)).toBe(OFF);
+      // A later switch to main puts both parsers on main: lifted, with both screens cleared.
+      await write(h.adapter, '\x1b[?1049l');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[?1049h');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[>1u');
+      expect(ctrlEnter(h)).toBe(ON);
+      h.adapter.dispose();
+    });
+
+    it('a UTF-8 C1 control between a paint start and its switch to main keeps it suspended', async () => {
+      const h = make();
+      await write(h.adapter, '\u0085');
+      const reset = '\x18\x1b[!p';
+      await write(h.adapter, paint(1).replace(reset, `${reset}\u0085`));
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, paint(1));
+      expect(ctrlEnter(h)).toBe(ON);
+      h.adapter.dispose();
+    });
+
     it('a UTF-8 C1 control after a paint start suspends again', async () => {
       const h = make();
       await write(h.adapter, `${paint(1)}\u0085`);

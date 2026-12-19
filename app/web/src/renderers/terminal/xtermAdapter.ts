@@ -132,19 +132,33 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   // restored flags stay. A program's own CAN and DECSTR clear them too: towards legacy keys.
   const paintStarts = new PaintStartScanner();
   // A UTF-8 C1 control (U+0080 to U+009F) in the output suspends the encoding: from that byte,
-  // every key sends its legacy bytes, until the next paint start lifts it. Ghostty and xterm.js
-  // read these controls differently (`C1Detector`), so after one the flags, or the screen they
-  // belong to, may not match the core's; the paint sets both again, and a fresh attach always
-  // begins with one. The flags are still kept meanwhile, and the output reaches xterm unchanged.
+  // every key sends its legacy bytes, until a paint lifts it. Ghostty and xterm.js read these
+  // controls differently (`C1Detector`), so after one the flags, or the screen they belong to,
+  // may not match the core's. A paint start alone doesn't lift it: a program can send the same
+  // CAN and DECSTR, which leave both screens where they were. It is lifted at the paint's own
+  // `CSI ? 1049 l` after a paint start, the point where both parsers are on the main screen:
+  // both screens' flags are cleared again there, and the paint then restores them. A fresh
+  // attach always begins with a paint. The flags are still kept meanwhile, and the output
+  // reaches xterm unchanged.
   const c1Controls = new C1Detector();
   let suspended = false;
+  let paintPending = false;
   const paintStart = (): void => {
     kittyReset();
-    suspended = false;
+    paintPending = true;
   };
   const c1Control = (): void => {
     suspended = true;
+    paintPending = false;
   };
+  terminal.parser.registerCsiHandler({ prefix: '?', final: 'l' }, (params) => {
+    if (paintPending && params.includes(1049)) {
+      paintPending = false;
+      suspended = false;
+      kittyReset();
+    }
+    return false;
+  });
   const writeOutput = (bytes: Uint8Array, done?: () => void): void => {
     const cuts = [
       ...paintStarts.scan(bytes).map((at) => ({ at, apply: paintStart })),
