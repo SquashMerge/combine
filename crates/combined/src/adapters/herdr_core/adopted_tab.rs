@@ -757,7 +757,43 @@ fn name_splice(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use combine_protocol::TermId;
+
     use super::*;
+    use crate::model::{TermGroup, TermInfo, TermState, NAME_LABEL, NAME_LABEL_MAX_BYTES};
+
+    #[test]
+    fn terminal_name_uses_the_first_usable_source() {
+        let mut info = TermInfo {
+            id: TermId("hc:t7".into()),
+            cwd: String::new(),
+            argv: vec!["/bin/zsh".into()],
+            state: TermState::Running,
+            labels: BTreeMap::from([(NAME_LABEL.into(), "  Build \u{202e}\n here ".into())]),
+            cols: 80,
+            rows: 24,
+            title: Some("transient title".into()),
+            agent: None,
+            foreground_cwd: None,
+            group: Some(TermGroup {
+                key: "space".into(),
+                space_name: Some("project".into()),
+                tab_name: Some("Group tab".into()),
+            }),
+        };
+        assert_eq!(terminal_name(&info), "Build here");
+        info.labels
+            .insert(NAME_LABEL.into(), "a".repeat(NAME_LABEL_MAX_BYTES + 1));
+        assert_eq!(terminal_name(&info), "Group tab");
+        info.labels.insert(NAME_LABEL.into(), "\t\u{2066}".into());
+        info.group.as_mut().unwrap().tab_name = Some(" \n ".into());
+        assert_eq!(terminal_name(&info), "zsh");
+        info.labels.clear();
+        info.argv.clear();
+        assert_eq!(terminal_name(&info), "hc:t7");
+    }
 
     fn layout(root: Value) -> Value {
         json!({"spaces":[{"id":"s","tabs":[{"id":"a","root":root}]}]})
