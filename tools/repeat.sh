@@ -1,21 +1,22 @@
 #!/bin/sh
 # Runs one command N times and stops at the first failure, for a factory test_plan group that
-# repeats a timing-sensitive test. With --expect TEXT, every run's output must also contain TEXT
-# (a fixed string, not a pattern), so a name filter that matches no test, which still exits 0,
-# fails instead of counting as a pass:
+# repeats a timing-sensitive test. With --expect-passed=K, every run's output must also contain
+# libtest's summary `test result: ok. K passed`, so a name filter that matches no test, which still
+# exits 0, fails instead of counting as a pass. The option is one word, so it survives the
+# factory's split of a test_plan entry on spaces:
 #
-#   sh tools/repeat.sh 20 --expect '1 passed' cargo test --locked -p combined --test <target> <test_name>
+#   sh tools/repeat.sh 20 --expect-passed=1 cargo test --locked -p combined --test <target> <test_name>
 #
 # <target> and <test_name> are placeholders. The command's words are passed as they are (no
 # eval, no `sh -c`), and its output is shown. It exits with the failing run's status (1 when the
-# expected text is missing), naming the run, or 0 after N passes; with N missing or not a positive
-# integer, --expect without TEXT, or no command, it prints a usage line and exits 2. Set
+# summary is missing), naming the run, or 0 after N passes; with N or K missing or not a positive
+# integer, or no command, it prints a usage line and exits 2. Set
 # RUST_TEST_THREADS in the entry's `/usr/bin/env` prefix rather than passing `-- --test-threads`,
 # since tools/run-each.sh splits its groups at every literal `--`.
 set -u
 
 usage() {
-  echo "usage: sh tools/repeat.sh N [--expect TEXT] CMD [ARG...]" >&2
+  echo "usage: sh tools/repeat.sh N [--expect-passed=K] CMD [ARG...]" >&2
   exit 2
 }
 
@@ -28,12 +29,18 @@ esac
 [ "$count" -gt 0 ] || usage
 
 expect=
-if [ "$1" = --expect ]; then
-  [ $# -ge 3 ] || usage
-  expect=$2
-  [ -n "$expect" ] || usage
-  shift 2
-fi
+case $1 in
+  --expect-passed=*)
+    k=${1#--expect-passed=}
+    case $k in
+      '' | *[!0-9]*) usage ;;
+    esac
+    [ "$k" -gt 0 ] || usage
+    [ $# -ge 2 ] || usage
+    expect="test result: ok. $k passed"
+    shift
+    ;;
+esac
 
 out=
 if [ -n "$expect" ]; then
