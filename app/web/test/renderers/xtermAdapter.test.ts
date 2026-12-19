@@ -572,16 +572,37 @@ describe('createXtermAdapter', () => {
       h.adapter.dispose();
     });
 
-    it('pop restores the flags beneath; a pop with no count pops one', async () => {
+    it('pop restores the flags beneath', async () => {
       const h = make();
       await write(h.adapter, '\x1b[>1u\x1b[>0u');
       expect(ctrlEnter(h)).toBe(OFF);
-      await write(h.adapter, '\x1b[<u');
+      await write(h.adapter, '\x1b[<1u');
       expect(ctrlEnter(h)).toBe(ON);
       await write(h.adapter, '\x1b[<1u');
       expect(ctrlEnter(h)).toBe(OFF);
       await write(h.adapter, '\x1b[>1u\x1b[>1u\x1b[<8u');
       expect(ctrlEnter(h)).toBe(OFF);
+      h.adapter.dispose();
+    });
+
+    it('a pop with no count, which xterm reads as `CSI < 0 u`, never uncovers flags the core may not have', async () => {
+      const h = make();
+      // Ghostty pops one for `CSI < u` and none for `CSI < 0 u`.
+      await write(h.adapter, '\x1b[>1u\x1b[<u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[>1u\x1b[>0u\x1b[<0u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1bc\x1b[>1u\x1b[>1u\x1b[<u');
+      expect(ctrlEnter(h)).toBe(ON);
+      h.adapter.dispose();
+    });
+
+    it('out-of-range flags and unsupported set modes change nothing', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[>33u\x1b[=33u\x1b[=1;0u\x1b[=1;4u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[>1u\x1b[=0;0u\x1b[=32;1u');
+      expect(ctrlEnter(h)).toBe(ON);
       h.adapter.dispose();
     });
 
@@ -699,18 +720,60 @@ describe('createXtermAdapter', () => {
       h.adapter.dispose();
     });
 
-    it('a program\'s own DECSTR clears the flags, towards legacy keys', async () => {
+    it('a program\'s own DECSTR leaves the flags, as in Ghostty; its own CAN and DECSTR clear them', async () => {
       const h = make();
       await write(h.adapter, '\x1b[>1u\x1b[!p');
-      expect(ctrlEnter(h)).toBe(OFF);
-      // Right after a switch to the alternate screen, only that screen's.
-      await write(h.adapter, '\x1b[>1u\x1b[?1049h\x1b[>1u');
-      await write(h.adapter, '\x1b[?1049l\x1b[?1049h\x1b[!p');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x1b[?1049h\x1b[>1u\x1b[!p');
+      expect(ctrlEnter(h)).toBe(ON);
+      await write(h.adapter, '\x18\x1b[!p');
       expect(ctrlEnter(h)).toBe(OFF);
       await write(h.adapter, '\x1b[?1049l');
-      expect(ctrlEnter(h)).toBe(ON);
+      expect(ctrlEnter(h)).toBe(OFF);
       h.adapter.dispose();
     });
+
+    /** Writes `text` as two writes, cut at byte `cut` (the text is ASCII). */
+    async function writeCut(h: Harness, text: string, cut: number): Promise<void> {
+      await write(h.adapter, text.slice(0, cut));
+      await write(h.adapter, text.slice(cut));
+    }
+
+    /** Whether Ctrl+Enter is encoded on the screen the program is on, then on the other one. */
+    async function screens(h: Harness, onAlternate: boolean): Promise<[string?, string?]> {
+      const here = ctrlEnter(h);
+      await write(h.adapter, onAlternate ? '\x1b[?1049l' : '\x1b[?1049h');
+      const there = ctrlEnter(h);
+      return [here, there];
+    }
+
+    /**
+     * Each case: what the viewer saw before, then a paint (with any live output joined to it),
+     * whether the program ends on the alternate screen, and Ctrl+Enter's bytes there and on the
+     * other screen.
+     */
+    const SPLIT_CASES: Array<[string, string, string, boolean, [string, string]]> = [
+      ['alternate paint after main 1, alt 3', '', paint(1, 3), true, [ON, ON]],
+      ['alternate paint, main flags 0', '\x1b[>1u\x1b[?1049h', paint(0, 1), true, [ON, OFF]],
+      ['main paint, no flags', '\x1b[>1u\x1b[?1049h\x1b[>1u', paint(0), false, [OFF, OFF]],
+      // A live switch to the alternate screen joined to the paint that follows it.
+      ['live switch, then a main paint', '\x1b[>1u', `\x1b[?1049h\x1b[>1u${paint(0)}`, false, [OFF, OFF]],
+      ['live switch, then an alternate paint', '\x1b[>1u', `\x1b[?1049h${paint(0, 1)}`, true, [ON, OFF]],
+      ['live switch, then an alternate paint restoring main', '', `\x1b[?1049h${paint(1, 1)}`, true, [ON, ON]],
+    ];
+
+    for (const [name, before, stream, onAlternate, expected] of SPLIT_CASES) {
+      it(`a paint split at every byte gives the same flags: ${name}`, async () => {
+        const h = make();
+        for (let cut = 0; cut <= stream.length; cut += 1) {
+          // RIS: a fresh viewer on the main screen, for each cut.
+          await write(h.adapter, `\x1bc${before}`);
+          await writeCut(h, stream, cut);
+          expect([cut, await screens(h, onAlternate)]).toEqual([cut, expected]);
+        }
+        h.adapter.dispose();
+      });
+    }
 
     it('Cmd combinations stay the app\'s', async () => {
       const h = make();

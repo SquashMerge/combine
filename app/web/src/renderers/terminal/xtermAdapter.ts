@@ -4,7 +4,15 @@ import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import type { CellSize, XtermAdapter, XtermAdapterFactory, XtermCallbacks } from './adapter';
 import type { TerminalLook } from '../../model/look';
-import { DISAMBIGUATE, encodeDisambiguated, KittyFlagStack } from './kittyKeyboard';
+import {
+  DISAMBIGUATE,
+  encodeDisambiguated,
+  KittyFlagStack,
+  kittyPop,
+  kittyPush,
+  kittySet,
+  PaintStartScanner,
+} from './kittyKeyboard';
 import { isSgrMotionReport, isX10MotionReport } from './mouseReport';
 import { TERMINAL_HISTORY_LINES } from './settings';
 
@@ -15,15 +23,6 @@ function isFocusReport(data: string): boolean {
 }
 
 const CONTROL_V = '\x16';
-
-type CsiParams = (number | number[])[];
-
-/** A CSI parameter, with `fallback` for one that is missing or 0. */
-function csiParam(params: CsiParams, index: number, fallback: number): number {
-  const value = params[index];
-  const number = Array.isArray(value) ? value[0] : value;
-  return number === undefined || number === 0 ? fallback : number;
-}
 
 /** A Ctrl+V keydown with no other modifier: the key xterm turns into ^V, read from its key code. */
 function isControlV(event: KeyboardEvent): boolean {
@@ -93,9 +92,10 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
 
   // The kitty keyboard protocol (#393). xterm.js ignores its mode sequences, so the adapter keeps
   // the flags as Ghostty does: a ring of eight per screen, main and alternate, picked by the
-  // screen active when the sequence is parsed. herdr-core relays push, pop and set unchanged, and
-  // answers the `CSI ? u` query itself. Each handler returns false, so xterm's own handling of the
-  // sequence (none) is unchanged.
+  // screen active when the sequence is parsed, with Ghostty's reading of the parameters
+  // (`kittyKeyboard.ts`). herdr-core relays push, pop and set unchanged, and answers the `CSI ? u`
+  // query itself. Each handler returns false, so xterm's own handling of the sequence (none) is
+  // unchanged. Like Ghostty, DECSTR leaves the flags alone and RIS clears both screens'.
   const kittyMain = new KittyFlagStack();
   const kittyAlternate = new KittyFlagStack();
   const kittyStack = (): KittyFlagStack =>
@@ -106,53 +106,40 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     return false;
   };
   terminal.parser.registerCsiHandler({ prefix: '>', final: 'u' }, (params) => {
-    kittyStack().push(csiParam(params, 0, 0));
+    kittyPush(kittyStack(), params);
     return false;
   });
-  // xterm reads a missing parameter as 0, so `CSI < 0 u`, which Ghostty ignores, pops one as
-  // `CSI < u` does. That too errs towards legacy keys.
   terminal.parser.registerCsiHandler({ prefix: '<', final: 'u' }, (params) => {
-    kittyStack().pop(csiParam(params, 0, 1));
+    kittyPop(kittyStack(), params);
     return false;
   });
   terminal.parser.registerCsiHandler({ prefix: '=', final: 'u' }, (params) => {
-    kittyStack().set(csiParam(params, 0, 0), csiParam(params, 1, 1));
+    kittySet(kittyStack(), params);
     return false;
   });
-  // RIS clears both screens' flags, as in Ghostty.
   terminal.parser.registerEscHandler({ final: 'c' }, kittyReset);
   // A herdr-core paint (a first attach, a resize repaint, a viewer that fell behind) restores the
-  // flags, but only those that aren't 0, and the stack's depth not at all. Seen on herdr-core
-  // 0.1.23: it begins with CAN and DECSTR, mode resets including `CSI = 0 ; 1 u`, then
-  // `CSI ? 1049 l` and the main screen, ending `CSI = f ; 1 u` when the main flags aren't 0.
-  // When the program is on the alternate screen, `CSI ? 1049 h` and a second DECSTR follow, then
-  // that screen, ending with its own `CSI = f ; 1 u`. The `= 0` lands on whichever screen this
-  // viewer was showing, so a screen whose flags are 0 in the program could keep stale flags
-  // here. So DECSTR clears both screens' flags, except the DECSTR that directly follows a
-  // switch to the alternate screen, which clears only that screen's: in a paint, that is the
-  // second one, after the main screen's flags were restored. Ghostty itself leaves the flags
-  // alone on DECSTR, so a program that sends DECSTR while it has flags on gets the legacy bytes
-  // until it sets them again: the error is always towards the bytes Combine always sent,
-  // never an encoding the program didn't ask for.
-  let enteredAlternate = false;
-  terminal.parser.registerCsiHandler({ prefix: '?', final: 'h' }, (params) => {
-    if (params.some((param) => param === 1049 || param === 1047 || param === 47)) {
-      enteredAlternate = true;
-      queueMicrotask(() => {
-        enteredAlternate = false;
-      });
+  // flags that aren't 0, and not the stack's depth. On 0.1.23 it begins with CAN and DECSTR, mode
+  // resets including `CSI = 0 ; 1 u`, then `CSI ? 1049 l`, the main screen and its
+  // `CSI = f ; 1 u`; when the program is on the alternate screen, `CSI ? 1049 h`, a second DECSTR,
+  // that screen and its own `CSI = f ; 1 u`. The `= 0` lands on whichever screen this viewer was
+  // showing, so a screen whose flags are 0 in the program could keep stale flags here. So the
+  // paint's start, CAN then DECSTR, clears both screens' flags, once, as it is parsed. It is found
+  // in the bytes themselves, however the core, the daemon or the panel split or joined them
+  // (`PaintStartScanner`): each write is cut just after a paint start, and the cut's callback,
+  // which xterm runs after parsing the bytes before it and before parsing those after,
+  // clears the flags. The later DECSTR, without CAN, changes nothing, so the main screen's
+  // restored flags stay. A program's own CAN and DECSTR clear them too: towards legacy keys.
+  const paintStarts = new PaintStartScanner();
+  const writeOutput = (bytes: Uint8Array, done?: () => void): void => {
+    const cuts = paintStarts.scan(bytes);
+    let from = 0;
+    for (const cut of cuts) {
+      terminal.write(bytes.subarray(from, cut), kittyReset);
+      from = cut;
     }
-    return false;
-  });
-  terminal.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => {
-    const afterSwitch = enteredAlternate && terminal.buffer.active.type === 'alternate';
-    enteredAlternate = false;
-    if (afterSwitch) {
-      kittyAlternate.reset();
-      return false;
-    }
-    return kittyReset();
-  });
+    terminal.write(cuts.length === 0 ? bytes : bytes.subarray(from), done);
+  };
 
   // Motion reports exist only under button-motion (1002) and any-motion (1003) tracking.
   const motionTracking = (): boolean => {
@@ -347,7 +334,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       return webgl ? 'webgl' : 'dom';
     },
     write(bytes, done) {
-      terminal.write(bytes, done);
+      writeOutput(bytes, done);
     },
     resize(next) {
       terminal.resize(next.cols, next.rows);

@@ -3,6 +3,10 @@ import {
   DISAMBIGUATE,
   encodeDisambiguated,
   KittyFlagStack,
+  kittyPop,
+  kittyPush,
+  kittySet,
+  PaintStartScanner,
 } from '../../src/renderers/terminal/kittyKeyboard';
 
 describe('KittyFlagStack (#393)', () => {
@@ -66,14 +70,6 @@ describe('KittyFlagStack (#393)', () => {
     expect(stack.current()).toBe(4);
     stack.set(2, 1);
     expect(stack.current()).toBe(2);
-    stack.set(31, 9);
-    expect(stack.current()).toBe(2);
-  });
-
-  it('keeps only the five defined flags', () => {
-    const stack = new KittyFlagStack();
-    stack.push(0x21);
-    expect(stack.current()).toBe(1);
   });
 
   it('reset clears every entry', () => {
@@ -83,6 +79,98 @@ describe('KittyFlagStack (#393)', () => {
     stack.reset();
     expect(stack.current()).toBe(0);
     expect(DISAMBIGUATE).toBe(1);
+  });
+});
+
+describe('the mode sequences\' parameters, as Ghostty reads them (#393)', () => {
+  function stackOf(flags: number[]): KittyFlagStack {
+    const stack = new KittyFlagStack();
+    for (const f of flags) stack.push(f);
+    return stack;
+  }
+
+  it('push: one parameter is the flags; out of range is ignored; any other count pushes 0', () => {
+    const stack = new KittyFlagStack();
+    kittyPush(stack, [1]);
+    expect(stack.current()).toBe(1);
+    kittyPush(stack, [33]);
+    kittyPush(stack, [32]);
+    expect(stack.current()).toBe(1);
+    kittyPush(stack, [31]);
+    expect(stack.current()).toBe(31);
+    kittyPush(stack, [1, 2]);
+    expect(stack.current()).toBe(0);
+    kittyPop(stack, [2]);
+    expect(stack.current()).toBe(1);
+    // Sub-parameters: the sequence changes nothing.
+    kittyPush(stack, [[1, 2]]);
+    expect(stack.current()).toBe(1);
+  });
+
+  it('set: mode 1 when missing, 2 and 3; out-of-range flags and other modes, 0 included, are ignored', () => {
+    const stack = stackOf([1]);
+    kittySet(stack, [33]);
+    kittySet(stack, [0, 0]);
+    kittySet(stack, [0, 4]);
+    expect(stack.current()).toBe(1);
+    kittySet(stack, [4]);
+    expect(stack.current()).toBe(4);
+    kittySet(stack, [1, 2]);
+    expect(stack.current()).toBe(5);
+    kittySet(stack, [4, 3]);
+    expect(stack.current()).toBe(1);
+    kittySet(stack, [0, 1, 7]);
+    expect(stack.current()).toBe(0);
+  });
+
+  it('pop: a count pops that many; more than one parameter pops one', () => {
+    const stack = stackOf([1, 2, 3, 4]);
+    kittyPop(stack, [2]);
+    expect(stack.current()).toBe(2);
+    kittyPop(stack, [5, 9]);
+    expect(stack.current()).toBe(1);
+  });
+
+  it('`CSI < u` and `CSI < 0 u` read alike: one is popped, and no level keeps flags either reading lacks', () => {
+    // Push 1, push 0 then a pop of none: the core stays at 0. Combine must not uncover the 1.
+    const none = stackOf([1, 0]);
+    kittyPop(none, [0]);
+    expect(none.current()).toBe(0);
+    // Push 1 then a pop of one over nothing: both readings agree.
+    const one = stackOf([1]);
+    kittyPop(one, [0]);
+    expect(one.current()).toBe(0);
+    // Nested pushes of the same flags still come back.
+    const nested = stackOf([1, 1]);
+    kittyPop(nested, [0]);
+    expect(nested.current()).toBe(1);
+    // Deeper levels stay a subset of the core's under both readings.
+    const deep = stackOf([1, 0, 1]);
+    kittyPop(deep, [0]);
+    expect(deep.current()).toBe(0);
+    kittyPop(deep, [1]);
+    expect(deep.current()).toBe(0);
+  });
+});
+
+describe('PaintStartScanner (#393)', () => {
+  const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
+
+  it('finds CAN then DECSTR, however the writes split it', () => {
+    const stream = 'ab\x18\x1b[!p\x1b[=0;1u\x1b[?1049l\x1b[!pcd\x18\x1b[!p';
+    const whole = new PaintStartScanner().scan(bytes(stream));
+    expect(whole).toEqual([7, 33]);
+    for (let cut = 0; cut <= stream.length; cut += 1) {
+      const scanner = new PaintStartScanner();
+      const first = scanner.scan(bytes(stream.slice(0, cut)));
+      const second = scanner.scan(bytes(stream.slice(cut))).map((end) => end + cut);
+      expect([...first, ...second]).toEqual(whole);
+    }
+  });
+
+  it('a DECSTR without CAN, or with anything between, is not a paint start', () => {
+    const scanner = new PaintStartScanner();
+    expect(scanner.scan(bytes('\x1b[!p\x18x\x1b[!p\x18\x18\x1b[!p'))).toEqual([16]);
   });
 });
 
@@ -112,6 +200,9 @@ describe('encodeDisambiguated (#393)', () => {
       [27, { ctrlKey: true }, '\x1b[27;5u'],
       [65, { ctrlKey: true }, null],
       [86, { ctrlKey: true }, null],
+      [13, { ctrlKey: true, code: 'NumpadEnter' }, null],
+      [13, { ctrlKey: true, location: 3 }, null],
+      [27, { location: 3 }, null],
     ];
     for (const [code, init, expected] of cases) {
       expect([code, init, encodeDisambiguated(key(code, init))]).toEqual([code, init, expected]);
