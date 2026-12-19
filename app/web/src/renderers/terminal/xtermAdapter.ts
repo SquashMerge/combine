@@ -8,7 +8,7 @@ import {
   DISAMBIGUATE,
   encodeDisambiguated,
   applyKitty,
-  C1Filter,
+  C1Detector,
   KittyFlagStack,
   PaintStartScanner,
 } from './kittyKeyboard';
@@ -131,16 +131,29 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   // clears the flags. The later DECSTR, without CAN, changes nothing, so the main screen's
   // restored flags stay. A program's own CAN and DECSTR clear them too: towards legacy keys.
   const paintStarts = new PaintStartScanner();
-  // UTF-8 C1 controls never reach xterm's parser, and each C1 CSI clears the flags too
-  // (`C1Filter`): xterm.js would read U+009B as CSI where Ghostty ignores it.
-  const c1 = new C1Filter();
-  const writeOutput = (output: Uint8Array, done?: () => void): void => {
-    const { bytes, csiEnds } = c1.filter(output);
-    const cuts = [...new Set([...paintStarts.scan(bytes), ...csiEnds])].sort((a, b) => a - b);
+  // A UTF-8 C1 control (U+0080 to U+009F) in the output suspends the encoding: from that byte,
+  // every key sends its legacy bytes, until the next paint start lifts it. Ghostty and xterm.js
+  // read these controls differently (`C1Detector`), so after one the flags, or the screen they
+  // belong to, may not match the core's; the paint sets both again, and a fresh attach always
+  // begins with one. The flags are still kept meanwhile, and the output reaches xterm unchanged.
+  const c1Controls = new C1Detector();
+  let suspended = false;
+  const paintStart = (): void => {
+    kittyReset();
+    suspended = false;
+  };
+  const c1Control = (): void => {
+    suspended = true;
+  };
+  const writeOutput = (bytes: Uint8Array, done?: () => void): void => {
+    const cuts = [
+      ...paintStarts.scan(bytes).map((at) => ({ at, apply: paintStart })),
+      ...c1Controls.scan(bytes).map((at) => ({ at, apply: c1Control })),
+    ].sort((a, b) => a.at - b.at);
     let from = 0;
     for (const cut of cuts) {
-      terminal.write(bytes.subarray(from, cut), kittyReset);
-      from = cut;
+      terminal.write(bytes.subarray(from, cut.at), cut.apply);
+      from = cut.at;
     }
     terminal.write(cuts.length === 0 ? bytes : bytes.subarray(from), done);
   };
@@ -194,6 +207,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       !domEvent.isComposing &&
       domEvent.keyCode !== 229 &&
       !domEvent.metaKey &&
+      !suspended &&
       (kittyStack().current() & DISAMBIGUATE) !== 0
         ? encodeDisambiguated(domEvent)
         : null;

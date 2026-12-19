@@ -855,11 +855,18 @@ describe('createXtermAdapter', () => {
       });
     }
 
-    /** The text on the screen's first row. */
-    function row(): string {
-      const terminal = terminals[terminals.length - 1] as unknown as {
-        buffer: { active: { getLine(y: number): { translateToString(trim: boolean): string } } };
-      };
+    interface RawTerminal {
+      write(data: string, done: () => void): void;
+      buffer: { active: { getLine(y: number): { translateToString(trim: boolean): string } } };
+    }
+
+    /** The xterm terminal the last `make()` created. */
+    function lastTerminal(): RawTerminal {
+      return terminals[terminals.length - 1] as unknown as RawTerminal;
+    }
+
+    /** The text on the first row of a terminal's screen. */
+    function row(terminal: RawTerminal): string {
       return terminal.buffer.active.getLine(0).translateToString(true);
     }
 
@@ -874,45 +881,75 @@ describe('createXtermAdapter', () => {
     /** U+009B, the C1 CSI, then `>1u`, in UTF-8. */
     const C1_PUSH = [0xc2, 0x9b, 0x3e, 0x31, 0x75];
 
-    it('a UTF-8 C1 CSI, which Ghostty ignores, pushes nothing, and what follows is text', async () => {
+    it('a UTF-8 C1 CSI pushes nothing that reaches the keys, alone, split or among text', async () => {
       const h = make();
       await writeBytes(h, C1_PUSH);
       expect(ctrlEnter(h)).toBe(OFF);
-      expect(row()).toBe('>1u');
-      h.adapter.dispose();
-    });
-
-    it('a UTF-8 C1 CSI split between its two bytes pushes nothing', async () => {
-      const h = make();
-      await writeBytes(h, [0x61, 0xc2], [0x9b, 0x3e, 0x31, 0x75]);
-      expect(ctrlEnter(h)).toBe(OFF);
-      expect(row()).toBe('a>1u');
       for (let cut = 1; cut < C1_PUSH.length; cut += 1) {
         await write(h.adapter, '\x1bc');
         await writeBytes(h, C1_PUSH.slice(0, cut), C1_PUSH.slice(cut));
         expect([cut, ctrlEnter(h)]).toEqual([cut, OFF]);
       }
+      await write(h.adapter, '\x1bc');
+      await writeBytes(h, [...new TextEncoder().encode('\x1b[>1uhi'), ...C1_PUSH, 0x21]);
+      expect(ctrlEnter(h)).toBe(OFF);
       h.adapter.dispose();
     });
 
-    it('a UTF-8 C1 CSI among text and ESC [ pushes clears the flags, and ESC [ still works', async () => {
+    it('after a UTF-8 C1 control every key is legacy until the next paint start', async () => {
       const h = make();
-      const text = [...new TextEncoder().encode('\x1b[>1uhi')];
-      await writeBytes(h, [...text, ...C1_PUSH, 0x21]);
-      // The core has flag 1 from the ESC [ push and ignored the C1 one; the panel errs to legacy.
+      // Review 431: ESC, U+009B, ?1049h, then a push and a return to main. Ghostty switched
+      // to the alternate screen and pushed there; xterm may not have.
+      await writeBytes(h, [0x1b, 0xc2, 0x9b, ...new TextEncoder().encode('?1049h\x1b[>1u\x1b[?1049l')]);
       expect(ctrlEnter(h)).toBe(OFF);
-      expect(row()).toBe('hi>1u!');
+      for (const [, init] of KEYS) h.term().dispatchEvent(key(init));
+      expect(h.inputs.slice(-LEGACY.length)).toEqual(LEGACY);
       await write(h.adapter, '\x1b[>1u');
+      expect(ctrlEnter(h)).toBe(OFF);
+      // The next paint lifts it, and its flags apply.
+      await write(h.adapter, paint(1));
       expect(ctrlEnter(h)).toBe(ON);
       h.adapter.dispose();
     });
 
-    it('other UTF-8 C1 controls show nothing, as in Ghostty; other characters are unchanged', async () => {
+    it('the paint start that lifts it may be split anywhere', async () => {
       const h = make();
-      // U+0085 (NEL), U+0090 (DCS), U+009D (OSC) and U+009C (ST) between letters; é and U+00A0.
-      await write(h.adapter, 'a\u0085b\u0090c\u009dd\u009ceé f');
-      expect(row()).toBe('abcdeé f');
+      const stream = paint(1);
+      for (let cut = 0; cut <= stream.length; cut += 1) {
+        await write(h.adapter, '\x1bc');
+        await writeBytes(h, [0x61, 0xc2], [0x85]);
+        expect([cut, ctrlEnter(h)]).toEqual([cut, OFF]);
+        await writeCut(h, stream, cut);
+        expect([cut, ctrlEnter(h)]).toEqual([cut, ON]);
+      }
       h.adapter.dispose();
+    });
+
+    it('a UTF-8 C1 control after a paint start suspends again', async () => {
+      const h = make();
+      await write(h.adapter, `${paint(1)}\u0085`);
+      expect(ctrlEnter(h)).toBe(OFF);
+      await write(h.adapter, '\x1b[>1u\x1b[!p');
+      // A bare DECSTR is not a paint start.
+      expect(ctrlEnter(h)).toBe(OFF);
+      h.adapter.dispose();
+    });
+
+    it('output with UTF-8 C1 controls reaches xterm unchanged', async () => {
+      const h = make();
+      const viaAdapter = lastTerminal();
+      const plain = make();
+      const direct = lastTerminal();
+      // Review 431's OSC case, and C1 controls in ground state.
+      for (const text of ['\x1b]2;before\u009dafter\x07X', 'a\u0085b\u009bc\u009dd\x07e']) {
+        await write(h.adapter, `\x1bc${text}`);
+        await write(plain.adapter, '\x1bc');
+        await new Promise<void>((resolve) => direct.write(text, resolve));
+        expect([text, row(viaAdapter)]).toEqual([text, row(direct)]);
+      }
+      expect(row(viaAdapter)).not.toBe('');
+      h.adapter.dispose();
+      plain.adapter.dispose();
     });
 
     it('Cmd combinations stay the app\'s', async () => {

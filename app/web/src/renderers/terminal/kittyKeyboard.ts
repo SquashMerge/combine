@@ -197,52 +197,47 @@ export class PaintStartScanner {
   }
 }
 
-const CAN = 0x18;
 /** The UTF-8 lead byte of U+0080 to U+00BF. */
 const C2 = 0xc2;
-/** The second byte of U+009B, the C1 CSI. */
-const C1_CSI = 0x9b;
 
 /**
- * Takes the C1 controls, U+0080 to U+009F, out of UTF-8 output before xterm parses it, however
- * the writes split them. Ghostty decodes UTF-8 and ignores a C1 control it decodes, so U+009B
- * followed by `>1u` leaves the core's flags alone, while xterm.js reads U+009B as CSI and would
- * push. Each C1 control's two bytes (C2 80 to C2 9F) become two CANs, the same length: CAN
- * starts nothing, so xterm can't run a sequence the core didn't, and in ground state it shows
- * nothing, as Ghostty shows nothing, and prints what follows. Inside a sequence Ghostty reads
- * the raw bytes instead, and a raw 9B there can start a CSI the core does run; so each C1 CSI
- * also clears the flags (`csiEnds`), which keeps the adapter's flags a subset of the core's
- * either way. A C2 at the end of a write is held for the next one, as xterm's own decoder would
- * hold it. Other high bytes are left alone.
+ * Finds UTF-8 C1 controls, U+0080 to U+009F (bytes C2 80 to C2 9F), in output, however it is
+ * split into writes: a C2 that ends one write pairs with the first byte of the next. Ghostty and
+ * xterm.js don't agree on what these do: Ghostty ignores one it decodes in ground state but acts
+ * on the raw bytes inside a sequence, while xterm.js acts on the decoded control everywhere. So
+ * after one, the two can disagree on the flags and even on which screen is shown, until a paint
+ * sets both again. Real programs don't send them; the adapter only notes where they are.
  */
-export class C1Filter {
-  private held = false;
+export class C1Detector {
+  private pendingC2 = false;
 
-  /** The bytes to give xterm, and the offsets in them just after each C1 CSI. */
-  filter(bytes: Uint8Array): { bytes: Uint8Array; csiEnds: number[] } {
-    const csiEnds: number[] = [];
-    if (!this.held && bytes.indexOf(C2) < 0) return { bytes, csiEnds };
-    let input = bytes;
-    if (this.held) {
-      input = new Uint8Array(bytes.length + 1);
-      input[0] = C2;
-      input.set(bytes, 1);
+  /** The offsets in `bytes` just after each C1 control that ends in them. */
+  scan(bytes: Uint8Array): number[] {
+    const ends: number[] = [];
+    let i = 0;
+    if (this.pendingC2) {
+      this.pendingC2 = false;
+      const first = bytes[0];
+      if (first === undefined) {
+        this.pendingC2 = true;
+        return ends;
+      }
+      if (first >= 0x80 && first <= 0x9f) {
+        ends.push(1);
+        i = 1;
+      }
     }
-    this.held = input.length > 0 && input[input.length - 1] === C2;
-    const end = this.held ? input.length - 1 : input.length;
-    let out: Uint8Array | null = null;
-    for (let i = 0; i + 1 < end; i += 1) {
-      const next = input[i + 1] ?? 0;
-      if (input[i] === C2 && next >= 0x80 && next <= 0x9f) {
-        out ??= input === bytes ? input.slice(0, end) : input;
-        out[i] = CAN;
-        out[i + 1] = CAN;
-        if (next === C1_CSI) csiEnds.push(i + 2);
+    for (; i < bytes.length; i += 1) {
+      if (bytes[i] !== C2) continue;
+      const next = bytes[i + 1];
+      if (next === undefined) {
+        this.pendingC2 = true;
+      } else if (next >= 0x80 && next <= 0x9f) {
+        ends.push(i + 2);
         i += 1;
       }
     }
-    const given = out ?? input;
-    return { bytes: given.length === end ? given : given.subarray(0, end), csiEnds };
+    return ends;
   }
 }
 
