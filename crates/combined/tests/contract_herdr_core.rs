@@ -506,6 +506,326 @@ fn watch_reports_real_core_changes() {
     }
 }
 
+/// Collects an attachment's `Data` bytes, crediting each, until `done` holds for what arrived.
+async fn data_until(
+    events: &mut combined::ports::AttachEvents,
+    attachment: &mut Box<dyn combined::ports::Attachment>,
+    seconds: u64,
+    what: &str,
+    done: impl Fn(&[u8]) -> bool,
+) -> Result<Vec<u8>, String> {
+    use combined::ports::AttachEvent;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    let mut seen = Vec::new();
+    loop {
+        if done(&seen) {
+            return Ok(seen);
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, events.next()).await {
+            Ok(Some((_, AttachEvent::Data(bytes)))) => {
+                attachment
+                    .credit(bytes.len() as u32)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                seen.extend_from_slice(&bytes);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(format!("the attachment ended before {what}")),
+            Err(_) => {
+                return Err(format!(
+                    "no {what} within {seconds} s; got {:?}",
+                    String::from_utf8_lossy(&seen)
+                ))
+            }
+        }
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Waits until the program has been typed `bytes`, after the first `from` bytes it was typed.
+async fn typed_after(
+    target: &HerdrCoreTarget,
+    term: &TermId,
+    from: usize,
+    bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let typed = target.typed_input(term).map_err(|e| e.0.to_string())?;
+        if typed.len() >= from && find(&typed[from..], bytes).is_some() {
+            return Ok(typed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the program was never typed {:?}; it was typed {:?}",
+                String::from_utf8_lossy(bytes),
+                String::from_utf8_lossy(&typed)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Asks the core for the program's kitty keyboard flags (`CSI ? u`, which the core answers
+/// itself) and returns the flags it answered.
+async fn kitty_flags(target: &mut HerdrCoreTarget, term: &TermId) -> Result<String, String> {
+    let from = target.typed_input(term).map_err(|e| e.0.to_string())?.len();
+    target
+        .emit(term, b"\x1b[?u")
+        .await
+        .map_err(|e| e.0.to_string())?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let typed = target.typed_input(term).map_err(|e| e.0.to_string())?;
+        let fresh = &typed[from.min(typed.len())..];
+        if let Some(start) = find(fresh, b"\x1b[?") {
+            if let Some(end) = fresh[start..].iter().position(|&b| b == b'u') {
+                return Ok(String::from_utf8_lossy(&fresh[start + 3..start + end]).into_owned());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the core never answered CSI ? u; the program was typed {:?}",
+                String::from_utf8_lossy(fresh)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A fresh attachment's first paint: its bytes once `marker` has arrived and the stream has
+/// been quiet for 300 ms.
+async fn first_paint(
+    target: &HerdrCoreTarget,
+    term: &TermId,
+    marker: &[u8],
+) -> Result<Vec<u8>, String> {
+    use combined::ports::AttachEvent;
+    let backend = target.backend();
+    let mut viewer = backend
+        .attach(term, attach_options())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut events = viewer.events();
+    let mut paint = data_until(&mut events, &mut viewer, 10, "the first paint", |seen| {
+        find(seen, marker).is_some()
+    })
+    .await?;
+    while let Ok(Some((_, event))) =
+        tokio::time::timeout(Duration::from_millis(300), events.next()).await
+    {
+        if let AttachEvent::Data(bytes) = event {
+            paint.extend_from_slice(&bytes);
+        }
+    }
+    viewer.detach().await.map_err(|e| e.to_string())?;
+    if !paint.starts_with(herdr_core_target::PAINT_START) {
+        return Err(format!(
+            "the first paint doesn't begin with CAN and DECSTR: {:?}",
+            String::from_utf8_lossy(&paint)
+        ));
+    }
+    Ok(paint)
+}
+
+/// Where `needle` is in `paint`, or an error naming `what`.
+fn at(paint: &[u8], needle: &[u8], what: &str) -> Result<usize, String> {
+    find(paint, needle).ok_or_else(|| {
+        format!(
+            "the paint has no {what} ({:?}): {:?}",
+            String::from_utf8_lossy(needle),
+            String::from_utf8_lossy(paint)
+        )
+    })
+}
+
+/// Checks that `paint` holds each of `steps`, each after the one before it.
+fn in_order(paint: &[u8], steps: &[(&[u8], &str)]) -> Result<(), String> {
+    let mut from = 0;
+    for (needle, what) in steps {
+        let found = at(&paint[from..], needle, what).map_err(|_| {
+            format!(
+                "the paint has no {what} ({:?}) after byte {from}: {:?}",
+                String::from_utf8_lossy(needle),
+                String::from_utf8_lossy(paint)
+            )
+        })?;
+        from += found + needle.len();
+    }
+    Ok(())
+}
+
+/// The kitty keyboard flags `CSI = f ; 1 u` sets in `paint`, in order.
+fn flags_set(paint: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = paint;
+    while let Some(start) = find(rest, b"\x1b[=") {
+        rest = &rest[start + 3..];
+        if let Some(end) = find(rest, b";1u") {
+            found.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        }
+    }
+    found
+}
+
+/// #393. What the terminal panel's kitty keyboard support relies on: herdr-core relays the
+/// program's mode sequences to a viewer unchanged, takes the keys the panel encodes as typed
+/// bytes to the program unchanged, and restores the flags in every paint, the main screen's
+/// before the switch to the alternate screen and its second DECSTR, the alternate screen's after.
+async fn kitty_keyboard_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
+    let backend = target.backend();
+    let term = spawn_one(target, backend.as_ref(), "kitty").await;
+    let mut owner = backend
+        .attach(&term, attach_options())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut events = owner.events();
+    owner
+        .focus(OwnershipGeneration(0))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // The push reaches the viewer as the program wrote it; the core keeps the flags too.
+    target
+        .emit(&term, b"\x1b[>1uMARK1")
+        .await
+        .map_err(|e| e.0.to_string())?;
+    data_until(&mut events, &mut owner, 10, "the relayed push", |seen| {
+        find(seen, b"\x1b[>1uMARK1").is_some()
+    })
+    .await?;
+    let flags = kitty_flags(target, &term).await?;
+    if flags != "1" {
+        return Err(format!(
+            "the core answered flags {flags:?} after the push, not 1"
+        ));
+    }
+
+    // What the panel sends under flag 1 (Ctrl+Enter, Shift+Enter, Alt+Enter, Shift+Tab,
+    // Ctrl+Backspace, Escape) reaches the program byte for byte.
+    let keys: &[u8] = b"\x1b[13;5u\x1b[13;2u\x1b[13;3u\x1b[9;2u\x1b[127;5u\x1b[27u";
+    let from = target
+        .typed_input(&term)
+        .map_err(|e| e.0.to_string())?
+        .len();
+    owner
+        .write(OwnershipGeneration(0), keys)
+        .await
+        .map_err(|e| e.to_string())?;
+    let typed = typed_after(target, &term, from, keys).await?;
+    if &typed[from..] != keys {
+        return Err(format!(
+            "the program was typed {:?}, not the keys alone",
+            String::from_utf8_lossy(&typed[from..])
+        ));
+    }
+
+    // A paint of the main screen, strictly in this order: the reset's `= 0`, the switch to the
+    // main screen, then the flags set again.
+    let paint = first_paint(target, &term, b"MARK1").await?;
+    in_order(
+        &paint,
+        &[
+            (b"\x1b[=0;1u", "the flags reset"),
+            (b"\x1b[?1049l", "then the switch to the main screen"),
+            (b"\x1b[=1;1u", "then the main screen's flags"),
+        ],
+    )?;
+    if flags_set(&paint) != ["0", "1"] {
+        return Err(format!(
+            "the main screen's paint sets flags {:?}, expected 0, then 1: {:?}",
+            flags_set(&paint),
+            String::from_utf8_lossy(&paint)
+        ));
+    }
+
+    // The alternate screen keeps flags of its own. A paint of it restores the main screen's
+    // flags on the main screen, then switches, sends DECSTR again and restores the alternate
+    // screen's.
+    target
+        .emit(&term, b"\x1b[?1049h\x1b[>3uALT")
+        .await
+        .map_err(|e| e.0.to_string())?;
+    let flags = kitty_flags(target, &term).await?;
+    if flags != "3" {
+        return Err(format!(
+            "the core answered flags {flags:?} on the alternate screen, not 3"
+        ));
+    }
+    let paint = first_paint(target, &term, b"ALT").await?;
+    in_order(
+        &paint,
+        &[
+            (b"\x1b[=0;1u", "the flags reset"),
+            (b"\x1b[?1049l", "then the switch to the main screen"),
+            (b"\x1b[=1;1u", "then the main screen's flags"),
+            (
+                b"\x1b[?1049h\x1b[!p",
+                "then the switch to the alternate screen and DECSTR",
+            ),
+            (b"\x1b[=3;1u", "then the alternate screen's flags"),
+        ],
+    )?;
+    if flags_set(&paint) != ["0", "1", "3"] {
+        return Err(format!(
+            "the alternate screen's paint sets flags {:?}, expected 0, 1, then 3: {:?}",
+            flags_set(&paint),
+            String::from_utf8_lossy(&paint)
+        ));
+    }
+
+    // Flags of 0 are never set again: only the reset's `= 0`, on whichever screen the viewer
+    // shows, clears them. Why the panel clears both screens' flags at a paint's start.
+    target
+        .emit(&term, b"\x1b[?1049l\x1b[<uMARK2")
+        .await
+        .map_err(|e| e.0.to_string())?;
+    let flags = kitty_flags(target, &term).await?;
+    if flags != "0" {
+        return Err(format!(
+            "the core answered flags {flags:?} after the pop, not 0"
+        ));
+    }
+    let paint = first_paint(target, &term, b"MARK2").await?;
+    if flags_set(&paint) != ["0"] {
+        return Err(format!(
+            "a paint with no flags sets {:?}, expected only the reset's 0: {:?}",
+            flags_set(&paint),
+            String::from_utf8_lossy(&paint)
+        ));
+    }
+
+    owner.detach().await.map_err(|e| e.to_string())?;
+    backend.kill(&term).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// #393: the kitty keyboard protocol between a program and Combine's terminal panel.
+#[test]
+fn kitty_keyboard_flags_and_keys_pass_through_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    let mut target = HerdrCoreTarget::from_lane();
+    let outcome = HerdrCoreTarget::block_on(kitty_keyboard_scenario(&mut target));
+    let verdict = match &outcome {
+        Ok(()) => Verdict::Pass,
+        Err(reason) => Verdict::Fail(contract::Failure::new("kitty_keyboard", reason.clone())),
+    };
+    let line = record(
+        "kitty_keyboard_flags_and_keys_pass_through_herdr_core",
+        &target.describe(),
+        &verdict,
+    );
+    if let Err(reason) = outcome {
+        panic!("{line}\n{reason}");
+    }
+}
+
 /// The shell the lane pins for the core (`SHELL` in `tools/herdr-core-lane.sh`), with startup
 /// files only in the lane's own `ZDOTDIR`, whose `.zshrc` prints [`SHELL_READY`].
 const LANE_SHELL: &str = "/bin/zsh";
