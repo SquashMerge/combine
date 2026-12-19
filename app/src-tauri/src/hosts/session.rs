@@ -610,6 +610,9 @@ mod tests {
                 },
                 events: &*events,
             });
+            // On macOS, shutdown can yield EOF at the peer before peer writes fail.
+            drop(reader);
+            drop(writer);
             let _ = done.send(end);
         });
         Rig {
