@@ -1,16 +1,16 @@
 #!/bin/sh
 # The herdr-core contract suite against an isolated core of its own.
 #
-#   sh tools/verify-herdr-core              the whole lane, with the 53-line audit
+#   sh tools/verify-herdr-core              the whole lane, with the 54-line audit
 #   sh tools/verify-herdr-core FILTER       only the tests whose names contain FILTER
 #   sh tools/verify-herdr-core --capture    refresh crates/combined/src/adapters/herdr_core/fixtures
 #
 # It starts a core under /tmp/chc.XXXXXX with its own HC_SESSION and XDG paths, pins that
 # core's id, and runs the test binary against it. herdr-core slows each restart of a core that
 # was restarted a moment before (the delays grow: about 4 s, 6 s, 12 s, 24 s, then minutes),
-# and the adapter gives up after 10 s, so the tests that restart or crash the core each get a
-# core of their own, in their own root and session; every other test shares one. Nothing here
-# ever touches the default core:
+# and the adapter gives up after 10 s. The restart/crash tests and the adopted-tab test each
+# get a core of their own; the rest share one, for nine segments. Nothing here ever touches
+# the default core:
 # - Every `hc` call goes through lane_hc (one `env -i` allowlist), against the lane only. The
 #   lane refuses a core with the hard-coded default id or any id in COMBINE_DEFAULT_CORE_IDS
 #   (lane_check_not_default); it never asks a live `hc` for the default id, since asked while no
@@ -31,7 +31,7 @@
 # 4 to 5 minutes in all. The shared run takes about 4 minutes, most of it two slow-client cases
 # that print `contract progress` lines as they go: many_small_frames_to_a_paused_client_never_gap
 # (about 140 s) and client_reading_without_acks_is_held_back_not_gapped (about 50 s). No case is
-# silent for longer than about 15 s. The seven runs on a core of their own take about 30 s
+# silent for longer than about 15 s. The eight runs on a core of their own take about 30 s
 # together. A run well past 10 minutes is worth a look; each run of the binary stops at its
 # 22-minute deadline (see run_binary).
 set -eu
@@ -83,8 +83,8 @@ for id in $default_extra; do
 done
 set +f
 
-# Tests that restart or crash the core. Each runs alone against a core of its own.
-restart_tests="backend_crash_starts_one_new_inexact_epoch backend_restart_starts_one_new_exact_epoch inexact_terminal_stays_inexact program_exit_is_final stale_replies_are_dropped_silently two_panels_recover_across_a_herdr_core_restart watch_reports_real_core_changes"
+# Tests that restart or crash the core, or need an unwritten herdr-app document.
+isolated_tests="backend_crash_starts_one_new_inexact_epoch backend_restart_starts_one_new_exact_epoch inexact_terminal_stays_inexact program_exit_is_final stale_replies_are_dropped_silently two_panels_recover_across_a_herdr_core_restart watch_reports_real_core_changes spawn_terminal_names_adopted_tabs_on_herdr_core"
 
 LANE_ROOT=
 LANE_SESSION=
@@ -272,10 +272,10 @@ if [ -n "$filter" ]; then
 else
   step "lane: run the contract suite against the lane core (about 4 minutes)"
   skips=
-  for name in $restart_tests; do skips="$skips --skip $name"; done
+  for name in $isolated_tests; do skips="$skips --skip $name"; done
   # shellcheck disable=SC2086
   segment $skips
-  for name in $restart_tests; do
+  for name in $isolated_tests; do
     step "lane: $name, on a core of its own"
     segment --exact "$name"
   done
@@ -309,8 +309,8 @@ CAPABILITY_SKIPS = {
 }
 lines = [l for l in open(sys.argv[1]).read().splitlines() if re.search(r"target=herdr-core-[0-9]", l)]
 problems = []
-if len(lines) != 53:
-    problems.append("expected 53 result lines, found %d" % len(lines))
+if len(lines) != 54:
+    problems.append("expected 54 result lines, found %d" % len(lines))
 seen = set()
 for line in lines:
     case = re.search(r"case=(\S+)", line).group(1)
@@ -328,7 +328,7 @@ for line in lines:
         continue
     if case not in SKIPS and result != "pass":
         problems.append("%s is %s, not pass" % (case, result))
-for case in (SKIPS | set(CAPABILITY_SKIPS)) - seen:
+for case in (SKIPS | set(CAPABILITY_SKIPS) | {"spawn_terminal_names_adopted_tabs_on_herdr_core"}) - seen:
     problems.append("%s never ran" % case)
 for line in lines:
     print(line)
@@ -338,7 +338,7 @@ if problems:
         print("  " + problem)
     sys.exit(1)
 skipped = sum(1 for l in lines if re.search(r"result=skip", l))
-print("audit ok: 53 lines, %d recorded skips, the rest pass" % skipped)
+print("audit ok: 54 lines, %d recorded skips, the rest pass" % skipped)
 PY
 rm -f "$audit_log"
 if [ "$audit" -ne 0 ]; then
