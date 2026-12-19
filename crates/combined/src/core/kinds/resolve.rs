@@ -282,14 +282,16 @@ impl SelectionKinds {
         if self.detail_role == Some(true) && matches {
             return Some(true);
         }
-        if self.detail_role.is_some() && !self.reads_pending() {
+        if !matches && !self.reads_pending() {
             return Some(false);
         }
         None
     }
 
     fn reads_pending(&self) -> bool {
-        self.default_pending
+        // Without an accepted declaration, no bindings is not the same as no reads.
+        self.fill.is_none()
+            || self.default_pending
             || self.reads.iter().any(|read| read.pending)
             || (self.reads_default && self.fill.as_ref().is_some_and(|fill| fill.pending))
     }
