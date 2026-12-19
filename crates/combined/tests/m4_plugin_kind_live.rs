@@ -51,7 +51,7 @@ const FOLLOWER_RECORD: &str = "m4-samples/selection@1";
 /// The case name in the lane's audit (`tools/verify-herdr-core`).
 const CASE: &str = "live_install_appends_and_selects";
 /// The SPEC.md revision that added this case to the herdr-core run.
-const SPEC_REVISION: u32 = 139;
+const SPEC_REVISION: u32 = 140;
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/web/test/fixtures/m4-samples")
