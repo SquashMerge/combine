@@ -18,6 +18,7 @@ use super::{Env, INITIAL_CREDIT};
 use crate::model::terminal_name;
 
 const DOCUMENT: &str = "herdr-app";
+const DOC_CONFLICT_CODE: i64 = -32000;
 const TOTAL: Duration = Duration::from_secs(12);
 const OPERATION: Duration = Duration::from_secs(2);
 const RECONNECT: Duration = Duration::from_millis(250);
@@ -223,7 +224,10 @@ impl Job {
                 {
                     return Ok(Outcome::Named);
                 }
-                Some(Err(error)) if error.kind.as_deref() == Some("conflict") => {
+                Some(Err(error))
+                    if error.code == DOC_CONFLICT_CODE
+                        && error.kind.as_deref() == Some("conflict") =>
+                {
                     let Some(ms) = CONFLICT_BACKOFF_MS.get(*conflicts) else {
                         return Ok(Outcome::ConflictExhausted);
                     };
@@ -1677,15 +1681,31 @@ mod tests {
 
         #[tokio::test]
         async fn no_replay_after_set_cutoff_or_wrong_acknowledgement() {
-            for (response, close_stream) in [
-                (Some(r#""result":{"version":17}"#), false),
-                (Some(r#""result":{"version":2,"version":2}"#), false),
+            for (response, close_stream, expected) in [
+                (
+                    Some(r#""result":{"version":17}"#),
+                    false,
+                    Outcome::WriteOutcomeUnknown,
+                ),
+                (
+                    Some(r#""result":{"version":2,"version":2}"#),
+                    false,
+                    Outcome::WriteOutcomeUnknown,
+                ),
                 (
                     Some(r#""error":{"message":"not a conflict","data":{"kind":"conflict"}}"#),
                     false,
+                    Outcome::WriteOutcomeUnknown,
                 ),
-                (None, true),
-                (None, false),
+                (
+                    Some(
+                        r#""error":{"code":-32603,"message":"internal","data":{"kind":"conflict"}}"#,
+                    ),
+                    false,
+                    Outcome::WriteRefused,
+                ),
+                (None, true, Outcome::WriteOutcomeUnknown),
+                (None, false, Outcome::WriteOutcomeUnknown),
             ] {
                 let core = Core::new();
                 let outcome = core
@@ -1707,7 +1727,7 @@ mod tests {
                         stream.closed().await;
                     })
                     .await;
-                assert_eq!(outcome, Outcome::WriteOutcomeUnknown);
+                assert_eq!(outcome, expected);
             }
         }
 
