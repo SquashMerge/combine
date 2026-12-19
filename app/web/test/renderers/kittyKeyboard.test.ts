@@ -4,6 +4,7 @@ import {
   encodeDisambiguated,
   applyGhostty,
   applyKitty,
+  C1Filter,
   ghosttyReadings,
   KittyFlagStack,
   type KittyOperation,
@@ -266,6 +267,55 @@ describe('PaintStartScanner (#393)', () => {
   it('a DECSTR without CAN, or with anything between, is not a paint start', () => {
     const scanner = new PaintStartScanner();
     expect(scanner.scan(bytes('\x1b[!p\x18x\x1b[!p\x18\x18\x1b[!p'))).toEqual([16]);
+  });
+});
+
+describe('C1Filter (#393)', () => {
+  const from = (...values: number[]): Uint8Array => Uint8Array.from(values);
+  const list = (bytes: Uint8Array): number[] => [...bytes];
+
+  it('turns each UTF-8 C1 control into two CANs, and marks the end of each C1 CSI', () => {
+    const filter = new C1Filter();
+    const out = filter.filter(from(0x61, 0xc2, 0x9b, 0x3e, 0x31, 0x75, 0xc2, 0x85, 0xc2, 0x80, 0xc2, 0x9f));
+    expect(list(out.bytes)).toEqual([0x61, 0x18, 0x18, 0x3e, 0x31, 0x75, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18]);
+    expect(out.csiEnds).toEqual([3]);
+  });
+
+  it('leaves other bytes alone: other UTF-8, raw C1 bytes and C2 before anything else', () => {
+    const filter = new C1Filter();
+    // é, U+00A0, U+0100, a raw 9B, and C2 C2 A0.
+    const bytes = from(0xc3, 0xa9, 0xc2, 0xa0, 0xc4, 0x80, 0x9b, 0x3e, 0xc2, 0xc2, 0xa0, 0x41);
+    const out = filter.filter(bytes);
+    expect(list(out.bytes)).toEqual(list(bytes));
+    expect(out.csiEnds).toEqual([]);
+  });
+
+  it('holds a C2 that ends a write for the next one', () => {
+    const filter = new C1Filter();
+    const first = filter.filter(from(0x61, 0xc2));
+    expect(list(first.bytes)).toEqual([0x61]);
+    const second = filter.filter(from(0x9b, 0x3e, 0x31, 0x75));
+    expect(list(second.bytes)).toEqual([0x18, 0x18, 0x3e, 0x31, 0x75]);
+    expect(second.csiEnds).toEqual([2]);
+    // A held C2 that pairs with nothing goes on unchanged.
+    filter.filter(from(0xc2));
+    expect(list(filter.filter(from(0xa9)).bytes)).toEqual([0xc2, 0xa9]);
+    // A write of a lone C2 gives nothing yet.
+    expect(list(filter.filter(from(0xc2)).bytes)).toEqual([]);
+    expect(list(filter.filter(from(0xc2, 0x9b)).bytes)).toEqual([0xc2, 0x18, 0x18]);
+  });
+
+  it('gives the same bytes however the writes split them', () => {
+    const stream = from(0x41, 0xc2, 0x9b, 0x3e, 0x31, 0x75, 0xc2, 0xc2, 0x85, 0x1b, 0x5b, 0xc2, 0xa0);
+    const whole = new C1Filter().filter(stream);
+    for (let cut = 0; cut <= stream.length; cut += 1) {
+      const filter = new C1Filter();
+      const first = filter.filter(stream.subarray(0, cut));
+      const second = filter.filter(stream.subarray(cut));
+      expect([cut, [...list(first.bytes), ...list(second.bytes)]]).toEqual([cut, list(whole.bytes)]);
+      const ends = [...first.csiEnds, ...second.csiEnds.map((end) => end + first.bytes.length)];
+      expect([cut, ends]).toEqual([cut, whole.csiEnds]);
+    }
   });
 });
 

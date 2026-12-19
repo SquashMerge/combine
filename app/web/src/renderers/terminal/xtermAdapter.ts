@@ -8,6 +8,7 @@ import {
   DISAMBIGUATE,
   encodeDisambiguated,
   applyKitty,
+  C1Filter,
   KittyFlagStack,
   PaintStartScanner,
 } from './kittyKeyboard';
@@ -130,8 +131,12 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   // clears the flags. The later DECSTR, without CAN, changes nothing, so the main screen's
   // restored flags stay. A program's own CAN and DECSTR clear them too: towards legacy keys.
   const paintStarts = new PaintStartScanner();
-  const writeOutput = (bytes: Uint8Array, done?: () => void): void => {
-    const cuts = paintStarts.scan(bytes);
+  // UTF-8 C1 controls never reach xterm's parser, and each C1 CSI clears the flags too
+  // (`C1Filter`): xterm.js would read U+009B as CSI where Ghostty ignores it.
+  const c1 = new C1Filter();
+  const writeOutput = (output: Uint8Array, done?: () => void): void => {
+    const { bytes, csiEnds } = c1.filter(output);
+    const cuts = [...new Set([...paintStarts.scan(bytes), ...csiEnds])].sort((a, b) => a - b);
     let from = 0;
     for (const cut of cuts) {
       terminal.write(bytes.subarray(from, cut), kittyReset);

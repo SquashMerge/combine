@@ -855,6 +855,66 @@ describe('createXtermAdapter', () => {
       });
     }
 
+    /** The text on the screen's first row. */
+    function row(): string {
+      const terminal = terminals[terminals.length - 1] as unknown as {
+        buffer: { active: { getLine(y: number): { translateToString(trim: boolean): string } } };
+      };
+      return terminal.buffer.active.getLine(0).translateToString(true);
+    }
+
+    function writeBytes(h: Harness, ...chunks: number[][]): Promise<void> {
+      return chunks.reduce<Promise<void>>(
+        (previous, chunk) =>
+          previous.then(() => new Promise((resolve) => h.adapter.write(Uint8Array.from(chunk), resolve))),
+        Promise.resolve(),
+      );
+    }
+
+    /** U+009B, the C1 CSI, then `>1u`, in UTF-8. */
+    const C1_PUSH = [0xc2, 0x9b, 0x3e, 0x31, 0x75];
+
+    it('a UTF-8 C1 CSI, which Ghostty ignores, pushes nothing, and what follows is text', async () => {
+      const h = make();
+      await writeBytes(h, C1_PUSH);
+      expect(ctrlEnter(h)).toBe(OFF);
+      expect(row()).toBe('>1u');
+      h.adapter.dispose();
+    });
+
+    it('a UTF-8 C1 CSI split between its two bytes pushes nothing', async () => {
+      const h = make();
+      await writeBytes(h, [0x61, 0xc2], [0x9b, 0x3e, 0x31, 0x75]);
+      expect(ctrlEnter(h)).toBe(OFF);
+      expect(row()).toBe('a>1u');
+      for (let cut = 1; cut < C1_PUSH.length; cut += 1) {
+        await write(h.adapter, '\x1bc');
+        await writeBytes(h, C1_PUSH.slice(0, cut), C1_PUSH.slice(cut));
+        expect([cut, ctrlEnter(h)]).toEqual([cut, OFF]);
+      }
+      h.adapter.dispose();
+    });
+
+    it('a UTF-8 C1 CSI among text and ESC [ pushes clears the flags, and ESC [ still works', async () => {
+      const h = make();
+      const text = [...new TextEncoder().encode('\x1b[>1uhi')];
+      await writeBytes(h, [...text, ...C1_PUSH, 0x21]);
+      // The core has flag 1 from the ESC [ push and ignored the C1 one; the panel errs to legacy.
+      expect(ctrlEnter(h)).toBe(OFF);
+      expect(row()).toBe('hi>1u!');
+      await write(h.adapter, '\x1b[>1u');
+      expect(ctrlEnter(h)).toBe(ON);
+      h.adapter.dispose();
+    });
+
+    it('other UTF-8 C1 controls show nothing, as in Ghostty; other characters are unchanged', async () => {
+      const h = make();
+      // U+0085 (NEL), U+0090 (DCS), U+009D (OSC) and U+009C (ST) between letters; é and U+00A0.
+      await write(h.adapter, 'a\u0085b\u0090c\u009dd\u009ceé f');
+      expect(row()).toBe('abcdeé f');
+      h.adapter.dispose();
+    });
+
     it('Cmd combinations stay the app\'s', async () => {
       const h = make();
       await write(h.adapter, '\x1b[>1u');
