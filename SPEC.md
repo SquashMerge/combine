@@ -1,4 +1,4 @@
-# Combine — Spec (rev 140)
+# Combine — Spec (rev 139)
 
 Updated 2026-12-19
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev 139 (#393: kitty keyboard disambiguate in terminal panels):**
+**Changes from rev 138 (#393: kitty keyboard disambiguate in terminal panels):**
 
 - **Modified keys reach the program.** While a program has the kitty keyboard protocol's flag 1 on, a terminal panel sends Ctrl+Enter, Shift+Enter, Alt+Enter, modified Tab and Backspace, and Escape as Ghostty does (`CSI 13;5u` for Ctrl+Enter), so agent TUIs can tell them from plain keys. With no flags every key is unchanged (Terminal panel behavior, Kitty keyboard).
 - **Flags in the adapter.** xterm.js ignores the mode sequences, which herdr-core relays unchanged, so the adapter keeps Ghostty's eight-entry stack per screen and reads the parameters as Ghostty does. RIS clears both stacks, and so does each paint's start, CAN then DECSTR, found in the output bytes however they were split or joined; the paint then restores the main screen's flags and, when the program is there, the alternate screen's. Where xterm's parameters don't say what Ghostty read (a final 0 that may have been an empty field, as in `CSI < u` and `CSI < 0 u`), the adapter keeps only the flags every reading leaves, so its flags stay a subset of the core's.
