@@ -1,8 +1,12 @@
 #![cfg(all(target_os = "macos", feature = "test-support"))]
 //! The CLI installs the fixture into an already watched daemon, then that connection uses it.
+//! `run-with-core.sh` runs it on a private core; `tools/verify-herdr-core` runs that launcher as a
+//! segment of its own and audits the result line this test appends to `contract-results.log`.
 
 use std::env;
 use std::fs;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -21,9 +25,11 @@ use combined::adapters::fs::{
     data_dir::DataDir, file_store::FsFileStore, host_id, host_trust::FsHostTrust,
     scratch_store::FsScratchStore,
 };
+use combined::adapters::herdr_core::{HerdrCoreBackend, HerdrCoreConfig};
 use combined::adapters::loader::DiagramLimits;
 use combined::core::{canonical_json, sha256_hex};
-use combined::model::{parse_trust_file, plugin_hash, Origin, Scope, SpawnSpec};
+use combined::model::{parse_trust_file, plugin_hash, Origin, Scope, SpawnSpec, TrustFile};
+use combined::ports::TerminalBackend;
 use combined::rpc::ServerStats;
 use combined::testing::{WireClient, ANSWER_WAIT};
 use combined::wiring::{
@@ -39,6 +45,13 @@ const PANEL_TYPE: &str = "m4-samples@1/samples";
 const KIND: &str = "m4-samples/samples";
 const RECORD_TYPE: &str = "m4-samples/samples@1";
 const SELECTION: &str = "selected_sample";
+const FOLLOWER_TYPE: &str = "m4-samples@1/selection";
+const FOLLOWER_KIND: &str = "m4-samples/selection";
+const FOLLOWER_RECORD: &str = "m4-samples/selection@1";
+/// The case name in the lane's audit (`tools/verify-herdr-core`).
+const CASE: &str = "live_install_appends_and_selects";
+/// The SPEC.md revision that added this case to the herdr-core run.
+const SPEC_REVISION: u32 = 139;
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/web/test/fixtures/m4-samples")
@@ -128,7 +141,15 @@ fn live_install_appends_and_selects() {
     );
     let space = space.to_str().unwrap();
 
-    let (parts, terminal) = runtime.block_on(async {
+    let (parts, terminal, version) = runtime.block_on(async {
+        // The core's version, for the result line, from the adapter's own hello.
+        let version = {
+            let probe = HerdrCoreBackend::connect(HerdrCoreConfig::new(lane.core.clone()))
+                .await
+                .unwrap();
+            assert_eq!(probe.instance().as_deref(), Some(lane.pin.as_str()));
+            probe.version().to_string()
+        };
         let backend = wiring::backend::build(&BackendChoice::HerdrCore {
             socket: lane.core.clone(),
             source: HerdrCoreSource::ConfigFile,
@@ -166,7 +187,7 @@ fn live_install_appends_and_selects() {
         );
         trust.watch();
         parts.host_trust = trust;
-        (parts, terminal)
+        (parts, terminal, version)
     });
     let (stop, stopped) = oneshot::channel();
     let endpoint = socket.clone();
@@ -195,6 +216,10 @@ fn live_install_appends_and_selects() {
     runtime.shutdown_timeout(Duration::from_secs(5));
     let joined = served.expect("daemon shutdown timed out");
     fs::write(config.join("server.joined"), []).unwrap();
+    record(
+        &version,
+        outcome.is_ok() && matches!(joined, Ok(Ok(Served::Stopped))),
+    );
     assert_eq!(joined.unwrap().unwrap(), Served::Stopped);
     if let Err(error) = outcome {
         resume_unwind(error);
@@ -262,9 +287,9 @@ fn exercise(socket: &Path, space: &str, host: &HostId, terminal: &TermId, lane: 
     assert_eq!(catalogue.title, "Sample catalogue");
     assert_eq!(catalogue.produces, RECORD_TYPE);
 
-    let (panel, plugin) = place(&mut client, space);
+    let (panel, plugin) = place(&mut client, space, RequestId(3), PANEL_TYPE, true);
     assert_eq!(plugin.reference, PANEL_TYPE);
-    let trust = parse_trust_file(&fs::read(config.join("trust.json")).unwrap()).unwrap();
+    let trust = recorded_approval(&config, plugin.manifest_hash.as_deref().unwrap());
     assert_eq!(trust.plugins()[0].hash, install);
     let approval = trust
         .approval(plugin.manifest_hash.as_deref().unwrap())
@@ -318,6 +343,16 @@ fn exercise(socket: &Path, space: &str, host: &HostId, terminal: &TermId, lane: 
         "append keeps the first draw"
     );
 
+    // The follower, placed before any selection, has no input and so no draw yet.
+    let (follower, placed) = place(&mut client, space, RequestId(10), FOLLOWER_TYPE, false);
+    assert_eq!(placed.reference, FOLLOWER_TYPE);
+    let follower_kind = placed.kind.expect("the follower announces its kind");
+    assert_eq!(follower_kind.id, FOLLOWER_KIND);
+    assert_eq!(
+        placed.announcement, None,
+        "the follower drew before any selection"
+    );
+
     let request = RequestId(9);
     client.send(&ClientMessage::SetSelection(SetSelection {
         request,
@@ -327,10 +362,32 @@ fn exercise(socket: &Path, space: &str, host: &HostId, terminal: &TermId, lane: 
         reason: SelectionReason::Gesture,
         expected: None,
     }));
-    let selection = until(&client, "the applied selection", |message| match message {
-        DaemonMessage::SelectionSet(reply) if reply.request == request => Some(reply),
-        _ => None,
-    });
+    // The follower's new draw can arrive before or after the reply.
+    let mut applied = None;
+    let mut followed = None;
+    let (selection, followed) = until(
+        &client,
+        "the applied selection and the follower's draw",
+        |message| {
+            match message {
+                DaemonMessage::SelectionSet(reply) if reply.request == request => {
+                    applied = Some(reply);
+                }
+                DaemonMessage::Panels(panels) if panels.space == space => {
+                    if let Some(draw) = announcement(&panels, &follower) {
+                        if draw.records == 1 {
+                            followed = Some(draw.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if applied.is_some() && followed.is_some() {
+                return Some((applied.take().unwrap(), followed.take().unwrap()));
+            }
+            None
+        },
+    );
     assert_eq!(selection.space, space);
     assert_eq!(selection.key, SELECTION);
     assert_eq!(
@@ -339,6 +396,86 @@ fn exercise(socket: &Path, space: &str, host: &HostId, terminal: &TermId, lane: 
             value: SelectionJson::new(r#""sample-b""#.into()).unwrap()
         }
     );
+
+    assert_eq!(followed.record_type, FOLLOWER_RECORD);
+    let request = RequestId(11);
+    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request,
+        space: space.into(),
+        panel: follower.clone(),
+        result_id: followed.result_id,
+    }));
+    let draw = until(
+        &client,
+        "the follower's pulled draw",
+        |message| match message {
+            DaemonMessage::PanelResult(draw) if draw.request == request => Some(draw),
+            _ => None,
+        },
+    );
+    assert_eq!(draw.panel, follower);
+    assert_eq!(draw.kind_hash.as_deref(), Some(follower_kind.hash.as_str()));
+    let result: Value = serde_json::from_str(draw.result.as_str()).unwrap();
+    assert_eq!(result["type"], FOLLOWER_RECORD);
+    assert_eq!(
+        result["records"],
+        json!([{ "applied": "Applied selection: \"sample-b\"" }])
+    );
+}
+
+/// Appends this case's result line to `contract-results.log`, in the contract suite's format
+/// (`tests/contract/report.rs`), for the herdr-core run's audit.
+fn record(version: &str, passed: bool) {
+    let revision = env::var("COMBINE_REVISION")
+        .ok()
+        .map(|revision| revision.trim().to_string())
+        .filter(|revision| !revision.is_empty())
+        .or_else(|| {
+            Command::new("git")
+                .arg("-C")
+                .arg(env!("CARGO_MANIFEST_DIR"))
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|stdout| stdout.trim().to_string())
+                .filter(|revision| !revision.is_empty())
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    let result = if passed {
+        "result=pass"
+    } else {
+        "result=fail check=panic reason=see the test output"
+    };
+    let line = format!(
+        "contract case={CASE} target=herdr-core-{version} spec_rev={SPEC_REVISION} source_rev={revision} {result}"
+    );
+    println!("{line}");
+    let path = concat!(env!("CARGO_TARGET_TMPDIR"), "/contract-results.log");
+    if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = log.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+/// The trust file once it holds the placement's approval. The daemon records the approval from a
+/// blocking task after the scheduler has it, so the first draw can come before the write.
+fn recorded_approval(config: &Path, hash: &str) -> TrustFile {
+    let deadline = Instant::now() + ANSWER_WAIT;
+    loop {
+        if let Some(trust) = fs::read(config.join("trust.json"))
+            .ok()
+            .and_then(|bytes| parse_trust_file(&bytes).ok())
+            .filter(|trust| trust.approval(hash).is_some())
+        {
+            return trust;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the placement's approval never reached trust.json"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn install_fixture(lane: &Lane, config: &Path) -> String {
@@ -413,12 +550,19 @@ fn listing(
     }
 }
 
-fn place(client: &mut WireClient, space: &str) -> (String, PluginPanel) {
-    let request = RequestId(3);
+/// Places a panel and waits until it is listed as trusted with its kind, and when `drawn`,
+/// validated with a draw.
+fn place(
+    client: &mut WireClient,
+    space: &str,
+    request: RequestId,
+    panel_type: &str,
+    drawn: bool,
+) -> (String, PluginPanel) {
     client.send(&ClientMessage::CreateAndPlace(CreateAndPlace {
         request,
         space: space.into(),
-        plugin: PANEL_TYPE.into(),
+        plugin: panel_type.into(),
         params: CreateParams::default(),
         title: None,
         tile: None,
@@ -426,7 +570,7 @@ fn place(client: &mut WireClient, space: &str) -> (String, PluginPanel) {
     // The validated panels push can precede the create reply, which supplies the panel ID.
     let mut panel = None;
     let mut panels = None;
-    until(client, "placement and the first draw", |message| {
+    until(client, "the placed panel", |message| {
         match message {
             DaemonMessage::PanelCreated(created) if created.request == request => {
                 assert_eq!(created.space, space);
@@ -443,8 +587,16 @@ fn place(client: &mut WireClient, space: &str) -> (String, PluginPanel) {
             .find(|entry| &entry.id == id)?;
         assert_ne!(summary.state, PanelState::Failed, "{summary:?}");
         let plugin = summary.plugin.as_ref()?;
-        (summary.state == PanelState::Validated && plugin.announcement.is_some())
-            .then(|| (id.clone(), plugin.clone()))
+        // A panel with no input yet hasn't run, so it stays `validating` with no draw. The kind
+        // is withheld while the space's inputs are being read again (as after the install), so
+        // wait for a push that names it.
+        let ready = plugin.kind.is_some()
+            && if drawn {
+                summary.state == PanelState::Validated && plugin.announcement.is_some()
+            } else {
+                summary.state != PanelState::Untrusted
+            };
+        ready.then(|| (id.clone(), plugin.clone()))
     })
 }
 

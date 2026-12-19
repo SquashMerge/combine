@@ -31,10 +31,16 @@ def install(binary, fixture, config, home):
             )
         finally:
             os.close(slave)
+        # Stop with the test: an installer left behind would write into a root being removed.
+        parent = os.getppid()
         while True:
             left = deadline - time.monotonic()
-            if left <= 0 or not select.select([master], [], [], left)[0]:
+            if left <= 0:
                 raise TimeoutError("installer did not exit")
+            if os.getppid() != parent:
+                raise RuntimeError("the test exited before the installer")
+            if not select.select([master], [], [], min(left, 0.2))[0]:
+                continue
             try:
                 data = os.read(master, 4096)
             except OSError as error:
@@ -51,7 +57,12 @@ def install(binary, fixture, config, home):
                     raise RuntimeError("unexpected install approval")
                 os.write(master, b"y\n")
                 answered = True
-        status = child.wait(timeout=max(0, deadline - time.monotonic()))
+        # The terminal closed, so the installer is exiting. Reap it with a short grace even when
+        # the reads used up the deadline: wait(timeout=0) would raise for a child not yet reaped.
+        try:
+            status = child.wait(timeout=max(5, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("installer closed its terminal but did not exit") from None
         if not answered or status != 0:
             raise RuntimeError(f"installer exited {status}, answered={answered}")
     except Exception:
