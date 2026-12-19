@@ -643,6 +643,22 @@ fn at(paint: &[u8], needle: &[u8], what: &str) -> Result<usize, String> {
     })
 }
 
+/// Checks that `paint` holds each of `steps`, each after the one before it.
+fn in_order(paint: &[u8], steps: &[(&[u8], &str)]) -> Result<(), String> {
+    let mut from = 0;
+    for (needle, what) in steps {
+        let found = at(&paint[from..], needle, what).map_err(|_| {
+            format!(
+                "the paint has no {what} ({:?}) after byte {from}: {:?}",
+                String::from_utf8_lossy(needle),
+                String::from_utf8_lossy(paint)
+            )
+        })?;
+        from += found + needle.len();
+    }
+    Ok(())
+}
+
 /// The kitty keyboard flags `CSI = f ; 1 u` sets in `paint`, in order.
 fn flags_set(paint: &[u8]) -> Vec<String> {
     let mut found = Vec::new();
@@ -708,21 +724,28 @@ async fn kitty_keyboard_scenario(target: &mut HerdrCoreTarget) -> Result<(), Str
         ));
     }
 
-    // A paint of the main screen: the reset's `= 0`, the switch to the main screen, then the
-    // flags set again.
+    // A paint of the main screen, strictly in this order: the reset's `= 0`, the switch to the
+    // main screen, then the flags set again.
     let paint = first_paint(target, &term, b"MARK1").await?;
-    let reset = at(&paint, b"\x1b[=0;1u", "flags reset")?;
-    let main = at(&paint, b"\x1b[?1049l", "switch to the main screen")?;
-    if reset > main || flags_set(&paint) != ["0", "1"] {
+    in_order(
+        &paint,
+        &[
+            (b"\x1b[=0;1u", "the flags reset"),
+            (b"\x1b[?1049l", "then the switch to the main screen"),
+            (b"\x1b[=1;1u", "then the main screen's flags"),
+        ],
+    )?;
+    if flags_set(&paint) != ["0", "1"] {
         return Err(format!(
-            "the main screen's paint sets flags {:?}, expected 0 before the switch, then 1: {:?}",
+            "the main screen's paint sets flags {:?}, expected 0, then 1: {:?}",
             flags_set(&paint),
             String::from_utf8_lossy(&paint)
         ));
     }
 
     // The alternate screen keeps flags of its own. A paint of it restores the main screen's
-    // flags, then switches, sends DECSTR again and restores the alternate screen's.
+    // flags on the main screen, then switches, sends DECSTR again and restores the alternate
+    // screen's.
     target
         .emit(&term, b"\x1b[?1049h\x1b[>3uALT")
         .await
@@ -734,23 +757,29 @@ async fn kitty_keyboard_scenario(target: &mut HerdrCoreTarget) -> Result<(), Str
         ));
     }
     let paint = first_paint(target, &term, b"ALT").await?;
-    let switch = at(
+    in_order(
         &paint,
-        b"\x1b[?1049h\x1b[!p",
-        "switch to the alternate screen and DECSTR",
+        &[
+            (b"\x1b[=0;1u", "the flags reset"),
+            (b"\x1b[?1049l", "then the switch to the main screen"),
+            (b"\x1b[=1;1u", "then the main screen's flags"),
+            (
+                b"\x1b[?1049h\x1b[!p",
+                "then the switch to the alternate screen and DECSTR",
+            ),
+            (b"\x1b[=3;1u", "then the alternate screen's flags"),
+        ],
     )?;
-    let main_flags = at(&paint, b"\x1b[=1;1u", "main screen's flags")?;
-    let alternate_flags = at(&paint, b"\x1b[=3;1u", "alternate screen's flags")?;
-    if !(main_flags < switch && switch < alternate_flags) || flags_set(&paint) != ["0", "1", "3"] {
+    if flags_set(&paint) != ["0", "1", "3"] {
         return Err(format!(
-            "the alternate screen's paint sets flags {:?}, expected 0, the main 1 before the switch and the alternate 3 after it: {:?}",
+            "the alternate screen's paint sets flags {:?}, expected 0, 1, then 3: {:?}",
             flags_set(&paint),
             String::from_utf8_lossy(&paint)
         ));
     }
 
     // Flags of 0 are never set again: only the reset's `= 0`, on whichever screen the viewer
-    // shows, clears them. Why the panel clears both screens' flags on a paint's first DECSTR.
+    // shows, clears them. Why the panel clears both screens' flags at a paint's start.
     target
         .emit(&term, b"\x1b[?1049l\x1b[<uMARK2")
         .await
