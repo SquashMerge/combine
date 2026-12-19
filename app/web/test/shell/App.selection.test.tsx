@@ -675,6 +675,56 @@ describe('App private detail from the committed row', () => {
     },
   );
 
+  it('recovers a definitively unapplied detail gesture as ordinary selection only', async () => {
+    const panels = new MemoryPanelPort();
+    const owners = holdDetailActivations(panels);
+    const app = await lists({ panels });
+    fireEvent.click(app.row('a'));
+    const [owner] = owners;
+    expect(owners).toHaveLength(1);
+    const first = owner!.mutation!;
+    expect(first).toMatchObject({ reason: 'gesture', valueJson: JSON.stringify(ROW.ref) });
+    unavailable(panels, first);
+    expect(owner!.retired).toBe(true);
+    expect(panels.selections).toHaveLength(1);
+    expect(app.state.writes.filter((write) => write.kind === 'space')).toEqual([]);
+
+    const focused = screen.getByRole('button', { name: 'alpha' });
+    focused.focus();
+    app.authority(null, false, [summary('a', '10'), summary('b', '20')]);
+    expect(panels.selections).toHaveLength(2);
+    const retried = panels.selections[1]!;
+    expect(retried).toEqual({ ...first, mutation: expect.any(String) });
+    expect(retried.mutation).not.toBe(first.mutation);
+    unavailable(panels, first); // The original receipt cannot settle the ordinary retry.
+    applied(panels, retried);
+    applied(panels, retried);
+
+    const writes = app.state.writes.filter((write) => write.kind === 'space');
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ state: { selectionState: { selected_issue: first.valueJson } } });
+    expect(owners).toHaveLength(1);
+    expect(panels.selections).toHaveLength(2);
+    expect(screen.queryByTestId('detail-modal')).toBeNull();
+    expect(document.activeElement).toBe(focused);
+  });
+
+  it('does not replay an unanswered detail gesture after fresh authority', async () => {
+    const panels = new MemoryPanelPort();
+    const owners = holdDetailActivations(panels);
+    const app = await lists({ panels });
+    vi.useFakeTimers();
+    fireEvent.click(app.row('a'));
+    expect(owners[0]?.mutation).toBeDefined();
+    await act(async () => vi.advanceTimersByTime(15_001));
+    expect(owners[0]?.retired).toBe(true);
+    app.authority(null, false, [summary('a', '10'), summary('b', '20')]);
+    expect(panels.selections).toHaveLength(1);
+    expect(owners).toHaveLength(1);
+    expect(app.state.writes.filter((write) => write.kind === 'space')).toEqual([]);
+    expect(screen.queryByTestId('detail-modal')).toBeNull();
+  });
+
   it.each(['terminal state', 'deadline'] as const)(
     'never focuses after %s between adoption and claiming, even when the row and watch stand', async (mode) => {
       const now = vi.spyOn(performance, 'now').mockReturnValue(0);

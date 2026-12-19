@@ -263,13 +263,16 @@ class SpaceSelections implements SelectionLifecycle {
     clearTimeout(flight.timer);
     state.flight = null;
     const { intent } = flight;
+    const detail = intent.detail;
     const stillApplicable = this.applicable(state, intent);
     const previous = state.values.get(intent.key) ?? null;
     if (reply.outcome === 'unavailable') {
       if (reply.code === 'invalid_request' && (reply.message === WATCH_REJECTION || reply.message === READY_REJECTION)) {
         // The native receipt can be the first evidence that the answered watch lost authority.
         if (this.detail?.state === state) this.cancelDetail();
-        if (intent.detail === undefined && stillApplicable) {
+        if (stillApplicable) {
+          // Recover only the ordinary selection; the original gesture's detail proof is spent.
+          delete intent.detail;
           intent.afterAuthority = flight.authority;
           state.queue.unshift(intent);
         }
@@ -296,15 +299,15 @@ class SpaceSelections implements SelectionLifecycle {
       }
       this.ports().save(state.space, intent.key, text);
     }
-    if (intent.detail !== undefined) {
+    if (detail !== undefined) {
       if (stillApplicable && confirmsValue(reply, intent)) {
-        intent.detail.owner.receipt(reply);
-      } else intent.detail.cancel();
+        detail.owner.receipt(reply);
+      } else detail.cancel();
     }
     // An older receipt still reduces, but it isn't a new gesture. Only an intervening
     // commit of a different value on this key can displace the waiting gesture's proof.
     const waiting = this.detail;
-    if (waiting?.state === state && waiting.armed !== intent.detail && waiting.key === intent.key) {
+    if (waiting?.state === state && waiting.armed !== detail && waiting.key === intent.key) {
       const committed = state.values.get(intent.key) ?? null;
       if (!sameSelectionText(previous, committed) && !sameSelectionText(committed, waiting.valueJson)) this.cancelDetail();
     }

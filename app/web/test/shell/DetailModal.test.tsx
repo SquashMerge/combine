@@ -170,6 +170,24 @@ it('shows ordinary loading, empty and failed-without-result states without appro
   expect(modal.port.actions).toEqual([]);
 });
 
+it('draws an offered result when its pending pull settles without a new snapshot or activation', async () => {
+  const source = view(0, 'issue-detail', 'combine/issue_detail@1');
+  const modal = renderModal([source]);
+  await waitFor(() => expect(modal.port.resultSends).toHaveLength(1));
+  const close = screen.getByRole('button', { name: 'Close' });
+  close.focus();
+  expect(screen.getByText('Loading…')).toBeTruthy();
+  expect(screen.queryByText(issue.title)).toBeNull();
+
+  // The daemon can keep a pull pending across a temporary authority reread. It sends the
+  // same request's result once the offer is readable, without advertising a different offer.
+  await modal.draw(source, 'issue-detail', [{ issue, body_markdown: 'Still offered', comments: [] }]);
+  expect(await screen.findByText(issue.title)).toBeTruthy();
+  expect(modal.port.resultSends).toHaveLength(1);
+  expect(modal.claim).toHaveBeenCalledTimes(1);
+  expect(document.activeElement).toBe(close);
+});
+
 it('retains the ordinary stale and partial notices alongside the matching record', async () => {
   const source = view(0, 'issue-detail', 'combine/issue_detail@1');
   source.plugin.announcement = { ...source.plugin.announcement!, mark: 'stale', errors: 1 };
