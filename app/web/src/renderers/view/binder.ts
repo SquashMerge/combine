@@ -928,29 +928,26 @@ function bindRelatedRef(run: Run, ctx: Context): RelatedRefLocator | false | und
     })) return false;
   const kind = member(ctx.value, 'type');
   const backend = member(ref, 'backend');
+  const site = member(ref, 'site');
   if (kind !== 'issue' && kind !== 'pull_request') return false;
-  if (backend !== 'github' && !(kind === 'issue' && (backend === 'jira' || backend === 'linear'))) {
-    return false;
-  }
-  return { list, index };
+  const supported = backend === 'github' ? site === 'github.com'
+    : kind === 'issue' && (backend === 'jira' || (backend === 'linear' && site === 'linear.app'));
+  return supported ? { list, index } : false;
 }
 
 function bindLink(run: Run, ctx: Context, node: { [name: string]: unknown }): BoundNode {
-  const label = bindText(run, ctx, needString(node, 'label'));
+  const label = () => bindText(run, ctx, needString(node, 'label'));
   let bound: BoundLink;
   if (member(node, 'related_ref') === true) {
     const related = bindRelatedRef(run, ctx);
     if (related === undefined) return { node: 'link', label: '' };
-    bound = { node: 'link', label, related_ref: related };
+    bound = { node: 'link', label: label(), related_ref: related };
+  } else if (member(node, 'optional') === true) {
+    const url = walk(ctx.value, pointerCached(run, needString(node, 'url')));
+    if (typeof url !== 'string' || url === '') return { node: 'link', label: '' };
+    bound = { node: 'link', label: label(), url, optional: true };
   } else {
-    const pointer = needString(node, 'url');
-    if (member(node, 'optional') === true) {
-      const url = walk(ctx.value, pointerCached(run, pointer));
-      if (typeof url !== 'string' || url === '') return { node: 'link', label: '' };
-      bound = { node: 'link', label, url, optional: true };
-    } else {
-      bound = { node: 'link', label, url: pointerText(run, ctx, pointer) };
-    }
+    bound = { node: 'link', label: label(), url: pointerText(run, ctx, needString(node, 'url')) };
   }
   return withTooltip(bound, bindTooltip(run, ctx, node));
 }

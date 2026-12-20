@@ -20,16 +20,15 @@ const issue = {
   ref: { backend: 'github', site: 'github.com', scope: 'acme/widget', id: '42' },
 };
 const copy = [{ type: 'copy', value: 'parent' }];
+const browserLink = { node: 'link', label: 'Open in browser', url: '/url', optional: true };
+const refLink = { node: 'link', label: 'Open issue detail', related_ref: true };
 const view = {
   node: 'list',
   items: '/links',
   on: { click: copy, double_click: copy, context_menu: copy, key: { Enter: copy } },
   item: {
     node: 'row',
-    children: [
-      { node: 'link', label: 'Open in browser', url: '/url', optional: true },
-      { node: 'link', label: 'Open issue detail', related_ref: true },
-    ],
+    children: [browserLink, refLink],
   },
 };
 
@@ -116,28 +115,74 @@ it('guarded URL uses the existing dispatcher and does not navigate the WebView o
   expect(relatedRef).not.toHaveBeenCalled();
 });
 
-it('missing URL and missing Ref omit only their controls; unsupported and no-sink Refs are inert', () => {
+it('missing URL and missing Ref omit only their controls, even with invalid display inputs', () => {
   const send = vi.fn();
   const relatedRef = vi.fn();
-  const { rerender } = render(draw([{ links: [issue, { url: 'https://example.test/url-only' }] }], {
+  const url = 'https://example.test/url-only';
+  const records = [{ links: [
+    { ...issue, browser_label: issue.ref, browser_tip: [] },
+    { url, detail_label: [], detail_tip: {} },
+  ] }];
+  const mixed = { ...view, item: { ...view.item, children: [
+    { ...browserLink, label: '{/browser_label|Open in browser}', tooltip: '/browser_tip' },
+    { ...refLink, label: '{/detail_label|Open issue detail}', tooltip: '/detail_tip' },
+  ] } };
+  render(<View view={mixed} records={records} nowMs={0} zone={0} interaction={{ enabled: () => true, send, relatedRef }} />);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getAllByRole('link')).toHaveLength(2);
+  const browser = screen.getByRole('link', { name: 'Open in browser' });
+  const ref = screen.getByRole('link', { name: 'Open issue detail' });
+  userInput(browser, createEvent.click(browser));
+  userInput(ref, createEvent.click(ref));
+  expect(send.mock.calls).toEqual([
+    [{ kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'open_url', url }] }],
+  ]);
+  expect(relatedRef.mock.calls).toEqual([[{ locator: { list: 'detail', index: 0 }, element: ref, via: 'click' }]]);
+});
+
+it('a Ref without a sink is inert', () => {
+  const send = vi.fn();
+  render(draw([{ links: [issue] }], {
     enabled: () => true, send,
   }));
-  expect(screen.getAllByTestId('view-optional-url')).toHaveLength(1);
   const ref = screen.getByRole('link', { name: 'Open issue detail' });
-  expect(screen.getAllByTestId('view-related-ref')).toEqual([ref]);
   expect(ref.getAttribute('aria-disabled')).toBe('true');
   expect(ref.hasAttribute('tabindex')).toBe(false);
   userInput(ref, createEvent.click(ref));
   expect(send).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(document.body);
+});
 
-  rerender(draw([{ links: [{ ...issue, type: 'check' }] }], { enabled: () => true, send, relatedRef }));
-  expect(screen.queryByTestId('view-optional-url')).toBeNull();
+it.each([
+  ['issue', 'github', 'github.example'],
+  ['pull_request', 'github', 'github.example'],
+  ['issue', 'linear', 'linear.example'],
+  ['check', 'github', 'github.com'],
+  ['issue', 'other', 'example.test'],
+])('does not activate %s from %s at %s or affect its browser sibling', (type, backend, site) => {
+  const send = vi.fn();
+  const relatedRef = vi.fn();
+  const url = 'https://example.test/both';
+  render(draw([{ links: [{ type, ref: { ...issue.ref, backend, site }, url }] }], {
+    enabled: () => true, send, relatedRef,
+  }));
+  const browser = screen.getByTestId('view-optional-url');
   const unsupported = screen.getByTestId('view-related-ref');
   expect(unsupported.getAttribute('aria-disabled')).toBe('true');
+  expect(unsupported.hasAttribute('tabindex')).toBe(false);
+  act(() => {
+    browser.focus();
+    unsupported.focus();
+  });
   userInput(unsupported, createEvent.click(unsupported));
-  expect(relatedRef).not.toHaveBeenCalled();
+  userInput(unsupported, createEvent.keyDown(unsupported, { key: 'Enter' }));
+  expect(document.activeElement).toBe(browser);
   expect(send).not.toHaveBeenCalled();
-  expect(document.activeElement).toBe(document.body);
+  userInput(browser, createEvent.click(browser));
+  expect(send.mock.calls).toEqual([
+    [{ kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'open_url', url }] }],
+  ]);
+  expect(relatedRef).not.toHaveBeenCalled();
 });
 
 it('no draw navigation: drawing, refreshing, hiding and retiring a link cannot dispatch', () => {

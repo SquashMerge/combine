@@ -1,14 +1,14 @@
 {
   "name": "related-links",
-  "description": "Keep the original outer and embedded list slots even when a sibling control is omitted.",
+  "description": "Keep the original outer and embedded slots, and don't evaluate display bindings on omitted siblings.",
   "view": {
     "node": "stack",
     "children": [
       {
         "node": "list", "items": "/links",
         "item": { "node": "row", "children": [
-          { "node": "link", "label": "Browser", "url": "/url", "optional": true },
-          { "node": "link", "label": "Detail", "related_ref": true }
+          { "node": "link", "label": "{/browser_label|Browser}", "tooltip": "/browser_tip", "url": "/url", "optional": true },
+          { "node": "link", "label": "{/detail_label|Detail}", "tooltip": "/detail_tip", "related_ref": true }
         ] }
       },
       {
@@ -19,8 +19,13 @@
   },
   "records": [{
     "links": [
-      { "url": "https://example.test/url-only" },
-      { "type": "issue", "ref": { "backend": "jira", "site": "example.test", "scope": "ACME", "id": "ACME-3" } },
+      { "url": "https://example.test/url-only", "detail_label": [], "detail_tip": {} },
+      {
+        "type": "issue",
+        "ref": { "backend": "jira", "site": "example.test", "scope": "ACME", "id": "ACME-3" },
+        "browser_label": {},
+        "browser_tip": []
+      },
       {
         "url": "https://example.test/both",
         "type": "pull_request",

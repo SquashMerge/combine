@@ -220,6 +220,33 @@ describe('related link binding', () => {
     expect(bindOne(url, { url: [] })).toEqual({ ok: false, errors: [
       { at: 'result', pointer: '/0/url', message: 'must be a string, number, boolean or null' },
     ] });
+    expect(bindOne({ ...url, label: '/label', tooltip: '/tip' }, { label: {}, url: [], tip: [] })).toEqual({
+      ok: false, errors: [{ at: 'result', pointer: '/0/label', message: 'must be a string, number, boolean or null' }],
+    });
+  });
+
+  it.each([
+    ['issue', 'github', 'github.example', false],
+    ['pull_request', 'github', 'github.example', false],
+    ['issue', 'linear', 'linear.example', false],
+    ['check', 'github', 'github.com', false],
+    ['issue', 'other', 'example.test', false],
+    ['issue', 'github', 'github.com', true],
+    ['pull_request', 'github', 'github.com', true],
+    ['issue', 'linear', 'linear.app', true],
+    ['issue', 'jira', 'jira.example', true],
+  ] as const)('binds %s from %s at %s only if supported', (type, backend, site, supported) => {
+    expect(bindOne({ node: 'list', items: '/links', item: related }, {
+      links: [{ type, ref: { ...issue.ref, backend, site } }],
+    })).toEqual({
+      ok: true,
+      tree: {
+        node: 'list', paging: 'button', items: [{
+          at: '/0/links/0',
+          item: { node: 'link', label: 'Detail', related_ref: supported ? { list: 'detail', index: 0 } : false },
+        }],
+      },
+    });
   });
 
   it('binds only the first record and its original slot up to index 31', () => {

@@ -180,6 +180,8 @@ test('the guide documents separate browser and Ref controls, not a Ref action', 
   assert.match(guide, /`optional: true` to omit the control unless the pointer resolves to a nonempty string/);
   assert.match(guide, /`related_ref: true` instead of `url` and `optional`/);
   assert.match(guide, /`\/links`, `\/issue\/links` or `\/pull_request\/links` in the first record/);
+  assert.match(guide, /Omitted controls do not bind their `label` or `tooltip`/);
+  assert.match(guide, /Refs require `github\.com`, and Linear issue Refs require `linear\.app`/);
   assert.match(guide, /two sibling `link` pieces with distinct labels/);
   assert.ok(!tableRows(guide, '| Action | Required arguments | Optional arguments | Gesture only |')
     .some(([name]) => name === '`related_ref`'));
