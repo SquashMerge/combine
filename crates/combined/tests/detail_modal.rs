@@ -6,6 +6,7 @@ mod mcp_support;
 mod panel_support;
 
 use std::path::Path;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,18 @@ use combined::adapters::{
     loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine},
     sources::{CliRunner, McpBroker},
 };
-use combined::core::{Scheduler, SourceBroker, SourceParts};
-use combined::model::{parse_host_settings, ManifestApproval, Origin, Scope, ValueApproval};
-use combined::ports::{ApprovedMcp, HostTrust, McpExecution, McpFailure, McpResult, McpRunner};
+use combined::core::{
+    finish_run, kind_descriptor, KindRegistry, RecordTypeRegistry, ResultOutcome, RunDescriptor,
+    RunReport, Scheduler, SourceBroker, SourceParts,
+};
+use combined::model::{
+    parse_host_settings, KindId, ManifestApproval, Origin, Scope, SpaceId, ValueApproval,
+};
+use combined::ports::{
+    ApprovedMcp, CliCommand, CommandDone, HostTrust, LoaderEngine, LoaderEngineError, LoaderOutput,
+    LoaderRequest, LoaderRun, McpExecution, McpFailure, McpResult, McpRunner, RunFence,
+    RunningCommand, ScheduledLoaderRequest, ScheduledLoaderRun, ScheduledViewOutcome, SourceRunner,
+};
 use combined::testing::{
     write_executable, FakeSourceRunner, FakeWallClock, FixedHostTrust, FixedSettings,
     HeldLoaderEngine, NoMcpRunner, PanelServer, PanelServerConfig, ShortTempDir, WireClient,
@@ -25,6 +35,7 @@ use combined::testing::{
 };
 use combined::wiring::clock::MonotonicClock;
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 const PROGRESS: Duration = Duration::from_secs(1);
 
@@ -3600,4 +3611,968 @@ fn linear_detail_uses_the_brokers_separate_tool_grants() {
             ),
         ]
     );
+}
+
+const D2_GITHUB_BODY: &str = "Inspect the GitHub issue importer.";
+const D2_LINEAR_BODY: &str = "### Reproduce\n\nCheck the `statusType` mapping.";
+const D2_OVERLAP_WAIT: Duration = Duration::from_secs(6);
+const D2_GATE_WAIT: Duration = Duration::from_secs(7);
+
+#[derive(Clone, Copy)]
+struct D2Panel {
+    id: &'static str,
+    reference: &'static str,
+    kind: &'static str,
+    record_type: &'static str,
+}
+
+const fn d2_issue_list(id: &'static str, reference: &'static str) -> D2Panel {
+    D2Panel {
+        id,
+        reference,
+        kind: "combine/issue-list",
+        record_type: "combine/issue@1",
+    }
+}
+
+const fn d2_issue_detail(id: &'static str, reference: &'static str) -> D2Panel {
+    D2Panel {
+        id,
+        reference,
+        kind: "combine/issue-detail",
+        record_type: "combine/issue_detail@1",
+    }
+}
+
+const D2_GITHUB_LIST: D2Panel = d2_issue_list("github-list", "github@2/issues");
+const D2_JIRA_LIST: D2Panel = d2_issue_list("jira-list", "jira@2/issue-list");
+const D2_LINEAR_LIST: D2Panel = d2_issue_list("linear-list", "linear@1/issue-list");
+const D2_GITHUB_DETAIL: D2Panel = d2_issue_detail("github-detail", "github@2/issue-detail");
+const D2_JIRA_DETAIL: D2Panel = d2_issue_detail("jira-detail", "jira@2/issue-detail");
+const D2_LINEAR_DETAIL: D2Panel = d2_issue_detail("linear-detail", "linear@1/issue-detail");
+const D2_PR_LIST: D2Panel = D2Panel {
+    id: "pr-list",
+    reference: "github@2/pull-requests",
+    kind: "combine/pr-list",
+    record_type: "combine/pull_request@1",
+};
+const D2_DETAILS: [D2Panel; 3] = [D2_GITHUB_DETAIL, D2_JIRA_DETAIL, D2_LINEAR_DETAIL];
+const D2_ISSUE_PANELS: [D2Panel; 6] = [
+    D2_GITHUB_LIST,
+    D2_JIRA_LIST,
+    D2_LINEAR_LIST,
+    D2_GITHUB_DETAIL,
+    D2_JIRA_DETAIL,
+    D2_LINEAR_DETAIL,
+];
+
+fn d2_fixtures() -> Value {
+    serde_json::from_str(include_str!("fixtures/d2-pr-jira.json")).unwrap()
+}
+
+fn d2_jira_ref() -> Value {
+    json!({"backend":"jira","site":"acme.atlassian.net","scope":"PROJ","id":"PROJ-45"})
+}
+
+fn d2_linear_ref() -> Value {
+    json!({"backend":"linear","site":"linear.app","scope":"acme/ENG","id":"ENG-1"})
+}
+
+struct D2CliRunner {
+    cli: CliRunner,
+    scratch: Arc<ShortTempDir>,
+}
+
+impl SourceRunner for D2CliRunner {
+    fn start(&self, command: CliCommand, done: CommandDone) -> Box<dyn RunningCommand> {
+        // The real runner calls back after reaping the child, even on a timeout.
+        let scratch = Arc::clone(&self.scratch);
+        self.cli.start(
+            command,
+            Box::new(move |end| {
+                done(end);
+                drop(scratch);
+            }),
+        )
+    }
+}
+
+fn d2_sources(scratch: Arc<ShortTempDir>, mcp_runner: Arc<dyn McpRunner>) -> Arc<SourceBroker> {
+    let gh = scratch.path().join("fake-gh");
+    let acli = scratch.path().join("fake-acli");
+    write_executable(
+        &gh,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+  issues)
+    printf '%s\n' '[{{"number":7,"title":"GitHub list row","state":"OPEN","updatedAt":"2026-12-01T00:00:00Z","url":"https://github.com/acme/other/issues/7"}}]'
+    ;;
+  issue)
+    test "$2" = 7 && test "$3" = github.com/acme/other || exit 91
+    printf '%s\n' '{{"number":7,"title":"GitHub issue detail","state":"OPEN","updatedAt":"2026-12-01T00:00:00Z","url":"https://github.com/acme/other/issues/7","body":"{D2_GITHUB_BODY}","labels":[],"assignees":[],"comments":[]}}'
+    ;;
+  prs)
+    cat <<'PRS'
+[{{"number":21,"title":"PROJ-45 Preserve the redirect","url":"https://github.com/acme/other/pull/21","state":"OPEN","isDraft":false,"author":{{"login":"ada"}},"headRefName":"fix-redirect","baseRefName":"main","updatedAt":"2026-12-01T00:00:00Z"}},
+ {{"number":22,"title":"Polish the help text","url":"https://github.com/acme/other/pull/22","state":"OPEN","isDraft":false,"author":{{"login":"ada"}},"headRefName":"help-text","baseRefName":"main","updatedAt":"2026-12-01T00:00:00Z"}}]
+PRS
+    ;;
+  pr)
+    test "$3" = github.com/acme/other || exit 92
+    case "$2" in
+      21) printf '%s\n' '{{"number":21,"title":"PROJ-45 Preserve the redirect","headRefName":"fix-redirect","body":"Retain the destination."}}' ;;
+      22) printf '%s\n' '{{"number":22,"title":"Polish the help text","headRefName":"help-text","body":"Explain the return path."}}' ;;
+      *) exit 93 ;;
+    esac
+    ;;
+  *) exit 94 ;;
+esac
+"#,
+        ),
+    );
+    let workitem = json!({"key":"PROJ-45","fields":{
+        "summary":"Fix the login redirect",
+        "status":{"name":"In Progress","statusCategory":{"key":"indeterminate"}},
+        "updated":"2026-12-01T00:00:00Z",
+        "description":{"type":"doc","version":1,"content":[
+            {"type":"paragraph","content":[{"type":"text","text":"Keep the return path after signing in"}]}
+        ]}
+    }});
+    write_executable(
+        &acli,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+  search)
+    case "$2" in 'project = "PROJ" AND '*) ;; *) exit 91 ;; esac
+    printf '%s\n' '[{workitem}]'
+    ;;
+  auth) printf '%s\n' 'Authenticated' ;;
+  workitem)
+    test "$2" = PROJ-45 || exit 92
+    printf '%s\n' "$2" >> "$HOME/jira-lookups"
+    printf '%s\n' '{workitem}'
+    ;;
+  *) exit 93 ;;
+esac
+"#,
+        ),
+    );
+
+    let number = json!({"type":"integer","min":1,"max":2147483647});
+    let repo = json!({"type":"string","pattern":"github\\.com/acme/other"});
+    let limit = json!({"type":"integer","min":1,"max":200});
+    let mut config = json!({"version":1,"cli":[
+        {"label":"github-issues","program":gh,"args":["issues","{limit}"],
+         "slots":{"limit":limit},"output":"json","timeout_ms":5000,"ttl_ms":0},
+        {"label":"github-issue-detail","program":gh,"args":["issue","{number}","{repo}"],
+         "slots":{"number":number,"repo":repo},"output":"json","timeout_ms":5000,"ttl_ms":0},
+        {"label":"github-prs","program":gh,"args":["prs","{limit}"],
+         "slots":{"limit":limit},"output":"json","timeout_ms":5000,"ttl_ms":0},
+        {"label":"jira-pr-view","program":gh,"args":["pr","{number}","{repo}"],
+         "slots":{"number":number,"repo":repo},"output":"json","timeout_ms":5000,"ttl_ms":0},
+        {"label":"jira-issues","program":acli,"args":["search","{jql}","{limit}"],
+         "slots":{"jql":{"type":"string","pattern":".{1,512}"},"limit":{"type":"integer","min":1,"max":50}},
+         "output":"json","timeout_ms":5000,"ttl_ms":0},
+        {"label":"jira-auth-status","program":acli,"args":["auth"],
+         "output":"text","timeout_ms":5000,"ttl_ms":0},
+        {"label":"jira-issue-detail","program":acli,"args":["workitem","{key}"],
+         "slots":{"key":{"type":"string","pattern":"[A-Z]{2,10}-[1-9][0-9]*"}},
+         "output":"json","timeout_ms":5000,"ttl_ms":0,"not_found":{"status":1,"check":"jira-auth-status"}}
+    ],"mcp":{"servers":[{
+        "label":"linear","transport":"http","url":"https://linear.invalid/mcp","ttl_ms":0,
+        "timeout_ms":8000
+    }]}});
+    let parsed = parse_host_settings(&config.to_string()).unwrap();
+    let mut approvals = serde_json::Map::new();
+    for entry in config["cli"].as_array().unwrap() {
+        let label = entry["label"].as_str().unwrap();
+        approvals.insert(
+            label.to_owned(),
+            json!(parsed.entry(label).unwrap().definition_hash),
+        );
+    }
+    config["approvals"] = Value::Object(approvals);
+    config["mcp"]["approvals"]["linear"] = json!({
+        "hash":parsed.mcp().server("linear").unwrap().definition_hash,
+        "tools":["list_issues","get_issue","list_comments"]
+    });
+    Arc::new(SourceBroker::new(SourceParts {
+        settings: Arc::new(FixedSettings::loaded(&config.to_string())),
+        runner: Arc::new(D2CliRunner {
+            cli: CliRunner::new(Some(scratch.path().to_owned())),
+            scratch,
+        }),
+        mcp_runner,
+        dirs: Arc::new(FsProjectDirs),
+        clock: Arc::new(MonotonicClock::new()),
+        wall: Arc::new(FakeWallClock::new(1_800_000_000_000)),
+    }))
+}
+
+type D2Reply = Result<ScheduledLoaderRun, LoaderEngineError>;
+
+struct D2LinearGate {
+    entered: mpsc::SyncSender<()>,
+    release: oneshot::Receiver<()>,
+    exited: D2SourceExit,
+}
+
+struct D2SourceExit(mpsc::SyncSender<()>);
+
+impl Drop for D2SourceExit {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+struct D2HeldLinear {
+    stub: LinearStub,
+    gate: Mutex<Option<D2LinearGate>>,
+}
+
+#[async_trait::async_trait]
+impl McpRunner for D2HeldLinear {
+    fn eligible(&self, approved: &ApprovedMcp) -> Result<(), McpFailure> {
+        self.stub.eligible(approved)
+    }
+
+    async fn execute(&self, execution: McpExecution) -> Result<McpResult, McpFailure> {
+        if execution.approved.tool().tool() != "get_issue" {
+            return self.stub.execute(execution).await;
+        }
+        assert_eq!(execution.arguments.compact(), r#"{"id":"ENG-1"}"#);
+        let D2LinearGate {
+            entered,
+            release,
+            exited: _exited,
+        } = self.gate.lock().unwrap().take().expect("one Linear lookup");
+        let _ = entered.try_send(());
+        match tokio::time::timeout(D2_GATE_WAIT, release).await {
+            Ok(Ok(())) => self.stub.execute(execution).await,
+            Ok(Err(_)) => Err(McpFailure::Cancelled),
+            Err(_) => Err(McpFailure::Timeout),
+        }
+    }
+
+    async fn retire(&self, server: &str, hash: &str) {
+        self.stub.retire(server, hash).await;
+    }
+
+    async fn shutdown(&self) {
+        self.stub.shutdown().await;
+    }
+}
+
+struct D2ObservedLoader {
+    engine: QuickJsLoaderEngine,
+    older: mpsc::SyncSender<D2Reply>,
+}
+
+#[async_trait::async_trait]
+impl LoaderEngine for D2ObservedLoader {
+    async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        self.engine.run(request).await
+    }
+
+    async fn run_in(
+        &self,
+        space: SpaceId,
+        request: LoaderRequest,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.engine.run_in(space, request).await
+    }
+
+    async fn run_scheduled(
+        &self,
+        space: SpaceId,
+        request: ScheduledLoaderRequest,
+        fence: RunFence,
+    ) -> D2Reply {
+        let old_linear = request.loader.selection.as_ref().is_some_and(|selection| {
+            selection.state.get("selected_issue") == Some(&d2_linear_ref())
+                && request.loader.source == include_str!("../../../plugins/linear/issue-detail.js")
+        });
+        let reply = self.engine.run_scheduled(space, request, fence).await;
+        if old_linear {
+            let _ = self.older.try_send(reply.clone());
+        }
+        reply
+    }
+}
+
+struct D2Overlap {
+    release: Option<oneshot::Sender<()>>,
+    entered: mpsc::Receiver<()>,
+    exited: mpsc::Receiver<()>,
+    older: mpsc::Receiver<D2Reply>,
+}
+
+impl Drop for D2Overlap {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct D2Offer {
+    announcement: ResultAnnouncement,
+    kind_hash: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct D2Draw {
+    panel: String,
+    offer: D2Offer,
+    body: Value,
+}
+
+impl D2Draw {
+    fn d2_assert_detail(&self, expected: Option<(&Value, &str)>) {
+        let records = self.body["records"].as_array().unwrap();
+        if let Some((reference, body)) = expected {
+            assert_eq!(records.len(), 1, "{}: {:?}", self.panel, self.body);
+            assert_eq!(&records[0]["issue"]["ref"], reference, "{}", self.panel);
+            assert_eq!(records[0]["body_markdown"], body, "{}", self.panel);
+        } else {
+            assert!(records.is_empty(), "{}: {:?}", self.panel, self.body);
+        }
+    }
+}
+
+struct D2Space {
+    // On unwind, open the gate before closing the client or stopping the server and runtime.
+    overlap: Option<D2Overlap>,
+    client: WireClient,
+    server: PanelServer,
+    _runtime: tokio::runtime::Runtime,
+    sources: Arc<ShortTempDir>,
+    layout: LayoutNode,
+    serial: u64,
+}
+
+#[track_caller]
+fn d2_remaining(deadline: Instant) -> Duration {
+    let left = deadline.saturating_duration_since(Instant::now());
+    assert!(!left.is_zero(), "D2 deadline expired");
+    left
+}
+
+impl D2Space {
+    fn d2_start(panels: &[D2Panel], hold_linear: bool) -> Self {
+        let scratch = Arc::new(ShortTempDir::new());
+        let (entered, entry) = mpsc::sync_channel(1);
+        let (exited, exit) = mpsc::sync_channel(1);
+        let (release, gate) = oneshot::channel();
+        let (older, reply) = mpsc::sync_channel(1);
+        let mcp_runner: Arc<dyn McpRunner> = if hold_linear {
+            Arc::new(D2HeldLinear {
+                stub: LinearStub::default(),
+                gate: Mutex::new(Some(D2LinearGate {
+                    entered,
+                    release: gate,
+                    exited: D2SourceExit(exited),
+                })),
+            })
+        } else {
+            Arc::new(LinearStub::default())
+        };
+        let broker = d2_sources(Arc::clone(&scratch), mcp_runner);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let mcp = Arc::new(McpBroker::new(&broker));
+        let loader = QuickJsLoaderEngine::start_with_mcp(
+            EngineShape::loaders_with(LoaderLimits::default()),
+            Arc::new(FakeWallClock::new(1_800_000_000_000)),
+            broker,
+            mcp,
+            runtime.handle().clone(),
+        );
+        let loader_engine: Arc<dyn LoaderEngine> = if hold_linear {
+            Arc::new(D2ObservedLoader {
+                engine: loader,
+                older,
+            })
+        } else {
+            Arc::new(loader)
+        };
+        let trust = Arc::new(FixedHostTrust::new());
+        for provider in ["github", "jira", "linear"] {
+            if panels
+                .iter()
+                .any(|panel| panel.reference.starts_with(provider))
+            {
+                install(&trust, provider);
+            }
+        }
+        let server = PanelServer::start(PanelServerConfig {
+            host_trust: Some(trust),
+            loader_engine: Some(loader_engine),
+            ..Default::default()
+        });
+        let space = &server.space;
+        for panel in panels {
+            server.store.write_outside(
+                space,
+                &format!("panels/{}/panel.json", panel.id),
+                json!({"version":1,"plugin":panel.reference})
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+        server.store.write_outside(
+            space,
+            "settings.json",
+            json!({"version":1,"settings":{
+                "jira.project":"PROJ","jira.site":"acme.atlassian.net",
+                "linear.workspace":"acme","linear.team":"ENG"
+            }})
+            .to_string()
+            .into_bytes(),
+        );
+        let layout = panels
+            .iter()
+            .map(|panel| LayoutNode::Tile {
+                id: format!("tile-{}", panel.id),
+                panels: vec![panel.id.to_owned()],
+                active: Some(panel.id.to_owned()),
+            })
+            .reduce(|a, b| LayoutNode::Split {
+                dir: SplitDirection::H,
+                ratio: Ratio::try_from(0.5).unwrap(),
+                a: Box::new(a),
+                b: Box::new(b),
+            })
+            .unwrap();
+        server.store.write_outside(
+            space,
+            "layout.json",
+            json!({"version":1,"root":layout}).to_string().into_bytes(),
+        );
+        let terminal = server.spawn_terminal();
+        server.wait_terminal_in_space(&terminal, space);
+        let (client, _) = WireClient::open(&server.socket);
+        let mut test = Self {
+            overlap: hold_linear.then_some(D2Overlap {
+                release: Some(release),
+                entered: entry,
+                exited: exit,
+                older: reply,
+            }),
+            client,
+            server,
+            _runtime: runtime,
+            sources: scratch,
+            layout,
+            serial: 0,
+        };
+        let first = test.d2_watch(Instant::now() + ANSWER_WAIT);
+        test.d2_until_panels(first, Instant::now() + ANSWER_WAIT, |snapshot| {
+            panels.iter().all(|panel| {
+                snapshot.panels.iter().any(|summary| {
+                    summary.id == panel.id
+                        && summary.plugin.as_ref().is_some_and(|plugin| {
+                            plugin.reference == panel.reference
+                                && plugin.manifest_hash.is_some()
+                                && plugin
+                                    .kind
+                                    .as_ref()
+                                    .is_some_and(|kind| kind.id == panel.kind)
+                        })
+                })
+            })
+        });
+        for panel in panels {
+            test.d2_approve(panel.id);
+        }
+        let deadline = Instant::now() + ANSWER_WAIT;
+        let first = test.d2_watch(deadline);
+        test.d2_until_panels(first, deadline, |snapshot| {
+            panels
+                .iter()
+                .filter(|panel| panel.kind == D2_JIRA_DETAIL.kind)
+                .all(|panel| {
+                    let Some(summary) = snapshot.panels.iter().find(|shown| shown.id == panel.id)
+                    else {
+                        return false;
+                    };
+                    assert_ne!(summary.state, PanelState::Failed, "{summary:?}");
+                    let plugin = summary.plugin.as_ref().unwrap();
+                    assert!(
+                        plugin.announcement.is_none(),
+                        "draw before a gesture: {summary:?}"
+                    );
+                    plugin.selection_empty
+                })
+        });
+        test
+    }
+
+    fn d2_request(&mut self) -> RequestId {
+        self.serial += 1;
+        RequestId(self.serial)
+    }
+
+    #[track_caller]
+    fn d2_answer<T>(
+        &self,
+        deadline: Instant,
+        mut take: impl FnMut(DaemonMessage) -> Option<T>,
+    ) -> T {
+        receive(
+            &self.client,
+            d2_remaining(deadline),
+            |message| match message {
+                DaemonMessage::DetailModalState(state) if !state.views.is_empty() => {
+                    panic!("a placed selection opened a private view: {state:?}")
+                }
+                message => take(message),
+            },
+        )
+    }
+
+    fn d2_watch(&mut self, deadline: Instant) -> Panels {
+        let request = self.d2_request();
+        let space = self.server.space.0.clone();
+        self.client.send(&ClientMessage::WatchLayout(WatchLayout {
+            request,
+            space: space.clone(),
+        }));
+        self.d2_answer(deadline, |message| match message {
+            DaemonMessage::Layout(reply) if reply.request == Some(request) => {
+                assert_eq!(reply.layout.space, space);
+                assert_eq!(reply.layout.error, None);
+                assert_eq!(reply.layout.root, self.layout);
+                Some(())
+            }
+            DaemonMessage::Error(error) if error.request == Some(request) => {
+                panic!("{error:?}")
+            }
+            _ => None,
+        });
+        self.d2_answer(deadline, |message| match message {
+            DaemonMessage::Panels(panels) if panels.request == Some(request) => {
+                assert_eq!(panels.space, space);
+                Some(panels)
+            }
+            DaemonMessage::Error(error) if error.request == Some(request) => {
+                panic!("{error:?}")
+            }
+            _ => None,
+        })
+    }
+
+    fn d2_until_panels(
+        &self,
+        first: Panels,
+        deadline: Instant,
+        ready: impl Fn(&Panels) -> bool,
+    ) -> Panels {
+        let check = |panels: &Panels| {
+            assert_eq!(panels.error, None);
+            assert!(panels.skipped.is_empty(), "{:?}", panels.skipped);
+            ready(panels)
+        };
+        if check(&first) {
+            return first;
+        }
+        self.d2_answer(deadline, |message| match message {
+            DaemonMessage::Panels(panels)
+                if panels.request.is_none() && panels.space == self.server.space.0 =>
+            {
+                check(&panels).then_some(panels)
+            }
+            _ => None,
+        })
+    }
+
+    fn d2_approve(&mut self, panel: &str) {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        let space = self.server.space.0.clone();
+        let manifest = loop {
+            let request = self.d2_request();
+            self.client
+                .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                    request,
+                    space: space.clone(),
+                    panel: panel.to_owned(),
+                }));
+            let reply = self.d2_answer(deadline, |message| match message {
+                DaemonMessage::ExecutionManifest(reply) if reply.request == request => {
+                    Some(Ok(reply))
+                }
+                DaemonMessage::Error(error) if error.request == Some(request) => Some(Err(error)),
+                _ => None,
+            });
+            match reply {
+                    Ok(manifest) => break manifest,
+                    // #408: a watcher reread can briefly withhold even an already resolved manifest.
+                    Err(error)
+                        if error.code == ErrorCode::InvalidRequest
+                            && error.message.ends_with(
+                                "a change to the space's settings or plugin lockfile is still being read",
+                            ) => {}
+                    Err(error) => panic!("{panel}: {error:?}"),
+                }
+        };
+        assert_eq!(manifest.space, space);
+        assert_eq!(manifest.panel, panel);
+        assert!(
+            !manifest.approved,
+            "{panel} must need separate execution approval"
+        );
+        let request = self.d2_request();
+        self.client.send(&ClientMessage::ApprovePanel(ApprovePanel {
+            request,
+            space: space.clone(),
+            panel: panel.to_owned(),
+            manifest_hash: manifest.manifest_hash.clone(),
+        }));
+        self.d2_answer(deadline, |message| match message {
+            DaemonMessage::PanelApproved(reply) if reply.request == request => {
+                assert_eq!(reply.space, space);
+                assert_eq!(reply.panel, panel);
+                assert_eq!(reply.manifest_hash, manifest.manifest_hash);
+                Some(())
+            }
+            DaemonMessage::Error(error) if error.request == Some(request) => {
+                panic!("{error:?}")
+            }
+            _ => None,
+        });
+    }
+
+    fn d2_offer(panels: &Panels, panel: D2Panel, after: &[D2Draw]) -> Option<D2Offer> {
+        let summary = panels.panels.iter().find(|entry| entry.id == panel.id)?;
+        assert_ne!(summary.state, PanelState::Failed, "{summary:?}");
+        let plugin = summary.plugin.as_ref()?;
+        let kind = plugin.kind.as_ref()?;
+        let announcement = plugin.announcement.as_ref()?;
+        if announcement.mark != ResultMark::Current
+            || after.iter().any(|draw| {
+                draw.panel == panel.id
+                    && announcement.result_id == draw.offer.announcement.result_id
+            })
+        {
+            return None;
+        }
+        assert_eq!(summary.state, PanelState::Validated, "{summary:?}");
+        assert_eq!(summary.lifetime, PanelLifetime::Persistent);
+        assert_eq!(summary.error, None);
+        assert_eq!(plugin.reference, panel.reference);
+        assert_eq!(kind.id, panel.kind);
+        assert!(!plugin.selection_empty, "{summary:?}");
+        assert_eq!(announcement.record_type, panel.record_type);
+        assert_eq!(announcement.errors, 0, "{summary:?}");
+        assert!(!announcement.records_capped, "{summary:?}");
+        assert!(announcement.later_pages.is_empty(), "{summary:?}");
+        if panel.kind == D2_JIRA_DETAIL.kind {
+            assert!(announcement.fresh_publication, "{summary:?}");
+            assert_eq!(
+                announcement.target_generation,
+                Some(announcement.generation)
+            );
+            if let Some(draw) = after.iter().find(|draw| draw.panel == panel.id) {
+                assert!(announcement.generation > draw.offer.announcement.generation);
+            }
+        }
+        Some(D2Offer {
+            announcement: announcement.clone(),
+            kind_hash: kind.hash.clone(),
+        })
+    }
+
+    fn d2_draws(&mut self, panels: &[D2Panel], after: &[D2Draw], deadline: Instant) -> Vec<D2Draw> {
+        let first = self.d2_watch(deadline);
+        let snapshot = self.d2_until_panels(first, deadline, |snapshot| {
+            panels
+                .iter()
+                .all(|panel| Self::d2_offer(snapshot, *panel, after).is_some())
+        });
+        panels
+            .iter()
+            .map(|panel| {
+                let offer = Self::d2_offer(&snapshot, *panel, after).unwrap();
+                self.d2_pull(*panel, offer, deadline)
+            })
+            .collect()
+    }
+
+    fn d2_pull(&mut self, panel: D2Panel, offer: D2Offer, deadline: Instant) -> D2Draw {
+        let request = self.d2_request();
+        let space = self.server.space.0.clone();
+        self.client
+            .send(&ClientMessage::GetPanelResult(GetPanelResult {
+                request,
+                space: space.clone(),
+                panel: panel.id.to_owned(),
+                result_id: offer.announcement.result_id,
+            }));
+        let body: Value = self.d2_answer(deadline, |message| match message {
+            DaemonMessage::PanelResult(reply) if reply.request == request => {
+                assert_eq!(reply.space, space);
+                assert_eq!(reply.panel, panel.id);
+                assert_eq!(reply.result_id, offer.announcement.result_id);
+                assert_eq!(reply.descriptor_hash, offer.announcement.descriptor_hash);
+                assert_eq!(reply.kind_hash.as_deref(), Some(offer.kind_hash.as_str()));
+                assert_eq!(
+                    reply.descriptor,
+                    ResultDescriptor {
+                        record_type: panel.record_type.to_owned(),
+                        columns: None,
+                        x_axis: None,
+                    }
+                );
+                assert_eq!((reply.appended, reply.lines_dropped), (0, 0));
+                Some(serde_json::from_str(reply.result.as_str()).unwrap())
+            }
+            DaemonMessage::Error(error) if error.request == Some(request) => {
+                panic!("{error:?}")
+            }
+            _ => None,
+        });
+        assert_eq!(body["type"], panel.record_type);
+        assert_eq!(
+            body["records"].as_array().unwrap().len() as u64,
+            offer.announcement.records
+        );
+        assert!(body.get("errors").is_none_or(|errors| *errors == json!([])));
+        D2Draw {
+            panel: panel.id.to_owned(),
+            offer,
+            body,
+        }
+    }
+
+    fn d2_select(
+        &mut self,
+        list: &D2Draw,
+        key: &str,
+        index: u16,
+        value: &Value,
+        deadline: Instant,
+    ) {
+        assert_eq!(list.body["records"][usize::from(index)]["ref"], *value);
+        let request = self.d2_request();
+        let space = self.server.space.0.clone();
+        let first = &list.offer.announcement;
+        assert_eq!(first.mark, ResultMark::Current);
+        self.client
+            .send(&ClientMessage::SelectDetailRow(SelectDetailRow::new(
+                request,
+                space.clone(),
+                key.to_owned(),
+                SelectionJson::new(value.to_string()).unwrap(),
+                list.panel.clone(),
+                first.result_id,
+                first.result_id,
+                index,
+                first.target_generation,
+            )));
+        self.d2_answer(deadline, |message| match message {
+            DaemonMessage::DetailRowSelected(reply) if reply.request == request => {
+                assert_eq!(reply.space, space);
+                assert_eq!(reply.key, key);
+                let DetailRowSelectedOutcome::Applied {
+                    detail_outcome: DetailOutcome::Pinned,
+                    value: applied,
+                } = reply.outcome
+                else {
+                    panic!(
+                        "{} row {index} was not applied and pinned: {:?}",
+                        list.panel, reply.outcome
+                    );
+                };
+                assert_eq!(
+                    serde_json::from_str::<Value>(applied.as_str()).unwrap(),
+                    *value
+                );
+                Some(())
+            }
+            DaemonMessage::Error(error) if error.request == Some(request) => {
+                panic!("{error:?}")
+            }
+            _ => None,
+        });
+    }
+
+    fn d2_issue(&mut self, list: D2Panel, value: &Value, deadline: Instant) {
+        let mut draws = self.d2_draws(&[list], &[], deadline);
+        self.d2_select(&draws.remove(0), "selected_issue", 0, value, deadline);
+    }
+
+    fn d2_jira_lookups(&self) -> String {
+        std::fs::read_to_string(self.sources.path().join("jira-lookups")).unwrap()
+    }
+}
+
+#[test]
+fn d2_issue_rows_share_selected_issue() {
+    let mut space = D2Space::d2_start(&D2_ISSUE_PANELS, false);
+    let fixtures = d2_fixtures();
+    let jira_body = fixtures["jira_detail"]["records"][0]["body_markdown"]
+        .as_str()
+        .unwrap();
+    let mut previous = Vec::new();
+    for (list, detail, reference, body) in [
+        (
+            D2_GITHUB_LIST,
+            D2_GITHUB_DETAIL,
+            github_ref(7),
+            D2_GITHUB_BODY,
+        ),
+        (D2_JIRA_LIST, D2_JIRA_DETAIL, d2_jira_ref(), jira_body),
+        (
+            D2_LINEAR_LIST,
+            D2_LINEAR_DETAIL,
+            d2_linear_ref(),
+            D2_LINEAR_BODY,
+        ),
+    ] {
+        space.d2_issue(list, &reference, Instant::now() + ANSWER_WAIT);
+        let current = space.d2_draws(&D2_DETAILS, &previous, Instant::now() + ANSWER_WAIT);
+        for draw in &current {
+            draw.d2_assert_detail((draw.panel == detail.id).then_some((&reference, body)));
+        }
+        previous = current;
+    }
+}
+
+#[test]
+fn d2_pr_rows_replace_placed_jira_with_successful_empty() {
+    let fixtures = d2_fixtures();
+    let mut space = D2Space::d2_start(&[D2_PR_LIST, D2_JIRA_DETAIL], false);
+    let mut previous = Vec::new();
+    for (index, expected) in [(0, "jira_detail"), (1, "jira_empty")] {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        let list = space.d2_draws(&[D2_PR_LIST], &[], deadline).remove(0);
+        assert_eq!(list.body, fixtures["pr_list"]);
+        let value = github_ref(21 + u32::from(index));
+        space.d2_select(&list, "selected_pr", index, &value, deadline);
+        let current = space.d2_draws(&[D2_JIRA_DETAIL], &previous, deadline);
+        assert_eq!(current[0].body, fixtures[expected]);
+        assert_eq!(space.d2_jira_lookups(), "PROJ-45\n");
+        previous = current;
+    }
+}
+
+#[test]
+fn d2_linear_jira_loads_overlap_and_later_selection_wins() {
+    let mut space = D2Space::d2_start(&D2_ISSUE_PANELS, true);
+    let deadline = Instant::now() + D2_OVERLAP_WAIT;
+    space.d2_issue(D2_LINEAR_LIST, &d2_linear_ref(), deadline);
+    space
+        .overlap
+        .as_ref()
+        .unwrap()
+        .entered
+        .recv_timeout(d2_remaining(deadline))
+        .expect("the earlier get_issue must enter the local Linear source");
+    let earlier = space.d2_draws(&[D2_GITHUB_DETAIL, D2_JIRA_DETAIL], &[], deadline);
+    for draw in &earlier {
+        draw.d2_assert_detail(None);
+    }
+    assert!(!space.sources.path().join("jira-lookups").exists());
+
+    space.d2_issue(D2_JIRA_LIST, &d2_jira_ref(), deadline);
+    let current = space.d2_draws(&D2_DETAILS, &earlier, deadline);
+    let fixtures = d2_fixtures();
+    current[0].d2_assert_detail(None);
+    assert_eq!(current[1].body, fixtures["jira_detail"]);
+    current[2].d2_assert_detail(None);
+    assert_eq!(
+        space.d2_jira_lookups(),
+        "PROJ-45\n",
+        "the later acli lookup must have run"
+    );
+
+    let overlap = space.overlap.as_mut().unwrap();
+    assert_eq!(
+        overlap.exited.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "Linear source left its gate before Jira drew"
+    );
+    assert_eq!(
+        overlap.older.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "the earlier loader already answered"
+    );
+    d2_remaining(deadline);
+    let released = overlap.release.take().unwrap().send(()).is_ok();
+    overlap
+        .exited
+        .recv_timeout(d2_remaining(deadline))
+        .expect("Linear must leave the gate");
+    match overlap
+        .older
+        .recv_timeout(d2_remaining(deadline))
+        .expect("earlier scheduled loader disposition")
+    {
+        Ok(reply) => {
+            assert!(
+                released,
+                "Linear returned successfully without the test release"
+            );
+            let (run, view) = reply.into_parts();
+            assert!(matches!(view, ScheduledViewOutcome::Checked(_)), "{view:?}");
+            let LoaderOutput::Returned(text) = run.output else {
+                panic!(
+                    "the earlier Linear loader did not return a result: {:?}",
+                    run.output
+                );
+            };
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["type"], D2_LINEAR_DETAIL.record_type);
+            assert!(body.get("errors").is_none_or(|errors| *errors == json!([])));
+            assert_eq!(body["records"].as_array().unwrap().len(), 1);
+            assert_eq!(body["records"][0]["issue"]["ref"], d2_linear_ref());
+            assert_eq!(body["records"][0]["body_markdown"], D2_LINEAR_BODY);
+        }
+        Err(LoaderEngineError::Cancelled) => {}
+        Err(error) => panic!("unexpected earlier loader disposition: {error:?}"),
+    }
+
+    // The observer sees the adapter handoff, not scheduler admission. The held-ticket
+    // companion submits a known successful reply to the scheduler itself.
+    let after_release = space.d2_draws(&D2_DETAILS, &[], deadline);
+    assert_eq!(after_release, current);
+}
+
+#[test]
+fn d2_mounted_pr_fixtures_pass_daemon_validation() {
+    let fixtures = d2_fixtures();
+    let registry = RecordTypeRegistry::shipped().unwrap();
+    let kinds = KindRegistry::with_built_ins().unwrap();
+    for (name, panel, count) in [
+        ("pr_list", D2_PR_LIST, 2),
+        ("jira_detail", D2_JIRA_DETAIL, 1),
+        ("jira_empty", D2_JIRA_DETAIL, 0),
+    ] {
+        let kind = kinds.resolve(&KindId::parse(panel.kind).unwrap()).unwrap();
+        let (plugin, _) = panel.reference.split_once('@').unwrap();
+        let RunDescriptor::Registry(descriptor) = kind_descriptor(plugin, &kind) else {
+            panic!("{} must use the shipped registry", panel.kind);
+        };
+        let run = HeldLoaderEngine::returned(&fixtures[name].to_string(), 1_800_000_000_000);
+        let report = finish_run(registry, &descriptor, &run);
+        let RunReport::Valid(valid) = report else {
+            panic!("{name}: {report:?}");
+        };
+        assert_eq!(valid.outcome(), ResultOutcome::Complete, "{name}");
+        assert_eq!(valid.records.len(), count, "{name}");
+        assert!(valid.errors.is_empty(), "{name}: {:?}", valid.errors);
+        assert_eq!(
+            valid.page,
+            (name == "pr_list").then(|| json!({"next_cursor":null,"truncated":false})),
+            "{name}"
+        );
+    }
 }
