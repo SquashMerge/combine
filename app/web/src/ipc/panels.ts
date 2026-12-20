@@ -5,7 +5,10 @@ import {
   type DetailCall,
   type DetailEvent,
   type DetailScope,
+  type DetailOutcome,
   type DetailSource,
+  type RelatedDetailSource,
+  isRelatedSelectionKey,
   type DetailView,
   type ExecutionManifest,
   PAGE_REQUEST_TIMEOUT_MS,
@@ -302,10 +305,10 @@ export function createTauriPanelPort(): PanelPort {
   }
 
   return {
-    beginDetail(scope, source, onState) {
+    beginDetail(scope, source, onState, onOutcome) {
       let token: string;
       do { token = randomToken(); } while (detailOwners.has(token));
-      const owner = new NativeDetail(scope, source, token, ensureListening, onState, () => detailOwners.delete(token));
+      const owner = new NativeDetail(scope, source, token, ensureListening, onState, onOutcome, () => detailOwners.delete(token));
       detailOwners.set(token, owner);
       return owner;
     },
@@ -408,8 +411,8 @@ class NativeDetail implements DetailActivation, DetailReceiver {
   private live = true;
   private sent = false;
   private awaitingSelection = false;
-  private selection: { mutation: string; key: string } | undefined;
-  private activation: DecimalU64 | undefined;
+  private selection: { mutation: string; key: string | undefined } | undefined;
+  private request: DecimalU64 | undefined;
   private received = false;
   private opened = false;
   private views: readonly DetailView[] | undefined;
@@ -424,28 +427,34 @@ class NativeDetail implements DetailActivation, DetailReceiver {
 
   constructor(
     readonly scope: DetailScope,
-    private readonly source: DetailSource,
+    private readonly source: DetailSource | RelatedDetailSource,
     private readonly token: string,
     private readonly listen: () => Promise<unknown>,
     private readonly onState: (views: readonly DetailView[]) => void,
+    private readonly onOutcome: ((outcome: DetailOutcome) => void) | undefined,
     private readonly detach: () => void,
   ) {}
 
-  async enqueue(mutation: Parameters<DetailActivation['enqueue']>[0], isCurrent: () => boolean): Promise<DecimalU64> {
+  get activation(): DecimalU64 | undefined { return this.request; }
+
+  async enqueue(mutation: Parameters<DetailActivation['enqueue']>[0], admit: () => boolean): Promise<DecimalU64> {
     try {
       await this.listen();
-      if (!this.live || performance.now() >= this.deadline || !sameDetailScope(mutation, this.scope) || !isCurrent()) {
+      const related = 'related' in this.source;
+      if (related !== (mutation.key === undefined)) throw new PanelRequestError(null, DETAIL_ENDED);
+      if (!this.live || performance.now() >= this.deadline || !sameDetailScope(mutation, this.scope) || !admit()) {
         this.retire();
+        if (related) throw new PanelRequestError(null, DETAIL_ENDED);
         return parseDecimalU64(await invoke(SET_SELECTION_COMMAND, { ...mutation }));
       }
-      this.selection = mutation;
+      this.selection = { mutation: mutation.mutation, key: mutation.key };
       this.sent = true;
       this.awaitingSelection = true;
       const activation = parseDecimalU64(await invoke(SET_SELECTION_COMMAND, {
         ...mutation, detail: { ...this.source, token: this.token },
       }));
       if (this.live) {
-        this.activation = activation;
+        this.request = activation;
         const held = this.early.get(activation);
         this.early.clear();
         if (held?.admission !== undefined) this.admission(held.admission);
@@ -463,9 +472,11 @@ class NativeDetail implements DetailActivation, DetailReceiver {
 
   receipt(reply: Parameters<DetailActivation['receipt']>[0]): void {
     if (!this.live || reply.hostId !== this.scope.hostId || reply.nativeSession !== this.scope.nativeSession
-      || reply.space !== this.scope.space || reply.key !== this.selection?.key || reply.mutation !== this.selection.mutation) return;
+      || reply.space !== this.scope.space || reply.mutation !== this.selection?.mutation) return;
+    const key = this.selection.key;
+    if (key !== undefined ? reply.key !== key : reply.key !== '' && !isRelatedSelectionKey(reply.key)) return;
     if (reply.outcome !== 'applied' && reply.outcome !== 'ignored') return this.retire();
-    if (reply.valueJson === null) return this.retire();
+    if (reply.valueJson === null || (key === undefined && !isRelatedSelectionKey(reply.key))) return this.retire();
     this.received = true;
     this.notify?.();
   }
@@ -490,6 +501,7 @@ class NativeDetail implements DetailActivation, DetailReceiver {
 
   private admission(event: Extract<DetailEvent, { type: 'admission' }>): void {
     if (event.mutation !== this.selection?.mutation || event.request !== this.activation) return;
+    if (this.received && event.detailOutcome !== null) this.onOutcome?.(event.detailOutcome);
     if (event.detailOutcome !== 'opened') return this.retire();
     this.opened = true;
     this.notify?.();

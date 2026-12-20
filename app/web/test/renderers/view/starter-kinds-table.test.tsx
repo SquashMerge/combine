@@ -5,6 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { loadRecordsTable } from '../../../src/renderers/lazy';
 import { bindView } from '../../../src/renderers/view/binder';
 import type { BindInputs } from '../../../src/renderers/view/binder';
+import { View } from '../../../src/renderers/view/View';
+import type { ViewRelatedRefGesture } from '../../../src/renderers/view/viewInteraction';
 import { ViewTable } from '../../../src/renderers/view/ViewTable';
 
 afterEach(() => {
@@ -114,4 +116,58 @@ it('draws Jira-backed issues with the same compiled View as GitHub issues', asyn
   fireEvent.click(updated);
   expect(updated.getAttribute('aria-sort')).toBe('descending');
   expect(displayed()).toEqual(loadOrder);
+});
+
+const details = [
+  { kind: 'issue', name: 'issue-detail-partial', primary: 'https://github.com/acme/widget/issues/17' },
+  { kind: 'pr', name: 'pr-detail-admitted', primary: 'https://github.com/acme/widget/pull/42' },
+] as const;
+
+function drawDetail({ kind, name }: typeof details[number]) {
+  const { cases, inputs } = JSON.parse(readFileSync(
+    resolve(import.meta.dirname, '../../fixtures/starter-kinds.json'), 'utf8',
+  )) as { inputs: BindInputs; cases: { name: string; kind: string; records: unknown[] }[] };
+  const fixture = cases.find((entry) => entry.name === name && entry.kind === `combine/${kind}-detail`);
+  if (fixture === undefined) throw new Error(`No admitted detail fixture ${name}`);
+  const { view } = JSON.parse(readFileSync(
+    resolve(import.meta.dirname, `../../../../../crates/combined/src/core/kinds/${kind}-detail.json`), 'utf8',
+  )) as { view: unknown };
+  const send = vi.fn();
+  const relatedRef = vi.fn<(gesture: ViewRelatedRefGesture) => void>();
+  render(<View view={view} records={fixture.records} nowMs={inputs.now_ms} zone={inputs.zone}
+    interaction={{ enabled: () => true, send, relatedRef }} />);
+  return { send, relatedRef };
+}
+
+it.each(details.flatMap((fixture) => (['Detail', 'Record'] as const).map((section) => ({
+  name: `${fixture.kind}/${section.toLowerCase()} links`, fixture, section,
+}))))('$name', async ({ fixture, section }) => {
+  const { send, relatedRef } = drawDetail(fixture);
+  const heading = await screen.findByRole('heading', { name: `${section} links` });
+  const links = within(heading.closest('section')!);
+  expect(links.getAllByRole('link').map((link) => link.textContent)).toEqual([
+    `Open ${section} URL in browser`,
+    `Open ${section} Ref {ticket} detail`,
+    `Open ${section} both in browser`,
+    `Open ${section} both detail`,
+  ]);
+  const browser = links.getByRole('link', { name: `Open ${section} both in browser` });
+  const ref = links.getByRole('link', { name: `Open ${section} both detail` });
+  expect(browser.dataset.testid).toBe('view-optional-url');
+  expect(ref.dataset.testid).toBe('view-related-ref');
+  expect(ref.getAttribute('aria-disabled')).toBeNull();
+  expect(browser.tabIndex).toBe(0);
+  expect(ref.tabIndex).toBe(0);
+  expect(send).not.toHaveBeenCalled();
+  expect(relatedRef).not.toHaveBeenCalled();
+});
+
+it.each(details)('$kind/primary URL', async (fixture) => {
+  const { send, relatedRef } = drawDetail(fixture);
+  const primary = await screen.findByRole('link', { name: fixture.primary });
+  fireEvent.click(primary);
+  expect(send).toHaveBeenCalledExactlyOnceWith({
+    kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'open_url', url: fixture.primary }],
+  });
+  expect(relatedRef).not.toHaveBeenCalled();
 });

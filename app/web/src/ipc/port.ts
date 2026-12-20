@@ -6,6 +6,7 @@ import type { DecimalU64, HostId, TermId } from '../model/ids';
 import type { LayoutEvent, LayoutOp } from '../model/layout';
 import type {
   DetailScope,
+  DetailOutcome,
   DetailSource,
   DetailView,
   ExecutionManifest,
@@ -20,6 +21,8 @@ import type {
   RenderReport,
   ScalarValue,
   SelectionMutation,
+  RelatedDetailSource,
+  RelatedSelectionMutation,
   SelectionReply,
 } from '../model/panels';
 import type { JsonObject } from '../model/records';
@@ -135,7 +138,10 @@ export interface OpenUrlPort {
 
 export interface PanelPort {
   /** A gesture-only stream, bound to the captured native registration before enqueue. */
-  beginDetail?(scope: DetailScope, source: DetailSource, onState: (views: readonly DetailView[]) => void): DetailActivation;
+  beginDetail?(
+    scope: DetailScope, source: DetailSource | RelatedDetailSource,
+    onState: (views: readonly DetailView[]) => void, onOutcome?: (outcome: DetailOutcome) => void,
+  ): DetailActivation;
   /** Resolves once queued, not applied. Outcomes arrive on onPanelsEvent. */
   setSelection(mutation: SelectionMutation): Promise<DecimalU64>;
   onPanelsEvent(listener: (event: PanelsEvent) => void): Promise<Unsubscribe>;
@@ -205,8 +211,9 @@ export interface DetailPanelPort extends Pick<PanelPort, 'fetchExecutionManifest
 
 export interface DetailActivation {
   readonly port: DetailPanelPort;
-  /** Calls ordinary selection once; omits detail if disarmed before entering native. */
-  enqueue(mutation: SelectionMutation, isCurrent: () => boolean): Promise<DecimalU64>;
+  readonly activation: DecimalU64 | undefined;
+  /** Ordinary rows may fall back to selection alone. A disarmed related proof never sends. */
+  enqueue(mutation: SelectionMutation | RelatedSelectionMutation, admit: () => boolean): Promise<DecimalU64>;
   /** Called by the ordinary selection intake after accepting and reducing the receipt. */
   receipt(reply: SelectionReply): void;
   /** Resolves only with an adopted, still current snapshot. */

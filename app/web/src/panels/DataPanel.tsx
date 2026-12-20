@@ -3,7 +3,7 @@ import type { DetailPanelPort, OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
   type DetailSource, type PanelEntry, type PanelRefreshRequest, type PanelResultContent, type PanelSummary,
-  type ResultAnnouncement, PanelRequestError,
+  type RelatedDetailSource, type ResultAnnouncement, PanelRequestError,
 } from '../model/panels';
 import { LogPause } from '../model/logPause';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
@@ -13,6 +13,7 @@ import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
 import { STATE_KEY } from '../renderers/view/schema';
+import { viewElementIsLive } from '../renderers/view/viewEvents';
 import type { ViewTables } from '../renderers/view/ViewTable';
 import { isViewGesture, type SelectionValue, type ViewTrigger } from '../renderers/view/viewInteraction';
 import { KindResultView, type KindViewActions } from './KindResultView';
@@ -74,12 +75,18 @@ export type ViewSelectionChange = ViewDrawIdentity & (
     }
 );
 
-export interface DetailGesture {
-  source: DetailSource;
+export interface DetailGesture<Source = DetailSource> {
+  source: Source;
   element: HTMLElement;
   via: 'click' | 'enter';
   current(): boolean;
 }
+
+export type RelatedRefChange = ViewDrawIdentity & {
+  reason: 'related';
+  detail: DetailGesture<RelatedDetailSource>;
+  refuse(message: string): void;
+};
 
 /** A private modal View's port has no ordinary panel events, reports or plugin event emits. */
 type DataPanelPort = DetailPanelPort
@@ -122,6 +129,10 @@ export interface DataPanelProps {
     detailRows?: boolean;
     requestSelection(request: ViewSelectionChange): SelectionIntakeResult | Promise<SelectionIntakeResult>;
   };
+  relatedDetail?: {
+    sourceActivation?: DecimalU64;
+    request(request: RelatedRefChange): SelectionIntakeResult;
+  };
   onViewStateChange?: (request: { key: string; value: string; trigger: ViewTrigger }) => void | Promise<void>;
   now?: () => number;
   draw?: DrawRecords;
@@ -142,7 +153,7 @@ interface DrawRequest {
   automatic?: boolean;
 }
 
-interface EmitProblem {
+interface DrawProblem {
   message: string;
   isLive(): boolean;
 }
@@ -175,6 +186,7 @@ function DataPanelInstance({
   storedTable,
   onTableView,
   viewSelection,
+  relatedDetail,
   onViewStateChange,
   now = Date.now,
   draw = renderRecords,
@@ -233,13 +245,14 @@ function DataPanelInstance({
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
-  const sessionProps = useRef({ session, connected, viewSelection, onViewStateChange });
+  const sessionProps = useRef({ session, connected, viewSelection, relatedDetail, onViewStateChange });
   const viewState = useRef(new Map<string, string>());
   const scopedPull = useRef<{ token: number; scope: DrawScope } | null>(null);
   const drawScopes = useRef(new WeakMap<KindDraw, DrawScope>());
   const reofferScopes = useRef(new WeakMap<ViewEmitReoffer, DrawScope>());
   const drawRequests = useRef(new Set<DrawRequest>());
-  const [emitProblem, setEmitProblem] = useState<EmitProblem | null>(null);
+  const [emitProblem, setEmitProblem] = useState<DrawProblem | null>(null);
+  const [relatedProblem, setRelatedProblem] = useState<DrawProblem | null>(null);
   const retireDrawRequests = useCallback(() => {
     for (const request of drawRequests.current) {
       if (request.isLive()) continue;
@@ -252,8 +265,8 @@ function DataPanelInstance({
       viewState.current.clear();
       appendedResults.current.clear();
     }
-    sessionProps.current = { session, connected, viewSelection, onViewStateChange };
-  }, [session, connected, viewSelection, onViewStateChange]);
+    sessionProps.current = { session, connected, viewSelection, relatedDetail, onViewStateChange };
+  }, [session, connected, viewSelection, relatedDetail, onViewStateChange]);
 
   const dispatch = useCallback((input: Input): void => {
     const before = current.current;
@@ -673,6 +686,48 @@ function DataPanelInstance({
     const matchesScope = (selection: DataPanelProps['viewSelection']) => selection !== undefined
       && selection.scope.hostId === hostId && selection.scope.space === space && selection.scope.session === drawn.session;
     const scope = drawScopes.current.get(shown);
+    const sourceActivation = relatedDetail?.sourceActivation;
+    const detailKind = scope?.summary?.plugin?.kind;
+    const relatedOfferIsLive = () => {
+      const latest = entryRef.current;
+      const offer = scope?.watch.currentFirstPage();
+      const intake = sessionProps.current.relatedDetail;
+      return scope !== undefined && intake !== undefined && intake.sourceActivation === sourceActivation
+        && sessionIsLive() && scope.watch.isLive() && nativeRef.current === scope.nativeSession
+        && live.current.port === scope.port && pageAttemptsRef.current?.currentFirstPage === scope.watch.currentFirstPage
+        && latest.kind === 'listed' && latest.summary.revision === scope.summary?.revision
+        && latest.summary.state !== 'removed' && latest.summary.state !== 'untrusted'
+        && latest.summary.plugin?.kind?.id === detailKind?.id && latest.summary.plugin?.kind?.hash === shown.kind.hash
+        && offer?.mark === 'current' && offer.resultId === drawn.resultId
+        && offer.descriptorHash === drawn.announcement.descriptorHash && offer.generation === drawn.announcement.generation
+        && offer.targetGeneration === drawn.announcement.targetGeneration;
+    };
+    const relatedRef: KindViewActions['relatedRef'] =
+      relatedDetail !== undefined && privateView === (sourceActivation !== undefined)
+      && (detailKind?.id === 'combine/issue-detail' || detailKind?.id === 'combine/pr-detail')
+      && detailKind.hash === shown.kind.hash && !view.greyed && relatedOfferIsLive()
+      ? ({ locator, element, via }) => {
+          const current = () => relatedOfferIsLive() && viewElementIsLive(element);
+          if (!current()) return;
+          setRelatedProblem(null);
+          const refuse = (message: string) => {
+            if (current()) setRelatedProblem({ message: shownError(message) || 'This link is no longer available.', isLive: current });
+          };
+          const targetGeneration = drawn.announcement.targetGeneration;
+          const result = sessionProps.current.relatedDetail?.request({
+            ...identity, reason: 'related', refuse,
+            detail: {
+              source: {
+                sourcePanel: panelId, firstResultId: drawn.resultId,
+                ...(targetGeneration === undefined ? {} : { targetGeneration }),
+                related: { ...locator, ...(sourceActivation === undefined ? {} : { sourceActivation }) },
+              },
+              element, via, current,
+            },
+          });
+          if (result === 'refused') refuse('This link is no longer available.');
+        }
+      : undefined;
     function refresh(trigger: ViewTrigger): Promise<void> | undefined {
       if (scope === undefined || drawn === null) return;
       const base = drawn;
@@ -775,7 +830,7 @@ function DataPanelInstance({
       const props = sessionProps.current;
       const intake = props.viewSelection;
       return {
-        selection: setter !== undefined && intake !== undefined && matchesScope(intake) ? {
+        selection: !privateView && setter !== undefined && intake !== undefined && matchesScope(intake) ? {
           key: setter.key,
           pointer: setter.pointer,
           intake(value, row) {
@@ -824,8 +879,9 @@ function DataPanelInstance({
     viewActions = {
       isShown,
       readSession,
+      relatedRef,
       detailRows: viewSelection?.detailRows,
-      selection: setter !== undefined && matchesScope(viewSelection) && connected && state.connected
+      selection: !privateView && setter !== undefined && matchesScope(viewSelection) && connected && state.connected
           && session === drawn.session && state.session === drawn.session ? {
         pointer: setter.pointer,
         held: viewSelection?.held?.get(setter.key),
@@ -905,6 +961,11 @@ function DataPanelInstance({
           {notice}
         </p>
       ))}
+      {view.content && !view.greyed && relatedProblem?.isLive() === true && (
+        <p className="data-panel-status" role="status" data-testid="related-ref-refusal">
+          {relatedProblem.message}
+        </p>
+      )}
       {views.map((draw) => (
         <KindResultView
           key={draw.token}
