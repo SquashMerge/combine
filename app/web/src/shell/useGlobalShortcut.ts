@@ -3,7 +3,8 @@ import { isMacPlatform } from './platform';
 
 /**
  * Calls `onTrigger` on the platform's primary modifier and `key`, with no other modifier: Cmd on
- * macOS, Ctrl elsewhere. Matched by `key` or by the physical key, so a non-Latin layout works.
+ * macOS, Ctrl elsewhere. Matched by `key`, or for a letter also by its physical key (`KeyK`), so
+ * a letter shortcut works on a non-Latin layout; a punctuation key such as `,` matches by `key` only.
  */
 export function useGlobalShortcut(key: string, onTrigger: () => void): void {
   useLayoutEffect(() => {

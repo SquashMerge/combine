@@ -2,6 +2,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { DEFAULT_LOOK, resolveLook, type TerminalLook } from '../../src/model/look';
 import type { XtermAdapter, XtermCallbacks } from '../../src/renderers/terminal/adapter';
 import { installTerminalDom } from '../support/terminalDom';
+import { renderHook } from '@testing-library/react';
+import { useGlobalShortcut } from '../../src/shell/useGlobalShortcut';
+import { LINUX_PLATFORM, setPlatform } from '../support/platform';
 
 const webgl = vi.hoisted(() => ({
   events: [] as string[],
@@ -469,6 +472,41 @@ describe('createXtermAdapter', () => {
       expect(event.defaultPrevented).toBe(false);
     }
     expect(h.inputs).toEqual([]);
+    h.adapter.dispose();
+  });
+
+  it('on Linux keeps Ctrl+K for the program, so the palette shortcut never sees it (#414)', () => {
+    setPlatform(LINUX_PLATFORM);
+    const onPalette = vi.fn();
+    const onSettings = vi.fn();
+    const palette = renderHook(() => useGlobalShortcut('k', onPalette));
+    const settings = renderHook(() => useGlobalShortcut(',', onSettings));
+    const h = make();
+    const ctrlK = new KeyboardEvent('keydown', {
+      key: 'k',
+      code: 'KeyK',
+      keyCode: 75,
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    h.term().dispatchEvent(ctrlK);
+    expect(h.inputs).toEqual(['\x0b']);
+    expect(onPalette).not.toHaveBeenCalled();
+    // xterm types nothing for Ctrl+,, so it bubbles to the window and opens Settings.
+    const ctrlComma = new KeyboardEvent('keydown', {
+      key: ',',
+      code: 'Comma',
+      keyCode: 188,
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    h.term().dispatchEvent(ctrlComma);
+    expect(onSettings).toHaveBeenCalledOnce();
+    expect(h.inputs).toEqual(['\x0b']);
+    palette.unmount();
+    settings.unmount();
     h.adapter.dispose();
   });
 
