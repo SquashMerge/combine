@@ -247,9 +247,14 @@ impl sealed::Sealed for ClientMessage {
                     "save_setting" => Self::SaveSetting(parse::<SaveSetting>(text)?),
                     "set_selection" => Self::SetSelection(SetSelection::decode(text)?),
                     "select_detail_row" => {
-                        let row: crate::SelectDetailRow = parse(text)?;
-                        row.validate().map_err(|why| bad_json(&why))?;
-                        Self::SelectDetailRow(row)
+                        if let Ok(row) = parse::<crate::SelectDetailRow>(text) {
+                            row.validate().map_err(|why| bad_json(&why))?;
+                            Self::SelectDetailRow(row)
+                        } else {
+                            let related: crate::SelectRelatedDetail = parse(text)?;
+                            related.validate().map_err(|why| bad_json(&why))?;
+                            Self::SelectRelatedDetail(related)
+                        }
                     }
                     "retire_detail_modal" => {
                         Self::RetireDetailModal(crate::RetireDetailModal::decode(text)?)
@@ -314,6 +319,10 @@ impl sealed::Sealed for ClientMessage {
                 to_json(self)
             }
             Self::SelectDetailRow(m) => {
+                m.validate().map_err(invalid_shape)?;
+                to_json(self)
+            }
+            Self::SelectRelatedDetail(m) => {
                 m.validate().map_err(invalid_shape)?;
                 to_json(self)
             }

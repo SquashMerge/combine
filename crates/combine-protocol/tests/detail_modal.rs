@@ -5,6 +5,7 @@ use common::{control_frame, decode_client, decode_daemon, edited};
 use serde_json::json;
 
 const ROW: &str = r#"{"type":"select_detail_row","request":18446744073709551615,"space":"/work","key":"selected_issue","value":{"id":"7"},"source_panel":"issues","first_result_id":200,"row_result_id":201,"row_index":999,"target_generation":32}"#;
+const RELATED: &str = r#"{"type":"select_detail_row","request":18446744073709551615,"space":"/work","source_panel":"@detail/4/0","first_result_id":9007199254740993,"target_generation":18446744073709551614,"related":{"list":"record","index":31,"source_activation":18446744073709551613}}"#;
 const RETIRE: &str =
     r#"{"type":"retire_detail_modal","space":"/work","activation":18446744073709551615}"#;
 
@@ -35,6 +36,73 @@ fn gestures_and_retirement_use_closed_frames_without_changing_selection() {
     ] {
         assert!(decode_client(&invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn related_locator_is_a_closed_alternative_with_lossless_ids() {
+    let placed = RELATED
+        .replace("@detail/4/0", "issue")
+        .replace(r#","target_generation":18446744073709551614"#, "")
+        .replace(r#","source_activation":18446744073709551613"#, "")
+        .replace("record", "detail");
+    for text in [RELATED, &placed] {
+        let message = decode_client(text).unwrap();
+        assert_eq!(message.type_name(), "select_detail_row");
+        assert_eq!(message.encode().unwrap(), control_frame(text));
+        let ClientMessage::SelectRelatedDetail(request) = message else {
+            panic!("not the related alternative");
+        };
+        assert_eq!(request.request, RequestId(u64::MAX));
+        assert_eq!(request.first_result_id, 9_007_199_254_740_993);
+        assert_eq!(request.related.index, 31);
+        assert_eq!(
+            request.related.source_activation,
+            (text == RELATED).then_some(RequestId(u64::MAX - 2))
+        );
+    }
+    for invalid in [
+        RELATED.replace(":31", ":32"),
+        RELATED.replace(":31", ":-1"),
+        RELATED.replace(":31", ":1.0"),
+        RELATED.replace(":31", ":true"),
+        RELATED.replace("record", "issue"),
+        RELATED.replace(r#""list":"record","#, ""),
+        RELATED.replace(r#""index":31"#, r#""index":31,"index":1"#),
+        RELATED.replace(r#""index":31"#, r#""index":31,"ref":{}"#),
+        RELATED.replace(r#""index":31"#, r#""index":31,"pointer":"/links""#),
+        RELATED.replace(
+            r#"{"list":"record","index":31,"source_activation":18446744073709551613}"#,
+            r#"["record",31,18446744073709551613]"#,
+        ),
+        RELATED.replace(
+            r#""source_activation":18446744073709551613"#,
+            r#""source_activation":null"#,
+        ),
+        RELATED.replace(
+            r#""target_generation":18446744073709551614"#,
+            r#""target_generation":null"#,
+        ),
+        RELATED.replace("9007199254740993", "18446744073709551616"),
+        RELATED.replace(r#""related":{"#, r#""related":null,"related":{"#),
+        RELATED.replace(r#""related":{"#, r#""row_index":0,"related":{"#),
+        RELATED.replace(
+            r#""related":{"#,
+            r#""key":"selected_issue","value":{},"related":{"#,
+        ),
+        ROW.replace(
+            r#""row_index":999"#,
+            r#""row_index":999,"related":{"list":"detail","index":0}"#,
+        ),
+    ] {
+        assert!(decode_client(&invalid).is_err(), "{invalid}");
+    }
+    let ClientMessage::SelectRelatedDetail(mut invalid) = decode_client(RELATED).unwrap() else {
+        unreachable!()
+    };
+    invalid.related.index = 32;
+    assert!(ClientMessage::SelectRelatedDetail(invalid)
+        .encode()
+        .is_err());
 }
 
 #[test]

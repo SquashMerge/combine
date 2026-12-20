@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use combine_protocol::{
     ApprovePanel, ClientMessage, DetailModalState, DetailModalView, DetailOutcome, EmitEvent,
     ErrorCode, GetExecutionManifest, GetKind, GetPanelResult, HostId, PanelRefreshProvenance,
-    RequestId, RequestPage, RequestPanelRefresh, RetireDetailModal, SelectDetailRow, SetSelection,
-    WireMessage, DETAIL_HANDLE_PREFIX,
+    RequestId, RequestPage, RequestPanelRefresh, RetireDetailModal, SelectDetailRow,
+    SelectRelatedDetail, SetSelection, WireMessage, DETAIL_HANDLE_PREFIX,
 };
 use serde::Deserialize;
 
@@ -205,6 +205,7 @@ struct SessionSlot {
     watches: BTreeMap<u64, String>,
     watch: Option<(RequestId, String)>,
     detail: Option<DetailOwner>,
+    related: Option<DetailOwner>,
     detail_timer: bool,
 }
 
@@ -214,6 +215,7 @@ pub struct PendingSelection {
     pub space: String,
     pub key: String,
     pub(super) detail: bool,
+    related_watch: Option<RequestId>,
     expires: Instant,
 }
 
@@ -508,40 +510,57 @@ pub struct DetailDelivery {
 }
 
 impl DetailDelivery {
-    fn update(&self, change: impl FnOnce(&mut SessionSlot)) -> bool {
+    fn update(&self, change: impl FnOnce(&mut Option<DetailOwner>) -> Option<DetailOwner>) -> bool {
         let Some(outbound) = self.outbound.upgrade() else {
             return false;
         };
         let mut state = outbound.state();
-        let Some(slot) = state.slots.get_mut(&self.host.0).filter(|slot| {
-            slot.generation == self.native_session
-                && slot.detail.as_ref().is_some_and(|owner| {
-                    owner.activation == self.activation
-                        && owner.token == self.token
-                        && owner.space == self.space
-                        && owner.watch == self.watch
-                })
-        }) else {
+        let Some(slot) = state
+            .slots
+            .get_mut(&self.host.0)
+            .filter(|slot| slot.generation == self.native_session)
+        else {
             return false;
         };
-        change(slot);
+        let matches = |owner: &DetailOwner| {
+            owner.activation == self.activation
+                && owner.token == self.token
+                && owner.space == self.space
+                && owner.watch == self.watch
+        };
+        let owner = if slot.detail.as_ref().is_some_and(matches) {
+            &mut slot.detail
+        } else if slot.answered_watch(&self.space) == Some(self.watch)
+            && slot
+                .related
+                .as_ref()
+                .is_some_and(|owner| matches(owner) && owner.until > Instant::now())
+        {
+            &mut slot.related
+        } else {
+            return false;
+        };
+        if let Some(retired) = change(owner) {
+            let retirement = slot.retirement_for(retired);
+            drop(state);
+            let _ = retirement.enqueue();
+        }
         true
     }
 
     pub fn receipt_sent(&self) -> bool {
-        self.update(|slot| slot.detail.as_mut().expect("matched owner").receipt_sent = true)
+        self.update(|owner| {
+            owner.as_mut().expect("matched owner").receipt_sent = true;
+            None
+        })
     }
 
     pub fn is_current(&self) -> bool {
-        self.update(|_| {})
+        self.update(|_| None)
     }
 
     pub fn retire(&self) {
-        let mut retirement = None;
-        self.update(|slot| retirement = slot.take_detail());
-        if let Some(retirement) = retirement {
-            let _ = retirement.enqueue();
-        }
+        self.update(Option::take);
     }
 }
 
@@ -571,6 +590,17 @@ impl SessionSlot {
     fn take_detail(&mut self) -> Option<DetailRetirement> {
         let owner = self.detail.take()?;
         Some(self.retirement_for(owner))
+    }
+
+    fn take_related(&mut self) -> Option<DetailRetirement> {
+        let owner = self.related.take()?;
+        Some(self.retirement_for(owner))
+    }
+
+    fn end_related_watch(&mut self) {
+        self.related = None;
+        self.selections
+            .retain(|_, pending| pending.related_watch.is_none());
     }
 
     fn retirement_for(&self, owner: DetailOwner) -> DetailRetirement {
@@ -648,12 +678,18 @@ impl Outbound {
                 watches: BTreeMap::new(),
                 watch: None,
                 detail: None,
+                related: None,
                 detail_timer: false,
             },
         );
         drop(state);
-        if let Some(retirement) = old.and_then(|mut slot| slot.take_detail()) {
-            let _ = retirement.enqueue();
+        if let Some(mut slot) = old {
+            for retirement in [slot.take_detail(), slot.take_related()]
+                .into_iter()
+                .flatten()
+            {
+                let _ = retirement.enqueue();
+            }
         }
         Registration {
             outbound: Arc::clone(self),
@@ -695,6 +731,7 @@ impl Outbound {
             space: selection.space.clone(),
             key: selection.key.clone(),
             detail: false,
+            related_watch: None,
             expires: now + SELECTION_DEADLINE,
         };
         let message = ClientMessage::SetSelection(selection);
@@ -720,6 +757,32 @@ impl Outbound {
         token: String,
         build: impl FnOnce(RequestId) -> SelectDetailRow,
     ) -> Result<RequestId, String> {
+        self.send_detail(host, native_session, mutation, token, |request| {
+            ClientMessage::SelectDetailRow(build(request))
+        })
+    }
+
+    pub fn send_related_selection(
+        self: &Arc<Self>,
+        host: &HostId,
+        native_session: u64,
+        mutation: String,
+        token: String,
+        build: impl FnOnce(RequestId) -> SelectRelatedDetail,
+    ) -> Result<RequestId, String> {
+        self.send_detail(host, native_session, mutation, token, |request| {
+            ClientMessage::SelectRelatedDetail(build(request))
+        })
+    }
+
+    fn send_detail(
+        self: &Arc<Self>,
+        host: &HostId,
+        native_session: u64,
+        mutation: String,
+        token: String,
+        build: impl FnOnce(RequestId) -> ClientMessage,
+    ) -> Result<RequestId, String> {
         validate_detail_token(&token)?;
         let mut state = self.state();
         let State {
@@ -737,20 +800,23 @@ impl Outbound {
         }
         let next = next_requests.entry(host.0.clone()).or_insert(1);
         let request = low_request(*next).map_err(|e| e.to_string())?;
-        let row = build(request);
+        let message = build(request);
+        let (space, key, related) = match &message {
+            ClientMessage::SelectDetailRow(row) => (row.space.clone(), row.key.clone(), false),
+            ClientMessage::SelectRelatedDetail(link) => (link.space.clone(), String::new(), true),
+            _ => unreachable!("not a detail request"),
+        };
         let watch = slot
-            .answered_watch(&row.space)
+            .answered_watch(&space)
             .ok_or("no answered detail watch for this space")?;
         if slot
             .detail
-            .as_ref()
-            .is_some_and(|owner| owner.token == token)
+            .iter()
+            .chain(slot.related.iter())
+            .any(|owner| owner.token == token)
         {
             return Err("that detail token is already in use".into());
         }
-        let space = row.space.clone();
-        let key = row.key.clone();
-        let message = ClientMessage::SelectDetailRow(row);
         encodable(&message).map_err(|e| e.to_string())?;
         let now = Instant::now();
         let pending = PendingSelection {
@@ -759,6 +825,7 @@ impl Outbound {
             key,
             expires: now + SELECTION_DEADLINE,
             detail: true,
+            related_watch: related.then_some(watch),
         };
         let owner = DetailOwner {
             token,
@@ -774,15 +841,20 @@ impl Outbound {
             last_call_id: 0,
             calls: BTreeMap::new(),
         };
-        slot.selections.insert(request.0, pending);
-        let previous = slot.detail.replace(owner);
         if slot.tx.send(Outgoing::Message(message)).is_err() {
-            slot.selections.remove(&request.0);
-            slot.detail = previous;
             return Err(SendError::NotConnected.to_string());
         }
+        slot.selections.insert(request.0, pending);
         *next += 1;
-        let retirement = previous.map(|owner| slot.retirement_for(owner));
+        let obsolete_related = slot.take_related();
+        let obsolete_active = if related {
+            slot.related = Some(owner);
+            None
+        } else {
+            slot.detail
+                .replace(owner)
+                .map(|owner| slot.retirement_for(owner))
+        };
         let start_timer = !std::mem::replace(&mut slot.detail_timer, true);
         drop(state);
         if start_timer {
@@ -800,7 +872,7 @@ impl Outbound {
                 thread::sleep(until.saturating_duration_since(Instant::now()));
             });
         }
-        if let Some(retirement) = retirement {
+        for retirement in [obsolete_related, obsolete_active].into_iter().flatten() {
             let _ = retirement.enqueue();
         }
         Ok(request)
@@ -812,20 +884,31 @@ impl Outbound {
             .slots
             .get_mut(&host.0)
             .filter(|slot| slot.generation == native_session)?;
-        let retirement = if let Some(owner) = slot.detail.as_ref().filter(|owner| !owner.adopted) {
-            if owner.until > now {
-                return Some(owner.until);
-            }
-            slot.take_detail()
-        } else {
-            None
-        };
-        slot.detail_timer = false;
+        let active = slot
+            .detail
+            .as_ref()
+            .is_some_and(|owner| !owner.adopted && owner.until <= now);
+        let related = slot
+            .related
+            .as_ref()
+            .is_some_and(|owner| owner.until <= now);
+        let retirements = [
+            active.then(|| slot.take_detail()).flatten(),
+            related.then(|| slot.take_related()).flatten(),
+        ];
+        let next = slot
+            .detail
+            .iter()
+            .filter(|owner| !owner.adopted)
+            .chain(slot.related.iter())
+            .map(|owner| owner.until)
+            .min();
+        slot.detail_timer = next.is_some();
         drop(state);
-        if let Some(retirement) = retirement {
+        for retirement in retirements.into_iter().flatten() {
             let _ = retirement.enqueue();
         }
-        None
+        next
     }
 
     pub fn detail_call(
@@ -846,19 +929,24 @@ impl Outbound {
         let slot = slots
             .get_mut(&host.0)
             .filter(|slot| slot.generation == native_session);
-        let slot = slot.filter(|slot| {
-            slot.detail
-                .as_ref()
-                .is_some_and(|owner| owner.space == space && owner.token == token)
-        });
+        let matches = |owner: &DetailOwner| owner.space == space && owner.token == token;
         if matches!(call, DetailCall::Retire {}) {
-            let retirement = slot.and_then(SessionSlot::take_detail);
+            let retirement = slot.and_then(|slot| {
+                if slot.related.as_ref().is_some_and(matches) {
+                    slot.take_related()
+                } else if slot.detail.as_ref().is_some_and(matches) {
+                    slot.take_detail()
+                } else {
+                    None
+                }
+            });
             drop(state);
             if let Some(retirement) = retirement {
                 retirement.enqueue().map_err(|e| e.to_string())?;
             }
             return Ok(None);
         }
+        let slot = slot.filter(|slot| slot.detail.as_ref().is_some_and(matches));
         let slot = slot.ok_or("detail modal is no longer owned by this registration")?;
         let watch = slot.answered_watch(&space);
         let owner = slot.detail.as_mut().expect("matched owner");
@@ -913,7 +1001,11 @@ impl Outbound {
             .state()
             .slots
             .values_mut()
-            .filter_map(SessionSlot::take_detail)
+            .flat_map(|slot| {
+                [slot.take_detail(), slot.take_related()]
+                    .into_iter()
+                    .flatten()
+            })
             .collect();
         for retirement in retirements {
             let _ = retirement.enqueue();
@@ -1130,7 +1222,7 @@ impl Outbound {
             .ok_or(SendError::NotConnected)?;
         slot.expire_selections(Instant::now());
         let unwatch = matches!(message, ClientMessage::UnwatchLayout(_));
-        let retires_detail = unwatch && slot.detail.is_some();
+        let retires_detail = unwatch && (slot.detail.is_some() || slot.related.is_some());
         let item = if retires_detail {
             Outgoing::Batch(Batch {
                 messages: vec![message],
@@ -1145,6 +1237,7 @@ impl Outbound {
             slot.watch = None;
             slot.watches.clear();
             slot.detail = None;
+            slot.end_related_watch();
         }
         if !sent && retires_detail {
             let closer = Arc::clone(&slot.closer);
@@ -1215,6 +1308,7 @@ impl Registration {
         // A newer successful watch can supersede older unanswered watches on the daemon.
         slot.watches.retain(|id, _| *id > request.0);
         slot.watch = Some((request, space.to_owned()));
+        slot.end_related_watch();
         slot.detail
             .take()
             .map(|owner| self.delivery(&owner, DetailEvent::State(Vec::new())))
@@ -1236,6 +1330,7 @@ impl Registration {
             return None;
         }
         slot.watch = None;
+        slot.end_related_watch();
         slot.detail
             .take()
             .map(|owner| self.delivery(&owner, DetailEvent::State(Vec::new())))
@@ -1255,7 +1350,7 @@ impl Registration {
     }
 
     /// Captures the ordinary receipt independently of the optional, revocable modal owner.
-    /// Errors have no space/key; semantic answers must match both.
+    /// A related reply supplies its key; before then only the request and watch are known.
     pub(crate) fn take_selection_reply(
         &self,
         request: RequestId,
@@ -1266,11 +1361,22 @@ impl Registration {
         let slot = self.slot(&mut state)?;
         slot.expire_selections(Instant::now());
         let pending = slot.selections.get(&request.0)?;
+        if pending
+            .related_watch
+            .is_some_and(|watch| slot.answered_watch(&pending.space) != Some(watch))
+        {
+            return None;
+        }
         if let Some((space, key, detail)) = identity {
             if pending.detail != detail {
                 return None;
             }
-            if pending.space != space || pending.key != key {
+            let matches_key = if pending.related_watch.is_some() {
+                matches!(key, "selected_issue" | "selected_pr")
+            } else {
+                pending.key == key
+            };
+            if pending.space != space || !matches_key {
                 if !detail {
                     // Keep the existing one-answer behavior for ordinary selection.
                     slot.selections.remove(&request.0);
@@ -1278,14 +1384,26 @@ impl Registration {
                 return None;
             }
         }
-        let pending = slot
+        let mut pending = slot
             .selections
             .remove(&request.0)
             .expect("matched selection");
-        let admission = slot
-            .detail
+        let owner = if pending.related_watch.is_some() {
+            if let Some((_, key, _)) = identity {
+                pending.key = key.to_owned();
+            }
+            &mut slot.related
+        } else {
+            &mut slot.detail
+        };
+        let admission = owner
             .as_mut()
-            .filter(|owner| owner.activation == request)
+            .filter(|owner| {
+                owner.activation == request
+                    && pending
+                        .related_watch
+                        .is_none_or(|_| owner.until > Instant::now())
+            })
             .map(|owner| {
                 owner.opened = detail_outcome == Some(DetailOutcome::Opened);
                 self.delivery(
@@ -1319,6 +1437,19 @@ impl Registration {
     pub(crate) fn detail_state(&self, snapshot: DetailModalState) -> Option<DetailDelivery> {
         let mut state = self.outbound.state();
         let slot = self.slot(&mut state)?;
+        if !snapshot.views.is_empty()
+            && slot.related.as_ref().is_some_and(|owner| {
+                owner.activation == snapshot.activation
+                    && owner.space == snapshot.space
+                    && owner.opened
+                    && owner.until > Instant::now()
+                    && slot.answered_watch(&owner.space) == Some(owner.watch)
+            })
+        {
+            // The daemon commits replacement in its receipt/snapshot batch. Until that
+            // snapshot, private operations still belong to the previous active owner.
+            slot.detail = slot.related.take();
+        }
         let owner = slot.detail.as_mut().filter(|owner| {
             owner.activation == snapshot.activation && owner.space == snapshot.space
         })?;
@@ -1450,7 +1581,9 @@ impl Registration {
     ) -> bool {
         let mut state = self.outbound.state();
         let mut slot = self.slot(&mut state);
-        let mut close = slot.as_ref().is_some_and(|slot| slot.detail.is_some());
+        let mut close = slot
+            .as_ref()
+            .is_some_and(|slot| slot.detail.is_some() || slot.related.is_some());
         for item in std::iter::once(failed).chain(queue.try_iter()) {
             match item {
                 Outgoing::Message(ClientMessage::RetireDetailModal(_)) => close = true,
@@ -1562,6 +1695,245 @@ mod tests {
             matches!(queue.try_recv().unwrap(), Outgoing::Message(ClientMessage::SelectDetailRow(m)) if m.request == request)
         );
         request
+    }
+
+    fn send_related(registration: &Registration, token: &str) -> Result<RequestId, String> {
+        use combine_protocol::{RelatedDetailList, RelatedDetailLocator};
+        registration.outbound.send_related_selection(
+            &registration.host_id,
+            registration.generation(),
+            token.into(),
+            token.into(),
+            |request| {
+                SelectRelatedDetail::new(
+                    request,
+                    "/work".into(),
+                    "detail".into(),
+                    17,
+                    Some(19),
+                    RelatedDetailLocator {
+                        list: RelatedDetailList::Record,
+                        index: 1,
+                        source_activation: None,
+                    },
+                )
+            },
+        )
+    }
+
+    fn related_request(
+        registration: &Registration,
+        queue: &Receiver<Outgoing>,
+        token: &str,
+    ) -> RequestId {
+        let request = send_related(registration, token).unwrap();
+        assert!(matches!(queue.try_recv().unwrap(),
+            Outgoing::Message(ClientMessage::SelectRelatedDetail(related)) if related.request == request
+        ));
+        request
+    }
+
+    fn related_snapshot(activation: RequestId, serial: u64) -> DetailModalState {
+        DetailModalState {
+            space: "/work".into(),
+            activation,
+            views: vec![DetailModalView {
+                panel: format!("@detail/{serial}/0"),
+                title: "Detail".into(),
+                state: combine_protocol::PanelState::Untrusted,
+                error: None,
+                plugin: combine_protocol::PluginPanel {
+                    reference: "github@2/issue-detail".into(),
+                    kind: None,
+                    manifest_hash: Some("aa".repeat(32)),
+                    refresh: None,
+                    announcement: None,
+                    selection_empty: false,
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn related_ref_pending_owner_preserves_active() {
+        let outbound = Arc::new(Outbound::default());
+        let host = HostId("host".into());
+        let (tx, rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        let active = select_detail(&outbound, &host, &registration, &rx);
+        let (_, admission) = registration
+            .take_selection_reply(
+                active,
+                Some(("/work", "selected_issue", true)),
+                Some(DetailOutcome::Opened),
+            )
+            .unwrap();
+        assert!(admission.unwrap().receipt_sent());
+        registration
+            .detail_state(related_snapshot(active, 1))
+            .unwrap();
+        let call = |call| {
+            outbound.detail_call(
+                &host,
+                registration.generation(),
+                "/work".into(),
+                TEST_DETAIL_TOKEN.into(),
+                call,
+            )
+        };
+        assert_eq!(call(DetailCall::Adopt {}).unwrap(), None);
+
+        let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let refused = related_request(&registration, &rx, token);
+        assert!(registration
+            .detail_state(related_snapshot(refused, 2))
+            .is_none());
+        let (pending, admission) = registration
+            .take_selection_reply(refused, None, None)
+            .unwrap();
+        assert_eq!(pending.mutation, token);
+        assert!(
+            pending.key.is_empty(),
+            "a source refusal has no derived key"
+        );
+        let admission = admission.unwrap();
+        assert!(admission.receipt_sent());
+        admission.retire();
+        assert!(matches!(rx.try_recv().unwrap(),
+            Outgoing::Message(ClientMessage::RetireDetailModal(retire)) if retire.activation == refused
+        ));
+        assert!(registration
+            .detail_state(related_snapshot(refused, 2))
+            .is_none());
+        let request = call(DetailCall::ApprovePanel {
+            call_id: 1,
+            panel: "@detail/1/0".into(),
+            manifest_hash: "aa".repeat(32),
+        })
+        .unwrap()
+        .unwrap();
+        assert!(matches!(rx.try_recv().unwrap(),
+            Outgoing::Message(ClientMessage::ApprovePanel(approval)) if approval.request == request
+                && approval.panel == "@detail/1/0"
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a refused Ref must not fall back to plain selection"
+        );
+        drop(rx);
+        assert!(send_related(&registration, token).is_err(), "closed writer");
+        assert_eq!(
+            call(DetailCall::Adopt {}).unwrap(),
+            None,
+            "failed send does not displace the active owner"
+        );
+    }
+
+    #[test]
+    fn related_ref_reply_after_supersession() {
+        let outbound = Arc::new(Outbound::default());
+        let host = HostId("host".into());
+        let (tx, rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        let active = select_detail(&outbound, &host, &registration, &rx);
+        registration
+            .detail_state(related_snapshot(active, 1))
+            .unwrap();
+
+        let first = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let latest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let obsolete = related_request(&registration, &rx, first);
+        let current = related_request(&registration, &rx, latest);
+        assert!(current.0 > obsolete.0 && obsolete.0 > active.0);
+        assert!(matches!(rx.try_recv().unwrap(),
+            Outgoing::Message(ClientMessage::RetireDetailModal(retire)) if retire.activation == obsolete
+        ));
+        registration
+            .detail_state(DetailModalState {
+                space: "/work".into(),
+                activation: active,
+                views: Vec::new(),
+            })
+            .unwrap();
+        let (pending, admission) = registration
+            .take_selection_reply(
+                obsolete,
+                Some(("/work", "selected_pr", true)),
+                Some(DetailOutcome::Opened),
+            )
+            .unwrap();
+        assert_eq!(pending.mutation, first);
+        assert_eq!(pending.key, "selected_pr");
+        assert!(
+            admission.is_none(),
+            "late authoritative selection is not presentation"
+        );
+        assert!(registration
+            .detail_state(related_snapshot(obsolete, 2))
+            .is_none());
+
+        for identity in [
+            ("/other", "selected_issue", true),
+            ("/work", "selected_issue", false),
+            ("/work", "arbitrary", true),
+        ] {
+            assert!(registration
+                .take_selection_reply(current, Some(identity), Some(DetailOutcome::Opened))
+                .is_none());
+        }
+        let (pending, admission) = registration
+            .take_selection_reply(
+                current,
+                Some(("/work", "selected_issue", true)),
+                Some(DetailOutcome::Opened),
+            )
+            .unwrap();
+        assert_eq!(pending.mutation, latest);
+        assert_eq!(pending.key, "selected_issue");
+        assert!(admission.unwrap().receipt_sent());
+        let mut foreign = related_snapshot(current, 3);
+        foreign.space = "/other".into();
+        assert!(registration.detail_state(foreign).is_none());
+        let presented = registration
+            .detail_state(related_snapshot(current, 3))
+            .unwrap();
+        assert_eq!(presented.token, latest);
+        assert_eq!(presented.activation, current);
+
+        let unavailable = related_request(&registration, &rx, first);
+        let (_, admission) = registration
+            .take_selection_reply(
+                unavailable,
+                Some(("/work", "selected_pr", true)),
+                Some(DetailOutcome::Unavailable),
+            )
+            .unwrap();
+        assert!(admission.unwrap().receipt_sent());
+        assert!(registration
+            .detail_state(related_snapshot(unavailable, 4))
+            .is_none());
+        assert!(
+            presented.is_current(),
+            "an unavailable outcome cannot consume the active owner"
+        );
+
+        let watch = outbound
+            .send(&host, RequestKind::Layout, |request| {
+                ClientMessage::WatchLayout(WatchLayout {
+                    request,
+                    space: "/work".into(),
+                })
+            })
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap(), Outgoing::Message(ClientMessage::WatchLayout(m)) if m.request == watch)
+        );
+        registration.watch_answer(watch, "/work").unwrap();
+        assert!(!presented.is_current());
+        assert!(registration
+            .detail_state(related_snapshot(unavailable, 4))
+            .is_none());
+        assert!(related_request(&registration, &rx, first).0 > watch.0);
     }
 
     #[test]

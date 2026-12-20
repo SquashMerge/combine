@@ -1,12 +1,18 @@
-//! Proof of the offered row, and private detail Views in the ordinary scheduler.
+//! Proof of offered detail gestures, and private detail Views in the ordinary scheduler.
 
-use combine_protocol::{DetailModalView, DetailOutcome, SelectDetailRow};
+use std::sync::LazyLock;
+
+use combine_protocol::{
+    DetailModalView, DetailOutcome, RelatedDetailList, SelectDetailRow, SelectRelatedDetail,
+    SelectionJson,
+};
+use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::core::params::detail_overrides;
-use crate::core::selection::{NonNullSelectionValue, SelectionStore};
-use crate::model::PluginRef;
+use crate::core::selection::{NonNullSelectionValue, RefKey, SelectionStore};
+use crate::model::{PluginInstall, PluginRef};
 
 #[derive(Default)]
 pub(super) struct DetailModalTargets {
@@ -26,6 +32,161 @@ struct DetailSpec {
     file: PluginPanelFile,
     reads: Vec<String>,
     context: SelectionContext,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DetailRoute<'a> {
+    Row(&'a SelectDetailRow),
+    Related(&'a RelatedDetailRoute),
+}
+
+/// The link's identity is proved against the source once. None of the destination's
+/// installation, configuration or loader state is part of that proof.
+pub(crate) struct RelatedDetailRef {
+    kind: RefKey,
+    backend: &'static str,
+    major: u32,
+    site: String,
+    scope: String,
+    pub value: SelectionJson,
+}
+
+pub(crate) struct RelatedDetailRoute {
+    pub destination: RelatedDetailRef,
+    install: PluginInstall,
+    targets: Vec<RelatedDetailTarget>,
+    accepted: Vec<SelectionContext>,
+}
+
+#[derive(PartialEq)]
+struct RelatedDetailTarget {
+    file: PluginPanelFile,
+    params: Vec<ResolvedParam>,
+    reads: Vec<String>,
+    title: String,
+}
+
+impl RelatedDetailRef {
+    pub(crate) fn key(&self) -> &'static str {
+        self.kind.selection_key()
+    }
+
+    fn kinds(&self) -> &'static [&'static str] {
+        match self.kind {
+            RefKey::Issue => &["issue-detail"],
+            RefKey::PullRequest => &["pr-detail", "checks", "diff"],
+        }
+    }
+
+    fn list_kind(&self) -> &'static str {
+        match self.kind {
+            RefKey::Issue => "issue-list",
+            RefKey::PullRequest => "pr-list",
+        }
+    }
+
+    fn fits(&self, params: &[ResolvedParam]) -> bool {
+        let get = |name| {
+            params
+                .iter()
+                .find(|param| param.name == name)
+                .and_then(|param| param.value.as_str())
+        };
+        match self.backend {
+            "jira" => get("site").is_some_and(|site| site.eq_ignore_ascii_case(&self.site)),
+            "linear" => self.scope.split_once('/').is_some_and(|(workspace, team)| {
+                get("workspace").is_some_and(|value| value.eq_ignore_ascii_case(workspace))
+                    && get("team").is_some_and(|value| value.eq_ignore_ascii_case(team))
+            }),
+            _ => true,
+        }
+    }
+
+    fn from_link(link: &Value) -> Option<Self> {
+        static REPO: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$").unwrap()
+        });
+        static JIRA_SITE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$",
+            )
+            .unwrap()
+        });
+        static JIRA_KEY: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,15}$").unwrap());
+        static WORKSPACE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").unwrap());
+        static LINEAR_KEY: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0,15}-[1-9][0-9]{0,15}$").unwrap());
+        let kind = match link.get("type")?.as_str()? {
+            "issue" => RefKey::Issue,
+            "pull_request" => RefKey::PullRequest,
+            _ => return None,
+        };
+        let reference = link.get("ref")?;
+        let backend = reference.get("backend")?.as_str()?;
+        let site = reference.get("site")?.as_str()?;
+        let scope = reference.get("scope")?.as_str()?;
+        let id = reference.get("id")?.as_str()?;
+        // These are the shipped loaders' identity rules, independent of space settings.
+        let (backend, major) = match (backend, kind) {
+            ("github", _)
+                if site == "github.com"
+                    && REPO.is_match(scope)
+                    && id
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|c| matches!(c, b'1'..=b'9'))
+                    && id.bytes().all(|c| c.is_ascii_digit())
+                    && id.parse::<i32>().is_ok() =>
+            {
+                ("github", 2)
+            }
+            ("jira", RefKey::Issue)
+                if site.len() <= 253
+                    && JIRA_SITE.is_match(site)
+                    && JIRA_KEY.is_match(id)
+                    && id.split_once('-')?.0 == scope =>
+            {
+                ("jira", 2)
+            }
+            ("linear", RefKey::Issue) if site == "linear.app" && LINEAR_KEY.is_match(id) => {
+                let (workspace, team) = scope.split_once('/')?;
+                if !WORKSPACE.is_match(workspace) || id.split_once('-')?.0 != team {
+                    return None;
+                }
+                ("linear", 1)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            backend,
+            major,
+            site: site.to_owned(),
+            scope: scope.to_owned(),
+            value: SelectionJson::new(canonical_json(reference)).ok()?,
+        })
+    }
+}
+
+impl RelatedDetailRoute {
+    pub(crate) fn slots(&self) -> usize {
+        self.targets.len()
+    }
+
+    pub(crate) fn accept_selection(
+        &mut self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        selections: &SelectionStore,
+    ) {
+        self.accepted = self
+            .targets
+            .iter()
+            .map(|target| selections.detail_context(space, owner, &target.reads))
+            .collect();
+    }
 }
 
 /// Prepared but neither retained nor authorized. The writer must take the initial snapshot
@@ -218,6 +379,194 @@ impl Scheduler {
         }
     }
 
+    pub(crate) fn prove_related_detail(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        request: &SelectRelatedDetail,
+        (revision, generation, first): (u64, u64, u64),
+        selections: &SelectionStore,
+    ) -> Option<RelatedDetailRef> {
+        let id = &request.source_panel;
+        let key = (space.clone(), id.clone());
+        let entry = self.panel(&key)?;
+        let eval = entry.eval.as_ref().filter(|eval| eval.runnable())?;
+        if revision != entry.revision
+            || request.first_result_id != first
+            || request
+                .target_generation
+                .is_some_and(|stamp| stamp != generation)
+        {
+            return None;
+        }
+        let (target, good) = if entry.dependent || request.related.source_activation.is_some() {
+            let target = self.current_client_target(space, id, owner).ok()?;
+            if request.target_generation != Some(generation)
+                || target.generation != generation
+                || target.drawn != Some(first)
+                || !target.eligible
+                || target.drawn_selection_stale
+            {
+                return None;
+            }
+            (
+                target,
+                self.retained_client_result(space, id, owner, first).ok()?,
+            )
+        } else {
+            (
+                &entry.shared,
+                entry
+                    .last_good
+                    .as_ref()
+                    .filter(|good| good.result_id == first)?,
+            )
+        };
+        let input = effective_input(eval, revision, target.selection.as_ref(), None)?;
+        if target.effective_input.as_ref() != Some(&input)
+            || (!entry.dependent && good.effective_input.as_ref() != Some(&input))
+            || target
+                .last
+                .as_ref()
+                .is_some_and(|run| run.outcome == RunOutcome::Failed)
+            || eval.hash.as_deref() != Some(good.manifest_hash.as_str())
+        {
+            return None;
+        }
+        let fill = eval.fill.as_ref()?;
+        let producing_kind = good.kind.as_ref()?;
+        let nested = match fill.id().kind() {
+            "issue-detail" => "issue",
+            "pr-detail" => "pull_request",
+            _ => return None,
+        };
+        if self.kinds.built_in(1, fill.id().kind())?.kind_hash() != fill.kind_hash()
+            || fill.id().plugin() != "combine"
+            || fill.major() != 1
+            || producing_kind.hash != fill.kind_hash()
+        {
+            return None;
+        }
+        let result: Value = serde_json::from_str(good.as_ref()).ok()?;
+        let record = result.get("records")?.get(0)?;
+        let container = match request.related.list {
+            RelatedDetailList::Detail => record,
+            RelatedDetailList::Record => record.get(nested)?,
+        };
+        let link = container
+            .get("links")?
+            .get(usize::from(request.related.index))?;
+        let destination = RelatedDetailRef::from_link(link)?;
+        selections
+            .agrees_on_starter_ref(space, destination.kind)
+            .then_some(destination)
+    }
+
+    pub(crate) fn related_detail_pin(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        destination: &RelatedDetailRef,
+    ) -> Option<bool> {
+        let sp = self.spaces.get(space)?;
+        let entry = sp.panels.get(panel)?;
+        let reference = &entry.file.reference;
+        if reference.plugin != destination.backend || reference.major != destination.major {
+            return Some(false);
+        }
+        let lock = lock_input(&sp.lock);
+        let target = resolve(reference, &space.0, &self.trust.plugins, &lock).ok()?;
+        if !destination
+            .kinds()
+            .iter()
+            .any(|kind| fills_starter(target.panel_type, kind))
+        {
+            return Some(false);
+        }
+        let setter = self.kinds.built_in(1, destination.list_kind())?;
+        if target
+            .detail_reads(&setter, &space.0, &self.trust.plugins, &lock, &self.kinds)
+            .is_none()
+        {
+            return Some(false);
+        }
+        let params = resolve_params(
+            &target.panel_type.params,
+            &entry.file.params,
+            settings_input(&sp.settings),
+        )
+        .ok()?;
+        Some(destination.fits(&params.params))
+    }
+
+    pub(crate) fn related_detail_route(
+        &self,
+        space: &SpaceId,
+        destination: RelatedDetailRef,
+    ) -> Option<RelatedDetailRoute> {
+        let (install, targets) = self.related_detail_targets(space, &destination)?;
+        Some(RelatedDetailRoute {
+            destination,
+            install: install.clone(),
+            targets,
+            accepted: Vec::new(),
+        })
+    }
+
+    fn related_detail_targets(
+        &self,
+        space: &SpaceId,
+        destination: &RelatedDetailRef,
+    ) -> Option<(&PluginInstall, Vec<RelatedDetailTarget>)> {
+        let sp = self.spaces.get(space).filter(|sp| sp.inputs_current())?;
+        let lock = lock_input(&sp.lock);
+        let settings = settings_input(&sp.settings);
+        let loaded = chosen_install(
+            destination.backend,
+            destination.major,
+            &space.0,
+            &self.trust.plugins,
+        )?;
+        let plugin = usable_install(loaded, &lock).ok()?;
+        let setter = self.kinds.built_in(1, destination.list_kind())?;
+        let targets = destination
+            .kinds()
+            .iter()
+            .map(|kind| {
+                let reference = PluginRef {
+                    plugin: destination.backend.to_owned(),
+                    major: destination.major,
+                    panel_type: starter_type(&plugin.manifest, kind)?,
+                };
+                let target = resolve(&reference, &space.0, &self.trust.plugins, &lock).ok()?;
+                let reads = target.detail_reads(
+                    &setter,
+                    &space.0,
+                    &self.trust.plugins,
+                    &lock,
+                    &self.kinds,
+                )?;
+                let overrides = BTreeMap::new();
+                let params = resolve_params(&target.panel_type.params, &overrides, settings)
+                    .ok()?
+                    .params;
+                if !destination.fits(&params) {
+                    return None;
+                }
+                Some(RelatedDetailTarget {
+                    file: PluginPanelFile {
+                        reference,
+                        params: overrides,
+                    },
+                    params,
+                    reads,
+                    title: target.panel_type.title.clone(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((&loaded.install, targets))
+    }
+
     /// Checks append precedence directly, including duplicates that page validation rejects.
     #[cfg(feature = "test-support")]
     pub fn append_winner_for_test(
@@ -238,10 +587,10 @@ impl Scheduler {
         row: &SelectDetailRow,
         selection: &SelectionStore,
     ) -> Option<usize> {
-        Some(self.detail_specs(space, owner, row, selection)?.len())
+        Some(self.row_detail_specs(space, owner, row, selection)?.len())
     }
 
-    fn detail_specs(
+    fn row_detail_specs(
         &self,
         space: &SpaceId,
         owner: ConnectionId,
@@ -275,19 +624,10 @@ impl Scheduler {
                     ("github", 2, "combine", "pr-list", 1) => &["pr-detail", "checks", "diff"],
                     _ => return None,
                 };
-                let mut types = Vec::new();
-                for wanted in wanted {
-                    let mut fills = manifest.panels.iter().filter(|(_, panel)| {
-                        panel.kind.as_ref().is_some_and(|fill| {
-                            fill.plugin == "combine" && fill.major == 1 && fill.kind == *wanted
-                        })
-                    });
-                    let (name, _) = fills.next()?;
-                    if fills.next().is_some() {
-                        return None;
-                    }
-                    types.push(name.clone());
-                }
+                let types = wanted
+                    .iter()
+                    .map(|kind| starter_type(manifest, kind))
+                    .collect::<Option<Vec<_>>>()?;
                 (types, attributes)
             };
         types
@@ -320,18 +660,59 @@ impl Scheduler {
             .collect()
     }
 
+    fn detail_specs(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        route: DetailRoute<'_>,
+        selection: &SelectionStore,
+    ) -> Option<Vec<DetailSpec>> {
+        match route {
+            DetailRoute::Row(row) => self.row_detail_specs(space, owner, row, selection),
+            DetailRoute::Related(related) => {
+                let (install, targets) =
+                    self.related_detail_targets(space, &related.destination)?;
+                if *install != related.install || targets != related.targets {
+                    return None;
+                }
+                Some(
+                    targets
+                        .into_iter()
+                        .map(|target| DetailSpec {
+                            title: target.title,
+                            file: target.file,
+                            context: selection.detail_context(space, owner, &target.reads),
+                            reads: target.reads,
+                        })
+                        .collect(),
+                )
+            }
+        }
+    }
+
     pub(crate) fn prepare_detail(
         &self,
         space: &SpaceId,
         owner: ConnectionId,
-        row: &SelectDetailRow,
+        route: DetailRoute<'_>,
         selection: &SelectionStore,
         serial: u64,
     ) -> Result<PreparedDetail, DetailOutcome> {
         let specs = self
-            .detail_specs(space, owner, row, selection)
+            .detail_specs(space, owner, route, selection)
             .ok_or(DetailOutcome::Unavailable)?;
-        let value = serde_json::from_str::<Value>(row.value.as_str())
+        if let DetailRoute::Related(related) = route {
+            if !specs.iter().map(|spec| &spec.context).eq(&related.accepted) {
+                return Err(DetailOutcome::Superseded);
+            }
+        }
+        let (key, value) = match route {
+            DetailRoute::Row(row) => (row.key.as_str(), &row.value),
+            DetailRoute::Related(related) => {
+                (related.destination.key(), &related.destination.value)
+            }
+        };
+        let value = serde_json::from_str::<Value>(value.as_str())
             .ok()
             .and_then(NonNullSelectionValue::from_json)
             .ok_or(DetailOutcome::StaleSource)?;
@@ -339,11 +720,11 @@ impl Scheduler {
         let mut targets = Vec::new();
         let mut views = Vec::new();
         for (slot, spec) in specs.into_iter().enumerate() {
-            if spec.context.last.as_deref() != Some(&row.key)
+            if spec.context.last.as_deref() != Some(key)
                 || spec
                     .context
                     .state
-                    .get(&row.key)
+                    .get(key)
                     .cloned()
                     .and_then(NonNullSelectionValue::from_json)
                     .as_ref()
@@ -379,12 +760,12 @@ impl Scheduler {
         }
     }
 
-    /// Compare source-dependent specs before admitting work for a new settled turn.
+    /// Recheck the anchored specs before admitting work for a new settled turn.
     pub(crate) fn reconcile_detail(
         &mut self,
         space: &SpaceId,
         owner: ConnectionId,
-        row: &SelectDetailRow,
+        route: DetailRoute<'_>,
         selection: &SelectionStore,
         handles: &[String],
     ) -> bool {
@@ -400,7 +781,7 @@ impl Scheduler {
         }) {
             return true;
         }
-        let Some(specs) = self.detail_specs(space, owner, row, selection) else {
+        let Some(specs) = self.detail_specs(space, owner, route, selection) else {
             return false;
         };
         if specs.len() != handles.len() {
@@ -841,6 +1222,22 @@ impl Scheduler {
             Ok(UserApproval::Record(user_approval(manifest, id, wall)))
         }
     }
+}
+
+fn fills_starter(panel: &crate::model::PanelType, kind: &str) -> bool {
+    panel
+        .kind
+        .as_ref()
+        .is_some_and(|fill| fill.plugin == "combine" && fill.major == 1 && fill.kind == kind)
+}
+
+fn starter_type(manifest: &crate::model::PluginManifest, kind: &str) -> Option<String> {
+    let mut fills = manifest
+        .panels
+        .iter()
+        .filter(|(_, panel)| fills_starter(panel, kind));
+    let (name, _) = fills.next()?;
+    fills.next().is_none().then(|| name.clone())
 }
 
 impl DetailTarget {

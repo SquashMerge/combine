@@ -497,6 +497,61 @@ mod tests {
             "retire".into(),
             json!({"args":call_args(retire),"ack":null}),
         );
+
+        let related = json!({
+            "hostId":host.0,"nativeSession":"1","space":"/work","mutation":"related","reason":"gesture",
+            "detail":{
+                "token":token,"sourcePanel":handle,"firstResultId":result,"targetGeneration":generation,
+                "related":{"list":"record","index":31,"sourceActivation":"2"}
+            }
+        });
+        for (field, invalid) in [
+            ("key", json!("selected_issue")),
+            ("key", Value::Null),
+            ("valueJson", json!("{}")),
+            ("expectedJson", json!("{}")),
+            ("destination", json!({})),
+            ("reason", json!("restore")),
+        ] {
+            let mut args = related.clone();
+            args[field] = invalid;
+            assert!(invoke("set_selection", args).is_err(), "{field}");
+        }
+        for (field, invalid) in [
+            ("list", json!("other")),
+            ("index", json!(32)),
+            ("index", json!(-1)),
+            ("sourceActivation", json!(2)),
+            ("sourceActivation", Value::Null),
+            ("sourceActivation", json!("02")),
+            ("ref", json!({})),
+        ] {
+            let mut args = related.clone();
+            args["detail"]["related"][field] = invalid;
+            assert!(invoke("set_selection", args).is_err(), "{field}");
+        }
+        let mut mixed = related.clone();
+        mixed["detail"]["rowResultId"] = json!(result);
+        mixed["detail"]["rowIndex"] = json!(0);
+        assert!(invoke("set_selection", mixed).is_err());
+        let mut tuple = related.clone();
+        tuple["detail"]["related"] = json!(["record", 31, "2"]);
+        assert!(invoke("set_selection", tuple).is_err());
+        assert!(
+            rx.try_recv().is_err(),
+            "refused related shapes never enqueue"
+        );
+        let ack = invoke("set_selection", related).unwrap();
+        assert_eq!(ack, "9");
+        let frame = queued().encode().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame[5..]).unwrap(),
+            json!({
+                "type":"select_detail_row","request":9,"space":"/work","source_panel":handle,
+                "first_result_id":9_007_199_254_740_993_u64,"target_generation":u64::MAX-1,
+                "related":{"list":"record","index":31,"source_activation":2}
+            })
+        );
         app.state::<HostsService>().stop();
 
         assert_eq!(contract["commands"]["detailModalCall"], "detail_modal_call");
