@@ -254,6 +254,10 @@ enum PanelOut {
         panel: String,
     },
     Kind(KindOut),
+    /// A kind both public authority and a captured private grant allowed at intake. It keeps
+    /// its place here while either can answer, and only moves to `detail.kinds` (letting later
+    /// replies pass) once it must wait for private readiness.
+    PairedKind(DetailKindAsk),
     DetailManifest {
         get: GetExecutionManifest,
         activation: RequestId,
@@ -302,6 +306,30 @@ enum DetailKindGrant {
 }
 
 impl DetailKindAsk {
+    /// The reply owed now, or `None` while it waits for private readiness.
+    fn answer(&self, reader: DetailReader<'_>) -> Option<DaemonMessage> {
+        let request = self.get.request;
+        Some(match self.definition(reader) {
+            Ok(kind) => kind_reply(request, self.get.hash.clone(), kind.clone()),
+            Err(SelectionReadRefusal::NotReady) => return None,
+            Err(_) if !reader.terminals.space_listed(&self.space) => detail_error(
+                request,
+                ErrorCode::UnknownSpace,
+                "the host lists no such space",
+            ),
+            Err(_) if reader.layouts.watched(reader.conn) != Some(&self.space) => detail_error(
+                request,
+                ErrorCode::InvalidRequest,
+                "the connection isn't watching that space",
+            ),
+            Err(_) => detail_error(
+                request,
+                ErrorCode::InvalidRequest,
+                "the kind definition is not available",
+            ),
+        })
+    }
+
     fn definition<'a>(
         &self,
         reader: DetailReader<'a>,
@@ -4044,13 +4072,18 @@ impl Server {
                 .client_kind_definition(space, conn, &get.hash)
                 .is_some()
                 .then_some(state.watch_generation);
-            state.detail.kinds.push_back(DetailKindAsk {
+            let ask = DetailKindAsk {
                 get,
                 space: space.clone(),
                 owner,
                 grants,
                 public,
-            });
+            };
+            if public.is_some() {
+                // Ordinary FIFO while public authority can still answer it.
+                return self.queue_panel_out(conn, PanelOut::PairedKind(ask));
+            }
+            state.detail.kinds.push_back(ask);
             return self.shed_panel_overflow(conn);
         }
         let item = KindOut {
@@ -6696,6 +6729,16 @@ impl Server {
             } else {
                 None
             };
+            let reader = DetailReader {
+                terminals: &self.terminals,
+                layouts: &self.layouts,
+                scheduler: &self.scheduler,
+                conn,
+                epoch: state.detail.epoch,
+                watch_generation: state.watch_generation,
+                active: private,
+            };
+            let mut parked = Vec::new();
             for item in state.panel_out.drain(..) {
                 batch.push(match item {
                     PanelOut::Get {
@@ -6735,6 +6778,13 @@ impl Server {
                         &self.terminals,
                         &self.scheduler,
                     ),
+                    PanelOut::PairedKind(ask) => match ask.answer(reader) {
+                        Some(message) => message,
+                        None => {
+                            parked.push(ask);
+                            continue;
+                        }
+                    },
                     PanelOut::DetailManifest { get, activation, hash } => detail_manifest_answer(
                         &self.terminals, &self.layouts, &self.scheduler, conn, private,
                         get, activation, &hash,
@@ -6758,38 +6808,14 @@ impl Server {
                     PanelOut::Answer(message) => message,
                 });
             }
-            let reader = DetailReader {
-                terminals: &self.terminals,
-                layouts: &self.layouts,
-                scheduler: &self.scheduler,
-                conn,
-                epoch: state.detail.epoch,
-                watch_generation: state.watch_generation,
-                active: private,
-            };
-            state.detail.kinds.retain(|ask| {
-                let message = match ask.definition(reader) {
-                    Ok(kind) => kind_reply(ask.get.request, ask.get.hash.clone(), kind.clone()),
-                    Err(SelectionReadRefusal::NotReady) => return true,
-                    Err(_) if !reader.terminals.space_listed(&ask.space) => detail_error(
-                        ask.get.request,
-                        ErrorCode::UnknownSpace,
-                        "the host lists no such space",
-                    ),
-                    Err(_) if reader.layouts.watched(conn) != Some(&ask.space) => detail_error(
-                        ask.get.request,
-                        ErrorCode::InvalidRequest,
-                        "the connection isn't watching that space",
-                    ),
-                    Err(_) => detail_error(
-                        ask.get.request,
-                        ErrorCode::InvalidRequest,
-                        "the kind definition is not available",
-                    ),
-                };
-                batch.push(message);
-                false
+            state.detail.kinds.retain(|ask| match ask.answer(reader) {
+                Some(message) => {
+                    batch.push(message);
+                    false
+                }
+                None => true,
             });
+            state.detail.kinds.extend(parked);
             state.page_asks_due = false;
             state.page_asks.retain(|ask| {
                 let page = self.scheduler.page_run(
@@ -10224,6 +10250,329 @@ mod tests {
                 assert!(state.pages.is_empty());
                 assert!(!rig.server.has_pending(rig.server.clock.now()));
             }
+        }
+
+        /// Takes the order for `panel` and completes every other drained order, so none keeps a
+        /// host run permit.
+        fn take_order(rig: &mut Rig, panel: &str) -> RunOrder {
+            let mut wanted = None;
+            for order in rig.orders() {
+                if order.panel == panel && wanted.is_none() {
+                    wanted = Some(order);
+                } else {
+                    rig.complete(&order);
+                }
+            }
+            wanted.unwrap_or_else(|| panic!("no order for {panel}"))
+        }
+
+        /// As `publish_private_draw`, without leaving other drained orders running.
+        fn publish_private_draw_completing(
+            rig: &mut Rig,
+            conn: ConnectionId,
+            writer: &mut HeldWriter,
+            source: u64,
+            result: Value,
+        ) -> combine_protocol::DetailModalView {
+            writer_row(rig, conn, 3, source, 0);
+            approve_proposed_view(rig, conn);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(writer_receipt(&writer.batch(), 3).0, DetailOutcome::Opened);
+            rig.server.scheduler.tick(rig.server.clock.now());
+            let handle = rig.server.conns[&conn]
+                .detail
+                .active
+                .as_ref()
+                .unwrap()
+                .handles[0]
+                .clone();
+            let order = take_order(rig, &handle);
+            writer_finish(rig, &order, result);
+            rig.server.flush(rig.server.clock.now());
+            writer.batch();
+            rig.server.conns[&conn]
+                .detail
+                .active
+                .as_ref()
+                .unwrap()
+                .sent
+                .views[0]
+                .clone()
+        }
+
+        #[tokio::test]
+        async fn detail_writer_one_settle_cannot_extend_a_tail_an_earlier_completion_evicted() {
+            use crate::testing::ANSWER_WAIT;
+
+            // Two owners share a four-entry page cache, filled by their retained later pages.
+            // The draw cache has the same bound and holds both bases with the source results.
+            let (mut rig, first_owner, mut first_writer, source) =
+                detail_writer_source(Some(4)).await;
+            let first = publish_private_draw_completing(
+                &mut rig,
+                first_owner,
+                &mut first_writer,
+                source,
+                private_diff("first", Some("later")),
+            );
+            let second_owner = rig.connect();
+            let mut second_writer = HeldWriter::attach(&mut rig, second_owner);
+            rig.watch(second_owner, 1);
+            rig.server.queue_layouts();
+            rig.server.flush(rig.server.clock.now());
+            second_writer.batch();
+            let second = publish_private_draw_completing(
+                &mut rig,
+                second_owner,
+                &mut second_writer,
+                source,
+                private_diff("second", Some("later")),
+            );
+            assert_ne!(first.panel, second.panel);
+            // The held writers only take a batch once empty, so keep both drained.
+            drain_writer(&mut first_writer);
+            let load_page = |rig: &mut Rig, owner, request, panel: &str, cursor: &str, payload| {
+                writer_page(rig, owner, request, panel, cursor);
+                rig.server.scheduler.tick(rig.server.clock.now());
+                let order = take_order(rig, panel);
+                writer_finish(rig, &order, payload);
+            };
+            // The second owner's only later page, its tail, is the oldest entry, so the first
+            // owner's next page evicts it.
+            load_page(
+                &mut rig,
+                second_owner,
+                4,
+                &second.panel,
+                "later",
+                private_diff("second-later", Some("third")),
+            );
+            for (request, cursor, next) in [(4, "later", "l2"), (5, "l2", "l3"), (6, "l3", "third")]
+            {
+                load_page(
+                    &mut rig,
+                    first_owner,
+                    request,
+                    &first.panel,
+                    cursor,
+                    private_diff(cursor, Some(next)),
+                );
+                // The next cursor is offered once the owner's snapshot has gone out.
+                rig.server.flush(rig.server.clock.now());
+                drain_writer(&mut first_writer);
+            }
+            rig.server.flush(rig.server.clock.now());
+            drain_writer(&mut first_writer);
+            drain_writer(&mut second_writer);
+            rig.server.schedule = FlushSchedule::new(Duration::ZERO);
+            tokio::time::timeout(ANSWER_WAIT, rig.server.drain_layout_lane())
+                .await
+                .unwrap()
+                .unwrap();
+            rig.server.settle().await.unwrap();
+            drain_writer(&mut first_writer);
+            drain_writer(&mut second_writer);
+            let offer = |rig: &Rig, owner: ConnectionId, panel: &str| {
+                rig.server.conns[&owner]
+                    .detail
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .offers[panel]
+                    .clone()
+            };
+            let second_offer = offer(&rig, second_owner, &second.panel);
+            let [second_tail] = second_offer.later_pages[..] else {
+                panic!("one retained later page");
+            };
+            assert_eq!(
+                rig.server
+                    .scheduler
+                    .page_cache_ids(&rig.space, &second.panel),
+                [second_tail]
+            );
+            assert_eq!(
+                rig.server
+                    .scheduler
+                    .page_cache_ids(&rig.space, &first.panel)
+                    .len(),
+                3
+            );
+
+            // Both continuations are admitted, dispatched and claimed by their workers.
+            writer_page(&mut rig, first_owner, 7, &first.panel, "third");
+            writer_page(&mut rig, second_owner, 7, &second.panel, "third");
+            rig.server.settle().await.unwrap();
+            drain_writer(&mut first_writer);
+            drain_writer(&mut second_writer);
+            let engine = rig.engine.clone();
+            assert!(tokio::time::timeout(
+                ANSWER_WAIT,
+                tokio::task::spawn_blocking(move || engine.wait_for_runs(2)),
+            )
+            .await
+            .unwrap()
+            .unwrap());
+            assert_eq!(rig.server.run_fences.len(), 2);
+            for fence in rig.server.run_fences.values() {
+                assert!(fence.claim_start());
+            }
+            // A layout reread pauses both owners, so both completions are held.
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: LAYOUT_FILE.to_owned(),
+            });
+            for i in 0..2 {
+                let payload = private_diff(&format!("third-{i}"), None).to_string();
+                rig.engine
+                    .finish(i, Ok(HeldLoaderEngine::returned(&payload, START_WALL_MS)));
+            }
+            let mut done = BTreeMap::new();
+            for _ in 0..2 {
+                let RunDone::Finished {
+                    ticket,
+                    panel,
+                    result,
+                    ..
+                } = tokio::time::timeout(ANSWER_WAIT, rig.server.runs.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                else {
+                    panic!("a claimed continuation finishes");
+                };
+                done.insert(panel, (ticket, result));
+            }
+            // The first owner's completion is held first, so the settled turn applies it first.
+            for panel in [&first.panel, &second.panel] {
+                let (ticket, result) = done.remove(panel).unwrap();
+                rig.server.run_fences.remove(&ticket);
+                rig.server
+                    .complete_run(ticket, *result, rig.server.clock.now());
+            }
+            rig.server.settle().await.unwrap();
+            for writer in [&mut first_writer, &mut second_writer] {
+                assert!(page_replies(&drain_writer(writer), 7).is_empty());
+            }
+
+            tokio::time::timeout(ANSWER_WAIT, finish_writer_reread(&mut rig))
+                .await
+                .expect("one settle releases both held completions");
+            let first_batch = drain_writer(&mut first_writer);
+            let second_batch = drain_writer(&mut second_writer);
+            assert!(
+                matches!(
+                    page_replies(&first_batch, 7)[..],
+                    [PageRequestedOutcome::Published { .. }]
+                ),
+                "{first_batch:?}"
+            );
+            assert_eq!(
+                page_replies(&second_batch, 7),
+                [PageRequestedOutcome::Superseded],
+                "the evicted continuation settles once: {second_batch:?}"
+            );
+            assert!(
+                rig.server
+                    .scheduler
+                    .page_cache_ids(&rig.space, &second.panel)
+                    .is_empty(),
+                "the stale continuation publishes no page"
+            );
+            assert_eq!(offer(&rig, second_owner, &second.panel), second_offer);
+            assert!(second_batch.iter().all(|message| !matches!(message,
+                DaemonMessage::DetailModalState(state) if state.views.iter().any(|view|
+                    view.plugin.announcement.as_ref().is_some_and(|result| result.later_pages.len() > 1)))));
+            assert_eq!(rig.engine.runs(), 2, "nothing is redispatched");
+            assert!(rig.server.run_fences.is_empty());
+            rig.server.settle().await.unwrap();
+            for writer in [&mut first_writer, &mut second_writer] {
+                assert!(page_replies(&drain_writer(writer), 7).is_empty());
+            }
+            assert_eq!(rig.engine.runs(), 2);
+            assert!(rig.server.conns[&second_owner].detail.pages.is_empty());
+        }
+
+        #[tokio::test]
+        async fn detail_writer_paired_kind_keeps_its_ordinary_place_while_public_can_answer() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            let hash = view.plugin.kind.as_ref().unwrap().hash.clone();
+            let public_hash = rig
+                .server
+                .scheduler
+                .current_result(&rig.space, "issues", source)
+                .unwrap()
+                .kind
+                .as_ref()
+                .unwrap()
+                .hash
+                .clone();
+            settle_writer_idle(&mut rig, &mut writer).await;
+            read_plugin(&mut rig, "ordinary", "focus@1/popup");
+            assert!(rig
+                .server
+                .scheduler
+                .client_kind_definition(&rig.space, owner, &hash)
+                .is_some());
+            let space = rig.space.0.clone();
+            let get = |request| {
+                ClientMessage::GetPanel(GetPanel {
+                    request: RequestId(request),
+                    space: space.clone(),
+                    panel: "issues".to_owned(),
+                })
+            };
+            let position = |batch: &[DaemonMessage], request| {
+                batch
+                    .iter()
+                    .position(|message| match message {
+                        DaemonMessage::Kind(kind) => kind.request == RequestId(request),
+                        DaemonMessage::Error(error) => error.request == Some(RequestId(request)),
+                        _ => false,
+                    })
+                    .unwrap_or_else(|| panic!("no reply to {request}: {batch:?}"))
+            };
+
+            // Public authority is live: the paired kind answers in its ordinary place.
+            hold_writer(&mut rig, owner, 4);
+            writer_kind(&mut rig, owner, 5, &hash);
+            writer_kind(&mut rig, owner, 6, &public_hash);
+            rig.server.handle_event(ConnEvent::Message(owner, get(7)));
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            assert!(matches!(&batch[position(&batch, 5)],
+                DaemonMessage::Kind(kind) if kind.hash == hash));
+            assert!(matches!(&batch[position(&batch, 6)],
+                DaemonMessage::Kind(kind) if kind.hash == public_hash));
+            assert!(
+                position(&batch, 5) < position(&batch, 6)
+                    && position(&batch, 6) < position(&batch, 7),
+                "{batch:?}"
+            );
+            assert!(rig.server.conns[&owner].detail.kinds.is_empty());
+
+            // Only once it must wait for private readiness may later replies pass it.
+            writer_kind(&mut rig, owner, 8, &hash);
+            rig.server.handle_event(ConnEvent::Message(owner, get(9)));
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: SpaceFile::Settings.path().to_owned(),
+            });
+            rig.server.settle().await.unwrap();
+            let paused = drain_writer(&mut writer);
+            position(&paused, 9);
+            assert!(paused.iter().all(|message| !matches!(message,
+                DaemonMessage::Kind(kind) if kind.request == RequestId(8))
+                && !matches!(message, DaemonMessage::Error(error) if error.request == Some(RequestId(8)))));
+            assert_eq!(rig.server.conns[&owner].detail.kinds.len(), 1);
+            assert!(!rig.server.has_pending(rig.server.clock.now()));
+            finish_writer_reread(&mut rig).await;
+            let batch = drain_writer(&mut writer);
+            assert!(matches!(&batch[position(&batch, 8)],
+                DaemonMessage::Kind(kind) if kind.hash == hash));
+            assert!(rig.server.conns[&owner].detail.kinds.is_empty());
         }
 
         #[tokio::test]
