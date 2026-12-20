@@ -785,12 +785,11 @@ struct PendingDetailApproval {
     hash: String,
     space: SpaceId,
     activation: RequestId,
+    /// The current worker's fence; a completion carrying another one is stale.
     fence: Arc<DetailWriteFence>,
-    /// Counts the workers started; a completion from an earlier one is stale.
-    attempt: u64,
     /// A worker was started for the current fence.
     worker: bool,
-    /// When a hold that hasn't ended withdraws it.
+    /// Set at intake and never renewed: an approval still held then is withdrawn.
     hold_until: Millis,
 }
 
@@ -871,8 +870,8 @@ struct ApprovalDone {
     hash: String,
     result: Option<Result<(), TrustWriteError>>,
     private: Option<RequestId>,
-    /// The private approval's worker this came from.
-    attempt: u64,
+    /// The fence of the private approval's worker this came from.
+    fence: Option<Arc<DetailWriteFence>>,
 }
 
 enum LayoutOut {
@@ -2027,7 +2026,6 @@ impl Server {
         self.panel_turn_open = false;
         self.hold_unsettled_detail_writes();
         self.recheck_detail_approvals(self.wall.now_unix_ms());
-        self.settle_held_detail_approvals();
         result
     }
 
@@ -4307,7 +4305,7 @@ impl Server {
                         hash: manifest_hash,
                         result: Some(result),
                         private: None,
-                        attempt: 0,
+                        fence: None,
                     });
                 });
             }
@@ -4325,7 +4323,7 @@ impl Server {
             hash,
             result,
             private,
-            attempt,
+            fence,
         } = done;
         if private.is_some() {
             // A worker taken back while panel input settles, or one whose approval already
@@ -4333,12 +4331,12 @@ impl Server {
             let Some(state) = self.conns.get_mut(&conn) else {
                 return;
             };
-            if state
-                .detail
-                .approvals
-                .get(&request)
-                .is_none_or(|pending| pending.attempt != attempt || !pending.worker)
-            {
+            if state.detail.approvals.get(&request).is_none_or(|pending| {
+                !pending.worker
+                    || fence
+                        .as_ref()
+                        .is_none_or(|fence| !Arc::ptr_eq(fence, &pending.fence))
+            }) {
                 return;
             }
             state.detail.approvals.remove(&request);
@@ -4459,7 +4457,6 @@ impl Server {
                         space: space.clone(),
                         activation,
                         fence: Arc::default(),
-                        attempt: 0,
                         worker: false,
                         hold_until: self.clock.now().saturating_add(DETAIL_APPROVAL_HOLD_MAX),
                     },
@@ -4498,7 +4495,7 @@ impl Server {
             pending.panel.clone(),
             pending.hash.clone(),
         );
-        let (activation, attempt) = (pending.activation, pending.attempt);
+        let activation = pending.activation;
         let claim = Arc::clone(&self.detail_approval_claim);
         let trust = Arc::clone(&self.host_trust);
         let done = self.approvals_tx.clone();
@@ -4516,7 +4513,7 @@ impl Server {
                 hash,
                 result,
                 private: Some(activation),
-                attempt,
+                fence: Some(fence),
             });
         });
     }
@@ -4525,7 +4522,14 @@ impl Server {
     /// for it, and the store knows of no change still to be read. Only then can a private
     /// approval's write be claimed, so every known change lands before the recheck that lets it.
     fn detail_input_settled(&self, space: &SpaceId) -> bool {
+        // Panel answers place or unplace panels once the lane is idle; until then the layout a
+        // recheck reads isn't the one they leave.
         self.panel_lane_idle()
+            && self.removals.is_empty()
+            && self.client_answers.is_empty()
+            && self.client_creates.is_empty()
+            && self.panel_answers.is_empty()
+            && self.parked_create.is_none()
             && !self
                 .panel_deferred
                 .iter()
@@ -4536,7 +4540,6 @@ impl Server {
     /// Takes back each started, unclaimed private approval whose space's panel input is no
     /// longer settled, holding it rather than withdrawing it. The caller holds the claim lock.
     fn hold_unsettled_detail_writes(&mut self) {
-        let now = self.clock.now();
         let unsettled: Vec<(ConnectionId, RequestId)> = self
             .conns
             .iter()
@@ -4560,8 +4563,6 @@ impl Server {
             if pending.fence.take_back() {
                 pending.fence = Arc::default();
                 pending.worker = false;
-                pending.attempt += 1;
-                pending.hold_until = now.saturating_add(DETAIL_APPROVAL_HOLD_MAX);
             }
         }
     }
@@ -8382,6 +8383,35 @@ mod tests {
                 rig
             }
 
+            /// Runs the panel lane dry as [`Rig::drain_panels`] does, but the first read of
+            /// `panel`'s `panel.json` fails as a transient I/O error would.
+            async fn drain_panels_failing(&mut self, panel: &str) {
+                let mut fail = true;
+                for _ in 0..64 {
+                    self.server.settle_panels();
+                    let Some(running) = self.server.panel_running.take() else {
+                        return;
+                    };
+                    let mut outcome = tokio::time::timeout(Duration::from_secs(5), running)
+                        .await
+                        .expect("panel lane deadline")
+                        .unwrap();
+                    if let LaneOutcome::Read {
+                        at: PanelFolder::Workspace { panel: read, .. },
+                        file: PANEL_FILE,
+                        read: result,
+                    } = &mut outcome
+                    {
+                        if fail && read == panel {
+                            *result = PanelRead::Failed("transient".to_owned());
+                            fail = false;
+                        }
+                    }
+                    self.server.apply_lane_outcome(outcome);
+                }
+                panic!("panel lane did not settle in 64 outcomes");
+            }
+
             async fn drain_panels(&mut self) {
                 for _ in 0..64 {
                     self.server.settle_panels();
@@ -12126,7 +12156,10 @@ mod tests {
         /// in the space (the source deleted or replaced, an unplaced panel turned into a
         /// conflicting setter), whether it came before the approval or after, holds the write
         /// until its read lands, even with the worker released and the read queued, and the
-        /// landed input then decides.
+        /// landed input then decides. A read that fails leaves it held until a retry succeeds:
+        /// a changed source then withdraws it, and an unrelated panel read back unchanged
+        /// lets it be written. (A source that recovers from a failed read comes back under a
+        /// new revision, which retires the modal on its own.)
         #[test]
         fn detail_writer_approval_survives_a_panel_turn_that_changes_nothing() {
             #[derive(Debug, Clone, Copy, PartialEq)]
@@ -12138,6 +12171,8 @@ mod tests {
                 NotifiedThenDeleted,
                 NotifiedThenEqual,
                 HeldTooLong,
+                FailedThenChanged,
+                FailedThenEqual,
             }
 
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -12154,6 +12189,8 @@ mod tests {
                     Case::NotifiedThenDeleted,
                     Case::NotifiedThenEqual,
                     Case::HeldTooLong,
+                    Case::FailedThenChanged,
+                    Case::FailedThenEqual,
                 ] {
                     let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
                     writer_row(&mut rig, owner, 4, result, 0);
@@ -12170,12 +12207,12 @@ mod tests {
                     let notify = |rig: &mut Rig| {
                         let path = match case {
                             Case::Timer => return,
-                            Case::UnplacedConflictingSetter => "panels/shared/panel.json",
+                            Case::UnplacedConflictingSetter | Case::FailedThenEqual => "panels/shared/panel.json",
                             _ => source,
                         };
                         match case {
                             Case::SourceDeleted | Case::NotifiedThenDeleted => rig.store.remove_outside(&rig.space, path),
-                            Case::NotifiedThenEqual | Case::HeldTooLong => {
+                            Case::NotifiedThenEqual | Case::HeldTooLong | Case::FailedThenEqual => {
                                 rig.store.write_outside(&rig.space, path, same_file.bytes.clone())
                             }
                             _ => rig.store.write_outside(&rig.space, path, wrong.clone()),
@@ -12248,12 +12285,28 @@ mod tests {
                             rig.server.drive_detail_approvals();
                             assert!(rig.server.conns[&owner].detail.approvals.is_empty(), "{case:?}");
                         }
+                        if matches!(case, Case::FailedThenChanged | Case::FailedThenEqual) {
+                            // The read meant to resolve the change fails: the last good source
+                            // stays shown, but the file is unknown, so the approval stays held.
+                            let failing = if case == Case::FailedThenEqual { "shared" } else { "issues" };
+                            rig.drain_panels_failing(failing).await;
+                            rig.server.accept_selection_changes();
+                            rig.server.release_selection_changes();
+                            rig.server.drive_detail_approvals();
+                            let pending = &rig.server.conns[&owner].detail.approvals[&RequestId(5)];
+                            assert!(!pending.worker, "{case:?}: held after a failed read");
+                            // The retry is due.
+                            let due = rig.server.clock.now().saturating_add(Millis(
+                                TEST_TIMING.retry_ms + TEST_TIMING.max_wait_ms + 1,
+                            ));
+                            rig.server.panel_turn(|server| server.panels.tick(due, START_WALL_MS));
+                        }
                         // Only now does the read land; the landed input decides.
                         rig.drain_panels().await;
                         rig.server.accept_selection_changes();
                         rig.server.release_selection_changes();
                         rig.server.drive_detail_approvals();
-                        if case == Case::NotifiedThenEqual {
+                        if matches!(case, Case::NotifiedThenEqual | Case::FailedThenEqual) {
                             let done = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.approvals.recv())
                                 .await.unwrap().unwrap();
                             assert_eq!(done.result, Some(Ok(())), "{case:?}");
@@ -12263,7 +12316,7 @@ mod tests {
                     rig.server.accept_selection_changes();
                     rig.server.release_selection_changes();
                     rig.server.flush(rig.server.clock.now());
-                    let recorded = matches!(case, Case::Timer | Case::NotifiedThenEqual);
+                    let recorded = matches!(case, Case::Timer | Case::NotifiedThenEqual | Case::FailedThenEqual);
                     let batch = writer.batch();
                     if recorded {
                         assert!(batch.iter().any(|message| matches!(
@@ -12278,6 +12331,303 @@ mod tests {
                     assert!(rig.server.conns[&owner].detail.approvals.is_empty(), "{case:?}");
                     assert_eq!(rig.trust.current().file.approval(&hash).is_some(), recorded, "{case:?}");
                 }
+            });
+        }
+
+        /// Approves request 5 for the open modal's View: (panel, hash).
+        fn approve_view(rig: &mut Rig, owner: ConnectionId) -> (String, String) {
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            rig.server.reconcile_detail_modals();
+            let view = &rig.server.conns[&owner]
+                .detail
+                .active
+                .as_ref()
+                .unwrap()
+                .sent
+                .views[0];
+            let (panel, hash) = (
+                view.panel.clone(),
+                view.plugin.manifest_hash.clone().unwrap(),
+            );
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::ApprovePanel(ApprovePanel {
+                    request: RequestId(5),
+                    space: rig.space.0.clone(),
+                    panel: panel.clone(),
+                    manifest_hash: hash.clone(),
+                }),
+            ));
+            assert!(
+                rig.server.conns[&owner]
+                    .detail
+                    .approvals
+                    .contains_key(&RequestId(5)),
+                "{:?}",
+                rig.server.conns[&owner]
+                    .panel_out
+                    .iter()
+                    .map(|item| match item {
+                        PanelOut::Answer(message) => format!("{message:?}"),
+                        _ => "other".to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+            );
+            (panel, hash)
+        }
+
+        /// Occupies the one blocking thread until the returned sender is used.
+        async fn hold_blocking_thread() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>)
+        {
+            let (wait, entered) = oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = wait.send(());
+                held.recv_timeout(crate::testing::ANSWER_WAIT)
+                    .expect("the test releases the worker");
+            });
+            tokio::time::timeout(crate::testing::ANSWER_WAIT, entered)
+                .await
+                .unwrap()
+                .unwrap();
+            (release, blocker)
+        }
+
+        /// Rewrites the source with its own bytes and delivers the notification, then queues
+        /// its read as the panel timer does.
+        async fn touch_source(rig: &mut Rig) {
+            let source = "panels/issues/panel.json";
+            let file = rig
+                .store
+                .read(&rig.space, source, 65_536)
+                .await
+                .unwrap()
+                .unwrap();
+            rig.store.write_outside(&rig.space, source, file.bytes);
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: source.to_owned(),
+            });
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            let due = rig
+                .server
+                .clock
+                .now()
+                .saturating_add(Millis(TEST_TIMING.max_wait_ms + 1));
+            rig.server
+                .panel_turn(|server| server.panels.tick(due, START_WALL_MS));
+        }
+
+        /// A held approval keeps the one deadline its admission set however often a change
+        /// takes its worker back, and a worker's completion only ends the admission that
+        /// started it, not a later one that reuses the request ID (#372).
+        #[test]
+        fn detail_writer_held_approval_keeps_its_deadline_and_its_own_completion() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                for reuse in [false, true] {
+                    let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                    writer_row(&mut rig, owner, 4, result, 0);
+                    rig.server.flush(rig.server.clock.now());
+                    assert_eq!(writer_receipt(&writer.batch(), 4).0, DetailOutcome::Opened);
+                    let (mut release, mut blocker) = hold_blocking_thread().await;
+                    let (_, hash) = approve_view(&mut rig, owner);
+                    let pending = |rig: &Rig| {
+                        let pending = &rig.server.conns[&owner].detail.approvals[&RequestId(5)];
+                        (pending.worker, pending.hold_until)
+                    };
+                    let (started, deadline) = pending(&rig);
+                    assert!(started);
+                    let rounds = if reuse { 1 } else { 3 };
+                    for round in 0..rounds {
+                        touch_source(&mut rig).await;
+                        assert_eq!(pending(&rig), (false, deadline), "round {round}: taken back, same deadline");
+                        if reuse {
+                            break;
+                        }
+                        release.send(()).unwrap();
+                        blocker.await.unwrap();
+                        // The taken-back worker's completion ends nothing.
+                        let stale = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.approvals.recv())
+                            .await.unwrap().unwrap();
+                        assert_eq!(stale.result, None);
+                        rig.server.approval_done(stale);
+                        rig.drain_panels().await;
+                        rig.server.accept_selection_changes();
+                        rig.server.release_selection_changes();
+                        (release, blocker) = hold_blocking_thread().await;
+                        rig.server.drive_detail_approvals();
+                        assert_eq!(pending(&rig), (true, deadline), "round {round}: started again");
+                    }
+                    if !reuse {
+                        // The deadline set at admission passes.
+                        touch_source(&mut rig).await;
+                    }
+                    rig.server.conns.get_mut(&owner).unwrap().detail.approvals.get_mut(&RequestId(5)).unwrap().hold_until = Millis(0);
+                    rig.server.drive_detail_approvals();
+                    assert!(rig.server.conns[&owner].detail.approvals.is_empty(), "withdrawn past its deadline");
+                    rig.server.flush(rig.server.clock.now());
+                    assert!(writer.batch().iter().any(|message| matches!(
+                        message, DaemonMessage::Error(error) if error.request == Some(RequestId(5))
+                    )));
+                    release.send(()).unwrap();
+                    blocker.await.unwrap();
+                    rig.drain_panels().await;
+                    rig.server.accept_selection_changes();
+                    rig.server.release_selection_changes();
+                    if !reuse {
+                        let stale = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.approvals.recv())
+                            .await.unwrap().unwrap();
+                        assert_eq!(stale.result, None);
+                        rig.server.approval_done(stale);
+                        assert!(rig.trust.current().file.approval(&hash).is_none());
+                        continue;
+                    }
+                    // The peer reuses the request ID; the old worker's completion comes first.
+                    approve_view(&mut rig, owner);
+                    assert!(pending(&rig).0, "the new admission starts at once");
+                    let stale = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.approvals.recv())
+                        .await.unwrap().unwrap();
+                    assert_eq!(stale.result, None);
+                    rig.server.approval_done(stale);
+                    assert!(
+                        rig.server.conns[&owner].detail.approvals.contains_key(&RequestId(5)),
+                        "an old worker's completion doesn't end the new admission"
+                    );
+                    let done = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.approvals.recv())
+                        .await.unwrap().unwrap();
+                    assert_eq!(done.result, Some(Ok(())));
+                    rig.server.approval_done(done);
+                    rig.server.accept_selection_changes();
+                    rig.server.release_selection_changes();
+                    rig.server.flush(rig.server.clock.now());
+                    let batch = writer.batch();
+                    assert!(batch.iter().any(|message| matches!(
+                        message, DaemonMessage::PanelApproved(reply) if reply.request == RequestId(5)
+                    )), "{batch:?}");
+                    assert!(batch.iter().all(|message| !matches!(
+                        message, DaemonMessage::Error(error) if error.request == Some(RequestId(5))
+                    )), "{batch:?}");
+                    assert!(rig.trust.current().file.approval(&hash).is_some());
+                }
+            });
+        }
+
+        /// A held approval starts only after the panel answers of the turn that settled its
+        /// input are applied: a reopened follower that resolves in that turn is placed first,
+        /// pins the selection and retires the modal, so nothing is written (#372).
+        #[test]
+        fn detail_writer_held_approval_waits_for_a_reopened_follower() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                // An unplaced copy of the association's target, closed, so it can be reopened.
+                let follower = "panels/follower/panel.json";
+                rig.store.write_quiet(
+                    &rig.space,
+                    follower,
+                    json!({"version":1,"plugin":"focus@1/popup"})
+                        .to_string()
+                        .into_bytes(),
+                );
+                rig.read_outside_change(follower).await;
+                let revision = rig
+                    .server
+                    .panels
+                    .get(&rig.space, "follower")
+                    .unwrap()
+                    .0
+                    .revision;
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::ClosePanel(ClosePanel {
+                        request: RequestId(90),
+                        space: rig.space.0.clone(),
+                        panel: "follower".to_owned(),
+                        revision,
+                    }),
+                ));
+                rig.drain_panels().await;
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                writer_row(&mut rig, owner, 4, result, 0);
+                rig.server.flush(rig.server.clock.now());
+                assert_eq!(writer_receipt(&writer.batch(), 4).0, DetailOutcome::Opened);
+
+                // The follower's reopen is in flight when the approval arrives.
+                rig.server.handle_event(ConnEvent::Message(
+                    owner,
+                    ClientMessage::ReopenPanel(ReopenPanel {
+                        request: RequestId(91),
+                        space: rig.space.0.clone(),
+                        panel: "follower".to_owned(),
+                        tile: None,
+                    }),
+                ));
+                rig.server.settle_panels();
+                assert!(
+                    !rig.server.panel_lane_idle(),
+                    "the reopen's read is in flight"
+                );
+                let (_, hash) = approve_view(&mut rig, owner);
+                assert!(
+                    !rig.server.conns[&owner].detail.approvals[&RequestId(5)].worker,
+                    "held"
+                );
+                // The read lands; its turn leaves the store settled but the reopen unanswered.
+                let running = rig.server.panel_running.take().unwrap();
+                let outcome = tokio::time::timeout(crate::testing::ANSWER_WAIT, running)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                rig.server.apply_lane_outcome(outcome);
+                assert!(
+                    !rig.server.conns[&owner].detail.approvals[&RequestId(5)].worker,
+                    "not started mid-turn"
+                );
+                // The answer places the follower; only then is the held approval decided.
+                rig.drain_panels().await;
+                assert!(rig
+                    .server
+                    .layouts
+                    .is_placed(&rig.space, &PanelId::new("follower").unwrap()));
+                assert!(!rig.server.conns[&owner].detail.approvals[&RequestId(5)].worker);
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                rig.server.drive_detail_approvals();
+                let late =
+                    tokio::time::timeout(Duration::from_millis(300), rig.server.approvals.recv())
+                        .await;
+                if let Ok(Some(done)) = late {
+                    assert_eq!(
+                        done.result, None,
+                        "a worker claimed before the follower was placed"
+                    );
+                    rig.server.approval_done(done);
+                }
+                rig.server.flush(rig.server.clock.now());
+                let batch = writer.batch();
+                assert!(batch.iter().any(|message| matches!(
+                    message, DaemonMessage::PanelReopened(reply) if reply.request == RequestId(91)
+                )), "{batch:?}");
+                assert!(
+                    batch.iter().any(|message| matches!(
+                        message, DaemonMessage::Error(error) if error.request == Some(RequestId(5))
+                    )),
+                    "{batch:?}"
+                );
+                assert!(rig.server.conns[&owner].detail.approvals.is_empty());
+                assert!(rig.trust.current().file.approval(&hash).is_none());
             });
         }
 
