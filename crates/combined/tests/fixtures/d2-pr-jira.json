@@ -1,0 +1,58 @@
+{
+  "pr_list": {
+    "type": "combine/pull_request@1",
+    "records": [
+      {
+        "ref": { "backend": "github", "site": "github.com", "scope": "acme/other", "id": "21" },
+        "title": "PROJ-45 Preserve the redirect",
+        "url": "https://github.com/acme/other/pull/21",
+        "updated_at": "2026-12-01T00:00:00Z",
+        "assignees": [],
+        "state": "Open",
+        "author": "ada",
+        "head": "fix-redirect",
+        "base": "main",
+        "review": { "state": "None" },
+        "checks": { "state": "None", "total": 0, "failed": 0 }
+      },
+      {
+        "ref": { "backend": "github", "site": "github.com", "scope": "acme/other", "id": "22" },
+        "title": "Polish the help text",
+        "url": "https://github.com/acme/other/pull/22",
+        "updated_at": "2026-12-01T00:00:00Z",
+        "assignees": [],
+        "state": "Open",
+        "author": "ada",
+        "head": "help-text",
+        "base": "main",
+        "review": { "state": "None" },
+        "checks": { "state": "None", "total": 0, "failed": 0 }
+      }
+    ],
+    "page": { "next_cursor": null, "truncated": false }
+  },
+  "jira_detail": {
+    "type": "combine/issue_detail@1",
+    "records": [
+      {
+        "issue": {
+          "ref": { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-45" },
+          "title": "Fix the login redirect",
+          "state": "InProgress",
+          "native_state": "In Progress",
+          "url": "https://acme.atlassian.net/browse/PROJ-45",
+          "updated_at": "2026-12-01T00:00:00Z",
+          "assignees": [],
+          "labels": [],
+          "priority": "None"
+        },
+        "body_markdown": "Keep the return path after signing in",
+        "comments": []
+      }
+    ]
+  },
+  "jira_empty": {
+    "type": "combine/issue_detail@1",
+    "records": []
+  }
+}
