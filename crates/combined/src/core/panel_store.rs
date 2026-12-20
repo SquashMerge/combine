@@ -3140,7 +3140,8 @@ impl PanelStore {
     /// What the space's panel folder holds is known: the space is loaded, no outside change is
     /// debounced, no listing is due, retried or about to start, and no read is queued, in
     /// flight, half done, deferred behind a write or waiting to be retried after it failed (a
-    /// failed read leaves the last good panel shown but its file unknown). The panel lane's own
+    /// failed read leaves the last good panel shown but its file unknown), and no folder's
+    /// first read failed (an unreadable folder may hold any panel). The panel lane's own
     /// idleness is the caller's to check.
     pub fn input_settled(&self, space: &SpaceId) -> bool {
         let Some(state) = self.spaces.get(space) else {
@@ -3151,6 +3152,10 @@ impl PanelStore {
             && state.relist_debounce.is_none()
             && state.relist_at.is_none()
             && state.reread_at.is_empty()
+            && !state
+                .folders
+                .values()
+                .any(|folder| matches!(folder, FolderState::Unreadable))
             && state.reads_out.is_empty()
             && state.reading.is_empty()
             && state.deferred.is_empty()
