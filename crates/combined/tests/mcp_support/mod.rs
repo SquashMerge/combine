@@ -459,23 +459,108 @@ impl RawMcp {
     /// The bytes the kernel holds for this socket's two directions: `SO_SNDBUF` plus `SO_RCVBUF`.
     /// The daemon's end of the pair has the same host defaults.
     pub fn buffer_bytes(&self) -> usize {
-        use std::os::fd::AsRawFd;
-        let option = |name: libc::c_int| -> usize {
-            let mut value: libc::c_int = 0;
-            let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            // SAFETY: `value` and `length` are live locals of the sizes getsockopt is told.
-            let status = unsafe {
-                libc::getsockopt(
-                    self.stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    name,
-                    std::ptr::from_mut(&mut value).cast(),
-                    &mut length,
-                )
-            };
-            assert_eq!(status, 0, "getsockopt failed");
-            usize::try_from(value).unwrap()
-        };
-        option(libc::SO_SNDBUF) + option(libc::SO_RCVBUF)
+        socket_option(&self.stream, libc::SO_SNDBUF) + socket_option(&self.stream, libc::SO_RCVBUF)
     }
+}
+
+/// The receive buffer [`HeldBytes::cap`] asks for. Linux doubles it, to 64 KiB.
+const CAPPED_RECEIVE_BUFFER: libc::c_int = 32 * 1024;
+
+/// The most bytes of one daemon reply the kernel can hold for a client that has stopped
+/// reading: the daemon end's `SO_SNDBUF` plus the client end's `SO_RCVBUF`, once capped. A
+/// reply longer than [`HeldBytes::total`] keeps the daemon's writer blocked.
+///
+/// The sum bounds the bytes in flight on both kinds of host the tests run on. Linux charges
+/// every byte queued on an `AF_UNIX` stream to the sender's `SO_SNDBUF` (each skb's truesize,
+/// until the reader has consumed all of it) and never checks the receiver's `SO_RCVBUF`. The
+/// sender may add one more skb while just under its limit, at most 32 KiB of pages plus one
+/// head, and the capped 64 KiB receive buffer covers it. macOS also limits the sender by its
+/// `SO_SNDBUF`. A host's default `SO_RCVBUF` can be far larger than its default `SO_SNDBUF`
+/// and says nothing about what the daemon can write, so it is capped rather than counted at
+/// its default (#402: the Linux CI runner's defaults summed to 1261568 bytes).
+#[derive(Debug, Clone, Copy)]
+pub struct HeldBytes {
+    /// The daemon end's `SO_SNDBUF`.
+    pub send: usize,
+    /// The client end's `SO_RCVBUF`, after the cap.
+    pub receive: usize,
+}
+
+impl HeldBytes {
+    /// Caps `client`'s receive buffer and reads back what the kernel holds for its daemon.
+    ///
+    /// The test can't reach the daemon's accepted end, and the daemon sets no buffer sizes, so
+    /// that end has the host's default send buffer. `client`'s own `SO_SNDBUF`, left unchanged,
+    /// shows the default: Linux gives every new `AF_UNIX` socket `net.core.wmem_default`, and
+    /// macOS gives both ends the `net.local.stream` defaults.
+    pub fn cap(client: &UnixStream) -> HeldBytes {
+        set_socket_option(client, libc::SO_RCVBUF, CAPPED_RECEIVE_BUFFER);
+        let held = HeldBytes {
+            send: socket_option(client, libc::SO_SNDBUF),
+            receive: socket_option(client, libc::SO_RCVBUF),
+        };
+        assert!(
+            held.receive <= 2 * CAPPED_RECEIVE_BUFFER as usize,
+            "the receive buffer was not capped: {held}"
+        );
+        // Shown with the test's output when it fails, or with --nocapture.
+        eprintln!("the kernel holds at most {held}");
+        held
+    }
+
+    pub fn total(&self) -> usize {
+        self.send + self.receive
+    }
+}
+
+impl std::fmt::Display for HeldBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} socket buffer bytes: the daemon end's default SO_SNDBUF {} + the client end's capped SO_RCVBUF {}",
+            self.total(),
+            self.send,
+            self.receive
+        )
+    }
+}
+
+/// One `SOL_SOCKET` option of `stream`, as the kernel reports it.
+fn socket_option(stream: &UnixStream, name: libc::c_int) -> usize {
+    use std::os::fd::AsRawFd;
+    let mut value: libc::c_int = 0;
+    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` and `length` are live locals of the sizes getsockopt is told.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            name,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut length,
+        )
+    };
+    assert_eq!(status, 0, "getsockopt failed");
+    usize::try_from(value).unwrap()
+}
+
+/// Sets one `SOL_SOCKET` option of `stream`.
+fn set_socket_option(stream: &UnixStream, name: libc::c_int, value: libc::c_int) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `value` is a live local of the size setsockopt is told.
+    let status = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            name,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(
+        status,
+        0,
+        "setsockopt failed: {}",
+        std::io::Error::last_os_error()
+    );
 }

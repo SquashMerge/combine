@@ -35,8 +35,9 @@ APP = ("combine-app",)
 # A stand-in for cargo: it logs its arguments, insists on --frozen, and prints the fixture's
 # `cargo metadata` (cargo-metadata.json) or `cargo tree` output (cargo-tree/<build>-<target>.txt)
 # beside the manifest. A cargo-fail file makes it fail with that file's text, as cargo does when
-# crates aren't fetched.
+# crates aren't fetched. It refuses to run unless the generator turned colour off.
 FAKE_CARGO = """\
+import os
 import sys
 from pathlib import Path
 
@@ -48,6 +49,9 @@ with open(str(root / "cargo-calls.log"), "a") as log:
     log.write(" ".join(args) + "\\n")
 if "--frozen" not in args:
     sys.exit("fake cargo: not --frozen: %r" % args)
+# CI sets CARGO_TERM_COLOR=always, and real `cargo tree` then colours its output.
+if os.environ.get("CARGO_TERM_COLOR") != "never":
+    sys.exit("fake cargo: colour not turned off: %r" % os.environ.get("CARGO_TERM_COLOR"))
 fail = root / "cargo-fail"
 if fail.exists():
     sys.stderr.write(fail.read_text())
