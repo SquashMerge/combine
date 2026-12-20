@@ -8894,6 +8894,191 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn detail_writer_unclaimed_page_requeues_the_same_generation_after_reread() {
+            use crate::testing::ANSWER_WAIT;
+
+            let (mut rig, owner, mut writer, source) = detail_writer_source(Some(3)).await;
+            let view = publish_private_draw(
+                &mut rig,
+                owner,
+                &mut writer,
+                source,
+                private_diff("base", Some("next")),
+            );
+            let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+            let activation = active.row.request;
+            let offer = active.offers[&view.panel].clone();
+            rig.server.schedule = FlushSchedule::new(Duration::ZERO);
+            tokio::time::timeout(ANSWER_WAIT, rig.server.drain_layout_lane())
+                .await
+                .unwrap()
+                .unwrap();
+            rig.server.settle().await.unwrap();
+            while !writer.queue.is_empty() {
+                writer.batch();
+            }
+
+            writer_page(&mut rig, owner, 4, &view.panel, "next");
+            let [ask] = &rig.server.conns[&owner].detail.pages[..] else {
+                panic!("one continuation was admitted");
+            };
+            let DetailPageState::Running(generation) = ask.state else {
+                panic!("the continuation was admitted before the reread");
+            };
+            rig.server.settle().await.unwrap();
+            let engine = rig.engine.clone();
+            assert!(tokio::time::timeout(
+                ANSWER_WAIT,
+                tokio::task::spawn_blocking(move || engine.wait_for_runs(1)),
+            )
+            .await
+            .unwrap()
+            .unwrap());
+            assert_eq!(rig.engine.runs(), 1);
+            let (&ticket, fence) = rig.server.run_fences.iter().next().unwrap();
+            assert!(!fence.is_cancelled());
+            assert_eq!(
+                rig.engine.run(0).request.page.unwrap().cursor.as_deref(),
+                Some("next")
+            );
+
+            // HeldLoaderEngine receives the production fence but leaves the claim to the test.
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: LAYOUT_FILE.to_owned(),
+            });
+            assert!(rig.engine.cancelled(0));
+            assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+            rig.engine.finish(0, Err(LoaderEngineError::Cancelled));
+            let done = tokio::time::timeout(ANSWER_WAIT, rig.server.runs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let RunDone::Skipped { ticket: skipped } = done else {
+                panic!("the unclaimed order must report Skipped");
+            };
+            assert_eq!(skipped, ticket);
+            // The same branch as Wake::RunDone, before applying any layout lane outcome.
+            rig.server.run_fences.remove(&skipped);
+            rig.server
+                .scheduler
+                .apply_skipped(skipped, rig.server.clock.now());
+            rig.server.settle().await.unwrap();
+            while !writer.queue.is_empty() {
+                let batch = writer.batch();
+                assert!(
+                    batch.iter().all(|message| !matches!(
+                        message,
+                        DaemonMessage::PageRequested(_) | DaemonMessage::DetailModalState(_)
+                    )),
+                    "the skipped order must not settle the paused continuation: {batch:?}"
+                );
+            }
+            assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+            assert!(rig.server.run_fences.is_empty());
+            assert_eq!(rig.engine.runs(), 1);
+            assert!(!rig.server.has_pending(rig.server.clock.now()));
+            let assert_pending = |rig: &Rig| {
+                let state = &rig.server.conns[&owner].detail;
+                let active = state.active.as_ref().unwrap();
+                assert_eq!(active.row.request, activation);
+                assert_eq!(active.offers[&view.panel], offer);
+                assert!(matches!(&state.pages[..], [ask]
+                    if ask.request == RequestId(4) && ask.cursor == "next"
+                        && matches!(ask.state, DetailPageState::Running(current) if current == generation)));
+                assert_eq!(
+                    rig.server.scheduler.page_run(
+                        &rig.space,
+                        &view.panel,
+                        Audience::Client(owner),
+                        generation,
+                    ),
+                    PageRunState::Pending
+                );
+            };
+            assert_pending(&rig);
+
+            finish_writer_reread(&mut rig).await;
+            assert_pending(&rig);
+            while !writer.queue.is_empty() {
+                let batch = writer.batch();
+                assert!(batch.iter().all(|message| !matches!(
+                    message,
+                    DaemonMessage::PageRequested(_) | DaemonMessage::DetailModalState(_)
+                )));
+            }
+            let engine = rig.engine.clone();
+            assert!(tokio::time::timeout(
+                ANSWER_WAIT,
+                tokio::task::spawn_blocking(move || engine.wait_for_runs(2)),
+            )
+            .await
+            .unwrap()
+            .unwrap());
+            assert_eq!(rig.engine.runs(), 2);
+            let [(&retry, fence)] = rig.server.run_fences.iter().collect::<Vec<_>>()[..] else {
+                panic!("one replacement dispatch for the skipped ticket");
+            };
+            assert_ne!(retry, skipped);
+            assert!(fence.claim_start());
+            assert_eq!(
+                rig.engine.run(1).request.page.unwrap().cursor.as_deref(),
+                Some("next")
+            );
+            let payload = private_diff("second", None).to_string();
+            rig.engine
+                .finish(1, Ok(HeldLoaderEngine::returned(&payload, START_WALL_MS)));
+            let done = tokio::time::timeout(ANSWER_WAIT, rig.server.runs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let RunDone::Finished {
+                ticket,
+                generation: completed,
+                panel,
+                result,
+                ..
+            } = done
+            else {
+                panic!("the requeued page must finish");
+            };
+            assert_eq!(
+                (ticket, completed, panel),
+                (retry, generation, view.panel.clone())
+            );
+            rig.server.run_fences.remove(&ticket);
+            rig.server
+                .complete_run(ticket, *result, rig.server.clock.now());
+            rig.server.settle().await.unwrap();
+            let batch = writer.batch();
+            let replies: Vec<_> = batch
+                .iter()
+                .filter_map(|message| match message {
+                    DaemonMessage::PageRequested(reply) => Some(reply),
+                    _ => None,
+                })
+                .collect();
+            let [reply] = &replies[..] else {
+                panic!("one reply for the original continuation: {batch:?}");
+            };
+            assert_eq!(
+                (&reply.space, &reply.panel, reply.request),
+                (&rig.space.0, &view.panel, RequestId(4))
+            );
+            let PageRequestedOutcome::Published { result_id } = reply.outcome else {
+                panic!("the original continuation must publish: {batch:?}");
+            };
+            let state = &rig.server.conns[&owner].detail;
+            let active = state.active.as_ref().unwrap();
+            assert_eq!(active.row.request, activation);
+            assert_eq!(active.offers[&view.panel].first_page(), offer.first_page());
+            assert_eq!(active.offers[&view.panel].later_pages, [result_id]);
+            assert!(state.pages.is_empty());
+            assert_eq!(rig.engine.runs(), 2);
+            assert!(!rig.server.has_pending(rig.server.clock.now()));
+        }
+
+        #[tokio::test]
         async fn detail_writer_paired_kind_resumes_after_layout_reread_before_intake() {
             let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
             let view = published_private_view(&mut rig, owner, &mut writer, source);
