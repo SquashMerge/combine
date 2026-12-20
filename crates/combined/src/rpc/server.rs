@@ -4597,7 +4597,14 @@ impl Server {
             })
             .collect();
         for (conn, request) in waiting {
-            let pending = &self.conns[&conn].detail.approvals[&request];
+            // An answer queued for an earlier one can disconnect its owner.
+            let Some(pending) = self
+                .conns
+                .get(&conn)
+                .and_then(|state| state.detail.approvals.get(&request))
+            else {
+                continue;
+            };
             let overdue = now >= pending.hold_until;
             if !pending.fence.revoked() && !overdue && !self.detail_input_settled(&pending.space) {
                 continue;
@@ -4613,12 +4620,12 @@ impl Server {
                 self.start_detail_write(conn, request, approval);
                 continue;
             }
-            let state = self.conns.get_mut(&conn).expect("approval owner");
-            let pending = state
-                .detail
-                .approvals
-                .remove(&request)
-                .expect("held approval");
+            let Some(state) = self.conns.get_mut(&conn) else {
+                continue;
+            };
+            let Some(pending) = state.detail.approvals.remove(&request) else {
+                continue;
+            };
             state.approvals = state.approvals.saturating_sub(1);
             let reply = PanelApproved {
                 request,
@@ -4639,23 +4646,17 @@ impl Server {
         }
     }
 
-    /// Panel I/O went in flight: an unclaimed private write is taken back, since settled input
-    /// is what it was started on. An open turn holds the lock and takes back at its end.
-    fn hold_for_lane_work(&mut self) {
-        if self.panel_turn_open
-            || self.conns.values().all(|state| {
-                state
-                    .detail
-                    .approvals
-                    .values()
-                    .all(|pending| !pending.worker)
-            })
-        {
-            return;
+    /// Takes back every started private write no worker has claimed. The caller holds the
+    /// claim lock.
+    fn take_back_started_writes(&mut self) {
+        for state in self.conns.values_mut() {
+            for pending in state.detail.approvals.values_mut() {
+                if pending.worker && pending.fence.take_back() {
+                    pending.fence = Arc::default();
+                    pending.worker = false;
+                }
+            }
         }
-        let claim = Arc::clone(&self.detail_approval_claim);
-        let _checking = claim.lock().unwrap();
-        self.hold_unsettled_detail_writes();
     }
 
     /// Runs [`Server::settle_held_detail_approvals`] under the claim lock, when any is held.
@@ -6437,8 +6438,23 @@ impl Server {
                 }
                 PanelEffect::Log { text } => eprintln!("combined: {text}"),
                 effect => {
+                    // Panel I/O is about to go in flight, and settled input is what a started
+                    // write was started on: it is taken back under the claim lock before the
+                    // I/O launches (an open turn holds that lock already).
+                    let claim = Arc::clone(&self.detail_approval_claim);
+                    let started = self.conns.values().any(|state| {
+                        state
+                            .detail
+                            .approvals
+                            .values()
+                            .any(|pending| pending.worker)
+                    });
+                    let _checking =
+                        (started && !self.panel_turn_open).then(|| claim.lock().unwrap());
+                    if started {
+                        self.take_back_started_writes();
+                    }
                     self.panel_running = Some(self.panel_io.start(effect));
-                    self.hold_for_lane_work();
                     return;
                 }
             }
@@ -12552,6 +12568,77 @@ mod tests {
                     )), "{batch:?}");
                     assert!(rig.trust.current().file.approval(&hash).is_some());
                 }
+            });
+        }
+
+        /// Held approvals that end in one settle pass can each queue an answer for the same
+        /// owner; when the first overflows its panel replies and disconnects it, the rest are
+        /// skipped, not looked up on a connection that is gone (#372).
+        #[test]
+        fn detail_writer_held_approvals_ending_together_survive_their_owner_disconnecting() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                writer_row(&mut rig, owner, 4, result, 0);
+                rig.server.flush(rig.server.clock.now());
+                assert_eq!(writer_receipt(&writer.batch(), 4).0, DetailOutcome::Opened);
+                let view = &rig.server.conns[&owner]
+                    .detail
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .sent
+                    .views[0];
+                let (panel, hash) = (
+                    view.panel.clone(),
+                    view.plugin.manifest_hash.clone().unwrap(),
+                );
+                // A known source change holds both approvals.
+                touch_source(&mut rig).await;
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                rig.server.reconcile_detail_modals();
+                for request in [5, 6] {
+                    rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::ApprovePanel(ApprovePanel {
+                            request: RequestId(request),
+                            space: rig.space.0.clone(),
+                            panel: panel.clone(),
+                            manifest_hash: hash.clone(),
+                        }),
+                    ));
+                }
+                let state = rig.server.conns.get_mut(&owner).unwrap();
+                assert_eq!(state.detail.approvals.len(), 2);
+                assert!(state
+                    .detail
+                    .approvals
+                    .values()
+                    .all(|pending| !pending.worker));
+                // The owner's panel replies are at their limit, and both holds expire.
+                let limit = rig.server.options.watch_answer_limit;
+                while panel_replies(state) < limit {
+                    state.panel_out.push_back(PanelOut::Error(ErrorMessage {
+                        code: ErrorCode::InvalidRequest,
+                        message: "filler".to_owned(),
+                        request: None,
+                        attachment: None,
+                    }));
+                }
+                for pending in state.detail.approvals.values_mut() {
+                    pending.hold_until = Millis(0);
+                }
+                rig.server.drive_detail_approvals();
+                assert!(
+                    !rig.server.conns.contains_key(&owner),
+                    "the overflow disconnected the owner"
+                );
+                assert!(rig.trust.current().file.approval(&hash).is_none());
             });
         }
 
