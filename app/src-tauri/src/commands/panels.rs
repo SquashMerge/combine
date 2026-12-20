@@ -28,6 +28,7 @@ use combine_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
+use tauri::ipc::{InvokeBody, Request};
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 use super::spawn::IpcSkippedPanel;
@@ -1456,8 +1457,15 @@ pub fn get_panel(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum IpcDetailSelection {
+    Row(IpcDetailRow),
+    Related(#[serde(deserialize_with = "detail_object")] IpcRelatedDetail),
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct IpcDetailSelection {
+pub struct IpcDetailRow {
     token: String,
     source_panel: String,
     first_result_id: DecimalU64,
@@ -1467,22 +1475,99 @@ pub struct IpcDetailSelection {
     target_generation: Option<DecimalU64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IpcRelatedDetail {
+    token: String,
+    source_panel: String,
+    first_result_id: DecimalU64,
+    #[serde(default, deserialize_with = "present_decimal")]
+    target_generation: Option<DecimalU64>,
+    #[serde(deserialize_with = "detail_object")]
+    related: IpcRelatedLocator,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IpcRelatedLocator {
+    list: combine_protocol::RelatedDetailList,
+    index: u8,
+    #[serde(default, deserialize_with = "present_decimal")]
+    source_activation: Option<DecimalU64>,
+}
+
+fn detail_object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a detail locator object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
+}
+
 /// Queues a selection on exactly the native registration named by the webview. The semantic
 /// or operational outcome arrives on the existing ordered panels event stream.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn set_selection(
     service: State<'_, HostsService>,
+    invoke: Request<'_>,
     host_id: String,
     native_session: DecimalU64,
     space: String,
     mutation: String,
-    key: String,
+    key: Option<String>,
     value_json: Option<String>,
     reason: combine_protocol::SelectionReason,
     expected_json: Option<String>,
     detail: Option<IpcDetailSelection>,
 ) -> Result<DecimalU64, String> {
+    if let Some(IpcDetailSelection::Related(detail)) = detail {
+        let closed = matches!(invoke.body(), InvokeBody::Json(serde_json::Value::Object(args))
+            if args.keys().all(|field| matches!(field.as_str(),
+                "hostId" | "nativeSession" | "space" | "mutation" | "reason" | "detail")));
+        if reason != combine_protocol::SelectionReason::Gesture || !closed {
+            return Err("related detail selection takes only a source locator and gesture".into());
+        }
+        return service
+            .outbound()
+            .send_related_selection(
+                &HostId(host_id),
+                native_session.0,
+                mutation,
+                detail.token,
+                |request| {
+                    combine_protocol::SelectRelatedDetail::new(
+                        request,
+                        space,
+                        detail.source_panel,
+                        detail.first_result_id.0,
+                        detail.target_generation.map(|g| g.0),
+                        combine_protocol::RelatedDetailLocator {
+                            list: detail.related.list,
+                            index: detail.related.index,
+                            source_activation: detail
+                                .related
+                                .source_activation
+                                .map(|id| combine_protocol::RequestId(id.0)),
+                        },
+                    )
+                },
+            )
+            .map(Into::into);
+    }
+    let key = key.ok_or("selection needs a key")?;
     let value =
         combine_protocol::SelectionJson::new(value_json.unwrap_or_else(|| "null".to_string()))
             .map_err(|error| error.to_string())?;
@@ -1490,7 +1575,7 @@ pub fn set_selection(
         .map(combine_protocol::SelectionJson::new)
         .transpose()
         .map_err(|error| error.to_string())?;
-    if let Some(detail) = detail {
+    if let Some(IpcDetailSelection::Row(detail)) = detail {
         if reason != combine_protocol::SelectionReason::Gesture || expected.is_some() {
             return Err("detail selection needs an unconditional gesture".into());
         }

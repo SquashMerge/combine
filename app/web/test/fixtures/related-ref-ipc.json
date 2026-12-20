@@ -1,0 +1,63 @@
+{
+  "selection": {
+    "command": "set_selection",
+    "args": {
+      "hostId": "host-1",
+      "nativeSession": "1",
+      "space": "/work",
+      "mutation": "related",
+      "reason": "gesture",
+      "detail": {
+        "token": "0123456789abcdef0123456789abcdef",
+        "sourcePanel": "@detail/7/0",
+        "firstResultId": "9007199254740993",
+        "targetGeneration": "18446744073709551614",
+        "related": { "list": "record", "index": 31, "sourceActivation": "2" }
+      }
+    },
+    "ack": "9"
+  },
+  "applied": {
+    "kind": "selection_reply", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+    "mutation": "related", "key": "selected_pr", "outcome": "applied",
+    "valueJson": "{\"backend\":\"github\",\"id\":\"42\",\"scope\":\"acme/widget\",\"site\":\"github.com\"}"
+  },
+  "sourceError": {
+    "kind": "selection_reply", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+    "mutation": "related", "key": "", "outcome": "unavailable",
+    "code": "result_gone", "message": "the offered detail result is no longer current"
+  },
+  "opened": {
+    "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+    "token": "0123456789abcdef0123456789abcdef", "activation": "9",
+    "event": { "type": "admission", "mutation": "related", "request": "9", "detailOutcome": "opened" }
+  },
+  "unavailable": {
+    "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+    "token": "0123456789abcdef0123456789abcdef", "activation": "9",
+    "event": { "type": "admission", "mutation": "related", "request": "9", "detailOutcome": "unavailable" }
+  },
+  "snapshot": {
+    "kind": "detail_modal", "hostId": "host-1", "nativeSession": "1", "space": "/work",
+    "token": "0123456789abcdef0123456789abcdef", "activation": "9",
+    "event": {
+      "type": "state",
+      "views": [
+        {
+          "panel": "@detail/8/0", "title": "Pull request detail", "state": "fetching", "error": null,
+          "plugin": {
+            "reference": "github@2/pr-detail", "kind": null, "manifestHash": null, "refresh": null,
+            "announcement": null, "selectionEmpty": false
+          }
+        }
+      ]
+    }
+  },
+  "adopt": {
+    "command": "detail_modal_call",
+    "args": {
+      "hostId": "host-1", "nativeSession": "1", "space": "/work",
+      "token": "0123456789abcdef0123456789abcdef", "call": { "type": "adopt" }
+    }
+  }
+}

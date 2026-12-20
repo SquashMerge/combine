@@ -721,6 +721,86 @@ impl SelectDetailRow {
     }
 }
 
+/// A locator in the unmerged first result of a starter detail View, not a selection value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectRelatedDetail {
+    #[serde(rename = "type", skip_serializing)]
+    tag: DetailRowTag,
+    pub request: RequestId,
+    pub space: String,
+    pub source_panel: String,
+    pub first_result_id: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_generation: Option<u64>,
+    #[serde(deserialize_with = "related_locator")]
+    pub related: RelatedDetailLocator,
+}
+
+fn related_locator<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RelatedDetailLocator, D::Error> {
+    let raw = <&RawValue>::deserialize(deserializer)?;
+    if !raw.get().starts_with('{') {
+        return Err(serde::de::Error::custom(
+            "related locator must be an object",
+        ));
+    }
+    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelatedDetailLocator {
+    pub list: RelatedDetailList,
+    pub index: u8,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_activation: Option<RequestId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelatedDetailList {
+    Detail,
+    Record,
+}
+
+impl SelectRelatedDetail {
+    pub fn new(
+        request: RequestId,
+        space: String,
+        source_panel: String,
+        first_result_id: u64,
+        target_generation: Option<u64>,
+        related: RelatedDetailLocator,
+    ) -> Self {
+        Self {
+            tag: DetailRowTag::SelectDetailRow,
+            request,
+            space,
+            source_panel,
+            first_result_id,
+            target_generation,
+            related,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.related.index >= 32 {
+            return Err("related index must be less than 32");
+        }
+        Ok(())
+    }
+}
+
 /// Withdraws a modal on the connection that owns it. There is no reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RetireDetailModal {
@@ -935,6 +1015,8 @@ pub enum ClientMessage {
     SaveSetting(SaveSetting),
     SetSelection(SetSelection),
     SelectDetailRow(SelectDetailRow),
+    #[serde(rename = "select_detail_row")]
+    SelectRelatedDetail(SelectRelatedDetail),
     RetireDetailModal(RetireDetailModal),
     RequestPage(RequestPage),
     RequestPanelRefresh(RequestPanelRefresh),
@@ -987,7 +1069,7 @@ impl ClientMessage {
             Self::CreateAndPlace(_) => "create_and_place",
             Self::SaveSetting(_) => "save_setting",
             Self::SetSelection(_) => "set_selection",
-            Self::SelectDetailRow(_) => "select_detail_row",
+            Self::SelectDetailRow(_) | Self::SelectRelatedDetail(_) => "select_detail_row",
             Self::RetireDetailModal(_) => "retire_detail_modal",
             Self::RequestPage(_) => "request_page",
             Self::RequestPanelRefresh(_) => "request_panel_refresh",

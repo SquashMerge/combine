@@ -44,7 +44,10 @@ pub use client::{
     SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
     MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
 };
-pub use client::{RetireDetailModal, SelectDetailRow};
+pub use client::{
+    RelatedDetailList, RelatedDetailLocator, RetireDetailModal, SelectDetailRow,
+    SelectRelatedDetail,
+};
 pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, EventCursor,

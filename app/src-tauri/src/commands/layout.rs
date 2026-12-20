@@ -282,6 +282,9 @@ fn forward_panels(
             outcome,
             admission,
         } => {
+            if !pending.receipt_is_current(host, native_session) {
+                return;
+            }
             let ordinary = SessionPanels::SelectionReply { pending, outcome };
             let sent = emit(panels::session_event(host, native_session, ordinary));
             if let Some(admission) = admission {
@@ -304,7 +307,9 @@ fn forward_panels(
             // A terminal snapshot already took the owner. It belongs to the captured
             // activation, never to a modal installed while this delivery was in flight.
             let retired = matches!(&delivery.event, DetailEvent::State(views) if views.is_empty());
-            if (retired || delivery.is_current()) && !emit(panels::detail_event(&delivery)) {
+            if ((retired && delivery.is_registered()) || delivery.is_current())
+                && !emit(panels::detail_event(&delivery))
+            {
                 delivery.retire();
             }
         }
@@ -488,6 +493,160 @@ mod tests {
         assert_eq!(emitted[0].1["mutation"], "gesture-1");
         assert_eq!(emitted[0].1["key"], "selected_issue");
         assert_eq!(emitted[1].1["event"]["detailOutcome"], "opened");
+    }
+
+    #[test]
+    fn related_ref_forwarding_follows_the_accepted_watch_not_the_pending_request() {
+        use crate::hosts::outbound::DetailCall;
+        use crate::hosts::panels::SelectionOutcome;
+        use combine_protocol::{
+            DetailModalState, DetailModalView, DetailOutcome, PanelState, PluginPanel,
+            RelatedDetailList, RelatedDetailLocator, SelectRelatedDetail, SelectionJson,
+            SelectionSetOutcome,
+        };
+
+        for case in [
+            "refused watch",
+            "renewed watch",
+            "new registration",
+            "superseded popup",
+        ] {
+            let outbound = Arc::new(Outbound::default());
+            let (tx, rx) = mpsc::channel();
+            let host = HostId("host-1".into());
+            let registration = outbound.register(&host, tx);
+            let native_session = registration.generation();
+            let start = watch(&outbound, host.0.clone(), "/work".into()).unwrap();
+            rx.try_recv().unwrap();
+            registration.watch_answer(start.into(), "/work");
+            let request = outbound
+                .send_related_selection(
+                    &host,
+                    native_session,
+                    "link".into(),
+                    DETAIL_TOKEN.into(),
+                    |request| {
+                        SelectRelatedDetail::new(
+                            request,
+                            "/work".into(),
+                            "detail".into(),
+                            1,
+                            Some(2),
+                            RelatedDetailLocator {
+                                list: RelatedDetailList::Record,
+                                index: 0,
+                                source_activation: None,
+                            },
+                        )
+                    },
+                )
+                .unwrap();
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                Outgoing::Message(ClientMessage::SelectRelatedDetail(_))
+            ));
+            let pending_space = if case == "refused watch" {
+                "/missing"
+            } else {
+                "/work"
+            };
+            let next_watch = watch(&outbound, host.0.clone(), pending_space.into()).unwrap();
+            rx.try_recv().unwrap();
+            let local = |call| {
+                outbound.detail_call(
+                    &host,
+                    native_session,
+                    "/work".into(),
+                    DETAIL_TOKEN.into(),
+                    call,
+                )
+            };
+            if case == "superseded popup" {
+                local(DetailCall::Retire {}).unwrap();
+                assert!(
+                    matches!(rx.try_recv().unwrap(), Outgoing::Message(ClientMessage::RetireDetailModal(retire)) if retire.activation == request)
+                );
+            }
+            let (pending, admission) = registration
+                .take_selection_reply(
+                    request,
+                    Some(("/work", "selected_pr", true)),
+                    Some(DetailOutcome::Opened),
+                )
+                .expect("an unanswered watch cannot consume an accepted receipt");
+            let receipt = SessionPanels::DetailSelection {
+                pending,
+                admission,
+                outcome: SelectionOutcome::Semantic(SelectionSetOutcome::Applied {
+                    value: SelectionJson::new(r#"{"id":"9"}"#.into()).unwrap(),
+                }),
+            };
+            let replacement = match case {
+                "renewed watch" => {
+                    registration.watch_answer(next_watch.into(), pending_space);
+                    None
+                }
+                "new registration" => Some(outbound.register(&host, mpsc::channel().0)),
+                _ => None,
+            };
+            let snapshot = DetailModalState {
+                space: "/work".into(),
+                activation: request,
+                views: vec![DetailModalView {
+                    panel: "@detail/1/0".into(),
+                    title: "Pull request".into(),
+                    state: PanelState::Untrusted,
+                    error: None,
+                    plugin: PluginPanel {
+                        reference: "github@2/pr-detail".into(),
+                        kind: None,
+                        manifest_hash: None,
+                        refresh: None,
+                        announcement: None,
+                        selection_empty: false,
+                    },
+                }],
+            };
+            let mut delivered = Vec::new();
+            let mut emit = |event| {
+                delivered.push(serde_json::to_value(event).unwrap());
+                true
+            };
+            forward_panels(&host, native_session, receipt, &mut emit);
+            if let Some(delivery) = registration.detail_state(snapshot) {
+                forward_panels(
+                    &host,
+                    native_session,
+                    SessionPanels::Detail(delivery),
+                    &mut emit,
+                );
+            }
+            match case {
+                "refused watch" => {
+                    assert!(registration.watch_refused(next_watch.into()));
+                    assert_eq!(local(DetailCall::Adopt {}).unwrap(), None);
+                    assert_eq!(delivered.len(), 3);
+                    assert_eq!(delivered[0]["kind"], "selection_reply");
+                    assert_eq!(delivered[0]["key"], "selected_pr");
+                    assert_eq!(delivered[1]["event"]["detailOutcome"], "opened");
+                    assert_eq!(delivered[2]["event"]["views"][0]["panel"], "@detail/1/0");
+                }
+                "superseded popup" => {
+                    assert_eq!(delivered.len(), 1);
+                    assert_eq!(delivered[0]["kind"], "selection_reply");
+                    assert_eq!(delivered[0]["key"], "selected_pr");
+                    assert!(local(DetailCall::Adopt {}).is_err());
+                }
+                _ => {
+                    assert!(
+                        delivered.is_empty(),
+                        "{case} fenced the old receipt and snapshot"
+                    );
+                    assert!(local(DetailCall::Adopt {}).is_err());
+                }
+            }
+            drop(replacement);
+        }
     }
 
     #[test]

@@ -37,7 +37,7 @@ import { DEFAULT_LOOK } from '../model/look';
 import type { JsonObject } from '../model/records';
 import { TABLE_VIEW_KEY } from '../model/tableView';
 import { FocusRequest } from '../panels/focusRequest';
-import type { ViewSelectionChange } from '../panels/DataPanel';
+import type { RelatedRefChange, ViewSelectionChange } from '../panels/DataPanel';
 import { fenceTerminalRefocus } from '../panels/terminalController';
 import { TerminalLookContext } from '../panels/terminalLookContext';
 import { keepViewTables } from '../panels/viewTableMemory';
@@ -97,7 +97,7 @@ import { type HostRail, SpaceRail } from './SpaceRail';
 import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
-import { type ArmedDetail, useSpaceSelection } from './useSpaceSelection';
+import { type ArmedDetail, type ArmedRelatedDetail, useSpaceSelection } from './useSpaceSelection';
 import { useGlobalShortcut } from './useGlobalShortcut';
 import { type LookController, staticLookController } from './lookController';
 import { useAgentStatus } from './useAgentStatus';
@@ -176,16 +176,19 @@ interface FocusIntent {
   connection: DecimalU64 | null;
 }
 
-interface DetailOrigin {
+type DetailOrigin = {
   space: SpaceKey;
   watch(): boolean;
   panel: string;
+} & ({
+  kind: 'row';
   kindHash: string;
   collection: string;
   value: SelectionValue;
-}
+} | { kind: 'related'; element: HTMLElement });
 
 interface DetailShowing {
+  route: number;
   owner: DetailActivation;
   scope: DetailScope;
   origin: DetailOrigin;
@@ -352,10 +355,13 @@ export function App({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const shell = useRef<HTMLDivElement>(null);
   const [detail, setDetail] = useState<DetailShowing | null>(null);
+  const [relatedNotice, setRelatedNotice] = useState<{ message: string; current(): boolean } | null>(null);
   const pendingDetail = useRef<ArmedDetail | null>(null);
   const activeDetail = useRef<DetailActivation | null>(null);
+  const relatedSources = useRef(new WeakSet<DetailActivation>());
   const overlaysBlockDetail = useRef(false);
   const detailSerial = useRef(0);
+  const nextDetailRoute = useRef(0);
   const enterFence = useRef(false);
   const canvasAtPointer = useRef(false);
   const canvasAtGesture = useRef(false);
@@ -448,6 +454,7 @@ export function App({
   const competeWithDetail = useCallback(() => {
     detailSerial.current++;
     pendingDetail.current?.cancel();
+    setRelatedNotice(null);
   }, []);
 
   snapshotRef.current = snapshot;
@@ -1040,13 +1047,14 @@ export function App({
   const selectTab = useCallback(
     (tile: string, panel: string) => {
       if (selected === null) return;
+      competeWithDetail();
       changeSpaceState(selected, (state) =>
         dictGet(state.activeTabs, tile) === panel
           ? state
           : { ...state, activeTabs: dictWith(state.activeTabs, tile, panel) },
       );
     },
-    [changeSpaceState, selected],
+    [changeSpaceState, competeWithDetail, selected],
   );
 
   const hostConnected =
@@ -1887,10 +1895,18 @@ export function App({
   }, []);
   useGlobalShortcut(',', settingsShortcut);
 
-  function armDetail(scope: DetailScope, request: Extract<ViewSelectionChange, { reason: 'gesture' }>): ArmedDetail | undefined {
-    const { detail: gesture, value } = request;
-    if (gesture === undefined || value === null || panelPort?.beginDetail === undefined
-      || activeDetail.current !== null || overlaysBlockDetail.current || canvasAtGesture.current
+  function armDetail(
+    scope: DetailScope, request: Extract<ViewSelectionChange, { reason: 'gesture' }> | RelatedRefChange,
+  ): ArmedRelatedDetail | undefined {
+    const gesture = request.detail;
+    const related = request.reason === 'related';
+    const sourceOwner = activeDetail.current;
+    const sourceActivation = related ? request.detail.source.related.sourceActivation : undefined;
+    const sourceIsActive = () => sourceActivation === undefined ? activeDetail.current === null
+      : sourceOwner !== null && activeDetail.current === sourceOwner && sourceOwner.activation === sourceActivation
+        && sourceOwner.isLive();
+    if (gesture === undefined || (request.reason === 'gesture' && request.value === null)
+      || panelPort?.beginDetail === undefined || !sourceIsActive() || overlaysBlockDetail.current || canvasAtGesture.current
       || focusIntentRef.current?.request.pending === true || document.querySelector('.palette-backdrop') !== null
       || !document.hasFocus() || document.activeElement !== gesture.element || !gesture.current()) return;
     const space = { hostId: scope.hostId, path: scope.space };
@@ -1903,24 +1919,54 @@ export function App({
       return selectedRef.current !== null && sameSpace(selectedRef.current, space) && watching()
         && latest !== undefined && isConnected(latest) && latest.connectionNumber === connection;
     };
-    const collection = viewRowSite(gesture.element);
-    if (collection === undefined) return;
-    const origin = {
-      watch, space, panel: request.panelId, kindHash: request.kindHash, value, collection,
-    };
+    let origin: DetailOrigin;
+    if (request.reason === 'related') {
+      origin = sourceOwner !== null && detail?.owner === sourceOwner ? detail.origin
+        : { kind: 'related', watch, space, panel: request.panelId, element: gesture.element };
+    } else {
+      const collection = viewRowSite(gesture.element);
+      if (collection === undefined || request.value === null) return;
+      origin = { kind: 'row', watch, space, panel: request.panelId, kindHash: request.kindHash, value: request.value, collection };
+    }
     const serial = detailSerial.current;
+    const route = ++nextDetailRoute.current;
+    const intentIsCurrent = () => detailSerial.current === serial && watch() && document.hasFocus()
+      && !overlaysBlockDetail.current && focusIntentRef.current?.request.pending !== true
+      && document.querySelector('.palette-backdrop') === null;
+    const controlIsCurrent = () => sourceIsActive() && gesture.current() && document.activeElement === gesture.element;
     if (gesture.via === 'enter') enterFence.current = true;
+    let sent = false;
     let latest: readonly DetailView[] | undefined;
     const owner = panelPort.beginDetail(scope, gesture.source, (views) => {
       latest = views;
+      if (views.length === 0 && activeDetail.current === owner && relatedSources.current.has(owner)) {
+        // The daemon retired the old handle, not the related intent waiting on its own receipt.
+        activeDetail.current = null;
+        setDetail((shown) => shown?.owner === owner ? null : shown);
+        return;
+      }
       setDetail((shown) => shown?.owner === owner ? { ...shown, views } : shown);
-    });
-    const armed: ArmedDetail = {
+    }, related ? (outcome) => {
+      if (!armed.current()) return;
+      const message = outcome === 'unavailable' ? 'No detail is available for this related record.'
+        : outcome === 'busy' ? 'The host is too busy to open this related record.'
+          : outcome === 'not_ready' ? 'The related detail is not ready to open.' : null;
+      if (message !== null) setRelatedNotice({ message, current: intentIsCurrent });
+      else if (outcome === 'stale_source') armed.refuse('This link is no longer available.');
+    } : undefined);
+    const armed: ArmedRelatedDetail = {
       owner,
-      current: () => pendingDetail.current === armed && detailSerial.current === serial && watch()
-        && gesture.current() && document.activeElement === gesture.element && document.hasFocus()
-        && activeDetail.current === null && !overlaysBlockDetail.current
-        && focusIntentRef.current?.request.pending !== true && document.querySelector('.palette-backdrop') === null,
+      watch: watching,
+      current: () => pendingDetail.current === armed && intentIsCurrent() && (sent || controlIsCurrent()),
+      admit() {
+        if (!armed.current() || !controlIsCurrent()) return false;
+        sent = true;
+        if (sourceOwner !== null) relatedSources.current.add(sourceOwner);
+        return true;
+      },
+      refuse(message) {
+        if (request.reason === 'related' && intentIsCurrent()) request.refuse(message);
+      },
       cancel() {
         if (pendingDetail.current !== armed) return;
         pendingDetail.current = null;
@@ -1931,7 +1977,7 @@ export function App({
     pendingDetail.current = armed;
     void owner.adopt(armed.current).then((views) => {
       if (!armed.current() || latest?.length === 0) return armed.cancel();
-      setDetail({ owner, scope, origin, views: latest ?? views, claimed: false });
+      setDetail({ route, owner, scope, origin, views: latest ?? views, claimed: false });
     }, () => armed.cancel());
     return armed;
   }
@@ -1954,6 +2000,7 @@ export function App({
 
   function closeDetail(shown: DetailShowing): void {
     if (activeDetail.current !== shown.owner) return;
+    competeWithDetail();
     activeDetail.current = null;
     shown.owner.retire();
     if (selectedRef.current !== null && sameSpace(selectedRef.current, shown.origin.space)) {
@@ -1964,6 +2011,7 @@ export function App({
 
   useLayoutEffect(() => {
     if (pendingDetail.current?.current() === false) pendingDetail.current.cancel();
+    if (relatedNotice !== null && !relatedNotice.current()) setRelatedNotice(null);
     if (detail === null || !detail.claimed) return;
     if (error !== null || snapshot === null || selectedRef.current === null || !sameSpace(selectedRef.current, detail.origin.space)) {
       activeDetail.current = null;
@@ -1988,6 +2036,19 @@ export function App({
       return;
     }
     const current = () => currentSpace() && origin.watch();
+    if (origin.kind === 'related') {
+      const panel = [...canvas.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]')].find((node) =>
+        node.dataset.panelId === origin.panel && viewElementIsLive(node));
+      // The link can stay visible but be disabled in place (no tabindex), so try each target and
+      // keep the first that actually takes focus: the link, then its panel, then the canvas.
+      const link = canvas.contains(origin.element) && viewElementIsLive(origin.element) ? origin.element : undefined;
+      for (const target of [link, panel, canvas]) {
+        if (target === undefined) continue;
+        target.focus({ preventScroll: true });
+        if (document.activeElement === target) return;
+      }
+      return;
+    }
     const findOrigin = () => {
       // Panel IDs are unique in this space's layout, even when a panel moves between tiles.
       const panel = [...canvas.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]')].find((node) =>
@@ -2007,6 +2068,12 @@ export function App({
   }, [detail]);
 
   const retry = useCallback((name: string) => void port.retryHost(name), [port]);
+  const shownDetail = detail !== null && (detail.claimed
+    || (pendingDetail.current?.owner === detail.owner && pendingDetail.current.current())) ? detail : null;
+  const relatedMessage = relatedNotice?.current() === true ? relatedNotice.message : null;
+  const relatedDetail = selected !== null && panelPort?.beginDetail !== undefined ? {
+    request: (request: RelatedRefChange) => selections.related(selected, request, armDetail),
+  } : undefined;
 
   if (error !== null) return <p role="alert">Cannot reach the Combine backend: {error}</p>;
   if (snapshot === null) return null;
@@ -2065,6 +2132,7 @@ export function App({
         <TileTree
           layout={shownLayout}
           notice={selections.notice ?? layout.notice}
+          relatedNotice={detail?.claimed === true ? null : relatedMessage}
           error={layout.error}
           focusedTile={restoredTiles.focusedTile}
           activeTabs={restoredTiles.activeTabs}
@@ -2093,6 +2161,7 @@ export function App({
           storedTable={storedTable}
           onTableView={saveTableView}
           {...(selected === null ? {} : { viewSelection: selections.view(selected, layout.panels?.session ?? 0, armDetail) })}
+          {...(relatedDetail === undefined ? {} : { relatedDetail })}
           {...(panelPort === undefined ? {} : { panelPort })}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
           {...(createAdapter === undefined ? {} : { createAdapter })}
@@ -2269,10 +2338,13 @@ export function App({
         </div>
       )}
     </div>
-    {detail !== null && (
-      <DetailModal scope={detail.scope} views={detail.views} port={detail.owner.port}
-        claim={() => claimDetail(detail)} onClose={() => closeDetail(detail)}
-        ownerIsLive={() => detail.owner.isLive() && detail.origin.watch()}
+    {shownDetail !== null && (
+      <DetailModal key={shownDetail.route} scope={shownDetail.scope} views={shownDetail.views} port={shownDetail.owner.port}
+        claim={() => claimDetail(shownDetail)} onClose={() => closeDetail(shownDetail)}
+        ownerIsLive={() => shownDetail.owner.isLive() && shownDetail.origin.watch()}
+        relatedNotice={shownDetail.claimed ? relatedMessage : null}
+        {...(relatedDetail !== undefined && shownDetail.owner.activation !== undefined
+          ? { relatedDetail: { ...relatedDetail, sourceActivation: shownDetail.owner.activation } } : {})}
         {...(openUrlPort === undefined ? {} : { openUrlPort })}
       />
     )}

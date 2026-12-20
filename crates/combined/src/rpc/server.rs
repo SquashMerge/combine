@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use combine_protocol::{
     detail_handle_parts, DetailModalState, DetailOutcome, DetailRowSelected,
-    DetailRowSelectedOutcome, RetireDetailModal, SelectDetailRow, SetSelection,
-    DETAIL_HANDLE_PREFIX,
+    DetailRowSelectedOutcome, RetireDetailModal, SelectDetailRow, SelectRelatedDetail,
+    SetSelection, DETAIL_HANDLE_PREFIX,
 };
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EmitEvent,
@@ -69,6 +69,7 @@ use crate::core::{
     ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING,
     PAGES_MAX, PANELS_DIR,
 };
+use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
     parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, LayoutRevision,
@@ -496,8 +497,9 @@ impl<'a> DetailReader<'a> {
     ) -> Option<&'a ActiveDetail> {
         self.active.filter(|active| {
             epoch == self.epoch
-                && active.row.request == activation
-                && active.row.space == space.0
+                && active.epoch == epoch
+                && active.selection.request == activation
+                && active.selection.space == space.0
                 && self.terminals.space_listed(space)
                 && self.layouts.watched(self.conn) == Some(space)
         })
@@ -598,17 +600,42 @@ struct DetailSource {
 
 struct DetailProposal {
     epoch: u64,
-    row: SelectDetailRow,
-    source: DetailSource,
+    selection: SetSelection,
+    anchor: DetailAnchor,
     slots: usize,
 }
 
 struct ActiveDetail {
-    row: SelectDetailRow,
-    source: DetailSource,
+    epoch: u64,
+    selection: SetSelection,
+    anchor: DetailAnchor,
     handles: Vec<String>,
     sent: DetailModalState,
     offers: BTreeMap<String, ResultOffer>,
+}
+
+enum DetailAnchor {
+    Row {
+        row: SelectDetailRow,
+        source: DetailSource,
+    },
+    Related(RelatedDetailRoute),
+}
+
+impl DetailAnchor {
+    fn route(&self) -> DetailRoute<'_> {
+        match self {
+            Self::Row { row, .. } => DetailRoute::Row(row),
+            Self::Related(related) => DetailRoute::Related(related),
+        }
+    }
+
+    fn destination(&self) -> Option<&RelatedDetailRef> {
+        match self {
+            Self::Row { .. } => None,
+            Self::Related(related) => Some(&related.destination),
+        }
+    }
 }
 
 struct DetailWorld<'a> {
@@ -619,9 +646,17 @@ struct DetailWorld<'a> {
 }
 
 impl DetailWorld<'_> {
-    fn no_pin(&self, space: &SpaceId, key: &str) -> Result<(), DetailOutcome> {
+    fn no_pin(
+        &self,
+        space: &SpaceId,
+        key: &str,
+        destination: Option<&RelatedDetailRef>,
+    ) -> Result<(), DetailOutcome> {
         if !self.scheduler.selection_ready(space) {
             return Err(DetailOutcome::NotReady);
+        }
+        if destination.is_some_and(|destination| !destination.agreed(space, self.selections)) {
+            return Err(DetailOutcome::Superseded);
         }
         let layout = self
             .layouts
@@ -629,8 +664,11 @@ impl DetailWorld<'_> {
             .ok_or(DetailOutcome::NotReady)?;
         match self
             .selections
-            .detail_pin(space, key, &layout.root, self.panels)
-        {
+            .detail_pin(space, key, &layout.root, self.panels, |panel| {
+                destination.map_or(Some(true), |destination| {
+                    self.scheduler.related_detail_pin(space, panel, destination)
+                })
+            }) {
             Some(false) => Ok(()),
             Some(true) => Err(DetailOutcome::Pinned),
             None => Err(DetailOutcome::NotReady),
@@ -677,6 +715,13 @@ impl DetailWorld<'_> {
                 )
             })
     }
+
+    fn source_current(&self, space: &SpaceId, anchor: &DetailAnchor) -> bool {
+        match anchor {
+            DetailAnchor::Row { row, source } => self.source(space, row).as_ref() == Some(source),
+            DetailAnchor::Related(_) => true,
+        }
+    }
 }
 
 fn set_detail_outcome(message: &mut DaemonMessage, activation: RequestId, outcome: DetailOutcome) {
@@ -696,7 +741,11 @@ fn set_detail_outcome(message: &mut DaemonMessage, activation: RequestId, outcom
 fn displace_detail(state: &mut ConnState) {
     if let Some(proposal) = state.detail.proposal.take() {
         for message in &mut state.selection_out {
-            set_detail_outcome(message, proposal.row.request, DetailOutcome::Superseded);
+            set_detail_outcome(
+                message,
+                proposal.selection.request,
+                DetailOutcome::Superseded,
+            );
         }
     }
 }
@@ -745,8 +794,8 @@ fn detail_scope<'a>(
     }
     active
         .filter(|active| {
-            active.row.space == space.0
-                && activation.is_none_or(|id| id == active.row.request)
+            active.selection.space == space.0
+                && activation.is_none_or(|id| id == active.selection.request)
                 && active.handles.iter().any(|id| id == panel)
         })
         .ok_or((
@@ -2267,47 +2316,161 @@ impl Server {
         }))
     }
 
-    fn select_detail_row(&mut self, conn: ConnectionId, row: SelectDetailRow) {
-        use combine_protocol::{SelectionReason, SelectionSetOutcome};
-        let space = SpaceId(row.space.clone());
+    fn begin_detail_selection(
+        &mut self,
+        conn: ConnectionId,
+        request: RequestId,
+        space: &SpaceId,
+    ) -> bool {
         if self.client_replies_held(conn) >= self.options.watch_answer_limit {
-            return;
+            return false;
         }
         let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) else {
-            return;
+            return false;
         };
         if state
             .detail
             .high_water
-            .is_some_and(|high| row.request.0 <= high.0)
+            .is_some_and(|high| request.0 <= high.0)
         {
             self.queue_selection(
                 conn,
                 detail_error(
-                    row.request,
+                    request,
                     ErrorCode::InvalidRequest,
                     "detail request IDs must increase",
                 ),
             );
-            return;
+            return false;
         }
-        state.detail.high_water = Some(row.request);
-        if let Some((code, message)) = self.selection_refusal(conn, &space) {
-            self.queue_selection(conn, detail_error(row.request, code, message));
+        state.detail.high_water = Some(request);
+        if let Some((code, message)) = self.selection_refusal(conn, space) {
+            self.queue_selection(conn, detail_error(request, code, message));
+            return false;
+        }
+        true
+    }
+
+    fn select_detail_row(&mut self, conn: ConnectionId, row: SelectDetailRow) {
+        let space = SpaceId(row.space.clone());
+        if !self.begin_detail_selection(conn, row.request, &space) {
             return;
         }
         if let Some(state) = self.conns.get_mut(&conn) {
             displace_detail(state);
         }
-        let proof = self.detail_proposal(conn, &space, &row);
         let set = SetSelection {
             request: row.request,
             space: row.space.clone(),
             key: row.key.clone(),
             value: row.value.clone(),
-            reason: SelectionReason::Gesture,
+            reason: combine_protocol::SelectionReason::Gesture,
             expected: None,
         };
+        let proof = self.detail_proposal(conn, &space, row, &set);
+        self.apply_detail_selection(conn, set, proof);
+    }
+
+    fn select_related_detail(&mut self, conn: ConnectionId, request: SelectRelatedDetail) {
+        let space = SpaceId(request.space.clone());
+        if !self.begin_detail_selection(conn, request.request, &space) {
+            return;
+        }
+        let Some(destination) = self.prove_related_detail(conn, &space, &request) else {
+            return self.queue_selection(
+                conn,
+                detail_error(
+                    request.request,
+                    ErrorCode::InvalidRequest,
+                    "the related link is not a supported Ref in the current detail draw",
+                ),
+            );
+        };
+        // A refused source must not displace even an opening still waiting for the writer.
+        displace_detail(self.conns.get_mut(&conn).expect("checked connection"));
+        let set = SetSelection {
+            request: request.request,
+            space: request.space,
+            key: destination.key().to_owned(),
+            value: destination.value.clone(),
+            reason: combine_protocol::SelectionReason::Gesture,
+            expected: None,
+        };
+        let proof = (|| {
+            self.detail_world()
+                .no_pin(&space, &set.key, Some(&destination))?;
+            let route = self
+                .scheduler
+                .related_detail_route(&space, destination)
+                .ok_or(DetailOutcome::Unavailable)?;
+            let slots = route.slots();
+            self.detail_capacity(conn, &set, DetailAnchor::Related(route), slots)
+        })();
+        self.apply_detail_selection(conn, set, proof);
+    }
+
+    fn prove_related_detail(
+        &self,
+        conn: ConnectionId,
+        space: &SpaceId,
+        request: &SelectRelatedDetail,
+    ) -> Option<RelatedDetailRef> {
+        let state = self.conns.get(&conn)?;
+        if state.watch_unanswered.is_some()
+            || state.mcp.is_some()
+            || self.scheduler_dirty.contains(space)
+            || self.scheduler.selection_dirty(space)
+        {
+            return None;
+        }
+        self.layouts.authoritative(space)?;
+        let panel = &request.source_panel;
+        let offer = if let Some(activation) = request.related.source_activation {
+            let active = detail_scope(
+                &self.terminals,
+                &self.layouts,
+                conn,
+                space,
+                panel,
+                state.detail.active.as_ref(),
+                Some(activation),
+            )
+            .ok()?;
+            if active.epoch != state.detail.epoch {
+                return None;
+            }
+            active.offers.get(panel)?
+        } else {
+            if !self
+                .layouts
+                .is_placed(space, &PanelId::new(panel.as_str()).ok()?)
+            {
+                return None;
+            }
+            let (_, revision) = self.panels.placed_detail_member(space, panel)?;
+            state
+                .result_offers
+                .get(panel)
+                .filter(|offer| offer.revision == revision)?
+        };
+        self.scheduler.prove_related_detail(
+            space,
+            conn,
+            request,
+            offer.first_page(),
+            &self.selections,
+        )
+    }
+
+    fn apply_detail_selection(
+        &mut self,
+        conn: ConnectionId,
+        set: SetSelection,
+        proof: Result<DetailProposal, DetailOutcome>,
+    ) {
+        use combine_protocol::SelectionSetOutcome;
+        let request = set.request;
+        let requested_value = set.value.clone();
         let reply = match self.apply_selection(conn, set) {
             Some(DaemonMessage::SelectionSet(reply)) => reply,
             Some(other) => return self.queue_selection(conn, other),
@@ -2315,7 +2478,7 @@ impl Server {
                 return self.queue_selection(
                     conn,
                     detail_error(
-                        row.request,
+                        request,
                         ErrorCode::InvalidRequest,
                         "selection is not available",
                     ),
@@ -2329,7 +2492,14 @@ impl Server {
             }
             SelectionSetOutcome::Applied { value } | SelectionSetOutcome::Ignored { value } => {
                 let detail_outcome = match proof {
-                    Ok(proposal) if same_selection(&row.value, &value) => {
+                    Ok(mut proposal) if same_selection(&requested_value, &value) => {
+                        if let DetailAnchor::Related(related) = &mut proposal.anchor {
+                            related.accept_selection(
+                                &SpaceId(reply.space.clone()),
+                                conn,
+                                &self.selections,
+                            );
+                        }
                         if let Some(state) = self.conns.get_mut(&conn) {
                             state.detail.proposal = Some(proposal);
                         }
@@ -2366,30 +2536,48 @@ impl Server {
         &self,
         conn: ConnectionId,
         space: &SpaceId,
-        row: &SelectDetailRow,
+        row: SelectDetailRow,
+        selection: &SetSelection,
     ) -> Result<DetailProposal, DetailOutcome> {
         let state = self.conns.get(&conn).ok_or(DetailOutcome::NotReady)?;
         if state.watch_unanswered.is_some() || state.mcp.is_some() {
             return Err(DetailOutcome::NotReady);
         }
-        let world = DetailWorld {
+        let world = self.detail_world();
+        if self.layouts.authoritative(space).is_none() || !self.scheduler.selection_ready(space) {
+            return Err(DetailOutcome::NotReady);
+        }
+        let source = world
+            .source(space, &row)
+            .ok_or(DetailOutcome::StaleSource)?;
+        if !world.proves(conn, space, &row, state) {
+            return Err(DetailOutcome::StaleSource);
+        }
+        world.no_pin(space, &row.key, None)?;
+        let slots = self
+            .scheduler
+            .detail_slots(space, conn, &row, &self.selections)
+            .ok_or(DetailOutcome::Unavailable)?;
+        self.detail_capacity(conn, selection, DetailAnchor::Row { row, source }, slots)
+    }
+
+    fn detail_world(&self) -> DetailWorld<'_> {
+        DetailWorld {
             layouts: &self.layouts,
             panels: &self.panels,
             scheduler: &self.scheduler,
             selections: &self.selections,
-        };
-        if self.layouts.authoritative(space).is_none() || !self.scheduler.selection_ready(space) {
-            return Err(DetailOutcome::NotReady);
         }
-        let source = world.source(space, row).ok_or(DetailOutcome::StaleSource)?;
-        if !world.proves(conn, space, row, state) {
-            return Err(DetailOutcome::StaleSource);
-        }
-        world.no_pin(space, &row.key)?;
-        let slots = self
-            .scheduler
-            .detail_slots(space, conn, row, &self.selections)
-            .ok_or(DetailOutcome::Unavailable)?;
+    }
+
+    fn detail_capacity(
+        &self,
+        conn: ConnectionId,
+        selection: &SetSelection,
+        anchor: DetailAnchor,
+        slots: usize,
+    ) -> Result<DetailProposal, DetailOutcome> {
+        let state = &self.conns[&conn];
         let other: usize = self
             .conns
             .iter()
@@ -2401,8 +2589,8 @@ impl Server {
         }
         Ok(DetailProposal {
             epoch: state.detail.epoch,
-            row: row.clone(),
-            source,
+            selection: selection.clone(),
+            anchor,
             slots,
         })
     }
@@ -2412,12 +2600,13 @@ impl Server {
             return;
         };
         if state.detail.proposal.as_ref().is_some_and(|proposal| {
-            proposal.row.request == retire.activation && proposal.row.space == retire.space
+            proposal.selection.request == retire.activation
+                && proposal.selection.space == retire.space
         }) {
             displace_detail(state);
         }
         if state.detail.active.as_ref().is_some_and(|active| {
-            active.row.request == retire.activation && active.row.space == retire.space
+            active.selection.request == retire.activation && active.selection.space == retire.space
         }) {
             self.withdraw_detail(conn, true);
         }
@@ -2429,7 +2618,7 @@ impl Server {
         };
         state.detail.revoke_approvals();
         if let Some(active) = state.detail.active.take() {
-            let space = SpaceId(active.row.space);
+            let space = SpaceId(active.selection.space);
             for ticket in self.scheduler.pause_detail(&space, conn, &active.handles) {
                 cancel_fence(&self.run_fences, ticket);
             }
@@ -2437,7 +2626,7 @@ impl Server {
             if notify {
                 state.detail.retired = Some(DetailModalState {
                     space: space.0,
-                    activation: active.row.request,
+                    activation: active.selection.request,
                     views: Vec::new(),
                 });
             }
@@ -2464,7 +2653,7 @@ impl Server {
                 .detail
                 .active
                 .as_ref()
-                .is_some_and(|active| active.row.space == space.0)
+                .is_some_and(|active| active.selection.space == space.0)
         }) {
             state.detail.revoke_approvals();
         }
@@ -2486,7 +2675,7 @@ impl Server {
                 get, activation, ..
             } = item
             {
-                if *activation == active.row.request {
+                if *activation == active.selection.request {
                     if let Err(why) = self.scheduler.detail_manifest(space, owner, &get.panel) {
                         *item = PanelOut::Answer(detail_manifest_refusal(get, why));
                     }
@@ -2547,7 +2736,7 @@ impl Server {
                 let still_exposed = state.detail.active.as_ref().is_some_and(|active| {
                     self.scheduler
                         .approve_detail(
-                            &SpaceId(active.row.space.clone()),
+                            &SpaceId(active.selection.space.clone()),
                             *owner,
                             &approval.panel,
                             &approval.hash,
@@ -2567,7 +2756,7 @@ impl Server {
             if state.detail.proposal.as_ref().is_some_and(|proposal| {
                 !self
                     .terminals
-                    .space_listed(&SpaceId(proposal.row.space.clone()))
+                    .space_listed(&SpaceId(proposal.selection.space.clone()))
             }) {
                 displace_detail(state);
             }
@@ -2581,11 +2770,11 @@ impl Server {
         for owner in owners {
             let state = &self.conns[&owner];
             let active = state.detail.active.as_ref().expect("active owner");
-            let space = SpaceId(active.row.space.clone());
+            let space = SpaceId(active.selection.space.clone());
             let same_watch = self.terminals.space_listed(&space)
                 && self.layouts.watched(owner) == Some(&space)
                 && state.watch_unanswered.is_none();
-            if !same_watch || state.mcp.is_some() {
+            if !same_watch || state.mcp.is_some() || state.detail.epoch != active.epoch {
                 self.withdraw_detail(owner, same_watch);
                 continue;
             }
@@ -2595,17 +2784,17 @@ impl Server {
                 scheduler: &self.scheduler,
                 selections: &self.selections,
             };
-            match world.no_pin(&space, &active.row.key) {
+            match world.no_pin(&space, &active.selection.key, active.anchor.destination()) {
                 Err(DetailOutcome::NotReady) => {
                     self.pause_detail_owner(owner, &space);
                 }
                 Err(_) => self.withdraw_detail(owner, true),
                 Ok(()) => {
-                    if world.source(&space, &active.row).as_ref() != Some(&active.source)
+                    if !world.source_current(&space, &active.anchor)
                         || !self.scheduler.reconcile_detail(
                             &space,
                             owner,
-                            &active.row,
+                            active.anchor.route(),
                             &self.selections,
                             &active.handles,
                         )
@@ -2856,7 +3045,7 @@ impl Server {
                         .detail
                         .active
                         .as_ref()
-                        .filter(|active| active.row.space == change.space.0)?;
+                        .filter(|active| active.selection.space == change.space.0)?;
                     Some(*owner)
                 })
                 .collect();
@@ -3030,6 +3219,9 @@ impl Server {
                     ClientMessage::GetKind(get) => self.get_kind(conn, get),
                     ClientMessage::SetSelection(set) => self.set_selection(conn, set),
                     ClientMessage::SelectDetailRow(row) => self.select_detail_row(conn, row),
+                    ClientMessage::SelectRelatedDetail(related) => {
+                        self.select_related_detail(conn, related)
+                    }
                     ClientMessage::RetireDetailModal(retire) => {
                         self.retire_detail_modal(conn, retire)
                     }
@@ -3649,7 +3841,7 @@ impl Server {
             result_id: get.result_id,
             selected_watch_generation: state.selected_watch_generation,
             offer,
-            private: private.map(|active| (active.row.request, state.detail.epoch)),
+            private: private.map(|active| (active.selection.request, state.detail.epoch)),
         });
     }
 
@@ -3768,9 +3960,9 @@ impl Server {
             scheduler: &self.scheduler,
             selections: &self.selections,
         };
-        let ready = match world.no_pin(&space, &active.row.key) {
+        let ready = match world.no_pin(&space, &active.selection.key, active.anchor.destination()) {
             Ok(()) if self.scheduler_dirty.contains(&space) => false,
-            Ok(()) if world.source(&space, &active.row).as_ref() == Some(&active.source) => true,
+            Ok(()) if world.source_current(&space, &active.anchor) => true,
             Err(DetailOutcome::NotReady) => false,
             _ => {
                 return self.queue_panel_out(
@@ -3788,7 +3980,7 @@ impl Server {
             request,
             space,
             panel,
-            owner: (active.row.request, state.detail.epoch),
+            owner: (active.selection.request, state.detail.epoch),
             offer: offer.clone(),
             cursor,
             state: DetailPageState::Waiting,
@@ -3809,7 +4001,7 @@ impl Server {
             };
             for ask in &mut state.detail.pages {
                 if !matches!(ask.state, DetailPageState::Waiting)
-                    || ask.owner != (active.row.request, state.detail.epoch)
+                    || ask.owner != (active.selection.request, state.detail.epoch)
                 {
                     continue;
                 }
@@ -4131,13 +4323,17 @@ impl Server {
             .as_ref()
             .zip(state.detail.active.as_ref())
             .filter(|(space, active)| {
-                active.row.space == space.0
+                active.selection.space == space.0
                     && self.terminals.space_listed(space)
                     && is_hex_hash(&get.hash)
             })
             .map(|(space, active)| {
                 let grants = detail_kind_grants(&self.scheduler, space, conn, active, &get.hash);
-                (space, (active.row.request, state.detail.epoch), grants)
+                (
+                    space,
+                    (active.selection.request, state.detail.epoch),
+                    grants,
+                )
             })
             .filter(|(_, _, grants)| !grants.is_empty());
         if let Some((space, owner, grants)) = private {
@@ -4188,7 +4384,7 @@ impl Server {
                 Ok(active) => match self.scheduler.detail_manifest(&space, conn, &get.panel) {
                     Ok(view) => PanelOut::DetailManifest {
                         get,
-                        activation: active.row.request,
+                        activation: active.selection.request,
                         hash: view.hash,
                     },
                     Err(why) => PanelOut::Answer(detail_manifest_refusal(&get, why)),
@@ -4411,7 +4607,7 @@ impl Server {
             state.detail.active.as_ref(),
             None,
         ) {
-            Ok(active) => active.row.request,
+            Ok(active) => active.selection.request,
             Err((code, message)) => {
                 return self
                     .queue_panel_out(conn, PanelOut::Answer(detail_error(request, code, message)))
@@ -4980,7 +5176,7 @@ impl Server {
                 || state.detail.retired.is_some()
                 || state.detail.active.as_ref().is_some_and(|active| {
                     self.scheduler.detail_views(
-                        &SpaceId(active.row.space.clone()),
+                        &SpaceId(active.selection.space.clone()),
                         *conn,
                         &active.handles,
                     ).is_some_and(|views| views != active.sent.views)
@@ -6911,8 +7107,8 @@ impl Server {
             let mut changed_detail = None;
             if state.watch_unanswered.is_none() {
                 if let Some(proposal) = state.detail.proposal.take() {
-                    let space = SpaceId(proposal.row.space.clone());
-                    let activation = proposal.row.request;
+                    let space = SpaceId(proposal.selection.space.clone());
+                    let activation = proposal.selection.request;
                     let outcome = (|| {
                         if !self.terminals.space_listed(&space)
                             || watched != Some(&space)
@@ -6921,22 +7117,28 @@ impl Server {
                         {
                             return Err(DetailOutcome::Superseded);
                         }
-                        detail_world.no_pin(&space, &proposal.row.key)?;
-                        if detail_world.source(&space, &proposal.row).as_ref()
-                            != Some(&proposal.source)
-                            || !detail_world.proves(conn, &space, &proposal.row, state)
+                        detail_world.no_pin(
+                            &space,
+                            &proposal.selection.key,
+                            proposal.anchor.destination(),
+                        )?;
+                        if !detail_world.source_current(&space, &proposal.anchor)
+                            || matches!(&proposal.anchor, DetailAnchor::Row { row, .. }
+                                if !detail_world.proves(conn, &space, row, state))
                         {
                             return Err(DetailOutcome::Superseded);
                         }
                         let Some(next) = self.next_detail.checked_add(1) else {
-                            for message in &mut state.selection_out {
-                                if matches!(message, DaemonMessage::DetailRowSelected(reply) if reply.request == activation)
-                                {
-                                    *message = detail_error(
-                                        activation,
-                                        ErrorCode::Internal,
-                                        "detail serial exhausted",
-                                    );
+                            if matches!(proposal.anchor, DetailAnchor::Row { .. }) {
+                                for message in &mut state.selection_out {
+                                    if matches!(message, DaemonMessage::DetailRowSelected(reply) if reply.request == activation)
+                                    {
+                                        *message = detail_error(
+                                            activation,
+                                            ErrorCode::Internal,
+                                            "detail serial exhausted",
+                                        );
+                                    }
                                 }
                             }
                             return Err(DetailOutcome::Unavailable);
@@ -6944,7 +7146,7 @@ impl Server {
                         let plan = self.scheduler.prepare_detail(
                             &space,
                             conn,
-                            &proposal.row,
+                            proposal.anchor.route(),
                             &self.selections,
                             self.next_detail,
                         )?;
@@ -6968,8 +7170,9 @@ impl Server {
                                 .iter()
                                 .map(|view| view.panel.clone())
                                 .collect(),
-                            row: proposal.row,
-                            source: proposal.source,
+                            epoch: proposal.epoch,
+                            selection: proposal.selection,
+                            anchor: proposal.anchor,
                             sent: snapshot,
                         };
                         opening = Some((active, plan, message));
@@ -6994,7 +7197,21 @@ impl Server {
                 }
             }
             let mut detail_snapshot_invalid = false;
-            if let Some((_, _, message)) = &opening {
+            if let Some((replacement, _, message)) = &opening {
+                if matches!(replacement.anchor, DetailAnchor::Related(_)) {
+                    // This batch commits the replacement, whether or not the client can
+                    // still present it. End the old authority before offering the new one.
+                    if let Some(retired) = &state.detail.retired {
+                        batch.push(DaemonMessage::DetailModalState(retired.clone()));
+                    }
+                    if let Some(active) = &state.detail.active {
+                        batch.push(DaemonMessage::DetailModalState(DetailModalState {
+                            space: active.selection.space.clone(),
+                            activation: active.selection.request,
+                            views: Vec::new(),
+                        }));
+                    }
+                }
                 batch.push(message.clone());
             } else {
                 if let Some(retired) = &state.detail.retired {
@@ -7003,12 +7220,16 @@ impl Server {
                 if let Some(active) = &state.detail.active {
                     if let Some(views) = self
                         .scheduler
-                        .detail_views(&SpaceId(active.row.space.clone()), conn, &active.handles)
+                        .detail_views(
+                            &SpaceId(active.selection.space.clone()),
+                            conn,
+                            &active.handles,
+                        )
                         .filter(|views| *views != active.sent.views)
                     {
                         let snapshot = DetailModalState {
-                            space: active.row.space.clone(),
-                            activation: active.row.request,
+                            space: active.selection.space.clone(),
+                            activation: active.selection.request,
                             views,
                         };
                         let message = DaemonMessage::DetailModalState(snapshot.clone());
@@ -9102,16 +9323,16 @@ mod tests {
         }
 
         fn approve_proposed_view(rig: &mut Rig, owner: ConnectionId) {
-            let row = &rig.server.conns[&owner]
+            let anchor = &rig.server.conns[&owner]
                 .detail
                 .proposal
                 .as_ref()
                 .unwrap()
-                .row;
+                .anchor;
             let plan = rig
                 .server
                 .scheduler
-                .prepare_detail(&rig.space, owner, row, &rig.server.selections, 1)
+                .prepare_detail(&rig.space, owner, anchor.route(), &rig.server.selections, 1)
                 .unwrap();
             assert_eq!(plan.views.len(), 1);
             let hash = plan.views[0].plugin.manifest_hash.as_deref().unwrap();
@@ -9164,6 +9385,314 @@ mod tests {
             rig.server.consume_panel_events();
             rig.server.accept_selection_changes();
             rig.server.release_selection_changes();
+        }
+
+        async fn related_writer_draw() -> (Rig, ConnectionId, HeldWriter, SelectRelatedDetail) {
+            use combine_protocol::{RelatedDetailList, RelatedDetailLocator};
+            let (mut rig, owner, mut writer, _) = detail_writer_draw().await;
+            let kind = json!({
+                "version":1, "title":"Other setter", "record":"combine/issue@1", "view":{},
+                "selection":{"sets":"selected_issue","value":"/title","schema":
+                    RecordTypeRegistry::shipped().unwrap().schema(RecordType::Issue).json()["properties"]["ref"]}
+            }).to_string();
+            const LOADER: &str = "export default () => [];";
+            rig.trust.install(Scope::Host, &[
+                ("plugin.json", r#"{"version":1,"name":"related-fixture","release":"1.0.0","kinds":["setter"],"panels":{
+                    "detail":{"title":"Shared detail","kind":"combine@1/issue-detail","loader":"l.js",
+                        "refresh":{"on_event":[{"topic":"terminal.finished"}]}},
+                    "conflict":{"title":"Other setter","kind":"related-fixture@1/setter","loader":"l.js"}}}"#),
+                ("kinds/setter.json", &kind),
+                ("l.js", LOADER),
+            ]);
+            rig.trust.install(Scope::Host, &[
+                ("plugin.json", r#"{"version":1,"name":"github","release":"2.0.0","panels":{
+                    "issue-detail":{"title":"Issue detail","kind":"combine@1/issue-detail","loader":"l.js"}}}"#),
+                ("l.js", LOADER),
+            ]);
+            rig.server.reread_host_trust();
+            read_plugin(&mut rig, "linked", "related-fixture@1/detail");
+            rig.server.layouts.place(
+                &rig.space,
+                PanelId::new("linked").unwrap(),
+                None,
+                rig.server.clock.now(),
+            );
+            rig.approve();
+            let order = take_order(&mut rig, "linked");
+            let mut issue = issue_row(7);
+            issue["updated_at"] = json!("2026-12-01T00:00:00Z");
+            writer_finish(
+                &mut rig,
+                &order,
+                json!({"type":"combine/issue_detail@1","records":[{
+                    "issue":issue, "body_markdown":"Detail", "comments":[],
+                    "links":[{"type":"issue","rel":"relates","label":"Another issue","ref":issue_row(8)["ref"]}]
+                }]}),
+            );
+            settle_writer_idle(&mut rig, &mut writer).await;
+            assert!(!rig.server.scheduler.is_dependent(&rig.space, "linked"));
+            let offer = &rig.server.conns[&owner].result_offers["linked"];
+            let request = SelectRelatedDetail::new(
+                RequestId(3),
+                rig.space.0.clone(),
+                "linked".into(),
+                offer.result_id,
+                None,
+                RelatedDetailLocator {
+                    list: RelatedDetailList::Detail,
+                    index: 0,
+                    source_activation: None,
+                },
+            );
+            (rig, owner, writer, request)
+        }
+
+        fn writer_related(
+            rig: &mut Rig,
+            owner: ConnectionId,
+            locator: &SelectRelatedDetail,
+            id: u64,
+        ) {
+            let mut request = locator.clone();
+            request.request = RequestId(id);
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::SelectRelatedDetail(request),
+            ));
+        }
+
+        fn related_held(rig: &Rig, owner: ConnectionId) -> crate::core::SelectionContext {
+            rig.server
+                .selections
+                .detail_context(&rig.space, owner, &["selected_issue".into()])
+        }
+
+        #[tokio::test]
+        async fn related_ref_current_entry_before_writer_commit() {
+            let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+            let mut wrong_generation = source.clone();
+            wrong_generation.target_generation = Some(u64::MAX);
+            let mut absent = source.clone();
+            absent.related.index = 1;
+            hold_writer(&mut rig, owner, 40);
+            writer_related(&mut rig, owner, &source, 3);
+            let accepted = related_held(&rig, owner);
+            assert_eq!(accepted.state["selected_issue"]["id"], "8");
+            writer_related(&mut rig, owner, &wrong_generation, 4);
+            writer_related(&mut rig, owner, &absent, 5);
+            assert_eq!(related_held(&rig, owner), accepted);
+            let detail = &rig.server.conns[&owner].detail;
+            assert_eq!(
+                detail.proposal.as_ref().unwrap().selection.request,
+                RequestId(3)
+            );
+            assert!(detail.active.is_none());
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            let messages = writer.batch();
+            assert_eq!(
+                writer_receipt(&messages, 3).0,
+                DetailOutcome::Opened,
+                "a shared offer may omit its generation"
+            );
+            assert_writer_error(&messages, 4, ErrorCode::InvalidRequest);
+            assert_writer_error(&messages, 5, ErrorCode::InvalidRequest);
+            let original = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+            let original_panel = original.handles[0].clone();
+
+            // The same Ref doesn't independently retire the old activation. Only the
+            // accepted replacement batch ends its authority.
+            hold_writer(&mut rig, owner, 41);
+            let mut stamped = source.clone();
+            stamped.target_generation =
+                Some(rig.server.conns[&owner].result_offers["linked"].target_generation);
+            writer_related(&mut rig, owner, &stamped, 6);
+            writer_related(&mut rig, owner, &absent, 7);
+            let detail = &rig.server.conns[&owner].detail;
+            assert_eq!(
+                detail.active.as_ref().unwrap().selection.request,
+                RequestId(3)
+            );
+            assert_eq!(
+                detail.proposal.as_ref().unwrap().selection.request,
+                RequestId(6)
+            );
+            assert_eq!(related_held(&rig, owner), accepted);
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            let messages = writer.batch();
+            assert_eq!(writer_receipt(&messages, 6).0, DetailOutcome::Opened);
+            assert_writer_error(&messages, 7, ErrorCode::InvalidRequest);
+            let snapshots: Vec<_> = messages
+                .iter()
+                .filter_map(|message| match message {
+                    DaemonMessage::DetailModalState(snapshot) => {
+                        Some((snapshot.activation, snapshot.views.is_empty()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(snapshots, [(RequestId(3), true), (RequestId(6), false)]);
+            writer_pull(&mut rig, owner, 8, &original_panel, 1);
+            rig.server.flush(rig.server.clock.now());
+            assert_writer_error(&writer.batch(), 8, ErrorCode::UnknownPanel);
+
+            let now = rig.server.clock.now();
+            let revision = rig
+                .server
+                .layouts
+                .status(&rig.space)
+                .unwrap()
+                .layout_revision;
+            rig.server
+                .layouts
+                .mutate(
+                    owner,
+                    &rig.space,
+                    9,
+                    revision,
+                    vec![LayoutOp::RemovePanel {
+                        panel: PanelId::new("linked").unwrap(),
+                    }],
+                    now,
+                )
+                .unwrap();
+            assert!(
+                rig.server.conns[&owner]
+                    .result_offers
+                    .contains_key("linked"),
+                "the detached draw is still offered"
+            );
+            writer_related(&mut rig, owner, &source, 10);
+            rig.server.flush(now);
+            assert_writer_error(&writer.batch(), 10, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner), accepted);
+            assert_eq!(
+                rig.server.conns[&owner]
+                    .detail
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .selection
+                    .request,
+                RequestId(6)
+            );
+
+            rig.server
+                .layouts
+                .place(&rig.space, PanelId::new("linked").unwrap(), None, now);
+            rig.watch(owner, 11);
+            assert_eq!(
+                rig.server.conns[&owner].watch_unanswered,
+                Some(RequestId(11))
+            );
+            writer_related(&mut rig, owner, &source, 12);
+            rig.server.queue_layouts();
+            rig.server.flush(now);
+            assert_writer_error(&writer.batch(), 12, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner), accepted);
+        }
+
+        #[tokio::test]
+        async fn related_ref_replacement_anchor_fences_lost_agreement() {
+            use crate::core::RefKey;
+            for opened in [false, true] {
+                let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+                if !opened {
+                    hold_writer(&mut rig, owner, 40);
+                }
+                writer_related(&mut rig, owner, &source, 3);
+                let held = related_held(&rig, owner);
+                assert_eq!(held.state["selected_issue"]["id"], "8");
+                assert_eq!(held.last.as_deref(), Some("selected_issue"));
+                assert!(rig
+                    .server
+                    .selections
+                    .agrees_on_starter_ref(&rig.space, RefKey::Issue));
+                let private = if opened {
+                    approve_proposed_view(&mut rig, owner);
+                    rig.server.flush(rig.server.clock.now());
+                    assert_eq!(writer_receipt(&writer.batch(), 3).0, DetailOutcome::Opened);
+                    let panel = rig.server.conns[&owner]
+                        .detail
+                        .active
+                        .as_ref()
+                        .unwrap()
+                        .handles[0]
+                        .clone();
+                    rig.server.scheduler.tick(rig.server.clock.now());
+                    let order = take_order(&mut rig, &panel);
+                    writer_finish(
+                        &mut rig,
+                        &order,
+                        json!({"type":"combine/issue_detail@1","records":[]}),
+                    );
+                    settle_writer_idle(&mut rig, &mut writer).await;
+                    let offer = rig.server.conns[&owner]
+                        .detail
+                        .active
+                        .as_ref()
+                        .unwrap()
+                        .offers[&panel]
+                        .clone();
+                    rig.server.file_changed(FileChange {
+                        space: rig.space.clone(),
+                        path: SpaceFile::Settings.path().into(),
+                    });
+                    writer_pull(&mut rig, owner, 4, &panel, offer.result_id);
+                    rig.server.settle().await.unwrap();
+                    assert_eq!(
+                        rig.server.conns[&owner].result_out.front().unwrap().request,
+                        RequestId(4)
+                    );
+                    assert!(drain_writer(&mut writer)
+                        .iter()
+                        .all(|message| !matches!(message, DaemonMessage::PanelResult(_))));
+                    Some((panel, offer))
+                } else {
+                    assert!(rig.server.conns[&owner].detail.proposal.is_some());
+                    None
+                };
+                read_plugin(&mut rig, "other-setter", "related-fixture@1/conflict");
+                if let Some((panel, offer)) = private {
+                    finish_writer_reread(&mut rig).await;
+                    let messages = drain_writer(&mut writer);
+                    assert_writer_error(&messages, 4, ErrorCode::UnknownPanel);
+                    assert!(messages.iter().any(|message| matches!(message,
+                        DaemonMessage::DetailModalState(state) if state.activation == RequestId(3) && state.views.is_empty())));
+                    rig.store
+                        .remove_outside(&rig.space, "panels/other-setter/panel.json");
+                    rig.read("other-setter", PanelRead::Missing);
+                    rig.server.consume_panel_events();
+                    rig.server.accept_selection_changes();
+                    rig.server.release_selection_changes();
+                    assert!(rig
+                        .server
+                        .selections
+                        .agrees_on_starter_ref(&rig.space, RefKey::Issue));
+                    writer_pull(&mut rig, owner, 5, &panel, offer.result_id);
+                    rig.server.flush(rig.server.clock.now());
+                    assert_writer_error(&writer.batch(), 5, ErrorCode::UnknownPanel);
+                } else {
+                    assert!(!rig
+                        .server
+                        .selections
+                        .agrees_on_starter_ref(&rig.space, RefKey::Issue));
+                    writer.batch();
+                    rig.server.flush(rig.server.clock.now());
+                    let messages = writer.batch();
+                    assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+                    assert!(messages
+                        .iter()
+                        .all(|message| !matches!(message, DaemonMessage::DetailModalState(_))));
+                }
+                assert_eq!(
+                    related_held(&rig, owner),
+                    held,
+                    "same schema preserves the exact selection and last"
+                );
+                assert!(rig.server.conns[&owner].detail.active.is_none());
+            }
         }
 
         #[tokio::test]
@@ -9624,7 +10153,7 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .row
+                .selection
                 .request;
             assert_eq!(committed, RequestId(20));
             for (request, page, id) in [(22, pages[0], 8), (23, pages[1], 9), (24, pages[2], 10)] {
@@ -9698,7 +10227,7 @@ mod tests {
                     .active
                     .as_ref()
                     .unwrap()
-                    .row
+                    .selection
                     .request,
                 RequestId(3)
             );
@@ -9988,7 +10517,7 @@ mod tests {
                 private_diff("base", Some("next")),
             );
             let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
-            let activation = active.row.request;
+            let activation = active.selection.request;
             let offer = active.offers[&view.panel].clone();
             rig.server.schedule = FlushSchedule::new(Duration::ZERO);
             tokio::time::timeout(ANSWER_WAIT, rig.server.drain_layout_lane())
@@ -10063,7 +10592,7 @@ mod tests {
             let assert_pending = |rig: &Rig| {
                 let state = &rig.server.conns[&owner].detail;
                 let active = state.active.as_ref().unwrap();
-                assert_eq!(active.row.request, activation);
+                assert_eq!(active.selection.request, activation);
                 assert_eq!(active.offers[&view.panel], offer);
                 assert!(matches!(&state.pages[..], [ask]
                     if ask.request == RequestId(4) && ask.cursor == "next"
@@ -10152,7 +10681,7 @@ mod tests {
             };
             let state = &rig.server.conns[&owner].detail;
             let active = state.active.as_ref().unwrap();
-            assert_eq!(active.row.request, activation);
+            assert_eq!(active.selection.request, activation);
             assert_eq!(active.offers[&view.panel].first_page(), offer.first_page());
             assert_eq!(active.offers[&view.panel].later_pages, [result_id]);
             assert!(state.pages.is_empty());
@@ -10251,7 +10780,10 @@ mod tests {
                     DaemonMessage::DetailModalState(_) | DaemonMessage::DetailRowSelected(_)
                 )));
                 let state = &rig.server.conns[&owner].detail;
-                assert_eq!(state.active.as_ref().unwrap().row.request, RequestId(3));
+                assert_eq!(
+                    state.active.as_ref().unwrap().selection.request,
+                    RequestId(3)
+                );
                 assert!(state.kinds.is_empty());
                 assert!(!rig.server.has_pending(rig.server.clock.now()));
             }
@@ -11206,7 +11738,7 @@ mod tests {
                 payload
             );
             let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
-            assert_eq!(active.row.request, RequestId(3));
+            assert_eq!(active.selection.request, RequestId(3));
             assert_eq!(
                 active.sent.views[0].plugin.announcement.as_ref(),
                 Some(&offered)
@@ -11651,7 +12183,10 @@ mod tests {
                     || matches!(message, DaemonMessage::Error(error) if error.request == Some(RequestId(8)))));
                 assert_writer_error(&batch, 9, ErrorCode::ManifestChanged);
                 let state = &rig.server.conns[&owner].detail;
-                assert_eq!(state.active.as_ref().unwrap().row.request, RequestId(3));
+                assert_eq!(
+                    state.active.as_ref().unwrap().selection.request,
+                    RequestId(3)
+                );
                 assert!(state.proposal.is_none());
                 assert!(batch.iter().all(|message| !matches!(
                     message,
@@ -11763,13 +12298,18 @@ mod tests {
                 PanelOut::DetailManifest { .. }
             ));
             writer_row(&mut rig, owner, 5, source, 0);
-            let captured = rig.server.conns[&owner]
+            let DetailAnchor::Row {
+                source: captured, ..
+            } = &rig.server.conns[&owner]
                 .detail
                 .proposal
                 .as_ref()
                 .unwrap()
-                .source
-                .clone();
+                .anchor
+            else {
+                panic!("row proposal")
+            };
+            let captured = captured.clone();
             rig.store
                 .remove_outside(&rig.space, "panels/issues/panel.json");
             rig.read("issues", PanelRead::Missing);
@@ -11805,12 +12345,15 @@ mod tests {
                 scheduler: &rig.server.scheduler,
                 selections: &rig.server.selections,
             };
-            let row = &rig.server.conns[&owner]
+            let DetailAnchor::Row { row, .. } = &rig.server.conns[&owner]
                 .detail
                 .proposal
                 .as_ref()
                 .unwrap()
-                .row;
+                .anchor
+            else {
+                panic!("row proposal")
+            };
             let reloaded = world
                 .source(&rig.space, row)
                 .expect("the replacement is placed and evaluated");
@@ -11848,7 +12391,10 @@ mod tests {
             approve_proposed_view(&mut rig, owner);
             writer_barrier(&mut rig, witness, &mut witness_writer, 50);
             let detail = &rig.server.conns[&owner].detail;
-            assert_eq!(detail.proposal.as_ref().unwrap().row.request, RequestId(5));
+            assert_eq!(
+                detail.proposal.as_ref().unwrap().selection.request,
+                RequestId(5)
+            );
             assert!(
                 detail.active.is_none(),
                 "writer pending must not install a private offer"
@@ -11876,7 +12422,7 @@ mod tests {
                     .active
                     .as_ref()
                     .unwrap()
-                    .row
+                    .selection
                     .request,
                 RequestId(5)
             );
@@ -11903,7 +12449,7 @@ mod tests {
                     .active
                     .as_ref()
                     .unwrap()
-                    .row
+                    .selection
                     .request,
                 RequestId(5)
             );
@@ -12918,7 +13464,7 @@ mod tests {
                         rig.server.release_selection_changes();
                         writer_barrier(&mut rig, owner, &mut writer, 7);
                         let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
-                        assert_eq!(active.row.request, RequestId(4));
+                        assert_eq!(active.selection.request, RequestId(4));
                         assert_eq!(active.sent.views[0].panel, panel);
                         let current = &active.sent.views[0].plugin;
                         assert_ne!(current.manifest_hash.as_deref(), Some(hash.as_str()));

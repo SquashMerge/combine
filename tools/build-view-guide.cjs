@@ -26,6 +26,7 @@ function memberCells(members, defaults = {}) {
     const { kind, required: when } = members.get(name);
     let entry = `${code(name)}: ${code(kind)}`;
     if (when === 'in_item') entry += ' (required only inside an item template)';
+    else if (when === 'unless_related_ref') entry += ' (required unless `related_ref` is present)';
     else if (Object.hasOwn(defaults, name)) entry += ` (default ${code(JSON.stringify(defaults[name]))})`;
     (when === true ? required : optional).push(entry);
   }
@@ -107,13 +108,16 @@ function renderGuide() {
     'Each node is an object with a required `node` string naming a row below. Only the listed members are accepted. `stack` lays out children vertically, `row` horizontally, and `section` adds a bound title. Node names are from V1 #217 unless marked otherwise.',
     table(['Node', 'Required', 'Optional', 'Member in item context'], nodes),
     [
-      '- `node` means one child node, `nodes` a list of child nodes. `text` is a literal string and `boolean` a JSON boolean. See Bindings for `binding` and `pointer`.',
+      '- `node` means one child node, `nodes` a list of child nodes. `text` is a literal string, `boolean` a JSON boolean, and `true` the literal JSON value `true`. See Bindings for `binding` and `pointer`.',
       `- A \`piece\` is one of ${names(schema.PIECES)}.`,
       '- An `empty` member holds an `empty` node. It replaces its owner when there are no result records outside item templates, or when its collection has no items. Its `text` is literal. Do not place `empty` directly in a View, in `children`, or as a piece; it takes no `on`.',
       `- \`tone\`: ${names(schema.TONES)}. A badge's \`tones\` object maps exact bound text to a tone; without a matching entry (including when the map is omitted), use its \`tone\`.`,
       `- \`time_format\`: ${names(schema.TIME_FORMATS)}. A \`time\` node takes the same time inputs as the time formatters; absent or null gives empty text.`,
       '- `chips` expects a list of scalars; absent or null gives no chips and null elements are skipped.',
-      '- A `link` has a built-in click or Enter gesture to open its bound `url`; it takes no authored `on`.',
+      '- A `link` takes no authored `on`. With `url`, click or Enter opens it through the guarded browser opener. Add `optional: true` to omit the control unless the pointer resolves to a nonempty string; this form needs a trusted click or Enter.',
+      '- Use `related_ref: true` instead of `url` and `optional` for a separate Ref control. It binds the original index (0–31) of an item of `/links`, `/issue/links` or `/pull_request/links` in the first record, not a Ref value or an authored pointer. Missing Refs are omitted; malformed or unsupported Refs are inert. Only an eligible detail draw can follow the Ref, and only on a trusted click or Enter. This is not a `select` or `emit` action.',
+      '- Omitted controls do not bind their `label` or `tooltip`. GitHub issue and pull request Refs require `github.com`, and Linear issue Refs require `linear.app`. Jira issue configuration and final Ref admission are checked by the daemon.',
+      '- When offering both actions for an entry, use two sibling `link` pieces with distinct labels so it is clear which opens the browser and which opens the related detail.',
       '- `diff` draws one file’s unified patch. `patch` expects a string (absent or null gives no patch text). `truncated` shows the file marker only when it resolves to boolean `true`; it is not the result’s `page.truncated`.',
       tooltip,
     ].filter(Boolean).join('\n'),

@@ -7,6 +7,8 @@ import {
   type DetailScope,
   type DetailEvent,
   type DetailSource,
+  type RelatedDetailSource,
+  type RelatedSelectionMutation,
   type DetailView,
   type ExecutionManifest,
   type PageOutcome,
@@ -404,7 +406,9 @@ export class MemoryPanelPort implements PanelPort {
 /** Holds admission and the adopt acknowledgement independently of the ordinary selection stream. */
 export class HeldDetail implements DetailActivation {
   readonly port = new MemoryPanelPort();
+  activation: DecimalU64 | undefined;
   mutation: SelectionMutation | undefined;
+  relatedMutation: RelatedSelectionMutation | undefined;
   retired = false;
   receiptDelivered = false;
   adoption: (() => void) | undefined;
@@ -417,17 +421,28 @@ export class HeldDetail implements DetailActivation {
   constructor(
     private readonly ordinary: MemoryPanelPort,
     readonly scope: DetailScope,
-    readonly source: DetailSource,
+    readonly source: DetailSource | RelatedDetailSource,
     private readonly onState: (views: readonly DetailView[]) => void,
+    private readonly onOutcome: Parameters<NonNullable<PanelPort['beginDetail']>>[3],
+    private readonly request: DecimalU64,
   ) {}
 
-  enqueue(mutation: SelectionMutation, current: () => boolean): Promise<DecimalU64> {
-    if (!this.retired && current()) this.mutation = mutation;
+  enqueue(mutation: SelectionMutation | RelatedSelectionMutation, current: () => boolean): Promise<DecimalU64> {
+    if (mutation.key === undefined) {
+      if (this.retired || !current()) return Promise.reject(new PanelRequestError(null, 'Stale related proof'));
+      this.relatedMutation = mutation;
+      this.activation = this.request;
+      return Promise.resolve(this.request);
+    }
+    if (!this.retired && current()) {
+      this.mutation = mutation;
+      this.activation = this.request;
+    }
     return this.ordinary.setSelection(mutation);
   }
 
   receipt(reply: SelectionReply): void {
-    this.receiptDelivered = reply.mutation === this.mutation?.mutation;
+    this.receiptDelivered = !this.retired && reply.mutation === (this.relatedMutation ?? this.mutation)?.mutation;
   }
 
   adopt(current: () => boolean): Promise<readonly DetailView[]> {
@@ -452,6 +467,7 @@ export class HeldDetail implements DetailActivation {
   }
 
   admit(outcome: Extract<DetailEvent, { type: 'admission' }>['detailOutcome']): void {
+    if (!this.retired && this.receiptDelivered && outcome !== null) this.onOutcome?.(outcome);
     if (outcome === 'opened') this.adoption?.();
     else this.retire();
   }
@@ -476,8 +492,8 @@ export class HeldDetail implements DetailActivation {
 
 export function holdDetailActivations(port: MemoryPanelPort): HeldDetail[] {
   const owners: HeldDetail[] = [];
-  port.beginDetail = (scope, source, onState) => {
-    const owner = new HeldDetail(port, scope, source, onState);
+  port.beginDetail = (scope, source, onState, onOutcome) => {
+    const owner = new HeldDetail(port, scope, source, onState, onOutcome, String(owners.length + 2) as DecimalU64);
     owners.push(owner);
     return owner;
   };

@@ -16,6 +16,7 @@ export interface KindViewActions {
   isShown(): boolean;
   readSession(): Pick<ViewActionContext, 'selection' | 'setState' | 'refresh' | 'pluginEmit'> | null;
   selection?: ViewInteraction['selection'];
+  relatedRef?: ViewInteraction['relatedRef'];
   detailRows?: boolean;
 }
 
@@ -95,13 +96,14 @@ export function KindResultView({
     enabled,
     selection: actions?.selection,
     detailRows: actions?.detailRows,
+    relatedRef: actions?.relatedRef,
     visibility: activeVisibility,
     send(request) {
       if (request.kind === 'actions') {
         dispatcher.dispatch(request.trigger, request.actions, request.trustedInput, request.row);
       } else dispatcher.clearSelection(request.trigger);
     },
-  }), [enabled, dispatcher, actions?.selection, actions?.detailRows, activeVisibility]);
+  }), [enabled, dispatcher, actions?.selection, actions?.detailRows, actions?.relatedRef, activeVisibility]);
 
   const ready = useCallback((readiness: ViewReadiness) => {
     if (readiness.status === 'pending') return;

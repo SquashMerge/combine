@@ -2,7 +2,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Keyb
 import type { DetailPanelPort, OpenUrlPort } from '../ipc/port';
 import { parseDecimalU64 } from '../model/ids';
 import type { DetailScope, DetailView, PanelEntry } from '../model/panels';
-import { DataPanel } from '../panels/DataPanel';
+import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import { createPageAttempts } from '../panels/laterPages';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
 import { ApproveSheet, trapDialogTab } from './ApproveSheet';
@@ -13,6 +13,8 @@ interface DetailModalProps {
   views: readonly DetailView[];
   port: DetailPanelPort;
   openUrlPort?: OpenUrlPort;
+  relatedDetail?: DataPanelProps['relatedDetail'];
+  relatedNotice?: string | null;
   /** Claim immediately before moving focus. The activating gesture may have lost the race. */
   claim(): boolean;
   ownerIsLive?(): boolean;
@@ -31,8 +33,9 @@ function viewEntry(view: DetailView): PanelEntry {
   };
 }
 
-function DetailViewBody({ scope, view, port, openUrlPort, onReviewPrivateApprove }: {
+function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, onReviewPrivateApprove }: {
   scope: DetailScope; view: DetailView; port: DetailPanelPort; openUrlPort?: OpenUrlPort;
+  relatedDetail?: DataPanelProps['relatedDetail'];
   onReviewPrivateApprove(invoker: HTMLButtonElement): void;
 }) {
   const latest = useRef<DetailView | null>(view);
@@ -51,11 +54,12 @@ function DetailViewBody({ scope, view, port, openUrlPort, onReviewPrivateApprove
   return <DataPanel
     hostId={scope.hostId} space={scope.space} panelId={view.panel} nativeSession={scope.nativeSession}
     session={0} entry={viewEntry(view)} port={port} focused connected privateView pageAttempts={attempts}
+    relatedDetail={relatedDetail}
     onReviewPrivateApprove={onReviewPrivateApprove} {...(openUrlPort === undefined ? {} : { openUrlPort })}
   />;
 }
 
-export function DetailModal({ scope, views, port, openUrlPort, claim, ownerIsLive, onClose }: DetailModalProps) {
+export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, relatedNotice, claim, ownerIsLive, onClose }: DetailModalProps) {
   const id = useId();
   const [title] = useState(() => views[0]?.title || 'Detail');
   const [tabs] = useState(() => views.map((view) => view.title || 'Detail'));
@@ -156,6 +160,9 @@ export function DetailModal({ scope, views, port, openUrlPort, claim, ownerIsLiv
             <h2 ref={heading} id={`${id}-title`} tabIndex={-1}>{title}</h2>
             <button type="button" data-testid="detail-close" onClick={onClose}>Close</button>
           </header>
+          {relatedNotice != null && (
+            <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
+          )}
           {multi && (
             <div className="detail-modal-tabs" role="tablist" aria-label="Detail views">
               {tabs.map((tab, at) => (
@@ -177,6 +184,7 @@ export function DetailModal({ scope, views, port, openUrlPort, claim, ownerIsLiv
               data-testid={index === at ? 'detail-body' : undefined} role={multi ? 'tabpanel' : undefined}
               aria-labelledby={multi ? `${id}-tab-${at}` : undefined} tabIndex={multi && index === at ? 0 : undefined}>
               {index === at && <DetailViewBody key={view.panel} scope={scope} view={view} port={port}
+                relatedDetail={reviewing === null ? relatedDetail : undefined}
                 onReviewPrivateApprove={(invoker) => setReview({ panel: view.panel, invoker })}
                 {...(openUrlPort === undefined ? {} : { openUrlPort })} />}
             </div>
