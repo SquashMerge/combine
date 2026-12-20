@@ -366,11 +366,50 @@ describe('App placed GitHub followers', () => {
     vi.unstubAllGlobals();
   });
 
-  type ListRow = typeof firstRecord;
-  type Follower = {
+  type ListRow = Pick<typeof firstRecord, 'ref' | 'title' | 'updated_at'>;
+  type Follower<Row extends ListRow> = {
     kind: string;
-    draw(row: ListRow, label: string): { record: JsonObject; marker: string };
+    draw(row: Row, label: string): { record: JsonObject; marker: string };
   };
+
+  type FixtureShape = {
+    type?: string | string[];
+    required?: string[];
+    enum?: string[];
+    additionalProperties?: boolean;
+    properties?: Record<string, FixtureShape>;
+    items?: FixtureShape;
+  };
+
+  function shippedShape(name: string): FixtureShape {
+    const path = resolve(import.meta.dirname, `../../../../crates/combined/src/core/records/schemas/${name}.json`);
+    return JSON.parse(readFileSync(path, 'utf8')) as FixtureShape;
+  }
+
+  // Guard the fixture shape that parseResult doesn't check; the daemon owns full result validation.
+  function expectFixtureShape(value: unknown, shape: FixtureShape, at: string): void {
+    if (shape.enum) expect(shape.enum, `${at}: shipped enum`).toContain(value);
+    if (shape.type === 'array') {
+      if (!Array.isArray(value)) throw new Error(`${at}: expected an array`);
+      const { items } = shape;
+      if (items) value.forEach((item, i) => expectFixtureShape(item, items, `${at}/${i}`));
+    }
+    if (shape.type !== 'object') return;
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new Error(`${at}: expected an object`);
+    }
+    const { properties = {}, required = [], additionalProperties } = shape;
+    for (const key of required) {
+      expect(Object.hasOwn(value, key), `${at}/${key}: required by shipped schema`).toBe(true);
+    }
+    for (const [key, member] of Object.entries(value)) {
+      if (Object.hasOwn(properties, key)) {
+        expectFixtureShape(member, properties[key]!, `${at}/${key}`);
+      } else {
+        expect(additionalProperties, `${at}/${key}: not declared in shipped schema`).not.toBe(false);
+      }
+    }
+  }
 
   function tile(panel: string): LayoutNode {
     return { type: 'tile', id: `${panel}-tile`, panels: [panel], active: panel };
@@ -384,10 +423,10 @@ describe('App placed GitHub followers', () => {
     return section;
   }
 
-  async function clickThroughFollowers(
+  async function clickThroughFollowers<Row extends ListRow>(
     source: { kind: string; panelType: string; key: string },
-    rows: readonly [ListRow, ListRow],
-    followers: readonly Follower[],
+    rows: readonly [Row, Row],
+    followers: readonly Follower<Row>[],
   ) {
     measureRows();
     const panels = new MemoryPanelPort();
@@ -397,6 +436,7 @@ describe('App placed GitHub followers', () => {
     const root = placements.map(tile).reduceRight((b, a) => ({ type: 'split', dir: 'h', ratio: 0.5, a, b }));
     act(() => app.layout.push(HOST_A, { ...tileLayout, root }));
 
+    const envelopeShape = shippedShape('envelope');
     const placed = placements.map((kind, index) => {
       const definition = shippedKind(kind);
       const hash = String(index + 1).repeat(64);
@@ -407,6 +447,9 @@ describe('App placed GitHub followers', () => {
       };
       const entry = { ...base, title: definition.title as string, plugin: { ...plugin, announcement: null } };
       const recordType = definition.record as string;
+      const schemaName = /^combine\/([a-z_]+)@1$/.exec(recordType)?.[1];
+      if (schemaName === undefined) throw new Error(`No shipped schema for ${kind}: ${recordType}`);
+      const recordShape = shippedShape(schemaName);
       return {
         entry, definition, hash,
         offer(id: string, generation: string, records: JsonObject[]) {
@@ -414,7 +457,12 @@ describe('App placed GitHub followers', () => {
             ...base.plugin!.announcement!, resultId: id as DecimalU64, generation: generation as DecimalU64,
             targetGeneration: generation as DecimalU64, recordType, records: records.length,
           };
-          const extra = definition.paging === undefined ? {} : { page: { next_cursor: null, truncated: false } };
+          const extra = definition.paging === undefined
+            ? { type: recordType }
+            : { type: recordType, page: { next_cursor: null, truncated: false } };
+          const at = `${kind} result ${id}`;
+          expectFixtureShape({ records, ...extra }, envelopeShape, at);
+          records.forEach((record, i) => expectFixtureShape(record, recordShape, `${at}/records/${i}`));
           return {
             entry: { ...entry, plugin: { ...plugin, announcement } },
             content: { ...result(kind, id, records, extra), kindHash: hash,
@@ -504,28 +552,32 @@ describe('App placed GitHub followers', () => {
 
   it('PR row clicks update all placed followers', async () => {
     const pr = (row: ListRow, title: string) => ({
-      ...row, title, author: 'contributor', head: 'feature', base: 'main',
+      ref: row.ref, title, state: 'Open', author: 'contributor', head: 'feature', base: 'main',
       url: `https://github.com/${row.ref.scope}/pull/${row.ref.id}`,
-      checks: { state: 'success' }, review: { state: 'approved' },
+      updated_at: row.updated_at, assignees: [],
+      checks: { state: 'Passing', total: 1, failed: 0 }, review: { state: 'Approved' },
     });
     await clickThroughFollowers({ kind: 'pr-list', panelType: 'pull-requests', key: 'selected_pr' }, [
       pr(firstRecord, 'Amber pull request'), pr(anotherRecord, 'Cobalt pull request'),
     ], [
       { kind: 'pr-detail', draw: (row, label) => {
         const marker = `${label} PR description`;
-        return { marker, record: { pull_request: row, body_markdown: marker, comments: [], links: [] } };
+        return { marker, record: {
+          pull_request: { ...row, additions: 1, deletions: 1 }, body_markdown: marker, comments: [], links: [],
+        } };
       } },
       { kind: 'checks', draw: (row, label) => {
         const marker = `${label} build check`;
         return { marker, record: {
-          ref: { ...row.ref, id: `${row.ref.id}:1` }, name: marker, state: 'success',
+          ref: { ...row.ref, id: `pr-${row.ref.id}-check-1` }, name: marker, state: 'Passed',
+          native_state: 'SUCCESS', url: row.url,
           subject: { ref: row.ref, type: 'pull_request' },
         } };
       } },
       { kind: 'diff', draw: (_row, label) => {
         const marker = `src/${label.toLowerCase()}.ts`;
         return { marker, record: {
-          path: marker, status: 'modified', additions: 1, deletions: 1, truncated: false,
+          path: marker, status: 'Modified', binary: false, additions: 1, deletions: 1, truncated: false,
           patch: `diff --git a/${marker} b/${marker}\n--- a/${marker}\n+++ b/${marker}\n@@ -1 +1 @@\n-before\n+${label}\n`,
         } };
       } },
@@ -533,8 +585,12 @@ describe('App placed GitHub followers', () => {
   });
 
   it('issue row clicks update placed issue detail', async () => {
+    const issue = (row: typeof firstRecord, title: string) => ({
+      ...row, title, state: 'Open', native_state: 'OPEN',
+      url: `https://github.com/${row.ref.scope}/issues/${row.ref.id}`,
+    });
     await clickThroughFollowers({ kind: 'issue-list', panelType: 'issues', key: 'selected_issue' }, [
-      { ...firstRecord, title: 'Amber issue' }, { ...anotherRecord, title: 'Cobalt issue' },
+      issue(firstRecord, 'Amber issue'), issue(anotherRecord, 'Cobalt issue'),
     ], [
       { kind: 'issue-detail', draw: (row, label) => {
         const marker = `${label} issue description`;
