@@ -1705,6 +1705,362 @@ fn private_diff_page_lifetime(switch_space: bool) {
 }
 
 #[test]
+fn github_placed_pr_followers_track_list_selection() {
+    github_placed_selection(
+        "pull-requests",
+        "github-prs-repo",
+        "selected_pr",
+        &[
+            ("pr-detail", "github-pr-detail", "json"),
+            ("checks", "github-pr-checks", "json"),
+            ("diff", "github-pr-diff", "text"),
+        ],
+        r#"#!/bin/sh
+pr() {
+    printf '{"number":%s,"url":"https://github.com/acme/other/pull/%s","title":"%s","state":"OPEN","isDraft":false,"author":{"login":"dev"},"updatedAt":"2026-12-01T00:00:00Z","headRefName":"feature","baseRefName":"main","reviewDecision":"APPROVED","statusCheckRollup":[],"assignees":[],"additions":1,"deletions":0,"body":"%s","comments":[]}' "$1" "$1" "$2" "$3"
+}
+case "$*" in
+  'list acme/other 20')
+    printf '[%s,%s]\n' "$(pr 7 'First PR' '')" "$(pr 8 'Second PR' '')"
+    ;;
+  'pr-detail 7 github.com/acme/other') pr 7 'First PR' 'PR body seven' ;;
+  'pr-detail 8 github.com/acme/other') pr 8 'Second PR' 'PR body eight' ;;
+  'checks 7 github.com/acme/other'|'checks 8 github.com/acme/other')
+    printf '[{"name":"build-pr-%s","state":"SUCCESS","bucket":"pass","link":"","startedAt":"0001-01-01T00:00:00Z","completedAt":"0001-01-01T00:00:00Z"}]\n' "$2"
+    ;;
+  'diff 7 github.com/acme/other'|'diff 8 github.com/acme/other')
+    file="pr-$2.txt"
+    cat <<PATCH
+diff --git a/$file b/$file
+new file mode 100644
+index 0000000..abcd123
+--- /dev/null
++++ b/$file
+@@ -0,0 +1 @@
++patch for PR $2
+PATCH
+    ;;
+  *) printf 'unexpected fake gh arguments: %s\n' "$*" >&2; exit 92 ;;
+esac
+"#,
+        |panel, number, reference, record| match panel {
+            "pr-detail" => {
+                assert_eq!(record["pull_request"]["ref"], *reference);
+                let body = if number == 7 {
+                    "PR body seven"
+                } else {
+                    "PR body eight"
+                };
+                assert_eq!(record["body_markdown"], body);
+            }
+            "checks" => {
+                assert_eq!(record["subject"]["ref"], *reference);
+                assert_eq!(record["name"], format!("build-pr-{number}"));
+            }
+            "diff" => {
+                assert_eq!(record["path"], format!("pr-{number}.txt"));
+                let patch = record["patch"].as_str().unwrap();
+                let added = format!("+patch for PR {number}");
+                assert!(patch.lines().any(|line| line == added), "{patch}");
+                if number == 8 {
+                    assert!(!patch.contains("patch for PR 7"));
+                    assert!(!patch.contains("pr-7.txt"));
+                }
+            }
+            _ => unreachable!(),
+        },
+    );
+}
+
+#[test]
+fn github_placed_issue_follower_tracks_list_selection() {
+    github_placed_selection(
+        "issues",
+        "github-issues-repo",
+        "selected_issue",
+        &[("issue-detail", "github-issue-detail", "json")],
+        r#"#!/bin/sh
+issue() {
+    printf '{"number":%s,"url":"https://github.com/acme/other/issues/%s","title":"%s","state":"OPEN","labels":[],"assignees":[],"updatedAt":"2026-12-01T00:00:00Z","body":"%s","comments":[]}' "$1" "$1" "$2" "$3"
+}
+case "$*" in
+  'list acme/other 20')
+    printf '[%s,%s]\n' "$(issue 7 'First issue' '')" "$(issue 8 'Second issue' '')"
+    ;;
+  'issue-detail 7 github.com/acme/other') issue 7 'First issue' 'Issue body seven' ;;
+  'issue-detail 8 github.com/acme/other') issue 8 'Second issue' 'Issue body eight' ;;
+  *) printf 'unexpected fake gh arguments: %s\n' "$*" >&2; exit 92 ;;
+esac
+"#,
+        |_, number, reference, record| {
+            assert_eq!(record["issue"]["ref"], *reference);
+            let body = if number == 7 {
+                "Issue body seven"
+            } else {
+                "Issue body eight"
+            };
+            assert_eq!(record["body_markdown"], body);
+        },
+    );
+}
+
+fn github_placed_selection(
+    list: &str,
+    list_label: &str,
+    key: &str,
+    followers: &[(&str, &str, &str)],
+    gh: &str,
+    check_record: impl Fn(&str, u32, &Value, &Value),
+) {
+    let scratch = ShortTempDir::new();
+    let program = scratch.path().join("fixture-gh");
+    write_executable(&program, gh);
+    let mut entries = vec![json!({
+        "label":list_label,"program":program,"args":["list","{repo}","{limit}"],
+        "slots":{"repo":{"type":"string","pattern":"acme/other"},
+            "limit":{"type":"integer","min":1,"max":200}},
+        "output":"json","timeout_ms":1000,"ttl_ms":0
+    })];
+    for (panel, label, output) in followers {
+        entries.push(json!({
+            "label":label,"program":program,"args":[panel,"{number}","{repo}"],
+            "slots":{"number":{"type":"integer","min":1,"max":2147483647},
+                "repo":{"type":"string","pattern":"github\\.com/acme/other"}},
+            "output":output,"timeout_ms":1000,"ttl_ms":0
+        }));
+    }
+    let mut config = json!({"version":1,"cli":entries});
+    let parsed = parse_host_settings(&config.to_string()).unwrap();
+    for label in std::iter::once(list_label).chain(followers.iter().map(|&(_, label, _)| label)) {
+        config["approvals"][label] = json!(parsed.entry(label).unwrap().definition_hash);
+    }
+    let trust = Arc::new(FixedHostTrust::new());
+    install(&trust, "github");
+    let server = PanelServer::start(PanelServerConfig {
+        host_trust: Some(trust),
+        sources: Some(cli_broker(
+            &scratch,
+            Arc::new(FixedSettings::loaded(&config.to_string())),
+        )),
+        ..Default::default()
+    });
+    let space = &server.space.0;
+    let mut placed = Vec::new();
+    for (panel, plugin) in
+        std::iter::once(("list", list)).chain(followers.iter().map(|&(panel, _, _)| (panel, panel)))
+    {
+        placed.push(panel);
+        server.store.write_outside(
+            &server.space,
+            &format!("panels/{panel}/panel.json"),
+            json!({"version":1,"plugin":format!("github@2/{plugin}")})
+                .to_string()
+                .into_bytes(),
+        );
+    }
+    server.store.write_outside(
+        &server.space,
+        "layout.json",
+        json!({"version":1,"root":{"type":"tile","id":"main","panels":placed,"active":"list"}})
+            .to_string()
+            .into_bytes(),
+    );
+    server.store.write_outside(
+        &server.space,
+        "settings.json",
+        json!({"version":1,"settings":{"github.repo":"acme/other"}})
+            .to_string()
+            .into_bytes(),
+    );
+    server.spawn_terminal();
+    server.wait_listed(Path::new(space));
+    let (mut client, _) = WireClient::open(&server.socket);
+    let layout = watch(&mut client, space, 1);
+    for &(panel, _, _) in followers {
+        assert_inactive_tab(&layout, panel);
+    }
+    let hashes = receive_without_popup(&client, |message| match message {
+        DaemonMessage::Panels(panels) if panels.space == *space => placed
+            .iter()
+            .map(|&panel| {
+                let summary = panels.panels.iter().find(|item| item.id == panel)?;
+                let hash = summary.plugin.as_ref()?.manifest_hash.clone()?;
+                assert_eq!(summary.state, PanelState::Untrusted, "{summary:?}");
+                Some(hash)
+            })
+            .collect::<Option<Vec<_>>>(),
+        _ => None,
+    });
+    let mut requests = 2..;
+    for (panel, hash) in placed.into_iter().zip(hashes) {
+        let notices = approve(&mut client, space, panel, hash, requests.next().unwrap());
+        assert!(notices.iter().all(|notice| notice.views.is_empty()));
+    }
+
+    // Re-read the public draw: approval receipts can arrive after a loader publishes.
+    watch(&mut client, space, requests.next().unwrap());
+    let (mut list_offer, mut previous) = receive_without_popup(&client, |message| match message {
+        DaemonMessage::Panels(panels) if panels.space == *space => {
+            let list_offer = current_placed_offer(&panels, "list")?;
+            let previous = followers
+                .iter()
+                .map(|&(panel, _, _)| {
+                    current_placed_offer(&panels, panel).map(|offer| offer.result_id)
+                })
+                .collect::<Vec<_>>();
+            Some((list_offer.clone(), previous))
+        }
+        _ => None,
+    });
+    for (index, number) in [7, 8].into_iter().enumerate() {
+        let list = pull_placed_result(
+            &mut client,
+            space,
+            "list",
+            &list_offer,
+            requests.next().unwrap(),
+        );
+        assert_eq!(list["records"].as_array().unwrap().len(), 2, "{list}");
+        let reference = &list["records"][index]["ref"];
+        assert_eq!(reference, &github_ref(number));
+        let request = RequestId(requests.next().unwrap());
+        client.send(&ClientMessage::SelectDetailRow(SelectDetailRow::new(
+            request,
+            space.clone(),
+            key.to_owned(),
+            SelectionJson::new(reference.to_string()).unwrap(),
+            "list".to_owned(),
+            list_offer.result_id,
+            list_offer.result_id,
+            index as u16,
+            list_offer.target_generation,
+        )));
+
+        // Retain the latest matching public snapshot even if it precedes the receipt.
+        let mut selected = false;
+        let mut public = None;
+        let (next_list, offers) = receive_without_popup(&client, |message| {
+            match message {
+                DaemonMessage::DetailRowSelected(reply) if reply.request == request => {
+                    assert_eq!(reply.space, *space);
+                    assert_eq!(reply.key, key);
+                    let DetailRowSelectedOutcome::Applied {
+                        value,
+                        detail_outcome,
+                    } = reply.outcome
+                    else {
+                        panic!("{reference}: expected an applied selection, got {reply:?}");
+                    };
+                    assert_eq!(detail_outcome, DetailOutcome::Pinned, "{reference}");
+                    assert_eq!(
+                        &serde_json::from_str::<Value>(value.as_str()).unwrap(),
+                        reference
+                    );
+                    selected = true;
+                }
+                DaemonMessage::Error(error) if error.request == Some(request) => {
+                    panic!("{reference}: {error:?}");
+                }
+                DaemonMessage::Panels(panels)
+                    if panels.space == *space && panels.request.is_none() =>
+                {
+                    let next_list = current_placed_offer(&panels, "list").cloned();
+                    let offers = followers
+                        .iter()
+                        .zip(&previous)
+                        .map(|(&(panel, _, _), &old)| {
+                            current_placed_offer(&panels, panel)
+                                .filter(|offer| Some(offer.result_id) != old)
+                                .cloned()
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    public = next_list.zip(offers);
+                }
+                _ => {}
+            }
+            if selected {
+                public.take()
+            } else {
+                None
+            }
+        });
+        for ((&(panel, _, _), offer), old) in followers.iter().zip(&offers).zip(&mut previous) {
+            let result =
+                pull_placed_result(&mut client, space, panel, offer, requests.next().unwrap());
+            // These fixtures each produce one record. Requiring that record rules out
+            // retaining A alongside B, as well as leaving A on screen instead of B.
+            let records = result["records"].as_array().unwrap();
+            assert_eq!(
+                records.len(),
+                1,
+                "{panel} after selecting {reference}: {result}"
+            );
+            check_record(panel, number, reference, &records[0]);
+            *old = Some(offer.result_id);
+        }
+        list_offer = next_list;
+    }
+}
+
+#[track_caller]
+fn receive_without_popup<T>(
+    client: &WireClient,
+    mut take: impl FnMut(DaemonMessage) -> Option<T>,
+) -> T {
+    receive(client, ANSWER_WAIT, |message| {
+        if let DaemonMessage::DetailModalState(state) = &message {
+            assert!(state.views.is_empty(), "unexpected popup: {state:?}");
+        }
+        take(message)
+    })
+}
+
+fn current_placed_offer<'a>(panels: &'a Panels, panel: &str) -> Option<&'a ResultAnnouncement> {
+    let follower = panels.panels.iter().find(|item| item.id == panel)?;
+    assert_ne!(
+        follower.state,
+        PanelState::Failed,
+        "{panel}: {:?}",
+        follower.error
+    );
+    follower
+        .plugin
+        .as_ref()?
+        .announcement
+        .as_ref()
+        .filter(|offer| offer.mark == ResultMark::Current)
+}
+
+fn pull_placed_result(
+    client: &mut WireClient,
+    space: &str,
+    panel: &str,
+    offer: &ResultAnnouncement,
+    id: u64,
+) -> Value {
+    let request = RequestId(id);
+    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request,
+        space: space.to_owned(),
+        panel: panel.to_owned(),
+        result_id: offer.result_id,
+    }));
+    receive_without_popup(client, |message| match message {
+        DaemonMessage::PanelResult(reply) if reply.request == request => {
+            assert_eq!(reply.space, space);
+            assert_eq!(reply.panel, panel);
+            assert_eq!(reply.result_id, offer.result_id);
+            assert_eq!(reply.descriptor_hash, offer.descriptor_hash);
+            Some(serde_json::from_str(reply.result.as_str()).unwrap())
+        }
+        DaemonMessage::Error(error) if error.request == Some(request) => {
+            panic!("{panel} offer {offer:?}: {error:?}");
+        }
+        _ => None,
+    })
+}
+
+#[test]
 fn github_issue_detail_routes_to_the_row_repository_under_separate_cli_approval() {
     let scratch = ShortTempDir::new();
     let program = scratch.path().join("fixture-gh");
