@@ -205,6 +205,41 @@ fn ask(
     page_answer(world, client, request)
 }
 
+/// The answers to `requests`, in whatever order they arrive: runs that finish together may
+/// publish in any order, and `next` drops every message it doesn't pick.
+fn page_answers(
+    world: &World,
+    client: &WireClient,
+    requests: std::ops::Range<u64>,
+) -> std::collections::BTreeMap<u64, Result<PageRequested, ErrorMessage>> {
+    let mut answers = std::collections::BTreeMap::new();
+    while answers.len() < requests.end.saturating_sub(requests.start) as usize {
+        let (request, answer) = world
+            .next(client, ANSWER_WAIT, |message| match message {
+                DaemonMessage::PageRequested(answer)
+                    if requests.contains(&answer.request.0)
+                        && !answers.contains_key(&answer.request.0) =>
+                {
+                    Some((answer.request.0, Ok(answer.clone())))
+                }
+                DaemonMessage::Error(error) => error
+                    .request
+                    .filter(|r| requests.contains(&r.0) && !answers.contains_key(&r.0))
+                    .map(|r| (r.0, Err(error.clone()))),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                let missing: Vec<u64> = requests
+                    .clone()
+                    .filter(|r| !answers.contains_key(r))
+                    .collect();
+                panic!("requests {missing:?} were never answered")
+            });
+        answers.insert(request, answer);
+    }
+    answers
+}
+
 fn outcome(answer: Result<PageRequested, ErrorMessage>) -> PageRequestedOutcome {
     answer.expect("a page_requested").outcome
 }
@@ -468,8 +503,8 @@ fn a_connection_may_have_four_page_requests_outstanding() {
     }
     assert!(world.engine.wait_for_runs(9));
     world.finish(8, &page_text(&["z"], None));
-    for request in 60..64 {
-        published(page_answer(&world, &client, request));
+    for answer in page_answers(&world, &client, 60..64).into_values() {
+        published(answer);
     }
     send_page(&mut client, &world.space, 65, "pages-5", "c2");
     assert!(world.engine.wait_for_runs(10));
