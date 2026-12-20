@@ -6,7 +6,9 @@ Combine has three parts:
 - **`combine`**, the CLI on the same machines. It holds `combine mcp` (the agents' MCP shim), `combine approvals`, `combine plugin install` and `combine trust`.
 - **Combine**, the desktop app. It runs where you sit (a *client*) and reaches each agent host's daemon over SSH, or over a Unix socket on the same machine.
 
-One machine can be both an agent host and a client. `SPEC.md` is the design; [daemon.md](daemon.md) covers the daemon in more depth.
+One machine can be both an agent host and a client. Install herdr-core, `combined`, `combine` and the daemon service on each agent host, then install the desktop app on your client and list your hosts in `hosts.json`.
+
+`SPEC.md` is the design; [daemon.md](daemon.md) covers running the daemon from source on macOS; [guide.md](guide.md) covers everyday use once Combine is running.
 
 ## Supported platforms
 
@@ -17,9 +19,9 @@ One machine can be both an agent host and a client. `SPEC.md` is the design; [da
 | Linux, x86_64 | `combined-<version>-x86_64-unknown-linux-gnu.tar.gz` | `.AppImage` or `.deb` of the same name |
 | Linux, arm64 | `combined-<version>-aarch64-unknown-linux-gnu.tar.gz` | `.AppImage` or `.deb` of the same name |
 
-Every file is on the [GitHub release](https://github.com/SquashMerge/combine/releases), with `SHA256SUMS`. The Linux builds are made on Ubuntu 24.04 and need its glibc (2.39) or newer. The macOS app is signed ad hoc, not with an Apple Developer ID, and isn't notarized (see "Install the app").
+Every file is on the [GitHub release](https://github.com/SquashMerge/combine/releases), alongside `SHA256SUMS`. The Linux builds are made on Ubuntu 24.04 and need its glibc (2.39) or newer. The macOS app is signed ad hoc (not with an Apple Developer ID) and isn't notarized; see [Install the app](#5-install-the-app).
 
-On Linux the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. Everything else is the same.
+On Linux, the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. It also can't open links in your browser yet ([#413](https://github.com/SquashMerge/combine/issues/413)), and its global shortcuts use the Super key instead of Ctrl ([#414](https://github.com/SquashMerge/combine/issues/414)). On a Linux agent host, the daemon can't launch stdio MCP servers for plugin loaders; HTTPS MCP servers work. See the [user guide](guide.md) for details.
 
 ## Requirements
 
@@ -35,7 +37,9 @@ On every agent host, install herdr-core with its own installer:
 curl -fsSL https://releases.herdr.dev/core/install.sh | sh
 ```
 
-It installs `~/.local/bin/herdr-core` (on macOS, a link to the binary inside `Herdr Core.app`), for macOS and Linux on x86_64 and arm64. It adds the short name `hc` beside it only when no `hc` exists already, since some systems ship another program by that name; this page uses the full path, which is always there. `HC_VERSION=0.1.23` picks a version; `herdr-core update` updates it later. Then start the core and check it:
+This installs `~/.local/bin/herdr-core` (on macOS, a link to the binary inside `Herdr Core.app`), for macOS and Linux on x86_64 and arm64. It adds the short name `hc` beside it only when no `hc` exists already, since some systems ship another program by that name; this guide uses the full path, which is always there.
+
+Set `HC_VERSION=0.1.23` to pick a specific version, and run `herdr-core update` to update it later. Start the core and check that it is running:
 
 ```sh
 ~/.local/bin/herdr-core server start
@@ -46,7 +50,7 @@ On Linux, herdr-core runs the core as a systemd user service and turns on linger
 
 ## 2. Install `combined` and `combine`
 
-Pick the release and the host's platform, then download the tarball and the checksum list, check the tarball against its line in `SHA256SUMS`, and only then unpack it and install both binaries. This page installs them into `~/.local/bin`, beside herdr-core. The commands in parentheses run in a subshell with `set -e`, so a failed download, a missing checksum line or a mismatch stops everything after it and nothing is installed:
+Pick the release version and your host's target, then download the tarball and `SHA256SUMS`. The script below verifies the checksum before unpacking and installing both binaries into `~/.local/bin`, beside herdr-core. Because the block runs in a subshell with `set -eu`, a failed download, missing checksum line or checksum mismatch stops immediately and installs nothing:
 
 ```sh
 version=0.1.0
@@ -69,11 +73,11 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 )
 ```
 
-Keep the subshell on its own: put it to the left of `&&` or `||`, or in an `if`, and the shell ignores `set -e` inside it, so the steps after a failure run anyway.
+Keep the subshell on its own: if you place it to the left of `&&` or `||`, or inside an `if`, the shell ignores `set -e` and runs later steps even after a failure.
 
-On macOS, a binary downloaded with a browser is quarantined; `curl` doesn't set the flag. If macOS refuses to run one, clear it: `xattr -d com.apple.quarantine ~/.local/bin/combined ~/.local/bin/combine`.
+On macOS, files downloaded with a browser are quarantined (`curl` does not set the flag). If macOS refuses to run a binary, clear the flag: `xattr -d com.apple.quarantine ~/.local/bin/combined ~/.local/bin/combine`.
 
-The tarball also holds the service file for the platform (`com.squashmerge.combined.plist` on macOS, `combined.service` on Linux), plus `LICENSE` and `THIRD-PARTY-NOTICES.txt` (Combine's license and the notices for the third-party code built into it), which the steps above keep in `~/.local/share/doc/combined/`.
+The tarball also includes `LICENSE` and `THIRD-PARTY-NOTICES.txt` (Combine's license and third-party notices), which the script above installs into `~/.local/share/doc/combined/`, and the platform's service file (`com.squashmerge.combined.plist` on macOS, `combined.service` on Linux), which you install in [step 4](#4-run-the-daemon-as-a-service).
 
 ## 3. Configure the daemon (optional)
 
@@ -92,7 +96,7 @@ The tarball also holds the service file for the platform (`com.squashmerge.combi
 | `data_dir` | the daemon's data directory | `~/Library/Application Support/com.squashmerge.combined` (on Linux too, for now) |
 | `socket` | the daemon's socket, at most 103 bytes | `<data_dir>/combined.sock` |
 
-Set `herdr_core_socket` when herdr-core doesn't run in its default session, or when the service manager starts the daemon without the variables above. To find the socket of the default core, look for `default.sock` under `$XDG_RUNTIME_DIR/herdr-core/` (Linux) or `~/.local/state/herdr-core/default/` (macOS). [daemon.md](daemon.md) lists every rule and exit code.
+Set `herdr_core_socket` if herdr-core runs in a non-default session, or if your service manager starts `combined` without the environment variables above. The default core's socket is `default.sock` under `$XDG_RUNTIME_DIR/herdr-core/` (Linux) or `~/.local/state/herdr-core/default/` (macOS). See [daemon.md](daemon.md) for every field rule and exit code.
 
 ## 4. Run the daemon as a service
 
@@ -112,7 +116,10 @@ launchctl print "gui/$(id -u)/com.squashmerge.combined" | head -20
 tail ~/Library/Logs/combined.log
 ```
 
-launchd starts the daemon with a minimal environment, so the herdr-core socket is the default unless `daemon.json` names one. To restart it after an upgrade: `launchctl kickstart -k gui/$(id -u)/com.squashmerge.combined`. To remove it: `launchctl bootout gui/$(id -u)/com.squashmerge.combined`, then delete the plist.
+launchd starts the daemon with a minimal environment, so it uses the default herdr-core socket unless `daemon.json` names another one.
+
+- **Restart after an upgrade:** `launchctl kickstart -k gui/$(id -u)/com.squashmerge.combined`
+- **Remove the service:** `launchctl bootout gui/$(id -u)/com.squashmerge.combined`, then delete the plist.
 
 ### Linux: systemd user service
 
@@ -127,13 +134,16 @@ systemctl --user status combined.service
 journalctl --user -u combined.service -n 20
 ```
 
-A user service gets `XDG_RUNTIME_DIR`, so it finds the default core's socket the way herdr-core does. For the daemon to keep running after you log out, as herdr-core does, lingering must be on (herdr-core turns it on; check with `loginctl show-user "$USER" -p Linger`). To restart it after an upgrade: `systemctl --user restart combined.service`. To remove it: `systemctl --user disable --now combined.service`, then delete the unit.
+A systemd user service receives `XDG_RUNTIME_DIR`, so it finds the default core's socket the same way herdr-core does. For the daemon to keep running after you log out (as herdr-core does), lingering must be on; herdr-core enables it automatically, and you can check with `loginctl show-user "$USER" -p Linger`.
+
+- **Restart after an upgrade:** `systemctl --user restart combined.service`
+- **Remove the service:** `systemctl --user disable --now combined.service`, then delete the unit.
 
 ## 5. Install the app
 
 ### macOS
 
-Download the zip for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel) and check it against `SHA256SUMS`. Only then is it unpacked, into a staging folder beside the destination, and only once `Combine.app` is there does it replace an installed copy; if the swap fails, the old copy is put back. As above, the subshell stops at the first failure:
+Download the zip for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel) and verify it against `SHA256SUMS`. The script unpacks into a staging folder beside the destination and swaps `Combine.app` into place only after verifying it exists; if the move fails, it restores the previous copy. As above, the subshell stops at the first failure:
 
 ```sh
 version=0.1.0
@@ -165,13 +175,13 @@ A failed unpack leaves the installed app as it was, with a `.Combine.*` staging 
 
 `curl` sets no quarantine flag, so a copy installed this way opens like any other app.
 
-**Downloaded with a browser:** the app is signed ad hoc, not with an Apple Developer ID, and isn't notarized, so macOS blocks the first launch of a quarantined copy: it says Apple could not verify that Combine is free of malware. Check the zip against `SHA256SUMS` first, then allow it once:
+**If you downloaded with a browser:** the app is signed ad hoc (not with an Apple Developer ID) and isn't notarized, so macOS blocks the first launch of a quarantined copy with a warning that Apple could not verify it is free of malware. Check the zip against `SHA256SUMS` first, then allow it once:
 
-1. Open Combine, and close the warning.
-2. In System Settings, Privacy & Security, find the note that Combine was blocked and click Open Anyway.
+1. Open Combine, then close the warning.
+2. Open **System Settings → Privacy & Security**, find the note that Combine was blocked, and click **Open Anyway**.
 3. Confirm the prompt to open Combine.
 
-After that the app opens normally. An update downloaded the same way asks once more. If Open Anyway doesn't appear, clear the flag yourself after checking the zip: `xattr -dr com.apple.quarantine /Applications/Combine.app`.
+After that, Combine opens normally. An update downloaded with a browser asks once more. If **Open Anyway** doesn't appear, clear the quarantine flag after checking the zip: `xattr -dr com.apple.quarantine /Applications/Combine.app`.
 
 The app carries `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `Combine.app/Contents/Resources/`.
 
@@ -201,8 +211,8 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 )
 ```
 
-- **Debian or Ubuntu:** `apt` pulls in WebKitGTK. The app's command is `combine-app`.
-- **AppImage:** run `~/.local/bin/Combine.AppImage`, or just `Combine.AppImage` once `~/.local/bin` is on your `PATH` (Ubuntu's default `~/.profile` adds it when the folder exists at login; otherwise add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile). It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without it, run it with `--appimage-extract-and-run`.
+- **Debian or Ubuntu:** `apt` pulls in WebKitGTK. Launch the app with `combine-app`.
+- **AppImage:** run `~/.local/bin/Combine.AppImage`, or `Combine.AppImage` once `~/.local/bin` is on your `PATH` (Ubuntu's default `~/.profile` adds it when the folder exists at login; otherwise add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile). It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without FUSE 2, pass `--appimage-extract-and-run`.
 
 The Debian package and the AppImage carry `LICENSE` and `THIRD-PARTY-NOTICES.txt` in the app's folder under `/usr/lib/`.
 
@@ -211,7 +221,7 @@ The Debian package and the AppImage carry `LICENSE` and `THIRD-PARTY-NOTICES.txt
 The app reads its hosts from `hosts.json` in its data directory when it starts:
 
 - macOS: `~/Library/Application Support/com.squashmerge.combine/hosts.json`
-- Linux: `~/.local/share/com.squashmerge.combine/hosts.json`
+- Linux: `~/.local/share/com.squashmerge.combine/hosts.json` by default; if `XDG_DATA_HOME` is set to an absolute path, the app reads `$XDG_DATA_HOME/com.squashmerge.combine/hosts.json` instead
 
 Create the file by hand, then restart the app. The order of `hosts` is the order of the rail. Each entry has a unique `name` and exactly one of `socket` or `ssh`:
 
@@ -241,9 +251,9 @@ Create the file by hand, then restart the app. The order of `hosts` is the order
 - **`ssh`**: a daemon on another machine, as an SSH destination: a host name, `user@host`, or a `Host` alias from `~/.ssh/config`. The app runs `ssh -T -o BatchMode=yes <ssh> <combined_path> connect`.
 - **`combined_path`**: the absolute path of `combined` on that host. SSH sessions without a terminal don't read your shell's `PATH`, so a bare name doesn't work. The default is `/opt/homebrew/bin/combined`; set it whenever you installed elsewhere, as this page does.
 
-`BatchMode=yes` means the app can't answer prompts. Before you add an SSH host, log in once in a terminal (`ssh homebox`) to accept its host key after checking the fingerprint, and keep your key in the agent (`ssh-add`). [daemon.md](daemon.md), "Which ssh to use for the bridge", explains which SSH setup keeps typing latency low.
+`BatchMode=yes` means the app cannot answer interactive prompts. Before adding an SSH host, log in once in a terminal (`ssh homebox`) to verify its fingerprint and accept its host key, and keep your key loaded in `ssh-agent` (`ssh-add`). See [daemon.md](daemon.md), "Which ssh to use for the bridge", for SSH setups that keep typing latency low.
 
-The app records each host's ID in `hosts.json` on first contact and refuses that entry if the host later reports another ID.
+On first contact, the app records each host's ID in `hosts.json` and refuses that entry if the host later reports a different ID.
 
 ## 7. First-run check
 
@@ -264,13 +274,22 @@ printf '\000\000\000\047\001{"type":"hello","protocol_version":22}' \
   | ssh -T -o BatchMode=yes homebox /home/me/.local/bin/combined connect | xxd | head
 ```
 
-Then start some agents in herdr-core on the host (`~/.local/bin/herdr-core run --bg claude`, for example), open the app, and the host's spaces and terminals appear in the rail. A host that can't be reached shows why under its name, with a Retry button.
+Then start some agents in herdr-core on the host (for example `~/.local/bin/herdr-core run --bg claude`) and open Combine. The host's spaces and terminals appear in the rail. If a host can't be reached, the rail shows why under its name along with a **Retry** button.
 
-To let agents build panels, register the MCP shim per project, never user-global: in the project's `.mcp.json`, an entry whose `command` is `combine` (or its absolute path, if `~/.local/bin` isn't on the agents' `PATH`) and whose `args` is `["mcp"]`; or `claude mcp add --scope project combine -- combine mcp`. SPEC.md, "Agent integration", describes the tools it serves.
+### Register the MCP server (per project)
+
+To let agents build panels, register the `combine mcp` shim per project, never user-global:
+
+- In the project's `.mcp.json`, add an entry with `"command": "combine"` (or its absolute path if `~/.local/bin` isn't on the agents' `PATH`) and `"args": ["mcp"]`; or
+- For Claude Code, run `claude mcp add --scope project combine -- combine mcp`.
+
+See [guide.md](guide.md) for everyday use, [plugins.md](plugins.md) for writing plugins, and `SPEC.md`, "Agent integration", for the full MCP specification.
 
 ## Upgrading
 
-Replace `combined` and `combine` with the new release's, then restart the service (above). Replace `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `~/.local/share/doc/combined/` too. The app and every daemon it connects to must speak the same protocol version: until Combine promises compatibility, upgrade the app and all daemons together. A mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host.
+Replace `combined` and `combine` with the new release's binaries, replace `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `~/.local/share/doc/combined/`, and restart the service (see [Run the daemon as a service](#4-run-the-daemon-as-a-service)).
+
+The app and every daemon it connects to must speak the same protocol version. Until Combine promises cross-version compatibility, upgrade the app and all daemons together; a mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host.
 
 ## Building from source
 
