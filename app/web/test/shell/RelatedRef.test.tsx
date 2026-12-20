@@ -347,6 +347,33 @@ it('open', async () => {
   expect(app.selection()).toMatchObject({ selected_issue: JSON.stringify(REF) });
 });
 
+it('close falls back to the panel when the origin link was disabled in place', async () => {
+  const app = await placed(linkedIssue);
+  const control = linkControl();
+  userInput(control);
+  const [owner] = app.owners;
+  app.accept(owner!);
+  await app.settle(owner!);
+  await loadDestination(owner!);
+  const heading = screen.getByRole('heading', { name: 'Related issue' });
+  // The source's refresh fails: the placed draw stays shown, greyed, and its offer is no longer current,
+  // so the same link is disabled in place while the popup is open.
+  const announcement = app.source.plugin!.announcement!;
+  app.offer([{ ...app.source, plugin: { ...app.source.plugin!, announcement: { ...announcement, mark: 'failed' } } }]);
+  const panel = control.closest<HTMLElement>('.data-panel[data-panel-id]')!;
+  await waitFor(() => expect(control.getAttribute('aria-disabled')).toBe('true'));
+  expect(control.isConnected).toBe(true);
+  expect(control.hasAttribute('tabindex')).toBe(false);
+  expect(panel.dataset.panelId).toBe(app.source.id);
+  expect(screen.getByText(sourceIssue.title).isConnected).toBe(true);
+  expect(modal()).not.toBeNull();
+  expect(document.activeElement).toBe(heading);
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  expect(modal()).toBeNull();
+  expect(document.activeElement).toBe(panel);
+  expect(app.selection()).toMatchObject({ selected_issue: JSON.stringify(REF) });
+});
+
 it('replace', async () => {
   const app = await popup({ ...linkedIssue, type: 'pull_request' });
   const original = modal();

@@ -2039,8 +2039,14 @@ export function App({
     if (origin.kind === 'related') {
       const panel = [...canvas.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]')].find((node) =>
         node.dataset.panelId === origin.panel && viewElementIsLive(node));
-      const target = canvas.contains(origin.element) && viewElementIsLive(origin.element) ? origin.element : panel ?? canvas;
-      target.focus({ preventScroll: true });
+      // The link can stay visible but be disabled in place (no tabindex), so try each target and
+      // keep the first that actually takes focus: the link, then its panel, then the canvas.
+      const link = canvas.contains(origin.element) && viewElementIsLive(origin.element) ? origin.element : undefined;
+      for (const target of [link, panel, canvas]) {
+        if (target === undefined) continue;
+        target.focus({ preventScroll: true });
+        if (document.activeElement === target) return;
+      }
       return;
     }
     const findOrigin = () => {
