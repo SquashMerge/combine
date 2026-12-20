@@ -743,6 +743,8 @@ fn related_ref_current_entry() {
                 );
                 let mut noncanonical = github_ref(7);
                 noncanonical["id"] = json!("07");
+                let mut mixed_case = github_ref(7);
+                mixed_case["scope"] = json!("Acme/Other");
                 let mut unsupported = github_ref(7);
                 unsupported["backend"] = json!("other");
                 let entries = |first| {
@@ -753,6 +755,7 @@ fn related_ref_current_entry() {
                         link("check", github_ref(7)),
                         link(kind, noncanonical.clone()),
                         link(kind, unsupported.clone()),
+                        link(kind, mixed_case.clone()),
                     ])
                 };
                 let result = linked_record(&draw.value, pr, entries(81), entries(91));
@@ -773,29 +776,29 @@ fn related_ref_current_entry() {
                 ));
                 refused(&foreign, 21, ErrorCode::InvalidRequest);
 
-                for (request, index) in (20..).zip([2, 3, 4, 5, 6]) {
+                for (request, index) in (20..).zip(2..=7) {
                     let bad = source.locator(&space, request, list, index);
                     draw.owner.send(&ClientMessage::SelectRelatedDetail(bad));
                     refused(&draw.owner, request, ErrorCode::InvalidRequest);
                 }
-                for request in 25..29 {
+                for request in 26..30 {
                     let mut bad = source.locator(&space, request, list, 1);
                     match request {
-                        25 => bad.target_generation = None,
-                        26 => bad.target_generation = Some(u64::MAX),
-                        27 => bad.related.source_activation = Some(RequestId(u64::MAX)),
+                        26 => bad.target_generation = None,
+                        27 => bad.target_generation = Some(u64::MAX),
+                        28 => bad.related.source_activation = Some(RequestId(u64::MAX)),
                         _ => bad.first_result_id = u64::MAX,
                     }
                     draw.owner.send(&ClientMessage::SelectRelatedDetail(bad));
                     refused(&draw.owner, request, ErrorCode::InvalidRequest);
                 }
                 if private {
-                    let mut missing = source.locator(&space, 29, list, 1);
+                    let mut missing = source.locator(&space, 30, list, 1);
                     missing.related.source_activation = None;
                     draw.owner
                         .send(&ClientMessage::SelectRelatedDetail(missing));
-                    refused(&draw.owner, 29, ErrorCode::InvalidRequest);
-                    assert!(manifest(&mut draw.owner, &space, &source.panel, 30).approved);
+                    refused(&draw.owner, 30, ErrorCode::InvalidRequest);
+                    assert!(manifest(&mut draw.owner, &space, &source.panel, 31).approved);
                 }
 
                 // The bytes have not changed, but the old result/target is no longer this offer.
@@ -837,20 +840,90 @@ fn related_ref_current_entry() {
             }
         }
     }
+
+    let mut draw = Draw::open(
+        "github",
+        "github@2/issues",
+        json!({}),
+        json!({}),
+        github_ref(7),
+        false,
+    );
+    let body = linked_record(
+        &draw.value,
+        false,
+        json!([link("issue", github_ref(9))]),
+        json!([]),
+    );
+    let mut source = publish_placed_source(&mut draw, body, false);
+    let space = draw.server.space.0.clone();
+    draw.owner
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    draw.owner
+        .send(&ClientMessage::SelectRelatedDetail(source.locator(
+            &space,
+            7,
+            RelatedDetailList::Detail,
+            0,
+        )));
+    refused(&draw.owner, 7, ErrorCode::InvalidRequest);
+    watch(&mut draw.owner, &space, 8);
+    source.offer = placed_offer(&draw.owner, &source.panel, None);
+    let original = draw.value.clone();
+    assert_related_value_held(&mut draw, 9, &original);
+    let held = github_ref(8);
+    draw.owner.send(&ClientMessage::SetSelection(SetSelection {
+        request: RequestId(10),
+        space: space.clone(),
+        key: draw.key.to_owned(),
+        value: SelectionJson::new(held.to_string()).unwrap(),
+        reason: SelectionReason::Gesture,
+        expected: None,
+    }));
+    let old_id = source.offer.result_id;
+    source.offer = receive(&draw.owner, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Panels(panels) => panels
+            .panels
+            .into_iter()
+            .find(|panel| panel.id == source.panel)?
+            .plugin?
+            .announcement
+            .filter(|offer| offer.mark == ResultMark::Stale && offer.result_id == old_id),
+        _ => None,
+    });
+    // Use even the newly announced target generation, not a stamp from before the gesture.
+    draw.owner
+        .send(&ClientMessage::SelectRelatedDetail(source.locator(
+            &space,
+            11,
+            RelatedDetailList::Detail,
+            0,
+        )));
+    refused(&draw.owner, 11, ErrorCode::InvalidRequest);
+    assert_related_value_held(&mut draw, 12, &held);
 }
 
 #[test]
 fn related_ref_ordinary_route() {
-    for (pin, installed) in [
-        (None, true),
-        (Some("list"), true),
-        (Some("jira"), true),
-        (None, false),
+    for (pin, installed, starter) in [
+        (None, true, true),
+        (Some("list"), true, true),
+        (Some("jira"), true, true),
+        (None, false, false),
+        (None, true, false),
     ] {
         let trust = Arc::new(FixedHostTrust::new());
         install(&trust, "github");
         if installed {
-            install(&trust, "jira");
+            install_variant(&trust, Scope::Host, "jira", |manifest| {
+                manifest["panels"]["issue-alias"] = manifest["panels"]["issue-detail"].clone();
+                if !starter {
+                    manifest["panels"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("issue-detail");
+                }
+            });
         }
         let site = if pin.is_some() {
             "override.atlassian.net"
@@ -890,8 +963,8 @@ fn related_ref_ordinary_route() {
             place_detail(
                 &mut draw,
                 "unrelated",
-                "jira@2/issue-detail",
-                json!({"site":"different.atlassian.net"}),
+                "jira@2/issue-alias",
+                json!({"site":site}),
                 "source",
                 10,
             );
@@ -901,7 +974,7 @@ fn related_ref_ordinary_route() {
         draw.owner
             .send(&ClientMessage::SelectRelatedDetail(request));
         let outcome = related_receipt(&draw.owner, 20, "selected_issue", &target);
-        let panel = match (pin, installed) {
+        let panel = match (pin, starter) {
             (_, false) => {
                 assert_eq!(outcome, DetailOutcome::Unavailable);
                 assert_related_value_held(&mut draw, 24, &target);
@@ -1073,6 +1146,12 @@ fn assert_related_value_held(draw: &mut Draw, request: u64, expected: &Value) {
 
 #[test]
 fn related_ref_replacement_anchor() {
+    for lose_agreement in [false, true] {
+        assert_related_anchor_after_source_loss(lose_agreement);
+    }
+}
+
+fn assert_related_anchor_after_source_loss(lose_agreement: bool) {
     let mut draw = Draw::open(
         "github",
         "github@2/issues",
@@ -1124,8 +1203,30 @@ fn related_ref_replacement_anchor() {
     let pulled = pull_result(&mut draw.owner, &space, &published.views[0], 22);
     assert_eq!(pulled["records"], record["records"]);
 
-    ordinary_gesture(&mut draw, 23, &github_ref(24));
-    snapshot(&draw.owner, 20, |state| state.views.is_empty());
+    if lose_agreement {
+        let kind = json!({
+            "version": 1, "title": "Other setter", "record": "combine/issue@1", "view": {},
+            "selection": { "sets": "selected_issue", "value": "/title", "schema":
+                combined::core::RecordTypeRegistry::shipped().unwrap().schema(combined::core::RecordType::Issue).json()["properties"]["ref"] }
+        });
+        draw.trust.install(Scope::Host, &[
+            ("plugin.json", r#"{"version":1,"name":"other-setter","release":"1.0.0","kinds":["issue"],"panels":{"issues":{"title":"Other setter","kind":"other-setter@1/issue","loader":"l.js"}}}"#),
+            ("kinds/issue.json", &kind.to_string()),
+            ("l.js", "export default () => [];"),
+        ]);
+        draw.server.store.write_outside(
+            &draw.server.space,
+            "panels/other/panel.json",
+            json!({"version":1,"plugin":"other-setter@1/issues"})
+                .to_string()
+                .into_bytes(),
+        );
+        snapshot(&draw.owner, 20, |state| state.views.is_empty());
+        assert_related_value_held(&mut draw, 23, &target);
+    } else {
+        ordinary_gesture(&mut draw, 23, &github_ref(24));
+        snapshot(&draw.owner, 20, |state| state.views.is_empty());
+    }
     draw.owner
         .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
             request: RequestId(24),

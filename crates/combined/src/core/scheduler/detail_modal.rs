@@ -25,6 +25,7 @@ pub(super) struct DetailTarget {
     turn: Option<u64>,
     title: String,
     reads: Vec<String>,
+    related: Option<RefKey>,
 }
 
 struct DetailSpec {
@@ -71,7 +72,11 @@ impl RelatedDetailRef {
         self.kind.selection_key()
     }
 
-    fn kinds(&self) -> &'static [&'static str] {
+    pub(crate) fn agreed(&self, space: &SpaceId, selections: &SelectionStore) -> bool {
+        selections.agrees_on_starter_ref(space, self.kind)
+    }
+
+    fn panel_types(&self) -> &'static [&'static str] {
         match self.kind {
             RefKey::Issue => &["issue-detail"],
             RefKey::PullRequest => &["pr-detail", "checks", "diff"],
@@ -103,21 +108,21 @@ impl RelatedDetailRef {
     }
 
     fn from_link(link: &Value) -> Option<Self> {
-        static REPO: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\.\.[A-Za-z0-9._-]{1,98})$").unwrap()
+        static REPO: LazyLock<Option<Regex>> = LazyLock::new(|| {
+            Regex::new(r"^[a-z0-9][a-z0-9-]{0,38}/([a-z0-9_][a-z0-9._-]{0,99}|\.[a-z0-9_-][a-z0-9._-]{0,98}|\.\.[a-z0-9._-]{1,98})$").ok()
         });
-        static JIRA_SITE: LazyLock<Regex> = LazyLock::new(|| {
+        static JIRA_SITE: LazyLock<Option<Regex>> = LazyLock::new(|| {
             Regex::new(
                 r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$",
             )
-            .unwrap()
+            .ok()
         });
-        static JIRA_KEY: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,15}$").unwrap());
-        static WORKSPACE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").unwrap());
-        static LINEAR_KEY: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0,15}-[1-9][0-9]{0,15}$").unwrap());
+        static JIRA_KEY: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,15}$").ok());
+        static WORKSPACE: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").ok());
+        static LINEAR_KEY: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0,15}-[1-9][0-9]{0,15}$").ok());
         let kind = match link.get("type")?.as_str()? {
             "issue" => RefKey::Issue,
             "pull_request" => RefKey::PullRequest,
@@ -132,7 +137,7 @@ impl RelatedDetailRef {
         let (backend, major) = match (backend, kind) {
             ("github", _)
                 if site == "github.com"
-                    && REPO.is_match(scope)
+                    && REPO.as_ref()?.is_match(scope)
                     && id
                         .as_bytes()
                         .first()
@@ -144,15 +149,17 @@ impl RelatedDetailRef {
             }
             ("jira", RefKey::Issue)
                 if site.len() <= 253
-                    && JIRA_SITE.is_match(site)
-                    && JIRA_KEY.is_match(id)
+                    && JIRA_SITE.as_ref()?.is_match(site)
+                    && JIRA_KEY.as_ref()?.is_match(id)
                     && id.split_once('-')?.0 == scope =>
             {
                 ("jira", 2)
             }
-            ("linear", RefKey::Issue) if site == "linear.app" && LINEAR_KEY.is_match(id) => {
+            ("linear", RefKey::Issue)
+                if site == "linear.app" && LINEAR_KEY.as_ref()?.is_match(id) =>
+            {
                 let (workspace, team) = scope.split_once('/')?;
-                if !WORKSPACE.is_match(workspace) || id.split_once('-')?.0 != team {
+                if !WORKSPACE.as_ref()?.is_match(workspace) || id.split_once('-')?.0 != team {
                     return None;
                 }
                 ("linear", 1)
@@ -457,9 +464,7 @@ impl Scheduler {
             .get("links")?
             .get(usize::from(request.related.index))?;
         let destination = RelatedDetailRef::from_link(link)?;
-        selections
-            .agrees_on_starter_ref(space, destination.kind)
-            .then_some(destination)
+        destination.agreed(space, selections).then_some(destination)
     }
 
     pub(crate) fn related_detail_pin(
@@ -474,13 +479,15 @@ impl Scheduler {
         if reference.plugin != destination.backend || reference.major != destination.major {
             return Some(false);
         }
+        if !destination
+            .panel_types()
+            .contains(&reference.panel_type.as_str())
+        {
+            return Some(false);
+        }
         let lock = lock_input(&sp.lock);
         let target = resolve(reference, &space.0, &self.trust.plugins, &lock).ok()?;
-        if !destination
-            .kinds()
-            .iter()
-            .any(|kind| fills_starter(target.panel_type, kind))
-        {
+        if !fills_starter(target.panel_type, &reference.panel_type) {
             return Some(false);
         }
         let setter = self.kinds.built_in(1, destination.list_kind())?;
@@ -527,18 +534,20 @@ impl Scheduler {
             &space.0,
             &self.trust.plugins,
         )?;
-        let plugin = usable_install(loaded, &lock).ok()?;
         let setter = self.kinds.built_in(1, destination.list_kind())?;
         let targets = destination
-            .kinds()
+            .panel_types()
             .iter()
-            .map(|kind| {
+            .map(|panel_type| {
                 let reference = PluginRef {
                     plugin: destination.backend.to_owned(),
                     major: destination.major,
-                    panel_type: starter_type(&plugin.manifest, kind)?,
+                    panel_type: (*panel_type).to_owned(),
                 };
                 let target = resolve(&reference, &space.0, &self.trust.plugins, &lock).ok()?;
+                if !fills_starter(target.panel_type, panel_type) {
+                    return None;
+                }
                 let reads = target.detail_reads(
                     &setter,
                     &space.0,
@@ -698,6 +707,16 @@ impl Scheduler {
         selection: &SelectionStore,
         serial: u64,
     ) -> Result<PreparedDetail, DetailOutcome> {
+        let related = match route {
+            DetailRoute::Row(_) => None,
+            DetailRoute::Related(route) => {
+                let kind = route.destination.kind;
+                if !route.destination.agreed(space, selection) {
+                    return Err(DetailOutcome::Superseded);
+                }
+                Some(kind)
+            }
+        };
         let specs = self
             .detail_specs(space, owner, route, selection)
             .ok_or(DetailOutcome::Unavailable)?;
@@ -733,7 +752,7 @@ impl Scheduler {
                 return Err(DetailOutcome::Superseded);
             }
             let id = format!("@detail/{serial}/{slot}");
-            let mut target = DetailTarget::new(owner, sp.turn, spec);
+            let mut target = DetailTarget::new(owner, sp.turn, spec, related);
             target.panel.eval = Some(evaluate(
                 space,
                 &id,
@@ -769,6 +788,11 @@ impl Scheduler {
         selection: &SelectionStore,
         handles: &[String],
     ) -> bool {
+        if let DetailRoute::Related(route) = route {
+            if !route.destination.agreed(space, selection) {
+                return false;
+            }
+        }
         let Some(sp) = self.spaces.get(space) else {
             return false;
         };
@@ -928,10 +952,15 @@ impl Scheduler {
     }
 
     pub(super) fn detail_ready(&self, key: &Key, owner: ConnectionId) -> bool {
-        self.selection_bindings(&key.0).is_some()
-            && self.details.entries.get(key).is_some_and(|entry| {
-                entry.owner == owner && entry.turn == self.spaces.get(&key.0).map(|sp| sp.turn)
+        self.selection_bindings(&key.0).is_some_and(|bindings| {
+            self.details.entries.get(key).is_some_and(|entry| {
+                entry.owner == owner
+                    && entry.turn == self.spaces.get(&key.0).map(|sp| sp.turn)
+                    && entry
+                        .related
+                        .is_none_or(|kind| bindings.agrees_on_starter_ref(kind))
             })
+        })
     }
 
     pub(crate) fn detail_views(
@@ -1241,12 +1270,13 @@ fn starter_type(manifest: &crate::model::PluginManifest, kind: &str) -> Option<S
 }
 
 impl DetailTarget {
-    fn new(owner: ConnectionId, turn: u64, spec: DetailSpec) -> Self {
+    fn new(owner: ConnectionId, turn: u64, spec: DetailSpec, related: Option<RefKey>) -> Self {
         Self {
             owner,
             turn: Some(turn),
             title: spec.title,
             reads: spec.reads,
+            related,
             panel: PanelSched {
                 revision: 1,
                 file: spec.file,

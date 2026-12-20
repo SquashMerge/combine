@@ -816,9 +816,15 @@ impl ProjectedPanel {
 }
 
 #[derive(Clone)]
-pub(super) struct SelectionBindings(BTreeMap<String, Arc<Kind>>);
+pub(super) struct SelectionBindings(BTreeMap<String, (Arc<Kind>, Option<RefKey>)>);
 
 impl SelectionBindings {
+    pub(super) fn agrees_on_starter_ref(&self, kind: RefKey) -> bool {
+        self.0
+            .get(kind.selection_key())
+            .is_some_and(|(_, agreed)| *agreed == Some(kind))
+    }
+
     pub(super) fn validate(
         &self,
         follows: &[String],
@@ -832,7 +838,7 @@ impl SelectionBindings {
             if value.is_null() || !follows.contains(key) {
                 return None;
             }
-            let schema = self.0.get(key)?.selection()?.schema()?;
+            let schema = self.0.get(key)?.0.selection()?.schema()?;
             check_value(schema, value, canonical_json(value).len()).ok()?;
         }
         Some(SelectionContext { state, last })
@@ -943,9 +949,9 @@ impl SchedulingSelectionTurn<'_> {
                 turn.keys
                     .iter()
                     .filter_map(|(&key, facts)| match facts {
-                        KeyFacts::Agreed { setter, .. } => {
-                            Some((key.to_owned(), Arc::clone(setter)))
-                        }
+                        KeyFacts::Agreed {
+                            setter, agreement, ..
+                        } => Some((key.to_owned(), (Arc::clone(setter), agreement.ref_key))),
                         _ => None,
                     })
                     .collect(),

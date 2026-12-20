@@ -215,8 +215,27 @@ pub struct PendingSelection {
     pub space: String,
     pub key: String,
     pub(super) detail: bool,
-    related_watch: Option<RequestId>,
+    related_watch: Option<RelatedReceiptWatch>,
     expires: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct RelatedReceiptWatch {
+    watch: RequestId,
+    outbound: Weak<Outbound>,
+}
+
+impl PendingSelection {
+    pub fn receipt_is_current(&self, host: &HostId, native_session: u64) -> bool {
+        self.related_watch.as_ref().is_none_or(|receipt| {
+            receipt.outbound.upgrade().is_some_and(|outbound| {
+                outbound.state().slots.get(&host.0).is_some_and(|slot| {
+                    slot.generation == native_session
+                        && slot.current_watch(&self.space) == Some(receipt.watch)
+                })
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,6 +440,7 @@ struct DetailOwner {
     token: String,
     space: String,
     watch: RequestId,
+    related: bool,
     activation: RequestId,
     until: Instant,
     opened: bool,
@@ -530,7 +550,7 @@ impl DetailDelivery {
         };
         let owner = if slot.detail.as_ref().is_some_and(matches) {
             &mut slot.detail
-        } else if slot.answered_watch(&self.space) == Some(self.watch)
+        } else if slot.current_watch(&self.space) == Some(self.watch)
             && slot
                 .related
                 .as_ref()
@@ -559,6 +579,16 @@ impl DetailDelivery {
         self.update(|_| None)
     }
 
+    pub fn is_registered(&self) -> bool {
+        self.outbound.upgrade().is_some_and(|outbound| {
+            outbound
+                .state()
+                .slots
+                .get(&self.host.0)
+                .is_some_and(|slot| slot.generation == self.native_session)
+        })
+    }
+
     pub fn retire(&self) {
         self.update(Option::take);
     }
@@ -582,9 +612,16 @@ fn valid_draw_token(token: &str) -> bool {
 }
 
 impl SessionSlot {
-    fn answered_watch(&self, space: &str) -> Option<RequestId> {
+    // An unanswered request can still be refused without changing this watch. Keep
+    // already-sent replies correlated to it, but don't admit new operations on it.
+    fn current_watch(&self, space: &str) -> Option<RequestId> {
         let (request, watched) = self.watch.as_ref()?;
-        (self.watches.is_empty() && watched == space).then_some(*request)
+        (watched == space).then_some(*request)
+    }
+
+    fn answered_watch(&self, space: &str) -> Option<RequestId> {
+        self.current_watch(space)
+            .filter(|_| self.watches.is_empty())
     }
 
     fn take_detail(&mut self) -> Option<DetailRetirement> {
@@ -825,12 +862,16 @@ impl Outbound {
             key,
             expires: now + SELECTION_DEADLINE,
             detail: true,
-            related_watch: related.then_some(watch),
+            related_watch: related.then(|| RelatedReceiptWatch {
+                watch,
+                outbound: Arc::downgrade(self),
+            }),
         };
         let owner = DetailOwner {
             token,
             space,
             watch,
+            related,
             activation: request,
             until: now + DETAIL_DEADLINE,
             opened: false,
@@ -949,9 +990,11 @@ impl Outbound {
         let slot = slot.filter(|slot| slot.detail.as_ref().is_some_and(matches));
         let slot = slot.ok_or("detail modal is no longer owned by this registration")?;
         let watch = slot.answered_watch(&space);
+        let current_watch = slot.current_watch(&space);
         let owner = slot.detail.as_mut().expect("matched owner");
         if matches!(call, DetailCall::Adopt {}) {
-            if watch == Some(owner.watch)
+            let adoption_watch = if owner.related { current_watch } else { watch };
+            if adoption_watch == Some(owner.watch)
                 && owner.opened
                 && owner.receipt_sent
                 && !owner.views.is_empty()
@@ -1314,7 +1357,7 @@ impl Registration {
             .map(|owner| self.delivery(&owner, DetailEvent::State(Vec::new())))
     }
 
-    pub(super) fn watch_refused(&self, request: RequestId) -> bool {
+    pub(crate) fn watch_refused(&self, request: RequestId) -> bool {
         self.slot(&mut self.outbound.state())
             .is_some_and(|slot| slot.watches.remove(&request.0).is_some())
     }
@@ -1363,7 +1406,8 @@ impl Registration {
         let pending = slot.selections.get(&request.0)?;
         if pending
             .related_watch
-            .is_some_and(|watch| slot.answered_watch(&pending.space) != Some(watch))
+            .as_ref()
+            .is_some_and(|receipt| slot.current_watch(&pending.space) != Some(receipt.watch))
         {
             return None;
         }
@@ -1402,6 +1446,7 @@ impl Registration {
                 owner.activation == request
                     && pending
                         .related_watch
+                        .as_ref()
                         .is_none_or(|_| owner.until > Instant::now())
             })
             .map(|owner| {
@@ -1443,7 +1488,7 @@ impl Registration {
                     && owner.space == snapshot.space
                     && owner.opened
                     && owner.until > Instant::now()
-                    && slot.answered_watch(&owner.space) == Some(owner.watch)
+                    && slot.current_watch(&owner.space) == Some(owner.watch)
             })
         {
             // The daemon commits replacement in its receipt/snapshot batch. Until that
@@ -1848,13 +1893,6 @@ mod tests {
         assert!(matches!(rx.try_recv().unwrap(),
             Outgoing::Message(ClientMessage::RetireDetailModal(retire)) if retire.activation == obsolete
         ));
-        registration
-            .detail_state(DetailModalState {
-                space: "/work".into(),
-                activation: active,
-                views: Vec::new(),
-            })
-            .unwrap();
         let (pending, admission) = registration
             .take_selection_reply(
                 obsolete,
@@ -1868,9 +1906,40 @@ mod tests {
             admission.is_none(),
             "late authoritative selection is not presentation"
         );
+        let retired = registration
+            .detail_state(DetailModalState {
+                space: "/work".into(),
+                activation: active,
+                views: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(retired.token, TEST_DETAIL_TOKEN);
         assert!(registration
             .detail_state(related_snapshot(obsolete, 2))
             .is_none());
+        for (token, serial) in [(TEST_DETAIL_TOKEN, 1), (first, 2)] {
+            for call in [
+                DetailCall::GetExecutionManifest {
+                    call_id: 1,
+                    panel: format!("@detail/{serial}/0"),
+                },
+                DetailCall::ApprovePanel {
+                    call_id: 2,
+                    panel: format!("@detail/{serial}/0"),
+                    manifest_hash: "aa".repeat(32),
+                },
+            ] {
+                assert!(outbound
+                    .detail_call(
+                        &host,
+                        registration.generation(),
+                        "/work".into(),
+                        token.into(),
+                        call
+                    )
+                    .is_err());
+            }
+        }
 
         for identity in [
             ("/other", "selected_issue", true),

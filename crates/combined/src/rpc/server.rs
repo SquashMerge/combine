@@ -652,6 +652,9 @@ impl DetailWorld<'_> {
         if !self.scheduler.selection_ready(space) {
             return Err(DetailOutcome::NotReady);
         }
+        if destination.is_some_and(|destination| !destination.agreed(space, self.selections)) {
+            return Err(DetailOutcome::Superseded);
+        }
         let layout = self
             .layouts
             .authoritative(space)
@@ -6894,7 +6897,21 @@ impl Server {
                 }
             }
             let mut detail_snapshot_invalid = false;
-            if let Some((_, _, message)) = &opening {
+            if let Some((replacement, _, message)) = &opening {
+                if matches!(replacement.anchor, DetailAnchor::Related(_)) {
+                    // This batch commits the replacement, whether or not the client can
+                    // still present it. End the old authority before offering the new one.
+                    if let Some(retired) = &state.detail.retired {
+                        batch.push(DaemonMessage::DetailModalState(retired.clone()));
+                    }
+                    if let Some(active) = &state.detail.active {
+                        batch.push(DaemonMessage::DetailModalState(DetailModalState {
+                            space: active.selection.space.clone(),
+                            activation: active.selection.request,
+                            views: Vec::new(),
+                        }));
+                    }
+                }
                 batch.push(message.clone());
             } else {
                 if let Some(retired) = &state.detail.retired {
@@ -9039,6 +9056,314 @@ mod tests {
             rig.server.consume_panel_events();
             rig.server.accept_selection_changes();
             rig.server.release_selection_changes();
+        }
+
+        async fn related_writer_draw() -> (Rig, ConnectionId, HeldWriter, SelectRelatedDetail) {
+            use combine_protocol::{RelatedDetailList, RelatedDetailLocator};
+            let (mut rig, owner, mut writer, _) = detail_writer_draw().await;
+            let kind = json!({
+                "version":1, "title":"Other setter", "record":"combine/issue@1", "view":{},
+                "selection":{"sets":"selected_issue","value":"/title","schema":
+                    RecordTypeRegistry::shipped().unwrap().schema(RecordType::Issue).json()["properties"]["ref"]}
+            }).to_string();
+            const LOADER: &str = "export default () => [];";
+            rig.trust.install(Scope::Host, &[
+                ("plugin.json", r#"{"version":1,"name":"related-fixture","release":"1.0.0","kinds":["setter"],"panels":{
+                    "detail":{"title":"Shared detail","kind":"combine@1/issue-detail","loader":"l.js",
+                        "refresh":{"on_event":[{"topic":"terminal.finished"}]}},
+                    "conflict":{"title":"Other setter","kind":"related-fixture@1/setter","loader":"l.js"}}}"#),
+                ("kinds/setter.json", &kind),
+                ("l.js", LOADER),
+            ]);
+            rig.trust.install(Scope::Host, &[
+                ("plugin.json", r#"{"version":1,"name":"github","release":"2.0.0","panels":{
+                    "issue-detail":{"title":"Issue detail","kind":"combine@1/issue-detail","loader":"l.js"}}}"#),
+                ("l.js", LOADER),
+            ]);
+            rig.server.reread_host_trust();
+            read_plugin(&mut rig, "linked", "related-fixture@1/detail");
+            rig.server.layouts.place(
+                &rig.space,
+                PanelId::new("linked").unwrap(),
+                None,
+                rig.server.clock.now(),
+            );
+            rig.approve();
+            let order = take_order(&mut rig, "linked");
+            let mut issue = issue_row(7);
+            issue["updated_at"] = json!("2026-12-01T00:00:00Z");
+            writer_finish(
+                &mut rig,
+                &order,
+                json!({"type":"combine/issue_detail@1","records":[{
+                    "issue":issue, "body_markdown":"Detail", "comments":[],
+                    "links":[{"type":"issue","rel":"relates","label":"Another issue","ref":issue_row(8)["ref"]}]
+                }]}),
+            );
+            settle_writer_idle(&mut rig, &mut writer).await;
+            assert!(!rig.server.scheduler.is_dependent(&rig.space, "linked"));
+            let offer = &rig.server.conns[&owner].result_offers["linked"];
+            let request = SelectRelatedDetail::new(
+                RequestId(3),
+                rig.space.0.clone(),
+                "linked".into(),
+                offer.result_id,
+                None,
+                RelatedDetailLocator {
+                    list: RelatedDetailList::Detail,
+                    index: 0,
+                    source_activation: None,
+                },
+            );
+            (rig, owner, writer, request)
+        }
+
+        fn writer_related(
+            rig: &mut Rig,
+            owner: ConnectionId,
+            locator: &SelectRelatedDetail,
+            id: u64,
+        ) {
+            let mut request = locator.clone();
+            request.request = RequestId(id);
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::SelectRelatedDetail(request),
+            ));
+        }
+
+        fn related_held(rig: &Rig, owner: ConnectionId) -> crate::core::SelectionContext {
+            rig.server
+                .selections
+                .detail_context(&rig.space, owner, &["selected_issue".into()])
+        }
+
+        #[tokio::test]
+        async fn related_ref_current_entry_before_writer_commit() {
+            let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+            let mut wrong_generation = source.clone();
+            wrong_generation.target_generation = Some(u64::MAX);
+            let mut absent = source.clone();
+            absent.related.index = 1;
+            hold_writer(&mut rig, owner, 40);
+            writer_related(&mut rig, owner, &source, 3);
+            let accepted = related_held(&rig, owner);
+            assert_eq!(accepted.state["selected_issue"]["id"], "8");
+            writer_related(&mut rig, owner, &wrong_generation, 4);
+            writer_related(&mut rig, owner, &absent, 5);
+            assert_eq!(related_held(&rig, owner), accepted);
+            let detail = &rig.server.conns[&owner].detail;
+            assert_eq!(
+                detail.proposal.as_ref().unwrap().selection.request,
+                RequestId(3)
+            );
+            assert!(detail.active.is_none());
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            let messages = writer.batch();
+            assert_eq!(
+                writer_receipt(&messages, 3).0,
+                DetailOutcome::Opened,
+                "a shared offer may omit its generation"
+            );
+            assert_writer_error(&messages, 4, ErrorCode::InvalidRequest);
+            assert_writer_error(&messages, 5, ErrorCode::InvalidRequest);
+            let original = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+            let original_panel = original.handles[0].clone();
+
+            // The same Ref doesn't independently retire the old activation. Only the
+            // accepted replacement batch ends its authority.
+            hold_writer(&mut rig, owner, 41);
+            let mut stamped = source.clone();
+            stamped.target_generation =
+                Some(rig.server.conns[&owner].result_offers["linked"].target_generation);
+            writer_related(&mut rig, owner, &stamped, 6);
+            writer_related(&mut rig, owner, &absent, 7);
+            let detail = &rig.server.conns[&owner].detail;
+            assert_eq!(
+                detail.active.as_ref().unwrap().selection.request,
+                RequestId(3)
+            );
+            assert_eq!(
+                detail.proposal.as_ref().unwrap().selection.request,
+                RequestId(6)
+            );
+            assert_eq!(related_held(&rig, owner), accepted);
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            let messages = writer.batch();
+            assert_eq!(writer_receipt(&messages, 6).0, DetailOutcome::Opened);
+            assert_writer_error(&messages, 7, ErrorCode::InvalidRequest);
+            let snapshots: Vec<_> = messages
+                .iter()
+                .filter_map(|message| match message {
+                    DaemonMessage::DetailModalState(snapshot) => {
+                        Some((snapshot.activation, snapshot.views.is_empty()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(snapshots, [(RequestId(3), true), (RequestId(6), false)]);
+            writer_pull(&mut rig, owner, 8, &original_panel, 1);
+            rig.server.flush(rig.server.clock.now());
+            assert_writer_error(&writer.batch(), 8, ErrorCode::UnknownPanel);
+
+            let now = rig.server.clock.now();
+            let revision = rig
+                .server
+                .layouts
+                .status(&rig.space)
+                .unwrap()
+                .layout_revision;
+            rig.server
+                .layouts
+                .mutate(
+                    owner,
+                    &rig.space,
+                    9,
+                    revision,
+                    vec![LayoutOp::RemovePanel {
+                        panel: PanelId::new("linked").unwrap(),
+                    }],
+                    now,
+                )
+                .unwrap();
+            assert!(
+                rig.server.conns[&owner]
+                    .result_offers
+                    .contains_key("linked"),
+                "the detached draw is still offered"
+            );
+            writer_related(&mut rig, owner, &source, 10);
+            rig.server.flush(now);
+            assert_writer_error(&writer.batch(), 10, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner), accepted);
+            assert_eq!(
+                rig.server.conns[&owner]
+                    .detail
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .selection
+                    .request,
+                RequestId(6)
+            );
+
+            rig.server
+                .layouts
+                .place(&rig.space, PanelId::new("linked").unwrap(), None, now);
+            rig.watch(owner, 11);
+            assert_eq!(
+                rig.server.conns[&owner].watch_unanswered,
+                Some(RequestId(11))
+            );
+            writer_related(&mut rig, owner, &source, 12);
+            rig.server.queue_layouts();
+            rig.server.flush(now);
+            assert_writer_error(&writer.batch(), 12, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner), accepted);
+        }
+
+        #[tokio::test]
+        async fn related_ref_replacement_anchor_fences_lost_agreement() {
+            use crate::core::RefKey;
+            for opened in [false, true] {
+                let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+                if !opened {
+                    hold_writer(&mut rig, owner, 40);
+                }
+                writer_related(&mut rig, owner, &source, 3);
+                let held = related_held(&rig, owner);
+                assert_eq!(held.state["selected_issue"]["id"], "8");
+                assert_eq!(held.last.as_deref(), Some("selected_issue"));
+                assert!(rig
+                    .server
+                    .selections
+                    .agrees_on_starter_ref(&rig.space, RefKey::Issue));
+                let private = if opened {
+                    approve_proposed_view(&mut rig, owner);
+                    rig.server.flush(rig.server.clock.now());
+                    assert_eq!(writer_receipt(&writer.batch(), 3).0, DetailOutcome::Opened);
+                    let panel = rig.server.conns[&owner]
+                        .detail
+                        .active
+                        .as_ref()
+                        .unwrap()
+                        .handles[0]
+                        .clone();
+                    rig.server.scheduler.tick(rig.server.clock.now());
+                    let order = take_order(&mut rig, &panel);
+                    writer_finish(
+                        &mut rig,
+                        &order,
+                        json!({"type":"combine/issue_detail@1","records":[]}),
+                    );
+                    settle_writer_idle(&mut rig, &mut writer).await;
+                    let offer = rig.server.conns[&owner]
+                        .detail
+                        .active
+                        .as_ref()
+                        .unwrap()
+                        .offers[&panel]
+                        .clone();
+                    rig.server.file_changed(FileChange {
+                        space: rig.space.clone(),
+                        path: SpaceFile::Settings.path().into(),
+                    });
+                    writer_pull(&mut rig, owner, 4, &panel, offer.result_id);
+                    rig.server.settle().await.unwrap();
+                    assert_eq!(
+                        rig.server.conns[&owner].result_out.front().unwrap().request,
+                        RequestId(4)
+                    );
+                    assert!(drain_writer(&mut writer)
+                        .iter()
+                        .all(|message| !matches!(message, DaemonMessage::PanelResult(_))));
+                    Some((panel, offer))
+                } else {
+                    assert!(rig.server.conns[&owner].detail.proposal.is_some());
+                    None
+                };
+                read_plugin(&mut rig, "other-setter", "related-fixture@1/conflict");
+                if let Some((panel, offer)) = private {
+                    finish_writer_reread(&mut rig).await;
+                    let messages = drain_writer(&mut writer);
+                    assert_writer_error(&messages, 4, ErrorCode::UnknownPanel);
+                    assert!(messages.iter().any(|message| matches!(message,
+                        DaemonMessage::DetailModalState(state) if state.activation == RequestId(3) && state.views.is_empty())));
+                    rig.store
+                        .remove_outside(&rig.space, "panels/other-setter/panel.json");
+                    rig.read("other-setter", PanelRead::Missing);
+                    rig.server.consume_panel_events();
+                    rig.server.accept_selection_changes();
+                    rig.server.release_selection_changes();
+                    assert!(rig
+                        .server
+                        .selections
+                        .agrees_on_starter_ref(&rig.space, RefKey::Issue));
+                    writer_pull(&mut rig, owner, 5, &panel, offer.result_id);
+                    rig.server.flush(rig.server.clock.now());
+                    assert_writer_error(&writer.batch(), 5, ErrorCode::UnknownPanel);
+                } else {
+                    assert!(!rig
+                        .server
+                        .selections
+                        .agrees_on_starter_ref(&rig.space, RefKey::Issue));
+                    writer.batch();
+                    rig.server.flush(rig.server.clock.now());
+                    let messages = writer.batch();
+                    assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Superseded);
+                    assert!(messages
+                        .iter()
+                        .all(|message| !matches!(message, DaemonMessage::DetailModalState(_))));
+                }
+                assert_eq!(
+                    related_held(&rig, owner),
+                    held,
+                    "same schema preserves the exact selection and last"
+                );
+                assert!(rig.server.conns[&owner].detail.active.is_none());
+            }
         }
 
         #[tokio::test]
