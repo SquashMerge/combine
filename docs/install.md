@@ -21,7 +21,7 @@ One machine can be both an agent host and a client. Install herdr-core, `combine
 
 Every file is on the [GitHub release](https://github.com/SquashMerge/combine/releases), alongside `SHA256SUMS`. The Linux builds are made on Ubuntu 24.04 and need its glibc (2.39) or newer. The macOS app is signed ad hoc (not with an Apple Developer ID) and isn't notarized; see [Install the app](#5-install-the-app).
 
-On Linux, the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. Everything else is the same.
+On Linux, the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. It also can't open links in your browser yet ([#413](https://github.com/SquashMerge/combine/issues/413)), and its global shortcuts use the Super key instead of Ctrl ([#414](https://github.com/SquashMerge/combine/issues/414)). On a Linux agent host, the daemon can't launch stdio MCP servers for plugin loaders; HTTPS MCP servers work. See the [user guide](guide.md) for details.
 
 ## Requirements
 
@@ -77,7 +77,7 @@ Keep the subshell on its own: if you place it to the left of `&&` or `||`, or in
 
 On macOS, files downloaded with a browser are quarantined (`curl` does not set the flag). If macOS refuses to run a binary, clear the flag: `xattr -d com.apple.quarantine ~/.local/bin/combined ~/.local/bin/combine`.
 
-The tarball also includes the platform's service file (`com.squashmerge.combined.plist` on macOS, `combined.service` on Linux), plus `LICENSE` and `THIRD-PARTY-NOTICES.txt` (Combine's license and third-party notices), which the steps above install into `~/.local/share/doc/combined/`.
+The tarball also includes `LICENSE` and `THIRD-PARTY-NOTICES.txt` (Combine's license and third-party notices), which the script above installs into `~/.local/share/doc/combined/`, and the platform's service file (`com.squashmerge.combined.plist` on macOS, `combined.service` on Linux), which you install in [step 4](#4-run-the-daemon-as-a-service).
 
 ## 3. Configure the daemon (optional)
 
@@ -221,7 +221,7 @@ The Debian package and the AppImage carry `LICENSE` and `THIRD-PARTY-NOTICES.txt
 The app reads its hosts from `hosts.json` in its data directory when it starts:
 
 - macOS: `~/Library/Application Support/com.squashmerge.combine/hosts.json`
-- Linux: `~/.local/share/com.squashmerge.combine/hosts.json`
+- Linux: `~/.local/share/com.squashmerge.combine/hosts.json` by default; if `XDG_DATA_HOME` is set to an absolute path, the app reads `$XDG_DATA_HOME/com.squashmerge.combine/hosts.json` instead
 
 Create the file by hand, then restart the app. The order of `hosts` is the order of the rail. Each entry has a unique `name` and exactly one of `socket` or `ssh`:
 

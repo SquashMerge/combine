@@ -6,10 +6,10 @@ A small daemon (`combined`) runs on each agent host, owns the terminals through 
 
 ## What you can do
 
-- **Work across machines in one window.** See every host's spaces (grouped by project folder) in one rail, with badges and in-app notices when an agent is blocked, errored or done. Switching spaces restores your exact tiles and tabs without stopping terminals.
+- **Work across machines in one window.** See every host's spaces (grouped by project folder) in one rail, with badges for agents that are blocked, errored or done (until you view them), and in-app notices when an agent becomes blocked or errored. Switching spaces restores your exact tiles and tabs without stopping terminals.
 - **Let agents build panels beside their terminals.** Register `combine mcp` in a project and agents can draw Mermaid diagrams (checked headless before you see them), write Markdown notes, show ad-hoc tables or logs, and place live plugin panels.
 - **Keep live views of your tools next to the code.** Install the starter plugins for GitHub (`gh`), Jira (`acli`) and Linear (MCP), or write your own. Lists and details work across plugins: click a GitHub pull request to view its detail, checks, diff and related Jira issue, or click a row without a detail panel placed to inspect it in a popup.
-- **Stay in control of what runs.** Nothing from a repository runs on its own. You approve CLI commands, MCP servers and tools, plugin installs and panel execution manifests explicitly.
+- **Stay in control of what runs.** Nothing from a repository runs on its own. You approve CLI commands, MCP servers and tools, and plugin installs explicitly, each separately. A plugin panel runs only once its execution manifest is approved: placing one from the picker, or an agent creating one, approves it only when every space setting it reads is a value you already approved; otherwise you review and approve it.
 
 ## Quick start
 
