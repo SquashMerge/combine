@@ -190,6 +190,7 @@ pub use scheduler::{
     JUMP_STREAK_MAX, MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESULTS_MAX_BYTES,
     SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
+pub(crate) use scheduler::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 #[cfg(feature = "test-support")]
 pub use scheduler_cache::{DependentCache, DependentCacheLimits, RetainedOutcome, RetainedResult};
 pub use selection::{

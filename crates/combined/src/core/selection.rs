@@ -144,6 +144,13 @@ pub enum RefKey {
 }
 
 impl RefKey {
+    pub(crate) fn selection_key(self) -> &'static str {
+        match self {
+            Self::Issue => "selected_issue",
+            Self::PullRequest => "selected_pr",
+        }
+    }
+
     fn of_setter(kind: &Kind) -> Option<Self> {
         if kind.selection()?.value() != Some("/ref") {
             return None;
@@ -457,6 +464,13 @@ pub struct SelectionStore {
 }
 
 impl SelectionStore {
+    pub(crate) fn agrees_on_starter_ref(&self, space: &SpaceId, kind: RefKey) -> bool {
+        self.spaces
+            .get(space)
+            .and_then(|state| state.connections.agreed.get(kind.selection_key()))
+            .is_some_and(|agreed| agreed.ref_key == Some(kind))
+    }
+
     pub(crate) fn canonical_ref_setter(
         &self,
         space: &SpaceId,
@@ -526,6 +540,7 @@ impl SelectionStore {
         key: &str,
         root: &crate::model::SplitNode,
         panels: &PanelStore,
+        compatible: impl Fn(&str) -> Option<bool>,
     ) -> Option<bool> {
         use crate::model::SplitNode;
         let state = self.spaces.get(space)?;
@@ -555,8 +570,17 @@ impl SelectionStore {
                                     && fact.incarnation == incarnation
                                     && fact.revision == revision
                             })
-                            .and_then(|fact| fact.kinds.follows_as_detail(key))
-                        {
+                            .and_then(|fact| {
+                                let follows = fact.kinds.follows_as_detail(key);
+                                if follows == Some(false) {
+                                    return follows;
+                                }
+                                match compatible(panel.as_str()) {
+                                    Some(false) => Some(false),
+                                    Some(true) => follows,
+                                    None => None,
+                                }
+                            }) {
                             Some(true) => return Some(true),
                             Some(false) => {}
                             None => unknown = true,
@@ -792,9 +816,15 @@ impl ProjectedPanel {
 }
 
 #[derive(Clone)]
-pub(super) struct SelectionBindings(BTreeMap<String, Arc<Kind>>);
+pub(super) struct SelectionBindings(BTreeMap<String, (Arc<Kind>, Option<RefKey>)>);
 
 impl SelectionBindings {
+    pub(super) fn agrees_on_starter_ref(&self, kind: RefKey) -> bool {
+        self.0
+            .get(kind.selection_key())
+            .is_some_and(|(_, agreed)| *agreed == Some(kind))
+    }
+
     pub(super) fn validate(
         &self,
         follows: &[String],
@@ -808,7 +838,7 @@ impl SelectionBindings {
             if value.is_null() || !follows.contains(key) {
                 return None;
             }
-            let schema = self.0.get(key)?.selection()?.schema()?;
+            let schema = self.0.get(key)?.0.selection()?.schema()?;
             check_value(schema, value, canonical_json(value).len()).ok()?;
         }
         Some(SelectionContext { state, last })
@@ -919,9 +949,9 @@ impl SchedulingSelectionTurn<'_> {
                 turn.keys
                     .iter()
                     .filter_map(|(&key, facts)| match facts {
-                        KeyFacts::Agreed { setter, .. } => {
-                            Some((key.to_owned(), Arc::clone(setter)))
-                        }
+                        KeyFacts::Agreed {
+                            setter, agreement, ..
+                        } => Some((key.to_owned(), (Arc::clone(setter), agreement.ref_key))),
                         _ => None,
                     })
                     .collect(),

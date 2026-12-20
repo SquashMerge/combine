@@ -59,6 +59,7 @@ use crate::ports::{
 use combine_protocol::{KindDefinition, PanelKind, PanelState};
 
 mod detail_modal;
+pub(crate) use detail_modal::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 mod paging;
 
 pub type RefDigest = [u8; 32];
