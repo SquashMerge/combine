@@ -110,7 +110,7 @@ Panels in a space coordinate through **selection keys** such as `selected_issue`
   - GitHub pull requests open a three-tab popup: **Detail**, **Checks** and **Diff**.
   - Dismiss the popup with **Close**, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and does not write any project files or add any tiles.
   - If the popup's underlying execution manifest isn't approved yet, click **Review and approve** inside the popup to approve it.
-- Press `Escape` on a focused list row to clear the selection.
+- Press `Escape` on a focused list row to clear the selection, where the list's View supports clearing it.
 
 ## Clickable related links
 
