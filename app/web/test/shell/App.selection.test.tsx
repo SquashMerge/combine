@@ -372,6 +372,45 @@ describe('App placed GitHub followers', () => {
     draw(row: Row, label: string): { record: JsonObject; marker: string };
   };
 
+  type FixtureShape = {
+    type?: string | string[];
+    required?: string[];
+    enum?: string[];
+    additionalProperties?: boolean;
+    properties?: Record<string, FixtureShape>;
+    items?: FixtureShape;
+  };
+
+  function shippedShape(name: string): FixtureShape {
+    const path = resolve(import.meta.dirname, `../../../../crates/combined/src/core/records/schemas/${name}.json`);
+    return JSON.parse(readFileSync(path, 'utf8')) as FixtureShape;
+  }
+
+  // Guard the fixture shape that parseResult doesn't check; the daemon owns full result validation.
+  function expectFixtureShape(value: unknown, shape: FixtureShape, at: string): void {
+    if (shape.enum) expect(shape.enum, `${at}: shipped enum`).toContain(value);
+    if (shape.type === 'array') {
+      if (!Array.isArray(value)) throw new Error(`${at}: expected an array`);
+      const { items } = shape;
+      if (items) value.forEach((item, i) => expectFixtureShape(item, items, `${at}/${i}`));
+    }
+    if (shape.type !== 'object') return;
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new Error(`${at}: expected an object`);
+    }
+    const { properties = {}, required = [], additionalProperties } = shape;
+    for (const key of required) {
+      expect(Object.hasOwn(value, key), `${at}/${key}: required by shipped schema`).toBe(true);
+    }
+    for (const [key, member] of Object.entries(value)) {
+      if (Object.hasOwn(properties, key)) {
+        expectFixtureShape(member, properties[key]!, `${at}/${key}`);
+      } else {
+        expect(additionalProperties, `${at}/${key}: not declared in shipped schema`).not.toBe(false);
+      }
+    }
+  }
+
   function tile(panel: string): LayoutNode {
     return { type: 'tile', id: `${panel}-tile`, panels: [panel], active: panel };
   }
@@ -397,6 +436,7 @@ describe('App placed GitHub followers', () => {
     const root = placements.map(tile).reduceRight((b, a) => ({ type: 'split', dir: 'h', ratio: 0.5, a, b }));
     act(() => app.layout.push(HOST_A, { ...tileLayout, root }));
 
+    const envelopeShape = shippedShape('envelope');
     const placed = placements.map((kind, index) => {
       const definition = shippedKind(kind);
       const hash = String(index + 1).repeat(64);
@@ -407,6 +447,9 @@ describe('App placed GitHub followers', () => {
       };
       const entry = { ...base, title: definition.title as string, plugin: { ...plugin, announcement: null } };
       const recordType = definition.record as string;
+      const schemaName = /^combine\/([a-z_]+)@1$/.exec(recordType)?.[1];
+      if (schemaName === undefined) throw new Error(`No shipped schema for ${kind}: ${recordType}`);
+      const recordShape = shippedShape(schemaName);
       return {
         entry, definition, hash,
         offer(id: string, generation: string, records: JsonObject[]) {
@@ -417,6 +460,9 @@ describe('App placed GitHub followers', () => {
           const extra = definition.paging === undefined
             ? { type: recordType }
             : { type: recordType, page: { next_cursor: null, truncated: false } };
+          const at = `${kind} result ${id}`;
+          expectFixtureShape({ records, ...extra }, envelopeShape, at);
+          records.forEach((record, i) => expectFixtureShape(record, recordShape, `${at}/records/${i}`));
           return {
             entry: { ...entry, plugin: { ...plugin, announcement } },
             content: { ...result(kind, id, records, extra), kindHash: hash,
