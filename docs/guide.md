@@ -121,7 +121,7 @@ Each link entry can offer up to two separate controls:
 - **Open in browser:** opens an `http://` or `https://` URL in your system browser (Combine's webview never navigates).
 - **Open detail:** follows a related issue or pull request reference inside Combine. If a matching detail panel is placed in the space, that panel updates (without switching tabs); otherwise the detail popup opens or updates to show the related item. This works from both placed detail panels and inside the detail popup itself.
 
-> **TODO(confirm):** `app/src-tauri/src/commands/open_url.rs` currently invokes `/usr/bin/open` unconditionally; confirm whether browser link opening is macOS-only in 0.1 or should note Linux behavior.
+> **Linux:** opening links in the browser doesn't work on Linux yet ([#413](https://github.com/SquashMerge/combine/issues/413)). Copy the link instead.
 
 ## Approvals and trust
 
@@ -207,7 +207,7 @@ No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo
 | **Dialogs & popups** | `Escape` | Close the active dialog, picker, palette or detail popup |
 | **Terminals (macOS)** | `Cmd+V` or `Ctrl+V` | Paste an image from the clipboard into the host terminal folder when no plain text is on the clipboard |
 
-> **TODO(confirm):** `app/web/src/shell/useGlobalShortcut.ts` checks `event.metaKey` only (`Cmd` on macOS, `Super` on Linux, not `Ctrl`). Confirm what Linux users should be told for the palette and Settings shortcuts in 0.1.
+> **Linux:** the global shortcuts currently use the Super key, not Ctrl, so the command palette and Settings shortcuts may be taken by your desktop ([#414](https://github.com/SquashMerge/combine/issues/414)).
 
 ## Where settings and files live
 
