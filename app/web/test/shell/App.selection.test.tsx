@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultClientState, emptySpaceState, type ClientState } from '../../src/model/clientState';
 import type { DecimalU64, TermId } from '../../src/model/ids';
-import type { LayoutSnapshot } from '../../src/model/layout';
+import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
 import { PANELS_LOADING, PanelRequestError, parseDetailEvent, type DetailView, type PanelList, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
 import { App } from '../../src/shell/App';
@@ -356,6 +356,193 @@ const firstRecord = {
   title: 'Zebra issue', state: 'open', assignees: [], labels: [], updated_at: '2026-01-01T00:00:00Z',
 };
 const anotherRecord = { ...firstRecord, title: 'Alpha issue', ref: { ...firstRecord.ref, id: '8' } };
+
+describe('App placed GitHub followers', () => {
+  afterEach(() => {
+    for (const panel of ['pr-list', 'issue-list', 'pr-detail', 'checks', 'diff', 'issue-detail']) {
+      forgetViewTables(HOST_A, PATH, panel);
+    }
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  type ListRow = typeof firstRecord;
+  type Follower = {
+    kind: string;
+    draw(row: ListRow, label: string): { record: JsonObject; marker: string };
+  };
+
+  function tile(panel: string): LayoutNode {
+    return { type: 'tile', id: `${panel}-tile`, panels: [panel], active: panel };
+  }
+
+  function placedPanel(panel: string) {
+    const section = document.querySelector<HTMLElement>(
+      `[data-tile-id="${panel}-tile"] section[data-panel-id="${panel}"]`,
+    );
+    if (section === null) throw new Error(`No placed ${panel} panel in its tile`);
+    return section;
+  }
+
+  async function clickThroughFollowers(
+    source: { kind: string; panelType: string; key: string },
+    rows: readonly [ListRow, ListRow],
+    followers: readonly Follower[],
+  ) {
+    measureRows();
+    const panels = new MemoryPanelPort();
+    const activations = holdDetailActivations(panels);
+    const app = await mount({ panels, initial: saved({}) });
+    const placements = [source.kind, ...followers.map(({ kind }) => kind)];
+    const root = placements.map(tile).reduceRight((b, a) => ({ type: 'split', dir: 'h', ratio: 0.5, a, b }));
+    act(() => app.layout.push(HOST_A, { ...tileLayout, root }));
+
+    const placed = placements.map((kind, index) => {
+      const definition = shippedKind(kind);
+      const hash = String(index + 1).repeat(64);
+      const panelType = index === 0 ? source.panelType : kind;
+      const base = summary(kind, '0');
+      const plugin = {
+        ...base.plugin!, reference: `github@2/${panelType}`, kind: { id: `combine/${kind}`, hash },
+      };
+      const entry = { ...base, title: definition.title as string, plugin: { ...plugin, announcement: null } };
+      const recordType = definition.record as string;
+      return {
+        entry, definition, hash,
+        offer(id: string, generation: string, records: JsonObject[]) {
+          const announcement = {
+            ...base.plugin!.announcement!, resultId: id as DecimalU64, generation: generation as DecimalU64,
+            targetGeneration: generation as DecimalU64, recordType, records: records.length,
+          };
+          const extra = definition.paging === undefined ? {} : { page: { next_cursor: null, truncated: false } };
+          return {
+            entry: { ...entry, plugin: { ...plugin, announcement } },
+            content: { ...result(kind, id, records, extra), kindHash: hash,
+              descriptor: parseDescriptor({ record_type: recordType })! },
+          };
+        },
+      };
+    });
+
+    const servedKinds = new Set<string>();
+    async function servePulls(after: number, offers: { content: PanelResultContent }[]) {
+      const pulls = await waitFor(() => {
+        const sends = panels.resultSends.slice(after);
+        expect(sends).toHaveLength(offers.length);
+        return offers.map(({ content }) => {
+          const send = sends.find((item) => item.hostId === HOST_A && item.space === PATH
+            && item.panel === content.panel && item.resultId === content.resultId);
+          expect(send, `public pull for ${content.panel} result ${content.resultId}`).toBeDefined();
+          return { send: send!, content };
+        });
+      });
+      await act(async () => {
+        for (const { send, content } of pulls) send.resolve(content);
+      });
+      for (const { content } of offers) {
+        const kind = placed.find(({ entry }) => entry.id === content.panel)!;
+        if (servedKinds.has(kind.hash)) continue;
+        const send = await waitFor(() => {
+          const request = panels.kindSends.find((send) => send.hostId === HOST_A && send.hash === kind.hash);
+          expect(request, `shipped kind pull for ${content.panel}`).toBeDefined();
+          return request!;
+        });
+        await act(async () => send.resolve(kind.definition));
+        servedKinds.add(kind.hash);
+      }
+    }
+
+    const sourceOffer = placed[0]!.offer('10', '7', [...rows]);
+    app.authority(null, true, [sourceOffer.entry, ...placed.slice(1).map(({ entry }) => entry)]);
+    await servePulls(0, [sourceOffer]);
+    const sourceView = within(placedPanel(source.kind));
+    await sourceView.findByText(rows[0].title);
+    let previous: string[] = [];
+    for (const [index, row] of rows.entries()) {
+      const clicked = sourceView.getByText(row.title).closest<HTMLElement>('[role="row"]')!;
+      const tabIndexBeforeClick = clicked.getAttribute('tabindex');
+      fireEvent.pointerDown(clicked, { pointerId: 1, button: 0 });
+      fireEvent.pointerUp(clicked, { pointerId: 1, button: 0 });
+      fireEvent.click(clicked);
+      expect(activations, `${row.title} should enqueue a detail-row gesture (prior tabindex: ${tabIndexBeforeClick ?? 'missing'})`)
+        .toHaveLength(index + 1);
+      expect(panels.selections).toHaveLength(index + 1);
+      const owner = activations[index]!;
+      const mutation = panels.selections[index]!;
+      expect(owner.scope).toEqual({ hostId: HOST_A, nativeSession: NATIVE, space: PATH });
+      expect(owner.source).toEqual({
+        sourcePanel: source.kind, firstResultId: '10', rowResultId: '10',
+        rowIndex: index, targetGeneration: '7',
+      });
+      expect(owner.mutation).toBe(mutation);
+      expect(mutation).toEqual({
+        hostId: HOST_A, nativeSession: NATIVE, space: PATH,
+        mutation: expect.any(String), reason: 'gesture', key: source.key, valueJson: JSON.stringify(row.ref),
+      });
+      expect(mutation.mutation).not.toBe(panels.selections[index - 1]?.mutation);
+      applied(panels, mutation);
+      expect(owner.receiptDelivered).toBe(true);
+      await act(async () => owner.admit('pinned'));
+
+      const draws = followers.map(({ draw }) => draw(row, index === 0 ? 'Amber' : 'Cobalt'));
+      const offers = draws.map(({ record }, follower) =>
+        placed[follower + 1]!.offer(String(20 + index * followers.length + follower), String(index + 1), [record]));
+      const after = panels.resultSends.length;
+      app.authority(null, false, [sourceOffer.entry, ...offers.map(({ entry }) => entry)]);
+      await servePulls(after, offers);
+      for (const [follower, { kind }] of followers.entries()) {
+        const panel = placedPanel(kind);
+        const view = within(panel);
+        expect(await view.findByText(draws[follower]!.marker)).toBeTruthy();
+        expect(panel.getAttribute('data-view-state')).toBe('current');
+        if (index > 0) expect(view.queryByText(previous[follower]!)).toBeNull();
+      }
+      previous = draws.map(({ marker }) => marker);
+      expect(screen.queryByTestId('detail-modal')).toBeNull();
+    }
+  }
+
+  it('PR row clicks update all placed followers', async () => {
+    const pr = (row: ListRow, title: string) => ({
+      ...row, title, author: 'contributor', head: 'feature', base: 'main',
+      url: `https://github.com/${row.ref.scope}/pull/${row.ref.id}`,
+      checks: { state: 'success' }, review: { state: 'approved' },
+    });
+    await clickThroughFollowers({ kind: 'pr-list', panelType: 'pull-requests', key: 'selected_pr' }, [
+      pr(firstRecord, 'Amber pull request'), pr(anotherRecord, 'Cobalt pull request'),
+    ], [
+      { kind: 'pr-detail', draw: (row, label) => {
+        const marker = `${label} PR description`;
+        return { marker, record: { pull_request: row, body_markdown: marker, comments: [], links: [] } };
+      } },
+      { kind: 'checks', draw: (row, label) => {
+        const marker = `${label} build check`;
+        return { marker, record: {
+          ref: { ...row.ref, id: `${row.ref.id}:1` }, name: marker, state: 'success',
+          subject: { ref: row.ref, type: 'pull_request' },
+        } };
+      } },
+      { kind: 'diff', draw: (_row, label) => {
+        const marker = `src/${label.toLowerCase()}.ts`;
+        return { marker, record: {
+          path: marker, status: 'modified', additions: 1, deletions: 1, truncated: false,
+          patch: `diff --git a/${marker} b/${marker}\n--- a/${marker}\n+++ b/${marker}\n@@ -1 +1 @@\n-before\n+${label}\n`,
+        } };
+      } },
+    ]);
+  });
+
+  it('issue row clicks update placed issue detail', async () => {
+    await clickThroughFollowers({ kind: 'issue-list', panelType: 'issues', key: 'selected_issue' }, [
+      { ...firstRecord, title: 'Amber issue' }, { ...anotherRecord, title: 'Cobalt issue' },
+    ], [
+      { kind: 'issue-detail', draw: (row, label) => {
+        const marker = `${label} issue description`;
+        return { marker, record: { issue: row, body_markdown: marker, comments: [], links: [] } };
+      } },
+    ]);
+  });
+});
 
 async function detailSource({
   kind = shippedKind('issue-list'), records = [firstRecord, anotherRecord] as JsonObject[],
