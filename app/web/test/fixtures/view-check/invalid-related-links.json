@@ -1,0 +1,25 @@
+{
+  "name": "invalid-related-links",
+  "view": {
+    "node": "row",
+    "children": [
+      { "node": "link", "label": "Neither", "optional": true },
+      { "node": "link", "label": "Mixed", "url": "/url", "optional": true, "related_ref": true },
+      { "node": "link", "label": "Not a pointer", "url": "{/url}", "optional": false },
+      { "node": "link", "label": "Not a locator", "related_ref": "/ref", "index": 1 },
+      { "node": "link", "label": "No on", "related_ref": true, "on": { "click": [{ "type": "refresh" }] } },
+      { "node": "text", "value": "No action", "on": { "appear": { "do": [{ "type": "related_ref" }] } } }
+    ]
+  },
+  "errors": [
+    { "at": "view", "pointer": "/children/0", "message": "needs url" },
+    { "at": "view", "pointer": "/children/1/optional", "message": "isn't allowed with related_ref" },
+    { "at": "view", "pointer": "/children/1/url", "message": "isn't allowed with related_ref" },
+    { "at": "view", "pointer": "/children/2/optional", "message": "must be true" },
+    { "at": "view", "pointer": "/children/2/url", "message": "isn't a valid pointer: doesn't start with /" },
+    { "at": "view", "pointer": "/children/3/index", "message": "isn't a member of a link node" },
+    { "at": "view", "pointer": "/children/3/related_ref", "message": "must be true" },
+    { "at": "view", "pointer": "/children/4/on", "message": "isn't a member of a link node" },
+    { "at": "view", "pointer": "/children/5/on/appear/do/0/type", "message": "names no action the view language has" }
+  ]
+}

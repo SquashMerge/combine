@@ -12,6 +12,7 @@ export type MemberKind =
   | 'pointer'
   | 'text'
   | 'boolean'
+  | 'true'
   | 'node'
   | 'nodes'
   | 'piece'
@@ -29,8 +30,8 @@ export type MemberKind =
 
 export interface MemberSpec {
   kind: MemberKind;
-  /** `'in_item'` counts as required only inside an item template. */
-  required: boolean | 'in_item';
+  /** Conditional requirements for collections and the two link forms. */
+  required: boolean | 'in_item' | 'unless_related_ref';
 }
 
 export interface NodeSpec {
@@ -39,7 +40,7 @@ export interface NodeSpec {
   itemTemplate?: 'item' | 'columns';
 }
 
-function member(kind: MemberKind, required: boolean | 'in_item' = false): MemberSpec {
+function member(kind: MemberKind, required: MemberSpec['required'] = false): MemberSpec {
   return { kind, required };
 }
 
@@ -143,7 +144,9 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
     {
       members: members([
         ['label', member('binding', true)],
-        ['url', member('pointer', true)],
+        ['url', member('pointer', 'unless_related_ref')],
+        ['optional', member('true')],
+        ['related_ref', member('true')],
         TOOLTIP,
         EMPTY,
       ]),
@@ -307,13 +310,15 @@ export interface TimeNode {
   on?: On;
   empty?: EmptyNode;
 }
-export interface LinkNode {
+export type LinkNode = {
   node: 'link';
   label: string;
-  url: string;
   tooltip?: string;
   empty?: EmptyNode;
-}
+} & (
+  | { url: string; optional?: true; related_ref?: never }
+  | { related_ref: true; url?: never; optional?: never }
+);
 export type Piece = TextNode | BadgeNode | ChipsNode | TimeNode | LinkNode;
 
 export interface EmptyNode {

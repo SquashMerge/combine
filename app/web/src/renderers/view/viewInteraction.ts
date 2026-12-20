@@ -1,4 +1,4 @@
-import type { BoundAction } from './binder';
+import type { BoundAction, RelatedRefLocator } from './binder';
 import { GESTURE_TRIGGERS, KEY_NAME, KEY_TRIGGER, VISIBILITY_TRIGGERS } from './schema';
 
 export type SelectionValue = NonNullable<unknown>;
@@ -8,6 +8,12 @@ export interface ViewRowGesture {
   at: string;
   element: HTMLElement;
   record: unknown;
+  via: 'click' | 'enter';
+}
+
+export interface ViewRelatedRefGesture {
+  locator: RelatedRefLocator;
+  element: HTMLElement;
   via: 'click' | 'enter';
 }
 
@@ -40,6 +46,8 @@ export interface ViewInteraction {
   selection?: { pointer: string; held?: SelectionValue; canClear(): boolean };
   /** This intake can use exact row provenance to propose a private detail View. */
   detailRows?: boolean;
+  /** Only eligible detail draws provide this intake; it is not an authored action. */
+  relatedRef?: (gesture: ViewRelatedRefGesture) => void;
 }
 
 export function isViewTrigger(value: unknown): value is ViewTrigger {

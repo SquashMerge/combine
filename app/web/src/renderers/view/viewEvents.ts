@@ -124,6 +124,10 @@ export function plainViewKey(event: KeyboardEvent): boolean {
   return !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && !event.isComposing;
 }
 
+export function isTrustedViewInput(event: ViewEvent): boolean {
+  return event.isTrusted;
+}
+
 export function viewPointerTrigger(event: MouseEvent): ViewGesture | null {
   if (event.type === 'contextmenu') return { kind: 'context_menu' };
   if (event.button !== 0) return null;
@@ -151,7 +155,7 @@ export function dispatchViewEvent(
 ): boolean {
   if (interaction?.enabled() !== true) return false;
   // Collection Enter uses the original keydown even when it runs the item's click actions.
-  const trustedInput = event.isTrusted;
+  const trustedInput = isTrustedViewInput(event);
   let trigger: ViewGesture | null;
   if (event instanceof KeyboardEvent) {
     const key = normalizeViewKey(event);

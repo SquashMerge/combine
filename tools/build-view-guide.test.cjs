@@ -54,6 +54,10 @@ function tableRows(guide, header) {
 }
 
 function checkMembers(required, optional, specs, defaults = {}) {
+  const conditions = {
+    in_item: 'required only inside an item template',
+    unless_related_ref: 'required unless `related_ref` is present',
+  };
   const actual = new Map();
   for (const [column, alwaysRequired] of [[required, true], [optional, false]]) {
     if (column === '—') continue;
@@ -64,16 +68,12 @@ function checkMembers(required, optional, specs, defaults = {}) {
       assert.ok(!actual.has(name), `duplicate member: ${name}`);
       actual.set(name, {
         kind,
-        required: note === 'required only inside an item template' && !alwaysRequired
-          ? 'in_item'
-          : alwaysRequired,
+        required: alwaysRequired || Object.keys(conditions).find((key) => conditions[key] === note) || false,
       });
       if (Object.hasOwn(defaults, name)) {
         assert.equal(note, 'default `' + JSON.stringify(defaults[name]) + '`', name);
       } else {
-        assert.equal(note, specs.get(name)?.required === 'in_item'
-          ? 'required only inside an item template'
-          : undefined, name);
+        assert.equal(note, conditions[specs.get(name)?.required], name);
       }
     }
   }
@@ -173,6 +173,18 @@ test('the guide represents live actions, triggers and refused features', () => {
   const actual = new Map(refused.map(([name, ...details]) => [name.slice(1, -1), details]));
   assert.equal(actual.size, refused.length, 'duplicate refused name');
   assert.deepEqual(actual, expected);
+});
+
+test('the guide documents separate browser and Ref controls, not a Ref action', () => {
+  const guide = fs.readFileSync(path.join(root, artifact), 'utf8');
+  assert.match(guide, /`optional: true` to omit the control unless the pointer resolves to a nonempty string/);
+  assert.match(guide, /`related_ref: true` instead of `url` and `optional`/);
+  assert.match(guide, /`\/links`, `\/issue\/links` or `\/pull_request\/links` in the first record/);
+  assert.match(guide, /Omitted controls do not bind their `label` or `tooltip`/);
+  assert.match(guide, /Refs require `github\.com`, and Linear issue Refs require `linear\.app`/);
+  assert.match(guide, /two sibling `link` pieces with distinct labels/);
+  assert.ok(!tableRows(guide, '| Action | Required arguments | Optional arguments | Gesture only |')
+    .some(([name]) => name === '`related_ref`'));
 });
 
 test('the guide lists live formatters and every accepted UTF-16 template escape', () => {
