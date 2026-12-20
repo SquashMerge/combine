@@ -3896,7 +3896,7 @@ impl Server {
     /// records an append, not a client claim about who produced the draw or the input.
     fn emit_from_view(&mut self, conn: ConnectionId, emit: EmitEvent, now: Millis) {
         let Some(state) = self.conns.get(&conn).filter(|state| {
-            !state.closing && state.panel_out.len() < self.options.watch_answer_limit
+            !state.closing && panel_replies(state) < self.options.watch_answer_limit
         }) else {
             return;
         };
@@ -10314,14 +10314,31 @@ mod tests {
                 }),
             ));
             assert_eq!(rig.server.conns[&owner].panel_out.len(), 1);
+            // So is a View emit's receipt, on an ordinary panel too: both lanes share the limit.
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::EmitEvent(combine_protocol::EmitEvent {
+                    request: RequestId(27),
+                    space: rig.space.0.clone(),
+                    panel: "issues".to_owned(),
+                    result_id: offered.result_id,
+                    target_generation: None,
+                    topic: "plugin/focus/chosen".to_owned(),
+                    payload: combine_protocol::EventPayload::new("{}").unwrap(),
+                }),
+            ));
+            assert_eq!(rig.server.conns[&owner].panel_out.len(), 1);
             rig.server.flush(rig.server.clock.now());
             let batch = writer.batch();
             assert_writer_error(&batch, 23, ErrorCode::InvalidRequest);
             assert!(batch
                 .iter()
                 .all(|message| !matches!(message, DaemonMessage::Kind(_))
+                    && !matches!(message, DaemonMessage::EventEmitted(_))
                     && !matches!(message, DaemonMessage::Error(error)
-                    if error.request.is_some_and(|id| (20..=22).contains(&id.0) || id.0 == 24))));
+                    if error.request.is_some_and(|id| {
+                        (20..=22).contains(&id.0) || id.0 == 24 || id.0 == 27
+                    }))));
             assert_eq!(rig.server.conns[&owner].detail.kinds.len(), 3);
             assert!(!rig.server.has_pending(rig.server.clock.now()));
 

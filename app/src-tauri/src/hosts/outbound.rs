@@ -183,6 +183,7 @@ fn public_panel(message: &ClientMessage) -> Result<(), SendError> {
         ClientMessage::ApprovePanel(m) => &m.panel,
         ClientMessage::RequestPanelRefresh(m) => &m.panel,
         ClientMessage::RequestPage(m) => &m.panel,
+        ClientMessage::EmitEvent(m) => &m.panel,
         _ => return Ok(()),
     };
     if panel.starts_with(DETAIL_HANDLE_PREFIX) {
@@ -2392,4 +2393,39 @@ fn e4_emit_owners_expire_and_release_failed_writes_without_displacing_other_oper
     assert!(send(6).is_err(), "failed writer no longer accepts requests");
     assert!(outbound.state().slots[&host.0].emits.is_empty());
     assert!(registration.refresh_reply(RequestId(2), Some(("/work", "issues")), |_| {}));
+}
+
+#[test]
+fn private_view_emits_are_refused_before_an_owner_or_request_id_is_taken() {
+    use combine_protocol::EventPayload;
+
+    let outbound = Arc::new(Outbound::default());
+    let host = HostId("host".to_owned());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let registration = outbound.register(&host, tx);
+    let send = |panel: &str| {
+        outbound.send_emit(
+            &host,
+            registration.generation(),
+            format!("{:032x}", 1),
+            |request| EmitEvent {
+                request,
+                space: "/work".to_owned(),
+                panel: panel.to_owned(),
+                result_id: 17,
+                target_generation: None,
+                topic: "plugin/cards/chosen".to_owned(),
+                payload: EventPayload::new("{}").unwrap(),
+            },
+        )
+    };
+    let refused = send(&format!("{DETAIL_HANDLE_PREFIX}1/0")).unwrap_err();
+    assert!(refused.contains("detail modal owner"), "{refused}");
+    assert!(rx.try_recv().is_err(), "nothing reaches the writer");
+    assert!(outbound.state().slots[&host.0].emits.is_empty());
+    send("issues").unwrap();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Outgoing::Message(ClientMessage::EmitEvent(emit)) if emit.request == RequestId(1)
+    ));
 }
