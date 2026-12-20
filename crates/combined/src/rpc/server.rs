@@ -1223,6 +1223,9 @@ struct Server {
     applied_host_trust: Option<HostTrustSnapshot>,
     /// Serializes private write entry with trust revalidation, not with the trust write itself.
     detail_approval_claim: Arc<Mutex<()>>,
+    /// A [`Server::panel_turn`] is running, so a nested one takes neither the claim lock nor
+    /// the recheck.
+    panel_turn_open: bool,
     /// Which plugin panels' loaders run, when and with what: core decides, this loop runs them.
     scheduler: Scheduler,
     selections: SelectionStore,
@@ -1489,6 +1492,7 @@ pub async fn serve_watched(
         host_trust,
         applied_host_trust: None,
         detail_approval_claim: Arc::default(),
+        panel_turn_open: false,
         scheduler: Scheduler::new_selection_aware(scheduler_settings, Default::default()),
         selections: SelectionStore::new().map_err(|error| ServeError::State(error.to_string()))?,
         accepted_selections: BTreeMap::new(),
@@ -1959,13 +1963,53 @@ fn lane_result<T>(result: Result<T, JoinError>, cancelled: &str) -> Result<T, Se
 }
 
 impl Server {
+    /// Opens a selection turn whose acceptance may come only after this call returns, so every
+    /// pending private approval is withdrawn: nothing could recheck it before a worker claims
+    /// it. A change that settles at once goes through [`Server::panel_turn`] instead.
     fn begin_selection_changes(&mut self) {
         for state in self.conns.values() {
             state.detail.revoke_approvals();
         }
+        self.invalidate_selections();
+    }
+
+    fn invalidate_selections(&mut self) {
         for space in self.scheduler.selection_spaces() {
             self.scheduler.invalidate_selection(&space);
         }
+    }
+
+    /// Applies a panel store change as one selection turn, accepted before this returns. Most
+    /// such changes (the panel timer's debounces, retries and sweep, a lane outcome, a check, a
+    /// file event) leave every private View as it was, so a pending private approval is
+    /// withdrawn only when the settled turn leaves its manifest unexposed, not for the change
+    /// itself. The claim lock is held throughout, so no worker claims an approval between the
+    /// turn opening and that recheck. A turn opened inside another (a lane outcome's watch
+    /// applying a folder change) leaves the lock and the recheck to the outer one.
+    fn panel_turn<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
+        if self.panel_turn_open {
+            self.invalidate_selections();
+            let result = change(self);
+            self.accept_selection_changes();
+            return result;
+        }
+        let claim = Arc::clone(&self.detail_approval_claim);
+        let _checking = claim.lock().unwrap();
+        self.panel_turn_open = true;
+        self.invalidate_selections();
+        let result = change(self);
+        self.accept_selection_changes();
+        self.panel_turn_open = false;
+        self.recheck_detail_approvals(self.wall.now_unix_ms());
+        result
+    }
+
+    /// The panel timer: debounced rereads, retries and the scratch sweep.
+    fn panel_tick(&mut self) {
+        self.panel_turn(|server| {
+            let (now, wall) = (server.clock.now(), server.wall.now_unix_ms());
+            server.panels.tick(now, wall);
+        });
     }
 
     fn accept_selection_changes(&mut self) {
@@ -2453,16 +2497,23 @@ impl Server {
             .trust_changed(snapshot.clone(), self.clock.now(), wall);
         self.applied_host_trust = Some(snapshot);
 
-        if !approvals_only
-            || self
-                .conns
-                .values()
-                .all(|state| state.detail.approvals.is_empty())
+        if approvals_only {
+            // Even unrelated-looking records can displace the source's value-derived approval.
+            self.recheck_detail_approvals(wall);
+        }
+    }
+
+    /// Settles the open selection turn and withdraws each pending private approval whose
+    /// manifest is no longer exposed. The caller holds the claim lock, so no worker can claim
+    /// one before this recheck.
+    fn recheck_detail_approvals(&mut self, wall: u64) {
+        if self
+            .conns
+            .values()
+            .all(|state| state.detail.approvals.is_empty())
         {
             return;
         }
-        // Even unrelated-looking records can displace the source's value-derived approval.
-        // Settle the new turn and recheck the exposed manifests before a worker can claim.
         self.accept_selection_changes();
         self.release_selection_changes();
         self.reconcile_detail_modals();
@@ -2736,9 +2787,7 @@ impl Server {
                 }
                 Wake::Panel => {
                     self.panel_armed = false;
-                    self.begin_selection_changes();
-                    self.panels.tick(self.clock.now(), self.wall.now_unix_ms());
-                    self.accept_selection_changes();
+                    self.panel_tick();
                 }
                 Wake::PanelCall(Some(call)) => self.panel_call(call),
                 Wake::PanelCall(None) => self.panel_calls = None,
@@ -6169,8 +6218,11 @@ impl Server {
     /// Applies what the lane's effect found. This and the buffer drains are the only changes to
     /// the panel store while the lane is busy.
     fn apply_lane_outcome(&mut self, outcome: LaneOutcome) {
+        self.panel_turn(|server| server.apply_lane_effect(outcome));
+    }
+
+    fn apply_lane_effect(&mut self, outcome: LaneOutcome) {
         let now = self.clock.now();
-        self.begin_selection_changes();
         match outcome {
             LaneOutcome::Watched { space, result } => self.watched(&space, result),
             LaneOutcome::Listed { space, listing } => {
@@ -6219,40 +6271,36 @@ impl Server {
                 self.panels.apply_deleted(ticket, report, now)
             }
         }
-        self.accept_selection_changes();
     }
 
     /// A file under `.workspace/` of `space` changed. It is applied at once when the lane is
     /// idle, and when it is next idle otherwise.
     fn panel_change(&mut self, space: SpaceId, path: String) {
         if self.panel_lane_idle() {
-            self.begin_selection_changes();
-            self.panels.apply_change(&space, &path, self.clock.now());
-            self.accept_selection_changes();
+            self.panel_turn(|server| {
+                let now = server.clock.now();
+                server.panels.apply_change(&space, &path, now);
+            });
         } else {
             self.panel_deferred.push_back(Deferred::Change(space, path));
         }
     }
 
     fn apply_check(&mut self, done: CheckDone) {
-        self.begin_selection_changes();
-        self.panels.apply_check(
-            &done.space,
-            &done.panel,
-            done.revision,
-            done.result,
-            self.clock.now(),
-        );
-        self.accept_selection_changes();
+        self.panel_turn(|server| {
+            let now = server.clock.now();
+            server
+                .panels
+                .apply_check(&done.space, &done.panel, done.revision, done.result, now);
+        });
     }
 
     fn apply_deferred(&mut self, item: Deferred) {
         match item {
-            Deferred::Change(space, path) => {
-                self.begin_selection_changes();
-                self.panels.apply_change(&space, &path, self.clock.now());
-                self.accept_selection_changes();
-            }
+            Deferred::Change(space, path) => self.panel_turn(|server| {
+                let now = server.clock.now();
+                server.panels.apply_change(&space, &path, now);
+            }),
             Deferred::Check(done) => self.apply_check(done),
             Deferred::AddSpaces => self.add_terminal_spaces(self.clock.now()),
             Deferred::Client(call) => self.run_client_panel_call(call),
@@ -11854,6 +11902,82 @@ mod tests {
                     )));
                     assert_eq!(rig.trust.current().file.approval(&hash).is_some(), after_entry);
                     assert!(rig.orders().iter().all(|order| !order.panel.starts_with(DETAIL_HANDLE_PREFIX)));
+                }
+            });
+        }
+
+        /// A pending private approval is withdrawn by what changes the modal, not by every panel
+        /// store turn: the panel timer and an equal reread leave it to be written (#372).
+        #[test]
+        fn detail_writer_approval_survives_a_panel_turn_that_changes_nothing() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                for source_removed in [false, true] {
+                    let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
+                    writer_row(&mut rig, owner, 4, result, 0);
+                    rig.server.flush(rig.server.clock.now());
+                    assert_eq!(writer_receipt(&writer.batch(), 4).0, DetailOutcome::Opened);
+                    let view = &rig.server.conns[&owner].detail.active.as_ref().unwrap().sent.views[0];
+                    let panel = view.panel.clone();
+                    let hash = view.plugin.manifest_hash.clone().unwrap();
+                    let same_file = rig
+                        .store
+                        .read(&rig.space, "panels/issues/panel.json", 65_536)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    // Hold the one blocking thread, so the approval's worker can't claim yet.
+                    let (wait, entered) = oneshot::channel();
+                    let (release, held) = std::sync::mpsc::channel();
+                    let blocker = tokio::task::spawn_blocking(move || {
+                        let _ = wait.send(());
+                        held.recv_timeout(crate::testing::ANSWER_WAIT).expect("the test releases the worker");
+                    });
+                    tokio::time::timeout(crate::testing::ANSWER_WAIT, entered).await.unwrap().unwrap();
+                    rig.server.handle_event(ConnEvent::Message(owner, ClientMessage::ApprovePanel(ApprovePanel {
+                        request: RequestId(5), space: rig.space.0.clone(), panel: panel.clone(),
+                        manifest_hash: hash.clone(),
+                    })));
+                    assert!(rig.server.conns[&owner].detail.approvals.contains_key(&RequestId(5)));
+                    if source_removed {
+                        rig.store.remove_outside(&rig.space, "panels/issues/panel.json");
+                        rig.read("issues", PanelRead::Missing);
+                    } else {
+                        // The panel timer (the scratch sweep runs every 50 ms in tests) and a
+                        // reread that finds the same bytes.
+                        rig.server.panel_tick();
+                        rig.read("issues", PanelRead::Found { bytes: same_file.bytes, hash: same_file.hash });
+                    }
+                    rig.server.release_selection_changes();
+                    release.send(()).unwrap();
+                    blocker.await.unwrap();
+
+                    let done = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.approvals.recv())
+                        .await.unwrap().unwrap();
+                    assert_eq!(
+                        done.result, (!source_removed).then_some(Ok(())),
+                        "source_removed={source_removed}: only a change to the modal withdraws the approval"
+                    );
+                    rig.server.approval_done(done);
+                    rig.server.accept_selection_changes();
+                    rig.server.release_selection_changes();
+                    rig.server.flush(rig.server.clock.now());
+                    let batch = writer.batch();
+                    if source_removed {
+                        assert!(batch.iter().any(|message| matches!(
+                            message, DaemonMessage::Error(error) if error.request == Some(RequestId(5))
+                        )), "{batch:?}");
+                    } else {
+                        assert!(batch.iter().any(|message| matches!(
+                            message, DaemonMessage::PanelApproved(reply)
+                            if reply.request == RequestId(5) && reply.panel == panel && reply.manifest_hash == hash
+                        )), "{batch:?}");
+                    }
+                    assert_eq!(rig.trust.current().file.approval(&hash).is_some(), !source_removed);
                 }
             });
         }
