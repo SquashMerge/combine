@@ -529,6 +529,44 @@ impl Scheduler {
             .or_else(|| self.kept_page(space, id, Audience::Client(owner), result))
     }
 
+    /// A paused pull may wait only while the exact offered draw and requested page survive.
+    pub(crate) fn detail_offered_result(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+        (revision, generation, first): (u64, u64, u64),
+        result: u64,
+    ) -> Result<&LastGood, SelectionReadRefusal> {
+        let key = (space.clone(), id.to_owned());
+        let entry = self
+            .details
+            .entries
+            .get(&key)
+            .filter(|entry| entry.owner == owner && entry.panel.revision == revision)
+            .ok_or(SelectionReadRefusal::Gone)?;
+        let target = &entry.panel.clients[&owner];
+        if target.generation != generation
+            || target.drawn != Some(first)
+            || self.selection.cache.get_by_id(space, id, first).is_none()
+        {
+            return Err(SelectionReadRefusal::Gone);
+        }
+        if self.detail_ready(&key, owner) {
+            return self
+                .detail_result(space, owner, id, result)
+                .ok_or(SelectionReadRefusal::Gone);
+        }
+        if result != first
+            && self
+                .kept_page(space, id, Audience::Client(owner), result)
+                .is_none()
+        {
+            return Err(SelectionReadRefusal::Gone);
+        }
+        Err(SelectionReadRefusal::NotReady)
+    }
+
     pub(crate) fn detail_kind(
         &self,
         space: &SpaceId,
