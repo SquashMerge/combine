@@ -54,7 +54,8 @@ impl Scheduler {
     /// eviction leaves the kept IDs in place, so once either result is gone the pending page is
     /// dropped: queued work never starts, an unclaimed run stops being current and is withdrawn
     /// by `withdraw_stale`, and a claimed run's completion is discarded, not rerun. The ask then
-    /// reads `Superseded` once.
+    /// reads `Superseded` once. `withdraw_stale` and every terminal transition (`finish_terminal`)
+    /// apply it, so one turn's earlier publication can't let a later one extend an evicted tail.
     pub(super) fn drop_unbased_detail_pages(&mut self) {
         let unbased: Vec<TargetKey> = self
             .details

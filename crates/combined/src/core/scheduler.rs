@@ -4916,6 +4916,10 @@ impl Scheduler {
         now: Millis,
         publication: Option<&mut PublicationContext<'_>>,
     ) -> bool {
+        // An earlier completion in this same turn may have evicted a private page's base or
+        // tail, so recheck before this one can publish or requeue: an unbased page stops being
+        // current here and its reply is discarded.
+        self.drop_unbased_detail_pages();
         let Some(slot) = self.free_ticket(ticket) else {
             return false;
         };
