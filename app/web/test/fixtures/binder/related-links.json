@@ -1,0 +1,67 @@
+{
+  "name": "related-links",
+  "description": "Keep the original outer and embedded list slots even when a sibling control is omitted.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "list", "items": "/links",
+        "item": { "node": "row", "children": [
+          { "node": "link", "label": "Browser", "url": "/url", "optional": true },
+          { "node": "link", "label": "Detail", "related_ref": true }
+        ] }
+      },
+      {
+        "node": "list", "items": "/pull_request/links",
+        "item": { "node": "link", "label": "Detail", "related_ref": true }
+      }
+    ]
+  },
+  "records": [{
+    "links": [
+      { "url": "https://example.test/url-only" },
+      { "type": "issue", "ref": { "backend": "jira", "site": "example.test", "scope": "ACME", "id": "ACME-3" } },
+      {
+        "url": "https://example.test/both",
+        "type": "pull_request",
+        "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "7" }
+      }
+    ],
+    "pull_request": { "links": [
+      { "type": "check", "ref": { "backend": "github", "site": "github.com", "scope": "acme/widget", "id": "8" } },
+      { "type": "issue", "ref": { "backend": "linear", "site": "linear.app", "scope": "acme/team", "id": "TEAM-9" } }
+    ] }
+  }],
+  "inputs": { "now_ms": 0, "zone": 0 },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "list", "paging": "button", "items": [
+            { "at": "/0/links/0", "item": { "node": "row", "children": [
+              { "node": "link", "label": "Browser", "url": "https://example.test/url-only", "optional": true },
+              { "node": "link", "label": "" }
+            ] } },
+            { "at": "/0/links/1", "item": { "node": "row", "children": [
+              { "node": "link", "label": "" },
+              { "node": "link", "label": "Detail", "related_ref": { "list": "detail", "index": 1 } }
+            ] } },
+            { "at": "/0/links/2", "item": { "node": "row", "children": [
+              { "node": "link", "label": "Browser", "url": "https://example.test/both", "optional": true },
+              { "node": "link", "label": "Detail", "related_ref": { "list": "detail", "index": 2 } }
+            ] } }
+          ]
+        },
+        {
+          "node": "list", "paging": "button", "items": [
+            { "at": "/0/pull_request/links/0", "item": { "node": "link", "label": "Detail", "related_ref": false } },
+            { "at": "/0/pull_request/links/1", "item": {
+              "node": "link", "label": "Detail", "related_ref": { "list": "record", "index": 1 }
+            } }
+          ]
+        }
+      ]
+    }
+  }
+}

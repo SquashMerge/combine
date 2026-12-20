@@ -143,6 +143,7 @@ describe('conformance fixtures', () => {
     expect(files.length).toBeGreaterThanOrEqual(25);
     expect(files).toContain('nested-lists.json');
     expect(files).toContain('empty-view.json');
+    expect(files).toContain('related-links.json');
   });
 
   it.each(files)('%s binds to its expected result', (file) => {
@@ -198,6 +199,67 @@ describe('conformance fixtures', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('related link binding', () => {
+  const url = { node: 'link', label: 'Browser', url: '/url' };
+  const related = { node: 'link', label: 'Detail', related_ref: true };
+  const issue = { type: 'issue', ref: { backend: 'github', site: 'github.com', scope: 'acme/widget', id: '1' } };
+
+  it.each([undefined, null, '', false, 27, {}, []].map((value) => ({ value })))(
+    'omits an optional URL for %j', ({ value }) => {
+      expect(bindOne({ ...url, optional: true }, { url: value }))
+        .toEqual({ ok: true, tree: { node: 'link', label: '' } });
+    },
+  );
+
+  it('keeps the legacy URL bound shape, scalar conversion and error', () => {
+    expect(bindOne(url, {})).toEqual({ ok: true, tree: { node: 'link', label: 'Browser', url: '' } });
+    expect(bindOne(url, { url: 27 })).toEqual({ ok: true, tree: { node: 'link', label: 'Browser', url: '27' } });
+    expect(bindOne(url, { url: [] })).toEqual({ ok: false, errors: [
+      { at: 'result', pointer: '/0/url', message: 'must be a string, number, boolean or null' },
+    ] });
+  });
+
+  it('binds only the first record and its original slot up to index 31', () => {
+    const links = [...Array.from({ length: 31 }, () => ({})), issue, issue];
+    const bound = bindView({
+      node: 'list',
+      item: { node: 'list', items: '/issue/links', item: related },
+    }, [{ issue: { links } }, { issue: { links: [issue] } }], { now_ms: NOW, zone: 0 });
+    const tree = bound.ok ? bound.tree : null;
+    if (tree?.node !== 'list') throw new Error('expected records list');
+    const first = tree.items[0]?.item;
+    const second = tree.items[1]?.item;
+    if (first?.node !== 'list' || second?.node !== 'list') throw new Error('expected embedded lists');
+    expect(first.items.slice(31)).toEqual([
+      { at: '/0/issue/links/31', item: { node: 'link', label: 'Detail', related_ref: { list: 'record', index: 31 } } },
+      { at: '/0/issue/links/32', item: { node: 'link', label: '' } },
+    ]);
+    expect(second.items).toEqual([{ at: '/1/issue/links/0', item: { node: 'link', label: '' } }]);
+  });
+
+  it('does not offer an off-list, inherited or malformed Ref as a locator', () => {
+    const list = { node: 'list', items: '/links', item: related };
+    const offList = bindOne({ ...list, items: '/other/links' }, { other: { links: [issue] } });
+    expect(offList).toMatchObject({ tree: { items: [{ item: { node: 'link', label: '' } }] } });
+    const links = [
+      Object.create(issue),
+      { ...issue, ref: { ...issue.ref, id: 17 } },
+      { ...issue, ref: { ...issue.ref, extra: 'identity' } },
+      { ...issue, ref: { ...issue.ref, backend: 'other' } },
+      { ...issue, ref: null },
+    ];
+    const bound = bindOne(list, { links });
+    if (!bound.ok || bound.tree?.node !== 'list') throw new Error('expected links list');
+    expect(bound.tree.items.map(({ item }) => item)).toEqual([
+      { node: 'link', label: '' },
+      { node: 'link', label: 'Detail', related_ref: false },
+      { node: 'link', label: 'Detail', related_ref: false },
+      { node: 'link', label: 'Detail', related_ref: false },
+      { node: 'link', label: '' },
+    ]);
   });
 });
 
@@ -345,7 +407,7 @@ describe('bound values are text', () => {
         break;
       case 'link':
         strings(node.label, found);
-        strings(node.url, found);
+        if (node.url !== undefined) strings(node.url, found);
         break;
     }
   }

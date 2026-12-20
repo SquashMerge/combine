@@ -357,6 +357,17 @@ export interface BoundOn {
   disappear?: BoundVisibility;
 }
 
+export interface RelatedRefLocator {
+  readonly list: 'detail' | 'record';
+  readonly index: number;
+}
+
+type BoundLink = { node: 'link'; label: string } & (
+  | { url: string; optional?: true; related_ref?: never }
+  | { related_ref: RelatedRefLocator | false; url?: never; optional?: never }
+  | { url?: never; optional?: never; related_ref?: never }
+);
+
 export type BoundNode = (
   | { node: 'stack' | 'row'; children: BoundNode[]; on?: BoundOn }
   | {
@@ -375,7 +386,7 @@ export type BoundNode = (
   | { node: 'text' | 'badge'; text: string; tone: Tone; on?: BoundOn }
   | { node: 'chips'; texts: string[]; on?: BoundOn }
   | { node: 'time'; format: TimeFormat; text: string; on?: BoundOn }
-  | { node: 'link'; label: string; url: string }
+  | BoundLink
 ) & { tooltip?: string };
 
 export interface BoundItem {
@@ -897,6 +908,53 @@ function bindDiff(run: Run, ctx: Context, node: { [name: string]: unknown }): Bo
   return withTooltip(withOn(bound, bindOn(run, ctx, member(node, 'on'))), tooltip);
 }
 
+/** The daemon resolves the Ref itself. Only the original slot of a supported entry leaves the binder. */
+function bindRelatedRef(run: Run, ctx: Context): RelatedRefLocator | false | undefined {
+  const path = ctx.path;
+  if (path[0] !== '0' || path[path.length - 2] !== 'links') return undefined;
+  const list = path.length === 3 ? 'detail'
+    : path.length === 4 && (path[1] === 'issue' || path[1] === 'pull_request') ? 'record'
+    : undefined;
+  const index = Number(path[path.length - 1]);
+  if (list === undefined || !Number.isInteger(index) || index < 0 || index > 31
+    || walk(run.records, path) !== ctx.value || !isObject(ctx.value)) return undefined;
+
+  const ref = member(ctx.value, 'ref');
+  if (ref === undefined || ref === null) return undefined;
+  if (!isObject(ref) || Object.keys(ref).length !== 4
+    || !['backend', 'site', 'scope', 'id'].every((key) => {
+      const value = member(ref, key);
+      return typeof value === 'string' && value.length > 0;
+    })) return false;
+  const kind = member(ctx.value, 'type');
+  const backend = member(ref, 'backend');
+  if (kind !== 'issue' && kind !== 'pull_request') return false;
+  if (backend !== 'github' && !(kind === 'issue' && (backend === 'jira' || backend === 'linear'))) {
+    return false;
+  }
+  return { list, index };
+}
+
+function bindLink(run: Run, ctx: Context, node: { [name: string]: unknown }): BoundNode {
+  const label = bindText(run, ctx, needString(node, 'label'));
+  let bound: BoundLink;
+  if (member(node, 'related_ref') === true) {
+    const related = bindRelatedRef(run, ctx);
+    if (related === undefined) return { node: 'link', label: '' };
+    bound = { node: 'link', label, related_ref: related };
+  } else {
+    const pointer = needString(node, 'url');
+    if (member(node, 'optional') === true) {
+      const url = walk(ctx.value, pointerCached(run, pointer));
+      if (typeof url !== 'string' || url === '') return { node: 'link', label: '' };
+      bound = { node: 'link', label, url, optional: true };
+    } else {
+      bound = { node: 'link', label, url: pointerText(run, ctx, pointer) };
+    }
+  }
+  return withTooltip(bound, bindTooltip(run, ctx, node));
+}
+
 function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): BoundNode {
   const node = needObject(view);
   const kind = needString(node, 'node');
@@ -1035,11 +1093,8 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
     }
     case 'time':
       return bindTime(run, ctx, node);
-    case 'link': {
-      const label = bindText(run, ctx, needString(node, 'label'));
-      const url = pointerText(run, ctx, needString(node, 'url'));
-      return withTooltip({ node: 'link', label, url }, bindTooltip(run, ctx, node));
-    }
+    case 'link':
+      return bindLink(run, ctx, node);
     default:
       throw badView();
   }

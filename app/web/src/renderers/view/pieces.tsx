@@ -1,8 +1,8 @@
 import { useContext, useLayoutEffect, useRef } from 'react';
 import type { BoundNode, Tone } from './binder';
 import {
-  claimViewEvent, dispatchViewEvent, listenToViewEvents, plainViewKey,
-  registerViewLink, useViewVisibility, viewKeyTabIndex, viewPointerTrigger, ViewInteractionContext,
+  claimViewEvent, dispatchViewEvent, isTrustedViewInput, listenToViewEvents, plainViewKey,
+  registerViewLink, useViewVisibility, viewElementIsLive, viewKeyTabIndex, viewPointerTrigger, ViewInteractionContext,
 } from './viewEvents';
 import { refreshViewTooltip, registerViewTooltip } from './tooltip';
 import type { ViewEvent } from './viewEvents';
@@ -85,9 +85,27 @@ function drawVisualPiece(owner: Document, piece: PieceNode): HTMLElement {
 export function syncPieceInteraction(element: HTMLElement, current: ReturnType<PieceInteraction['current']>): void {
   const piece = current?.piece;
   if (piece?.node === 'link') {
-    registerViewLink(element);
-    if (element.getAttribute('role') !== 'link') element.setAttribute('role', 'link');
-    if (element.tabIndex !== 0) element.tabIndex = 0;
+    const related = piece.related_ref;
+    const present = piece.url !== undefined || related !== undefined;
+    const disabled = related === false || (related !== undefined && current?.interaction.relatedRef === undefined);
+    if (present) {
+      registerViewLink(element);
+      if (element.getAttribute('role') !== 'link') element.setAttribute('role', 'link');
+    } else {
+      element.removeAttribute('role');
+    }
+    if (disabled) element.setAttribute('aria-disabled', 'true');
+    else element.removeAttribute('aria-disabled');
+    // Use the existing muted text style instead of the active link style when there is no action.
+    element.className = disabled ? 'combine-view__text combine-view__muted' : 'combine-view__link-label';
+    if (present && !disabled) {
+      if (element.tabIndex !== 0) element.tabIndex = 0;
+    } else {
+      element.removeAttribute('tabindex');
+    }
+    if (related !== undefined) element.dataset.testid = 'view-related-ref';
+    else if (piece.optional === true) element.dataset.testid = 'view-optional-url';
+    else delete element.dataset.testid;
   } else {
     element.removeAttribute('role');
     const tabIndex = viewKeyTabIndex(piece?.on, current?.interaction);
@@ -142,6 +160,7 @@ export function drawPiece(
         return;
       }
       if (!interaction.enabled()) return;
+      if (piece.url === undefined && piece.related_ref === undefined) return;
       let trigger: ViewGesture;
       if (event instanceof KeyboardEvent) {
         if (event.key !== 'Enter' || event.repeat || !plainViewKey(event)) return;
@@ -151,7 +170,18 @@ export function drawPiece(
         trigger = { kind: 'click' };
       }
       claimViewEvent(event);
-      interaction.send({ kind: 'actions', trigger, actions: [{ type: 'open_url', url: piece.url }] });
+      if (piece.url !== undefined) {
+        if (piece.optional === true && !isTrustedViewInput(event)) return;
+        interaction.send({ kind: 'actions', trigger, actions: [{ type: 'open_url', url: piece.url }] });
+      } else if (piece.related_ref && interaction.relatedRef !== undefined && isTrustedViewInput(event)) {
+        const via = trigger.kind === 'key' ? 'enter' : 'click';
+        if (via === 'click') element.focus({ preventScroll: true });
+        // Focusing can run host code; never send from a piece that changed or retired on focus.
+        const latest = adapter.current();
+        if (latest?.piece !== piece || latest.interaction !== interaction || !interaction.enabled()
+          || element.ownerDocument.activeElement !== element || !viewElementIsLive(element)) return;
+        interaction.relatedRef({ locator: piece.related_ref, element, via });
+      }
     });
   }
   return { element, retire };
@@ -188,5 +218,6 @@ export function Piece({ piece }: { piece: PieceNode }) {
     element.current?.retire();
     element.current = null;
   }, []);
-  return <span ref={ref} />;
+  const omitted = piece.node === 'link' && piece.url === undefined && piece.related_ref === undefined;
+  return <span ref={ref} hidden={omitted} />;
 }
