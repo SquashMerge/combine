@@ -2,8 +2,10 @@
 
 ## M4-D3 — A test plugin supplies its own kind
 
-The automated wire and web tests cover different parts of the flow. This manual run checks
-the default-feature macOS app, including its rendered View, against the live daemon. Do it in
+The automated wire and web tests cover different parts of the flow. The live wire test,
+`live_install_appends_and_selects`, runs in `sh tools/verify-herdr-core` on a private core of its
+own (SPEC.md, "The plugin-kind test"). This manual run checks the default-feature macOS app,
+including its rendered View, against the live daemon. Do it in
 the GUI session by hand, without desktop automation or Accessibility permissions. Do not use an
 installed Combine app, daemon, core or agent, even if setup fails.
 
@@ -261,6 +263,101 @@ sys.exit(0 if json.load(sys.stdin)["stopped"] is True else 1)' || return 1
 stop_private_core || printf 'Cleanup not verified; retaining %s\n' "$LANE_ROOT" >&2
 ```
 
+### 6. The dedicated bundle's WebKit data
+
+The run leaves WebKit data in the account's real Library, outside the scratch root, so clean it
+up as well. The app runs with the scratch `HOME`, and Tauri's own files
+(`hosts.json`, `settings.json`) follow it into the scratch root, which the step above removes.
+AppKit and WebKit don't follow `HOME`: Foundation takes the home folder from the account record
+(`NSHomeDirectory()` and the caches directory, asked under `env -i HOME=<scratch>`, both answer
+the account's own home), and WebKit's networking and web content processes are XPC services that
+don't get the app's environment. WebKit writes under the bundle identifier:
+
+- `Library/WebKit/com.squashmerge.combine.m4d3/` (`WebsiteData`: local storage, IndexedDB,
+  resource load statistics and salts);
+- `Library/Caches/com.squashmerge.combine.m4d3/` (`WebKit`: the network cache, HSTS, alternative
+  services and cache storage).
+
+Those are the folders another dedicated bundle of this app (the CSP probe's
+`com.squashmerge.combine.cspprobe`) left behind. None of it belongs to the installed app
+(`com.squashmerge.combine`), and the next run works either way, but nothing should outlive the
+run. The other places listed below are the per-bundle ones macOS can also use (cookies, window
+state restoration, preferences); this app's bundles haven't written them so far.
+
+Once the app has quit and the core is stopped, define the cleanup below in the launch shell. It
+can touch only `com.squashmerge.combine.m4d3`: every path and the preferences domain are spelled
+from that fixed name, never from a variable, and it refuses to build any path until the account's
+home from the directory service is a non-empty absolute path to an existing directory (not a
+link) with a `Library` folder. Without an argument it only prints what it would remove. With
+`--delete` it tries every item and exits nonzero if any removal (`rm` or `defaults delete`)
+failed, even when the items after it were absent; then the cleanup is incomplete, so look at what
+it named.
+
+```sh
+m4d3_webkit_cleanup() (
+  case $# in
+    0) delete= ;;
+    1) [ "$1" = --delete ] || { echo 'usage: m4d3_webkit_cleanup [--delete]' >&2; exit 2; }
+      delete=1 ;;
+    *) echo 'usage: m4d3_webkit_cleanup [--delete]' >&2; exit 2 ;;
+  esac
+  home=$(/usr/bin/dscl -plist . -read "/Users/$(/usr/bin/id -un)" NFSHomeDirectory |
+    /usr/bin/plutil -extract 'dsAttrTypeStandard:NFSHomeDirectory.0' raw -o - -) || home=
+  case $home in
+    /*) ;;
+    *) echo "no absolute account home: '$home'; nothing removed" >&2; exit 1 ;;
+  esac
+  if [ ! -d "$home" ] || [ -L "$home" ] || [ ! -d "$home/Library" ] || [ -L "$home/Library" ]; then
+    echo "the account home $home is not a directory with a Library folder; nothing removed" >&2
+    exit 1
+  fi
+  lib="$home/Library"
+  failed=0
+  for path in "$lib/WebKit/com.squashmerge.combine.m4d3" \
+    "$lib/Caches/com.squashmerge.combine.m4d3" \
+    "$lib/HTTPStorages/com.squashmerge.combine.m4d3" \
+    "$lib/HTTPStorages/com.squashmerge.combine.m4d3.binarycookies" \
+    "$lib/Saved Application State/com.squashmerge.combine.m4d3.savedState"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      if [ -n "$delete" ]; then
+        if /bin/rm -rf -- "$path" && [ ! -e "$path" ] && [ ! -L "$path" ]; then
+          echo "removed $path"
+        else
+          echo "could not remove $path" >&2
+          failed=1
+        fi
+      else
+        echo "would remove $path"
+      fi
+    fi
+  done
+  if [ -e "$lib/Preferences/com.squashmerge.combine.m4d3.plist" ]; then
+    if [ -n "$delete" ]; then
+      if /usr/bin/defaults delete com.squashmerge.combine.m4d3; then
+        echo "deleted the preferences of com.squashmerge.combine.m4d3"
+      else
+        echo "could not delete the preferences of com.squashmerge.combine.m4d3" >&2
+        failed=1
+      fi
+    else
+      echo "would delete the preferences of com.squashmerge.combine.m4d3"
+    fi
+  fi
+  exit "$failed"
+)
+m4d3_webkit_cleanup
+```
+
+Expect the WebKit and Caches folders. Look at anything else it lists before going on, and
+record it in the results. Then delete:
+
+```sh
+m4d3_webkit_cleanup --delete
+```
+
+The preferences go through `defaults delete`, not `rm`, because the preferences daemon caches
+the file.
+
 ### Packaged-app results
 
 Status: Pending — owner run during D1–D3 test deploy
@@ -272,6 +369,7 @@ Record observations only; omit personal names, emails, hostnames, personal paths
 | Checked revision; app bundle identifier and version; CLI, daemon and core versions | Pending |
 | Fixture plugin hash reported by install | Pending |
 | Isolation: verified bundle, private endpoints and matching host ID; checked cleanup | Pending |
+| WebKit folders left under the account's Library, and removed | Pending |
 | Same app and daemon processes and uninterrupted connection | Pending |
 | Absent before install; host install succeeded; both panels offered afterward | Pending |
 | Authored heading and first page (Amber only); follower initially empty | Pending |
