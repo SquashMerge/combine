@@ -2,6 +2,9 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import d2Fixture from '../../../../crates/combined/tests/fixtures/d2-pr-jira.json';
+import d2PrSchema from '../../../../crates/combined/src/core/records/schemas/pull_request.json';
+import d2IssueDetailSchema from '../../../../crates/combined/src/core/records/schemas/issue_detail.json';
 import { defaultClientState, emptySpaceState, type ClientState } from '../../src/model/clientState';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
@@ -1362,5 +1365,226 @@ describe('complete space replacement coordination', () => {
     expect(latest.state.viewState).toHaveProperty('rec.table.widths.name');
     await act(async () => app.state.spaceCompletions[2]!.resolve());
     expect(replacements(app.state)).toHaveLength(2);
+  });
+});
+
+type D2FieldSchema = {
+  type: string;
+  required?: readonly string[];
+  properties?: Readonly<Record<string, D2FieldSchema>>;
+  items?: D2FieldSchema;
+};
+
+// Check required members and field types here; the daemon validates the whole offer.
+function d2CheckFields(schema: D2FieldSchema, value: unknown, path: string): void {
+  switch (schema.type) {
+    case 'object': {
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) break;
+      const fields = value as JsonObject;
+      for (const name of schema.required ?? []) {
+        if (!Object.hasOwn(fields, name)) throw new Error(`${path}.${name} is required`);
+      }
+      for (const [name, field] of Object.entries(schema.properties ?? {})) {
+        if (Object.hasOwn(fields, name)) d2CheckFields(field, fields[name], `${path}.${name}`);
+      }
+      return;
+    }
+    case 'array':
+      if (!Array.isArray(value)) break;
+      if (schema.items !== undefined) {
+        const items = schema.items;
+        value.forEach((item, index) => d2CheckFields(items, item, `${path}[${index}]`));
+      }
+      return;
+    case 'string':
+      if (typeof value === 'string') return;
+      break;
+    case 'integer':
+      if (Number.isInteger(value)) return;
+      break;
+    default:
+      throw new Error(`${path}: unsupported field type ${schema.type}`);
+  }
+  throw new Error(`${path} must be ${schema.type}`);
+}
+
+type D2Envelope = (typeof d2Fixture)[keyof typeof d2Fixture];
+
+function d2Offer(
+  panel: string, title: string, reference: string, kindId: string, kindHash: string,
+  kind: JsonObject, envelope: D2Envelope, id: string, generation: string,
+) {
+  const descriptorHash = `${kindId}-descriptor`;
+  const descriptor = parseDescriptor({ columns: null, record_type: kind.record, x_axis: null });
+  const parsed = parseResult(envelope);
+  if (descriptor === null || parsed === null) throw new Error(`Invalid offer for ${panel}`);
+  const entry = summary(panel, id, {
+    generation: generation as DecimalU64, targetGeneration: generation as DecimalU64,
+    descriptorHash, recordType: descriptor.recordType, records: parsed.records.length,
+    bytes: new TextEncoder().encode(JSON.stringify(envelope)).length,
+  });
+  const content: PanelResultContent = {
+    space: PATH, panel, resultId: id as DecimalU64, descriptorHash, kindHash, descriptor, result: parsed,
+    appended: '0' as DecimalU64, linesDropped: '0' as DecimalU64,
+  };
+  return {
+    entry: {
+      ...entry, title,
+      plugin: { ...entry.plugin!, reference, kind: { id: kindId, hash: kindHash }, selectionEmpty: false },
+    },
+    content, kind,
+  };
+}
+
+describe('D2 placed Jira detail follows GitHub PR rows', () => {
+  afterEach(() => {
+    forgetViewTables(HOST_A, PATH, 'd2-github-prs');
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('d2_pr_rows_update_then_empty_the_same_placed_jira_detail', async () => {
+    measureRows();
+    const panels = new MemoryPanelPort();
+    const activations = holdDetailActivations(panels);
+    const app = await mount({ panels, initial: saved({}) });
+    const prPanel = 'd2-github-prs';
+    const jiraPanel = 'd2-jira-detail';
+    const pr = d2Offer(prPanel, 'GitHub PR List', 'github@2/pull-requests', 'combine/pr-list', '10'.repeat(32),
+      shippedKind('pr-list'), d2Fixture.pr_list, '10', '4');
+    const jiraKind = shippedKind('issue-detail');
+    const jira = (envelope: D2Envelope, id: string, generation: string) =>
+      d2Offer(jiraPanel, 'Jira Issue Detail', 'jira@2/issue-detail', 'combine/issue-detail', '20'.repeat(32),
+        jiraKind, envelope, id, generation);
+    const populated = jira(d2Fixture.jira_detail, '20', '2');
+    const empty = jira(d2Fixture.jira_empty, '21', '3');
+
+    async function answerPublicPull(offer: ReturnType<typeof d2Offer>, index: number) {
+      const { panel, resultId, kindHash } = offer.content;
+      await waitFor(() => expect(panels.resultSends[index]).toMatchObject({ hostId: HOST_A, space: PATH, panel, resultId }));
+      expect(panels.resultSends).toHaveLength(index + 1);
+      const kindStart = panels.kindSends.length;
+      await act(async () => panels.resultSends[index]!.resolve(offer.content));
+      const kindRequest = panels.kindSends.slice(kindStart).find((send) => send.hash === kindHash);
+      if (kindRequest !== undefined) {
+        expect(kindRequest.hostId).toBe(HOST_A);
+        await act(async () => kindRequest.resolve(offer.kind));
+      }
+    }
+
+    act(() => app.layout.push(HOST_A, { ...tileLayout, root: { type: 'split', dir: 'h', ratio: 0.5,
+      a: { type: 'tile', id: 'left', panels: [prPanel], active: prPanel },
+      b: { type: 'tile', id: 'right', panels: [jiraPanel], active: jiraPanel },
+    } }));
+    app.authority(null, true, [pr.entry, { ...populated.entry, state: 'fetching',
+      plugin: { ...populated.entry.plugin, announcement: null },
+    }]);
+    await answerPublicPull(pr, 0);
+
+    const prTab = screen.getByRole('tab', { name: 'GitHub PR List', selected: true });
+    const jiraTab = screen.getByRole('tab', { name: 'Jira Issue Detail', selected: true });
+    const jiraTile = jiraTab.closest<HTMLElement>('[data-tile-id="right"]')!;
+    const jiraSection = jiraTile.querySelector<HTMLElement>(`section[data-panel-id="${jiraPanel}"]`)!;
+    expect(prTab.closest('[data-tile-id="left"]')).not.toBeNull();
+    expect(jiraSection).not.toBeNull();
+    expect(jiraTile).not.toBe(prTab.closest('[data-tile-id]'));
+
+    async function clickPr(index: number, row: HTMLElement) {
+      const record = d2Fixture.pr_list.records[index]!;
+      fireEvent.click(row);
+      expect(activations).toHaveLength(index + 1);
+      expect(panels.selections).toHaveLength(index + 1);
+      const owner = activations[index]!;
+      expect(owner.scope).toEqual({ hostId: HOST_A, nativeSession: NATIVE, space: PATH });
+      expect(owner.activation).toBe(String(index + 2));
+      expect(owner.source).toEqual({
+        sourcePanel: prPanel, firstResultId: '10', rowResultId: '10', rowIndex: index, targetGeneration: '4',
+      });
+      expect(owner.mutation).toEqual({
+        hostId: HOST_A, nativeSession: NATIVE, space: PATH, key: 'selected_pr', reason: 'gesture',
+        valueJson: JSON.stringify(record.ref), mutation: expect.stringMatching(/\S/),
+      });
+      expect(owner.mutation).toBe(panels.selections[index]);
+      expect(owner.mutation!.mutation).not.toBe(activations[index - 1]?.mutation?.mutation);
+      expect(owner.receiptDelivered).toBe(false);
+      expect(owner.retired).toBe(false);
+      expect(panels.resultSends).toHaveLength(index + 1);
+
+      applied(panels, owner.mutation!);
+      expect(owner.receiptDelivered).toBe(true);
+      await act(async () => owner.admit('pinned'));
+      expect(owner.retired).toBe(true);
+      expect(screen.queryByTestId('detail-modal')).toBeNull();
+    }
+
+    const first = d2Fixture.pr_list.records[0]!;
+    const second = d2Fixture.pr_list.records[1]!;
+    await screen.findByText(first.title);
+    const firstRow = bodyRow(first.title);
+    const secondRow = bodyRow(second.title);
+    expect(firstRow.closest('[data-tile-id="left"]')).toBe(prTab.closest('[data-tile-id="left"]'));
+    expect(secondRow.closest('[data-tile-id="left"]')).toBe(prTab.closest('[data-tile-id="left"]'));
+    await clickPr(0, firstRow);
+    expect(document.activeElement).toBe(firstRow);
+    app.authority(null, false, [pr.entry, populated.entry]);
+    await answerPublicPull(populated, 1);
+    const { issue, body_markdown: body } = d2Fixture.jira_detail.records[0]!;
+    const detail = within(jiraSection);
+    for (const marker of [issue.ref.id, issue.title, body]) {
+      expect((await detail.findByText(marker)).closest('[hidden]')).toBeNull();
+    }
+    expect(jiraSection.getAttribute('data-view-state')).toBe('current');
+
+    // This base predates the inactive-row click fix. ArrowDown uses the real roving focus path.
+    expect(document.activeElement).toBe(firstRow);
+    fireEvent.keyDown(firstRow, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(secondRow);
+    expect(activations).toHaveLength(1);
+    expect(panels.selections).toHaveLength(1);
+    await clickPr(1, secondRow);
+    expect(detail.queryByText('No issue selected.')).toBeNull();
+    expect(detail.getByText(body).closest('[hidden]')).toBeNull();
+    app.authority(null, false, [pr.entry, empty.entry]);
+    await answerPublicPull(empty, 2);
+
+    const emptyMessage = await detail.findByText('No issue selected.');
+    expect(emptyMessage.closest('[hidden]')).toBeNull();
+    expect(jiraSection.getAttribute('data-view-state')).toBe('current');
+    expect(jiraSection.closest('[data-tile-id="right"]')).toBe(jiraTile);
+    expect(screen.getByRole('tab', { name: 'Jira Issue Detail', selected: true })).toBe(jiraTab);
+    expect(detail.queryByText(issue.title)).toBeNull();
+    expect(detail.queryByText(body)).toBeNull();
+  });
+
+  it('d2_pr_jira_offer_shapes_match_shipped_contracts', () => {
+    const { pr_list: list, jira_detail: populated, jira_empty: empty } = d2Fixture;
+    const prKind = shippedKind('pr-list');
+    const issueKind = shippedKind('issue-detail');
+    expect(prKind).toMatchObject({
+      record: 'combine/pull_request@1',
+      selection: { sets: 'selected_pr', value: '/ref', schema: d2PrSchema.properties.ref },
+      paging: { mode: 'snapshot', key: '/ref' },
+      view: { on: { click: [{ type: 'select', value: '/ref' }] } },
+    });
+    expect(issueKind.record).toBe('combine/issue_detail@1');
+    expect(issueKind).not.toHaveProperty('paging');
+    expect(list.type).toBe(prKind.record);
+    expect(list.page).toEqual({ next_cursor: null, truncated: false });
+    expect(list.records.map((record) => record.ref.id)).toEqual(['21', '22']);
+    list.records.forEach((record, index) => d2CheckFields(d2PrSchema, record, `pr_list.records[${index}]`));
+    expect(populated.type).toBe(issueKind.record);
+    expect(populated).not.toHaveProperty('page');
+    expect(populated.records).toHaveLength(1);
+    d2CheckFields(d2IssueDetailSchema, populated.records[0], 'jira_detail.records[0]');
+    expect(empty).toEqual({ type: issueKind.record, records: [] });
+
+    const prWithoutAuthor = structuredClone(list.records[0]!);
+    Reflect.deleteProperty(prWithoutAuthor, 'author');
+    expect(() => d2CheckFields(d2PrSchema, prWithoutAuthor, 'pr_list.records[0]'))
+      .toThrow('pr_list.records[0].author is required');
+    const detailWithoutUpdatedAt = structuredClone(populated.records[0]!);
+    Reflect.deleteProperty(detailWithoutUpdatedAt.issue, 'updated_at');
+    expect(() => d2CheckFields(d2IssueDetailSchema, detailWithoutUpdatedAt, 'jira_detail.records[0]'))
+      .toThrow('jira_detail.records[0].issue.updated_at is required');
   });
 });
