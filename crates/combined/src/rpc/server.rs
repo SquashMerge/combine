@@ -113,6 +113,9 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const RESULT_REQUESTS_MAX: usize = 4;
 /// How many `approve_panel` requests a connection may have waiting for their write.
 const APPROVALS_MAX: usize = 4;
+/// How long a private approval waits for its space's panel input to settle before it is
+/// withdrawn: a stream of panel changes can't hold it forever.
+const DETAIL_APPROVAL_HOLD_MAX: Millis = Millis(10_000);
 /// How many `save_setting` requests a connection may have waiting for the layout lane.
 const SETTING_SAVES_MAX: usize = 4;
 /// How many `send_prompt` requests a connection may have running.
@@ -774,10 +777,21 @@ fn private_offers(snapshot: &DetailModalState) -> BTreeMap<String, ResultOffer> 
 #[derive(Default)]
 struct DetailWriteFence(std::sync::atomic::AtomicU8);
 
+/// A private approval admitted at intake. Its write is claimed only while the space's panel
+/// input is settled: until then it is held, with no worker, and a worker whose claim a new
+/// panel change overtakes is taken back, not withdrawn.
 struct PendingDetailApproval {
     panel: String,
     hash: String,
+    space: SpaceId,
+    activation: RequestId,
     fence: Arc<DetailWriteFence>,
+    /// Counts the workers started; a completion from an earlier one is stale.
+    attempt: u64,
+    /// A worker was started for the current fence.
+    worker: bool,
+    /// When a hold that hasn't ended withdraws it.
+    hold_until: Millis,
 }
 
 impl DetailWriteFence {
@@ -788,9 +802,18 @@ impl DetailWriteFence {
     }
 
     fn revoke(&self) {
-        let _ = self
-            .0
-            .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
+        self.take_back();
+    }
+
+    /// Closes the fence unless a worker claimed it; true when this call closed it.
+    fn take_back(&self) -> bool {
+        self.0
+            .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn revoked(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == 2
     }
 }
 
@@ -848,6 +871,8 @@ struct ApprovalDone {
     hash: String,
     result: Option<Result<(), TrustWriteError>>,
     private: Option<RequestId>,
+    /// The private approval's worker this came from.
+    attempt: u64,
 }
 
 enum LayoutOut {
@@ -2000,7 +2025,9 @@ impl Server {
         let result = change(self);
         self.accept_selection_changes();
         self.panel_turn_open = false;
+        self.hold_unsettled_detail_writes();
         self.recheck_detail_approvals(self.wall.now_unix_ms());
+        self.settle_held_detail_approvals();
         result
     }
 
@@ -4280,6 +4307,7 @@ impl Server {
                         hash: manifest_hash,
                         result: Some(result),
                         private: None,
+                        attempt: 0,
                     });
                 });
             }
@@ -4297,12 +4325,26 @@ impl Server {
             hash,
             result,
             private,
+            attempt,
         } = done;
+        if private.is_some() {
+            // A worker taken back while panel input settles, or one whose approval already
+            // ended, answers nothing.
+            let Some(state) = self.conns.get_mut(&conn) else {
+                return;
+            };
+            if state
+                .detail
+                .approvals
+                .get(&request)
+                .is_none_or(|pending| pending.attempt != attempt || !pending.worker)
+            {
+                return;
+            }
+            state.detail.approvals.remove(&request);
+        }
         if let Some(state) = self.conns.get_mut(&conn) {
             state.approvals = state.approvals.saturating_sub(1);
-            if private.is_some() {
-                state.detail.approvals.remove(&request);
-            }
         }
         if let Some(activation) = private {
             let reply = PanelApproved {
@@ -4408,41 +4450,208 @@ impl Server {
                         )),
                     );
                 }
-                let fence = Arc::new(DetailWriteFence::default());
                 state.approvals += 1;
                 state.detail.approvals.insert(
                     request,
                     PendingDetailApproval {
-                        panel: panel.clone(),
-                        hash: hash.clone(),
-                        fence: Arc::clone(&fence),
-                    },
-                );
-                let claim = Arc::clone(&self.detail_approval_claim);
-                let trust = Arc::clone(&self.host_trust);
-                let done = self.approvals_tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    let entered = {
-                        let _checking = claim.lock().unwrap();
-                        fence.claim()
-                    };
-                    let result = entered.then(|| trust.record(approval));
-                    let _ = done.send(ApprovalDone {
-                        conn,
-                        request,
-                        space,
                         panel,
                         hash,
-                        result,
-                        private: Some(activation),
-                    });
-                });
+                        space: space.clone(),
+                        activation,
+                        fence: Arc::default(),
+                        attempt: 0,
+                        worker: false,
+                        hold_until: self.clock.now().saturating_add(DETAIL_APPROVAL_HOLD_MAX),
+                    },
+                );
+                // Unsettled panel input holds it; the settle loop starts it once input settles.
+                if self.detail_input_settled(&space) {
+                    self.start_detail_write(conn, request, approval);
+                }
             }
             Err(refusal) => self.queue_panel_out(
                 conn,
                 PanelOut::Answer(detail_approval_refusal(request, &panel, refusal)),
             ),
         }
+    }
+
+    /// Starts the trust write of a pending private approval on a worker, which claims it under
+    /// the claim lock unless the fence was closed first.
+    fn start_detail_write(
+        &mut self,
+        conn: ConnectionId,
+        request: RequestId,
+        approval: crate::model::ManifestApproval,
+    ) {
+        let Some(pending) = self
+            .conns
+            .get_mut(&conn)
+            .and_then(|state| state.detail.approvals.get_mut(&request))
+        else {
+            return;
+        };
+        pending.worker = true;
+        let fence = Arc::clone(&pending.fence);
+        let (space, panel, hash) = (
+            pending.space.clone(),
+            pending.panel.clone(),
+            pending.hash.clone(),
+        );
+        let (activation, attempt) = (pending.activation, pending.attempt);
+        let claim = Arc::clone(&self.detail_approval_claim);
+        let trust = Arc::clone(&self.host_trust);
+        let done = self.approvals_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let entered = {
+                let _checking = claim.lock().unwrap();
+                fence.claim()
+            };
+            let result = entered.then(|| trust.record(approval));
+            let _ = done.send(ApprovalDone {
+                conn,
+                request,
+                space,
+                panel,
+                hash,
+                result,
+                private: Some(activation),
+                attempt,
+            });
+        });
+    }
+
+    /// The space's panel input is settled: the panel lane is idle, no change of the space waits
+    /// for it, and the store knows of no change still to be read. Only then can a private
+    /// approval's write be claimed, so every known change lands before the recheck that lets it.
+    fn detail_input_settled(&self, space: &SpaceId) -> bool {
+        self.panel_lane_idle()
+            && !self
+                .panel_deferred
+                .iter()
+                .any(|item| matches!(item, Deferred::Change(changed, _) if changed == space))
+            && self.panels.input_settled(space)
+    }
+
+    /// Takes back each started, unclaimed private approval whose space's panel input is no
+    /// longer settled, holding it rather than withdrawing it. The caller holds the claim lock.
+    fn hold_unsettled_detail_writes(&mut self) {
+        let now = self.clock.now();
+        let unsettled: Vec<(ConnectionId, RequestId)> = self
+            .conns
+            .iter()
+            .flat_map(|(conn, state)| {
+                state
+                    .detail
+                    .approvals
+                    .iter()
+                    .filter(|(_, pending)| {
+                        pending.worker && !self.detail_input_settled(&pending.space)
+                    })
+                    .map(|(request, _)| (*conn, *request))
+            })
+            .collect();
+        for (conn, request) in unsettled {
+            let pending = self
+                .conns
+                .get_mut(&conn)
+                .and_then(|state| state.detail.approvals.get_mut(&request))
+                .expect("pending approval");
+            if pending.fence.take_back() {
+                pending.fence = Arc::default();
+                pending.worker = false;
+                pending.attempt += 1;
+                pending.hold_until = now.saturating_add(DETAIL_APPROVAL_HOLD_MAX);
+            }
+        }
+    }
+
+    /// Settles every held private approval: one withdrawn meanwhile, or held past
+    /// [`DETAIL_APPROVAL_HOLD_MAX`], fails; one whose space's input settled and whose manifest
+    /// is still exposed is started; the rest stay held. The caller holds the claim lock.
+    fn settle_held_detail_approvals(&mut self) {
+        let held = |state: &ConnState| {
+            state
+                .detail
+                .approvals
+                .values()
+                .any(|pending| !pending.worker)
+        };
+        if !self.conns.values().any(held) {
+            return;
+        }
+        let wall = self.wall.now_unix_ms();
+        self.recheck_detail_approvals(wall);
+        let now = self.clock.now();
+        let waiting: Vec<(ConnectionId, RequestId)> = self
+            .conns
+            .iter()
+            .flat_map(|(conn, state)| {
+                state
+                    .detail
+                    .approvals
+                    .iter()
+                    .filter(|(_, pending)| !pending.worker)
+                    .map(|(request, _)| (*conn, *request))
+            })
+            .collect();
+        for (conn, request) in waiting {
+            let pending = &self.conns[&conn].detail.approvals[&request];
+            let overdue = now >= pending.hold_until;
+            if !pending.fence.revoked() && !overdue && !self.detail_input_settled(&pending.space) {
+                continue;
+            }
+            let decision = if pending.fence.revoked() || overdue {
+                Err(())
+            } else {
+                self.scheduler
+                    .approve_detail(&pending.space, conn, &pending.panel, &pending.hash, wall)
+                    .map_err(|_| ())
+            };
+            if let Ok(UserApproval::Record(approval)) = decision {
+                self.start_detail_write(conn, request, approval);
+                continue;
+            }
+            let state = self.conns.get_mut(&conn).expect("approval owner");
+            let pending = state
+                .detail
+                .approvals
+                .remove(&request)
+                .expect("held approval");
+            state.approvals = state.approvals.saturating_sub(1);
+            let reply = PanelApproved {
+                request,
+                space: pending.space.0,
+                panel: pending.panel,
+                manifest_hash: pending.hash,
+            };
+            let activation = pending.activation;
+            let item = match decision {
+                Ok(_) => PanelOut::DetailApproved { reply, activation },
+                Err(()) => PanelOut::DetailApprovalFailed {
+                    reply,
+                    activation,
+                    result: None,
+                },
+            };
+            self.queue_panel_out(conn, item);
+        }
+    }
+
+    /// Runs [`Server::settle_held_detail_approvals`] under the claim lock, when any is held.
+    fn drive_detail_approvals(&mut self) {
+        if self.conns.values().all(|state| {
+            state
+                .detail
+                .approvals
+                .values()
+                .all(|pending| pending.worker)
+        }) {
+            return;
+        }
+        let claim = Arc::clone(&self.detail_approval_claim);
+        let _checking = claim.lock().unwrap();
+        self.settle_held_detail_approvals();
     }
 
     /// Runs a client's `close_panel` or `pin_panel` now when the panel lane is idle and no create is
@@ -6276,7 +6485,6 @@ impl Server {
     /// A file under `.workspace/` of `space` changed. It is applied at once when the lane is
     /// idle, and when it is next idle otherwise.
     fn panel_change(&mut self, space: SpaceId, path: String) {
-        self.revoke_for_panel_change(&space, &path);
         if self.panel_lane_idle() {
             self.panel_turn(|server| {
                 let now = server.clock.now();
@@ -6284,24 +6492,11 @@ impl Server {
             });
         } else {
             self.panel_deferred.push_back(Deferred::Change(space, path));
-        }
-    }
-
-    /// A known change to the panels folder, or to a panel placed in the space's layout (the
-    /// modal's source, or one that could pin it), withdraws the space's pending private
-    /// approvals as it becomes known: the reread it schedules lands only after a worker could
-    /// claim, so a later recheck would still find the old manifest exposed. A change to a panel
-    /// the layout doesn't place can't change a modal, and lets them pass.
-    fn revoke_for_panel_change(&self, space: &SpaceId, path: &str) {
-        let panel = path
-            .strip_prefix(PANELS_DIR)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .and_then(|rest| rest.split('/').next())
-            .and_then(|id| PanelId::new(id).ok());
-        let unplaced = self.layouts.authoritative(space).is_some()
-            && panel.is_some_and(|panel| !self.layouts.is_placed(space, &panel));
-        if !unplaced {
-            self.revoke_detail_approvals(space);
+            if !self.panel_turn_open {
+                let claim = Arc::clone(&self.detail_approval_claim);
+                let _checking = claim.lock().unwrap();
+                self.hold_unsettled_detail_writes();
+            }
         }
     }
 
@@ -6472,6 +6667,7 @@ impl Server {
             }
             self.accept_selection_changes();
             self.release_selection_changes();
+            self.drive_detail_approvals();
             self.pump_deliveries();
             self.mark_active_spaces();
             self.scheduler.pull_events(&self.bus, self.clock.now());
@@ -11925,19 +12121,23 @@ mod tests {
             });
         }
 
-        /// A pending private approval is withdrawn by what can change the modal, not by every
-        /// panel store turn (#372). The panel timer, an equal reread and a change to a panel the
-        /// layout doesn't place leave it to be written. A known change to the source panel
-        /// withdraws it as the notification arrives, so a worker released before the reread
-        /// lands records nothing.
+        /// A private approval's write is claimed only on settled panel input (#372). A turn that
+        /// changes nothing (the panel timer, an equal reread) lets it be written. A known change
+        /// in the space (the source deleted or replaced, an unplaced panel turned into a
+        /// conflicting setter), whether it came before the approval or after, holds the write
+        /// until its read lands, even with the worker released and the read queued, and the
+        /// landed input then decides.
         #[test]
         fn detail_writer_approval_survives_a_panel_turn_that_changes_nothing() {
             #[derive(Debug, Clone, Copy, PartialEq)]
-            enum Turn {
+            enum Case {
                 Timer,
-                UnplacedPanel,
                 SourceDeleted,
                 SourceReplaced,
+                UnplacedConflictingSetter,
+                NotifiedThenDeleted,
+                NotifiedThenEqual,
+                HeldTooLong,
             }
 
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -11946,7 +12146,15 @@ mod tests {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                for turn in [Turn::Timer, Turn::UnplacedPanel, Turn::SourceDeleted, Turn::SourceReplaced] {
+                for case in [
+                    Case::Timer,
+                    Case::SourceDeleted,
+                    Case::SourceReplaced,
+                    Case::UnplacedConflictingSetter,
+                    Case::NotifiedThenDeleted,
+                    Case::NotifiedThenEqual,
+                    Case::HeldTooLong,
+                ] {
                     let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
                     writer_row(&mut rig, owner, 4, result, 0);
                     rig.server.flush(rig.server.clock.now());
@@ -11956,7 +12164,33 @@ mod tests {
                     let hash = view.plugin.manifest_hash.clone().unwrap();
                     let source = "panels/issues/panel.json";
                     let same_file = rig.store.read(&rig.space, source, 65_536).await.unwrap().unwrap();
-                    // Hold the one blocking thread, so the approval's worker can't claim yet.
+                    let wrong = json!({"version":1,"plugin":"focus@1/wrong"}).to_string().into_bytes();
+                    // Writes the file as someone else would and delivers its notification alone:
+                    // the debounced read hasn't been queued.
+                    let notify = |rig: &mut Rig| {
+                        let path = match case {
+                            Case::Timer => return,
+                            Case::UnplacedConflictingSetter => "panels/shared/panel.json",
+                            _ => source,
+                        };
+                        match case {
+                            Case::SourceDeleted | Case::NotifiedThenDeleted => rig.store.remove_outside(&rig.space, path),
+                            Case::NotifiedThenEqual | Case::HeldTooLong => {
+                                rig.store.write_outside(&rig.space, path, same_file.bytes.clone())
+                            }
+                            _ => rig.store.write_outside(&rig.space, path, wrong.clone()),
+                        }
+                        rig.server.file_changed(FileChange { space: rig.space.clone(), path: path.to_owned() });
+                        // As the loop's settle and flush do after the wake.
+                        rig.server.accept_selection_changes();
+                        rig.server.release_selection_changes();
+                        rig.server.reconcile_detail_modals();
+                    };
+                    let notified_first = matches!(case, Case::NotifiedThenDeleted | Case::NotifiedThenEqual);
+                    if notified_first {
+                        notify(&mut rig);
+                    }
+                    // Hold the one blocking thread, so a started worker can't claim yet.
                     let (wait, entered) = oneshot::channel();
                     let (release, held) = std::sync::mpsc::channel();
                     let blocker = tokio::task::spawn_blocking(move || {
@@ -11968,67 +12202,81 @@ mod tests {
                         request: RequestId(5), space: rig.space.0.clone(), panel: panel.clone(),
                         manifest_hash: hash.clone(),
                     })));
-                    assert!(rig.server.conns[&owner].detail.approvals.contains_key(&RequestId(5)));
-                    let changed = match turn {
-                        Turn::Timer => {
-                            // The scratch sweep runs every 50 ms in tests; an equal reread
-                            // changes nothing either.
-                            rig.server.panel_tick();
-                            rig.read("issues", PanelRead::Found { bytes: same_file.bytes.clone(), hash: same_file.hash });
-                            None
+                    assert!(
+                        rig.server.conns[&owner].detail.approvals.contains_key(&RequestId(5)),
+                        "{case:?}: {:?}",
+                        rig.server.conns[&owner].panel_out.iter().map(|item| match item {
+                            PanelOut::Answer(message) => format!("{message:?}"),
+                            _ => "other".to_owned(),
+                        }).collect::<Vec<_>>()
+                    );
+                    if case == Case::Timer {
+                        // The scratch sweep runs every 50 ms in tests; an equal reread
+                        // changes nothing either.
+                        rig.server.panel_tick();
+                        rig.read("issues", PanelRead::Found { bytes: same_file.bytes.clone(), hash: same_file.hash });
+                    } else {
+                        if !notified_first {
+                            notify(&mut rig);
                         }
-                        Turn::UnplacedPanel => Some("panels/notes/panel.json"),
-                        Turn::SourceDeleted | Turn::SourceReplaced => Some(source),
-                    };
-                    if let Some(path) = changed {
-                        match turn {
-                            Turn::UnplacedPanel => rig.store.write_outside(&rig.space, path, b"{}".to_vec()),
-                            Turn::SourceDeleted => rig.store.remove_outside(&rig.space, path),
-                            _ => {
-                                let mut bytes = same_file.bytes.clone();
-                                bytes.push(b'\n');
-                                rig.store.write_outside(&rig.space, path, bytes);
-                            }
-                        }
-                        // The notification alone: the debounced reread hasn't landed.
-                        rig.server.file_changed(FileChange { space: rig.space.clone(), path: path.to_owned() });
+                        // The timer queues the read; its result is held back.
+                        let due = rig.server.clock.now().saturating_add(Millis(TEST_TIMING.max_wait_ms + 1));
+                        rig.server.panel_turn(|server| server.panels.tick(due, START_WALL_MS));
                     }
                     rig.server.release_selection_changes();
                     release.send(()).unwrap();
                     blocker.await.unwrap();
 
-                    let done = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.approvals.recv())
-                        .await.unwrap().unwrap();
-                    let withdrawn = matches!(turn, Turn::SourceDeleted | Turn::SourceReplaced);
-                    assert_eq!(
-                        done.result, (!withdrawn).then_some(Ok(())),
-                        "{turn:?}: only a change that can reach the modal withdraws the approval"
-                    );
-                    // Only now does the source's reread land.
-                    match turn {
-                        Turn::SourceDeleted => rig.read("issues", PanelRead::Missing),
-                        Turn::SourceReplaced => {
-                            let file = rig.store.read(&rig.space, source, 65_536).await.unwrap().unwrap();
-                            rig.read("issues", PanelRead::Found { bytes: file.bytes, hash: file.hash });
+                    // A worker released before the read lands claims nothing.
+                    let early = tokio::time::timeout(Duration::from_millis(300), rig.server.approvals.recv()).await;
+                    if case == Case::Timer {
+                        let done = early.unwrap().unwrap();
+                        assert_eq!(done.result, Some(Ok(())), "{case:?}");
+                        rig.server.approval_done(done);
+                    } else {
+                        if let Ok(Some(done)) = early {
+                            assert_eq!(done.result, None, "{case:?}: a worker claimed before the read landed");
+                            rig.server.approval_done(done);
                         }
-                        _ => {}
+                        assert!(rig.trust.current().file.approval(&hash).is_none(), "{case:?}");
+                        let pending = &rig.server.conns[&owner].detail.approvals[&RequestId(5)];
+                        assert!(!pending.worker, "{case:?}: held, not withdrawn or started");
+                        if case == Case::HeldTooLong {
+                            // A hold past its cap fails, even with input still unsettled.
+                            let pending = rig.server.conns.get_mut(&owner).unwrap().detail.approvals.get_mut(&RequestId(5)).unwrap();
+                            pending.hold_until = Millis(0);
+                            rig.server.drive_detail_approvals();
+                            assert!(rig.server.conns[&owner].detail.approvals.is_empty(), "{case:?}");
+                        }
+                        // Only now does the read land; the landed input decides.
+                        rig.drain_panels().await;
+                        rig.server.accept_selection_changes();
+                        rig.server.release_selection_changes();
+                        rig.server.drive_detail_approvals();
+                        if case == Case::NotifiedThenEqual {
+                            let done = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.approvals.recv())
+                                .await.unwrap().unwrap();
+                            assert_eq!(done.result, Some(Ok(())), "{case:?}");
+                            rig.server.approval_done(done);
+                        }
                     }
-                    rig.server.approval_done(done);
                     rig.server.accept_selection_changes();
                     rig.server.release_selection_changes();
                     rig.server.flush(rig.server.clock.now());
+                    let recorded = matches!(case, Case::Timer | Case::NotifiedThenEqual);
                     let batch = writer.batch();
-                    if withdrawn {
-                        assert!(batch.iter().any(|message| matches!(
-                            message, DaemonMessage::Error(error) if error.request == Some(RequestId(5))
-                        )), "{turn:?}: {batch:?}");
-                    } else {
+                    if recorded {
                         assert!(batch.iter().any(|message| matches!(
                             message, DaemonMessage::PanelApproved(reply)
                             if reply.request == RequestId(5) && reply.panel == panel && reply.manifest_hash == hash
-                        )), "{turn:?}: {batch:?}");
+                        )), "{case:?}: {batch:?}");
+                    } else {
+                        assert!(batch.iter().any(|message| matches!(
+                            message, DaemonMessage::Error(error) if error.request == Some(RequestId(5))
+                        )), "{case:?}: {batch:?}");
                     }
-                    assert_eq!(rig.trust.current().file.approval(&hash).is_some(), !withdrawn, "{turn:?}");
+                    assert!(rig.server.conns[&owner].detail.approvals.is_empty(), "{case:?}");
+                    assert_eq!(rig.trust.current().file.approval(&hash).is_some(), recorded, "{case:?}");
                 }
             });
         }

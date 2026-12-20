@@ -3137,6 +3137,25 @@ impl PanelStore {
     }
 
     /// A file under `.workspace/` of the space changed; `path` is relative to it.
+    /// No known change to the space's panel folder waits to be read: the space is loaded, no
+    /// outside change is debounced, no listing is due or about to start, and no read is queued,
+    /// in flight, half done or deferred behind a write. A read retried after a failure doesn't
+    /// count; it isn't a known change. The panel lane's own idleness is the caller's to check.
+    pub fn input_settled(&self, space: &SpaceId) -> bool {
+        let Some(state) = self.spaces.get(space) else {
+            return false;
+        };
+        state.loaded
+            && state.debounce.is_empty()
+            && state.relist_debounce.is_none()
+            && state.reads_out.is_empty()
+            && state.reading.is_empty()
+            && state.deferred.is_empty()
+            && !self.out.effects.iter().any(|effect| {
+                matches!(effect, PanelEffect::ListWorkspace { space: listed } if listed == space)
+            })
+    }
+
     pub fn apply_change(&mut self, space: &SpaceId, path: &str, now: Millis) {
         if let Some(state) = self.spaces.get_mut(space) {
             state.on_change(path, now);
