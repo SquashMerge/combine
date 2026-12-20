@@ -1,0 +1,312 @@
+# Writing a Combine plugin
+
+A Combine plugin is a folder containing `plugin.json`, JavaScript loaders and optional kind JSON files. Installing a plugin adds new panel types and kinds to a host without rebuilding the app or the daemon.
+
+If you are an agent using Combine over MCP, the same rules are also served built-in as `skill://combine/plugins/SKILL.md`, `skill://combine/loaders/SKILL.md` and `skill://combine/plugins/references/view-language.md`.
+
+## Folder layout and limits
+
+```
+my-plugin/
+  plugin.json          # manifest (<= 64 KiB)
+  items.js             # loader ES module
+  detail.js            # loader ES module
+  kinds/
+    my-item.json       # optional custom kind definition
+```
+
+Plugin limits enforced at install and load:
+
+- At most **16 panel types** and **16 kinds**, with at least one of either.
+- At most **64 files** (including `plugin.json` and `kinds/*.json`), each at most **204,800 bytes**, **1 MiB** total.
+- Paths are 1–512 bytes, at most 8 segments deep, using `[A-Za-z0-9_.-]`. Dotfiles and dot-directories are skipped at install; symlinks and non-regular files are refused.
+- At most **64 capabilities** (`capabilities.cli` and `capabilities.mcp` combined) and **32 parameters** per panel type.
+- Strict JSON: repeated object keys are refused, and nesting is capped at 32 levels.
+
+## `plugin.json`
+
+```json
+{
+  "version": 1,
+  "name": "tracker",
+  "release": "1.0.0",
+  "description": "Open work items and details for our issue tracker",
+  "capabilities": {
+    "cli": ["tracker-list"],
+    "mcp": ["tracker/get_item"]
+  },
+  "kinds": ["work-item"],
+  "detail_panels": [
+    { "source": "list", "targets": ["detail"] }
+  ],
+  "events": {
+    "synced": {
+      "description": "Emitted after the list loader refreshes",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["count"],
+        "properties": { "count": { "type": "integer", "minimum": 0 } }
+      },
+      "emitters": ["loader"]
+    }
+  },
+  "panels": {
+    "list": {
+      "title": "Work items",
+      "kind": "combine@1/issue-list",
+      "loader": "items.js",
+      "refresh": { "interval_secs": 60 },
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["project"],
+        "properties": {
+          "project": {
+            "type": "string",
+            "title": "Project key",
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}$",
+            "x-combine-setting": "tracker.project"
+          }
+        }
+      }
+    },
+    "detail": {
+      "title": "Work item detail",
+      "kind": "combine@1/issue-detail",
+      "reads": ["combine@1/issue-list"],
+      "loader": "detail.js",
+      "refresh": { "interval_secs": 60 }
+    }
+  }
+}
+```
+
+Key fields:
+
+- **`version`**: always `1` (the manifest format version).
+- **`name`**: `[a-z][a-z0-9-]{0,31}`. `combine` is reserved.
+- **`release`**: `MAJOR.MINOR.PATCH` (your plugin's version). Panel and kind references use the major number: `<name>@<major>/<panel-type>`.
+- **`capabilities`**: optional `{ "cli": [...], "mcp": [...] }`. Narrowing declarations only — loaders cannot call undeclared labels or tools, and declaring one here never grants host approval. MCP entries are exact, case-sensitive `server/tool` strings.
+- **`kinds`**: optional list of 1–16 kind names. Each name `<k>` maps to `kinds/<k>.json` inside the plugin folder.
+- **`detail_panels`**: optional list of 1–16 `{ "source": "<panel-type>", "targets": ["<panel-type>", ...] }` associations (1–3 targets, in tab order). When a user clicks a row in `source` and no placed detail panel follows it, Combine opens `targets` in the detail popup. Both `source` and `targets` must be co-declared panel types that fill kinds.
+- **`events`**: optional map of 1–16 plugin event topics (`plugin/<name>/<event-name>`). Each entry declares `description` (1–512 bytes), an object-rooted `schema`, and `emitters` (1–3 of `"loader"`, `"agent"`, `"view"`).
+
+## Panels
+
+Each entry under `panels.<type>` defines a panel type that users place from the panel picker or agents create with `create_panel`:
+
+- **Kind-backed panel type (`"kind"`):** set `"kind": "<plugin>@<major>/<kind>"` (for example `combine@1/issue-list` or your own `tracker@1/work-item`). You get that kind's record contract, paging, selection and View. Do not set `produces`, `min_minor`, `paging`, `columns` or `x_axis`.
+  - **`reads`**: optional array of 1–4 distinct setter kind references (not raw key names), such as `["combine@1/issue-list", "combine@1/pr-list"]`. Replaces the kind's default `selection.reads`. Cannot be combined with `refresh.on_event`.
+- **Direct record panel type (`"produces"`):** set `"produces"` to a shipped record type (`combine/row@1`, `combine/issue@1`, `combine/pull_request@1`, `combine/check@1`, `combine/log@1`, `combine/series@1`). The app draws it with its built-in records renderer:
+  - `combine/row@1` requires `columns` (1–32 `{ id, label, type }` objects, where `type` is `text`, `number`, `time`, `url`, `state`, `user` or `tags`).
+  - `combine/series@1` requires `x_axis` (`"time"` or `"category"`).
+  - Table types may declare `paging`: `{ "mode": "append" | "snapshot", "key": "/key" | "/ref" }` (note: only kind panels with a View currently draw Load more in the app).
+
+### Refresh policies
+
+Every runnable panel loads once on startup and when approved or when its manifest changes. Omit `refresh` for manual-only refreshes after that, or set exactly one of:
+
+- **`{ "interval_secs": N }`**: periodic refresh, `N` from `10` to `86400`.
+- **`{ "on_event": [{ "topic": "...", "schema"?: {...} }] }`**: 1–16 triggers matching built-in topics, `agent/<name>`, `plugin/<plugin>/<name>`, or prefixes ending in `.*` or `/*`. Supply `schema` only on `agent/` triggers. Event-triggered panels do not follow selection keys.
+
+### Parameters and space settings
+
+`params` is a closed JSON Schema object (`"type": "object"`, `"additionalProperties": false`, `"properties": { ... }`, optional `"required"`). Each property is a scalar (`string`, `integer`, `number` or `boolean`) and may add `"x-combine-setting": "<namespace>.<name>"` (lower-case, never `combine.*`).
+
+Parameter resolution order:
+
+1. The panel's own explicit `params` value.
+2. The space setting named by `x-combine-setting` in `<project>/.workspace/settings.json`.
+3. The property's `default`.
+
+Resolved parameters are capped at 16,384 bytes of JSON. A missing required parameter or a value failing its schema stops the panel with `invalid_params`.
+
+## Kinds
+
+Reuse one of Combine's six built-in starter kinds (`combine@1/issue-list`, `combine@1/issue-detail`, `combine@1/pr-list`, `combine@1/pr-detail`, `combine@1/checks`, `combine@1/diff`) whenever your data fits — that gives you cross-plugin selection and detail popups automatically. Agents can inspect all available kinds in a space with `list_kinds` and `get_kind`.
+
+To ship a custom kind, list its name in `plugin.json`'s `kinds` array and add `kinds/<name>.json` (at most 64 KiB):
+
+```json
+{
+  "version": 1,
+  "title": "Work items",
+  "description": "Custom work items table",
+  "record": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["id", "title", "status"],
+    "properties": {
+      "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+      "title": { "type": "string", "minLength": 1, "maxLength": 512 },
+      "status": { "type": "string", "enum": ["open", "done"] }
+    }
+  },
+  "selection": {
+    "sets": "selected_work_item",
+    "value": "/id",
+    "schema": { "type": "string", "minLength": 1, "maxLength": 64 }
+  },
+  "paging": { "mode": "append", "key": "/id" },
+  "view": {
+    "node": "table",
+    "columns": [
+      { "label": "ID", "cell": { "node": "text", "value": "/id" }, "sort": "/id" },
+      { "label": "Title", "cell": { "node": "text", "value": "/title" }, "sort": "/title" },
+      { "label": "Status", "cell": { "node": "badge", "value": "/status", "tones": { "done": "success" } } }
+    ],
+    "on": { "click": [{ "type": "select", "value": "/id" }] },
+    "empty": { "node": "empty", "text": "No work items." }
+  }
+}
+```
+
+Rules for `kinds/<name>.json`:
+
+- **`record`**: either a shipped registry type name (except `combine/row@1` and `combine/series@1`, which require `columns` / `x_axis`) or an object-rooted JSON Schema (≤ 16 KiB, ≤ 16 subschemas deep, ≤ 64 properties per object, ≤ 64 enum values, patterns ≤ 1,024 bytes compiled with Rust's linear-time `regex` — no lookaround or backreferences).
+  - Combine's schema subset accepts 18 keywords: `type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `default`, `title`, `description`, `minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format` (`date-time` or `uri`), `items`, `minItems`, `maxItems`. No `$ref`.
+  - For a kind-defined record schema, loaders return envelope `type` as `"<plugin>/<kind>@<major>"`.
+- **`selection`**: optional. Set `{ "sets": "<key>", "value": "<pointer>", "schema": {...} }` for a setter, or `{ "reads": "<key>" }` for a default reader.
+- **`paging`**: optional `{ "mode": "append" | "snapshot", "key": "<pointer>" }`.
+- **`view`**: a declarative View tree (see [Views](#views)), or `{}` to fall back to the record type's default renderer if one exists.
+
+## Loaders
+
+A loader is an ES module whose default export is `async function load(ctx)`. It runs in a QuickJS isolate inside `combined` with **no filesystem, network, process or timer APIs**, capped at **10 seconds** and a **16 MiB heap**. Its only allowed import is `@combine/loader`:
+
+```js
+import { ok, ref, link, issueKeys } from "@combine/loader";
+
+export default async function load(ctx) {
+  const rows = await ctx.cli.run("tracker-list", { project: ctx.params.project });
+  const records = rows.map((item) => ({
+    ref: ref("tracker", "tracker.example.com", ctx.params.project, String(item.id)),
+    title: item.title,
+    state: item.closed ? "Closed" : "Open",
+    native_state: item.status,
+    url: item.url,
+    assignees: item.assignees ?? [],
+    labels: item.labels ?? [],
+    updated_at: item.updatedAt,
+  }));
+  return ok("combine/issue@1", records, {
+    page: { next_cursor: null, truncated: false },
+  });
+}
+```
+
+### What `ctx` provides
+
+- **`ctx.params`**: deep-frozen object of resolved scalar parameters.
+- **`ctx.cli.run(label, args?)`**: runs an approved `run`-mode CLI allowlist entry declared in `capabilities.cli`, in the space's folder. Returns `{ text }` for `text` sources or the parsed value for `json` sources (2 MB stdout cap; up to 8 s `timeout_ms`). Throws `SourceError` with `code`: `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`.
+- **`ctx.cli.stream(label, args?)`**: for `combine/log@1` panels only; requests a `stream`-mode CLI entry once per `load`. Export `async function onLines(ctx, lines)` (100 ms cap, up to 100 `{ at, text }` lines per batch) to map incoming lines to `combine/log@1` records, or omit `onLines` to keep raw `{ at, text }` records.
+- **`ctx.mcp.call(server, tool, args)`**: scheduled `load` only. Calls an approved MCP server and tool declared in `capabilities.mcp`. `args` must be an explicit JSON object (even `{}`). Returns `{ content, structuredContent }`. Throws `SourceError` (`not_approved`, `bad_args`, `auth_required`, `source_failed`, `source_timeout`, `rate_limited`).
+- **`ctx.state` and `ctx.selection.last`**: present on panels that follow selection keys. `ctx.state` maps each followed key to its held value; `ctx.selection.last` names the most recently selected followed key (or `null` after a restore).
+- **`ctx.page`**: present on paged panels (`{ cursor }`, where `cursor` is `null` on page 1 and the previous `next_cursor` on later pages). Paged panels must return an `ok(...)` envelope with `page: { next_cursor, truncated }`, and every record must have a unique paging key.
+- **`ctx.event` and `ctx.events`**: on `on_event` panels, `ctx.event` holds the triggering event plus `coalesced`, and `ctx.events.on(topic, handler)` / `ctx.events.recent(topics, limit?)` read declared trigger topics. Shared scheduled `load` runs can also call `await ctx.events.emit(topic, payload)` for a plugin topic declared with `"loader"` in `emitters`.
+
+### Output caps and error handling
+
+- **Result envelope**: at most **960 KiB** (983,040 bytes) of JSON and 32 levels deep. Ask CLIs and APIs for one page and only the fields you show — oversized results are refused with `invalid_output`, never silently truncated.
+- **Records**: at most **8 KiB** per record (**256 KiB** for `issue_detail`, `pull_request_detail` and `diff`); at most **1,000** records per table or diff result, **1,000** points per series result, and **1** record per detail result (0 without errors is a valid empty detail).
+- **Errors**: return `ok(type, [], { errors: [{ source, code, message }] })` (with `page: { next_cursor: null, truncated: false }` if paged) when a source fails; the daemon treats zero records with errors as `empty_with_errors` and keeps the last good draw on screen. Let `not_approved` propagate uncaught so the panel clearly reports the unapproved source.
+
+### Testing loaders
+
+If you have an agent connected to `combine mcp`, use `run_loader` to iterate on a loader before installing it (pass `source`, `type`, optional `params`, `paging`, `columns`, `x_axis`, `plugin`, or `lines` to test `onLines`). Note that `run_loader`:
+
+- runs approved CLI commands for real in the space's folder;
+- supports shipped registry types only — test kind-defined records, View validation/binding, selection (`ctx.state`) and `ctx.mcp.call` by installing the plugin and placing a panel.
+
+## Views
+
+A kind's `view` is a declarative JSON tree rendered by the app. It runs no scripts.
+
+### Nodes
+
+- **Layout:** `stack` (`children`), `row` (`children`), `section` (`title`, `children`, optional `collapsible`), `empty` (`text`, allowed only inside another node's `empty` member).
+- **Data:** `table` (`columns`, optional `items`, `paging`, `on`, `empty`), `list` (`item`, optional `items`, `paging`, `on`, `empty`), `fields` (`fields`), `markdown` (`value`), `diff` (`patch`, optional `truncated`).
+- **Pieces** (used in table cells, field values or layout children): `text` (`value`, optional `tone`), `badge` (`value`, optional `tones`, `tone`), `chips` (`value` pointer), `time` (`value` pointer, optional `format`: `relative` | `datetime` | `date`), `link` (`label`, plus either `url` pointer with optional `optional: true`, or `related_ref: true` for detail link lists).
+
+Every node except `empty` and `link` also accepts `on` and `empty`; every node accepts `tooltip` (a literal text binding). Tones are `neutral`, `info`, `success`, `warning`, `danger` and `muted`.
+
+Nodes `tabs`, `chart`, `log`, `avatar`, `image` and node members `animate`, `timer`, `countdown` are recognized by the validator and refused as not yet supported in 0.1.
+
+### Bindings and formatters
+
+- A string starting with `/` is an RFC 6901 JSON pointer (`/title`, `/issue/ref/id`).
+- Any other string is a template: `"{/ref/id} · {/native_state|open}"` (escape a leading `/` as `\/`).
+- Built-in formatters inside `{pointer:formatter(arg)|default}`: `time`, `time(date)`, `relative`, `number`, `number(0..6)`, `bytes`, `join`, `join(sep)` and `truncate(1..10000)`.
+- Outside an item template, pointers read record `0`; inside a `list` item or `table` cell, pointers read the current item/row.
+
+### Actions and triggers
+
+`on` maps triggers (`click`, `double_click`, `context_menu`, `key`, `appear`, `disappear`) to 1–8 actions:
+
+- **Gesture-only** (`click`, `double_click`, `context_menu`, `key`): `select { value }`, `open_url { url }`, `copy { value }`, `emit { topic, payload }`.
+- **Gesture or automatic** (`appear`, `disappear`): `set_state { key, value }` (view-local state; does not reload the loader) and `refresh` (automatic refresh obeys Interval deadlines only).
+
+For the complete node, binding and action grammar, see [crates/combined/src/mcp_server/skills/plugins/references/view-language.md](../crates/combined/src/mcp_server/skills/plugins/references/view-language.md).
+
+## Installing, the lockfile and approvals
+
+### 1. Install the plugin
+
+```sh
+# Host-wide install:
+combine plugin install ./my-plugin
+
+# Or scoped to a single project:
+combine plugin install ./my-plugin --project ~/projects/your-repo
+```
+
+`combine plugin install` checks the manifest, files and kind schemas, prints every file's SHA-256, panel types, kinds, event declarations, declared capabilities and the overall **plugin hash**, and asks `Approve? [y/N]` on `/dev/tty`. Approved bytes are copied into `~/.config/combine/plugins/<plugin hash>/` and recorded in `~/.config/combine/trust.json`.
+
+### 2. Pin the plugin in `.workspace/plugins.lock.json` (optional)
+
+Commit `<project>/.workspace/plugins.lock.json` when you want every host opening the project to require the exact release and content hash:
+
+```json
+{
+  "version": 1,
+  "plugins": {
+    "tracker": {
+      "release": "1.0.0",
+      "hash": "<64 lowercase hex digits from combine plugin install>"
+    }
+  }
+}
+```
+
+If an installed plugin does not match the pin, its panels (and any panels filling or following its kinds) stop with `lockfile_mismatch` until the matching release is installed or the pin is updated.
+
+### 3. Approve sources and panels
+
+Remember that approvals are separate:
+
+1. **CLI entries / MCP servers & tools:** add definitions to `~/.config/combine/settings.json` and approve them in your terminal (`combine approvals approve <label>`, or `combine approvals mcp approve <label>` + `combine approvals mcp approve-tool <label> <tool>`).
+2. **Panel execution manifest:** after placing a panel, if it shows `untrusted`, approve it with **Review and approve** in the panel header or `combine trust list` / `combine trust approve <manifest hash>`.
+
+What requires re-approval:
+
+- Reinstalling changed plugin files (new plugin hash).
+- Changing panel parameters or space settings to values not yet user-approved.
+- Changing declared CLI/MCP capabilities, a kind's contract (`record`, `selection`, `paging`), or which keys a panel follows (`reads`).
+
+What does **not** require re-approval:
+
+- Renaming a panel title, moving it between tiles, or selecting a different row.
+- Editing a kind's `view`, `title` or `description` alone (that re-runs affected panels with the new kind hash without making them `untrusted`, except that reinstalling the kind's own plugin still changes that plugin's hash).
+
+## Where to look for examples in the repo
+
+| What you want to see | Path |
+| --- | --- |
+| CLI plugin filling all 6 built-in kinds, snapshot & append paging, cross-plugin Jira links, and a direct `combine/row@1` table | [`plugins/github/`](../plugins/github/) |
+| CLI plugin (`acli` + `gh`) with multi-key `reads`, `not_found` exit check, and ADF-to-Markdown conversion | [`plugins/jira/`](../plugins/jira/) |
+| MCP-backed plugin calling `ctx.mcp.call` over Streamable HTTP with `bearer_env` | [`plugins/linear/`](../plugins/linear/) |
+| Built-in starter kind definitions (`issue-list`, `issue-detail`, `pr-list`, `pr-detail`, `checks`, `diff`) | [`crates/combined/src/core/kinds/`](../crates/combined/src/core/kinds/) |
+| Exact JSON Schemas for all shipped record types and `envelope.json` | [`crates/combined/src/core/records/schemas/`](../crates/combined/src/core/records/schemas/) |
+| Generated View-language reference and built-in agent skills | [`crates/combined/src/mcp_server/skills/`](../crates/combined/src/mcp_server/skills/) |
+| Minimal direct-`produces` fixture joining two CLI sources | [`crates/combined/tests/fixtures/plugins/pr-issues/`](../crates/combined/tests/fixtures/plugins/pr-issues/) |
