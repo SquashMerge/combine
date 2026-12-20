@@ -520,3 +520,227 @@ core stop. Require the successful stop response and socket removal before deleti
 root, including `"$private_home/.config/gh/hosts.yml"`. If cleanup cannot be verified, keep the
 root restricted and retain it. After the verified stop and app exit, preview then delete only
 the fixed `com.squashmerge.combine.m4d3` WebKit and related data as in §6.
+
+## M4-D2 — Cross-provider issue selection
+
+The owner runs this by hand on the matched **protocol 22** build. Use only authorized
+read access to Jira, Linear and GitHub.com. Do not run concurrently with D1 or D3: all three
+use the dedicated D3 bundle ID so the fixed-ID WebKit cleanup applies. Never use the
+installed app, daemon, core, agents or credentials. Stop at the first failed check.
+
+### Prepare the dedicated build and check provider access
+
+1. Follow D3 §1 from one checkout at the revision under test. Verify the bundle identifier,
+   signature and executable, and require both `"$release/combine" --version` and
+   `"$release/combined" --version` to report protocol 22. The app must be from that same build
+   with default features. Work in the dedicated shell outside herdr-core.
+2. Follow the first block of D3 §2 up to, but not including, `private_hc lane_hc server start`.
+   Save the fresh scratch root's identity before putting credentials in it:
+
+   ```sh
+   d2_root_identity=$(/usr/bin/stat -f '%d:%i:%u:%Lp' "$LANE_ROOT")
+   d2_check_root() {
+     lane_check_root "$LANE_ROOT" && lane_check_kind "$LANE_ROOT" dir &&
+       test "$(/usr/bin/stat -f '%u:%Lp' "$LANE_ROOT")" = "$(/usr/bin/id -u):700" &&
+       test -n "$d2_root_identity" &&
+       test "$(/usr/bin/stat -f '%d:%i:%u:%Lp' "$LANE_ROOT")" = "$d2_root_identity"
+   }
+   d2_check_root
+   ```
+
+3. Use D1's scratch GitHub setup in this fresh HOME. For D2 the required list is the open
+   PR list of the authorized GitHub.com `owner/name` (set `repo` to that value). Use the
+   verified absolute `gh` and `acli` executables for both the preflight and their respective
+   allowlist entries. Run from the same directory and with the same cleared environment as
+   the broker:
+
+   ```sh
+   space_dir="$LANE_ROOT/m4-d3-space"
+   d2_provider() (
+     cd "$space_dir" || exit 1
+     /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 HOME="$private_home" "$@"
+   )
+   d2_executable() {
+     case "$1" in /*) test -f "$1" && test -x "$1" ;; *) return 1 ;; esac
+   }
+   gh_bin=$(command -v gh)
+   acli_bin=$(command -v acli)
+   d2_executable "$gh_bin" && d2_executable "$acli_bin"
+   ```
+
+   Stop if either executable check fails. Check the CLI versions; the documented entries
+   were checked with `gh` 2.106.1 and `acli` 1.3.42. If not already signed in for this scratch
+   run, use `d2_provider "$gh_bin" auth login --hostname github.com --web --insecure-storage`.
+   Decline Git credential-helper setup. `d2_provider "$gh_bin" auth status --hostname github.com`
+   must name the intended account and the scratch `"$private_home/.config/gh/hosts.yml"` as
+   the token source, without printing the token. `d2_provider "$gh_bin" pr list --repo "$repo"
+   --state open --limit 20` must show two suitable PRs on the first page. Call them A and B. With each
+   number, run `d2_provider "$gh_bin" pr view "$number" --json number,title,headRefName,body
+   --repo "github.com/$repo"`. Verify A names a Jira key of the configured project and B
+   has no Jira key in its title, branch or body. A must resolve to a readable Jira issue
+   with a recognizable description; pick a different issue for the Jira list gesture.
+
+4. Choose the authorized Jira site hostname and project key (set `jira_site` and
+   `jira_project`); choose a visible open work item (set `jira_key`). First check that
+   `d2_provider "$acli_bin" jira auth status` in the empty scratch credential context reports
+   no sign-in. Sign in only with `d2_provider "$acli_bin" jira auth login` and credentials
+   kept under the scratch HOME. Use the CLI's protected input, not arguments, environment
+   variables or a token pasted at a shell prompt. Verify `jira auth status` now succeeds and
+   names `jira_site` and the intended account. If scratch-only storage cannot be verified,
+   stop; do not use Keychain or an installed login as a fallback. Check a populated project
+   list and the detail for the open item and for PR A's Jira key:
+
+   ```sh
+   jql="project = \"$jira_project\" AND statusCategory != Done ORDER BY updated DESC"
+   d2_provider "$acli_bin" jira workitem search --jql "$jql" \
+     --fields key,issuetype,summary,status,priority,assignee,labels --limit 20 --json
+   d2_provider "$acli_bin" jira workitem view "$jira_key" \
+     --fields summary,status,assignee,priority,labels,description,comment,updated --json
+   ```
+
+   Repeat the view for A's key; both populated views must include `fields.updated` and
+   `fields.comment.total`. Also check that a known absent key returns exit 1 immediately after
+   a successful auth check, as in the [Jira README's hand checks](../plugins/jira/README.md#check-the-commands-by-hand).
+   An empty list, an auth failure, or exit 1 on a known readable item does not pass preflight.
+
+### Configure and start the private host
+
+1. Set `config="$LANE_ROOT/daemon/daemon.json"` and `daemon_socket="$LANE_ROOT/daemon/wire.sock"`.
+   In `settings.json` alongside `"$config"`, set `"version": 1` and add to `"cli"`:
+   `github-prs-repo` from the [GitHub README](../plugins/github/README.md#1-add-the-allowlist-entries),
+   plus `jira-issues`, `jira-issue-detail`, `jira-auth-status` and `jira-pr-view` from the
+   [Jira README](../plugins/jira/README.md#1-add-the-allowlist-entries). Copy the definitions
+   by label, using the verified absolute programs and keeping the arguments, slots and other
+   fields. Keep `jira-issue-detail` and `jira-auth-status` paired: the former includes
+   `"not_found": {"status":1,"check":"jira-auth-status"}`. For Linear, add the shipped
+   [Linear definition](../plugins/linear/README.md#install-and-approve-access) as an entry in
+   `mcp.servers`:
+
+   ```json
+   {"label":"linear","transport":"http","url":"https://mcp.linear.app/mcp","bearer_env":"LINEAR_API_KEY","timeout_ms":2250,"ttl_ms":0}
+   ```
+
+2. In `"$space_dir/.workspace/settings.json"` set version 1 and the following settings,
+   replacing the examples with the authorized repo, Jira project and site, and the Linear
+   workspace slug and team key. Do not add an assignee filter for this run.
+
+   ```json
+   {"version":1,"settings":{"github.repo":"owner/name","jira.project":"PROJ","jira.site":"example.atlassian.net","linear.workspace":"example","linear.team":"ENG"}}
+   ```
+
+3. Verify `d2_check_root` again. The owner supplies a read-only, team-restricted Linear API
+   key for that workspace as one newline-terminated line in the mode-0600 regular file
+   `"$LANE_ROOT/linear.key"`. Use a protected input that does not echo the key or leave backups
+   outside this root. Do not source the file, put the key in configuration or pass the value
+   on argv. Do not export it from the launch shell.
+4. Resume D3 §2 at core start. Pin the non-default core and run the stand-in in `m4-d3-space`.
+   In place of D3's daemon setup and launch block, use the one below. The shell
+   starts clean, refuses a missing, symlinked, wrongly owned or mis-moded key file and rejects
+   a blank or multiline key. Only the wrapper and the daemon receive the key, not the app,
+   `combine` or the provider CLI processes. Do not enable tracing or dump process environments.
+
+   ```sh
+   if d2_check_root && check_pin &&
+     printf '{"version":1,"backend":"herdr-core","herdr_core_socket":"%s","data_dir":"%s","socket":"%s"}\n' \
+       "$LANE_SOCKET" "$LANE_ROOT/data" "$daemon_socket" >"$config"; then
+     /usr/bin/env -i PATH="$(lane_path)" HOME="$private_home" TMPDIR="$LANE_ROOT/tmp" \
+       /bin/sh -c '
+         set +x +v
+         [ -f "$1" ] && [ ! -L "$1" ] &&
+           [ "$(/usr/bin/stat -f "%u:%Lp" "$1")" = "$(/usr/bin/id -u):600" ] || exit 1
+         {
+           IFS= read -r LINEAR_API_KEY || exit 1
+           case $LINEAR_API_KEY in *[![:space:]]*) ;; *) exit 1 ;; esac
+           extra=
+           if IFS= read -r extra || [ -n "$extra" ]; then exit 1; fi
+         } <"$1" || exit 1
+         export LINEAR_API_KEY
+         exec "$2" serve --config "$3"
+       ' d2-daemon "$LANE_ROOT/linear.key" "$release/combined" "$config" \
+       >"$LANE_ROOT/daemon.out" 2>&1 &
+     daemon_pid=$!
+     daemon_started=$(ps -p "$daemon_pid" -o lstart=)
+     test -n "$daemon_started"
+   else
+     printf 'Refusing to start the daemon; retaining %s\n' "$LANE_ROOT" >&2
+     false
+   fi
+   ```
+
+   Wait for the private socket and host identity as in D3 §2; stop if a check fails. Connect
+   the dedicated app with D3 §3's separate cleared environment. Capture the app PID and start
+   time at launch, then require the matching private host ID and the scratch space. Do not
+   start the D3 sample-plugin exercise.
+
+5. In the launch shell, use the dedicated CLI with the same explicit private config. Review
+   each proposal, confirm only the listed definition or grant, and stop on any failure or
+   refusal. Approve the MCP definition first, then its three read tools separately. Do not
+   approve any write tools. Check both approval lists before exercising the panels.
+
+   ```sh
+   d2_combine() {
+     /usr/bin/env -i PATH="$(lane_path)" HOME="$private_home" TERM="${TERM:-dumb}" \
+       "$release/combine" "$@" --config "$config"
+   }
+   (
+     set -e
+     for plugin in github jira linear; do
+       d2_combine plugin install "$checkout/plugins/$plugin"
+     done
+     for label in github-prs-repo jira-issues jira-issue-detail jira-auth-status jira-pr-view; do
+       d2_combine approvals approve "$label"
+     done
+     d2_combine approvals list
+     d2_combine approvals mcp approve linear
+     for tool in list_issues get_issue list_comments; do
+       d2_combine approvals mcp approve-tool linear "$tool"
+     done
+     d2_combine approvals mcp list
+   )
+   ```
+
+6. In the one private space, use **Add panel → Plugin** and **Split right** or **Split down**
+   to place these panels individually: GitHub **Pull requests**, Jira **Open issues** and
+   **Issue detail**, and Linear **Linear issues** and **Linear issue detail**. Keep each list
+   and the details visible for its checks, with the PR list and Jira detail in separate tiles.
+   Approve the reviewed panel execution manifests and their space-setting values separately
+   from the install, CLI definitions and MCP grants. Use **Review and approve** in the private
+   app or `d2_combine trust list --project "$space_dir"` and
+   `d2_combine trust approve "$manifest_hash" --project "$space_dir"`. Placement can approve a
+   manifest whose settings are already approved; verify the live panels are approved and the
+   lists are populated. Confirm Linear's workspace and team using the populated authorized list
+   and the returned issue links, without recording them. An empty Linear list cannot verify
+   that the bearer matches the configured workspace/team; stop.
+
+### Check the placed details
+
+| Ordinary row click | Expected in the already placed tiles |
+| --- | --- |
+| Jira open issue | Jira shows that issue's exact key, summary and description. The Linear detail settles to **No issue selected.** |
+| Linear issue | Linear shows that issue's exact key, title and description. Jira loses the earlier issue and settles to **No issue selected.** |
+| GitHub PR A (keyed) | Jira shows the linked issue's exact key, title and description, distinct from the Jira list witness. |
+| GitHub PR B (no key) | The same visible Jira tile now shows **No issue selected.** and no longer shows A's title or description. It must not be stale, still loading or showing an error. |
+
+Wait for each new draw before proceeding. A selected row, private popup, stale detail,
+missing tile or failed read does not count. Do not reopen, refresh, restart or reconnect to
+make a check pass. Before quitting, require the D3 §4 unchanged-process checks, the same
+private host and the original core pin. Finish while the stand-in is still live.
+
+### Clean up and record the result
+
+Before any service has started, remove the scratch state only if `d2_check_root` passes.
+Once any service has started, require the original restricted root and use D3 §§5–6:
+account for the app and daemon with the executable, parent and start-time checks, then
+recheck the exact isolated core socket against the original non-default pin before stopping
+the core. Require `d2_check_root` again before D3 §5 removes the root after the successful
+checked stop and socket disappearance. This removes the Linear input, both CLI logins and all
+scratch logs/config.
+If any identity or shutdown check fails, do not signal by name or delete anything; keep the
+scratch state restricted. After verified shutdown, preview and remove only the dedicated
+bundle's WebKit data as in D3 §6.
+
+Record the tested revision, protocol and tool versions, verified isolation, provider access
+and approval checks, each of the four observations and cleanup outcome. Use witness labels,
+not issue keys, private payloads, account names, hostnames, credentials or raw logs.
+
+**Result: not yet run**
