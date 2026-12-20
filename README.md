@@ -1,16 +1,30 @@
 # Combine
 
-Combine is one desktop window over the [herdr-core](https://github.com/herdrdev/herdr-core) agent terminals on each of your machines, plus the panels your agents build next to them: diagrams, tables, logs and views of the tools they use. It is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
+Combine is one desktop window over the [herdr-core](https://github.com/herdrdev/herdr-core) agent terminals on each of your machines, plus the panels your agents build next to them: diagrams, notes, tables, diffs, charts and logs. It is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
-A small daemon on each agent host owns the terminals, the agents' MCP server and the panel loaders. The desktop app is a client that reaches each daemon over SSH, or over a Unix socket on the same machine. The daemon opens no network port.
+A small daemon (`combined`) runs on each agent host, owns the terminals through herdr-core, serves the agents' MCP server and runs panel loaders. The desktop app connects to each daemon over SSH, or over a Unix socket on the same machine. The daemon opens no network port.
+
+## What you can do
+
+- **Work across machines in one window.** See every host's spaces (grouped by project folder) in one rail, with badges and in-app notices when an agent is blocked, errored or done. Switching spaces restores your exact tiles and tabs without stopping terminals.
+- **Let agents build panels beside their terminals.** Register `combine mcp` in a project and agents can draw Mermaid diagrams (checked headless before you see them), write Markdown notes, show ad-hoc tables or logs, and place live plugin panels.
+- **Keep live views of your tools next to the code.** Install the starter plugins for GitHub (`gh`), Jira (`acli`) and Linear (MCP), or write your own. Lists and details work across plugins: click a GitHub pull request to view its detail, checks, diff and related Jira issue, or click a row without a detail panel placed to inspect it in a popup.
+- **Stay in control of what runs.** Nothing from a repository runs on its own. You approve CLI commands, MCP servers and tools, plugin installs and panel execution manifests explicitly.
+
+## Quick start
+
+1. Follow [docs/install.md](docs/install.md) to install `herdr-core`, `combined`, `combine`, the service file and the Combine app, then add your hosts to `hosts.json`.
+2. Start an agent in herdr-core on a host (for example `~/.local/bin/herdr-core run --bg claude`) and open Combine.
+3. Register the MCP server per project so agents in that space can create panels (`claude mcp add --scope project combine -- combine mcp`, or add `combine mcp` to `.mcp.json`).
+4. Read the [User guide](docs/guide.md) to learn spaces, panels, starter plugins, approvals, shortcuts and troubleshooting, or the [Plugin guide](docs/plugins.md) to write your own plugin.
 
 ## Install
 
-Combine runs on macOS (Apple silicon and Intel) and Linux (x86_64 and arm64). Releases are on the [releases page](https://github.com/SquashMerge/combine/releases); [docs/install.md](docs/install.md) covers herdr-core, the daemon and CLI, running the daemon as a service, the app and adding hosts.
+Combine runs on macOS (Apple silicon and Intel) and Linux (x86_64 and arm64). Releases are on the [releases page](https://github.com/SquashMerge/combine/releases); [docs/install.md](docs/install.md) covers herdr-core, the daemon and CLI, running the daemon as a service, the app and adding hosts. [docs/daemon.md](docs/daemon.md) covers running `combined` from source on macOS and checking the SSH bridge.
 
 ## Status
 
-Early: 0.1.0 is the first release. The design and the milestones are in [SPEC.md](SPEC.md).
+Early: 0.1.0 is the first release. The app and every daemon it connects to must run the same wire protocol version (22 in 0.1.0), so upgrade them together. The full specification and milestones are in [SPEC.md](SPEC.md).
 
 ## Working on it
 
