@@ -299,10 +299,14 @@ def render(root, cargo="cargo"):
 def run_cargo(root, cargo, args):
     """One offline, locked cargo command in the workspace; its standard output."""
     command = [cargo] + list(args) + ["--manifest-path", str(root / "Cargo.toml")]
+    # Plain text whatever the caller's terminal settings: CI sets CARGO_TERM_COLOR=always,
+    # and `cargo tree` then colours its `(*)` markers, which the line parser can't read.
+    env = dict(os.environ, CARGO_TERM_COLOR="never")
     try:
         proc = subprocess.run(
             command,
             cwd=str(root),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
