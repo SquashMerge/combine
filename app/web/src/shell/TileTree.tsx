@@ -46,6 +46,7 @@ export type TerminalFocus = TerminalFocusTarget & { request: FocusRequest };
 interface TileTreeProps {
   layout: LayoutSnapshot;
   notice: string | null;
+  relatedNotice?: string | null;
   error: string | null;
   focusedTile: string | null;
   activeTabs: Readonly<Dict<string>>;
@@ -88,6 +89,7 @@ interface TileTreeProps {
   /** Stores a table panel's view state for the space, or removes it with null. */
   onTableView?: (space: SpaceKey, panel: string, value: JsonObject | null) => void;
   viewSelection?: DataPanelProps['viewSelection'];
+  relatedDetail?: DataPanelProps['relatedDetail'];
   /** Panels with a close or pin in flight. */
   busyPanels?: ReadonlySet<string>;
   /** Why the tree is the last layout seen, if it is; its edit controls are disabled. */
@@ -95,7 +97,7 @@ interface TileTreeProps {
   actionError?: string | null;
 }
 
-type NodeProps = Omit<TileTreeProps, 'layout' | 'notice' | 'error' | 'actionError'> & {
+type NodeProps = Omit<TileTreeProps, 'layout' | 'notice' | 'relatedNotice' | 'error' | 'actionError'> & {
   node: LayoutNode;
   closable: boolean;
   /** Every tab the layout holds. */
@@ -311,6 +313,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     storedTable,
     onTableView,
     viewSelection,
+    relatedDetail,
     busyPanels,
     offline = null,
     readOnly,
@@ -504,6 +507,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                 {...(panels?.nativeSession === undefined ? {} : { nativeSession: panels.nativeSession })}
                 {...(attempts === undefined ? {} : { pageAttempts: attempts })}
                 {...(viewSelection === undefined ? {} : { viewSelection })}
+                {...(relatedDetail === undefined ? {} : { relatedDetail })}
                 {...(onReviewApprove === undefined ? {} : { onReviewApprove })}
                 {...(storedTable === undefined ? {} : { storedTable: storedTable(active) })}
                 {...(onTableView === undefined
@@ -520,7 +524,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   );
 }
 
-export function TileTree({ layout, notice, error, actionError = null, ...rest }: TileTreeProps) {
+export function TileTree({ layout, notice, relatedNotice, error, actionError = null, ...rest }: TileTreeProps) {
   const dropped = layout.dropped?.message ?? null;
   const offline = rest.offline ?? null;
   const openTabs = useMemo(
@@ -564,6 +568,9 @@ export function TileTree({ layout, notice, error, actionError = null, ...rest }:
         <p className="layout-notice" role="status">
           {notice}
         </p>
+      )}
+      {relatedNotice != null && (
+        <p className="layout-notice" role="status" data-testid="related-detail-notice">{relatedNotice}</p>
       )}
       <Node
         node={layout.root}

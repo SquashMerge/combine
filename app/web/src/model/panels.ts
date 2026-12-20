@@ -333,6 +333,13 @@ export interface DetailSource extends DetailRowOrigin {
   targetGeneration?: DecimalU64;
 }
 
+export interface RelatedDetailSource {
+  sourcePanel: string;
+  firstResultId: DecimalU64;
+  targetGeneration?: DecimalU64;
+  related: { list: 'detail' | 'record'; index: number; sourceActivation?: DecimalU64 };
+}
+
 export interface DetailView {
   panel: string;
   title: string;
@@ -358,10 +365,11 @@ export type DetailReply =
   | { operation: 'request_page'; panel: string; page: PageOutcome };
 
 const DETAIL_OUTCOMES = ['opened', 'pinned', 'unavailable', 'stale_source', 'not_ready', 'busy', 'superseded'] as const;
+export type DetailOutcome = typeof DETAIL_OUTCOMES[number];
 const DETAIL_OPERATIONS = ['get_panel_result', 'get_kind', 'get_execution_manifest', 'approve_panel', 'request_panel_refresh', 'request_page'] as const;
 
 export type DetailEvent =
-  | { type: 'admission'; mutation: string; request: DecimalU64; detailOutcome: typeof DETAIL_OUTCOMES[number] | null }
+  | { type: 'admission'; mutation: string; request: DecimalU64; detailOutcome: DetailOutcome | null }
   | { type: 'state'; views: readonly DetailView[] }
   | ({ type: 'reply'; callId: number; request: DecimalU64 } & DetailReply)
   | { type: 'error'; callId: number; operation: DetailCall['type']; code: string; message: string };
@@ -530,15 +538,29 @@ export type SelectionReply = {
   | { outcome: 'refused' | 'unavailable'; code: string; message: string }
 );
 
-export interface SelectionMutation {
+interface SelectionAddress {
   hostId: HostId;
   nativeSession: DecimalU64;
   space: string;
   mutation: string;
+}
+
+export interface SelectionMutation extends SelectionAddress {
   key: string;
   valueJson: string | null;
   reason: 'gesture' | 'cleared' | 'restore';
   expectedJson?: string;
+}
+
+export interface RelatedSelectionMutation extends SelectionAddress {
+  reason: 'gesture';
+  key?: never;
+  valueJson?: never;
+  expectedJson?: never;
+}
+
+export function isRelatedSelectionKey(key: string): boolean {
+  return key === 'selected_issue' || key === 'selected_pr';
 }
 
 export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' }>;
