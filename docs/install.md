@@ -21,7 +21,7 @@ One machine can be both an agent host and a client. Install herdr-core, `combine
 
 Every file is on the [GitHub release](https://github.com/SquashMerge/combine/releases), alongside `SHA256SUMS`. The Linux builds are made on Ubuntu 24.04 and need its glibc (2.39) or newer. The macOS app is signed ad hoc (not with an Apple Developer ID) and isn't notarized; see [Install the app](#5-install-the-app).
 
-On Linux, the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. It also can't open links in your browser yet ([#413](https://github.com/SquashMerge/combine/issues/413)), and its global shortcuts use the Super key instead of Ctrl ([#414](https://github.com/SquashMerge/combine/issues/414)). On a Linux agent host, the daemon can't launch stdio MCP servers for plugin loaders; HTTPS MCP servers work. See the [user guide](guide.md) for details.
+On Linux, the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. Its app shortcuts use Ctrl where macOS uses Cmd (Ctrl+K for the command palette), and links open in your browser through `xdg-open`, from the `xdg-utils` package. On a Linux agent host, the daemon can't launch stdio MCP servers for plugin loaders; HTTPS MCP servers work. See the [user guide](guide.md) for details.
 
 ## Requirements
 

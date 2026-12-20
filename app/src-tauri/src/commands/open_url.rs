@@ -1,6 +1,7 @@
 //! The `open_url` host command: opens an http(s) link from rendered content in the system browser.
 
 use std::io;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use url::Url;
@@ -24,7 +25,7 @@ impl std::fmt::Display for OpenUrlRefusal {
             Self::ControlCharacter => "refused: control character",
             Self::Malformed => "refused: not a valid URL",
             Self::Scheme => "refused: only https and http are allowed",
-            Self::Spawn => "failed to start /usr/bin/open",
+            Self::Spawn => "failed to start the system URL handler",
         })
     }
 }
@@ -63,10 +64,36 @@ fn check_url(url: &str) -> Result<Url, OpenUrlRefusal> {
     }
 }
 
-/// One argv item, the serialized URL, with no shell. It always starts with `http`, so `open`
-/// can't read it as an option.
-fn open_command(url: &Url) -> Command {
-    let mut command = Command::new("/usr/bin/open");
+/// The system URL handler's possible locations on `os` (a `std::env::consts::OS` value), in the
+/// order they are tried. Only fixed absolute paths in system directories: PATH is never searched,
+/// so nothing earlier on the app's PATH can stand in for the handler. macOS has `open`; Linux has
+/// `xdg-open` from xdg-utils, in `/usr/bin` on the usual distributions, `/usr/local/bin` when
+/// installed by hand, and the system profile on NixOS. Any other OS has none, so its links fail
+/// to open.
+fn handler_candidates(os: &str) -> &'static [&'static str] {
+    match os {
+        "macos" => &["/usr/bin/open"],
+        "linux" => &[
+            "/usr/bin/xdg-open",
+            "/usr/local/bin/xdg-open",
+            "/run/current-system/sw/bin/xdg-open",
+        ],
+        _ => &[],
+    }
+}
+
+/// The first of `os`'s handler candidates that `is_file` accepts.
+fn find_handler(os: &str, is_file: impl Fn(&Path) -> bool) -> Option<&'static str> {
+    handler_candidates(os)
+        .iter()
+        .copied()
+        .find(|candidate| is_file(Path::new(candidate)))
+}
+
+/// One argv item, the serialized URL, with no shell. It always starts with `http`, so neither
+/// `open` nor `xdg-open` can read it as an option.
+fn open_command(handler: &str, url: &Url) -> Command {
+    let mut command = Command::new(handler);
     command
         .arg(url.as_str())
         .stdin(Stdio::null())
@@ -79,7 +106,10 @@ struct SystemOpener;
 
 impl Opener for SystemOpener {
     fn open(&self, url: &Url) -> io::Result<()> {
-        let mut child = open_command(url).spawn()?;
+        let handler = find_handler(std::env::consts::OS, Path::is_file).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no system URL handler found")
+        })?;
+        let mut child = open_command(handler, url).spawn()?;
         let _ = std::thread::Builder::new()
             .name("open-url-reaper".into())
             .spawn(move || {
@@ -243,10 +273,66 @@ mod tests {
     #[test]
     fn open_url_r8_command_has_one_fixed_argv() {
         let url = check_url("https://example.com").expect("allowed URL");
-        let command = open_command(&url);
-        assert_eq!(command.get_program(), "/usr/bin/open");
-        let args: Vec<_> = command.get_args().collect();
-        assert_eq!(args, [url.as_str()]);
+        for handler in ["/usr/bin/open", "/usr/bin/xdg-open"] {
+            let command = open_command(handler, &url);
+            assert_eq!(command.get_program(), handler);
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args, [url.as_str()]);
+        }
+    }
+
+    #[test]
+    fn open_url_r9_macos_uses_open() {
+        assert_eq!(handler_candidates("macos"), ["/usr/bin/open"]);
+        assert_eq!(find_handler("macos", |_| true), Some("/usr/bin/open"));
+        assert_eq!(find_handler("macos", |_| false), None);
+    }
+
+    #[test]
+    fn open_url_r10_linux_uses_xdg_open_from_fixed_paths() {
+        assert_eq!(
+            handler_candidates("linux"),
+            [
+                "/usr/bin/xdg-open",
+                "/usr/local/bin/xdg-open",
+                "/run/current-system/sw/bin/xdg-open",
+            ]
+        );
+        assert_eq!(find_handler("linux", |_| true), Some("/usr/bin/xdg-open"));
+        assert_eq!(
+            find_handler("linux", |p| p == Path::new("/usr/local/bin/xdg-open")),
+            Some("/usr/local/bin/xdg-open")
+        );
+        assert_eq!(find_handler("linux", |_| false), None);
+        for candidate in handler_candidates("linux") {
+            assert!(Path::new(candidate).is_absolute(), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn open_url_r11_other_systems_have_no_handler() {
+        for os in ["windows", "freebsd", ""] {
+            assert!(handler_candidates(os).is_empty(), "{os:?}");
+            assert_eq!(find_handler(os, |_| true), None, "{os:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_url_r12_this_mac_resolves_open() {
+        assert_eq!(
+            find_handler(std::env::consts::OS, Path::is_file),
+            Some("/usr/bin/open")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_url_r12_this_linux_tries_only_xdg_open() {
+        assert_eq!(
+            handler_candidates(std::env::consts::OS),
+            handler_candidates("linux")
+        );
     }
 
     #[test]
@@ -266,7 +352,10 @@ mod tests {
                 OpenUrlRefusal::Scheme,
                 "refused: only https and http are allowed",
             ),
-            (OpenUrlRefusal::Spawn, "failed to start /usr/bin/open"),
+            (
+                OpenUrlRefusal::Spawn,
+                "failed to start the system URL handler",
+            ),
         ];
         for (refusal, text) in texts {
             assert_eq!(refusal.to_string(), text);

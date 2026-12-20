@@ -2,6 +2,7 @@ import { fireEvent, render } from '@testing-library/react';
 import { useLayoutEffect } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { useGlobalShortcut } from '../../src/shell/useGlobalShortcut';
+import { LINUX_PLATFORM, setPlatform } from '../support/platform';
 
 function Probe({ onTrigger }: { onTrigger: () => void }) {
   useGlobalShortcut('k', onTrigger);
@@ -50,6 +51,13 @@ describe('useGlobalShortcut', () => {
     expect(onTrigger).not.toHaveBeenCalled();
   });
 
+  it('ignores Ctrl+K on macOS', () => {
+    const onTrigger = vi.fn();
+    render(<Probe onTrigger={onTrigger} />);
+    expect(fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true })).toBe(true);
+    expect(onTrigger).not.toHaveBeenCalled();
+  });
+
   it('matches by code in a non-Latin layout', () => {
     const onTrigger = vi.fn();
     render(<Probe onTrigger={onTrigger} />);
@@ -70,5 +78,55 @@ describe('useGlobalShortcut', () => {
     unmount();
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     expect(onTrigger).not.toHaveBeenCalled();
+  });
+});
+
+describe('useGlobalShortcut on Linux', () => {
+  it('opens on Ctrl+K and prevents the default', () => {
+    setPlatform(LINUX_PLATFORM);
+    const onTrigger = vi.fn();
+    render(<Probe onTrigger={onTrigger} />);
+    expect(fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true })).toBe(false);
+    expect(onTrigger).toHaveBeenCalledOnce();
+  });
+
+  it('ignores Super+K, and Ctrl+K with Super, Alt or Shift', () => {
+    setPlatform(LINUX_PLATFORM);
+    const onTrigger = vi.fn();
+    render(<Probe onTrigger={onTrigger} />);
+    expect(fireEvent.keyDown(window, { key: 'k', code: 'KeyK', metaKey: true })).toBe(true);
+    for (const extra of [{ metaKey: true }, { altKey: true }, { shiftKey: true }]) {
+      fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true, ...extra });
+    }
+    fireEvent.keyDown(window, { key: 'k', code: 'KeyK' });
+    expect(onTrigger).not.toHaveBeenCalled();
+  });
+
+  it('matches by code in a non-Latin layout', () => {
+    setPlatform(LINUX_PLATFORM);
+    const onTrigger = vi.fn();
+    render(<Probe onTrigger={onTrigger} />);
+    fireEvent.keyDown(window, { key: 'л', code: 'KeyK', ctrlKey: true });
+    expect(onTrigger).toHaveBeenCalledOnce();
+  });
+
+  it('does not open on Ctrl+J', () => {
+    setPlatform(LINUX_PLATFORM);
+    const onTrigger = vi.fn();
+    render(<Probe onTrigger={onTrigger} />);
+    fireEvent.keyDown(window, { key: 'j', code: 'KeyJ', ctrlKey: true });
+    expect(onTrigger).not.toHaveBeenCalled();
+  });
+
+  it('opens Settings on Ctrl+,', () => {
+    setPlatform(LINUX_PLATFORM);
+    const onTrigger = vi.fn();
+    function Comma() {
+      useGlobalShortcut(',', onTrigger);
+      return null;
+    }
+    render(<Comma />);
+    expect(fireEvent.keyDown(window, { key: ',', code: 'Comma', ctrlKey: true })).toBe(false);
+    expect(onTrigger).toHaveBeenCalledOnce();
   });
 });

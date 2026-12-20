@@ -1,10 +1,15 @@
-# Combine — Spec (rev 143)
+# Combine — Spec (rev 144)
 
 Updated 2026-12-20
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 143 (#413, #414: links and shortcuts on Linux):**
+
+- **Links.** `open_url` starts the platform's URL handler from a fixed absolute path, never a PATH search: `/usr/bin/open` on macOS, and on Linux the first of `/usr/bin/xdg-open`, `/usr/local/bin/xdg-open` and `/run/current-system/sw/bin/xdg-open` that exists. The URL checks, the single argument and the null stdio are unchanged. A missing handler fails like a failed start, as a silent no-op.
+- **Shortcuts.** The global shortcuts (the palette's K and Settings' comma) take Cmd on macOS and Ctrl elsewhere, with no other modifier, read from `navigator.platform`. A focused terminal keeps its Ctrl keys for its program as before, so on Linux Ctrl+K typed there reaches the program, not the palette. The persistent close question names "⌘K" on macOS and "Ctrl+K" elsewhere.
 
 **Changes from rev 142 (#347: related links in issue and pull request details):**
 
@@ -1937,7 +1942,7 @@ One left column, the rail, lists spaces grouped by host, with each space's termi
 
 **Command palette** (Cmd+K)
 
-- Cmd+K opens a dialog with a text field and a result list; Up and Down move, Enter runs the selected entry, and Escape, a second Cmd+K or a click outside the dialog closes it. Tab is trapped: it keeps focus in the text field. The field has `aria-autocomplete="list"`. The shortcut is Cmd with no other modifier (not Ctrl, Alt or Shift), matched by `key` or by the physical `KeyK`, so it works on a non-Latin layout. It is registered before the first paint.
+- Cmd+K opens a dialog with a text field and a result list; Up and Down move, Enter runs the selected entry, and Escape, a second Cmd+K or a click outside the dialog closes it. Tab is trapped: it keeps focus in the text field. The field has `aria-autocomplete="list"`. The shortcut is Cmd with no other modifier (not Ctrl, Alt or Shift), matched by `key` or by the physical `KeyK`, so it works on a non-Latin layout. It is registered before the first paint. Off macOS (by `navigator.platform`) Ctrl takes Cmd's place, for this shortcut and Settings' Cmd+, alike, and Super (Meta) is refused as Ctrl is on macOS. A focused terminal keeps Ctrl keys for its program, so there Ctrl+K reaches the program and doesn't open the palette.
 - **Entries:** in this order of kind:
   - **Panel actions** for the focused tab of the focused tile: "Close panel", and "Pin panel" only when that panel's `lifetime` is `scratch`. The detail is `<title or ID> in <folder>`. They act as the tab's × and Pin do; Close panel on a terminal tab acts as its ×, with the tab's label as its detail.
   - **Show the active terminal here** (group: panel actions; detail `in <folder>`): shown while the palette is editable and the focused tile's shown tab isn't `.active-terminal`. If no tile holds the follow-active tab it sends `add_panel { panel, tile: <focused tile> }`; if another tile holds it, `move_panel { panel, to_tile: <focused tile>, index: <that tile's panel count> }`. The client also makes it the focused tile's shown tab.
@@ -1956,7 +1961,7 @@ One left column, the rail, lists spaces grouped by host, with each space's termi
 
 - Every tab of a listed panel has a × control; a tab that names no listed panel (missing or skipped) has it too. It is disabled while the panel list is still loading. A scratch panel's tab also has a Pin control; a persistent panel's tab doesn't.
 - × on a listed panel, and the palette's Close panel for one, ask a question first; neither sends `close_panel` at once. The two questions:
-  - **A persistent panel:** "Close panel?" with "Closing <label> takes it off the screen. Its files stay in the project, and you can reopen it from ⌘K." and the buttons Cancel and Close, in the plain style, not the danger style.
+  - **A persistent panel:** "Close panel?" with "Closing <label> takes it off the screen. Its files stay in the project, and you can reopen it from ⌘K." (Ctrl+K in place of ⌘K off macOS) and the buttons Cancel and Close, in the plain style, not the danger style.
   - **A scratch panel:** "Close scratch panel?" with "Closing <label> deletes its content, and it can't be restored. Pin it first to keep it in the project." and the buttons Cancel and "Close and delete", the latter in the danger style.
   - **Both:** Cancel has the focus first. Escape, a click outside and Cancel cancel it, Cmd+K doesn't open the palette over it, and Tab moves between its two buttons. When the Enter that opened the question may still be held (the palette ran its entry on Enter, or a click with no pointer on the × came while Enter was down), then until Enter is released, Enter or Space is pressed afresh (not as an auto-repeat), or the window loses focus, a keyboard-made click on a button (one with no pointer, `detail` 0) is ignored; other keys don't end that hold. A question opened by the pointer starts with no hold, even while Enter is down elsewhere, so a click with no pointer and no key behind it answers. A button always refuses an auto-repeated Enter or Space. A mouse click, or a fresh press, picks.
   - **Bound to what it showed:** the question holds the panel's lifetime and revision from the list. It is dropped, as a Cancel, when the space changes, the layout goes offline or becomes read-only, or the list stops showing that panel with that lifetime and that revision (the panel went, became scratch or persistent, or was replaced by one with the same ID, even within one batch of messages). Before it sends, the confirming button checks again, against the newest layout and panel list the client has received and not the last render, that the space is still selected, the layout is live and writable and the list still matches the question; it then sends `close_panel` with the revision the question showed.
@@ -2722,7 +2727,7 @@ Several actions can be listed in order, 1 to 8 for a trigger. Unknown action typ
 - **What `open_url` accepts.** `open_url { url }` is a host command in `app/src-tauri`, not routed to a daemon.
   - It refuses an empty URL, whitespace at either end and any C0 control character, without trimming.
   - It parses with the WHATWG URL parser (`url` 2.5.9) and allows only `https:` and `http:`, after the parser lowercases the scheme. Anything else is refused, including `javascript:`, `data:`, `file:` and other app schemes.
-  - An allowed URL is passed in serialized form as the single argument of `/usr/bin/open`, with no shell. The URL opens in the system browser, and the webview never navigates.
+  - An allowed URL is passed in serialized form as the single argument of the platform's URL handler, with no shell: `/usr/bin/open` on macOS; on Linux the first of `/usr/bin/xdg-open`, `/usr/local/bin/xdg-open` and `/run/current-system/sw/bin/xdg-open` that is a file. The handler is a fixed absolute path, never looked up on PATH. With none found the call fails as a failed start does. The URL opens in the system browser, and the webview never navigates.
   - For links in sanitized Markdown and SVG, the webview calls `open_url` only from a click or an Enter press on a marked link and prevents the default action. Authored URL link pieces send `open_url` through the action dispatcher on click or Enter; the optional related URL form and the separate Ref control require trusted input. Neither claims its sibling or the enclosing row's action. Drawing and refresh do not navigate. A browser refusal is a silent no-op, and no path navigates the webview.
 - **Images.** The client never loads remote URLs. That keeps the webview's CSP at `img-src 'self' data:`, and applies the same rule to `image`, `avatar`, Templates, Markdown and SVG. In Markdown and SVG a `data:` image is kept only for `image/png`, `image/jpeg`, `image/gif` and `image/webp`; any other image, including `data:image/svg+xml`, remote, protocol-relative, relative and reference-style images whose target isn't such a URL, is removed with its element.
 - **IPC.** The CSP's `connect-src` allows only Tauri's IPC, `ipc: http://ipc.localhost`. That is a local channel, not the network. Raw-byte commands need it: without it they fall back to `postMessage`, which carries only JSON.

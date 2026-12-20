@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ConfirmClosePanel } from '../../src/shell/ConfirmClosePanel';
+import { LINUX_PLATFORM, setPlatform } from '../support/platform';
 
 function mount(lifetime: 'persistent' | 'scratch' = 'persistent', keyHeld = true) {
   const onConfirm = vi.fn();
@@ -90,6 +91,14 @@ describe('ConfirmClosePanel', () => {
       'Closing notes takes it off the screen. Its files stay in the project, and you can reopen it from ⌘K.',
     );
     expect(close.className).not.toContain('button-danger');
+  });
+
+  it('the persistent wording names Ctrl+K off macOS', () => {
+    setPlatform(LINUX_PLATFORM);
+    mount('persistent');
+    expect(screen.getByRole('alertdialog').textContent).toContain(
+      'Closing notes takes it off the screen. Its files stay in the project, and you can reopen it from Ctrl+K.',
+    );
   });
 
   it('the scratch wording deletes and is dangerous', () => {
