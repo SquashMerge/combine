@@ -872,6 +872,7 @@ impl DetailTarget {
                 last_good_manifest: None,
                 prev_runnable_input: None,
                 gate: EventGate::default(),
+                emit_bucket: None,
                 projection: ProjectionState::default(),
             },
         }

@@ -1124,6 +1124,7 @@ fn event(topic: &str, source: EventSource, payload: &str) -> BusEvent {
         provenance: Provenance::Agent,
         cause: None,
         payload: payload.to_owned(),
+        schema_digest: None,
     }
 }
 

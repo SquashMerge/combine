@@ -16,7 +16,8 @@ use combine_cli::plugins::run;
 use combine_cli::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile};
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::ports::HostTrust;
-use combined::testing::ShortTempDir;
+use combined::testing::{wait_until, ShortTempDir};
+use serde_json::{json, Value};
 
 const LOADER: &str = "export default async () => [];\n";
 
@@ -153,6 +154,89 @@ fn binary(args: &[&str], dir: &Path) -> std::process::Output {
         .unwrap()
 }
 
+fn terminal_install(scene: &Scene, answer: &[u8]) -> (String, std::process::Output) {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty initializes two owned descriptors; no terminal settings are supplied.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    // SAFETY: successful openpty returned distinct descriptors.
+    let mut master = unsafe { fs::File::from_raw_fd(master) };
+    let slave = unsafe { fs::File::from_raw_fd(slave) };
+    // SAFETY: both descriptors are live. The child inherits only its stdin copy of the slave.
+    unsafe {
+        assert_eq!(
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC),
+            0
+        );
+        assert_eq!(
+            libc::fcntl(slave.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC),
+            0
+        );
+        assert_eq!(
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
+            0
+        );
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_combine"));
+    command
+        .env_clear()
+        .env("HOME", scene.dir.path())
+        .args(["plugin", "install"])
+        .arg(scene.plugin())
+        .arg("--config")
+        .arg(scene.cfg().join("daemon.json"))
+        .stdin(Stdio::from(slave))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: only async-signal-safe syscalls run before exec. This is the child's own tty.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let mut shown = Vec::new();
+    let mut answered = false;
+    let finished = wait_until(Duration::from_secs(15), || {
+        // Keep draining after answering: macOS can wait for the echo to drain on tty close.
+        let mut bytes = [0; 4096];
+        if let Ok(n) = master.read(&mut bytes) {
+            if !answered {
+                shown.extend_from_slice(&bytes[..n]);
+                if shown.ends_with(b"Approve? [y/N] ") {
+                    answered = master.write_all(answer).is_ok();
+                }
+            }
+        }
+        child.try_wait().unwrap().is_some()
+    });
+    if !finished {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output().unwrap();
+    let shown = String::from_utf8(shown).unwrap().replace("\r\n", "\n");
+    assert!(finished && answered, "{shown}\n{output:?}");
+    (shown, output)
+}
+
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -265,6 +349,129 @@ fn the_daemon_loads_what_the_cli_installed() {
     assert_eq!(approved.hash, scene.hash());
     assert_eq!(approved.manifest.name, "jira");
     assert_eq!(&*approved.loaders["panels/issue-list/loader.js"], LOADER);
+}
+
+#[test]
+fn an_installed_plugin_keeps_its_checked_event_schema_and_no_extra_grant() {
+    let scene = Scene::new();
+    let without_events = scene.hash();
+    let schema = json!({"type":"object","properties":{"issue":{"type":"string"}}});
+    let mut plugin: Value = serde_json::from_str(&manifest("1.2.0")).unwrap();
+    plugin["events"] = json!({
+        "issue.changed": {
+            "description": "Issue changed",
+            "emitters": ["agent", "loader"],
+            "schema": schema,
+        },
+    });
+    scene.write("plugin.json", &plugin.to_string());
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert!(confirm.shown[0].contains("    plugin/jira/issue.changed: "));
+    assert!(confirm.shown[0].contains("  capabilities: cli jira-search\n"));
+    let hash = scene.hash();
+    assert_ne!(hash, without_events);
+    assert!(outcome.out.contains(&hash));
+
+    let trust = FsHostTrust::unwatched(scene.cfg(), Arc::new(|_: &str| {}));
+    let snapshot = trust.current();
+    let approved = snapshot.plugins[0].approved.as_ref().unwrap();
+    assert_eq!(approved.hash, hash);
+    assert_eq!(
+        approved.manifest.events["plugin/jira/issue.changed"].schema,
+        schema
+    );
+    assert!(snapshot.file.manifests().is_empty());
+    assert!(snapshot.file.values().is_empty());
+
+    let mut no_prompt = Scripted::answering(false);
+    let old_trust = scene.trust().unwrap();
+    let outcome = scene.install(None, &mut no_prompt);
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert!(outcome
+        .out
+        .contains("is already installed for this host with this plugin hash"));
+    assert!(no_prompt.shown.is_empty());
+    assert_eq!(scene.trust().unwrap(), old_trust);
+}
+
+#[test]
+fn the_terminal_shows_safe_event_lines_and_semantic_changes_on_reinstall() {
+    let scene = Scene::new();
+    let mut plugin: Value = serde_json::from_str(&manifest("1.2.0")).unwrap();
+    let declaration = |description: &str, emitters: &[&str], schema: Value| json!({"description":description,"emitters":emitters,"schema":schema});
+    let hostile_text = "Line\n\u{1b}[31m\u{202e} café";
+    plugin["events"] = json!({
+        "changed": declaration(hostile_text, &["agent","loader","view"],
+            json!({"type":"object","description":hostile_text})),
+        "kept": declaration("Kept", &["agent","view"],
+            json!({"type":"object","additionalProperties":false})),
+        "removed": declaration("Removed", &["agent"], json!({"type":"object"})),
+    });
+    let kept_schema = plugin["events"]["kept"]["schema"].to_string();
+    let first = plugin.to_string().replace(
+        &kept_schema,
+        r#"{"additionalProperties":false,"type":"object"}"#,
+    );
+    scene.write("plugin.json", &first);
+    let hash_before = scene.hash();
+    let (first, installed) = terminal_install(&scene, b"y\n");
+    assert!(installed.status.success(), "{installed:?}");
+    assert!(first.is_ascii() && !first.contains('\x1b'), "{first}");
+    assert!(first.contains(&format!("  plugin hash: {hash_before}\n")));
+    let changed = first.find("    plugin/jira/changed: ").unwrap();
+    let kept = first.find("    plugin/jira/kept: ").unwrap();
+    let removed = first.find("    plugin/jira/removed: ").unwrap();
+    assert!(changed < kept && kept < removed, "{first}");
+    let line = first[changed..].lines().next().unwrap();
+    assert!(line.contains(r#"description "Line\n\u{001B}[31m\u{202E} caf\u{00E9}""#));
+    assert!(line.contains(r#"emitters loader, view, agent; schema "#));
+    assert!(line.contains(r#"Line\\n\\u001b[31m\u{202E} caf\u{00E9}"#));
+    assert!(!String::from_utf8(installed.stdout)
+        .unwrap()
+        .contains("plugin/jira/"));
+
+    let old_trust = scene.trust().unwrap();
+    plugin["events"]["added"] = declaration("Added", &["view"], json!({"type":"object"}));
+    plugin["events"]["changed"] = declaration(
+        "New description",
+        &["agent"],
+        json!({"type":"object","properties":{"id":{"type":"integer"}}}),
+    );
+    plugin["events"]["kept"]["emitters"] = json!(["view", "agent"]);
+    plugin["events"].as_object_mut().unwrap().remove("removed");
+    let next = plugin.to_string().replace(
+        &kept_schema,
+        r#"{ "type": "object", "additionalProperties": false }"#,
+    );
+    assert!(next.contains(r#"{ "type": "object", "additionalProperties": false }"#));
+    scene.write("plugin.json", &next);
+    let (diff, declined) = terminal_install(&scene, b"n\n");
+    assert_eq!(declined.status.code(), Some(1), "{declined:?}");
+    assert!(diff.is_ascii() && !diff.contains('\x1b'), "{diff}");
+    let added = diff
+        .find("    + plugin/jira/added: description Added")
+        .unwrap();
+    let changed = diff.find("    plugin/jira/changed changed\n").unwrap();
+    let removed = diff
+        .find("    - plugin/jira/removed: description Removed")
+        .unwrap();
+    assert!(added < changed && changed < removed, "{diff}");
+    let mut change = diff[changed..].lines().skip(1);
+    let was = change.next().unwrap();
+    let now = change.next().unwrap();
+    assert!(was.contains(r#"was: description "Line\n\u{001B}[31m\u{202E} caf\u{00E9}""#));
+    assert!(was.contains("emitters loader, view, agent; schema"));
+    assert!(now.contains(r#"now: description "New description"; emitters agent; schema"#));
+    assert!(now.contains(r#"\"id\":{\"type\":\"integer\"}"#));
+    assert!(!diff.contains("plugin/jira/kept"), "{diff}");
+    assert!(diff.contains(&format!(
+        "  plugin hash: {hash_before} -> {}\n",
+        scene.hash()
+    )));
+    assert_eq!(scene.trust().unwrap(), old_trust);
+    assert_eq!(scene.store(), BTreeSet::from([hash_before]));
 }
 
 #[test]

@@ -22,18 +22,19 @@ use super::jsonrpc::{
 };
 use super::{tool_error_code, CancelKey, McpServer};
 use crate::core::{
-    check_agent_patterns, format_rfc3339_ms, AgentPatternRefusal, CallerMatch, EventFilter,
-    EventStreamOut, EventStreamRefusal, EventStreamSpec, EventType, PanelApiError, PatternRefusal,
-    AGENT_EVENTS_TYPE, BUILT_IN_TOPICS,
+    canonical_json, check_agent_patterns, format_rfc3339_ms, sha256_hex, AgentPatternRefusal,
+    CallerMatch, EventFilter, EventStreamOut, EventStreamRefusal, EventStreamSpec, EventType,
+    PanelApiError, PatternRefusal, AGENT_EVENTS_TYPE, BUILT_IN_TOPICS, TOPIC_MAX_BYTES,
 };
 use crate::model::{BusEvent, EventCursor, SpaceId};
 
-/// The `_meta` key of the Combine members of a built-in occurrence.
+/// The `_meta` key of a built-in or plugin occurrence's Combine members.
 const EVENT_META_KEY: &str = "com.squashmerge.combine/event";
 /// The `_meta` key of the subscription an event stream's notification belongs to.
 const SUBSCRIPTION_META_KEY: &str = "io.modelcontextprotocol/subscriptionId";
 /// The most bytes of a cursor.
 const CURSOR_MAX_BYTES: usize = 64;
+const CATALOGUE_CURSOR_MAX_BYTES: usize = 160;
 /// The most bytes of a cursor this server writes: two `u64`s and a dot.
 const CURSOR_WRITTEN_MAX_BYTES: usize = 41;
 /// The largest integer a JSON number carries exactly.
@@ -51,26 +52,119 @@ const AGENT_EVENTS_DESCRIPTION: &str = "Events agents emit with emit_event on ag
 const AGENT_EVENTS_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"topics":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":128,"pattern":"^agent/"},"description":"1 to 16 patterns in subscribe_events' grammar that start with agent/: agent/<name> exactly, or a prefix ending in .* or /* such as agent/build.* or agent/*."}},"required":["topics"],"additionalProperties":false}"#;
 const AGENT_EVENTS_PAYLOAD_SCHEMA: &str = r#"{"type":"object","required":["topic","source","payload"],"properties":{"topic":{"type":"string"},"source":{"type":"object","required":["type","terminal"],"properties":{"type":{"const":"agent"},"terminal":{"anyOf":[{"type":"string"},{"type":"null"}]}}},"payload":{"type":"object"}}}"#;
 
-/// The `events/list` result: the built-in types in catalogue order, then `space.agent_events`.
-pub(super) fn list_result(id: &str) -> JsonRpcMessage {
-    let mut types: Vec<String> = BUILT_IN_TOPICS
-        .iter()
-        .map(|topic| {
-            format!(
-                r#"{{"name":{},"description":{},"delivery":["poll","push"],"inputSchema":{{"type":"object","properties":{{}}}},"payloadSchema":{}}}"#,
-                quoted(topic.topic),
-                quoted(topic.description),
-                topic.schema
-            )
-        })
-        .collect();
-    types.push(format!(
+const BAD_CATALOGUE_CURSOR: &str =
+    "cursor must belong to the current event catalogue; restart without a cursor";
+
+#[derive(Deserialize)]
+struct ListParams<'a> {
+    #[serde(borrow, default)]
+    cursor: Option<&'a RawValue>,
+}
+
+/// A page of the pinned space's catalogue, including all names regardless of listener state.
+pub(super) fn list_result(
+    id: &str,
+    params: Option<&RawValue>,
+    api: &dyn PanelApi,
+    space: &SpaceId,
+    cap: usize,
+) -> JsonRpcMessage {
+    let cursor = match params.filter(|raw| raw.get().starts_with('{')) {
+        Some(params) => match serde_json::from_str::<ListParams<'_>>(params.get()) {
+            Ok(params) => params.cursor,
+            Err(_) => return invalid(id, BAD_CATALOGUE_CURSOR),
+        },
+        None => None,
+    };
+    let catalogue = match api.event_catalogue() {
+        Ok(catalogue) => catalogue,
+        Err(error) => return api_error(id, &error),
+    };
+    let prefix = format!(
+        "e4.{}.{}.",
+        sha256_hex(&space.0),
+        catalogue
+            .digest
+            .map_or_else(|| sha256_hex("[]"), |digest| digest.to_hex())
+    );
+    let count = BUILT_IN_TOPICS.len() + catalogue.declarations.len() + 1;
+    let start = if let Some(raw) = cursor {
+        let index = serde_json::from_str::<String>(raw.get())
+            .ok()
+            .filter(|text| text.len() <= CATALOGUE_CURSOR_MAX_BYTES)
+            .and_then(|text| decimal(text.strip_prefix(&prefix)?))
+            .and_then(|index| usize::try_from(index).ok())
+            .filter(|index| (1..count).contains(index));
+        match index {
+            Some(index) => index,
+            None => return invalid(id, BAD_CATALOGUE_CURSOR),
+        }
+    } else {
+        0
+    };
+    let agent = format!(
         r#"{{"name":{},"description":{},"delivery":["poll","push"],"inputSchema":{AGENT_EVENTS_INPUT_SCHEMA},"payloadSchema":{AGENT_EVENTS_PAYLOAD_SCHEMA}}}"#,
         quoted(AGENT_EVENTS_TYPE),
         quoted(AGENT_EVENTS_DESCRIPTION)
-    ));
-    let body = format!(r#"{{"events":[{}]}}"#, types.join(","));
-    result_reply(Some(id), &Era::Modern.result(&body, Caching::Public))
+    );
+    fn entry(name: &str, description: &str, schema: &str) -> String {
+        format!(
+            r#"{{"name":{},"description":{},"delivery":["poll","push"],"inputSchema":{{"type":"object","properties":{{}}}},"payloadSchema":{schema}}}"#,
+            quoted(name),
+            quoted(description),
+        )
+    }
+    let rows = BUILT_IN_TOPICS
+        .iter()
+        .map(|topic| entry(topic.topic, topic.description, topic.schema))
+        .chain(catalogue.declarations.values().map(|decl| {
+            entry(
+                &decl.topic,
+                &decl.description,
+                &canonical_json(decl.schema.json()),
+            )
+        }))
+        .chain(std::iter::once(agent));
+    let encode = |events: &str, next| {
+        let cursor = if next == count {
+            String::new()
+        } else {
+            format!(r#","nextCursor":"{prefix}{next}""#)
+        };
+        Era::Modern.result(
+            &format!(r#"{{"events":[{events}]{cursor}}}"#),
+            Caching::Uncached,
+        )
+    };
+    let mut events = String::new();
+    let mut next = start;
+    for (index, row) in rows.enumerate().skip(start) {
+        let comma = usize::from(!events.is_empty());
+        if encode("", index + 1).len() + events.len() + comma + row.len() >= cap {
+            break;
+        }
+        if comma != 0 {
+            events.push(',');
+        }
+        events.push_str(&row);
+        next = index + 1;
+    }
+    if next == start {
+        return error_reply(
+            Some(id),
+            INTERNAL_ERROR,
+            "Internal error: event type cannot fit in the catalogue page",
+        );
+    }
+    result_reply(Some(id), &encode(&events, next))
+}
+
+/// A bare notification, built only when the loop can include it in a writer batch.
+pub fn list_changed_notification() -> JsonRpcMessage {
+    JsonRpcMessage::new(
+        r#"{"jsonrpc":"2.0","method":"notifications/events/list_changed"}"#.to_owned(),
+    )
+    .expect("fixed JSON-RPC notification")
 }
 
 /// The refusal of `events/subscribe` and `events/unsubscribe`.
@@ -180,40 +274,42 @@ impl McpServer {
             Ok(params) => params,
             Err(reply) => return reply,
         };
-        let Some(name) = params.name else {
+        let Some(name) = params.name.as_deref() else {
             return invalid(id, "name is required");
         };
-        let event_type = match event_type(id, &name, params.input) {
-            Ok(event_type) => event_type,
-            Err(reply) => return reply,
-        };
-        let cursor = match cursor_param(id, params.cursor) {
-            Ok(cursor) => cursor,
-            Err(reply) => return reply,
-        };
         let limits = self.events;
-        // Absent or `null` is the default, as for every optional member of the params.
-        let max_events = match params.max_events {
-            None => limits.poll_events_default,
-            Some(raw) => match serde_json::from_str::<usize>(raw.get()) {
-                Ok(count) if (1..=limits.poll_events_max).contains(&count) => count,
-                _ => {
-                    return invalid(
-                        id,
-                        &format!(
-                            "maxEvents must be an integer from 1 to {}",
-                            limits.poll_events_max
-                        ),
-                    );
-                }
-            },
+        let parsed = (|| {
+            let event_type = event_type(id, name, params.input)?;
+            let cursor = cursor_param(id, params.cursor)?;
+            let max_events = match params.max_events {
+                None => limits.poll_events_default,
+                Some(raw) => match serde_json::from_str::<usize>(raw.get()) {
+                    Ok(count) if (1..=limits.poll_events_max).contains(&count) => count,
+                    _ => {
+                        return Err(invalid(
+                            id,
+                            &format!(
+                                "maxEvents must be an integer from 1 to {}",
+                                limits.poll_events_max
+                            ),
+                        ))
+                    }
+                },
+            };
+            Ok((
+                event_type,
+                cursor,
+                max_events,
+                max_age_param(id, params.max_age_ms)?,
+            ))
+        })();
+        let (event_type, cursor, max_events, max_age_ms) = match parsed {
+            Ok(parsed) => parsed,
+            Err(reply) => return read_refusal(api, id, name, reply),
         };
-        let max_age_ms = match max_age_param(id, params.max_age_ms) {
-            Ok(age) => age,
-            Err(reply) => return reply,
-        };
-        let poll = match api.poll_events(cursor) {
-            Ok(poll) => poll,
+        let poll = match api.poll_events(&event_type, cursor) {
+            Ok(Some(poll)) => poll,
+            Ok(None) => return unknown_event(id, name),
             Err(error) => return api_error(id, &error),
         };
         let filter = EventFilter {
@@ -247,7 +343,7 @@ impl McpServer {
                 position = cursor.seq;
             }
             for event in &poll.events {
-                if !filter.admits(event, floor) {
+                if !filter.admits(event, floor, poll.schema_digest) {
                     position = event.seq;
                     continue;
                 }
@@ -293,46 +389,45 @@ impl McpServer {
             Ok(params) => params,
             Err(reply) => return Some(reply),
         };
-        let Some(name) = params.name else {
+        let Some(name) = params.name.as_deref() else {
             return Some(invalid(id, "name is required"));
         };
-        let event_type = match event_type(id, &name, params.input) {
-            Ok(event_type) => event_type,
-            Err(reply) => return Some(reply),
-        };
-        let after = match cursor_param(id, params.cursor) {
-            Ok(cursor) => cursor,
-            Err(reply) => return Some(reply),
-        };
-        let max_age_ms = match max_age_param(id, params.max_age_ms) {
-            Ok(age) => age,
-            Err(reply) => return Some(reply),
-        };
         let limits = self.events;
-        // Absent or `null` is the default.
-        let heartbeat_ms = match params.heartbeat_ms {
-            None => limits.heartbeat_default_ms,
-            Some(raw) => match serde_json::from_str::<u64>(raw.get()) {
-                Ok(ms) => ms.clamp(limits.heartbeat_min_ms, limits.heartbeat_max_ms),
-                Err(_) => {
-                    return Some(invalid(id, "heartbeatMs must be a non-negative integer"));
-                }
-            },
-        };
-        let Some(key) = CancelKey::of(raw_id) else {
-            return Some(error_reply(Some(id), INVALID_REQUEST, STREAM_ID_MESSAGE));
-        };
-        let spec = EventStreamSpec {
-            filter: EventFilter {
-                event_type,
-                own: self.own_terminal(),
-            },
-            after,
-            max_age_ms,
-            heartbeat_ms,
+        let parsed = (|| {
+            let event_type = event_type(id, name, params.input)?;
+            let after = cursor_param(id, params.cursor)?;
+            let max_age_ms = max_age_param(id, params.max_age_ms)?;
+            let heartbeat_ms = match params.heartbeat_ms {
+                None => limits.heartbeat_default_ms,
+                Some(raw) => match serde_json::from_str::<u64>(raw.get()) {
+                    Ok(ms) => ms.clamp(limits.heartbeat_min_ms, limits.heartbeat_max_ms),
+                    Err(_) => {
+                        return Err(invalid(id, "heartbeatMs must be a non-negative integer"))
+                    }
+                },
+            };
+            let key = CancelKey::of(raw_id)
+                .ok_or_else(|| error_reply(Some(id), INVALID_REQUEST, STREAM_ID_MESSAGE))?;
+            Ok((
+                key,
+                EventStreamSpec {
+                    filter: EventFilter {
+                        event_type,
+                        own: self.own_terminal(),
+                    },
+                    after,
+                    max_age_ms,
+                    heartbeat_ms,
+                },
+            ))
+        })();
+        let (key, spec) = match parsed {
+            Ok(parsed) => parsed,
+            Err(reply) => return Some(read_refusal(api, id, name, reply)),
         };
         match api.open_event_stream(key, id, spec) {
             Ok(Ok(_)) | Ok(Err(EventStreamRefusal::Cancelled)) => None,
+            Ok(Err(EventStreamRefusal::UnknownTopic)) => Some(unknown_event(id, name)),
             Ok(Err(EventStreamRefusal::Limit { max })) => Some(error_reply_with_data(
                 Some(id),
                 LIMIT_EXCEEDED,
@@ -358,7 +453,7 @@ impl McpServer {
     }
 }
 
-fn api_error(id: &str, error: &PanelApiError) -> JsonRpcMessage {
+pub(super) fn api_error(id: &str, error: &PanelApiError) -> JsonRpcMessage {
     error_reply(
         Some(id),
         INTERNAL_ERROR,
@@ -412,16 +507,9 @@ pub fn stream_notification(id_text: &str, out: &EventStreamOut<'_>) -> Option<Js
             epoch,
             event,
         } => {
-            let event_type = if *event_type == AGENT_EVENTS_TYPE {
-                EventType::AgentEvents {
-                    patterns: Vec::new(),
-                }
-            } else {
-                EventType::built_in(event_type)?
-            };
             format!(
                 r#"{{"jsonrpc":"2.0","method":"notifications/events/event","params":{}}}"#,
-                occurrence(&event_type, *epoch, event, Some(id_text))
+                occurrence(event_type, *epoch, event, Some(id_text))
             )
         }
         EventStreamOut::Heartbeat { cursor } => format!(
@@ -497,13 +585,10 @@ fn event_type(id: &str, name: &str, input: Option<&RawValue>) -> Result<EventTyp
             }
         };
     }
-    let Some(event_type) = EventType::built_in(name) else {
-        return Err(error_reply_with_data(
-            Some(id),
-            UNKNOWN_NAME,
-            &format!("Unknown event: {}", clip(name, NAME_TEXT_MAX)),
-            r#"{"kind":"event"}"#,
-        ));
+    let event_type = if plugin_candidate(name) {
+        EventType::Plugin(name.to_owned())
+    } else {
+        EventType::built_in(name).ok_or_else(|| unknown_event(id, name))?
     };
     match input {
         Some(raw) if !raw.get().trim_start().starts_with('{') => {
@@ -511,6 +596,32 @@ fn event_type(id: &str, name: &str, input: Option<&RawValue>) -> Result<EventTyp
         }
         _ => Ok(event_type),
     }
+}
+
+fn unknown_event(id: &str, name: &str) -> JsonRpcMessage {
+    error_reply_with_data(
+        Some(id),
+        UNKNOWN_NAME,
+        &format!("Unknown event: {}", clip(name, NAME_TEXT_MAX)),
+        r#"{"kind":"event"}"#,
+    )
+}
+
+/// An absent plugin name takes precedence over invalid input/cursor without opening a bus.
+/// Valid requests instead resolve the name on the same turn as the read or stream open.
+fn read_refusal(api: &dyn PanelApi, id: &str, name: &str, reply: JsonRpcMessage) -> JsonRpcMessage {
+    if !plugin_candidate(name) {
+        return reply;
+    }
+    match api.plugin_event_known(name) {
+        Ok(false) => unknown_event(id, name),
+        Ok(true) => reply,
+        Err(error) => api_error(id, &error),
+    }
+}
+
+fn plugin_candidate(name: &str) -> bool {
+    name.len() <= TOPIC_MAX_BYTES && name.starts_with("plugin/")
 }
 
 /// A cursor as this server writes it: `<epoch>.<seq>`.
@@ -555,7 +666,7 @@ fn occurrence(
     let timestamp = format_rfc3339_ms(event.time_ms);
     let subscription = subscription.map(|raw| format!(r#""{SUBSCRIPTION_META_KEY}":{raw}"#));
     match event_type {
-        EventType::BuiltIn(topic) => {
+        EventType::BuiltIn(_) | EventType::Plugin(_) => {
             let combine = format!(
                 r#""{EVENT_META_KEY}":{{"source":{},"provenance":"{}"}}"#,
                 event.source_json(),
@@ -567,7 +678,7 @@ fn occurrence(
             };
             format!(
                 r#"{{"eventId":"{event_id}","name":{},"timestamp":"{timestamp}","data":{},"_meta":{{{meta}}}}}"#,
-                quoted(topic),
+                quoted(event_type.name()),
                 event.payload
             )
         }
@@ -633,7 +744,7 @@ mod tests {
         let notification = stream_notification(
             r#""stream""#,
             &EventStreamOut::Event {
-                event_type: "issue.refreshed",
+                event_type: &kind,
                 epoch: child.epoch,
                 event,
             },

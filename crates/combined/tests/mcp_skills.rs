@@ -36,13 +36,14 @@ const HIDDEN_TOOLS: [&str; 3] = ["list_groups", "create_group", "push_panel_data
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 55] = [
+const NOT_TOOLS: [&str; 58] = [
     "approve_panel",
     "as_of",
     "auth_required",
     "bad_args",
     "bearer_env",
     "caller_not_terminal",
+    "client_dependent",
     "create_and_place",
     "delivery_mode_active",
     "empty_with_errors",
@@ -59,6 +60,7 @@ const NOT_TOOLS: [&str; 55] = [
     "loader_error",
     "lockfile_mismatch",
     "lockfile_unusable",
+    "loop_limit",
     "memory_limit",
     "min_minor",
     "next_cursor",
@@ -83,6 +85,7 @@ const NOT_TOOLS: [&str; 55] = [
     "source_failed",
     "source_timeout",
     "space_loading",
+    "stale_run",
     "time_limit",
     "timeout_ms",
     "ttl_ms",
@@ -778,6 +781,7 @@ fn skills_cover_their_workflows() {
                 "@combine/loader",
                 "ctx.cli.run",
                 "ctx.mcp.call",
+                "ctx.events.emit",
                 "run_loader",
                 "list_sources",
                 "combine approvals approve <label>",
@@ -810,8 +814,9 @@ fn skills_cover_their_workflows() {
             ],
         ),
     ];
-    let references = Regex::new("references/[A-Za-z0-9_.-]+").unwrap();
-    let entries = skills(&server);
+    let references =
+        Regex::new(r"(?:skill://combine/[a-z-]+/)?references/[A-Za-z0-9_.-]+").unwrap();
+    let listed: BTreeSet<String> = skills(&server).iter().flat_map(resource_uris).collect();
     for (name, mentions) in required {
         let text = skill_md(&server, name);
         let code = code_text(name, &text);
@@ -840,13 +845,13 @@ fn skills_cover_their_workflows() {
         if name == "loaders" || name == "space-events" {
             assert!(text.to_lowercase().contains("untrusted"), "{name}");
         }
-        let entry = entries
-            .iter()
-            .find(|entry| entry["frontmatter"]["name"] == name)
-            .unwrap();
-        let listed: BTreeSet<String> = resource_uris(entry).into_iter().collect();
         for found in references.find_iter(&text) {
-            let uri = format!("skill://combine/{name}/{}", found.as_str());
+            let link = found.as_str();
+            let uri = if link.starts_with("skill://") {
+                link.to_owned()
+            } else {
+                format!("skill://combine/{name}/{link}")
+            };
             assert!(listed.contains(&uri), "{name}: {uri}");
         }
     }
@@ -897,6 +902,9 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
                 "setter kind references, not key names",
                 "An explicit list replaces that default",
                 "`refresh.on_event` can't be combined with explicit `reads` and suppresses",
+                "Supply a `schema` only for `agent/` triggers",
+                "a trigger does not register a topic",
+                "optional top-level `events` object in `plugin.json`",
                 "live, committed tile Views",
                 "authored dwell and 100 ms without relevant scrolling",
                 "`appear` fires once per appearance; `disappear` requires prior visibility",
@@ -913,8 +921,20 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
                 "`refresh.on_event` to react to a topic from anywhere in the space",
                 "topic and payload in `ctx.event`; it doesn't inherit the client's selection inputs",
                 "The daemon publishes `issue.selected` or `pull_request.selected`",
-                "Agents publish only to `agent/<name>`",
-                "The View action `emit` is reserved",
+                "Agents publish with `emit_event` to `agent/<name>` or to plugin topics whose declarations allow agents",
+                "`plugin/<plugin>/<name>`",
+                "before the first lockfile read",
+                "shared by both topic classes even if the terminal moves",
+                "A request cancelled while queued does not run or use the budget",
+                "only its reply is suppressed",
+                "skill://combine/plugins/references/view-language.md",
+                "A prefix matches topics but never registers one",
+                "the last `agent/` topics are dropped first, then the last plugin topics",
+                "Types describe the listing; they don't grant permission to emit",
+                "events/list is uncached and pages under 768 KiB",
+                "notifications/events/list_changed with no params",
+                "keeps advancing its cursor and sending heartbeats even while the name is absent",
+                "an explicit older ring cursor can still read compatible retained events",
             ],
         ),
         (
@@ -932,6 +952,10 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
                 "a deep-frozen `ctx.state` with held values by key and `ctx.selection.last`",
                 "doesn't run for a connection with no followed value",
                 "Standalone `run_loader` has no selection context",
+                "`await ctx.events.emit(topic, payload)`",
+                "Dependent loads reject with `client_dependent`",
+                "live and sampled `onLines` reject with `not_approved`",
+                "A later loader failure does not undo the append",
                 "`ctx.page.cursor` is `null` on the first page",
                 "`page: { next_cursor, truncated }`",
                 "adds them in page order and replaces matching keys in place",

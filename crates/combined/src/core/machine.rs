@@ -576,6 +576,13 @@ impl Core {
                 Some(refresh.request),
                 None,
             ),
+            ClientMessage::EmitEvent(emit) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                "panel event emission is not available",
+                Some(emit.request),
+                None,
+            ),
             ClientMessage::ClosePanel(close) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

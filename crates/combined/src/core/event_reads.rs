@@ -6,7 +6,7 @@ use combine_protocol::TermId;
 use super::event_bus::EventRead;
 use super::event_delivery::{check_patterns, event_from, pattern_matches, PatternRefusal};
 use super::event_topics::BUILT_IN_TOPICS;
-use crate::model::{BusEvent, EventCursor};
+use crate::model::{BusEvent, ContentHash, EventCursor};
 
 /// The type of the events agents emit on `agent/` topics.
 pub const AGENT_EVENTS_TYPE: &str = "space.agent_events";
@@ -19,6 +19,8 @@ const AGENT_PREFIX: &str = "agent/";
 pub enum EventType {
     /// A built-in topic, named by the topic.
     BuiltIn(&'static str),
+    /// An exact plugin topic. Its current schema is checked separately in the pinned space.
+    Plugin(String),
     /// The events agents emitted on `agent/` topics that match `patterns`.
     AgentEvents { patterns: Vec<String> },
 }
@@ -33,9 +35,10 @@ impl EventType {
     }
 
     /// The type's name as `events/list` gives it.
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             EventType::BuiltIn(topic) => topic,
+            EventType::Plugin(topic) => topic,
             EventType::AgentEvents { .. } => AGENT_EVENTS_TYPE,
         }
     }
@@ -50,11 +53,21 @@ pub struct EventFilter {
 }
 
 impl EventFilter {
-    /// Whether the caller sees `event`: it is of the type, it is not from the caller's own
-    /// terminal, and it is not older than `floor_ms`.
-    pub fn admits(&self, event: &BusEvent, floor_ms: Option<u64>) -> bool {
+    /// Whether the event is of the requested type and current schema, from another source,
+    /// and no older than `floor_ms`. A plugin topic with no current schema matches nothing.
+    pub fn admits(
+        &self,
+        event: &BusEvent,
+        floor_ms: Option<u64>,
+        current_schema: Option<ContentHash>,
+    ) -> bool {
         let of_type = match &self.event_type {
             EventType::BuiltIn(topic) => event.topic == *topic,
+            EventType::Plugin(topic) => {
+                event.topic == *topic
+                    && current_schema.is_some()
+                    && event.schema_digest == current_schema
+            }
             EventType::AgentEvents { patterns } => {
                 event.topic.starts_with(AGENT_PREFIX)
                     && patterns
@@ -62,11 +75,12 @@ impl EventFilter {
                         .any(|pattern| pattern_matches(pattern, &event.topic))
             }
         };
-        let own = self
-            .own
-            .as_ref()
-            .is_some_and(|own| event_from(event).as_deref() == Some(own.0.as_str()));
-        of_type && !own && floor_ms.is_none_or(|floor| event.time_ms >= floor)
+        of_type
+            && floor_ms.is_none_or(|floor| event.time_ms >= floor)
+            && !self
+                .own
+                .as_ref()
+                .is_some_and(|own| event_from(event).as_deref() == Some(own.0.as_str()))
     }
 }
 
@@ -103,6 +117,8 @@ pub struct EventPoll {
     pub missed: bool,
     /// The wall time the read was made at, in milliseconds.
     pub now_ms: u64,
+    /// The accepted schema for a plugin read, captured with the ring position.
+    pub schema_digest: Option<ContentHash>,
 }
 
 impl EventPoll {
@@ -113,6 +129,7 @@ impl EventPoll {
             events: read.events,
             missed: read.missed,
             now_ms,
+            schema_digest: None,
         }
     }
 }

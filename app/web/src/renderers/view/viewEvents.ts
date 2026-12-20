@@ -150,6 +150,8 @@ export function dispatchViewEvent(
   intent: ViewKeyIntent = 'authored', row?: Omit<ViewRowGesture, 'via'>,
 ): boolean {
   if (interaction?.enabled() !== true) return false;
+  // Collection Enter uses the original keydown even when it runs the item's click actions.
+  const trustedInput = event.isTrusted;
   let trigger: ViewGesture | null;
   if (event instanceof KeyboardEvent) {
     const key = normalizeViewKey(event);
@@ -177,6 +179,7 @@ export function dispatchViewEvent(
     const via = row !== undefined && offersRowDetail(interaction, on, row.at) && document.activeElement === row.element
       ? (trigger.kind === 'click' ? 'click' : intent === 'activate' ? 'enter' : undefined) : undefined;
     interaction.send({ kind: 'actions', trigger, actions,
+      ...(trustedInput ? { trustedInput: true } : {}),
       ...(row !== undefined && via !== undefined ? { row: { ...row, via } } : {}) });
   }
   return true;

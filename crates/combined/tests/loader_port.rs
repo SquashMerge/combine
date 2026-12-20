@@ -66,6 +66,9 @@ async fn the_default_scheduled_reply_has_no_view_receipt() {
                     record_schema: None,
                 },
                 view: Some(view),
+                emission: Some(combined::ports::LoaderEmission::Shared(Box::new(
+                    |_, _, _| panic!("ordinary engines have no emit bridge"),
+                ))),
             },
             RunFence::new(),
         )

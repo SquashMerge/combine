@@ -7,9 +7,9 @@ use combine_protocol::TermId;
 
 use super::effects::ConnectionId;
 use super::event_bus::{AppendTime, EventBus};
-use super::event_reads::EventFilter;
+use super::event_reads::{EventFilter, EventType};
 use super::panel_store::IdSource;
-use crate::model::{BusEvent, EventCursor, Millis, SpaceId};
+use crate::model::{BusEvent, ContentHash, EventCursor, Millis, SpaceId};
 
 /// What an event stream reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +28,8 @@ pub struct EventStreamSpec {
 pub enum EventStreamRefusal {
     /// The request was cancelled before it opened.
     Cancelled,
+    /// This plugin topic is not in the pinned space's accepted catalogue.
+    UnknownTopic,
     /// The channel already holds `max` streams.
     Limit { max: usize },
     /// The stream's terminal has a typed-prompt subscription.
@@ -49,7 +51,7 @@ pub struct EventStreamOpened {
 pub struct EventStreamEnded {
     pub space: SpaceId,
     pub terminal: Option<TermId>,
-    pub name: &'static str,
+    pub name: String,
 }
 
 /// One notification a stream has due. The caller frames it with the stream's id text, which
@@ -65,7 +67,7 @@ pub enum EventStreamOut<'a> {
     /// An event the stream's filter admits. `epoch` is the bus's epoch, taken from the stream's
     /// cursor, so the event's id `<epoch>:<seq>` needs no second read of the bus.
     Event {
-        event_type: &'static str,
+        event_type: &'a EventType,
         epoch: u64,
         event: &'a BusEvent,
     },
@@ -90,7 +92,7 @@ impl<K> Entry<K> {
         EventStreamEnded {
             space: self.space.clone(),
             terminal: self.spec.filter.own.clone(),
-            name: self.spec.filter.event_type.name(),
+            name: self.spec.filter.event_type.name().to_owned(),
         }
     }
 
@@ -237,17 +239,23 @@ impl<K: PartialEq + Clone> EventStreams<K> {
     /// Per stream: a pending `active`; a fresh `active` with `truncated` when the stream fell
     /// behind the ring; the events after the cursor, those the filter skips and those older than
     /// `max_age_ms` before `wall_ms` consumed without a notification; a heartbeat when `now` is
-    /// `heartbeat_ms` past the last notification taken.
+    /// `heartbeat_ms` past the last notification taken. `schema_for` reads the accepted digest
+    /// in each plugin stream's pinned space, not the channel's live space.
     pub fn pull(
         &mut self,
         conn: ConnectionId,
         bus: &EventBus,
         now: Millis,
         wall_ms: u64,
+        schema_for: impl Fn(&SpaceId, &str) -> Option<ContentHash>,
         mut emit: impl FnMut(&str, EventStreamOut<'_>) -> bool,
     ) {
         for entry in self.entries.iter_mut().filter(|e| e.conn == conn) {
-            if !pull_one(entry, bus, now, wall_ms, &mut emit) {
+            let schema = match &entry.spec.filter.event_type {
+                EventType::Plugin(topic) => schema_for(&entry.space, topic),
+                _ => None,
+            };
+            if !pull_one(entry, bus, now, wall_ms, schema, &mut emit) {
                 return;
             }
         }
@@ -270,6 +278,7 @@ fn pull_one<K>(
     bus: &EventBus,
     now: Millis,
     wall_ms: u64,
+    current_schema: Option<ContentHash>,
     emit: &mut impl FnMut(&str, EventStreamOut<'_>) -> bool,
 ) -> bool {
     if entry.needs_active {
@@ -305,9 +314,9 @@ fn pull_one<K>(
         .max_age_ms
         .map(|max_age| wall_ms.saturating_sub(max_age));
     for event in bus.events_after(&entry.space, entry.cursor.seq) {
-        if entry.spec.filter.admits(event, floor) {
+        if entry.spec.filter.admits(event, floor, current_schema) {
             let out = EventStreamOut::Event {
-                event_type: entry.spec.filter.event_type.name(),
+                event_type: &entry.spec.filter.event_type,
                 epoch: entry.cursor.epoch,
                 event,
             };

@@ -22,7 +22,10 @@ export type ViewAutomatic = {
 export type ViewTrigger = ViewGesture | ViewAutomatic;
 
 export type ViewGestureRequest =
-  | { kind: 'actions'; trigger: ViewGesture; actions: readonly BoundAction[]; row?: ViewRowGesture }
+  | {
+    kind: 'actions'; trigger: ViewGesture; actions: readonly BoundAction[];
+    trustedInput?: true; row?: ViewRowGesture;
+  }
   | { kind: 'clear_selection'; trigger: { kind: 'key'; key: 'Escape' } };
 
 export interface ViewVisibilityActions {

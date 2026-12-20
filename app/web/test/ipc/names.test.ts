@@ -8,6 +8,7 @@ import {
   CREATE_AND_PLACE_COMMAND,
   DETAIL_MODAL_CALL_COMMAND,
   CSP_PROBE_REPORT_COMMAND,
+  EMIT_PANEL_EVENT_COMMAND,
   END_SUBSCRIPTION_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_KIND_COMMAND,
@@ -99,6 +100,7 @@ const contract = JSON.parse(
     detailModalCall: string;
     requestPage: string;
     requestPanelRefresh: string;
+    emitPanelEvent: string;
     sendPrompt: string;
     endSubscription: string;
     cspProbeReport: string;
@@ -150,6 +152,7 @@ it('matches the shared ipc contract fixture', () => {
   expect(DETAIL_MODAL_CALL_COMMAND).toBe(contract.commands.detailModalCall);
   expect(REQUEST_PAGE_COMMAND).toBe(contract.commands.requestPage);
   expect(REQUEST_PANEL_REFRESH_COMMAND).toBe(contract.commands.requestPanelRefresh);
+  expect(EMIT_PANEL_EVENT_COMMAND).toBe(contract.commands.emitPanelEvent);
   expect(SEND_PROMPT_COMMAND).toBe(contract.commands.sendPrompt);
   expect(END_SUBSCRIPTION_COMMAND).toBe(contract.commands.endSubscription);
   expect(CSP_PROBE_REPORT_COMMAND).toBe(contract.commands.cspProbeReport);

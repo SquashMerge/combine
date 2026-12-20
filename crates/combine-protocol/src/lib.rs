@@ -36,24 +36,25 @@ mod terminals;
 
 pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
-    CreateAndPlace, Detach, EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetKind,
-    GetPanel, GetPanelResult, Hello, ImageData, ImageFormat, Input, ListTemplates, McpOpen,
-    MutateLayout, PanelRefreshProvenance, PasteImage, PinPanel, RemoveTerminal, ReopenPanel,
-    ReportRender, RequestOwnership, RequestPage, RequestPanelRefresh, Resize, Resume, SaveSetting,
-    SelectionJson, SelectionReason, SendPrompt, SetDisplay, SetSelection, SpawnTerminal,
-    UnwatchLayout, WatchLayout, WatchTerminals, MAX_IMAGE_PASTE_BYTES,
+    CreateAndPlace, Detach, EmitEvent, EndSubscription, EndTerminal, EventPayload, Focus,
+    GetExecutionManifest, GetKind, GetPanel, GetPanelResult, Hello, ImageData, ImageFormat, Input,
+    ListTemplates, McpOpen, MutateLayout, PanelRefreshProvenance, PasteImage, PinPanel,
+    RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, RequestPage, RequestPanelRefresh,
+    Resize, Resume, SaveSetting, SelectionJson, SelectionReason, SendPrompt, SetDisplay,
+    SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
 };
 pub use client::{RetireDetailModal, SelectDetailRow};
 pub use codec::WireMessage;
 pub use daemon::{
-    Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, ExecutionManifest,
-    Facts, Fidelity, Gap, ImagePasted, Kind, KindDefinition, Layout, Lost, McpOpened, Ownership,
-    PageRefusalCode, PageRequested, PageRequestedOutcome, Panel, PanelApproved, PanelClosed,
-    PanelCreated, PanelPinned, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened,
-    PanelResult, PanelResultAppend, Panels, PromptOutcome, PromptSent, Resized, Resumed, Resynced,
-    SelectionClearReason, SelectionCleared, SelectionRefusalCode, SelectionSet,
-    SelectionSetOutcome, SettingSaved, Spawned, Started, SubscriptionEnded, Templates,
-    TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, EventCursor,
+    EventEmitted, ExecutionManifest, Facts, Fidelity, Gap, ImagePasted, Kind, KindDefinition,
+    Layout, Lost, McpOpened, Ownership, PageRefusalCode, PageRequested, PageRequestedOutcome,
+    Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequested,
+    PanelRefreshRequestedOutcome, PanelReopened, PanelResult, PanelResultAppend, Panels,
+    PromptOutcome, PromptSent, Resized, Resumed, Resynced, SelectionClearReason, SelectionCleared,
+    SelectionRefusalCode, SelectionSet, SelectionSetOutcome, SettingSaved, Spawned, Started,
+    SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 pub use daemon::{DetailModalState, DetailOutcome, DetailRowSelected, DetailRowSelectedOutcome};
 pub use display::Display;

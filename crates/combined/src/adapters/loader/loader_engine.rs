@@ -19,10 +19,10 @@ use super::loader_isolate::{
 use crate::model::{cut_json, SpaceId};
 use crate::ports::{
     CliSources, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput,
-    LoaderRequest, LoaderRun, LoaderView, McpAccess, McpFailure, McpSources, NoCliSources,
-    RunErrorCode, RunFence, ScheduledLoaderRequest, ScheduledLoaderRun, ScheduledViewOutcome,
-    SourceCatalog, Trace, WallClock, ENGINE_CONCURRENCY, LINES_PLACES, LINES_TIME_LIMIT_MS,
-    LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
+    LoaderRequest, LoaderRun, McpAccess, McpFailure, McpSources, NoCliSources, RunErrorCode,
+    RunFence, ScheduledLoaderRequest, ScheduledLoaderRun, ScheduledViewOutcome, SourceCatalog,
+    Trace, WallClock, ENGINE_CONCURRENCY, LINES_PLACES, LINES_TIME_LIMIT_MS, LINES_WORKERS,
+    LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
 };
 
 /// How many `run_loader` runs may wait while every worker is busy.
@@ -177,7 +177,7 @@ impl Drop for Ticket {
 
 /// One run, as the engine thread receives it.
 pub(super) struct Job {
-    pub(super) request: LoaderRequest,
+    pub(super) request: ScheduledLoaderRequest,
     /// The space the run's CLI sources run in.
     pub(super) space: Option<SpaceId>,
     pub(super) reply: oneshot::Sender<Result<ScheduledLoaderRun, LoaderEngineError>>,
@@ -187,7 +187,6 @@ pub(super) struct Job {
     pub(super) fence: Option<RunFence>,
     /// The JSON text of the lines an `onLines` run maps; `None` for a `load` run.
     pub(super) lines: Option<String>,
-    pub(super) view: Option<LoaderView>,
 }
 
 impl Job {
@@ -381,10 +380,9 @@ impl QuickJsLoaderEngine {
         &self,
         class: Admission,
         space: Option<SpaceId>,
-        request: LoaderRequest,
+        request: ScheduledLoaderRequest,
         fence: Option<RunFence>,
         lines: Option<String>,
-        view: Option<LoaderView>,
     ) -> Result<ScheduledLoaderRun, LoaderEngineError> {
         if let Some(reason) = &self.refused {
             return Err(LoaderEngineError::Unavailable(reason.clone()));
@@ -399,7 +397,6 @@ impl QuickJsLoaderEngine {
                 ticket,
                 fence,
                 lines,
-                view,
             }))
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
@@ -409,7 +406,7 @@ impl QuickJsLoaderEngine {
 #[async_trait]
 impl LoaderEngine for QuickJsLoaderEngine {
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::RunLoader, None, request, None, None, None)
+        self.submit(Admission::RunLoader, None, request.into(), None, None)
             .await
             .map(ScheduledLoaderRun::into_run)
     }
@@ -420,9 +417,15 @@ impl LoaderEngine for QuickJsLoaderEngine {
         mut request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
         request.mcp_access = McpAccess::Denied;
-        self.submit(Admission::RunLoader, Some(space), request, None, None, None)
-            .await
-            .map(ScheduledLoaderRun::into_run)
+        self.submit(
+            Admission::RunLoader,
+            Some(space),
+            request.into(),
+            None,
+            None,
+        )
+        .await
+        .map(ScheduledLoaderRun::into_run)
     }
 
     async fn run_scheduled(
@@ -434,10 +437,9 @@ impl LoaderEngine for QuickJsLoaderEngine {
         self.submit(
             Admission::Scheduled,
             Some(space),
-            request.loader,
+            request,
             Some(fence),
             None,
-            request.view,
         )
         .await
     }
@@ -458,7 +460,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
             may_stream: false,
             ..request
         };
-        self.submit(Admission::Lines, None, request, None, Some(lines), None)
+        self.submit(Admission::Lines, None, request.into(), None, Some(lines))
             .await
             .map(ScheduledLoaderRun::into_run)
     }
@@ -480,9 +482,15 @@ impl LoaderEngine for QuickJsLoaderEngine {
             may_stream: false,
             ..request
         };
-        self.submit(Admission::RunLoader, None, request, None, Some(lines), None)
-            .await
-            .map(ScheduledLoaderRun::into_run)
+        self.submit(
+            Admission::RunLoader,
+            None,
+            request.into(),
+            None,
+            Some(lines),
+        )
+        .await
+        .map(ScheduledLoaderRun::into_run)
     }
 
     fn list_sources(&self) -> SourceCatalog {
@@ -735,7 +743,6 @@ impl Supervisor<'_> {
                 ticket,
                 fence,
                 lines,
-                view,
             } = job;
             let limits = self.limits.for_run(lines.is_some());
             if worker
@@ -745,7 +752,6 @@ impl Supervisor<'_> {
                     space,
                     fence,
                     lines,
-                    view,
                 })
                 .is_err()
             {
@@ -1060,7 +1066,9 @@ mod tests {
     use super::super::loader_isolate::{native_stall, AFTER_RESULT_CHECK};
     use super::super::serial;
     use super::*;
-    use crate::ports::{LoaderEvents, LoaderPreflight, LoaderViewVerdict, RecordSchema};
+    use crate::ports::{
+        LoaderEvents, LoaderPreflight, LoaderView, LoaderViewVerdict, RecordSchema,
+    };
 
     /// The loader `export default async function load(ctx) { <body> }`.
     fn loader(body: &str) -> LoaderRequest {
@@ -1126,6 +1134,7 @@ mod tests {
                 ScheduledLoaderRequest {
                     loader: load.clone(),
                     view: Some(view),
+                    emission: None,
                 },
                 RunFence::new(),
             ));
@@ -1156,6 +1165,7 @@ mod tests {
                 ScheduledLoaderRequest {
                     loader: load.clone(),
                     view: Some(view),
+                    emission: None,
                 },
                 RunFence::new(),
             ))

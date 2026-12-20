@@ -59,6 +59,9 @@ pub(super) struct Spawn {
     /// The connection's result answers the server has handed the writer and the writer hasn't
     /// written yet. They count as unanswered until their frames are on the socket.
     pub results_unwritten: Arc<AtomicUsize>,
+    /// Batches accepted by the writer but not yet flushed to the socket, including any batch
+    /// it has taken off the queue and is still writing.
+    pub batches_unwritten: Arc<AtomicUsize>,
 }
 
 pub(super) fn spawn(parts: Spawn) -> std::io::Result<()> {
@@ -113,6 +116,7 @@ fn read_side(parts: Spawn) {
         handshake_timeout,
         admitted,
         results_unwritten,
+        batches_unwritten,
     } = parts;
     let Ok(mut write_half) = stream.try_clone() else {
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -153,7 +157,14 @@ fn read_side(parts: Spawn) {
     let spawned = thread::Builder::new()
         .name(format!("combined-write-{}", conn.0))
         .spawn(move || {
-            write_side(conn, write_half, commands, writer_inbox, &results_unwritten);
+            write_side(
+                conn,
+                write_half,
+                commands,
+                writer_inbox,
+                &results_unwritten,
+                &batches_unwritten,
+            );
         });
     if spawned.is_err() {
         let _ = stream.shutdown(Shutdown::Both);
@@ -205,6 +216,9 @@ fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), Write
                 DaemonMessage::ExecutionManifest(manifest) => {
                     ("the execution manifest".to_string(), Some(manifest.request))
                 }
+                DaemonMessage::EventEmitted(reply) => {
+                    ("the event receipt".to_string(), Some(reply.request))
+                }
                 DaemonMessage::SpacePlugins(plugins) => {
                     ("the plugin list".to_string(), plugins.request)
                 }
@@ -230,6 +244,7 @@ fn write_side(
     mut commands: mpsc::Receiver<WriterCmd>,
     inbox: mpsc::Sender<ConnEvent>,
     results_unwritten: &AtomicUsize,
+    batches_unwritten: &AtomicUsize,
 ) {
     let Ok(socket) = stream.try_clone() else {
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -245,6 +260,7 @@ fn write_side(
                 .map(|()| {
                     // Only now are the batch's result frames on the socket, answered.
                     results_unwritten.fetch_sub(results, Ordering::SeqCst);
+                    batches_unwritten.fetch_sub(1, Ordering::SeqCst);
                 }),
             Some(WriterCmd::Close(message)) => {
                 if let Some(message) = message {
@@ -273,8 +289,9 @@ fn write_side(
 mod tests {
     use super::*;
     use combine_protocol::{
-        read_message, ExecutionManifest, Panel, PanelResult, PanelState, Panels, Renderer,
-        RequestId, ResultDescriptor, ResultJson, SkippedPanel,
+        client_handshake, read_message, EmitEvent, EventCursor, EventEmitted, EventPayload,
+        ExecutionManifest, Panel, PanelResult, PanelState, Panels, Renderer, RequestId,
+        ResultDescriptor, ResultJson, SkippedPanel, MAX_FRAME_LEN,
     };
 
     /// Writes `message`, which is too large for a frame, and reads back what was written.
@@ -295,6 +312,75 @@ mod tests {
             }
             other => panic!("expected an error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn e4_emit_wire_connection_separates_admission_from_malformed_frames() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let timeout = Duration::from_secs(5);
+        client.set_read_timeout(Some(timeout)).unwrap();
+        client.set_write_timeout(Some(timeout)).unwrap();
+        let mut reader = client.try_clone().unwrap();
+        let conn = ConnectionId(1);
+        let (_writer, commands) = mpsc::channel(1);
+        let (inbox, mut events) = mpsc::channel(4);
+        spawn(Spawn {
+            conn,
+            stream,
+            commands,
+            inbox,
+            host_id: HostId("test".into()),
+            handshake_timeout: timeout,
+            admitted: Instant::now(),
+            results_unwritten: Arc::new(AtomicUsize::new(0)),
+            batches_unwritten: Arc::new(AtomicUsize::new(0)),
+        })
+        .unwrap();
+        client_handshake(&mut reader, &mut client).unwrap();
+
+        // A non-object payload is syntactically valid; only admission may judge it.
+        let emit = ClientMessage::EmitEvent(EmitEvent {
+            request: RequestId(19),
+            space: "/work".into(),
+            panel: "issues".into(),
+            result_id: 7,
+            target_generation: None,
+            topic: "plugin/issues/chosen".into(),
+            payload: EventPayload::new("null").unwrap(),
+        });
+        write_message(&mut client, &emit).unwrap();
+        let event = tokio::time::timeout(timeout, events.recv()).await.unwrap();
+        assert!(
+            matches!(event, Some(ConnEvent::Message(id, ref message)) if id == conn && *message == emit),
+            "{event:?}"
+        );
+
+        let malformed = br#"{"type":"emit_event","request":20,"space":"/work","panel":"issues","result_id":7,"target_generation":null,"topic":"plugin/issues/chosen","payload":{}}"#;
+        client
+            .write_all(&(malformed.len() as u32 + 1).to_be_bytes())
+            .unwrap();
+        client.write_all(&[1]).unwrap();
+        client.write_all(malformed).unwrap();
+        let event = tokio::time::timeout(timeout, events.recv()).await.unwrap();
+        assert!(
+            matches!(event, Some(ConnEvent::Malformed(id, _)) if id == conn),
+            "{event:?}"
+        );
+    }
+
+    #[test]
+    fn e4_emit_wire_oversize_receipt_error_keeps_its_request() {
+        let reply = EventEmitted {
+            request: RequestId(54),
+            space: "s".repeat(MAX_FRAME_LEN as usize),
+            cursor: EventCursor { epoch: 2, seq: 3 },
+        };
+        let request = reply.request;
+        expect_internal(
+            written(DaemonMessage::EventEmitted(reply)),
+            "the event receipt",
+            request,
+        );
     }
 
     #[test]

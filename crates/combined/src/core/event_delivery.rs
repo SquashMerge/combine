@@ -7,7 +7,9 @@ use combine_protocol::{SubscriptionDelivery, TermId};
 use serde::Deserialize;
 
 use super::effects::ConnectionId;
-use super::event_bus::{classify_topic, AppendTime, EventBus, CUT_MARK, TOPIC_MAX_BYTES};
+use super::event_bus::{
+    classify_topic, is_plugin_topic, AppendTime, EventBus, CUT_MARK, TOPIC_MAX_BYTES,
+};
 use super::event_topics::{ListenedTopic, Listeners, BUILT_IN_TOPICS};
 use super::panel_store::IdSource;
 use super::terminal_list::TerminalList;
@@ -238,12 +240,11 @@ fn is_prefix_pattern(pattern: &str) -> bool {
     pattern.ends_with(".*") || pattern.ends_with("/*")
 }
 
-/// Whether `pattern` is in the grammar. An exact pattern that an agent may emit as a topic
-/// (`classify_topic`) always is, so every emittable topic, `agent/build.` included, can be named
-/// exactly; prefix patterns follow the grammar alone.
+/// Whether `pattern` is in the grammar. Exact emittable names, including agent and plugin
+/// topics ending in a dot, always pass. A subscription doesn't declare a topic.
 fn pattern_grammar(pattern: &str) -> bool {
     let prefix = is_prefix_pattern(pattern);
-    if !prefix && classify_topic(pattern).is_ok() {
+    if !prefix && (classify_topic(pattern).is_ok() || is_plugin_topic(pattern)) {
         return true;
     }
     let body = if prefix {
@@ -518,6 +519,14 @@ fn source_text(source: &EventSource) -> String {
         ),
         EventSource::Agent { terminal: None } => "agent (no terminal)".to_owned(),
         EventSource::Client { connection } => format!("client {connection}"),
+        EventSource::Panel { panel, connection } => format!(
+            "panel \"{}\" on connection {connection}",
+            escape_text(panel, TERMINAL_SHOWN_MAX_BYTES)
+        ),
+        EventSource::Loader { panel } => format!(
+            "loader \"{}\"",
+            escape_text(panel, TERMINAL_SHOWN_MAX_BYTES)
+        ),
     }
 }
 
@@ -736,11 +745,12 @@ struct TerminalField {
 /// The terminal an event is from: the agent that emitted it, or for a daemon `agent.*` or
 /// `terminal.*` event the terminal its payload names.
 pub fn event_from(event: &BusEvent) -> Option<String> {
-    if let EventSource::Agent {
-        terminal: Some(terminal),
-    } = &event.source
-    {
-        return Some(terminal.0.clone());
+    match &event.source {
+        EventSource::Agent {
+            terminal: Some(terminal),
+        } => return Some(terminal.0.clone()),
+        EventSource::Panel { .. } | EventSource::Loader { .. } => return None,
+        _ => {}
     }
     if event.topic.starts_with("agent.") || event.topic.starts_with("terminal.") {
         return serde_json::from_str::<TerminalField>(&event.payload)
@@ -1427,8 +1437,8 @@ impl EventDelivery {
         self.listened_with(space, &BTreeSet::new())
     }
 
-    /// [`Self::listened`], also looking up the terminals of every valid topic in `extra`, the
-    /// topics other listeners introduce, so a prefix pattern is matched against them too.
+    /// [`Self::listened`], also looking up listeners for `extra`: agent topics other listeners
+    /// introduce and plugin topics already declared in the space. Patterns never add plugin names.
     pub fn listened_with(&self, space: &SpaceId, extra: &BTreeSet<String>) -> Vec<ListenedTopic> {
         let subs: Vec<&Sub> = self
             .subs
@@ -1442,7 +1452,7 @@ impl EventDelivery {
         topics.extend(
             extra
                 .iter()
-                .filter(|topic| classify_topic(topic).is_ok())
+                .filter(|topic| classify_topic(topic).is_ok() || is_plugin_topic(topic))
                 .cloned(),
         );
         for sub in &subs {

@@ -1,8 +1,8 @@
 //! plugin.json: the strict parse and its checks, the file list text and the plugin hash, and the
 //! name, release, reference and path grammars (SPEC.md, Plugins). Pure: no I/O.
 //!
-//! The checks run in four phases and the first failure wins: [`parse_plugin_manifest`] (phase
-//! 1), core's `check_plugin` (phase 2, which needs the record type registry),
+//! The checks run in four phases and the first failure wins: [`parse_plugin_manifest_with_events`]
+//! (phase 1), core's `check_plugin` (phase 2, which needs the record type registry),
 //! [`check_loader_files`] (phase 3) and core's `check_plugin_kinds` (phase 4, which parses the
 //! kind files).
 
@@ -37,6 +37,10 @@ pub const PLUGIN_DEPTH_MAX: usize = 8;
 pub const PANEL_TYPES_MAX: usize = 16;
 /// The most kinds a plugin declares.
 pub const KINDS_MAX: usize = 16;
+const EVENTS_MAX: usize = 16;
+const EVENT_DESCRIPTION_MAX_BYTES: usize = 512;
+const EVENT_NAME_MAX_BYTES: usize = 64;
+const EVENT_TOPIC_MAX_BYTES: usize = 128;
 /// The most kinds a panel type follows with `reads`.
 const READS_MAX: usize = 4;
 /// The most parameters a panel type declares.
@@ -73,6 +77,7 @@ pub enum ManifestErrorKind {
     Schema,
     Plugin,
     Capabilities,
+    Events,
     Kind,
     Panel,
     Params,
@@ -90,6 +95,7 @@ impl ManifestErrorKind {
             ManifestErrorKind::Schema => "schema",
             ManifestErrorKind::Plugin => "plugin",
             ManifestErrorKind::Capabilities => "capabilities",
+            ManifestErrorKind::Events => "events",
             ManifestErrorKind::Kind => "kind",
             ManifestErrorKind::Panel => "panel",
             ManifestErrorKind::Params => "params",
@@ -300,6 +306,41 @@ pub struct PanelType {
     pub reads: Option<Vec<KindRef>>,
 }
 
+/// Who the plugin permits to emit a declared event, in catalogue order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EventEmitter {
+    Loader,
+    View,
+    Agent,
+}
+
+impl EventEmitter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Loader => "loader",
+            Self::View => "view",
+            Self::Agent => "agent",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "loader" => Some(Self::Loader),
+            "view" => Some(Self::View),
+            "agent" => Some(Self::Agent),
+            _ => None,
+        }
+    }
+}
+
+/// A declaration whose schema has been checked, kept as JSON until core needs to compile it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginEvent {
+    pub description: String,
+    pub schema: Value,
+    pub emitters: BTreeSet<EventEmitter>,
+}
+
 /// A parsed plugin.json.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginManifest {
@@ -314,6 +355,8 @@ pub struct PluginManifest {
     pub kinds: Vec<String>,
     pub panels: BTreeMap<String, PanelType>,
     pub detail_panels: BTreeMap<String, Vec<String>>,
+    /// Declarations keyed by full `plugin/<plugin>/<name>` topic.
+    pub events: BTreeMap<String, PluginEvent>,
 }
 
 /// An installed plugin the daemon verified against its plugin hash, and what it keeps in memory:
@@ -446,9 +489,18 @@ fn field<'a>(entries: &'a [(String, StrictValue)], name: &str) -> Option<&'a Str
         .map(|(_, value)| value)
 }
 
-/// Parses plugin.json: phase 1 of the checks. Rows 1 to 8, then rows 9a, 11 and 12 for each panel
-/// type in byte order.
+/// Parses a manifest with no event declarations. Callers that accept events must supply a
+/// schema checker with [`parse_plugin_manifest_with_events`].
 pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestError> {
+    parse_plugin_manifest_with_events(bytes, |_| Err(": no event schema checker".to_owned()))
+}
+
+/// Phase 1: rows 1 to 8, then rows 9a, 11 and 12 for each panel type in byte order, then events
+/// in byte order. The checker reports a schema-relative diagnostic after the other entry checks.
+pub fn parse_plugin_manifest_with_events(
+    bytes: &[u8],
+    check_event_schema: impl Fn(&Value) -> Result<(), String>,
+) -> Result<PluginManifest, ManifestError> {
     if bytes.len() > PLUGIN_MANIFEST_MAX_BYTES {
         return Err(fail(
             ManifestErrorKind::TooLarge,
@@ -483,7 +535,7 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
             format!("plugin.json must be an object whose version is {PLUGIN_MANIFEST_VERSION}"),
         ));
     };
-    const TOP: [&str; 8] = [
+    const TOP: [&str; 9] = [
         "version",
         "name",
         "release",
@@ -492,6 +544,7 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
         "kinds",
         "panels",
         "detail_panels",
+        "events",
     ];
     if top.iter().any(|(key, _)| !TOP.contains(&key.as_str())) {
         return Err(fail(
@@ -607,6 +660,10 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
         );
     }
     let detail_panels = parse_detail_panels(field(top, "detail_panels"), &parsed)?;
+    let events = match field(top, "events") {
+        Some(value) => parse_events(name, value, check_event_schema)?,
+        None => BTreeMap::new(),
+    };
     Ok(PluginManifest {
         name: name.to_owned(),
         release,
@@ -616,6 +673,7 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
         kinds,
         panels: parsed,
         detail_panels,
+        events,
     })
 }
 
@@ -667,6 +725,93 @@ fn parse_detail_panels(
         }
     }
     Ok(details)
+}
+
+fn parse_events(
+    plugin: &str,
+    value: &StrictValue,
+    check_schema: impl Fn(&Value) -> Result<(), String>,
+) -> Result<BTreeMap<String, PluginEvent>, ManifestError> {
+    let bad = |detail| fail(ManifestErrorKind::Events, detail);
+    let entries = value
+        .as_object()
+        .filter(|entries| (1..=EVENTS_MAX).contains(&entries.len()))
+        .ok_or_else(|| {
+            bad(format!(
+                "events must be an object with 1 to {EVENTS_MAX} entries"
+            ))
+        })?;
+    let mut events = BTreeMap::new();
+    for (name, value) in sorted(entries) {
+        if !(1..=EVENT_NAME_MAX_BYTES).contains(&name.len())
+            || !name.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+            })
+        {
+            return Err(bad(format!(
+                "events has a name that isn't 1 to {EVENT_NAME_MAX_BYTES} bytes of a-z, 0-9, _, . and -"
+            )));
+        }
+        let topic = format!("plugin/{plugin}/{name}");
+        if topic.len() > EVENT_TOPIC_MAX_BYTES {
+            return Err(bad(format!(
+                "events.{name} makes a topic longer than {EVENT_TOPIC_MAX_BYTES} bytes"
+            )));
+        }
+        let bad_fields = || {
+            bad(format!(
+                "events.{name} must be an object with exactly description, emitters and schema"
+            ))
+        };
+        let fields = value
+            .as_object()
+            .filter(|fields| {
+                fields.len() == 3
+                    && fields.iter().all(|(key, _)| {
+                        matches!(key.as_str(), "description" | "emitters" | "schema")
+                    })
+            })
+            .ok_or_else(bad_fields)?;
+        let description = field(fields, "description")
+            .and_then(StrictValue::as_str)
+            .filter(|text| (1..=EVENT_DESCRIPTION_MAX_BYTES).contains(&text.len()))
+            .ok_or_else(|| {
+                bad(format!(
+                    "events.{name}.description must be a string of 1 to {EVENT_DESCRIPTION_MAX_BYTES} bytes"
+                ))
+            })?;
+        let bad_emitters = || {
+            bad(format!(
+                "events.{name}.emitters must list 1 to 3 distinct values from loader, view and agent"
+            ))
+        };
+        let listed = field(fields, "emitters")
+            .and_then(StrictValue::as_array)
+            .filter(|listed| (1..=3).contains(&listed.len()))
+            .ok_or_else(bad_emitters)?;
+        let mut emitters = BTreeSet::new();
+        for value in listed {
+            let emitter = value
+                .as_str()
+                .and_then(EventEmitter::parse)
+                .ok_or_else(bad_emitters)?;
+            if !emitters.insert(emitter) {
+                return Err(bad_emitters());
+            }
+        }
+        let schema = field(fields, "schema").ok_or_else(bad_fields)?.to_value();
+        check_schema(&schema)
+            .map_err(|error| bad(format!("events.{name}.schema{}", error.escape_debug())))?;
+        events.insert(
+            topic,
+            PluginEvent {
+                description: description.to_owned(),
+                schema,
+                emitters,
+            },
+        );
+    }
+    Ok(events)
 }
 
 fn parse_kinds(value: &StrictValue) -> Result<Vec<String>, ManifestError> {

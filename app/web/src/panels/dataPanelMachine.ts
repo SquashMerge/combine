@@ -3,6 +3,7 @@ import type {
   PageOutcome,
   PanelContent,
   PanelEntry,
+  PanelKind,
   PanelResultContent,
   PanelSummary,
   PluginPanel,
@@ -85,6 +86,11 @@ interface ResultOffer {
   announcement: ResultAnnouncement;
 }
 
+/** A confirmed re-offer of the same rendered records, used only for new emit intents. */
+export interface ViewEmitReoffer extends ResultOffer {
+  draw: KindDraw;
+}
+
 /** A cached result may be offered again to a different target without changing its result ID. */
 export function matchesResultOffer(offer: ResultOffer, announcement: ResultAnnouncement, session: number): boolean {
   return offer.session === session && offer.resultId === announcement.resultId
@@ -101,11 +107,14 @@ export interface PluginState {
     token: number;
     /** The exact pull awaiting its kind lookup. */
     content?: PanelResultContent;
+    /** An ownership re-offer is not a new publication for V4 selection intake. */
+    forEmit?: true;
   }) | null;
   rendering: { token: number; resultId: DecimalU64; drawn: DrawnResult; preparing?: KindDraw } | null;
   shown: (ResultOffer & { ok: boolean; message: string | null }) | null;
   /** The last successful render actually presented in the panel. */
   drawn: DrawnResult | null;
+  emitReoffer?: ViewEmitReoffer;
   /** The announced result the daemon no longer holds: wait for the next announcement. */
   gone: ResultOffer | null;
   /**
@@ -117,6 +126,43 @@ export interface PluginState {
   appends: BufferedAppend[];
   /** The later pages of a paged View draw; absent until there is one. */
   pages?: LaterPages;
+}
+
+export function isViewEmitKind(kind: PanelKind | null | undefined, draw: KindDraw): kind is PanelKind {
+  return kind?.hash === draw.kind.hash && kind.id.includes('/') && !/^combine[@/]/.test(kind.id);
+}
+
+/** Scan the checked View's triggers, not any literal data inside their actions. */
+function hasAuthoredEmit(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasAuthoredEmit);
+  if (value === null || typeof value !== 'object') return false;
+  const { on, ...children } = value as JsonObject;
+  if (on !== null && typeof on === 'object' && !Array.isArray(on)) {
+    const { click, double_click, context_menu, key } = on as JsonObject;
+    const lists = [click, double_click, context_menu];
+    if (key !== null && typeof key === 'object') lists.push(...Object.values(key));
+    if (lists.some((list) => Array.isArray(list) && list.some((action) => action?.type === 'emit'))) return true;
+  }
+  return Object.values(children).some(hasAuthoredEmit);
+}
+
+function needsEmitReoffer(plugin: PluginState, fill: PluginPanel['kind'], offer: ResultAnnouncement, session: number): boolean {
+  const { drawn, emitReoffer } = plugin;
+  if (drawn?.view == null || !isViewEmitKind(fill, drawn.view)) return false;
+  const view = drawn.view;
+  const committed = emitReoffer?.draw === view ? emitReoffer : drawn;
+  return committed.resultId === offer.resultId && committed.session === session
+    && !matchesResultOffer(committed, offer, session) && hasAuthoredEmit(view.kind.definition.view);
+}
+
+/** A gesture cannot borrow a newer generation or name only a prefix of the offered assembly. */
+export function matchesViewEmitOffer(
+  drawn: ResultOffer, pages: readonly DecimalU64[], offer: Readonly<ResultAnnouncement> | null, session: number,
+): boolean {
+  const offeredPages = offer?.laterPages ?? [];
+  return offer !== null && matchesResultOffer(drawn, offer, session)
+    && offer.recordType === drawn.announcement.recordType
+    && offeredPages.length === pages.length && offeredPages.every((id, index) => id === pages[index]);
 }
 
 export interface DataState {
@@ -295,10 +341,11 @@ function pluginSync(state: DataState, summary: PanelSummary, plugin: PluginPanel
     next = { ...next, failed: null };
   }
   const { shown, fetching, rendering, failed } = next;
+  const forEmit = needsEmitReoffer(next, plugin.kind, announcement, session);
   const covered =
     next.gone !== null ||
     (shown !== null && shown.resultId === resultId && shown.session === session
-      && (shown.ok || matchesResultOffer(shown, announcement, session))) ||
+      && (shown.ok ? !forEmit : matchesResultOffer(shown, announcement, session))) ||
     (fetching !== null && matchesResultOffer(fetching, announcement, session)) ||
     (rendering !== null && matchesResultOffer(rendering.drawn, announcement, session)) ||
     (state.held?.plugin?.resultId === resultId && state.held.plugin.drawn.session === session) ||
@@ -312,7 +359,10 @@ function pluginSync(state: DataState, summary: PanelSummary, plugin: PluginPanel
     state: {
       ...state,
       nextToken: token + 1,
-      plugin: { ...next, rendering: null, appends: [], fetching: { token, resultId, session, announcement } },
+      plugin: {
+        ...next, rendering: null, appends: [],
+        fetching: { token, resultId, session, announcement, ...(forEmit ? { forEmit: true } : {}) },
+      },
     },
     effects,
   };
@@ -347,7 +397,22 @@ function pluginFetched(state: DataState, token: number, content: PanelContent | 
     previous?.view != null && previous.resultId === content.resultId &&
     BigInt(content.appended) <= BigInt(previous.appended)
   ) {
-    return flushAppends({ ...state, plugin: { ...state.plugin, fetching: null } });
+    if (!needsEmitReoffer(state.plugin, state.plugin.listed?.summary.plugin?.kind ?? null, fetching.announcement, fetching.session)) {
+      return flushAppends({ ...state, plugin: { ...state.plugin, fetching: null } });
+    }
+    if (BigInt(content.appended) < BigInt(previous.appended)) {
+      return pluginFetchFailed(state, token, 'The re-offered result is older than the draw.', RESULT_GONE);
+    }
+    if (content.descriptorHash === previous.announcement.descriptorHash
+      && content.descriptor.recordType === previous.announcement.recordType
+      && fetching.announcement.recordType === previous.announcement.recordType) {
+      // The same result ID and append position name the same data. Keep the rendered View and
+      // its V4/V5 context; only future emits can use this newly confirmed offer.
+      const emitReoffer = {
+        draw: previous.view, resultId: fetching.resultId, session: fetching.session, announcement: fetching.announcement,
+      };
+      return flushAppends({ ...state, plugin: { ...state.plugin, fetching: null, emitReoffer } });
+    }
   }
   if (content.kindHash === null) return startDraw(state, fetching, content, null);
   if (previous?.kind?.hash === content.kindHash) return startDraw(state, fetching, content, previous.kind);
@@ -509,7 +574,7 @@ function presentPlugin(state: DataState, drawn: DrawnResult, effect: Effect): De
   const flushed = flushAppends({
     ...state,
     held: null,
-    plugin: { ...state.plugin, rendering: null, drawn, shown: shownResult(drawn) },
+    plugin: { ...state.plugin, rendering: null, drawn, shown: shownResult(drawn), emitReoffer: undefined },
   });
   return { state: flushed.state, effects: [effect, ...flushed.effects] };
 }

@@ -4,6 +4,14 @@ import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import type { CellSize, XtermAdapter, XtermAdapterFactory, XtermCallbacks } from './adapter';
 import type { TerminalLook } from '../../model/look';
+import {
+  DISAMBIGUATE,
+  encodeDisambiguated,
+  applyKitty,
+  C1Detector,
+  KittyFlagStack,
+  PaintStartScanner,
+} from './kittyKeyboard';
 import { isSgrMotionReport, isX10MotionReport } from './mouseReport';
 import { TERMINAL_HISTORY_LINES } from './settings';
 
@@ -81,6 +89,89 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     return false;
   });
 
+  // The kitty keyboard protocol (#393). xterm.js ignores its mode sequences, so the adapter keeps
+  // the flags as Ghostty does: a ring of eight per screen, main and alternate, picked by the
+  // screen active when the sequence is parsed, applied as Ghostty's parser and dispatch would
+  // apply it; where xterm's parameters don't say what Ghostty read, only the flags every reading
+  // leaves are kept (`applyKitty`). herdr-core relays push, pop and set unchanged, and answers
+  // the `CSI ? u` query itself. Each handler returns false, so xterm's own handling of the
+  // sequence (none) is unchanged. Like Ghostty, DECSTR leaves the flags alone and RIS clears both screens'.
+  const kittyMain = new KittyFlagStack();
+  const kittyAlternate = new KittyFlagStack();
+  const kittyStack = (): KittyFlagStack =>
+    terminal.buffer.active.type === 'alternate' ? kittyAlternate : kittyMain;
+  const kittyReset = (): boolean => {
+    kittyMain.reset();
+    kittyAlternate.reset();
+    return false;
+  };
+  terminal.parser.registerCsiHandler({ prefix: '>', final: 'u' }, (params) => {
+    applyKitty(kittyStack(), '>', params);
+    return false;
+  });
+  terminal.parser.registerCsiHandler({ prefix: '<', final: 'u' }, (params) => {
+    applyKitty(kittyStack(), '<', params);
+    return false;
+  });
+  terminal.parser.registerCsiHandler({ prefix: '=', final: 'u' }, (params) => {
+    applyKitty(kittyStack(), '=', params);
+    return false;
+  });
+  terminal.parser.registerEscHandler({ final: 'c' }, kittyReset);
+  // A herdr-core paint (a first attach, a resize repaint, a viewer that fell behind) restores the
+  // flags that aren't 0, and not the stack's depth. On 0.1.23 it begins with CAN and DECSTR, mode
+  // resets including `CSI = 0 ; 1 u`, then `CSI ? 1049 l`, the main screen and its
+  // `CSI = f ; 1 u`; when the program is on the alternate screen, `CSI ? 1049 h`, a second DECSTR,
+  // that screen and its own `CSI = f ; 1 u`. The `= 0` lands on whichever screen this viewer was
+  // showing, so a screen whose flags are 0 in the program could keep stale flags here. So the
+  // paint's start, CAN then DECSTR, clears both screens' flags, once, as it is parsed. It is found
+  // in the bytes themselves, however the core, the daemon or the panel split or joined them
+  // (`PaintStartScanner`): each write is cut just after a paint start, and the cut's callback,
+  // which xterm runs after parsing the bytes before it and before parsing those after,
+  // clears the flags. The later DECSTR, without CAN, changes nothing, so the main screen's
+  // restored flags stay. A program's own CAN and DECSTR clear them too: towards legacy keys.
+  const paintStarts = new PaintStartScanner();
+  // A UTF-8 C1 control (U+0080 to U+009F) in the output suspends the encoding: from that byte,
+  // every key sends its legacy bytes, until a paint lifts it. Ghostty and xterm.js read these
+  // controls differently (`C1Detector`), so after one the flags, or the screen they belong to,
+  // may not match the core's. A paint start alone doesn't lift it: a program can send the same
+  // CAN and DECSTR, which leave both screens where they were. It is lifted at the paint's own
+  // `CSI ? 1049 l` after a paint start, the point where both parsers are on the main screen:
+  // both screens' flags are cleared again there, and the paint then restores them. A fresh
+  // attach always begins with a paint. The flags are still kept meanwhile, and the output
+  // reaches xterm unchanged.
+  const c1Controls = new C1Detector();
+  let suspended = false;
+  let paintPending = false;
+  const paintStart = (): void => {
+    kittyReset();
+    paintPending = true;
+  };
+  const c1Control = (): void => {
+    suspended = true;
+    paintPending = false;
+  };
+  terminal.parser.registerCsiHandler({ prefix: '?', final: 'l' }, (params) => {
+    if (paintPending && params.includes(1049)) {
+      paintPending = false;
+      suspended = false;
+      kittyReset();
+    }
+    return false;
+  });
+  const writeOutput = (bytes: Uint8Array, done?: () => void): void => {
+    const cuts = [
+      ...paintStarts.scan(bytes).map((at) => ({ at, apply: paintStart })),
+      ...c1Controls.scan(bytes).map((at) => ({ at, apply: c1Control })),
+    ].sort((a, b) => a.at - b.at);
+    let from = 0;
+    for (const cut of cuts) {
+      terminal.write(bytes.subarray(from, cut.at), cut.apply);
+      from = cut.at;
+    }
+    terminal.write(cuts.length === 0 ? bytes : bytes.subarray(from), done);
+  };
+
   // Motion reports exist only under button-motion (1002) and any-motion (1003) tracking.
   const motionTracking = (): boolean => {
     const mode = terminal.modes.mouseTrackingMode;
@@ -107,6 +198,15 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   // sends before it, such as a committed composition, even one holding a ^V, stays input. The
   // panel sends the ^V, or pastes an image, once the clipboard check answers.
   let keyControlV: KeyboardEvent | null = null;
+  // While the active screen's flags hold disambiguate, a key `encodeDisambiguated` names is still
+  // xterm's to handle: it commits a pending composition first, scrolls to the bottom, cancels the
+  // keydown and makes its legacy bytes, which `onKey` names. Only those bytes are swapped for the
+  // kitty encoding, as they reach onData, so the key keeps its place after a committed
+  // composition and goes out as typed input under the same rules. With no flags nothing changes.
+  let keyKitty: { legacy: string; data: string } | null = null;
+  // xterm's keypress fallback for a key swapped here: its keydown was cancelled, so a browser
+  // sends no keypress, but one that did would get the legacy byte again from xterm.
+  let swallowKeyPress = false;
   terminal.onKey(({ key, domEvent }) => {
     keyControlV = key === CONTROL_V && isControlV(domEvent) ? domEvent : null;
     const named = keyControlV;
@@ -116,10 +216,29 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
         if (keyControlV === named) keyControlV = null;
       });
     }
+    const kitty =
+      domEvent.type === 'keydown' &&
+      !domEvent.isComposing &&
+      domEvent.keyCode !== 229 &&
+      !domEvent.metaKey &&
+      !suspended &&
+      (kittyStack().current() & DISAMBIGUATE) !== 0
+        ? encodeDisambiguated(domEvent)
+        : null;
+    keyKitty = kitty === null ? null : { legacy: key, data: kitty };
+    const swapped = keyKitty;
+    if (swapped !== null) {
+      swallowKeyPress = true;
+      queueMicrotask(() => {
+        if (keyKitty === swapped) keyKitty = null;
+      });
+    }
   });
   terminal.onData((data) => {
     const named = keyControlV;
     keyControlV = null;
+    const kitty = keyKitty;
+    keyKitty = null;
     const paste = pasted;
     pasted = null;
     if (capturing) {
@@ -129,6 +248,8 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       callbacks.onInput(encoder.encode(data));
     } else if (named !== null && data === CONTROL_V) {
       callbacks.onControlV(named.repeat);
+    } else if (kitty !== null && data === kitty.legacy) {
+      callbacks.onInput(encoder.encode(kitty.data));
     } else if (isFocusReport(data)) {
       if (paintedFocusReports > 0) paintedFocusReports -= 1;
       else callbacks.onFocusReport(encoder.encode(data));
@@ -145,7 +266,14 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     else callbacks.onInput(bytes);
   });
   // Cmd combinations are the app's.
-  terminal.attachCustomKeyEventHandler((event) => !event.metaKey);
+  terminal.attachCustomKeyEventHandler((event) => {
+    if (event.type === 'keypress') {
+      if (swallowKeyPress) return false;
+    } else {
+      swallowKeyPress = false;
+    }
+    return !event.metaKey;
+  });
 
   terminal.open(child);
 
@@ -238,7 +366,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       return webgl ? 'webgl' : 'dom';
     },
     write(bytes, done) {
-      terminal.write(bytes, done);
+      writeOutput(bytes, done);
     },
     resize(next) {
       terminal.resize(next.cols, next.rows);

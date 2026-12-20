@@ -61,8 +61,9 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
   test -s "$file.sha256"
   if command -v sha256sum >/dev/null; then sha256sum -c "$file.sha256"; else shasum -a 256 -c "$file.sha256"; fi
   tar -xzf "$file"
-  mkdir -p ~/.local/bin
+  mkdir -p ~/.local/bin ~/.local/share/doc/combined
   install -m 0755 "combined-$version-$target/combined" "combined-$version-$target/combine" ~/.local/bin/
+  install -m 0644 "combined-$version-$target/LICENSE" "combined-$version-$target/THIRD-PARTY-NOTICES.txt" ~/.local/share/doc/combined/
   ~/.local/bin/combined --version
   ~/.local/bin/combine --version
 )
@@ -72,7 +73,7 @@ Keep the subshell on its own: put it to the left of `&&` or `||`, or in an `if`,
 
 On macOS, a binary downloaded with a browser is quarantined; `curl` doesn't set the flag. If macOS refuses to run one, clear it: `xattr -d com.apple.quarantine ~/.local/bin/combined ~/.local/bin/combine`.
 
-The tarball also holds the service file for the platform: `com.squashmerge.combined.plist` on macOS, `combined.service` on Linux.
+The tarball also holds the service file for the platform (`com.squashmerge.combined.plist` on macOS, `combined.service` on Linux), plus `LICENSE` and `THIRD-PARTY-NOTICES.txt` (Combine's license and the notices for the third-party code built into it), which the steps above keep in `~/.local/share/doc/combined/`.
 
 ## 3. Configure the daemon (optional)
 
@@ -172,6 +173,8 @@ A failed unpack leaves the installed app as it was, with a `.Combine.*` staging 
 
 After that the app opens normally. An update downloaded the same way asks once more. If Open Anyway doesn't appear, clear the flag yourself after checking the zip: `xattr -dr com.apple.quarantine /Applications/Combine.app`.
 
+The app carries `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `Combine.app/Contents/Resources/`.
+
 ### Linux
 
 Pick the AppImage or the Debian package, check it against `SHA256SUMS`, and only then install it:
@@ -200,6 +203,8 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 - **Debian or Ubuntu:** `apt` pulls in WebKitGTK. The app's command is `combine-app`.
 - **AppImage:** run `~/.local/bin/Combine.AppImage`, or just `Combine.AppImage` once `~/.local/bin` is on your `PATH` (Ubuntu's default `~/.profile` adds it when the folder exists at login; otherwise add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile). It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without it, run it with `--appimage-extract-and-run`.
+
+The Debian package and the AppImage carry `LICENSE` and `THIRD-PARTY-NOTICES.txt` in the app's folder under `/usr/lib/`.
 
 ## 6. Add hosts
 
@@ -265,7 +270,7 @@ To let agents build panels, register the MCP shim per project, never user-global
 
 ## Upgrading
 
-Replace `combined` and `combine` with the new release's, then restart the service (above). The app and every daemon it connects to must speak the same protocol version: until Combine promises compatibility, upgrade the app and all daemons together. A mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host.
+Replace `combined` and `combine` with the new release's, then restart the service (above). Replace `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `~/.local/share/doc/combined/` too. The app and every daemon it connects to must speak the same protocol version: until Combine promises compatibility, upgrade the app and all daemons together. A mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host.
 
 ## Building from source
 
@@ -275,3 +280,5 @@ Replace `combined` and `combine` with the new release's, then restart the servic
 sudo apt-get install build-essential file libayatana-appindicator3-dev librsvg2-dev libssl-dev \
   libwebkit2gtk-4.1-dev libxdo-dev pkg-config
 ```
+
+The build checks each tarball, macOS app and Debian package for `LICENSE` and `THIRD-PARTY-NOTICES.txt` as committed, so run it from a git checkout. After a change to the frontend's runtime dependencies, regenerate the notices (`AGENTS.md`, "Third-party notices").

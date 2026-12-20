@@ -288,9 +288,10 @@ it('keeps null, literal empty slots and step 2 errors distinct', () => {
     expectStep2([{ at: 'view', pointer: '/node', message: `names ${node}, which isn't supported yet` }]);
   }
   rerender(show({ node: 'text', value: 'ok', on: { click: [{ type: 'emit' }] } }));
-  expectStep2([{
-    at: 'view', pointer: '/on/click/0/type', message: 'names emit, which is reserved for plugin topics (E4, issue 245)',
-  }]);
+  expectStep2([
+    { at: 'view', pointer: '/on/click/0', message: 'needs payload' },
+    { at: 'view', pointer: '/on/click/0', message: 'needs topic' },
+  ]);
 });
 
 it('does not translate invalid V1 caller inputs into a data error', () => {

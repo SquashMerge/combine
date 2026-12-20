@@ -171,6 +171,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::SelectionCleared(_)
             | DaemonMessage::PageRequested(_)
             | DaemonMessage::PanelRefreshRequested(_)
+            | DaemonMessage::EventEmitted(_)
             | DaemonMessage::SpacePlugins(_)
             | DaemonMessage::PanelClosed(_)
             | DaemonMessage::PanelPinned(_)
@@ -733,6 +734,26 @@ mod tests {
         ] {
             assert_eq!(IpcTerminalEvent::from_message(&decode(&message)), None);
         }
+    }
+
+    #[test]
+    fn e4_emit_wire_receipt_is_not_a_terminal_stream_event() {
+        let receipt = decode(&json!({
+            "type": "event_emitted",
+            "request": 3,
+            "space": "/work",
+            "cursor": {"epoch": 1, "seq": 2}
+        }));
+        let router = Attachments::new(Arc::new(TauriTerminalSink::default()));
+        assert_eq!(
+            router.route(
+                &Outbound::default(),
+                &HostId("test".into()),
+                receipt.clone()
+            ),
+            Some(receipt.clone())
+        );
+        assert!(body(&StreamDelivery::Message(&receipt)).is_none());
     }
 
     #[test]

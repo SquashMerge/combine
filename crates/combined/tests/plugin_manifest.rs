@@ -41,6 +41,19 @@ fn panel(value: &mut Value) -> &mut Value {
     &mut value["panels"]["issue-list"]
 }
 
+#[test]
+fn the_manifest_parser_without_a_schema_checker_cannot_accept_events() {
+    assert!(parse(&base()).unwrap().events.is_empty());
+    let value = with(|plugin| {
+        plugin["events"] = json!({
+            "changed": {"description":"Changed","schema":{"type":"object"},"emitters":["loader"]},
+        });
+    });
+    let (kind, detail) = parse(&value).unwrap_err();
+    assert_eq!(kind, ManifestErrorKind::Events);
+    assert_eq!(detail, "events.changed.schema: no event schema checker");
+}
+
 fn prop<'a>(value: &'a mut Value, name: &str) -> &'a mut Value {
     &mut value["panels"]["issue-list"]["params"]["properties"][name]
 }

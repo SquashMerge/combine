@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, u
 import type { DetailPanelPort, OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import {
-  type DetailSource, type PanelEntry, type PanelRefreshRequest, type PanelResultContent, type ResultAnnouncement, PanelRequestError,
+  type DetailSource, type PanelEntry, type PanelRefreshRequest, type PanelResultContent, type PanelSummary,
+  type ResultAnnouncement, PanelRequestError,
 } from '../model/panels';
 import { LogPause } from '../model/logPause';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
@@ -19,14 +20,18 @@ import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph } from './StateGlyph';
 import {
   type DataState,
+  type DrawnResult,
   type Effect,
   type Input,
   type KindDraw,
   type PreparedView,
+  type ViewEmitReoffer,
   decide,
   initialState,
+  isViewEmitKind,
+  matchesViewEmitOffer,
 } from './dataPanelMachine';
-import { PENDING_COPY, dataView } from './dataPanelView';
+import { PENDING_COPY, dataView, shownError } from './dataPanelView';
 import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
 import { TableStatusHost, type ToolbarStatus } from './tableStatus';
 import { useNow } from './useNow';
@@ -76,7 +81,9 @@ export interface DetailGesture {
   current(): boolean;
 }
 
-type DataPanelPort = DetailPanelPort & Partial<Pick<PanelPort, 'fetchPanel' | 'onPanelsEvent' | 'reportRender'>>;
+/** A private modal View's port has no ordinary panel events, reports or plugin event emits. */
+type DataPanelPort = DetailPanelPort
+  & Partial<Pick<PanelPort, 'fetchPanel' | 'onPanelsEvent' | 'reportRender' | 'emitPanelEvent'>>;
 
 export interface DataPanelProps {
   hostId: HostId;
@@ -86,7 +93,7 @@ export interface DataPanelProps {
   entry: PanelEntry;
   session: number;
   nativeSession?: DecimalU64;
-  /** Owned by the accepted space watch. Its lifetime also fences View refreshes. */
+  /** Owned by the accepted space watch. Its lifetime also fences View requests. */
   pageAttempts?: PageAttempts;
   connected: boolean;
   port: DataPanelPort;
@@ -122,16 +129,22 @@ export interface DataPanelProps {
 
 const NO_RECORDS = "The host sent no records for this panel.";
 
-interface RefreshScope {
+interface DrawScope {
   port: DataPanelPort;
   nativeSession: DecimalU64;
   watch: PageAttempts;
+  summary: PanelSummary | undefined;
 }
 
-interface DrawRefresh {
+interface DrawRequest {
   controller: AbortController;
   isLive(): boolean;
-  automatic: boolean;
+  automatic?: boolean;
+}
+
+interface EmitProblem {
+  message: string;
+  isLive(): boolean;
 }
 
 /**
@@ -222,13 +235,15 @@ function DataPanelInstance({
   const nowMs = useNow(now);
   const sessionProps = useRef({ session, connected, viewSelection, onViewStateChange });
   const viewState = useRef(new Map<string, string>());
-  const refreshPull = useRef<{ token: number; scope: RefreshScope } | null>(null);
-  const refreshScopes = useRef(new WeakMap<KindDraw, RefreshScope>());
-  const refreshes = useRef(new Set<DrawRefresh>());
-  const retireRefreshes = useCallback(() => {
-    for (const request of refreshes.current) {
+  const scopedPull = useRef<{ token: number; scope: DrawScope } | null>(null);
+  const drawScopes = useRef(new WeakMap<KindDraw, DrawScope>());
+  const reofferScopes = useRef(new WeakMap<ViewEmitReoffer, DrawScope>());
+  const drawRequests = useRef(new Set<DrawRequest>());
+  const [emitProblem, setEmitProblem] = useState<EmitProblem | null>(null);
+  const retireDrawRequests = useCallback(() => {
+    for (const request of drawRequests.current) {
       if (request.isLive()) continue;
-      refreshes.current.delete(request);
+      drawRequests.current.delete(request);
       request.controller.abort();
     }
   }, []);
@@ -245,15 +260,20 @@ function DataPanelInstance({
     const decision = decide(before, input);
     if (decision.state === before && decision.effects.length === 0) return;
     const candidate = decision.state.plugin.rendering?.preparing;
-    const pull = refreshPull.current;
-    if (candidate !== undefined && candidate !== before.plugin.rendering?.preparing
-      && pull !== null && before.plugin.fetching?.token === pull.token) {
+    const reoffer = decision.state.plugin.emitReoffer;
+    const pull = scopedPull.current;
+    if (pull !== null && before.plugin.fetching?.token === pull.token) {
       // Carry the scope of the pull through preparation, rather than tagging an old result
       // with the registration or watch that happens to be live when it finishes drawing.
-      refreshScopes.current.set(candidate, pull.scope);
+      if (candidate !== undefined && candidate !== before.plugin.rendering?.preparing) {
+        drawScopes.current.set(candidate, pull.scope);
+      }
+      if (reoffer !== undefined && reoffer !== before.plugin.emitReoffer) {
+        reofferScopes.current.set(reoffer, pull.scope);
+      }
     }
     current.current = decision.state;
-    retireRefreshes();
+    retireDrawRequests();
     for (const [token, resolve] of coherentKinds.current) {
       const fetching = decision.state.plugin.fetching;
       const rendering = decision.state.plugin.rendering;
@@ -319,8 +339,11 @@ function DataPanelInstance({
         case 'fetchResult': {
           const registration = nativeRef.current;
           const watch = pageAttemptsRef.current;
-          refreshPull.current = registration !== undefined && watch?.isLive() === true
-            ? { token: effect.token, scope: { port, nativeSession: registration, watch } } : null;
+          scopedPull.current = registration !== undefined && watch?.isLive() === true
+            ? { token: effect.token, scope: {
+                port, nativeSession: registration, watch, summary: decision.state.plugin.listed?.summary,
+              } }
+            : null;
           port.fetchResult(hostId, space, panelId, effect.resultId, effect.urgent, ...signal).then(
             (fetched) => {
               if (nativeRef.current !== registration) return;
@@ -330,7 +353,8 @@ function DataPanelInstance({
                 const fetching = current.current.plugin.fetching;
                 const latest = entryRef.current;
                 const offered = latest.kind === 'listed' ? latest.summary.plugin?.announcement : null;
-                if (fetching?.token === effect.token && offered?.freshPublication === true && offered.mark === 'current'
+                if (fetching?.token === effect.token && !fetching.forEmit
+                    && offered?.freshPublication === true && offered.mark === 'current'
                     && fetching.announcement.freshPublication === true && fetching.announcement.mark === 'current'
                     && offered.generation === fetching.announcement.generation
                     && offered.targetGeneration === fetching.announcement.targetGeneration
@@ -492,7 +516,7 @@ function DataPanelInstance({
         }
       }
     }
-  }, [retireRefreshes]);
+  }, [retireDrawRequests]);
 
   const loadMore = useCallback(() => dispatch({ kind: 'loadMore' }), [dispatch]);
 
@@ -542,7 +566,10 @@ function DataPanelInstance({
     }
     dispatch({ kind: 'sync', entry, session, connected, focused });
   }, [dispatch, entry, session, connected, focused, privateView]);
-  useLayoutEffect(retireRefreshes, [retireRefreshes, port, nativeSession, pageAttempts]);
+  useLayoutEffect(retireDrawRequests, [retireDrawRequests, port, nativeSession, pageAttempts]);
+  useLayoutEffect(() => {
+    if (emitProblem !== null && !emitProblem.isLive()) setEmitProblem(null);
+  }, [emitProblem, state, port, nativeSession, pageAttempts]);
 
   useEffect(() => {
     if (storedTable !== undefined) tables.current?.seed(storedTable);
@@ -645,7 +672,7 @@ function DataPanelInstance({
     };
     const matchesScope = (selection: DataPanelProps['viewSelection']) => selection !== undefined
       && selection.scope.hostId === hostId && selection.scope.space === space && selection.scope.session === drawn.session;
-    const scope = refreshScopes.current.get(shown);
+    const scope = drawScopes.current.get(shown);
     function refresh(trigger: ViewTrigger): Promise<void> | undefined {
       if (scope === undefined || drawn === null) return;
       const base = drawn;
@@ -667,32 +694,81 @@ function DataPanelInstance({
         if (automatic && latest.targetGeneration !== committed.targetGeneration) return null;
         return latest;
       };
-      retireRefreshes();
+      retireDrawRequests();
       const allowed = offer();
       if (allowed === null) return;
       const acceptedGeneration = allowed.targetGeneration;
       const targetGeneration = acceptedGeneration ?? base.announcement.targetGeneration;
-      if (automatic && [...refreshes.current].some((request) => request.automatic)) return;
+      if (automatic && [...drawRequests.current].some((request) => request.automatic)) return;
 
       const request: PanelRefreshRequest = {
         hostId, nativeSession, space, panel: panelId, resultId: base.resultId, provenance,
         ...(targetGeneration === undefined ? {} : { targetGeneration }),
       };
       const controller = new AbortController();
-      const pending: DrawRefresh = {
+      const pending: DrawRequest = {
         controller, automatic,
         isLive() {
           const currentOffer = offer();
           return currentOffer !== null && currentOffer.targetGeneration === acceptedGeneration;
         },
       };
-      refreshes.current.add(pending);
+      drawRequests.current.add(pending);
       return port.requestPanelRefresh(request, controller.signal, () => {
         if (pending.isLive()) return true;
         controller.abort();
         return false;
       })
-        .finally(() => { refreshes.current.delete(pending); }).then(() => undefined);
+        .finally(() => { drawRequests.current.delete(pending); }).then(() => undefined);
+    }
+    const reoffer = state.plugin.emitReoffer?.draw === shown ? state.plugin.emitReoffer : undefined;
+    const emitScope = reoffer === undefined ? scope : reofferScopes.current.get(reoffer);
+    const fill = emitScope?.summary?.plugin?.kind;
+    // A private modal View has no emit route: its port leaves `emitPanelEvent` out.
+    const pluginEmit = !privateView && emitScope !== undefined && isViewEmitKind(fill, shown) && !pages?.missing
+      && !pages?.waiting ? emitForDraw(reoffer ?? drawn, emitScope) : undefined;
+
+    function emitForDraw(base: DrawnResult | ViewEmitReoffer, scope: DrawScope) {
+      const { nativeSession, watch, port, summary } = scope;
+      if (port.emitPanelEvent === undefined) return undefined;
+      const emitPanelEvent = port.emitPanelEvent.bind(port);
+      const resultId = pages?.tail ?? base.resultId;
+      const offeredPages = pages === null ? [] : statePages?.announced ?? [];
+      const heldPages = pages === null ? [] : statePages?.held ?? [];
+      const targetGeneration = base.announcement.targetGeneration;
+      const isLive = () => {
+        if (!sessionIsLive() || nativeRef.current !== nativeSession || live.current.port !== port
+          || pageAttemptsRef.current?.currentFirstPage !== watch.currentFirstPage) return false;
+        const entry = entryRef.current;
+        if (entry.kind !== 'listed' || entry.summary.revision !== summary?.revision
+          || entry.summary.state === 'untrusted' || entry.summary.state === 'removed'
+          || entry.summary.plugin?.kind?.id !== fill?.id || entry.summary.plugin?.kind?.hash !== fill?.hash) return false;
+        const machine = current.current;
+        if (machine.plugin.emitReoffer !== reoffer) return false;
+        const held = machine.plugin.pages?.held;
+        return heldPages.every((page) => held?.includes(page) === true)
+          && matchesViewEmitOffer(base, offeredPages, watch.currentFirstPage(), machine.session);
+      };
+      return async (topic: string, payloadJson: string): Promise<void> => {
+        retireDrawRequests();
+        if (!isLive()) return;
+        setEmitProblem(null);
+        const controller = new AbortController();
+        const pending: DrawRequest = { controller, isLive };
+        drawRequests.current.add(pending);
+        try {
+          await emitPanelEvent({
+            hostId, nativeSession, space, panel: panelId, resultId, topic, payloadJson,
+            ...(targetGeneration === undefined ? {} : { targetGeneration }),
+          }, controller.signal, isLive);
+        } catch (cause) {
+          if (controller.signal.aborted || !isLive()) return;
+          const message = shownError(cause instanceof Error ? cause.message : String(cause));
+          setEmitProblem({ message: message || 'The host did not provide a reason.', isLive });
+        } finally {
+          drawRequests.current.delete(pending);
+        }
+      };
     }
     const readSession: KindViewActions['readSession'] = () => {
       if (!sessionIsLive()) return null;
@@ -742,6 +818,7 @@ function DataPanelInstance({
           return props.onViewStateChange?.({ key, value, trigger });
         },
         refresh,
+        pluginEmit,
       };
     };
     viewActions = {
@@ -775,6 +852,8 @@ function DataPanelInstance({
   for (const hash of viewTables.current.keys()) {
     if (!views.some((draw) => draw.kind.hash === hash)) viewTables.current.delete(hash);
   }
+  const lines = view.content && emitProblem?.isLive() === true
+    ? [...view.lines, { text: `Couldn't emit the event: ${emitProblem.message}`, alert: true }] : view.lines;
   return (
     <section className="data-panel" data-panel-id={panelId} data-view-state={view.state} tabIndex={privateView ? undefined : -1}>
       {view.word !== null && !onTable && (
@@ -812,7 +891,7 @@ function DataPanelInstance({
           )}
         </p>
       )}
-      {view.lines.map((line, index) => (
+      {lines.map((line, index) => (
         <p
           key={index}
           className={line.alert ? 'data-panel-error' : 'data-panel-status'}

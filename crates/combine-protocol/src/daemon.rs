@@ -829,6 +829,56 @@ impl PanelRefreshRequested {
     }
 }
 
+/// A position in the space event ring, not in a terminal attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EventCursor {
+    pub epoch: u64,
+    pub seq: u64,
+}
+
+/// The correlated receipt for an appended space event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventEmitted {
+    pub request: RequestId,
+    pub space: String,
+    pub cursor: EventCursor,
+}
+
+impl EventEmitted {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame<'a> {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            request: RequestId,
+            space: String,
+            #[serde(borrow)]
+            cursor: &'a RawValue,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct CursorFields {
+            epoch: u64,
+            seq: u64,
+        }
+
+        let frame: Frame<'_> = parse(text)?;
+        let cursor = frame.cursor.get();
+        // Serde's derived struct decoder also accepts positional arrays.
+        if !cursor.starts_with('{') {
+            return Err(bad_json(&"event cursor is not a JSON object"));
+        }
+        let CursorFields { epoch, seq } = parse(cursor)?;
+        Ok(Self {
+            request: frame.request,
+            space: frame.space,
+            cursor: EventCursor { epoch, seq },
+        })
+    }
+}
+
 /// The binding change that cleared a previously held value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1086,6 +1136,7 @@ pub enum DaemonMessage {
     SelectionCleared(SelectionCleared),
     PageRequested(PageRequested),
     PanelRefreshRequested(PanelRefreshRequested),
+    EventEmitted(EventEmitted),
     SpacePlugins(SpacePlugins),
     PanelClosed(PanelClosed),
     PanelPinned(PanelPinned),
@@ -1137,6 +1188,7 @@ impl DaemonMessage {
             Self::SelectionCleared(_) => "selection_cleared",
             Self::PageRequested(_) => "page_requested",
             Self::PanelRefreshRequested(_) => "panel_refresh_requested",
+            Self::EventEmitted(_) => "event_emitted",
             Self::SpacePlugins(_) => "space_plugins",
             Self::PanelClosed(_) => "panel_closed",
             Self::PanelPinned(_) => "panel_pinned",
@@ -1186,7 +1238,7 @@ impl DaemonMessage {
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
     /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
-    /// `panel_created`, `setting_saved`, `selection_set`, `selection_cleared`, `space_plugins`,
+    /// `panel_created`, `setting_saved`, `selection_set`, `selection_cleared`, `event_emitted`, `space_plugins`,
     /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
     /// `prompt_sent`, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead
     /// of output.

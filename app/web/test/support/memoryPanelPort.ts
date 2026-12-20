@@ -11,6 +11,8 @@ import {
   type ExecutionManifest,
   type PageOutcome,
   type PanelContent,
+  type PanelEmitOutcome,
+  type PanelEmitRequest,
   type PanelRefreshOutcome,
   type PanelRefreshRequest,
   PanelRequestError,
@@ -58,6 +60,13 @@ export interface PageRequestSend {
 export interface PanelRefreshSend extends PanelRefreshRequest {
   signal: AbortSignal;
   resolve: (outcome: PanelRefreshOutcome) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
+export interface PanelEmitSend extends PanelEmitRequest {
+  signal: AbortSignal;
+  isLive(): boolean;
+  resolve: (outcome: PanelEmitOutcome) => void;
   reject: (error: PanelRequestError) => void;
 }
 
@@ -139,6 +148,7 @@ export class MemoryPanelPort implements PanelPort {
   readonly kindSends: KindSend[] = [];
   readonly pageRequests: PageRequestSend[] = [];
   readonly refreshRequests: PanelRefreshSend[] = [];
+  readonly emitRequests: PanelEmitSend[] = [];
   readonly manifestSends: ManifestSend[] = [];
   readonly actions: PanelAction[] = [];
   readonly creates: CreateSend[] = [];
@@ -218,6 +228,25 @@ export class MemoryPanelPort implements PanelPort {
       this.refreshRequests.push({
         ...request,
         signal,
+        resolve(outcome) {
+          signal.removeEventListener('abort', abort);
+          resolve(outcome);
+        },
+        reject(error) {
+          signal.removeEventListener('abort', abort);
+          reject(error);
+        },
+      });
+    });
+  }
+
+  emitPanelEvent(request: PanelEmitRequest, signal: AbortSignal, isLive: () => boolean): Promise<PanelEmitOutcome> {
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(new PanelRequestError(null, 'The panel event emit was cancelled.'));
+      if (signal.aborted || !isLive()) return abort();
+      signal.addEventListener('abort', abort, { once: true });
+      this.emitRequests.push({
+        ...request, signal, isLive,
         resolve(outcome) {
           signal.removeEventListener('abort', abort);
           resolve(outcome);

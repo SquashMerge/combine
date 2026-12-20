@@ -3,6 +3,8 @@
 use combine_protocol::TermId;
 use serde::Serialize;
 
+use super::ContentHash;
+
 /// A point in a space's event stream: the bus's epoch and an event's `seq` in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventCursor {
@@ -19,6 +21,10 @@ pub enum EventSource {
     Agent { terminal: Option<TermId> },
     /// A client connection's report.
     Client { connection: u64 },
+    /// A connection's offered plugin View.
+    Panel { panel: String, connection: u64 },
+    /// A shared loader run of this panel.
+    Loader { panel: String },
 }
 
 /// How an event came about.
@@ -140,6 +146,8 @@ pub struct BusEvent {
     pub provenance: Provenance,
     pub cause: Option<EventCause>,
     pub payload: String,
+    /// Internal compatibility stamp for typed plugin events, never part of the envelope.
+    pub schema_digest: Option<ContentHash>,
 }
 
 fn quoted(text: &str) -> String {
@@ -147,8 +155,7 @@ fn quoted(text: &str) -> String {
 }
 
 impl BusEvent {
-    /// The event's source as a JSON object: `{"type":"daemon"}`, `{"type":"agent","terminal":…}`
-    /// or `{"type":"client","connection":…}`.
+    /// The daemon-stamped source as a JSON object.
     pub fn source_json(&self) -> String {
         match &self.source {
             EventSource::Daemon => "{\"type\":\"daemon\"}".to_owned(),
@@ -160,6 +167,13 @@ impl BusEvent {
             }
             EventSource::Client { connection } => {
                 format!("{{\"type\":\"client\",\"connection\":{connection}}}")
+            }
+            EventSource::Panel { panel, connection } => format!(
+                "{{\"type\":\"panel\",\"panel\":{},\"connection\":{connection}}}",
+                quoted(panel)
+            ),
+            EventSource::Loader { panel } => {
+                format!("{{\"type\":\"loader\",\"panel\":{}}}", quoted(panel))
             }
         }
     }

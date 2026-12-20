@@ -7,10 +7,10 @@ use combine_protocol::{DroppedNotice, TermId};
 use super::CancelKey;
 use crate::core::{
     ClientRender, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
-    Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus, SelectedStatusRefusal,
-    SelectionContext, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed,
-    TopicList,
+    EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus,
+    SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal, StatusSelector,
+    SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::model::{EventCursor, KindRef};
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
@@ -77,9 +77,26 @@ pub trait PanelApi {
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
+    /// Enrolls the live channel, not the request's pinned space, before its first modern call.
+    fn enroll_events(&self) -> Result<(), PanelApiError> {
+        Ok(())
+    }
+    /// The accepted plugin declarations in the request's pinned space.
+    fn event_catalogue(&self) -> Result<PluginEventTopics, PanelApiError> {
+        Ok(PluginEventTopics::default())
+    }
+    /// Checks a plugin name when invalid params preclude a read or an open.
+    fn plugin_event_known(&self, _name: &str) -> Result<bool, PanelApiError> {
+        Ok(false)
+    }
     /// Reads the space's bus for an `events/poll`: its head, creating the bus when it has none,
     /// and the events after `after`.
-    fn poll_events(&self, _after: Option<EventCursor>) -> Result<EventPoll, PanelApiError> {
+    /// `None` means the plugin topic is absent. The schema and read are from the same turn.
+    fn poll_events(
+        &self,
+        _event_type: &EventType,
+        _after: Option<EventCursor>,
+    ) -> Result<Option<EventPoll>, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
     /// Hands the server loop an `events/stream` to open on the space, keyed by its request id.

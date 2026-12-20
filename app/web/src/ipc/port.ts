@@ -10,6 +10,8 @@ import type {
   DetailView,
   ExecutionManifest,
   PageOutcome,
+  PanelEmitOutcome,
+  PanelEmitRequest,
   PanelContent,
   PanelRefreshOutcome,
   PanelRefreshRequest,
@@ -160,6 +162,8 @@ export interface PanelPort {
     /** The watch slot can retire before React commits the change and aborts the draw's wait. */
     isLive?: () => boolean,
   ): Promise<PanelRefreshOutcome>;
+  /** Waits for an append receipt. Abort stops waiting, not an append already enqueued. */
+  emitPanelEvent(request: PanelEmitRequest, signal: AbortSignal, isLive: () => boolean): Promise<PanelEmitOutcome>;
   /** The host's exact kind definition for `hash`; rejects with PanelRequestError. */
   fetchKind(hostId: HostId, hash: string): Promise<JsonObject>;
   /** What approving a plugin panel would approve; rejects with PanelRequestError. */

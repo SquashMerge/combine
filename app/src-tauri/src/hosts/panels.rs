@@ -1,8 +1,8 @@
 //! Where a host's panel replies go, including refusals and the end of a session.
 
-use super::outbound::{DetailDelivery, PendingRefresh, PendingSelection};
+use super::outbound::{DetailDelivery, PendingDraw, PendingSelection};
 use combine_protocol::{
-    DaemonMessage, DetailModalView, DetailOutcome, ErrorCode, ExecutionManifest, Kind,
+    DaemonMessage, DetailModalView, DetailOutcome, ErrorCode, EventCursor, ExecutionManifest, Kind,
     PageRequested, Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
     PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult, RequestId,
     SelectionCleared, SelectionSetOutcome, SettingSaved,
@@ -122,6 +122,12 @@ pub enum RefreshOutcome {
     Error { code: ErrorCode, message: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmitOutcome {
+    Appended(EventCursor),
+    Error { code: ErrorCode, message: String },
+}
+
 #[derive(Debug, Clone)]
 pub enum SelectionOutcome {
     Semantic(SelectionSetOutcome),
@@ -155,8 +161,12 @@ pub enum PanelReply {
     PageRequested(PageRequested),
     /// A View refresh's semantic reply or operational error, checked against its owner.
     Refresh {
-        pending: PendingRefresh,
+        pending: PendingDraw,
         outcome: RefreshOutcome,
+    },
+    Emit {
+        pending: PendingDraw,
+        outcome: EmitOutcome,
     },
     /// The daemon refused a panel request. `message` is trimmed external text.
     Error {

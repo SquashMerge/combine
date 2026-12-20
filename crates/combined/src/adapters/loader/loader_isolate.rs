@@ -2,13 +2,13 @@
 //! that serves the runs the engine hands it in order. With engine.rs, one of the two files that
 //! name the JS engine.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::convert::Coerced;
@@ -25,15 +25,19 @@ use super::loader_engine::{
     classify, failed, memory_limit_summary, time_limit_summary, Caught, Ending, LoaderLimits, Raw,
     Settled, Stage,
 };
-use crate::core::{on_answer, select_recent, OnAnswer, PANEL_ERROR_TEXT_MAX, POINTER_MAX_BYTES};
-use crate::model::{cut_json, json_len, SpaceId};
+use crate::core::{
+    classify_trigger_topic, on_answer, select_recent, OnAnswer, TriggerClass, PANEL_ERROR_TEXT_MAX,
+    POINTER_MAX_BYTES, TOPIC_MAX_BYTES,
+};
+use crate::model::{cut_json, json_len, EventCursor, SpaceId};
 use crate::ports::{
-    CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError,
-    LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
-    LoaderViewReceipt, LoaderViewVerdict, McpAccess, McpArguments, McpCall, McpFailure, McpSources,
-    McpTool, RunErrorCode, RunFence, ScheduledViewOutcome, StreamRefusal, StreamRequest,
-    StreamSpec, Trace, TraceEntry, TraceKind, TraceOutcome, ViewCheck, ViewCheckError,
-    ViewDiagnostic, WallClock, MCP_VALUE_MAX_BYTES, MCP_VALUE_MAX_DEPTH, RUN_MARGIN_MS,
+    CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEmission,
+    LoaderEmitError, LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest,
+    LoaderRun, LoaderView, LoaderViewReceipt, LoaderViewVerdict, McpAccess, McpArguments, McpCall,
+    McpFailure, McpSources, McpTool, RunErrorCode, RunFence, ScheduledLoaderRequest,
+    ScheduledViewOutcome, StreamRefusal, StreamRequest, StreamSpec, Trace, TraceEntry, TraceKind,
+    TraceOutcome, ViewCheck, ViewCheckError, ViewDiagnostic, WallClock, MCP_VALUE_MAX_BYTES,
+    MCP_VALUE_MAX_DEPTH, RUN_MARGIN_MS,
 };
 
 const BINDER_SOURCE: &str = include_str!("vendor/binder.js");
@@ -302,7 +306,7 @@ fn view_summary(prefix: &str, separator: &str, error: &Object<'_>) -> rquickjs::
 const RUNNER_SOURCE: &str = r#"(function () {
   "use strict";
   const { parse, stringify } = JSON;
-  const { freeze, keys, defineProperty, create, getPrototypeOf, setPrototypeOf,
+  const { freeze, keys, defineProperty, create, getPrototypeOf, setPrototypeOf, is,
           getOwnPropertyDescriptor } = Object;
   const { apply, get, ownKeys } = Reflect;
   const then = Promise.prototype.then;
@@ -406,43 +410,73 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
-  // Copy only JSON data, without calling getters or letting toJSON, sparse arrays, coercion
-  // or prototype changes silently replace values. The depth cap also excludes cycles.
-  function mcpArgs(args, maxBytes, maxDepth) {
+  // MCP and emit share the same descriptor walk. The reported prototype gates the shape,
+  // not the object brand, and Proxy reflection runs under the loader's own limits.
+  // Only the detached copy is stringified. Event mode distinguishes budget refusal (null)
+  // from invalid data (undefined); MCP keeps its existing single refusal.
+  function copyJsonArgs(args, maxBytes, maxDepth, event) {
     const invalid = {};
+    const tooLarge = {};
     let remaining = maxBytes;
     function charge(count) {
       remaining -= count;
-      if (remaining < 0) throw invalid;
+      if (remaining < 0) throw tooLarge;
     }
-    function copy(value, depth) {
+    function string(value) {
+      charge(value.length);
+      if (event) {
+        for (let i = 0; i < value.length; i += 1) {
+          const cp = apply(codePointAt, value, [i]);
+          if (cp > 0xffff) i += 1;
+          else if (cp >= 0xd800 && cp <= 0xdfff) throw invalid;
+        }
+      }
+      return value;
+    }
+    function copy(value, depth, parent) {
       charge(1);
       if (value === null || typeof value === "boolean") return value;
-      if (typeof value === "string") {
-        charge(value.length);
-        return value;
-      }
-      if (typeof value === "number" && isFinite(value)) return value;
+      if (typeof value === "string") return string(value);
+      if (typeof value === "number" && isFinite(value) && !(event && is(value, -0))) return value;
       if (typeof value !== "object" || depth > maxDepth) throw invalid;
+      let ancestors;
+      if (event) {
+        for (let node = parent; node; node = node.parent) {
+          if (node.value === value) throw invalid;
+        }
+        ancestors = { value, parent };
+      }
       const array = isArray(value);
       const proto = getPrototypeOf(value);
       if (proto !== null && proto !== (array ? arrayProto : objectProto)) throw invalid;
       const names = ownKeys(value);
+      if (event && names.length > remaining + (array ? 1 : 0)) throw tooLarge;
       const result = array ? setPrototypeOf([], null) : create(null);
       function field(name) {
         const entry = getOwnPropertyDescriptor(value, name);
         if (!entry || !entry.enumerable || !apply(hasOwn, entry, ["value"])) throw invalid;
-        return copy(entry.value, depth + 1);
+        return copy(entry.value, depth + 1, ancestors);
       }
       if (array) {
-        const length = getOwnPropertyDescriptor(value, "length").value;
+        const size = getOwnPropertyDescriptor(value, "length");
+        if (event && (!size || !apply(hasOwn, size, ["value"]))) throw invalid;
+        const length = size.value;
         if (!isInteger(length) || length < 0 || names.length !== length + 1) throw invalid;
+        if (event) {
+          for (let i = 0; i < names.length; i += 1) {
+            const name = names[i];
+            if (name === "length") continue;
+            if (typeof name !== "string") throw invalid;
+            const index = +name;
+            if (!isInteger(index) || index < 0 || index >= length || Text(index) !== name) throw invalid;
+          }
+        }
         for (let i = 0; i < length; i += 1) result[i] = field(i);
       } else {
         for (let i = 0; i < names.length; i += 1) {
           const name = names[i];
           if (typeof name !== "string") throw invalid;
-          charge(name.length);
+          string(name);
           result[name] = field(name);
         }
       }
@@ -451,13 +485,17 @@ const RUNNER_SOURCE: &str = r#"(function () {
     try {
       if (args === null || typeof args !== "object" || isArray(args)) return undefined;
       const text = stringify(copy(args, 1));
-      return text.length <= maxBytes ? text : undefined;
+      return text.length <= maxBytes ? text : (event ? null : undefined);
     } catch (error) {
+      if (event) return error === tooLarge ? null : undefined;
       let oom = false;
       try { oom = error instanceof Internal && error.message === "out of memory"; } catch {}
       if (oom) throw error;
       return undefined;
     }
+  }
+  function mcpArgs(args, maxBytes, maxDepth) {
+    return copyJsonArgs(args, maxBytes, maxDepth, false);
   }
   function mcpOf(mcpHost) {
     return freeze({
@@ -473,14 +511,39 @@ const RUNNER_SOURCE: &str = r#"(function () {
   const BAD_ON = "ctx.events.on takes a declared topic and a handler function";
   const BAD_RECENT = "ctx.events.recent takes a list of 1 to 16 declared topics and an optional limit from 1 to 200";
   const UNDECLARED = "ctx.events takes only topics this panel's on_event declares, or ones they cover";
-  function eventsError() {
-    const error = new ErrorOf(UNDECLARED);
+  function eventsError(code = "undeclared_topic", message = UNDECLARED) {
+    const error = new ErrorOf(message);
     defineProperty(error, "name", { value: "EventsError", writable: true, enumerable: false, configurable: true });
-    defineProperty(error, "code", { value: "undeclared_topic", writable: true, enumerable: false, configurable: true });
+    defineProperty(error, "code", { value: code, writable: true, enumerable: false, configurable: true });
     return error;
   }
-  function eventsOf(event, eventsOn, eventsRecent) {
+  function eventsOf(event, eventsOn, eventsRecent, eventsEmit, emitDenial) {
+    let copying = false;
+    let reentered = false;
+    function eventArgs(payload, maxBytes, maxDepth) {
+      copying = true;
+      reentered = false;
+      try {
+        const text = copyJsonArgs(payload, maxBytes, maxDepth, true);
+        return reentered ? undefined : text;
+      } finally {
+        copying = false;
+      }
+    }
     return freeze({
+      emit: async function emit(topic, payload) {
+        if (emitDenial != null) throw eventsError(emitDenial, "ctx.events.emit: " + emitDenial);
+        if (copying) {
+          reentered = true;
+          throw eventsError("invalid_payload", "ctx.events.emit cannot re-enter payload extraction");
+        }
+        if (typeof topic !== "string" || topic.length > 128) {
+          throw eventsError("invalid_arguments", "ctx.events.emit takes a plugin topic string");
+        }
+        const answer = parse(eventsEmit(topic, payload, eventArgs));
+        if (typeof answer === "string") throw eventsError(answer, "ctx.events.emit: " + answer);
+        return answer;
+      },
       on: function on(topic, handler) {
         if (typeof topic !== "string" || typeof handler !== "function") throw new Type(BAD_ON);
         const answer = eventsOn(topic);
@@ -502,7 +565,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
-  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck, selectionText, pageText, mcpHost) {
+  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck, selectionText, pageText, mcpHost, eventsEmit, emitDenial) {
     const triggered = parse(eventText);
     let event = null;
     if (triggered !== null) {
@@ -510,7 +573,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       event.coalesced = triggered.coalesced;
       deepFreeze(event);
     }
-    const members = { params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost, streamHost), mcp: mcpOf(mcpHost), event, events: eventsOf(event, eventsOn, eventsRecent) };
+    const members = { params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost, streamHost), mcp: mcpOf(mcpHost), event, events: eventsOf(event, eventsOn, eventsRecent, eventsEmit, emitDenial) };
     if (selectionText != null) {
       const selection = deepFreeze(parse(selectionText));
       members.state = selection.state;
@@ -571,13 +634,12 @@ pub(super) struct McpHostSources {
 
 /// One run as the worker receives it: the loader and the space its CLI sources run in.
 pub(super) struct WorkerRequest {
-    pub(super) request: LoaderRequest,
+    pub(super) request: ScheduledLoaderRequest,
     pub(super) space: Option<SpaceId>,
     /// A scheduled run's fence, claimed as the worker starts the run.
     pub(super) fence: Option<RunFence>,
     /// The JSON text of the lines an `onLines` run maps; `None` for a `load` run.
     pub(super) lines: Option<String>,
-    pub(super) view: Option<LoaderView>,
 }
 
 /// Called on a worker between receiving a run and deciding to start it; tests pause there.
@@ -616,7 +678,6 @@ pub(super) fn work(
         space,
         fence,
         lines,
-        view,
     }) = requests.recv()
     {
         if let Some(hook) = hook {
@@ -628,11 +689,12 @@ pub(super) fn work(
             Err(LoaderEngineError::Cancelled)
         } else {
             state.run_worker(
-                &request,
+                &request.loader,
                 sources,
                 space,
                 lines.as_deref(),
-                view.map(|view| (view, wall)),
+                request.view.map(|view| (view, wall)),
+                request.emission,
             )
         };
         if !answer(output) {
@@ -1068,14 +1130,89 @@ impl SourceHost {
     }
 }
 
-/// The host side of `ctx.events`: the run's declared topics and the ring events it may read.
+const EMIT_BYTES: usize = 16_384;
+const EMIT_DEPTH: usize = 32;
+const EMIT_ATTEMPTS: u8 = 16;
+
+/// The run's read snapshot and, for scheduled loads only, its emission capability.
 struct EventsHost {
     events: LoaderEvents,
+    emission: Option<LoaderEmission>,
+    attempts: Cell<u8>,
+    deadline: Instant,
     /// The run's record, where each `recent` call leaves its trace entries.
     record: Rc<RefCell<HostRecord>>,
 }
 
 impl EventsHost {
+    fn emit_denial(&self) -> Option<LoaderEmitError> {
+        match self.emission {
+            None => Some(LoaderEmitError::NotApproved),
+            Some(LoaderEmission::ClientDependent) => Some(LoaderEmitError::ClientDependent),
+            Some(LoaderEmission::Shared(_)) => None,
+        }
+    }
+
+    fn emit<'js>(
+        &self,
+        topic: rquickjs::String<'js>,
+        payload: Value<'js>,
+        copy: Function<'js>,
+    ) -> rquickjs::Result<String> {
+        let answer = match &self.emission {
+            Some(LoaderEmission::Shared(send)) => match topic.to_string() {
+                Ok(topic) => self
+                    .emit_args(topic, payload, copy)?
+                    .and_then(|(topic, text)| {
+                        let deadline = self.deadline;
+                        let remaining =
+                            Arc::new(move || deadline.saturating_duration_since(Instant::now()));
+                        send(topic, text, remaining)
+                    }),
+                Err(_) => Err(LoaderEmitError::InvalidArguments),
+            },
+            _ => Err(self.emit_denial().unwrap_or(LoaderEmitError::NotApproved)),
+        };
+        Ok(match answer {
+            Ok(EventCursor { epoch, seq }) => {
+                serde_json::json!({ "epoch": epoch, "seq": seq }).to_string()
+            }
+            Err(error) => json_string(error.code()),
+        })
+    }
+
+    fn emit_args<'js>(
+        &self,
+        topic: String,
+        payload: Value<'js>,
+        copy: Function<'js>,
+    ) -> rquickjs::Result<Result<(String, String), LoaderEmitError>> {
+        use LoaderEmitError::*;
+        if topic.len() > TOPIC_MAX_BYTES
+            || topic.contains('*')
+            || classify_trigger_topic(&topic) != Some(TriggerClass::Plugin)
+        {
+            return Ok(Err(InvalidArguments));
+        }
+        let detached: Value = copy.call((payload, EMIT_BYTES, EMIT_DEPTH))?;
+        if detached.is_null() {
+            return Ok(Err(PayloadTooLarge));
+        }
+        let Some(text) = detached.as_string() else {
+            return Ok(Err(InvalidPayload));
+        };
+        let text = text.to_string()?;
+        if text.len() > EMIT_BYTES {
+            return Ok(Err(PayloadTooLarge));
+        }
+        let attempts = self.attempts.get();
+        if attempts >= EMIT_ATTEMPTS {
+            return Ok(Err(RateLimited));
+        }
+        self.attempts.set(attempts + 1);
+        Ok(Ok((topic, text)))
+    }
+
     /// `ctx.event`'s text for the runner: `null`, or `{"coalesced":..,"event":<envelope>}`.
     fn event_text(&self) -> String {
         match &self.events.trigger {
@@ -1167,6 +1304,14 @@ fn run_in<'js>(
     };
     let events = Rc::new(events);
     let event_text = events.event_text();
+    let emit_denial = events.emit_denial().map(LoaderEmitError::code);
+    let emit = match Function::new(ctx.clone(), {
+        let events = Rc::clone(&events);
+        move |topic, payload, copy| events.emit(topic, payload, copy)
+    }) {
+        Ok(emit) => emit,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+    };
     let on = match Function::new(ctx.clone(), {
         let events = Rc::clone(&events);
         move |topic: String| -> &'static str { events.on(&topic) }
@@ -1262,7 +1407,7 @@ fn run_in<'js>(
         .as_ref()
         .filter(|_| lines.is_none())
         .map(|page| serde_json::json!({ "cursor": page.cursor }).to_string());
-    let mut arguments = Args::new(ctx.clone(), 12);
+    let mut arguments = Args::new(ctx.clone(), 14);
     let pushed = arguments
         .push_arg(load)
         .and_then(|()| arguments.push_arg(request.params.as_str()))
@@ -1275,7 +1420,9 @@ fn run_in<'js>(
         .and_then(|()| arguments.push_arg(record_check))
         .and_then(|()| arguments.push_arg(selection_text.as_deref()))
         .and_then(|()| arguments.push_arg(page_text.as_deref()))
-        .and_then(|()| arguments.push_arg(mcp));
+        .and_then(|()| arguments.push_arg(mcp))
+        .and_then(|()| arguments.push_arg(emit))
+        .and_then(|()| arguments.push_arg(emit_denial));
     if let Err(error) = pushed {
         return Raw::Threw(Stage::Setup, caught_from(ctx, error));
     }
@@ -1351,7 +1498,7 @@ impl IsolateState {
         space: Option<SpaceId>,
         lines: Option<&str>,
     ) -> Result<(LoaderOutput, Trace, Option<StreamRequest>), LoaderEngineError> {
-        self.run_worker(request, sources, space, lines, None)
+        self.run_worker(request, sources, space, lines, None, None)
             .map(|run| (run.output, run.trace, run.stream))
     }
 
@@ -1362,6 +1509,7 @@ impl IsolateState {
         space: Option<SpaceId>,
         lines: Option<&str>,
         view: Option<(LoaderView, &dyn WallClock)>,
+        emission: Option<LoaderEmission>,
     ) -> WorkerOutput {
         let validator = match (&request.record_schema, lines) {
             (Some(schema), None) => Some(Rc::new(
@@ -1411,6 +1559,9 @@ impl IsolateState {
         };
         let events = EventsHost {
             events: request.events.clone(),
+            emission: emission.filter(|_| lines.is_none()),
+            attempts: Cell::new(0),
+            deadline: runtime.origin + Duration::from_nanos(due),
             record: Rc::clone(&record),
         };
         let (mut raw, job_failed) = context.with(|ctx| {
@@ -1758,6 +1909,7 @@ mod tests {
                     Some(order.space.clone()),
                     None,
                     Some((view, &Clock)),
+                    None,
                 )
                 .expect("a worker reply");
             let prepared = prepared.lock().unwrap().take();
@@ -2134,7 +2286,7 @@ mod tests {
                 ..request("export default () => [{x:1}]")
             };
             let reply = state
-                .run_worker(&request, &sources, None, None, Some((view, &Clock)))
+                .run_worker(&request, &sources, None, None, Some((view, &Clock)), None)
                 .unwrap();
             assert_eq!(verdict(&reply, &key), None);
             assert_eq!(failure(reply.output).code, RunErrorCode::TimeLimit);
@@ -2163,7 +2315,7 @@ mod tests {
                     shape
                 });
                 let reply = state
-                    .run_worker(&request, &sources, None, None, Some((view, &Clock)))
+                    .run_worker(&request, &sources, None, None, Some((view, &Clock)), None)
                     .unwrap();
                 if shape == LoaderPreflight::Refused {
                     assert_eq!(
