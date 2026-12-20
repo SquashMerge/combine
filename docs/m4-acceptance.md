@@ -375,3 +375,148 @@ Record observations only; omit personal names, emails, hostnames, personal paths
 | Authored heading and first page (Amber only); follower initially empty | Pending |
 | Append kept Amber before Cobalt, one of each, and offered no more pages | Pending |
 | Clicked Cobalt; same-connection follower showed `Applied selection: "sample-b"` | Pending |
+
+## M4-D1 — List clicks update placed GitHub panels
+
+**Result: not yet run** — the owner runs both flows by hand in the dedicated macOS app.
+The automated tests do not run this procedure. Do not use the installed app, daemon, core or
+agents, or run D1 concurrently with D3: both runs deliberately use the dedicated bundle ID
+`com.squashmerge.combine.m4d3` so the fixed-ID WebKit cleanup applies.
+
+### Prepare the dedicated build and check GitHub access
+
+Follow D3 §1 with one checkout at the revision under test. Use the matched **protocol 22**
+app, `combined` and `combine` CLI from that build, with default features. Verify the bundle ID,
+signature and executables as in §1. Work in the dedicated shell, outside herdr-core.
+
+Follow the first block of D3 §2 only up to (but not including) `private_hc lane_hc server start`.
+That creates the checked mode-0700 scratch root, private HOME and `m4-d3-space`, and defines the
+pin checks. Before logging in, save the identity of that new root for checked cleanup:
+
+```sh
+scratch_identity=$(/usr/bin/stat -f '%d:%i:%u:%Lp' "$LANE_ROOT")
+d1_scratch_is_original() {
+  lane_check_root "$LANE_ROOT" && lane_check_kind "$LANE_ROOT" dir &&
+    test "$(/usr/bin/stat -f '%u:%Lp' "$LANE_ROOT")" = "$(/usr/bin/id -u):700" &&
+    test -n "$scratch_identity" &&
+    test "$(/usr/bin/stat -f '%d:%i:%u:%Lp' "$LANE_ROOT")" = "$scratch_identity"
+}
+d1_scratch_is_original
+```
+
+Preflight before starting the timed stand-in (and before starting the core). Set `repo` to the
+authorized GitHub.com `owner/name` to exercise. Resolve `gh` to an absolute executable path;
+use that exact executable for the preflight and all six CLI sources.
+
+```sh
+gh_bin=$(command -v gh)
+case "$gh_bin" in
+  /*) gh_bin=$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$gh_bin") ;;
+  *) gh_bin= ;;
+esac
+test -n "$gh_bin" && test -f "$gh_bin" && test -x "$gh_bin"
+
+scratch_gh() (
+  cd "$LANE_ROOT/m4-d3-space" || exit 1
+  /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 HOME="$private_home" "$gh_bin" "$@"
+)
+scratch_gh --version
+```
+
+Require version **2.106.1** before proceeding. Use the following fresh, owner-authorized login
+for GitHub.com only in the restricted scratch HOME. Decline Git credential-helper setup.
+`--insecure-storage` keeps the credential in the scratch file rather than the Keychain. Verify
+that `auth status` identifies the intended active account and its token source is
+`$private_home/.config/gh/hosts.yml`. Do not print the credential file or ask `gh` to show the
+token. Require both list commands to succeed in the same cleared environment used by the
+daemon's CLI runner:
+
+```sh
+scratch_gh auth login --hostname github.com --web --insecure-storage
+scratch_gh auth status --hostname github.com
+scratch_gh pr list --repo "$repo" --state open
+scratch_gh issue list --repo "$repo" --state open
+```
+
+Choose two open PRs with distinguishable detail text, check names and changed paths or patches,
+and two open issues with distinguishable detail text. Choose rows visible in the first page of
+the lists. If the executable, scratch login or authorized repository access cannot be verified,
+stop. Do not fall back to Keychain, a pre-existing login, copied configuration or inherited
+tokens. Do not put credentials, auth output or private record content in run results.
+
+If aborting before any service has started, remove only the scratch root, including the login,
+and only if `d1_scratch_is_original` passes:
+
+```sh
+d1_scratch_is_original && /bin/rm -rf -- "$LANE_ROOT"
+```
+
+Otherwise retain the restricted directory if its identity cannot be verified. Once any service
+has started, use the checked cleanup below instead.
+
+### Connect and approve the private GitHub panels
+
+1. Resume D3 §2 at core start. Verify the pinned non-default core ID against the exact scratch
+   socket, start only the `m4-d3-space` stand-in, recheck the pin and start the private daemon
+   using the explicit `"$config"` and `"$daemon_socket"`. Follow §3 to connect only the dedicated
+   app. Save each launch PID and its start time at launch for cleanup; require §3's matching
+   private host ID before continuing. Skip D3's sample-plugin exercise.
+2. In the launch shell, install the checkout's GitHub plugin on this private host only. Review
+   the proposed install and confirm it. In `"$LANE_ROOT/m4-d3-space/.workspace/settings.json"`,
+   set `github.repo` to the same `owner/name` using
+   `{"version":1,"settings":{"github.repo":"owner/name"}}`.
+
+   ```sh
+   private_combine() {
+     /usr/bin/env -i PATH="$(lane_path)" HOME="$private_home" TERM="${TERM:-dumb}" "$release/combine" "$@"
+   }
+   private_combine plugin install "$checkout/plugins/github" --config "$config"
+   ```
+
+3. In `settings.json` beside `"$config"`, put **only** the six definitions named below from the
+   [GitHub plugin README's allowlist](../plugins/github/README.md#1-add-the-allowlist-entries),
+   under `"cli"` with `"version": 1`. Keep the README's arguments, slots and other fields; set
+   each `program` to the verified `"$gh_bin"` path. Review and confirm each definition
+   separately. Stop on a refusal or error and verify that all six entries are approved.
+
+   ```sh
+   for label in github-prs-repo github-issues-repo github-pr-detail github-pr-checks \
+     github-pr-diff github-issue-detail; do
+     private_combine approvals approve "$label" --config "$config" || break
+   done
+   private_combine approvals list --config "$config"
+   ```
+
+4. In `m4-d3-space`, use **Add panel → Plugin → github** to place **Pull requests**.
+   Use **Split right** or **Split down → Plugin → github** to place **Pull request detail**,
+   **Checks** and **Diff** in separate tiles. Keep the list and all three followers visible.
+   Likewise place **Issues** and **Issue detail** where both can be visible for their flow.
+   Resolve any pending execution manifest and setting approval with **Review and approve** in
+   the private app, or `private_combine trust approve "$manifest_hash" --config "$config"` for
+   the reviewed manifest. Placement may already approve a manifest whose settings are approved.
+   Manifest/setting approval and CLI-source approval are independent. Verify both before clicking.
+
+### Click A, then B, without reopening any follower
+
+1. Click the first chosen PR (A) in **Pull requests**. In the three placed tiles, confirm PR A's
+   title or body in **Pull request detail**, A's check name in **Checks**, and A's file path or
+   patch in **Diff**. Click PR B in that same list; confirm each of those three tiles shows its
+   B evidence and no longer shows the A evidence.
+2. Click issue A in **Issues**. Confirm A's title or body in the placed **Issue detail** tile.
+   Click issue B in that list; confirm B's title or body replaces A's.
+3. A selected row, a receipt or a popup does not count. Check all four replacements in the
+   placed tiles without reopening or refreshing the panels, restarting or reconnecting. Require
+   the unchanged app and daemon process checks from D3 §4 before quitting. Finish while the
+   stand-in is still live. Record the checked revision and versions, isolation and approvals,
+   which of the four replacements were observed, and whether cleanup was verified. Use only the
+   labels A and B, not record text or identifiers, repository names or raw logs.
+
+### Clean up
+
+Use D3 §§5–6. Require the original private scratch root, account for the app and daemon, and
+check the daemon's executable, parent and start time before signalling it. Require a fresh
+identity check on the exact isolated core socket against the original non-default pin before
+core stop. Require the successful stop response and socket removal before deleting the scratch
+root, including `"$private_home/.config/gh/hosts.yml"`. If cleanup cannot be verified, keep the
+root restricted and retain it. After the verified stop and app exit, preview then delete only
+the fixed `com.squashmerge.combine.m4d3` WebKit and related data as in §6.
