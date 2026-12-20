@@ -72,6 +72,24 @@ fn refused(client: &WireClient, id: u64, code: ErrorCode) {
     });
 }
 
+/// `refused`, while the owner legitimately holds an open modal `open`: that modal's own states
+/// may arrive in any order around the refusal; any other activation's views are still a leak.
+#[track_caller]
+fn refused_beside_open(client: &WireClient, id: u64, code: ErrorCode, open: u64) {
+    receive(client, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Error(error) if error.request == Some(RequestId(id)) => {
+            assert_eq!(error.code, code, "{error:?}");
+            Some(())
+        }
+        DaemonMessage::DetailModalState(state)
+            if !state.views.is_empty() && state.activation != RequestId(open) =>
+        {
+            panic!("unauthorized private state: {state:?}")
+        }
+        _ => None,
+    });
+}
+
 fn install(trust: &FixedHostTrust, provider: &str) {
     if provider == "append-fixture" {
         use combined::core::{RecordType, RecordTypeRegistry};
@@ -1191,7 +1209,9 @@ fn assert_related_anchor_after_source_loss(lose_agreement: bool) {
     retired_source.request = RequestId(21);
     draw.owner
         .send(&ClientMessage::SelectRelatedDetail(retired_source));
-    refused(&draw.owner, 21, ErrorCode::InvalidRequest);
+    // The replacement (activation 20) is the owner's own open modal; its loading state can
+    // arrive before or after this refusal.
+    refused_beside_open(&draw.owner, 21, ErrorCode::InvalidRequest, 20);
     let record = linked_record(&target, false, json!([]), json!([]));
     held_result(&draw.engine, slot, record.clone());
     let published = snapshot(&draw.owner, 20, |state| {
