@@ -475,6 +475,209 @@ impl SelectionSet {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailOutcome {
+    Opened,
+    Pinned,
+    Unavailable,
+    StaleSource,
+    NotReady,
+    Busy,
+    Superseded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DetailRowSelectedOutcome {
+    Applied {
+        value: SelectionJson,
+        detail_outcome: DetailOutcome,
+    },
+    Ignored {
+        value: SelectionJson,
+        detail_outcome: DetailOutcome,
+    },
+    Refused {
+        code: SelectionRefusalCode,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DetailRowSelected {
+    pub request: RequestId,
+    pub space: String,
+    pub key: String,
+    #[serde(flatten)]
+    pub outcome: DetailRowSelectedOutcome,
+}
+
+impl DetailRowSelected {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Outcome {
+            Applied,
+            Ignored,
+            Refused,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            request: RequestId,
+            space: String,
+            key: String,
+            outcome: Outcome,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            value: Option<SelectionJson>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            detail_outcome: Option<DetailOutcome>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            code: Option<SelectionRefusalCode>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            message: Option<String>,
+        }
+        let frame: Frame = parse(text)?;
+        validate_selection_key(&frame.key).map_err(|detail| bad_json(&detail))?;
+        let outcome = match (
+            frame.outcome,
+            frame.value,
+            frame.detail_outcome,
+            frame.code,
+            frame.message,
+        ) {
+            (Outcome::Applied, Some(value), Some(detail_outcome), None, None) => {
+                DetailRowSelectedOutcome::Applied {
+                    value,
+                    detail_outcome,
+                }
+            }
+            (Outcome::Ignored, Some(value), Some(detail_outcome), None, None) => {
+                DetailRowSelectedOutcome::Ignored {
+                    value,
+                    detail_outcome,
+                }
+            }
+            (Outcome::Refused, None, None, Some(code), Some(message)) => {
+                DetailRowSelectedOutcome::Refused { code, message }
+            }
+            _ => {
+                return Err(bad_json(
+                    &"detail selection reply fields do not match the outcome",
+                ))
+            }
+        };
+        Ok(Self {
+            request: frame.request,
+            space: frame.space,
+            key: frame.key,
+            outcome,
+        })
+    }
+}
+
+/// A complete owner-only snapshot. Empty `views` retires the activation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DetailModalState {
+    pub space: String,
+    pub activation: RequestId,
+    pub views: Vec<crate::panels::DetailModalView>,
+}
+
+impl DetailModalState {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        // Keep the ordinary framing cap and reject excess views before reading a fourth.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Snapshot {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            space: String,
+            activation: RequestId,
+            #[serde(deserialize_with = "detail_views")]
+            views: Vec<crate::panels::DetailModalView>,
+        }
+        let Snapshot {
+            space,
+            activation,
+            views,
+            ..
+        } = parse(text)?;
+        let message = Self {
+            space,
+            activation,
+            views,
+        };
+        message.validate().map_err(|detail| bad_json(&detail))?;
+        Ok(message)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        use crate::panels::{detail_handle_parts, DETAIL_TITLE_MAX};
+        use crate::results::LATER_PAGES_MAX;
+        if self.views.len() > 3 {
+            return Err("a detail modal has at most three views");
+        }
+        let mut serial = None;
+        for (index, view) in self.views.iter().enumerate() {
+            let Some((id, slot)) = detail_handle_parts(&view.panel) else {
+                return Err("invalid detail panel handle");
+            };
+            if slot != index || serial.is_some_and(|serial| serial != id) {
+                return Err("detail views must be in contiguous slot order");
+            }
+            serial = Some(id);
+            if view.title.len() > DETAIL_TITLE_MAX
+                || view
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.message.len() > MAX_ERROR_DETAIL)
+            {
+                return Err("detail view text exceeds its limit");
+            }
+            if let Some(announcement) = &view.plugin.announcement {
+                if view.plugin.selection_empty {
+                    return Err("a selection-empty panel cannot announce a result");
+                }
+                if announcement.later_pages.len() > LATER_PAGES_MAX {
+                    return Err("later_pages lists more than 64 pages");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn detail_views<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<crate::panels::DetailModalView>, D::Error> {
+    use serde::de::{Error, SeqAccess, Visitor};
+    struct Views;
+    impl<'de> Visitor<'de> for Views {
+        type Value = Vec<crate::panels::DetailModalView>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("at most three detail views")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut views = Vec::new();
+            for _ in 0..3 {
+                let Some(view) = seq.next_element()? else {
+                    return Ok(views);
+                };
+                views.push(view);
+            }
+            if seq.next_element::<IgnoredAny>()?.is_some() {
+                return Err(A::Error::invalid_length(4, &self));
+            }
+            Ok(views)
+        }
+    }
+    d.deserialize_seq(Views)
+}
+
 /// Why the daemon refused a well-formed `request_page` without starting a page run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -928,6 +1131,8 @@ pub enum DaemonMessage {
     PanelCreated(PanelCreated),
     SettingSaved(SettingSaved),
     SelectionSet(SelectionSet),
+    DetailRowSelected(DetailRowSelected),
+    DetailModalState(DetailModalState),
     SelectionCleared(SelectionCleared),
     PageRequested(PageRequested),
     PanelRefreshRequested(PanelRefreshRequested),
@@ -978,6 +1183,8 @@ impl DaemonMessage {
             Self::PanelCreated(_) => "panel_created",
             Self::SettingSaved(_) => "setting_saved",
             Self::SelectionSet(_) => "selection_set",
+            Self::DetailRowSelected(_) => "detail_row_selected",
+            Self::DetailModalState(_) => "detail_modal_state",
             Self::SelectionCleared(_) => "selection_cleared",
             Self::PageRequested(_) => "page_requested",
             Self::PanelRefreshRequested(_) => "panel_refresh_requested",

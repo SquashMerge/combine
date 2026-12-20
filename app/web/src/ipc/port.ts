@@ -5,6 +5,9 @@ import type { HostsSnapshot } from '../model/hosts';
 import type { DecimalU64, HostId, TermId } from '../model/ids';
 import type { LayoutEvent, LayoutOp } from '../model/layout';
 import type {
+  DetailScope,
+  DetailSource,
+  DetailView,
   ExecutionManifest,
   PageOutcome,
   PanelEmitOutcome,
@@ -17,6 +20,7 @@ import type {
   RenderReport,
   ScalarValue,
   SelectionMutation,
+  SelectionReply,
 } from '../model/panels';
 import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
@@ -130,6 +134,8 @@ export interface OpenUrlPort {
 }
 
 export interface PanelPort {
+  /** A gesture-only stream, bound to the captured native registration before enqueue. */
+  beginDetail?(scope: DetailScope, source: DetailSource, onState: (views: readonly DetailView[]) => void): DetailActivation;
   /** Resolves once queued, not applied. Outcomes arrive on onPanelsEvent. */
   setSelection(mutation: SelectionMutation): Promise<DecimalU64>;
   onPanelsEvent(listener: (event: PanelsEvent) => void): Promise<Unsubscribe>;
@@ -189,4 +195,24 @@ export interface PanelPort {
   ): Promise<{ approved: boolean }>;
   /** Resolves true when the command was accepted, false otherwise; never rejects. */
   reportRender(hostId: HostId, report: RenderReport): Promise<boolean>;
+}
+
+export interface DetailPanelPort extends Pick<PanelPort, 'fetchExecutionManifest' | 'approvePanel' | 'requestPanelRefresh'> {
+  fetchResult(...args: [...Parameters<PanelPort['fetchResult']>, signal?: AbortSignal]): Promise<PanelResultContent>;
+  fetchKind(...args: [...Parameters<PanelPort['fetchKind']>, signal?: AbortSignal]): Promise<JsonObject>;
+  requestPage(...args: [...Parameters<PanelPort['requestPage']>, signal?: AbortSignal]): Promise<PageOutcome>;
+}
+
+export interface DetailActivation {
+  readonly port: DetailPanelPort;
+  /** Calls ordinary selection once; omits detail if disarmed before entering native. */
+  enqueue(mutation: SelectionMutation, isCurrent: () => boolean): Promise<DecimalU64>;
+  /** Called by the ordinary selection intake after accepting and reducing the receipt. */
+  receipt(reply: SelectionReply): void;
+  /** Resolves only with an adopted, still current snapshot. */
+  adopt(isCurrent: () => boolean): Promise<readonly DetailView[]>;
+  /** Consumes the UI focus claim before the original activation deadline, using the latest state. */
+  claim(): readonly DetailView[] | null;
+  isLive(): boolean;
+  retire(): void;
 }

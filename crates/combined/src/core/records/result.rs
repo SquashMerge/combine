@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use super::descriptor::{ColumnType, Descriptor, OwnDescriptor, RunDescriptor, XAxis};
 use super::paging::{check_paging_keys, ResultPage};
@@ -14,10 +15,11 @@ use super::registry::{
 };
 use super::schema::{child, valid_url, Schema, SchemaError, Violation};
 use super::time::{format_rfc3339_ms, parse_rfc3339, parse_rfc3339_ms};
+use crate::core::canonical::canonical_json;
 use crate::core::kinds::{Kind, KindRecord};
 use crate::core::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
 use crate::core::scheduler::{
-    RunOutcome, ScheduledResult, ScheduledValidation, ValidatedRefresh,
+    RefDigest, RunOutcome, ScheduledResult, ScheduledValidation, ValidatedRefresh,
     ValidatedScheduledCompletion,
 };
 use crate::model::{json_len, RefreshedEvent, RefreshedTopic};
@@ -244,6 +246,7 @@ pub struct PreparedScheduledResult {
     result: ScheduledResult,
     refreshed: Option<ValidatedRefresh>,
     page: Option<ResultPage>,
+    row_refs: Option<Arc<[RefDigest]>>,
 }
 
 impl PreparedScheduledResult {
@@ -256,6 +259,7 @@ impl PreparedScheduledResult {
         self.validation
             .seal(self.result, self.refreshed)
             .with_page(self.page)
+            .with_row_refs(self.row_refs)
     }
 }
 
@@ -336,6 +340,34 @@ impl ScheduledValidation {
         };
         let count = valid.records.len();
         let page = valid.page.as_ref().and_then(ResultPage::of);
+        let row_refs = self
+            .kind()
+            .and_then(Kind::selection)
+            .filter(|setter| {
+                setter.sets().is_some()
+                    && setter.value() == Some("/ref")
+                    && setter.schema().is_some_and(|schema| {
+                        registry
+                            .schema(RecordType::Issue)
+                            .json()
+                            .pointer("/properties/ref")
+                            .is_some_and(|reference| {
+                                canonical_json(schema.json()) == canonical_json(reference)
+                            })
+                    })
+            })
+            .map(|_| {
+                valid
+                    .records
+                    .iter()
+                    .map(|record| {
+                        Sha256::digest(
+                            canonical_json(record.get("ref").unwrap_or(&Value::Null)).as_bytes(),
+                        )
+                        .into()
+                    })
+                    .collect()
+            });
         let refreshed = topic.map(|topic| ValidatedRefresh {
             topic,
             as_of: valid.as_of,
@@ -364,6 +396,7 @@ impl ScheduledValidation {
             },
             refreshed,
             page,
+            row_refs,
         })
     }
 }

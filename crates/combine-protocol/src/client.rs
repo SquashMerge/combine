@@ -654,6 +654,97 @@ impl SetSelection {
     }
 }
 
+/// A gesture with the original, unmerged row position in the connection's offered draw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectDetailRow {
+    #[serde(rename = "type", skip_serializing)]
+    tag: DetailRowTag,
+    pub request: RequestId,
+    pub space: String,
+    pub key: String,
+    pub value: SelectionJson,
+    pub source_panel: String,
+    pub first_result_id: u64,
+    pub row_result_id: u64,
+    pub row_index: u16,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DetailRowTag {
+    SelectDetailRow,
+}
+
+impl SelectDetailRow {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        request: RequestId,
+        space: String,
+        key: String,
+        value: SelectionJson,
+        source_panel: String,
+        first_result_id: u64,
+        row_result_id: u64,
+        row_index: u16,
+        target_generation: Option<u64>,
+    ) -> Self {
+        Self {
+            tag: DetailRowTag::SelectDetailRow,
+            request,
+            space,
+            key,
+            value,
+            source_panel,
+            first_result_id,
+            row_result_id,
+            row_index,
+            target_generation,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        validate_selection_key(&self.key)?;
+        if self.value.is_null() {
+            return Err("a detail gesture needs a non-null value");
+        }
+        if self.row_index >= 1000 {
+            return Err("row_index must be less than 1000");
+        }
+        Ok(())
+    }
+}
+
+/// Withdraws a modal on the connection that owns it. There is no reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RetireDetailModal {
+    pub space: String,
+    pub activation: RequestId,
+}
+
+impl RetireDetailModal {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            space: String,
+            activation: RequestId,
+        }
+        let Frame {
+            space, activation, ..
+        } = parse(text)?;
+        Ok(Self { space, activation })
+    }
+}
+
 /// Reports whether this client drew a panel's revision. `error` says why when
 /// `status` is `render_failed`. It has no `request` and gets no reply, not
 /// even an `error`.
@@ -843,6 +934,8 @@ pub enum ClientMessage {
     CreateAndPlace(CreateAndPlace),
     SaveSetting(SaveSetting),
     SetSelection(SetSelection),
+    SelectDetailRow(SelectDetailRow),
+    RetireDetailModal(RetireDetailModal),
     RequestPage(RequestPage),
     RequestPanelRefresh(RequestPanelRefresh),
     EmitEvent(EmitEvent),
@@ -894,6 +987,8 @@ impl ClientMessage {
             Self::CreateAndPlace(_) => "create_and_place",
             Self::SaveSetting(_) => "save_setting",
             Self::SetSelection(_) => "set_selection",
+            Self::SelectDetailRow(_) => "select_detail_row",
+            Self::RetireDetailModal(_) => "retire_detail_modal",
             Self::RequestPage(_) => "request_page",
             Self::RequestPanelRefresh(_) => "request_panel_refresh",
             Self::EmitEvent(_) => "emit_event",

@@ -436,6 +436,13 @@ impl Scheduler {
         panel: &str,
         audience: Audience,
     ) -> Option<&TargetState> {
+        let key = (space.clone(), panel.to_owned());
+        if let Some(detail) = self.details.entries.get(&key) {
+            if audience != Audience::Client(detail.owner) {
+                return None;
+            }
+            return detail.panel.target(audience);
+        }
         let entry = self.spaces.get(space)?.panels.get(panel)?;
         if entry.dependent {
             match audience {

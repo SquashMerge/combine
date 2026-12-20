@@ -316,6 +316,145 @@ export interface PanelEmitRequest extends PanelDrawRequest {
 /** Admission, not completion of a loader run. */
 export type PanelRefreshOutcome = { outcome: 'admitted' | 'ignored' };
 
+export interface DetailScope {
+  hostId: HostId;
+  nativeSession: DecimalU64;
+  space: string;
+}
+
+export interface DetailRowOrigin {
+  firstResultId: DecimalU64;
+  rowResultId: DecimalU64;
+  rowIndex: number;
+}
+
+export interface DetailSource extends DetailRowOrigin {
+  sourcePanel: string;
+  targetGeneration?: DecimalU64;
+}
+
+export interface DetailView {
+  panel: string;
+  title: string;
+  state: PanelState;
+  error: PanelError | null;
+  plugin: PluginPanel;
+}
+
+export type DetailCall =
+  | { type: 'get_panel_result'; panel: string; resultId: DecimalU64 }
+  | { type: 'get_kind'; hash: string }
+  | { type: 'get_execution_manifest'; panel: string }
+  | { type: 'approve_panel'; panel: string; manifestHash: string }
+  | ({ type: 'request_panel_refresh' } & Pick<PanelRefreshRequest, 'panel' | 'resultId' | 'targetGeneration' | 'provenance'>)
+  | { type: 'request_page'; panel: string; cursor: string };
+
+export type DetailReply =
+  | { operation: 'get_panel_result'; result: PanelResultContent }
+  | { operation: 'get_kind'; hash: string; definition: JsonObject }
+  | { operation: 'get_execution_manifest'; manifest: ExecutionManifest }
+  | { operation: 'approve_panel'; panel: string; manifestHash: string }
+  | { operation: 'request_panel_refresh'; panel: string; refresh: PanelRefreshOutcome }
+  | { operation: 'request_page'; panel: string; page: PageOutcome };
+
+const DETAIL_OUTCOMES = ['opened', 'pinned', 'unavailable', 'stale_source', 'not_ready', 'busy', 'superseded'] as const;
+const DETAIL_OPERATIONS = ['get_panel_result', 'get_kind', 'get_execution_manifest', 'approve_panel', 'request_panel_refresh', 'request_page'] as const;
+
+export type DetailEvent =
+  | { type: 'admission'; mutation: string; request: DecimalU64; detailOutcome: typeof DETAIL_OUTCOMES[number] | null }
+  | { type: 'state'; views: readonly DetailView[] }
+  | ({ type: 'reply'; callId: number; request: DecimalU64 } & DetailReply)
+  | { type: 'error'; callId: number; operation: DetailCall['type']; code: string; message: string };
+
+function memberOf<T extends string>(value: unknown, values: readonly T[], what: string): T {
+  const member = values.find((item) => item === value);
+  if (member === undefined) throw new ModelError(`invalid ${what}`);
+  return member;
+}
+
+function detailFields(value: Record<string, unknown>, ...keys: string[]): void {
+  if (Object.keys(value).length !== keys.length || keys.some((key) => !Object.hasOwn(value, key))) {
+    throw new ModelError('invalid detail event fields');
+  }
+}
+
+export function parseDetailEvent(value: unknown): Omit<DetailScope, 'hostId'> & {
+  hostId: string; token: string; activation: DecimalU64; event: DetailEvent;
+} {
+  const r = asRecord(value, 'detail event');
+  detailFields(r, 'kind', 'hostId', 'nativeSession', 'space', 'token', 'activation', 'event');
+  const token = str(r.token, 'detail token');
+  if (r.kind !== 'detail_modal' || !/^[0-9a-f]{32}$/.test(token)) throw new ModelError('invalid detail envelope');
+  const e = asRecord(r.event, 'detail event body');
+  const event = parseDetailBody(e);
+  return {
+    hostId: str(r.hostId, 'detail host'), nativeSession: parseDecimalU64(r.nativeSession),
+    space: str(r.space, 'detail space'), token, activation: parseDecimalU64(r.activation), event,
+  };
+}
+
+function parseDetailBody(e: Record<string, unknown>): DetailEvent {
+  if (e.type === 'admission') {
+    detailFields(e, 'type', 'mutation', 'request', 'detailOutcome');
+    return {
+      type: 'admission', mutation: str(e.mutation, 'detail mutation'), request: parseDecimalU64(e.request),
+      detailOutcome: e.detailOutcome === null ? null : memberOf(e.detailOutcome, DETAIL_OUTCOMES, 'detail outcome'),
+    };
+  }
+  if (e.type === 'state') {
+    detailFields(e, 'type', 'views');
+    const handles = new Set<string>();
+    const views = array(e.views, 'detail views');
+    if (views.length > 3) throw new ModelError('too many detail views');
+    return { type: 'state', views: views.map((value) => {
+      const view = asRecord(value, 'detail view');
+      detailFields(view, 'panel', 'title', 'state', 'error', 'plugin');
+      const panel = str(view.panel, 'detail panel');
+      const plugin = parsePlugin(view.plugin, 'detail plugin');
+      if (plugin === null || handles.has(panel)) throw new ModelError('invalid detail view');
+      handles.add(panel);
+      return { panel, plugin, title: str(view.title, 'detail title'), state: panelState(view.state, 'detail state'),
+        error: parseError(view.error, 'detail error') };
+    }) };
+  }
+  if (e.type !== 'error' && e.type !== 'reply') throw new ModelError('invalid detail event type');
+  const callId = count(e.callId, 'detail callId');
+  if (callId === 0 || callId > 0xffff_ffff) throw new ModelError('invalid detail callId');
+  const operation = memberOf(e.operation, DETAIL_OPERATIONS, 'detail operation');
+  if (e.type === 'error') {
+    detailFields(e, 'type', 'callId', 'operation', 'code', 'message');
+    return { type: 'error', callId, operation, code: str(e.code, 'detail error code'), message: str(e.message, 'detail error message') };
+  }
+  detailFields(e, 'type', 'callId', 'operation', 'payload');
+  const payload = asRecord(e.payload, 'detail reply');
+  const base = { type: 'reply' as const, callId, request: parseDecimalU64(payload.request) };
+  switch (operation) {
+    case 'get_panel_result':
+      detailFields(payload, 'request', 'result');
+      return { ...base, operation, result: parseResultContent(payload.result) };
+    case 'get_kind':
+      detailFields(payload, 'request', 'hash', 'definitionJson');
+      return { ...base, operation, hash: kindHash(payload.hash, 'detail kind hash'),
+        definition: asRecord(JSON.parse(str(payload.definitionJson, 'detail kind definition')), 'detail kind definition') };
+    case 'get_execution_manifest':
+      detailFields(payload, 'request', 'manifest');
+      return { ...base, operation, manifest: parseExecutionManifest(payload.manifest) };
+    case 'approve_panel':
+      detailFields(payload, 'request', 'panel', 'manifestHash');
+      return { ...base, operation, panel: str(payload.panel, 'detail panel'), manifestHash: str(payload.manifestHash, 'detail manifest hash') };
+    case 'request_panel_refresh':
+      detailFields(payload, 'request', 'panel', 'outcome');
+      return { ...base, operation, panel: str(payload.panel, 'detail panel'),
+        refresh: { outcome: memberOf(payload.outcome, ['admitted', 'ignored'] as const, 'detail refresh outcome') } };
+    case 'request_page': {
+      const page = parsePageOutcome(payload);
+      const extras = page.outcome === 'published' ? ['resultId'] : 'code' in page ? ['code', 'message'] : [];
+      detailFields(payload, 'request', 'panel', 'outcome', ...extras);
+      return { ...base, operation, panel: str(payload.panel, 'detail panel'), page };
+    }
+  }
+}
+
 /** An append receipt, not just acknowledgement that IPC enqueued a request. */
 export interface PanelEmitOutcome {
   cursor: { epoch: DecimalU64; seq: DecimalU64 };
@@ -575,21 +714,25 @@ function parsePageRequested(r: Record<string, unknown>, hostId: string): PageReq
     space: str(r['space'], 'page reply.space'),
     panel: str(r['panel'], 'page reply.panel'),
   };
+  return { ...base, ...parsePageOutcome(r) };
+}
+
+function parsePageOutcome(r: Record<string, unknown>): PageOutcome {
   switch (r['outcome']) {
     case 'published':
-      return { ...base, outcome: 'published', resultId: parseDecimalU64(r['resultId']) };
+      return { outcome: 'published', resultId: parseDecimalU64(r['resultId']) };
     case 'superseded':
-      return { ...base, outcome: 'superseded' };
+      return { outcome: 'superseded' };
     case 'failed':
       return {
-        ...base, outcome: 'failed',
+        outcome: 'failed',
         code: str(r['code'], 'page reply.code'), message: str(r['message'], 'page reply.message'),
       };
     case 'refused': {
       const code = str(r['code'], 'page reply.code');
       if (!PAGE_REFUSALS.includes(code)) throw new ModelError('invalid page refusal code');
       return {
-        ...base, outcome: 'refused', code: code as Extract<PageOutcome, { outcome: 'refused' }>['code'],
+        outcome: 'refused', code: code as Extract<PageOutcome, { outcome: 'refused' }>['code'],
         message: str(r['message'], 'page reply.message'),
       };
     }

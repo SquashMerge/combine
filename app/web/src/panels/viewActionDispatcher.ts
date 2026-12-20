@@ -2,7 +2,7 @@ import type { OpenUrlPort } from '../ipc/port';
 import { resolvePointer, serializeEmitPayload } from '../renderers/view/binder';
 import { ACTIONS, MAX_ACTIONS, STATE_KEY, isPluginTopic } from '../renderers/view/schema';
 import { isViewGesture, isViewTrigger } from '../renderers/view/viewInteraction';
-import type { SelectionValue, ViewTrigger } from '../renderers/view/viewInteraction';
+import type { SelectionValue, ViewRowGesture, ViewTrigger } from '../renderers/view/viewInteraction';
 
 export type SelectionIntakeResult = 'accepted' | 'refused';
 
@@ -13,7 +13,8 @@ export interface ViewActionContext {
   /** Supplied only when the shown kind has an admitted setter and the host has an intake. */
   selection?: {
     key: string;
-    intake(value: SelectionValue | null): SelectionIntakeResult | Promise<SelectionIntakeResult>;
+    pointer?: string;
+    intake(value: SelectionValue | null, row?: ViewRowGesture): SelectionIntakeResult | Promise<SelectionIntakeResult>;
   };
   setState?(key: string, value: string, trigger: ViewTrigger): void | Promise<void>;
   refresh?(trigger: ViewTrigger): void | Promise<void>;
@@ -40,6 +41,7 @@ function dispatchAction(
   gesture: boolean,
   trustedInput: boolean,
   context: ViewActionContext,
+  row: ViewRowGesture | undefined,
 ): EffectResult {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return;
   if (!Object.hasOwn(value, 'type')) return;
@@ -69,8 +71,15 @@ function dispatchAction(
       const { value } = action;
       const { selection } = context;
       if (selection === undefined || typeof value !== 'string') return;
+      if (row !== undefined && resolvePointer(context.records, row.at) !== row.record) return;
       const candidate = resolvePointer(context.records, value);
-      if (candidate !== null && candidate !== undefined) return selection.intake(candidate);
+      if (candidate !== null && candidate !== undefined) {
+        // The bound pointer must be this top-level row's own setter. A matching value alone
+        // cannot prove which record supplied the action.
+        const own = row !== undefined && /^\/(?:0|[1-9]\d*)$/.test(row.at) && selection.pointer !== undefined
+          && value === `${row.at}${selection.pointer}`;
+        return own ? selection.intake(candidate, row) : selection.intake(candidate);
+      }
       return;
     }
     case 'set_state': {
@@ -94,7 +103,7 @@ function dispatchAction(
 
 export function createViewActionDispatcher(readContext: () => ViewActionContext | null) {
   return {
-    dispatch(trigger: ViewTrigger, actions: unknown, trustedInput?: true): void {
+    dispatch(trigger: ViewTrigger, actions: unknown, trustedInput?: true, row?: ViewRowGesture): void {
       silently(() => {
         if (!isViewTrigger(trigger) || !Array.isArray(actions)) return;
         const count = actions.length;
@@ -102,10 +111,14 @@ export function createViewActionDispatcher(readContext: () => ViewActionContext 
         const gesture = isViewGesture(trigger);
         const context = readContext();
         if (context === null) return;
+        const hasOneSetter = row !== undefined && actions.filter((action: unknown) =>
+          action !== null && typeof action === 'object' && Object.getOwnPropertyDescriptor(action, 'type')?.value === 'select').length === 1;
         for (let index = 0; index < count; index++) {
           silently(() => {
             if (Object.hasOwn(actions, index)) {
-              return dispatchAction(actions[index], trigger, gesture, trustedInput === true, context);
+              return dispatchAction(
+                actions[index], trigger, gesture, trustedInput === true, context, hasOneSetter ? row : undefined,
+              );
             }
           });
         }

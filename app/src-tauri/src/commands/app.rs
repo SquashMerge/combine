@@ -58,6 +58,7 @@ macro_rules! with_commands {
             panels::create_and_place,
             panels::save_setting,
             panels::set_selection,
+            panels::detail_modal_call,
             panels::request_page,
             panels::request_panel_refresh,
             panels::emit_panel_event,
@@ -75,7 +76,11 @@ macro_rules! with_commands {
 /// release their channels.
 fn close_streams(app: &AppHandle) {
     let closed = match app.try_state::<HostsService>() {
-        Some(service) => service.attachments().close_all_streams(&service.outbound()),
+        Some(service) => {
+            let outbound = service.outbound();
+            outbound.retire_details();
+            service.attachments().close_all_streams(&outbound)
+        }
         None => Vec::new(),
     };
     if let Some(sink) = app.try_state::<Arc<TauriTerminalSink>>() {
@@ -252,6 +257,254 @@ mod tests {
 
     impl SnapshotSink for Ignore {
         fn publish(&self, _: &HostsSnapshot) {}
+    }
+
+    #[test]
+    fn detail_invokes_use_the_registered_commands_and_exact_acknowledgements() {
+        use crate::hosts::panels::{SelectionOutcome, SessionPanels};
+        use combine_protocol::{
+            DetailModalState, DetailModalView, DetailOutcome, PanelKind, PanelState, PluginPanel,
+            SelectionSetOutcome, WireMessage,
+        };
+
+        let contract = ipc_contract();
+        let host = HostId("host-1".into());
+        let data = ShortTempDir::new();
+        let deps = ServiceDeps::system(
+            Arc::new(Ignore),
+            Arc::new(Ignore),
+            Arc::new(TauriTerminalSink::default()),
+        );
+        let service = HostsService::start(data.path(), deps, Arc::new(Ignore));
+        let outbound = service.outbound();
+        let (tx, rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        app.manage(service);
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |cmd: &str, args| {
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.into(),
+                },
+            )
+            .map(|response| response.deserialize::<Value>().unwrap())
+        };
+        let queued = || {
+            let Outgoing::Message(message) = rx.recv_timeout(Duration::from_secs(1)).unwrap()
+            else {
+                panic!("expected a single message");
+            };
+            message
+        };
+        let token = "0123456789abcdef0123456789abcdef";
+        let handle = "@detail/7/0";
+        let hash = "ef".repeat(32);
+        let manifest = "cd".repeat(32);
+        let result = "9007199254740993";
+        let generation = "18446744073709551614";
+        let mut selection = contract["setSelectionInvoke"]["args"].clone();
+        selection["detail"] = json!({
+            "token": token, "sourcePanel":"issues", "firstResultId":"18446744073709551615",
+            "rowResultId":result, "rowIndex":999, "targetGeneration":generation
+        });
+        assert!(
+            invoke("set_selection", selection.clone()).is_err(),
+            "no answered watch"
+        );
+        assert_eq!(
+            invoke("watch_layout", json!({"hostId":host.0,"space":"/work"})).unwrap(),
+            "1"
+        );
+        let ClientMessage::WatchLayout(watch) = queued() else {
+            panic!("watch")
+        };
+        registration.watch_answer(watch.request, &watch.space);
+        for (field, bad) in [
+            ("firstResultId", json!(1)),
+            ("rowResultId", json!("01")),
+            ("firstResultId", json!("18446744073709551616")),
+            ("targetGeneration", Value::Null),
+            ("rowIndex", json!(1000)),
+            ("token", json!("0123456789ABCDEF0123456789ABCDEF")),
+        ] {
+            let mut invalid = selection.clone();
+            invalid["detail"][field] = bad;
+            assert!(invoke("set_selection", invalid).is_err(), "{field}");
+        }
+        assert!(rx.try_recv().is_err());
+        let ack = invoke("set_selection", selection.clone()).unwrap();
+        assert_eq!(ack, "2");
+        let ClientMessage::SelectDetailRow(row) = queued() else {
+            panic!("row gesture")
+        };
+        assert_eq!(row.request, RequestId(2));
+        assert_eq!(row.source_panel, "issues");
+        assert_eq!(row.first_result_id, u64::MAX);
+        assert_eq!(row.row_result_id, 9_007_199_254_740_993);
+        assert_eq!(row.row_index, 999);
+        assert_eq!(row.target_generation, Some(u64::MAX - 1));
+        assert_eq!(row.value.as_str(), r#"{"id":18446744073709551615}"#);
+
+        let call_args = |call| {
+            json!({
+                "hostId":host.0,"nativeSession":"1","space":"/work","token":token,"call":call
+            })
+        };
+        let call = |body| invoke("detail_modal_call", call_args(body));
+        let sink = layout::TauriLayoutSink(app.handle().clone());
+        let state = registration
+            .detail_state(DetailModalState {
+                space: watch.space,
+                activation: row.request,
+                views: vec![DetailModalView {
+                    panel: handle.into(),
+                    title: "Issue detail".into(),
+                    state: PanelState::Validated,
+                    error: None,
+                    plugin: PluginPanel {
+                        reference: "gh@2/issue-detail".into(),
+                        manifest_hash: Some(manifest.clone()),
+                        kind: Some(PanelKind {
+                            id: "gh/issue-detail".into(),
+                            hash: hash.clone(),
+                        }),
+                        refresh: None,
+                        announcement: None,
+                        selection_empty: false,
+                    },
+                }],
+            })
+            .unwrap();
+        sink.session_panels(&host, 1, SessionPanels::Detail(state));
+        assert!(call(json!({"type":"get_kind","callId":1,"hash":hash})).is_err());
+        let (pending, admission) = registration
+            .take_selection_reply(
+                row.request,
+                Some(("/work", "selected_issue", true)),
+                Some(DetailOutcome::Opened),
+            )
+            .unwrap();
+        sink.session_panels(
+            &host,
+            1,
+            SessionPanels::DetailSelection {
+                pending,
+                admission,
+                outcome: SelectionOutcome::Semantic(SelectionSetOutcome::Applied {
+                    value: row.value,
+                }),
+            },
+        );
+
+        assert!(call(json!({"type":"adopt","callId":1})).is_err());
+        let mut stale = call_args(json!({"type":"adopt"}));
+        stale["nativeSession"] = json!("2");
+        assert!(invoke("detail_modal_call", stale).is_err());
+        let adopt = json!({"type":"adopt"});
+        assert_eq!(call(adopt.clone()).unwrap(), Value::Null);
+        assert!(
+            invoke(
+                "get_panel_result",
+                json!({
+                    "hostId":host.0, "space":"/work", "panel":handle, "resultId":result,
+                })
+            )
+            .is_err(),
+            "the ordinary port cannot read a private panel by handle"
+        );
+        let mut invokes = serde_json::Map::new();
+        invokes.insert("adopt".into(), json!({"args":call_args(adopt),"ack":null}));
+        assert!(call(json!({"type":"get_kind","callId":0,"hash":hash})).is_err());
+        assert!(call(json!({"type":"get_kind","callId":1,"hash":"not offered"})).is_err());
+        assert!(call(
+            json!({"type":"get_panel_result","callId":1,"panel":"issues","resultId":result})
+        )
+        .is_err());
+        assert!(
+            call(json!({"type":"get_panel_result","callId":1,"panel":handle,"resultId":1}))
+                .is_err()
+        );
+        assert!(call(
+            json!({"type":"request_panel_refresh","callId":1,"panel":handle,
+            "resultId":result,"targetGeneration":"+1","provenance":"gesture"})
+        )
+        .is_err());
+        let calls = [
+            (
+                "get_panel_result",
+                json!({"panel":handle,"resultId":result}),
+                json!({"panel":handle,"result_id":9_007_199_254_740_993_u64}),
+            ),
+            ("get_kind", json!({"hash":hash}), json!({"hash":hash})),
+            (
+                "get_execution_manifest",
+                json!({"panel":handle}),
+                json!({"panel":handle}),
+            ),
+            (
+                "approve_panel",
+                json!({"panel":handle,"manifestHash":manifest}),
+                json!({"panel":handle,"manifest_hash":manifest}),
+            ),
+            (
+                "request_panel_refresh",
+                json!({"panel":handle,"resultId":result,"targetGeneration":generation,"provenance":"gesture"}),
+                json!({"panel":handle,"result_id":9_007_199_254_740_993_u64,"target_generation":u64::MAX-1,"provenance":"gesture"}),
+            ),
+            (
+                "request_page",
+                json!({"panel":handle,"cursor":"next"}),
+                json!({"panel":handle,"cursor":"next"}),
+            ),
+        ];
+        for (index, (op, mut body, mut frame)) in calls.into_iter().enumerate() {
+            body["type"] = json!(op);
+            body["callId"] = json!(index + 1);
+            let ack = call(body.clone()).unwrap();
+            let request = (1u64 << 63) + 3 + index as u64;
+            assert_eq!(ack, request.to_string());
+            frame["type"] = json!(op);
+            frame["request"] = json!(request);
+            if op != "get_kind" {
+                frame["space"] = json!("/work");
+            }
+            let bytes = queued().encode().unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes[5..]).unwrap(), frame);
+            assert!(call(body.clone()).is_err(), "callId is single use");
+            invokes.insert(op.into(), json!({"args":call_args(body),"ack":ack}));
+        }
+        let retire = json!({"type":"retire"});
+        assert_eq!(call(retire.clone()).unwrap(), Value::Null);
+        assert!(
+            matches!(queued(), ClientMessage::RetireDetailModal(m) if m.space == "/work" && m.activation == row.request)
+        );
+        assert_eq!(call(retire.clone()).unwrap(), Value::Null);
+        assert!(rx.try_recv().is_err());
+        invokes.insert(
+            "retire".into(),
+            json!({"args":call_args(retire),"ack":null}),
+        );
+        app.state::<HostsService>().stop();
+
+        assert_eq!(contract["commands"]["detailModalCall"], "detail_modal_call");
+        assert_eq!(
+            contract["detailSelectionInvoke"],
+            json!({"args":selection,"ack":"2"})
+        );
+        assert_eq!(contract["detailModalCallInvokes"], Value::Object(invokes));
     }
 
     #[test]

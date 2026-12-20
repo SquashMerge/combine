@@ -58,7 +58,10 @@ use crate::ports::{
 };
 use combine_protocol::{KindDefinition, PanelKind, PanelState};
 
+mod detail_modal;
 mod paging;
+
+pub type RefDigest = [u8; 32];
 
 pub use paging::{KeptPage, PageRefusal, PageRunState, PAGES_MAX};
 use paging::{PendingPage, TargetPages};
@@ -228,6 +231,7 @@ pub struct ValidatedScheduledCompletion {
     result: ScheduledResult,
     refreshed: Option<ValidatedRefresh>,
     page: Option<ResultPage>,
+    row_refs: Option<Arc<[RefDigest]>>,
 }
 
 pub(in crate::core) struct ValidatedRefresh {
@@ -255,6 +259,7 @@ impl ScheduledValidation {
             result,
             refreshed,
             page: None,
+            row_refs: None,
         }
     }
 }
@@ -262,6 +267,11 @@ impl ScheduledValidation {
 impl ValidatedScheduledCompletion {
     pub(in crate::core) fn with_page(mut self, page: Option<ResultPage>) -> Self {
         self.page = page;
+        self
+    }
+
+    pub(in crate::core) fn with_row_refs(mut self, row_refs: Option<Arc<[RefDigest]>>) -> Self {
+        self.row_refs = row_refs;
         self
     }
 }
@@ -466,6 +476,8 @@ pub struct LastGood {
     pub errors: Option<usize>,
     pub text: Arc<str>,
     pub bytes: usize,
+    /// Ref digests in the result's original record order; not part of its wire bytes.
+    pub row_refs: Option<Arc<[RefDigest]>>,
     /// What the result is drawn by, and its hash.
     pub descriptor: Arc<RunDescriptor>,
     pub descriptor_hash: String,
@@ -487,6 +499,10 @@ pub struct ResultKind {
 impl LastGood {
     fn retained_bytes(&self) -> usize {
         self.bytes
+            + self
+                .row_refs
+                .as_ref()
+                .map_or(0, |refs| std::mem::size_of_val(refs.as_ref()))
             + self.effective_input.as_ref().map_or(0, |input| input.len())
             + self.kind.as_ref().map_or(0, |kind| {
                 kind.hash.len()
@@ -1351,6 +1367,7 @@ pub struct Scheduler {
     limits: SchedulerLimits,
     timing: SchedulerTiming,
     spaces: BTreeMap<SpaceId, SpaceSched>,
+    details: detail_modal::DetailModalTargets,
     /// The queued runs of each priority, by stamp; at most `queue_max` in all.
     queue: [BTreeMap<u64, TargetKey>; 3],
     /// The runs the full queue gave up, by stamp; each still waits at its own priority.
@@ -1595,7 +1612,8 @@ fn evaluate(
             ManifestRead::Default { key } | ManifestRead::Reference { key, .. } => key.clone(),
         })
         .collect();
-    let approved = approval_of(&view, &execution, &hash, panel, &resolution.params);
+    let history = (!panel.starts_with(combine_protocol::DETAIL_HANDLE_PREFIX)).then_some(panel);
+    let approved = approval_of(&view, &execution, &hash, history, &resolution.params);
     let problem = approved.is_none().then(|| Problem::untrusted(&hash));
     Evaluation {
         pending: false,
@@ -1638,7 +1656,7 @@ fn approval_of(
     view: &TrustView<'_>,
     manifest: &ExecutionManifest,
     hash: &str,
-    panel: &str,
+    panel: Option<&str>,
     params: &[ResolvedParam],
 ) -> Option<Origin> {
     view.approval(hash)
@@ -1661,7 +1679,7 @@ fn shared_kind_fallback_approved(
     };
     is_kind_missing(eval)
         && good.manifest_hash == prior.hash
-        && approval_of(view, &prior.manifest, &prior.hash, id, params).is_some()
+        && approval_of(view, &prior.manifest, &prior.hash, Some(id), params).is_some()
 }
 
 /// The built-in Events panel: runnable as soon as its params are valid, with no plugin, no
@@ -1788,6 +1806,7 @@ impl Scheduler {
             limits: settings.limits,
             timing: settings.timing,
             spaces: BTreeMap::new(),
+            details: detail_modal::DetailModalTargets::default(),
             queue: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
             deferred: BTreeMap::new(),
             next_stamp: 1,
@@ -2006,8 +2025,9 @@ impl Scheduler {
 
     /// Withdraws each run in flight that isn't its panel's current one: the panel is gone, has
     /// a newer run or request, or its generation moved on (it stopped being runnable, or its
-    /// manifest changed).
+    /// manifest changed), or it is a private page whose offered draw or tail was evicted.
     fn withdraw_stale(&mut self) {
+        self.drop_unbased_detail_pages();
         for slot in self.running.values_mut() {
             if slot.emitter_install.is_some()
                 && self
@@ -2066,10 +2086,17 @@ impl Scheduler {
     }
 
     fn panel(&self, key: &Key) -> Option<&PanelSched> {
-        self.spaces.get(&key.0)?.panels.get(&key.1)
+        self.spaces
+            .get(&key.0)?
+            .panels
+            .get(&key.1)
+            .or_else(|| self.details.entries.get(key).map(|detail| &detail.panel))
     }
 
     fn panel_mut(&mut self, key: &Key) -> Option<&mut PanelSched> {
+        if let Some(detail) = self.details.entries.get_mut(key) {
+            return Some(&mut detail.panel);
+        }
         self.spaces.get_mut(&key.0)?.panels.get_mut(&key.1)
     }
 
@@ -2163,6 +2190,14 @@ impl Scheduler {
                         target.fresh_result = None;
                         self.wire_changed.insert(space.clone());
                     }
+                }
+            }
+        }
+        for detail in self.details.entries.values_mut() {
+            if let Some(target) = detail.panel.clients.get_mut(&detail.owner) {
+                if target.drawn.is_some_and(|id| ids.contains(&id)) {
+                    target.drawn = None;
+                    target.fresh_result = None;
                 }
             }
         }
@@ -2429,11 +2464,29 @@ impl Scheduler {
         if released == 0 {
             return 0;
         }
+        self.release_replies(now, &mut publication);
+        self.withdraw_stale();
+        self.ingest_events(publication.bus, now);
+        self.tick(now);
+        released
+    }
+
+    pub(crate) fn release_detail_work(
+        &mut self,
+        now: Millis,
+        mut publication: PublicationContext<'_>,
+    ) {
+        self.release_replies(now, &mut publication);
+        self.pump(now);
+    }
+
+    fn release_replies(&mut self, now: Millis, publication: &mut PublicationContext<'_>) {
         for ticket in std::mem::take(&mut self.replied) {
             let Some(slot) = self.running.get(&ticket) else {
                 continue;
             };
-            if self.selection_bindings(&slot.key.panel.0).is_none() {
+            if self.selection_bindings(&slot.key.panel.0).is_none() || self.detail_paused(&slot.key)
+            {
                 self.replied.push(ticket);
                 continue;
             }
@@ -2444,12 +2497,8 @@ impl Scheduler {
             else {
                 continue;
             };
-            self.finish_terminal(ticket, reply, at, now, Some(&mut publication));
+            self.finish_terminal(ticket, reply, at, now, Some(publication));
         }
-        self.withdraw_stale();
-        self.ingest_events(publication.bus, now);
-        self.tick(now);
-        released
     }
 
     fn release_selection_gate(&mut self, accepted: &AcceptedSelectionTurn) -> bool {
@@ -2598,7 +2647,7 @@ impl Scheduler {
             file: &self.trust.file,
             overlay: &self.overlay,
         };
-        approval_of(&view, &prior.manifest, &prior.hash, id, params).is_some()
+        approval_of(&view, &prior.manifest, &prior.hash, Some(id), params).is_some()
     }
 
     fn recheck_kind_fallback(&mut self, key: &Key) -> bool {
@@ -2815,11 +2864,11 @@ impl Scheduler {
         }
         self.selection_bindings(space)
             .ok_or(SelectionReadRefusal::NotReady)?;
-        let entry = self
-            .spaces
-            .get(space)
-            .and_then(|sp| sp.panels.get(panel))
-            .ok_or(SelectionReadRefusal::Gone)?;
+        let key = (space.clone(), panel.to_owned());
+        if self.details.entries.contains_key(&key) && !self.detail_ready(&key, connection) {
+            return Err(SelectionReadRefusal::NotReady);
+        }
+        let entry = self.panel(&key).ok_or(SelectionReadRefusal::Gone)?;
         let target = entry
             .clients
             .get(&connection)
@@ -3801,14 +3850,10 @@ impl Scheduler {
     }
 
     fn refreshable(&self, key: &Key) -> Result<&PanelSched, RefreshRefusal> {
-        let sp = self
-            .spaces
-            .get(&key.0)
-            .ok_or(RefreshRefusal::Api(PanelApiError::UnknownSpace))?;
-        let entry = sp
-            .panels
-            .get(&key.1)
-            .ok_or(RefreshRefusal::NotPluginPanel)?;
+        if !self.spaces.contains_key(&key.0) {
+            return Err(RefreshRefusal::Api(PanelApiError::UnknownSpace));
+        }
+        let entry = self.panel(key).ok_or(RefreshRefusal::NotPluginPanel)?;
         let eval = entry.eval.as_ref().filter(|eval| !eval.pending);
         let eval = eval.ok_or(RefreshRefusal::Pending)?;
         if let Some(problem) = &eval.problem {
@@ -4913,6 +4958,11 @@ impl Scheduler {
     }
 
     fn runnable_target(&self, key: &TargetKey) -> bool {
+        if self.details.entries.contains_key(&key.panel)
+            && !matches!(key.audience, Audience::Client(id) if self.detail_ready(&key.panel, id))
+        {
+            return false;
+        }
         let Some(panel) = self.panel(&key.panel) else {
             return false;
         };
@@ -4962,7 +5012,11 @@ impl Scheduler {
         let Some(sp) = self.spaces.get_mut(&key.panel.0) else {
             return;
         };
-        let Some(panel) = sp.panels.get_mut(&key.panel.1) else {
+        let panel = match self.details.entries.get_mut(&key.panel) {
+            Some(detail) => Some(&mut detail.panel),
+            None => sp.panels.get_mut(&key.panel.1),
+        };
+        let Some(panel) = panel else {
             return;
         };
         let Some((eval, launch)) = panel
@@ -5178,7 +5232,7 @@ impl Scheduler {
         let space = &slot.key.panel.0;
         if slot.key.audience != Audience::Shared
             && self.current(slot, ticket)
-            && self.selection_bindings(space).is_none()
+            && (self.selection_bindings(space).is_none() || self.detail_paused(&slot.key))
             && self
                 .spaces
                 .get(space)
@@ -5211,6 +5265,10 @@ impl Scheduler {
         now: Millis,
         publication: Option<&mut PublicationContext<'_>>,
     ) -> bool {
+        // An earlier completion in this same turn may have evicted a private page's base or
+        // tail, so recheck before this one can publish or requeue: an unbased page stops being
+        // current here and its reply is discarded.
+        self.drop_unbased_detail_pages();
         let Some(slot) = self.free_ticket(ticket) else {
             return false;
         };
@@ -5281,7 +5339,8 @@ impl Scheduler {
         let mut result = completion.result;
         let page = completion.page;
         if result.outcome != RunOutcome::Failed {
-            let good = last_good(&slot.ran(), &result, replied_at);
+            let mut good = last_good(&slot.ran(), &result, replied_at);
+            good.row_refs = completion.row_refs;
             if !self.publish_validated(
                 slot,
                 good,
@@ -5340,6 +5399,7 @@ impl Scheduler {
         }
         let key = &slot.key.panel;
         let event = refresh
+            .filter(|_| !self.details.entries.contains_key(key))
             .zip(result.records)
             .map(|(refresh, count)| RefreshedEvent {
                 topic: refresh.topic,
@@ -5587,6 +5647,9 @@ impl Scheduler {
     /// A target changed. A client or explicit target changes only what its dependent panel shows
     /// a client, so its space is compared, not marked (#332).
     fn note_target(&mut self, key: &TargetKey) {
+        if self.details.entries.contains_key(&key.panel) {
+            return;
+        }
         if key.audience == Audience::Shared {
             self.note_space(&key.panel.0);
         } else {
@@ -5633,6 +5696,7 @@ impl Scheduler {
     fn timers(&self) -> impl Iterator<Item = (TargetKey, Millis)> + '_ {
         self.all_keys()
             .into_iter()
+            .chain(self.details.entries.keys().cloned())
             .flat_map(|panel| self.target_keys(&panel))
             .filter_map(|key| self.interval_deadline(&key).map(|due| (key, due)))
     }
@@ -5823,6 +5887,7 @@ fn last_good(ran: &Ran, result: &ScheduledResult, now: Millis) -> LastGood {
         records: result.records,
         errors: result.errors,
         bytes: text.len(),
+        row_refs: None,
         text,
         descriptor_hash: ran.descriptor.hash(),
         descriptor: Arc::clone(&ran.descriptor),

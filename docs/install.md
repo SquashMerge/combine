@@ -257,7 +257,7 @@ ls -l "$HOME/Library/Application Support/com.squashmerge.combined/combined.sock"
 
 The socket exists once the daemon has started. If it doesn't, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach herdr-core, exit 2 a configuration problem.
 
-From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` for version 22 and prints the reply, which holds `welcome` and the host's ID:
+From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` for version 22 and prints the reply, which holds `welcome` with `protocol_version:22` and the host's ID:
 
 ```sh
 printf '\000\000\000\047\001{"type":"hello","protocol_version":22}' \

@@ -6236,6 +6236,7 @@ fn the_largest_result_reply_fits_one_frame() {
         records: Some(0),
         errors: Some(0),
         bytes: text.len(),
+        row_refs: None,
         text: Arc::from(text.as_str()),
         descriptor_hash: descriptor_hash(&descriptor),
         descriptor: Arc::new(RunDescriptor::Registry(descriptor)),
