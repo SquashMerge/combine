@@ -33,7 +33,7 @@ use combined::rpc::ServeOptions;
 use combined::testing::{FakeConfig, FixedHostTrust};
 use daemon_support::{wait_until, WireClient, BEFORE_WRITE_TIMEOUT};
 use mcp_era::{params_in, Era};
-use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, RawMcp};
+use mcp_support::{cwd_caller, terminal_caller, wire_options, HeldBytes, McpWire, RawMcp};
 use panel_support::{
     markdown, named, settled_read_count, PanelRig, PanelServer, PanelServerConfig, Stall,
     StallingStore, ANSWER_WAIT,
@@ -257,8 +257,8 @@ fn a_backpressured_plugin_stream_skips_an_unread_event_on_removal_without_replay
     let head = witness.call("events/poll", json!({"name":PLUGIN}));
     assert!(head["result"]["cursor"].is_string(), "{head}");
 
-    let buffers = RawMcp::connect(&rig.socket).buffer_bytes();
     let mut socket = daemon_support::connect_and_never_read(&rig.socket);
+    let held = HeldBytes::cap(&socket);
     socket.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
     combine_protocol::write_message(
         &mut socket,
@@ -305,11 +305,14 @@ fn a_backpressured_plugin_stream_skips_an_unread_event_on_removal_without_replay
     let mut header = [0; 4];
     loop {
         socket.read_exact(&mut header).unwrap();
-        if u32::from_be_bytes(header) as usize > buffers + header.len() {
+        if u32::from_be_bytes(header) as usize > held.total() + header.len() {
             break;
         }
         let frame = read(&mut Cursor::new(header).chain(&mut socket));
-        assert!(on(&frame, &id, HEARTBEAT), "expected a large list: {frame}");
+        assert!(
+            on(&frame, &id, HEARTBEAT),
+            "expected a list larger than {held}: {frame}"
+        );
         assert!(Instant::now() < deadline, "no large catalogue reply");
     }
 
