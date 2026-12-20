@@ -809,8 +809,9 @@ export function drawTable(
     const rowIndex = String(position + 2);
     if (node.getAttribute('aria-rowindex') !== rowIndex) node.setAttribute('aria-rowindex', rowIndex);
     if (node.dataset.position !== String(position)) node.dataset.position = String(position);
-    const tabIndex = position === active ? 0 : -1;
-    if (node.tabIndex !== tabIndex) node.tabIndex = tabIndex;
+    // A fresh row's tabIndex already reads -1, but it needs the attribute to take focus.
+    const tabIndex = position === active ? '0' : '-1';
+    if (node.getAttribute('tabindex') !== tabIndex) node.setAttribute('tabindex', tabIndex);
     const top = `${position * ROW_HEIGHT}px`;
     if (node.style.top !== top) node.style.top = top;
     return node;
