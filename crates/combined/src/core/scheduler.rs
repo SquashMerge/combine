@@ -1912,8 +1912,9 @@ impl Scheduler {
 
     /// Withdraws each run in flight that isn't its panel's current one: the panel is gone, has
     /// a newer run or request, or its generation moved on (it stopped being runnable, or its
-    /// manifest changed).
+    /// manifest changed), or it is a private page whose offered draw or tail was evicted.
     fn withdraw_stale(&mut self) {
+        self.drop_unbased_detail_pages();
         let stale: Vec<RunTicket> = self
             .running
             .iter()

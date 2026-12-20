@@ -43,6 +43,53 @@ impl Scheduler {
             .is_some_and(|entry| !self.detail_ready(&key.panel, entry.owner))
     }
 
+    /// The last offered later page, if any, is still in the page cache.
+    fn detail_tail_retained(&self, space: &SpaceId, id: &str, later: &[u64]) -> bool {
+        later
+            .last()
+            .is_none_or(|tail| self.selection.pages.get_by_id(space, id, *tail).is_some())
+    }
+
+    /// A private continuation extends the exact draw and tail it was offered from. Page-cache
+    /// eviction leaves the kept IDs in place, so once either result is gone the pending page is
+    /// dropped: queued work never starts, an unclaimed run stops being current and is withdrawn
+    /// by `withdraw_stale`, and a claimed run's completion is discarded, not rerun. The ask then
+    /// reads `Superseded` once.
+    pub(super) fn drop_unbased_detail_pages(&mut self) {
+        let unbased: Vec<TargetKey> = self
+            .details
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                let target = entry.panel.clients.get(&entry.owner)?;
+                target.pages.pending.as_ref()?;
+                let based =
+                    target.drawn.is_some_and(|first| {
+                        self.selection
+                            .cache
+                            .get_by_id(&key.0, &key.1, first)
+                            .is_some()
+                    }) && self.detail_tail_retained(&key.0, &key.1, &target.later_page_ids());
+                (!based).then(|| TargetKey {
+                    panel: key.clone(),
+                    audience: Audience::Client(entry.owner),
+                })
+            })
+            .collect();
+        for key in unbased {
+            let Some(target) = self.target_mut(&key) else {
+                continue;
+            };
+            let dispatched = target.running.is_some();
+            target.pages.cancel_pending();
+            if !dispatched {
+                // Only the page run waits: admitting it took the target's single queue place.
+                self.unqueue(&key);
+            }
+            self.page_ends.insert(key.panel.0.clone());
+        }
+    }
+
     fn detail_source_kind(
         &self,
         space: &SpaceId,
@@ -454,11 +501,15 @@ impl Scheduler {
             {
                 entry.turn = None;
                 if let Some(ticket) = entry.panel.clients[&owner].running {
-                    if let Some(slot) = self.running.get_mut(&ticket).filter(|slot| {
-                        slot.page.is_some() && !slot.withdrawn && slot.reply.is_none()
-                    }) {
-                        // Only an unclaimed order can be withdrawn. Its exact generation
-                        // stays queued on Skipped; a claimed loader finishes once.
+                    if let Some(slot) = self
+                        .running
+                        .get_mut(&ticket)
+                        .filter(|slot| !slot.withdrawn && slot.reply.is_none())
+                    {
+                        // As a settings or lockfile reread withdraws the space: initial loads,
+                        // View refreshes and pages alike. Only an unclaimed order can be
+                        // withdrawn; its Skipped reply waits for the settled turn, which
+                        // requeues it only if it is still current. A claimed loader finishes once.
                         slot.withdrawn = true;
                         self.effects.push(SchedulerEffect::Cancel(ticket));
                         withdrawals.push(ticket);
@@ -662,9 +713,7 @@ impl Scheduler {
             .iter()
             .map(|page| page.result_id)
             .eq(later.iter().copied())
-            || later
-                .last()
-                .is_some_and(|tail| self.selection.pages.get_by_id(space, id, *tail).is_none())
+            || !self.detail_tail_retained(space, id, later)
         {
             return Err(PageRefusal::NotOffered);
         }
@@ -678,7 +727,10 @@ impl Scheduler {
         Ok(())
     }
 
-    /// A continuation may move the tail, but only its own run may do so for this reply.
+    /// A continuation may move the tail, but only its own run may do so for this reply. Its
+    /// offered base and tail must still be retained: `detail_draw` checks the base, and an
+    /// evicted append tail is no longer the prefix the reply would extend. A snapshot page
+    /// replaces its predecessor by design.
     pub(crate) fn detail_page_run(
         &self,
         space: &SpaceId,
@@ -700,10 +752,13 @@ impl Scheduler {
                     && tail.cursor.as_ref() == cursor
                     && tail.generation == generation
                     && match paging_of(&base.descriptor).map(|paging| paging.mode) {
-                        Some(PagingMode::Append) => prefix
-                            .iter()
-                            .map(|page| page.result_id)
-                            .eq(later.iter().copied()),
+                        Some(PagingMode::Append) => {
+                            prefix
+                                .iter()
+                                .map(|page| page.result_id)
+                                .eq(later.iter().copied())
+                                && self.detail_tail_retained(space, id, later)
+                        }
                         Some(PagingMode::Snapshot) => prefix.is_empty(),
                         None => false,
                     }
@@ -716,6 +771,7 @@ impl Scheduler {
                         .iter()
                         .map(|page| page.result_id)
                         .eq(later.iter().copied())
+                    && self.detail_tail_retained(space, id, later)
             }
         };
         if !exact {

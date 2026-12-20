@@ -181,7 +181,8 @@ struct ConnState {
     panel_out: VecDeque<PanelOut>,
     selection_out: VecDeque<DaemonMessage>,
     detail: DetailConnection,
-    /// The `request_page` requests admitted and not answered, at most [`PAGE_REQUESTS_MAX`].
+    /// The ordinary `request_page` requests admitted and not answered. With the private ones in
+    /// `detail.pages` they are at most [`PAGE_REQUESTS_MAX`].
     page_asks: Vec<PageAsk>,
     /// A page run in a space of one of `page_asks` ended, or something announced there changed,
     /// since the last flush, so an ask may be answerable.
@@ -273,6 +274,9 @@ struct DetailKindAsk {
     space: SpaceId,
     owner: (RequestId, u64),
     grants: Vec<DetailKindGrant>,
+    /// The watch generation, when public authority also granted the hash at intake. That
+    /// lookup is rechecked as an ordinary `KindOut` would be; the private grants never widen it.
+    public: Option<u64>,
 }
 
 enum DetailKindGrant {
@@ -292,6 +296,21 @@ impl DetailKindAsk {
         &self,
         reader: DetailReader<'a>,
     ) -> Result<&'a KindDefinition, SelectionReadRefusal> {
+        if let Some(definition) = self
+            .public
+            .filter(|admitted| {
+                *admitted == reader.watch_generation
+                    && reader.terminals.space_listed(&self.space)
+                    && reader.layouts.watched(reader.conn) == Some(&self.space)
+            })
+            .and_then(|_| {
+                reader
+                    .scheduler
+                    .client_kind_definition(&self.space, reader.conn, &self.get.hash)
+            })
+        {
+            return Ok(definition);
+        }
         let active = reader
             .active(&self.space, self.owner)
             .ok_or(SelectionReadRefusal::Gone)?;
@@ -424,6 +443,7 @@ struct DetailReader<'a> {
     scheduler: &'a Scheduler,
     conn: ConnectionId,
     epoch: u64,
+    watch_generation: u64,
     active: Option<&'a ActiveDetail>,
 }
 
@@ -502,6 +522,17 @@ impl ResultOut {
 
 const DETAIL_HANDLES_MAX: usize = 64;
 
+/// Panel control replies a connection is owed: those queued in order and the private kind
+/// reads parked for readiness. One `watch_answer_limit` bounds them together.
+fn panel_replies(state: &ConnState) -> usize {
+    state.panel_out.len() + state.detail.kinds.len()
+}
+
+/// Admitted `request_page` asks, ordinary and private. [`PAGE_REQUESTS_MAX`] bounds them together.
+fn page_asks_held(state: &ConnState) -> usize {
+    state.page_asks.len() + state.detail.pages.len()
+}
+
 #[derive(Default)]
 struct DetailConnection {
     epoch: u64,
@@ -510,7 +541,8 @@ struct DetailConnection {
     active: Option<ActiveDetail>,
     retired: Option<DetailModalState>,
     approvals: BTreeMap<RequestId, PendingDetailApproval>,
-    /// Passive requests are bounded separately from ordinary panel control and page asks.
+    /// Private reads parked for readiness. Kinds share the panel control reply limit and pages
+    /// the page ask limit with the ordinary lanes; only their order is separate.
     kinds: VecDeque<DetailKindAsk>,
     pages: Vec<DetailPageAsk>,
 }
@@ -3257,7 +3289,17 @@ impl Server {
             return;
         };
         state.panel_out.push_back(item);
-        if state.panel_out.len() > self.options.watch_answer_limit {
+        self.shed_panel_overflow(conn);
+    }
+
+    /// Disconnects `conn` once it holds more than `watch_answer_limit` panel control replies,
+    /// counting the private kind reads parked for readiness with the ordered ones.
+    fn shed_panel_overflow(&mut self, conn: ConnectionId) {
+        if self
+            .conns
+            .get(&conn)
+            .is_some_and(|state| panel_replies(state) > self.options.watch_answer_limit)
+        {
             eprintln!(
                 "combined: connection {} left more than {} panel replies unread; disconnecting",
                 conn.0, self.options.watch_answer_limit
@@ -3376,7 +3418,7 @@ impl Server {
             };
             server.queue_panel_out(conn, PanelOut::Error(error));
         };
-        if state.page_asks.len() >= PAGE_REQUESTS_MAX {
+        if page_asks_held(state) >= PAGE_REQUESTS_MAX {
             let message =
                 format!("too many page requests in flight; the limit is {PAGE_REQUESTS_MAX}");
             return refuse(self, ErrorCode::InvalidRequest, message);
@@ -3430,7 +3472,7 @@ impl Server {
             cursor,
         } = page;
         let space = SpaceId(space);
-        if state.detail.pages.len() >= PAGE_REQUESTS_MAX {
+        if page_asks_held(state) >= PAGE_REQUESTS_MAX {
             let message =
                 format!("too many page requests in flight; the limit is {PAGE_REQUESTS_MAX}");
             return self.queue_panel_out(conn, PanelOut::Error(invalid_request(request, message)));
@@ -3530,7 +3572,7 @@ impl Server {
         now: Millis,
     ) {
         let Some(state) = self.conns.get(&conn).filter(|state| {
-            !state.closing && state.panel_out.len() < self.options.watch_answer_limit
+            !state.closing && panel_replies(state) < self.options.watch_answer_limit
         }) else {
             return;
         };
@@ -3663,43 +3705,40 @@ impl Server {
     }
 
     fn get_kind(&mut self, conn: ConnectionId, get: GetKind) {
-        let Some(state) = self.conns.get_mut(&conn) else {
+        let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) else {
             return;
         };
         let space = self.layouts.watched(conn).cloned();
-        if let Some((space, active)) =
-            space
-                .as_ref()
-                .zip(state.detail.active.as_ref())
-                .filter(|(space, active)| {
-                    active.row.space == space.0
-                        && self.terminals.space_listed(space)
-                        && is_hex_hash(&get.hash)
-                        && self
-                            .scheduler
-                            .client_kind_definition(space, conn, &get.hash)
-                            .is_none()
-                })
-        {
-            let grants = detail_kind_grants(&self.scheduler, space, conn, active, &get.hash);
-            if !grants.is_empty() {
-                if state.detail.kinds.len() >= self.options.watch_answer_limit {
-                    eprintln!(
-                        "combined: connection {} left more than {} detail kind replies unread; disconnecting",
-                        conn.0, self.options.watch_answer_limit
-                    );
-                    self.driver.core_mut().disconnect(conn, self.clock.now());
-                    self.remove(conn);
-                } else {
-                    state.detail.kinds.push_back(DetailKindAsk {
-                        get,
-                        space: space.clone(),
-                        owner: (active.row.request, state.detail.epoch),
-                        grants,
-                    });
-                }
-                return;
-            }
+        // The public lookup stays independent. A private grant is captured whenever one exists,
+        // even beside public authority, so a reread that withdraws the public one before the
+        // flush still leaves this exact grant, never a successor's.
+        let private = space
+            .as_ref()
+            .zip(state.detail.active.as_ref())
+            .filter(|(space, active)| {
+                active.row.space == space.0
+                    && self.terminals.space_listed(space)
+                    && is_hex_hash(&get.hash)
+            })
+            .map(|(space, active)| {
+                let grants = detail_kind_grants(&self.scheduler, space, conn, active, &get.hash);
+                (space, (active.row.request, state.detail.epoch), grants)
+            })
+            .filter(|(_, _, grants)| !grants.is_empty());
+        if let Some((space, owner, grants)) = private {
+            let public = self
+                .scheduler
+                .client_kind_definition(space, conn, &get.hash)
+                .is_some()
+                .then_some(state.watch_generation);
+            state.detail.kinds.push_back(DetailKindAsk {
+                get,
+                space: space.clone(),
+                owner,
+                grants,
+                public,
+            });
+            return self.shed_panel_overflow(conn);
         }
         let item = KindOut {
             get,
@@ -4049,7 +4088,7 @@ impl Server {
     /// The panel replies `conn` is owed or has left unread.
     fn client_replies_held(&self, conn: ConnectionId) -> usize {
         let unread = self.conns.get(&conn).map_or(0, |state| {
-            state.panel_out.len() + state.selection_out.len() + state.approvals + state.saves
+            panel_replies(state) + state.selection_out.len() + state.approvals + state.saves
         });
         let waiting = self
             .panel_deferred
@@ -4275,6 +4314,7 @@ impl Server {
                 scheduler: &self.scheduler,
                 conn: *conn,
                 epoch: state.detail.epoch,
+                watch_generation: state.watch_generation,
                 active: state.detail.active.as_ref(),
             };
             core.has_output(*conn)
@@ -6129,6 +6169,7 @@ impl Server {
                 scheduler: &self.scheduler,
                 conn,
                 epoch: state.detail.epoch,
+                watch_generation: state.watch_generation,
                 active: private,
             };
             state.detail.kinds.retain(|ask| {
@@ -9076,6 +9117,538 @@ mod tests {
             assert!(state.pages.is_empty());
             assert_eq!(rig.engine.runs(), 2);
             assert!(!rig.server.has_pending(rig.server.clock.now()));
+        }
+
+        /// Lets an eligible flush go out at once and clears the startup layout work, so each
+        /// later reply is caused by the step under test.
+        async fn settle_writer_idle(rig: &mut Rig, writer: &mut HeldWriter) {
+            rig.server.schedule = FlushSchedule::new(Duration::ZERO);
+            tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.drain_layout_lane())
+                .await
+                .unwrap()
+                .unwrap();
+            rig.server.settle().await.unwrap();
+            while !writer.queue.is_empty() {
+                writer.batch();
+            }
+        }
+
+        fn drain_writer(writer: &mut HeldWriter) -> Vec<DaemonMessage> {
+            let mut messages = Vec::new();
+            while !writer.queue.is_empty() {
+                messages.extend(writer.batch());
+            }
+            messages
+        }
+
+        fn page_replies(messages: &[DaemonMessage], request: u64) -> Vec<PageRequestedOutcome> {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    DaemonMessage::PageRequested(reply) if reply.request == RequestId(request) => {
+                        Some(reply.outcome.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn detail_writer_paired_kind_keeps_its_private_grant_beside_lapsed_public_authority()
+        {
+            for file in [SpaceFile::Settings, SpaceFile::Lock] {
+                let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+                let view = published_private_view(&mut rig, owner, &mut writer, source);
+                let hash = view.plugin.kind.as_ref().unwrap().hash.clone();
+                settle_writer_idle(&mut rig, &mut writer).await;
+                // An ordinary panel grants the same hash when the kind is asked for.
+                read_plugin(&mut rig, "ordinary", "focus@1/popup");
+                assert!(rig
+                    .server
+                    .scheduler
+                    .client_kind_definition(&rig.space, owner, &hash)
+                    .is_some());
+                writer_kind(&mut rig, owner, 5, &hash);
+                rig.server.file_changed(FileChange {
+                    space: rig.space.clone(),
+                    path: file.path().to_owned(),
+                });
+                assert!(
+                    rig.server
+                        .scheduler
+                        .client_kind_definition(&rig.space, owner, &hash)
+                        .is_none(),
+                    "{file:?}: the reread withdraws the public grant before the flush"
+                );
+                rig.server.settle().await.unwrap();
+                let paused = drain_writer(&mut writer);
+                assert!(
+                    paused.iter().all(|message| !matches!(message,
+                        DaemonMessage::Kind(kind) if kind.request == RequestId(5))
+                        && !matches!(message,
+                            DaemonMessage::Error(error) if error.request == Some(RequestId(5)))),
+                    "{file:?}: the captured private grant waits: {paused:?}"
+                );
+                assert!(!rig.server.has_pending(rig.server.clock.now()));
+
+                finish_writer_reread(&mut rig).await;
+                let batch = drain_writer(&mut writer);
+                let replies = batch
+                    .iter()
+                    .filter(|message| {
+                        matches!(message, DaemonMessage::Kind(kind) if kind.request == RequestId(5))
+                            || matches!(message,
+                                DaemonMessage::Error(error) if error.request == Some(RequestId(5)))
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    matches!(replies.as_slice(), [DaemonMessage::Kind(kind)] if kind.hash == hash),
+                    "{file:?}: one kind reply after settle: {batch:?}"
+                );
+                assert!(batch.iter().all(|message| !matches!(
+                    message,
+                    DaemonMessage::DetailModalState(_) | DaemonMessage::DetailRowSelected(_)
+                )));
+                let state = &rig.server.conns[&owner].detail;
+                assert_eq!(state.active.as_ref().unwrap().row.request, RequestId(3));
+                assert!(state.kinds.is_empty());
+                assert!(!rig.server.has_pending(rig.server.clock.now()));
+            }
+        }
+
+        #[tokio::test]
+        async fn detail_writer_layout_reread_fences_unclaimed_view_loads() {
+            use crate::testing::ANSWER_WAIT;
+
+            for case in ["initial", "refresh", "retired"] {
+                let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+                settle_writer_idle(&mut rig, &mut writer).await;
+                let space = rig.space.0.clone();
+                let refresh =
+                    |handle: &str, request, offered: &combine_protocol::ResultAnnouncement| {
+                        ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                            request: RequestId(request),
+                            space: space.clone(),
+                            panel: handle.to_owned(),
+                            result_id: offered.result_id,
+                            target_generation: offered.target_generation,
+                            provenance: PanelRefreshProvenance::Gesture,
+                        })
+                    };
+                let (order, offered) = if case == "refresh" {
+                    let view = published_private_view(&mut rig, owner, &mut writer, source);
+                    let offered = view.plugin.announcement.clone().unwrap();
+                    let message = refresh(&view.panel, 4, &offered);
+                    rig.server.handle_event(ConnEvent::Message(owner, message));
+                    rig.server.flush(rig.server.clock.now());
+                    assert!(writer.batch().iter().any(|message| matches!(message,
+                        DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(4)
+                            && reply.outcome == PanelRefreshRequestedOutcome::Admitted)));
+                    (rig.orders(), Some(offered))
+                } else {
+                    writer_row(&mut rig, owner, 3, source, 0);
+                    approve_proposed_view(&mut rig, owner);
+                    rig.server.flush(rig.server.clock.now());
+                    assert_eq!(writer_receipt(&writer.batch(), 3).0, DetailOutcome::Opened);
+                    rig.server.scheduler.tick(rig.server.clock.now());
+                    (rig.orders(), None)
+                };
+                let order = order
+                    .into_iter()
+                    .find(|order| order.panel.starts_with(DETAIL_HANDLE_PREFIX))
+                    .unwrap_or_else(|| panic!("{case}: one private View run is dispatched"));
+                let handle = order.panel.clone();
+                // The fence the worker would claim, as the loop makes it for a Run effect.
+                let fence = fence_for(&mut rig.server.run_fences, order.ticket);
+
+                rig.server.file_changed(FileChange {
+                    space: rig.space.clone(),
+                    path: LAYOUT_FILE.to_owned(),
+                });
+                assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+                assert!(
+                    fence.is_cancelled(),
+                    "{case}: the layout pause withdraws the unclaimed View run"
+                );
+                assert!(
+                    !fence.claim_start(),
+                    "{case}: no worker claims it while paused"
+                );
+                if case == "retired" {
+                    rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::RetireDetailModal(RetireDetailModal {
+                            space: rig.space.0.clone(),
+                            activation: RequestId(3),
+                        }),
+                    ));
+                }
+                if let Some(offered) = &offered {
+                    // A gesture refused while paused is not replayed by the settled turn.
+                    let message = refresh(&handle, 5, offered);
+                    rig.server.handle_event(ConnEvent::Message(owner, message));
+                }
+                // The worker reports the withdrawn order, as Wake::RunDone applies it.
+                rig.server.run_fences.remove(&order.ticket);
+                rig.server
+                    .scheduler
+                    .apply_skipped(order.ticket, rig.server.clock.now());
+                rig.server.settle().await.unwrap();
+                let paused = drain_writer(&mut writer);
+                if offered.is_some() {
+                    assert_writer_error(&paused, 5, ErrorCode::InvalidRequest);
+                }
+                assert!(
+                    paused.iter().all(|message| !matches!(
+                        message,
+                        DaemonMessage::PanelRefreshRequested(_)
+                    ) && !matches!(message, DaemonMessage::DetailModalState(state)
+                        if !state.views.is_empty())),
+                    "{case}: {paused:?}"
+                );
+                assert!(rig.server.run_fences.is_empty(), "{case}");
+                assert_eq!(rig.engine.runs(), 0, "{case}");
+                assert!(!rig.server.has_pending(rig.server.clock.now()));
+
+                finish_writer_reread(&mut rig).await;
+                if case == "retired" {
+                    // Recovery is only for still-current work.
+                    assert!(rig.server.run_fences.is_empty());
+                    assert_eq!(rig.engine.runs(), 0);
+                    assert!(drain_writer(&mut writer).iter().all(|message| !matches!(
+                        message,
+                        DaemonMessage::DetailModalState(_)
+                            | DaemonMessage::PanelRefreshRequested(_)
+                    )));
+                    continue;
+                }
+                // The held writer only takes a batch once empty, so drain the settled turn's.
+                let resumed = drain_writer(&mut writer);
+                assert!(resumed
+                    .iter()
+                    .all(|message| !matches!(message, DaemonMessage::PanelRefreshRequested(_))));
+                let engine = rig.engine.clone();
+                assert!(tokio::time::timeout(
+                    ANSWER_WAIT,
+                    tokio::task::spawn_blocking(move || engine.wait_for_runs(1)),
+                )
+                .await
+                .unwrap()
+                .unwrap());
+                let [(&retry, fence)] = rig.server.run_fences.iter().collect::<Vec<_>>()[..] else {
+                    panic!("{case}: one replacement dispatch for the skipped View run");
+                };
+                assert_ne!(retry, order.ticket);
+                assert!(fence.claim_start());
+                assert!(rig.engine.run(0).request.page.is_none());
+                let payload = json!({"type":"combine/issue_detail@1","records":[]}).to_string();
+                rig.engine
+                    .finish(0, Ok(HeldLoaderEngine::returned(&payload, START_WALL_MS)));
+                let done = tokio::time::timeout(ANSWER_WAIT, rig.server.runs.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let RunDone::Finished {
+                    ticket,
+                    panel,
+                    result,
+                    ..
+                } = done
+                else {
+                    panic!("{case}: the requeued View run finishes");
+                };
+                assert_eq!((ticket, &panel), (retry, &handle));
+                rig.server.run_fences.remove(&ticket);
+                rig.server
+                    .complete_run(ticket, *result, rig.server.clock.now());
+                rig.server.settle().await.unwrap();
+                let batch = drain_writer(&mut writer);
+                assert!(
+                    batch.iter().any(|message| matches!(message,
+                        DaemonMessage::DetailModalState(snapshot)
+                        if snapshot.activation == RequestId(3) && snapshot.views.iter().any(|view|
+                            view.panel == handle && view.plugin.announcement.as_ref().is_some_and(
+                                |result| offered.as_ref().is_none_or(|old| old.result_id != result.result_id))))),
+                    "{case}: the settled run publishes once: {batch:?}"
+                );
+                assert!(batch
+                    .iter()
+                    .all(|message| !matches!(message, DaemonMessage::PanelRefreshRequested(_))));
+                assert_eq!(rig.engine.runs(), 1, "{case}: no replayed gesture");
+                assert!(rig.server.run_fences.is_empty());
+                assert!(!rig.server.has_pending(rig.server.clock.now()));
+            }
+        }
+
+        #[tokio::test]
+        async fn detail_writer_admitted_continuation_ends_when_its_tail_is_evicted() {
+            use crate::testing::ANSWER_WAIT;
+
+            for claimed in [false, true] {
+                let (mut rig, owner, mut writer, source) = detail_writer_source(Some(1)).await;
+                let view = publish_private_draw(
+                    &mut rig,
+                    owner,
+                    &mut writer,
+                    source,
+                    private_diff("base", Some("later")),
+                );
+                let load_page = |rig: &mut Rig, request, panel: &str, cursor: &str, payload| {
+                    writer_page(rig, owner, request, panel, cursor);
+                    rig.server.scheduler.tick(rig.server.clock.now());
+                    let order = rig
+                        .orders()
+                        .into_iter()
+                        .find(|order| order.panel == panel)
+                        .expect("the exact offered cursor was admitted");
+                    writer_finish(rig, &order, payload);
+                };
+                load_page(
+                    &mut rig,
+                    4,
+                    &view.panel,
+                    "later",
+                    private_diff("later", Some("third")),
+                );
+                rig.server.flush(rig.server.clock.now());
+                writer.batch();
+                let offer = rig.server.conns[&owner]
+                    .detail
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .offers[&view.panel]
+                    .clone();
+                let [tail] = offer.later_pages[..] else {
+                    panic!("one retained later page");
+                };
+                assert_eq!(
+                    rig.server.scheduler.page_cache_ids(&rig.space, &view.panel),
+                    [tail]
+                );
+                settle_writer_idle(&mut rig, &mut writer).await;
+
+                // The continuation from the retained tail is admitted and dispatched.
+                writer_page(&mut rig, owner, 6, &view.panel, "third");
+                assert!(matches!(
+                    &rig.server.conns[&owner].detail.pages[..],
+                    [ask] if matches!(ask.state, DetailPageState::Running(_))
+                ));
+                rig.server.settle().await.unwrap();
+                let engine = rig.engine.clone();
+                assert!(tokio::time::timeout(
+                    ANSWER_WAIT,
+                    tokio::task::spawn_blocking(move || engine.wait_for_runs(1)),
+                )
+                .await
+                .unwrap()
+                .unwrap());
+                assert_eq!(
+                    rig.engine.run(0).request.page.unwrap().cursor.as_deref(),
+                    Some("third")
+                );
+                let (&ticket, fence) = rig.server.run_fences.iter().next().unwrap();
+                if claimed {
+                    // The worker has started the loader.
+                    assert!(fence.claim_start());
+                } else {
+                    rig.server.file_changed(FileChange {
+                        space: rig.space.clone(),
+                        path: LAYOUT_FILE.to_owned(),
+                    });
+                    assert!(rig.engine.cancelled(0));
+                    rig.engine.finish(0, Err(LoaderEngineError::Cancelled));
+                    let done = tokio::time::timeout(ANSWER_WAIT, rig.server.runs.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        matches!(done, RunDone::Skipped { ticket: skipped } if skipped == ticket)
+                    );
+                    rig.server.run_fences.remove(&ticket);
+                    rig.server
+                        .scheduler
+                        .apply_skipped(ticket, rig.server.clock.now());
+                    rig.server.settle().await.unwrap();
+                    assert!(page_replies(&drain_writer(&mut writer), 6).is_empty());
+                }
+
+                // A public append evicts the private tail from the one-entry page cache.
+                load_page(
+                    &mut rig,
+                    10,
+                    "issues",
+                    "second",
+                    json!({"type":"combine/issue@1","records":[issue_row(9)],
+                        "page":{"next_cursor":null,"truncated":false}}),
+                );
+                assert!(rig
+                    .server
+                    .scheduler
+                    .page_cache_ids(&rig.space, &view.panel)
+                    .is_empty());
+                rig.server.settle().await.unwrap();
+                let settled = drain_writer(&mut writer);
+                assert_eq!(
+                    page_replies(&settled, 6),
+                    [PageRequestedOutcome::Superseded],
+                    "claimed {claimed}: the original request settles once: {settled:?}"
+                );
+
+                if claimed {
+                    let payload = private_diff("fourth", None).to_string();
+                    rig.engine
+                        .finish(0, Ok(HeldLoaderEngine::returned(&payload, START_WALL_MS)));
+                    let done = tokio::time::timeout(ANSWER_WAIT, rig.server.runs.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let RunDone::Finished {
+                        ticket: finished,
+                        result,
+                        ..
+                    } = done
+                    else {
+                        panic!("the claimed run finishes");
+                    };
+                    assert_eq!(finished, ticket);
+                    rig.server.run_fences.remove(&finished);
+                    rig.server
+                        .complete_run(finished, *result, rig.server.clock.now());
+                    rig.server.settle().await.unwrap();
+                } else {
+                    finish_writer_reread(&mut rig).await;
+                }
+                let later = drain_writer(&mut writer);
+                assert!(
+                    page_replies(&later, 6).is_empty(),
+                    "claimed {claimed}: no second reply: {later:?}"
+                );
+                assert_eq!(rig.engine.runs(), 1, "claimed {claimed}: nothing reruns");
+                assert!(rig.server.run_fences.is_empty());
+                assert!(
+                    rig.server
+                        .scheduler
+                        .page_cache_ids(&rig.space, &view.panel)
+                        .is_empty(),
+                    "claimed {claimed}: the stale continuation publishes nothing"
+                );
+                let state = &rig.server.conns[&owner].detail;
+                assert_eq!(state.active.as_ref().unwrap().offers[&view.panel], offer);
+                assert!(state.pages.is_empty());
+                assert!(!rig.server.has_pending(rig.server.clock.now()));
+            }
+        }
+
+        #[tokio::test]
+        async fn detail_writer_private_lanes_share_the_connection_reply_budgets() {
+            let (mut rig, owner, mut writer, source) = detail_writer_source(Some(3)).await;
+            let view = publish_private_draw(
+                &mut rig,
+                owner,
+                &mut writer,
+                source,
+                private_diff("base", Some("next")),
+            );
+            let hash = view.plugin.kind.as_ref().unwrap().hash.clone();
+            settle_writer_idle(&mut rig, &mut writer).await;
+            // A layout reread pauses every private read of the owner.
+            rig.server.layouts.apply_change(&rig.space);
+
+            // Four page asks per connection, across both lanes.
+            for request in 4..=6 {
+                writer_page(&mut rig, owner, request, &view.panel, "next");
+            }
+            writer_page(&mut rig, owner, 7, "issues", "second");
+            let state = &rig.server.conns[&owner];
+            assert_eq!((state.detail.pages.len(), state.page_asks.len()), (3, 1));
+            writer_page(&mut rig, owner, 8, &view.panel, "next");
+            writer_page(&mut rig, owner, 9, "issues", "second");
+            rig.server.scheduler.tick(rig.server.clock.now());
+            let order = rig
+                .orders()
+                .into_iter()
+                .find(|order| order.panel == "issues")
+                .expect("the ordinary page runs beside the parked private ones");
+            writer_finish(
+                &mut rig,
+                &order,
+                json!({"type":"combine/issue@1","records":[issue_row(9)],
+                    "page":{"next_cursor":null,"truncated":false}}),
+            );
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            for request in [8, 9] {
+                assert!(
+                    batch.iter().any(|message| matches!(message,
+                        DaemonMessage::Error(error) if error.request == Some(RequestId(request))
+                            && error.message.starts_with("too many page requests"))),
+                    "{request}: {batch:?}"
+                );
+            }
+            assert!(matches!(
+                page_replies(&batch, 7)[..],
+                [PageRequestedOutcome::Published { .. }]
+            ));
+            for request in 4..=6 {
+                assert!(page_replies(&batch, request).is_empty());
+            }
+            let state = &rig.server.conns[&owner];
+            assert_eq!((state.detail.pages.len(), state.page_asks.len()), (3, 0));
+            // Parked private asks alone don't arm another flush.
+            assert!(!rig.server.has_pending(rig.server.clock.now()));
+
+            // Parked private kinds count against the panel control reply limit.
+            rig.server.options.watch_answer_limit = 4;
+            for request in 20..=22 {
+                writer_kind(&mut rig, owner, request, &hash);
+            }
+            let space = rig.space.0.clone();
+            let get = |request| {
+                ClientMessage::GetPanel(GetPanel {
+                    request: RequestId(request),
+                    space: space.clone(),
+                    panel: "issues".to_owned(),
+                })
+            };
+            rig.server.handle_event(ConnEvent::Message(owner, get(23)));
+            let state = &rig.server.conns[&owner];
+            assert_eq!((state.detail.kinds.len(), state.panel_out.len()), (3, 1));
+            // A View refresh owes an answer that no longer fits, so it is shed.
+            let offered = view.plugin.announcement.clone().unwrap();
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                    request: RequestId(24),
+                    space: rig.space.0.clone(),
+                    panel: view.panel.clone(),
+                    result_id: offered.result_id,
+                    target_generation: offered.target_generation,
+                    provenance: PanelRefreshProvenance::Gesture,
+                }),
+            ));
+            assert_eq!(rig.server.conns[&owner].panel_out.len(), 1);
+            rig.server.flush(rig.server.clock.now());
+            let batch = writer.batch();
+            assert_writer_error(&batch, 23, ErrorCode::InvalidRequest);
+            assert!(batch
+                .iter()
+                .all(|message| !matches!(message, DaemonMessage::Kind(_))
+                    && !matches!(message, DaemonMessage::Error(error)
+                    if error.request.is_some_and(|id| (20..=22).contains(&id.0) || id.0 == 24))));
+            assert_eq!(rig.server.conns[&owner].detail.kinds.len(), 3);
+            assert!(!rig.server.has_pending(rig.server.clock.now()));
+
+            writer_kind(&mut rig, owner, 25, &hash);
+            assert!(
+                rig.server.conns.contains_key(&owner),
+                "four replies fit the limit"
+            );
+            rig.server.handle_event(ConnEvent::Message(owner, get(26)));
+            assert!(
+                !rig.server.conns.contains_key(&owner),
+                "a fifth reply in either lane passes the limit"
+            );
         }
 
         #[tokio::test]
