@@ -6276,6 +6276,7 @@ impl Server {
     /// A file under `.workspace/` of `space` changed. It is applied at once when the lane is
     /// idle, and when it is next idle otherwise.
     fn panel_change(&mut self, space: SpaceId, path: String) {
+        self.revoke_for_panel_change(&space, &path);
         if self.panel_lane_idle() {
             self.panel_turn(|server| {
                 let now = server.clock.now();
@@ -6283,6 +6284,24 @@ impl Server {
             });
         } else {
             self.panel_deferred.push_back(Deferred::Change(space, path));
+        }
+    }
+
+    /// A known change to the panels folder, or to a panel placed in the space's layout (the
+    /// modal's source, or one that could pin it), withdraws the space's pending private
+    /// approvals as it becomes known: the reread it schedules lands only after a worker could
+    /// claim, so a later recheck would still find the old manifest exposed. A change to a panel
+    /// the layout doesn't place can't change a modal, and lets them pass.
+    fn revoke_for_panel_change(&self, space: &SpaceId, path: &str) {
+        let panel = path
+            .strip_prefix(PANELS_DIR)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|id| PanelId::new(id).ok());
+        let unplaced = self.layouts.authoritative(space).is_some()
+            && panel.is_some_and(|panel| !self.layouts.is_placed(space, &panel));
+        if !unplaced {
+            self.revoke_detail_approvals(space);
         }
     }
 
@@ -11906,17 +11925,28 @@ mod tests {
             });
         }
 
-        /// A pending private approval is withdrawn by what changes the modal, not by every panel
-        /// store turn: the panel timer and an equal reread leave it to be written (#372).
+        /// A pending private approval is withdrawn by what can change the modal, not by every
+        /// panel store turn (#372). The panel timer, an equal reread and a change to a panel the
+        /// layout doesn't place leave it to be written. A known change to the source panel
+        /// withdraws it as the notification arrives, so a worker released before the reread
+        /// lands records nothing.
         #[test]
         fn detail_writer_approval_survives_a_panel_turn_that_changes_nothing() {
+            #[derive(Debug, Clone, Copy, PartialEq)]
+            enum Turn {
+                Timer,
+                UnplacedPanel,
+                SourceDeleted,
+                SourceReplaced,
+            }
+
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .max_blocking_threads(1)
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                for source_removed in [false, true] {
+                for turn in [Turn::Timer, Turn::UnplacedPanel, Turn::SourceDeleted, Turn::SourceReplaced] {
                     let (mut rig, owner, mut writer, result) = detail_writer_draw().await;
                     writer_row(&mut rig, owner, 4, result, 0);
                     rig.server.flush(rig.server.clock.now());
@@ -11924,12 +11954,8 @@ mod tests {
                     let view = &rig.server.conns[&owner].detail.active.as_ref().unwrap().sent.views[0];
                     let panel = view.panel.clone();
                     let hash = view.plugin.manifest_hash.clone().unwrap();
-                    let same_file = rig
-                        .store
-                        .read(&rig.space, "panels/issues/panel.json", 65_536)
-                        .await
-                        .unwrap()
-                        .unwrap();
+                    let source = "panels/issues/panel.json";
+                    let same_file = rig.store.read(&rig.space, source, 65_536).await.unwrap().unwrap();
                     // Hold the one blocking thread, so the approval's worker can't claim yet.
                     let (wait, entered) = oneshot::channel();
                     let (release, held) = std::sync::mpsc::channel();
@@ -11943,14 +11969,29 @@ mod tests {
                         manifest_hash: hash.clone(),
                     })));
                     assert!(rig.server.conns[&owner].detail.approvals.contains_key(&RequestId(5)));
-                    if source_removed {
-                        rig.store.remove_outside(&rig.space, "panels/issues/panel.json");
-                        rig.read("issues", PanelRead::Missing);
-                    } else {
-                        // The panel timer (the scratch sweep runs every 50 ms in tests) and a
-                        // reread that finds the same bytes.
-                        rig.server.panel_tick();
-                        rig.read("issues", PanelRead::Found { bytes: same_file.bytes, hash: same_file.hash });
+                    let changed = match turn {
+                        Turn::Timer => {
+                            // The scratch sweep runs every 50 ms in tests; an equal reread
+                            // changes nothing either.
+                            rig.server.panel_tick();
+                            rig.read("issues", PanelRead::Found { bytes: same_file.bytes.clone(), hash: same_file.hash });
+                            None
+                        }
+                        Turn::UnplacedPanel => Some("panels/notes/panel.json"),
+                        Turn::SourceDeleted | Turn::SourceReplaced => Some(source),
+                    };
+                    if let Some(path) = changed {
+                        match turn {
+                            Turn::UnplacedPanel => rig.store.write_outside(&rig.space, path, b"{}".to_vec()),
+                            Turn::SourceDeleted => rig.store.remove_outside(&rig.space, path),
+                            _ => {
+                                let mut bytes = same_file.bytes.clone();
+                                bytes.push(b'\n');
+                                rig.store.write_outside(&rig.space, path, bytes);
+                            }
+                        }
+                        // The notification alone: the debounced reread hasn't landed.
+                        rig.server.file_changed(FileChange { space: rig.space.clone(), path: path.to_owned() });
                     }
                     rig.server.release_selection_changes();
                     release.send(()).unwrap();
@@ -11958,26 +11999,36 @@ mod tests {
 
                     let done = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.approvals.recv())
                         .await.unwrap().unwrap();
+                    let withdrawn = matches!(turn, Turn::SourceDeleted | Turn::SourceReplaced);
                     assert_eq!(
-                        done.result, (!source_removed).then_some(Ok(())),
-                        "source_removed={source_removed}: only a change to the modal withdraws the approval"
+                        done.result, (!withdrawn).then_some(Ok(())),
+                        "{turn:?}: only a change that can reach the modal withdraws the approval"
                     );
+                    // Only now does the source's reread land.
+                    match turn {
+                        Turn::SourceDeleted => rig.read("issues", PanelRead::Missing),
+                        Turn::SourceReplaced => {
+                            let file = rig.store.read(&rig.space, source, 65_536).await.unwrap().unwrap();
+                            rig.read("issues", PanelRead::Found { bytes: file.bytes, hash: file.hash });
+                        }
+                        _ => {}
+                    }
                     rig.server.approval_done(done);
                     rig.server.accept_selection_changes();
                     rig.server.release_selection_changes();
                     rig.server.flush(rig.server.clock.now());
                     let batch = writer.batch();
-                    if source_removed {
+                    if withdrawn {
                         assert!(batch.iter().any(|message| matches!(
                             message, DaemonMessage::Error(error) if error.request == Some(RequestId(5))
-                        )), "{batch:?}");
+                        )), "{turn:?}: {batch:?}");
                     } else {
                         assert!(batch.iter().any(|message| matches!(
                             message, DaemonMessage::PanelApproved(reply)
                             if reply.request == RequestId(5) && reply.panel == panel && reply.manifest_hash == hash
-                        )), "{batch:?}");
+                        )), "{turn:?}: {batch:?}");
                     }
-                    assert_eq!(rig.trust.current().file.approval(&hash).is_some(), !source_removed);
+                    assert_eq!(rig.trust.current().file.approval(&hash).is_some(), !withdrawn, "{turn:?}");
                 }
             });
         }
