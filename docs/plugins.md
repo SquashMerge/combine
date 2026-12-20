@@ -90,8 +90,8 @@ Key fields:
 - **`capabilities`**: optional `{ "cli": [...], "mcp": [...] }`. Narrowing declarations only — loaders cannot call undeclared labels or tools, and declaring one here never grants host approval. MCP entries are exact, case-sensitive `server/tool` strings.
 - **`kinds`**: optional list of 0–16 kind names (an empty list is fine when the plugin declares at least one panel type). Each name `<k>` maps to `kinds/<k>.json` inside the plugin folder.
 - **`detail_panels`**: optional list of 1–16 `{ "source": "<panel-type>", "targets": ["<panel-type>", ...] }` associations (1–3 targets, in tab order). When a user clicks a row in `source` and no placed panel follows its selection, Combine opens `targets` in the detail popup. Both `source` and `targets` must be co-declared panel types that fill kinds, and the association alone isn't enough:
-  - The source's kind must set its key from `/ref` with the shared Ref schema, as `combine@1/issue-list` and `combine@1/pr-list` do.
-  - Each target's kind must have a View, set no key and not be a log; the target must follow the source's key (by default or through `reads`) and not use `refresh.on_event`.
+  - The source's kind must set its key from `/ref` with the shared Ref schema, as `combine@1/issue-list` and `combine@1/pr-list` do, and its View's row `click` must select that Ref with a single `select` action (as in `{ "type": "select", "value": "/ref" }`).
+  - Each target's kind must have a View, set no key and not be a log; the target must not use `refresh.on_event`, and must follow the source's key: by default through its kind's `selection.reads`, or with explicit `reads` naming a kind whose setter sets that key from `/ref` with the source's schema.
   - Otherwise no popup opens.
 - **`events`**: optional map of 1–16 plugin event topics (`plugin/<name>/<event-name>`). Each entry declares `description` (1–512 bytes), an object-rooted `schema`, and `emitters` (1–3 of `"loader"`, `"agent"`, `"view"`).
 
@@ -264,7 +264,7 @@ combine plugin install ./my-plugin
 combine plugin install ./my-plugin --project ~/projects/your-repo
 ```
 
-`combine plugin install` checks the manifest, files and kind schemas. A first install prints every file's SHA-256, panel types, kinds, event declarations, declared capabilities and the overall **plugin hash**; a reinstall with changes prints what changed in files and declarations from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope changes nothing and doesn't ask. Approved bytes are copied into `~/.config/combine/plugins/<plugin hash>/` and recorded in `~/.config/combine/trust.json`.
+`combine plugin install` checks the manifest, files and kind schemas. A first install prints every file's SHA-256, panel types, kinds, event declarations, declared capabilities and the overall **plugin hash**; a reinstall with changes prints what changed in files and declarations from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again. Approved bytes are copied into `~/.config/combine/plugins/<plugin hash>/` and recorded in `~/.config/combine/trust.json`.
 
 ### 2. Pin the plugin in `.workspace/plugins.lock.json` (optional)
 

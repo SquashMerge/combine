@@ -67,7 +67,7 @@ Records tables and kind View tables support:
 - **Sorting:** click a sortable column header (or press `Enter` on it) to toggle ascending, descending and original order. In a View table, a column is sortable only if its kind gives it a `sort`.
 - **Filtering:** type in the free-text filter box, or open a column's funnel button for per-column text/value filters. Records tables have a funnel on every column; a View table only on columns its kind marks `filter: true`, which the starter issue and pull request kinds don't. Filters and sorting apply to loaded rows only.
 - **Columns:** open **Columns** in the toolbar to show, hide, reorder or rename columns, and drag column separators (or use `←`/`→` on a focused separator) to resize. Double-click or press `Enter` on a separator to fit width.
-- **Paging:** a paged kind View shows **Load more** below its first list or table that draws the panel's own records, when more records are available (and infinite-paging Views also request the next page when you scroll to the end). A direct records table shows only its first page, with no **Load more**.
+- **Paging:** a paged kind View shows **Load more** after the whole View, when more records are available; it serves the View's first list or table that draws the panel's own records (and infinite-paging Views also request the next page when you scroll to the end). A direct records table shows only its first page, with no **Load more**.
 - **Copy:** press `Cmd+C` / `Ctrl+C` on a focused row to copy its visible columns, tab-separated.
 
 ## Plugins and kinds
@@ -143,7 +143,7 @@ When a panel runs code or reaches an external tool on your host, Combine separat
    combine approvals mcp approve-tool <label> <tool>
    ```
    For HTTPS servers, `settings.json` stores only the environment variable name (`bearer_env`), never the secret; set that variable in the daemon's service environment (such as the launchd plist's `EnvironmentVariables`) and restart `combined`. Stdio MCP servers are supported on macOS; HTTPS works on both macOS and Linux.
-3. **Plugin installs (`combine plugin install <dir>`):** a first install shows every file and its SHA-256 hash, panel types, kinds, event declarations and declared capabilities; a reinstall with changes shows what changed from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope changes nothing and doesn't ask.
+3. **Plugin installs (`combine plugin install <dir>`):** a first install shows every file and its SHA-256 hash, panel types, kinds, event declarations and declared capabilities; a reinstall with changes shows what changed from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again.
 4. **Panel execution manifests (`combine trust` or the app):** every plugin panel has a hashed execution manifest covering the space folder, plugin hash, panel type, declared capabilities, resolved parameters, space settings read, and kind contract/selection reads. Until approved, the panel shows `untrusted` and runs nothing. Approve from the panel header's **Review and approve** button, or in a terminal on the host:
    ```sh
    combine trust list
@@ -200,9 +200,9 @@ No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo
 | **App** | `Cmd+,` | Open **Settings** (theme, Follow herdr, fonts) |
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
 | **Split divider** | `←`/`→` or `↑`/`↓` (`Shift` for 10%, `Home`/`End` to limits) | Resize a focused split divider |
-| **Tables & lists** | `↑` / `↓` / `Home` / `End` / `PageUp` / `PageDown` | Move focus across rows (in kind View tables and lists, type-ahead also matches the first text column) |
+| **Tables & lists** | `↑` / `↓` / `Home` / `End` / `PageUp` / `PageDown` | Move focus across rows (in kind View tables, type-ahead also matches the first visible text column; in View lists, the first text in each item) |
 | **Tables & lists** | `Enter` | Records table: open the row's URL. View table or list: run the row's click actions (in the starter lists, select the row) |
-| **View tables & lists** | `Escape` | Clear the selection |
+| **View tables & lists** | `Escape` | Clear the selection, where the View supports clearing it |
 | **Tables** | `Cmd+C` / `Ctrl+C` | Copy the focused row's visible columns (tab-separated) |
 | **Detail popup** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Switch tabs (**Detail**, **Checks**, **Diff**) |
 | **Dialogs & popups** | `Escape` | Close the active dialog, picker, palette or detail popup |
@@ -262,10 +262,10 @@ Combine never writes a `.gitignore` file for `.workspace/`.
   - **Exit 2:** bad `daemon.json`, unreadable `host.json` / `ids.json`, or another `combined` already holding the socket or data directory lock.
 - **Panel shows `untrusted`:** approve the execution manifest with **Review and approve** in the panel header, or run `combine trust list` and `combine trust approve <manifest hash>` on the host.
 - **Panel shows `not_approved`:** the loader called a CLI entry or MCP server/tool that isn't approved on the host (or whose definition changed). Run `combine approvals list` or `combine approvals mcp list` and approve the required entry.
-- **Panel reports `auth_required`** (as its status, or named in an `empty_with_errors` summary when the loader returned it as an error with no records): sign in to the underlying CLI on the host (`gh auth login`), or for an HTTPS MCP server verify the `bearer_env` variable is set in the daemon's service environment and restart `combined`.
-- **Panel reports `rate_limited`** (as its status, or named in an `empty_with_errors` summary): a source failed or timed out recently and is in exponential backoff (10 s up to 10 min). Fix the underlying failure and retry once backoff clears.
+- **Source error `auth_required`:** this is a source error code, not a panel status. When a loader returns it as its first error with no records, the panel shows `empty_with_errors` with `auth_required` in its summary; a loader that doesn't catch it shows `loader_error`. Sign in to the underlying CLI on the host (`gh auth login`), or for an HTTPS MCP server verify the `bearer_env` variable is set in the daemon's service environment and restart `combined`.
+- **Source error `rate_limited`:** also a source error code, shown the same ways as `auth_required`. A source failed or timed out recently and is in exponential backoff (10 s up to 10 min). Fix the underlying failure and retry once backoff clears.
 - **Panel shows `lockfile_mismatch`:** the installed plugin doesn't match the release and hash pinned in `.workspace/plugins.lock.json`. Install the pinned release with `combine plugin install`, or update the pin to the installed release and hash.
 - **Panel shows `plugin_wrong_major`:** the panel names a major version of the plugin (such as `@1`) that isn't installed on the host. Install a release of that major, or place the installed major's panel type from the picker; the lockfile doesn't change which major a panel names. Major-version upgrades (`@1` → `@2`) require placing the new panel type from the picker.
-- **Panel shows `kind_missing`:** the panel fills or follows another plugin's kind, and that plugin isn't installed at the major it names, can't be used, doesn't match the lockfile or lacks the kind. The message says which; fix that plugin's install or pin.
+- **Panel shows `kind_missing`:** a kind the panel fills or follows can't be resolved, and the message says why. The kind may belong to another plugin that isn't installed at the major it names, can't be used, doesn't match the lockfile or lacks the kind; it may name a built-in kind that doesn't exist or isn't at `combine@1`; or the panel's `reads` may name a kind that sets no key, or two kinds that set the same key. Check the named kind reference and `reads`, as well as that plugin's install and pin.
 - **Agent MCP calls fail with `unknown_caller`:** `combine mcp` must run from a herdr-core terminal or with its working directory inside a space listed by the host's daemon.
 - **Space marked read-only:** `.workspace/` couldn't be written, so Combine saved the layout under `<daemon data>/spaces/<sha256>/layout.json`. Once that fallback file exists it takes priority; delete it to return to `<project>/.workspace/layout.json`.
