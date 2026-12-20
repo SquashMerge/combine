@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTauriPanelPort } from '../../src/ipc/panels';
 import { parseDecimalU64 } from '../../src/model/ids';
-import { type DetailView, type ExecutionManifest, type PanelResultContent } from '../../src/model/panels';
+import { type DetailCall, type DetailView, type ExecutionManifest, type PanelResultContent } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { DetailModal } from '../../src/shell/DetailModal';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
@@ -177,13 +177,26 @@ it('shows ordinary loading, empty and failed-without-result states without appro
 
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
-async function mountNativeDetail(resultAckDelay = 0) {
+type NativeOperation = DetailCall['type'] | 'adopt' | 'retire';
+
+async function mountNativeDetail(
+  ackDelays: Partial<Record<NativeOperation, number>> = {},
+  state: 'validated' | 'untrusted' = 'validated',
+) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(440);
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
   const fixture = (file: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, '../fixtures', file), 'utf8'));
   const { commands, detailSelectionInvoke: selection, detailModalCallInvokes: calls, detailModal: events } =
     fixture('ipc-contract.json');
   const { detail: { token: _fixtureToken, ...source }, ...mutation } = selection.args;
   const scope = { hostId: mutation.hostId, nativeSession: mutation.nativeSession, space: mutation.space };
+  // Keep the fixture's request IDs for its original calls; repeated calls need distinct IDs.
+  const ackFor = (operation: NativeOperation, callId: number | undefined) => {
+    const { args, ack } = calls[operation];
+    return callId === undefined || args.call.callId === callId ? ack : String(BigInt(ack) + BigInt(callId) * 100n);
+  };
   let dispatch!: (payload: unknown) => void;
   listen.mockReset().mockImplementation(async (_name, handler) => {
     dispatch = (payload) => handler({ payload });
@@ -195,15 +208,28 @@ async function mountNativeDetail(resultAckDelay = 0) {
       token = args.detail.token;
       return selection.ack;
     }
-    const operation = args.call.type;
-    if (operation === 'get_panel_result' && resultAckDelay > 0) {
-      return new Promise((resolve) => setTimeout(() => resolve(calls[operation].ack), resultAckDelay));
+    const operation: NativeOperation = args.call.type;
+    const delay = ackDelays[operation];
+    const ack = ackFor(operation, args.call.callId);
+    if (delay !== undefined) {
+      return new Promise((resolve) => setTimeout(() => resolve(ack), delay));
     }
-    return calls[operation].ack;
+    return ack;
   });
   const emit = (event: Record<string, unknown>) => dispatch({ ...event, token });
-  const call = (operation: 'adopt' | 'retire' | 'get_panel_result' | 'get_kind') =>
-    [commands.detailModalCall, { ...calls[operation].args, token }];
+  const deliver = (envelope: Record<string, unknown>) => act(async () => emit(envelope));
+  const deliverReply = (envelope: typeof events.result, callId = envelope.event.callId, payload = {}) =>
+    deliver({ ...envelope, event: { ...envelope.event, callId, payload: {
+      ...envelope.event.payload, request: ackFor(envelope.event.operation, callId), ...payload,
+    } } });
+  const deliverError = (operation: DetailCall['type'], callId: number) => {
+    const envelope = events.errors[operation];
+    return deliver({ ...envelope, event: { ...envelope.event, callId } });
+  };
+  const call = (operation: NativeOperation, overrides: Record<string, unknown> = {}) => {
+    const args = calls[operation].args;
+    return [commands.detailModalCall, { ...args, token, call: { ...args.call, ...overrides } }];
+  };
   const port = createTauriPanelPort();
   const update = vi.fn<(views: readonly DetailView[]) => void>();
   const owner = port.beginDetail!(scope, source, update);
@@ -212,9 +238,12 @@ async function mountNativeDetail(resultAckDelay = 0) {
   await owner.enqueue(mutation, () => true);
   const [offered] = events.stateActive.event.views;
   const { laterPages: _laterPages, ...announcement } = offered.plugin.announcement;
-  emit({ ...events.stateActive, event: { type: 'state', views: [
-    { ...offered, state: 'validated', error: null, plugin: { ...offered.plugin, announcement } },
-  ] } });
+  const stateWith = (announcement: unknown) => ({
+    ...events.stateActive, event: { type: 'state', views: [
+      { ...offered, state, error: null, plugin: { ...offered.plugin, announcement } },
+    ] },
+  });
+  emit(stateWith(state === 'validated' ? announcement : null));
   dispatch(fixture('panels-event.json').selectionApplied);
   emit(events.admissionOpened);
   const claim = vi.fn(() => owner.claim() !== null);
@@ -227,7 +256,7 @@ async function mountNativeDetail(resultAckDelay = 0) {
   await advance(0);
   const openingCalls = [
     [commands.setSelection, { ...mutation, detail: { ...source, token } }],
-    call('adopt'), call('get_panel_result'),
+    call('adopt'), ...(state === 'validated' ? [call('get_panel_result')] : []),
   ];
   expect(invoke.mock.calls).toEqual(openingCalls);
 
@@ -235,18 +264,22 @@ async function mountNativeDetail(resultAckDelay = 0) {
   const kindEvent = events.kind.event;
   const { result } = resultEvent.payload;
   // Use the fixture's correlation and row, with a kind that renders that row.
-  const reply = async () => {
-    await act(async () => emit({ ...events.result, event: { ...resultEvent, payload: {
-      ...resultEvent.payload, result: { ...result, kindHash: kindEvent.payload.hash },
-    } } }));
-    await act(async () => emit({ ...events.kind, event: { ...kindEvent, payload: {
-      ...kindEvent.payload, definitionJson: JSON.stringify({
-        version: 1, title: 'Issues', record: result.result.schema,
-        view: { node: 'list', item: { node: 'text', value: '/title' } },
+  const replyResult = ({
+    callId = resultEvent.callId, resultId = result.resultId, records = result.result.records, page,
+  }: { callId?: number; resultId?: string; records?: JsonObject[]; page?: { next_cursor: string | null; truncated: boolean } } = {}) =>
+    deliverReply(events.result, callId, {
+      result: { ...result, resultId, kindHash: kindEvent.payload.hash, result: { ...result.result, records, page } },
+    });
+  const replyKind = (kind: JsonObject = {}, authored: JsonObject = {}) =>
+    deliverReply(events.kind, kindEvent.callId, {
+      definitionJson: JSON.stringify({
+        version: 1, title: 'Issues', record: result.result.schema, ...kind,
+        view: { node: 'list', item: { node: 'text', value: '/title' }, ...authored },
       }),
-    } } }));
-  };
-  return { ...mounted, owner, claim, update, openingCalls, call, reply, title: result.result.records[0].title };
+    });
+  const reply = async () => { await replyResult(); await replyKind(); };
+  return { ...mounted, owner, claim, update, openingCalls, call, reply, replyResult, replyKind,
+    title: result.result.records[0].title, deliver, deliverReply, deliverError, events, announcement, stateWith };
 }
 
 it('draws a private result after the old 30 s deadline without a new snapshot or activation', async () => {
@@ -265,8 +298,25 @@ it('draws a private result after the old 30 s deadline without a new snapshot or
   expect(document.activeElement).toBe(close);
 });
 
+it('draws a paired private kind after the old 30 s deadline without a new snapshot or activation', async () => {
+  const modal = await mountNativeDetail();
+  const close = screen.getByTestId('detail-close');
+  close.focus();
+  await modal.replyResult();
+  expect(invoke.mock.calls).toEqual([...modal.openingCalls, modal.call('get_kind')]);
+  expect(screen.queryByText(modal.title)).toBeNull();
+  await advance(31_000);
+  await modal.replyKind();
+  expect(screen.getByText(modal.title)).toBeTruthy();
+  await advance(30_000);
+  expect(invoke.mock.calls).toEqual([...modal.openingCalls, modal.call('get_kind')]);
+  expect(modal.update).not.toHaveBeenCalled();
+  expect(modal.claim).toHaveBeenCalledTimes(1);
+  expect(document.activeElement).toBe(close);
+});
+
 it('retires an unanswered private result 60 s after its ack and ignores late data', async () => {
-  const modal = await mountNativeDetail(10_000);
+  const modal = await mountNativeDetail({ get_panel_result: 10_000 });
   const close = screen.getByTestId('detail-close');
   close.focus();
   await advance(10_000);
@@ -284,7 +334,7 @@ it('retires an unanswered private result 60 s after its ack and ignores late dat
 });
 
 it('still times out a private result whose invoke has not acknowledged by 30 s', async () => {
-  const modal = await mountNativeDetail(31_000);
+  const modal = await mountNativeDetail({ get_panel_result: 31_000 });
   await advance(29_999);
   expect(screen.getByText('Loading…')).toBeTruthy();
   await advance(1);
@@ -304,6 +354,114 @@ it('cancels the result watchdog when the mounted View aborts its pull', async ()
   expect(modal.owner.isLive()).toBe(true);
   expect(modal.update).not.toHaveBeenCalled();
   expect(invoke.mock.calls).toEqual(modal.openingCalls);
+});
+
+it('retires an unanswered private kind 60 s after its ack and ignores the stale definition', async () => {
+  const modal = await mountNativeDetail({ get_kind: 10_000 });
+  await modal.replyResult();
+  await advance(69_999);
+  expect(modal.owner.isLive()).toBe(true);
+  expect(modal.update).not.toHaveBeenCalled();
+  await advance(1);
+  expect(modal.owner.isLive()).toBe(false);
+  expect(modal.update).toHaveBeenCalledExactlyOnceWith([]);
+  expect(screen.getByText('This detail is no longer available.')).toBeTruthy();
+  await modal.replyKind();
+  expect(screen.queryByText(modal.title)).toBeNull();
+  expect(invoke.mock.calls).toEqual([...modal.openingCalls, modal.call('get_kind'), modal.call('retire')]);
+});
+
+it('does not arm a kind watchdog when the View aborts before the ack', async () => {
+  const modal = await mountNativeDetail({ get_kind: 10_000 });
+  await modal.replyResult();
+  modal.unmount();
+  await advance(10_000);
+  await modal.replyKind();
+  await advance(60_000);
+  expect(modal.owner.isLive()).toBe(true);
+  expect(modal.update).not.toHaveBeenCalled();
+  expect(invoke.mock.calls).toEqual([...modal.openingCalls, modal.call('get_kind')]);
+});
+
+async function mountNativePage(ackDelay = 10_000) {
+  const modal = await mountNativeDetail({ request_page: ackDelay });
+  const page = modal.events.pagePublished;
+  await modal.replyResult({ page: { next_cursor: 'next', truncated: false } });
+  await modal.replyKind({ paging: { mode: 'append', key: '/title' } }, { paging: 'button' });
+  const requestPage = vi.spyOn(modal.owner.port, 'requestPage');
+  fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  const pageCallId = 3;
+  const pageCalls = [...modal.openingCalls, modal.call('get_kind'), modal.call('request_page', { callId: pageCallId })];
+  expect(invoke.mock.calls).toEqual(pageCalls);
+  expect(screen.getByTestId('view-load-more').getAttribute('aria-busy')).toBe('true');
+  const laterId = page.event.payload.resultId;
+  return { ...modal, laterId, pageCalls, requestPage,
+    publishPage: () => modal.deliverReply(page, pageCallId),
+    announcePage: () => modal.deliver(modal.stateWith({ ...modal.announcement, laterPages: [laterId] })),
+  };
+}
+
+it('receives the original private cursor reply near its deadline and appends the later result after 30 s', async () => {
+  const modal = await mountNativePage();
+  const close = screen.getByTestId('detail-close');
+  close.focus();
+  const draw = screen.getByTestId('kind-result-view');
+  await advance(119_999);
+  expect(screen.getByTestId('view-load-more').getAttribute('aria-busy')).toBe('true');
+  expect(invoke.mock.calls).toEqual(modal.pageCalls);
+  expect(modal.update).not.toHaveBeenCalled();
+  await modal.publishPage();
+  await expect(modal.requestPage.mock.results[0]!.value).resolves.toEqual({
+    outcome: 'published', resultId: modal.laterId,
+  });
+  await modal.announcePage();
+  const appendedCalls = [
+    ...modal.pageCalls, modal.call('get_panel_result', { callId: 4, resultId: modal.laterId }),
+  ];
+  expect(invoke.mock.calls).toEqual(appendedCalls);
+  await advance(31_000);
+  expect(screen.getByText(modal.title)).toBeTruthy();
+  expect(screen.getByTestId('view-load-more').getAttribute('aria-busy')).toBe('true');
+  await modal.replyResult({ callId: 4, resultId: modal.laterId, records: [{ title: 'The next issue', state: 'open' }],
+    page: { next_cursor: null, truncated: false } });
+  expect(screen.getByTestId('kind-result-view')).toBe(draw);
+  expect(screen.getByText(modal.title)).toBeTruthy();
+  expect(screen.getByText('The next issue')).toBeTruthy();
+  expect(screen.queryByTestId('view-load-more')).toBeNull();
+  await advance(30_000);
+  expect(invoke.mock.calls).toEqual(appendedCalls);
+  expect(modal.update).toHaveBeenCalledTimes(1); // Only the later-page offer.
+  expect(modal.claim).toHaveBeenCalledTimes(1);
+  expect(document.activeElement).toBe(close);
+});
+
+it('retires an acknowledged private cursor at 120 s from invoke, not from ack', async () => {
+  const modal = await mountNativePage();
+  await advance(119_999);
+  expect(modal.owner.isLive()).toBe(true);
+  expect(screen.getByTestId('view-load-more').getAttribute('aria-busy')).toBe('true');
+  await advance(1);
+  expect(modal.owner.isLive()).toBe(false);
+  expect(screen.getByText('This detail is no longer available.')).toBeTruthy();
+  await modal.publishPage();
+  await modal.announcePage();
+  expect(modal.update).toHaveBeenCalledExactlyOnceWith([]);
+  expect(invoke.mock.calls).toEqual([...modal.pageCalls, modal.call('retire')]);
+});
+
+it('drops a pending private cursor immediately on Close without replay or a later pull', async () => {
+  const modal = await mountNativePage();
+  await advance(31_000);
+  fireEvent.click(screen.getByTestId('detail-close'));
+  expect(modal.owner.isLive()).toBe(false);
+  expect(invoke.mock.calls).toEqual([...modal.pageCalls, modal.call('retire')]);
+  await modal.publishPage();
+  await modal.announcePage();
+  await advance(120_000);
+  expect(screen.getByText('This detail is no longer available.')).toBeTruthy();
+  expect(modal.update).toHaveBeenCalledExactlyOnceWith([]);
+  expect(modal.claim).toHaveBeenCalledTimes(1);
+  expect(invoke.mock.calls).toEqual([...modal.pageCalls, modal.call('retire')]);
 });
 
 it('retains the ordinary stale and partial notices alongside the matching record', async () => {
@@ -364,6 +522,29 @@ it('keeps refresh on the selected private View with its current result and gener
   expect(modal.port.reports).toEqual([]);
 });
 
+it('does not replay a refused private View refresh without a fresh gesture', async () => {
+  const modal = await mountNativeDetail();
+  const refresh = vi.spyOn(modal.owner.port, 'requestPanelRefresh');
+  await modal.replyResult();
+  await modal.replyKind({}, { on: { click: [{ type: 'refresh' }] } });
+  const row = screen.getByText(modal.title);
+  const refreshCall = (callId: number) =>
+    modal.call('request_panel_refresh', { callId, targetGeneration: modal.announcement.targetGeneration });
+  const afterFirstGesture = [...modal.openingCalls, modal.call('get_kind'), refreshCall(3)];
+  fireEvent.click(row);
+  expect(invoke.mock.calls).toEqual(afterFirstGesture);
+  await modal.deliverError('request_panel_refresh', 3);
+  await expect(refresh.mock.results[0]!.value).rejects.toMatchObject({ code: 'unknown_panel' });
+  await advance(60_000);
+  expect(invoke.mock.calls).toEqual(afterFirstGesture);
+  expect(screen.getByText(modal.title)).toBe(row);
+  expect(modal.update).not.toHaveBeenCalled();
+  fireEvent.click(row);
+  expect(invoke.mock.calls).toEqual([...afterFirstGesture, refreshCall(4)]);
+  await modal.deliverReply(modal.events.refreshAdmitted, 4);
+  await expect(refresh.mock.results[1]!.value).resolves.toEqual({ outcome: 'admitted' });
+});
+
 it('aborts a departing tab’s kind pull and ignores a late definition while another tab draws', async () => {
   const detail = view(0, 'pr-detail', 'combine/pull_request_detail@1');
   const checks = view(1, 'checks', 'combine/check@1');
@@ -398,6 +579,40 @@ function untrusted() {
   const source = view(0, 'issue-detail', 'combine/issue_detail@1');
   return { ...source, state: 'untrusted' as const, plugin: { ...source.plugin, announcement: null } };
 }
+
+it('keeps private manifest and approval refusals in the sheet without replaying either action', async () => {
+  const modal = await mountNativeDetail({}, 'untrusted');
+  fireEvent.click(screen.getByRole('button', { name: 'Review and approve' }));
+  const dialog = screen.getByRole('dialog', { name: 'Approve panel' });
+  const sheet = within(dialog);
+  const firstRead = [...modal.openingCalls, modal.call('get_execution_manifest', { callId: 1 })];
+  expect(invoke.mock.calls).toEqual(firstRead);
+  await modal.deliverError('get_execution_manifest', 1);
+  expect(sheet.getByRole('alert').textContent).toBe("Couldn't read the manifest: the detail panel is gone");
+  expect(sheet.queryByRole('button', { name: 'Approve' })).toBeNull();
+  await advance(60_000);
+  expect(invoke.mock.calls).toEqual(firstRead);
+
+  fireEvent.click(sheet.getByRole('button', { name: 'Try again' }));
+  const retry = [...firstRead, modal.call('get_execution_manifest', { callId: 2 })];
+  expect(invoke.mock.calls).toEqual(retry);
+  const offered = modal.events.manifest.event.payload.manifest;
+  const shown = { ...manifest(offered.panel), manifestHash: offered.manifestHash };
+  await modal.deliverReply(modal.events.manifest, 2, { manifest: shown });
+  const approve = sheet.getByRole('button', { name: 'Approve' }) as HTMLButtonElement;
+  expect(approve.disabled).toBe(false);
+  expect(dialog.textContent).toContain(shown.manifestHash);
+  fireEvent.click(approve);
+  const confirmation = [...retry, modal.call('approve_panel', { callId: 3, manifestHash: shown.manifestHash })];
+  expect(invoke.mock.calls).toEqual(confirmation);
+  await modal.deliverError('approve_panel', 3);
+  expect(sheet.getByRole('alert').textContent).toBe("The panel's execution manifest changed since it was shown.");
+  expect(sheet.getByRole('button', { name: 'Show the new manifest' })).toBeTruthy();
+  await advance(60_000);
+  expect(invoke.mock.calls).toEqual(confirmation);
+  expect(modal.owner.isLive()).toBe(true);
+  expect(modal.update).not.toHaveBeenCalled();
+});
 
 it('gives the manifest sheet sole focus, traps Tab and approves exactly the displayed hash', async () => {
   const source = untrusted();

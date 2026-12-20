@@ -349,7 +349,7 @@ interface DetailPending {
 }
 
 const DETAIL_TIMEOUT_MS = 5_000;
-const DETAIL_RESULT_WATCHDOG_MS = 60_000;
+const DETAIL_DRAW_WATCHDOG_MS = 60_000;
 const DETAIL_ENDED = 'The detail view is no longer available.';
 
 function sameDetailScope(a: Omit<DetailScope, 'hostId'> & { hostId: string }, b: DetailScope): boolean {
@@ -531,6 +531,7 @@ class NativeDetail implements DetailActivation, DetailReceiver {
       return Promise.reject(new PanelRequestError(null, DETAIL_ENDED));
     }
     const callId = ++this.callId;
+    const drawRead = call.type === 'get_panel_result' || call.type === 'get_kind';
     return new Promise<T>((resolve, reject) => {
       let request: DecimalU64 | undefined;
       const early = new Map<DecimalU64, PrivateAnswer>();
@@ -538,6 +539,8 @@ class NativeDetail implements DetailActivation, DetailReceiver {
       const complete = (result: T | PanelRequestError) => {
         if (!this.pending.delete(callId)) return;
         clearTimeout(timer);
+        early.clear();
+        earlyError = undefined;
         signal?.removeEventListener('abort', abort);
         if (result instanceof PanelRequestError) reject(result);
         else resolve(result);
@@ -545,7 +548,12 @@ class NativeDetail implements DetailActivation, DetailReceiver {
       const abort = () => complete(new PanelRequestError(null, DETAIL_ENDED));
       const timeout = call.type === 'request_page' ? PAGE_REQUEST_TIMEOUT_MS
         : call.type === 'request_panel_refresh' ? REFRESH_TIMEOUT_MS : PANEL_FETCH_TIMEOUT_MS;
-      let timer = setTimeout(() => complete(new PanelRequestError(null, 'No reply from the detail view.')), timeout);
+      const expire = () => {
+        // An acknowledged draw read or cursor may still be deferred at the daemon.
+        if (request !== undefined && (drawRead || call.type === 'request_page')) this.retire();
+        else complete(new PanelRequestError(null, 'No reply from the detail view.'));
+      };
+      let timer = setTimeout(expire, timeout);
       const receive = (reply: PrivateAnswer) => {
         if (reply.operation !== call.type) return;
         const result = reply.type === 'reply' ? read(reply) : new PanelRequestError(reply.code, reply.message);
@@ -564,16 +572,16 @@ class NativeDetail implements DetailActivation, DetailReceiver {
       void this.invoke({ ...call, callId }).then((ack) => {
         if (!this.pending.has(callId)) return;
         request = parseDecimalU64(ack);
-        if (call.type === 'get_panel_result') {
-          // Keep the 30 s invoke ack deadline. Authority rereads can delay an acknowledged
-          // result, so retire the activation only if that result is still owed 60 s after ack.
-          clearTimeout(timer);
-          timer = setTimeout(() => this.retire(), DETAIL_RESULT_WATCHDOG_MS);
-        }
         const buffered = earlyError ?? early.get(request);
         early.clear();
         earlyError = undefined;
         if (buffered !== undefined) receive(buffered);
+        // Results and their separate kind reads get a fresh wait after ack. Paging keeps
+        // one deadline from invoke, covering both readiness and the loader's reply.
+        if (drawRead && this.pending.has(callId)) {
+          clearTimeout(timer);
+          timer = setTimeout(expire, DETAIL_DRAW_WATCHDOG_MS);
+        }
       }).catch((cause: unknown) => {
         if (this.pending.has(callId)) {
           complete(new PanelRequestError(null, failureText(cause)));
