@@ -442,7 +442,8 @@ impl Scheduler {
         space: &SpaceId,
         owner: ConnectionId,
         handles: &[String],
-    ) {
+    ) -> Vec<RunTicket> {
+        let mut withdrawals = Vec::new();
         for handle in handles {
             let key = (space.clone(), handle.clone());
             if let Some(entry) = self
@@ -452,8 +453,20 @@ impl Scheduler {
                 .filter(|entry| entry.owner == owner)
             {
                 entry.turn = None;
+                if let Some(ticket) = entry.panel.clients[&owner].running {
+                    if let Some(slot) = self.running.get_mut(&ticket).filter(|slot| {
+                        slot.page.is_some() && !slot.withdrawn && slot.reply.is_none()
+                    }) {
+                        // Only an unclaimed order can be withdrawn. Its exact generation
+                        // stays queued on Skipped; a claimed loader finishes once.
+                        slot.withdrawn = true;
+                        self.effects.push(SchedulerEffect::Cancel(ticket));
+                        withdrawals.push(ticket);
+                    }
+                }
             }
         }
+        withdrawals
     }
 
     pub(crate) fn retire_detail(
@@ -493,15 +506,15 @@ impl Scheduler {
         space: &SpaceId,
         owner: ConnectionId,
         handles: &[String],
-    ) -> Vec<DetailModalView> {
+    ) -> Option<Vec<DetailModalView>> {
         handles
             .iter()
-            .filter_map(|id| {
-                let entry = self
-                    .details
-                    .entries
-                    .get(&(space.clone(), id.clone()))
-                    .filter(|entry| entry.owner == owner)?;
+            .map(|id| {
+                let key = (space.clone(), id.clone());
+                if !self.detail_ready(&key, owner) {
+                    return None;
+                }
+                let entry = self.details.entries.get(&key)?;
                 let target = entry.panel.clients.get(&owner)?;
                 let draw = target
                     .drawn
@@ -513,79 +526,205 @@ impl Scheduler {
             .collect()
     }
 
-    pub(crate) fn detail_result(
-        &self,
-        space: &SpaceId,
-        owner: ConnectionId,
-        id: &str,
-        result: u64,
-    ) -> Option<&LastGood> {
-        let key = (space.clone(), id.to_owned());
-        if !self.detail_ready(&key, owner) {
-            return None;
-        }
-        self.current_client_result(space, id, owner, result)
-            .ok()
-            .or_else(|| self.kept_page(space, id, Audience::Client(owner), result))
-    }
-
     /// A paused pull may wait only while the exact offered draw and requested page survive.
     pub(crate) fn detail_offered_result(
         &self,
         space: &SpaceId,
         owner: ConnectionId,
         id: &str,
-        (revision, generation, first): (u64, u64, u64),
+        first: (u64, u64, u64),
         result: u64,
     ) -> Result<&LastGood, SelectionReadRefusal> {
+        let good = self
+            .detail_retained_result(space, owner, id, first, result)
+            .ok_or(SelectionReadRefusal::Gone)?;
+        self.authorize_detail_read(space, owner, id)?;
+        Ok(good)
+    }
+
+    fn detail_draw(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+        (revision, generation, first): (u64, u64, u64),
+    ) -> Option<(&TargetState, &LastGood)> {
         let key = (space.clone(), id.to_owned());
         let entry = self
             .details
             .entries
             .get(&key)
-            .filter(|entry| entry.owner == owner && entry.panel.revision == revision)
-            .ok_or(SelectionReadRefusal::Gone)?;
-        let target = &entry.panel.clients[&owner];
-        if target.generation != generation
+            .filter(|entry| entry.owner == owner && entry.panel.revision == revision)?;
+        let target = entry.panel.clients.get(&owner)?;
+        if !self.selection_connected(owner)
+            || target.generation != generation
             || target.drawn != Some(first)
-            || self.selection.cache.get_by_id(space, id, first).is_none()
         {
-            return Err(SelectionReadRefusal::Gone);
+            return None;
         }
-        if self.detail_ready(&key, owner) {
-            return self
-                .detail_result(space, owner, id, result)
-                .ok_or(SelectionReadRefusal::Gone);
-        }
-        if result != first
-            && self
-                .kept_page(space, id, Audience::Client(owner), result)
-                .is_none()
-        {
-            return Err(SelectionReadRefusal::Gone);
-        }
-        Err(SelectionReadRefusal::NotReady)
+        let base = &self.selection.cache.get_by_id(space, id, first)?.value;
+        Some((target, base))
     }
 
-    pub(crate) fn detail_kind(
+    // Retention proves identity, not readiness. The RPC-facing reads apply both checks.
+    fn detail_retained_result(
         &self,
         space: &SpaceId,
         owner: ConnectionId,
         id: &str,
-        hash: &str,
-    ) -> Option<&KindDefinition> {
-        let key = (space.clone(), id.to_owned());
-        if !self.detail_ready(&key, owner) {
-            return None;
+        first: (u64, u64, u64),
+        result: u64,
+    ) -> Option<&LastGood> {
+        let (target, base) = self.detail_draw(space, owner, id, first)?;
+        if result == base.result_id {
+            return Some(base);
         }
-        let entry = self.details.entries.get(&key)?;
-        entry
-            .panel
-            .eval
-            .as_ref()
-            .and_then(|eval| eval.fill.as_ref())
-            .filter(|kind| kind.kind_hash() == hash)
-            .map(|kind| kind.raw_definition())
+        target
+            .pages
+            .kept(target.effective_input.as_ref())
+            .iter()
+            .find(|page| page.result_id == result)?;
+        Some(&self.selection.pages.get_by_id(space, id, result)?.value)
+    }
+
+    pub(crate) fn detail_offered_result_kind(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+        first: (u64, u64, u64),
+        result: u64,
+        hash: &str,
+    ) -> Result<&KindDefinition, SelectionReadRefusal> {
+        let kind = self
+            .detail_retained_result(space, owner, id, first, result)
+            .and_then(|good| good.kind.as_ref())
+            .filter(|kind| kind.hash == hash)
+            .ok_or(SelectionReadRefusal::Gone)?;
+        self.authorize_detail_read(space, owner, id)?;
+        Ok(&kind.definition)
+    }
+
+    pub(crate) fn detail_advertised_kind(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+        advertised: &PanelKind,
+    ) -> Result<&KindDefinition, SelectionReadRefusal> {
+        let key = (space.clone(), id.to_owned());
+        let fill = self
+            .details
+            .entries
+            .get(&key)
+            .filter(|entry| entry.owner == owner && self.selection_connected(owner))
+            .and_then(|entry| entry.panel.eval.as_ref())
+            .and_then(|eval| eval.fill.as_deref())
+            .filter(|kind| {
+                kind.kind_hash() == advertised.hash && kind.id().to_string() == advertised.id
+            })
+            .ok_or(SelectionReadRefusal::Gone)?;
+        self.authorize_detail_read(space, owner, id)?;
+        Ok(fill.raw_definition())
+    }
+
+    fn authorize_detail_read(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+    ) -> Result<(), SelectionReadRefusal> {
+        if !self.detail_ready(&(space.clone(), id.to_owned()), owner) {
+            return Err(SelectionReadRefusal::NotReady);
+        }
+        self.current_client_target(space, id, owner).map(|_| ())
+    }
+
+    /// Check the offered cursor and both retained ends before treating unreadiness as temporary.
+    pub(crate) fn detail_page_offer(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+        first: (u64, u64, u64),
+        later: &[u64],
+        cursor: &str,
+    ) -> Result<(), PageRefusal> {
+        let (target, base) = self
+            .detail_draw(space, owner, id, first)
+            .ok_or(PageRefusal::NotOffered)?;
+        let mode = paging_of(&base.descriptor)
+            .ok_or(PageRefusal::NotPaged)?
+            .mode;
+        let input = target.effective_input.as_ref();
+        let kept = target.pages.kept(input);
+        if !kept
+            .iter()
+            .map(|page| page.result_id)
+            .eq(later.iter().copied())
+            || later
+                .last()
+                .is_some_and(|tail| self.selection.pages.get_by_id(space, id, *tail).is_none())
+        {
+            return Err(PageRefusal::NotOffered);
+        }
+        target.pages.check(input, mode, cursor)?;
+        if !target.idle() {
+            return Err(PageRefusal::Busy);
+        }
+        if !self.detail_ready(&(space.clone(), id.to_owned()), owner) {
+            return Err(PageRefusal::Input(SelectionReadRefusal::NotReady));
+        }
+        Ok(())
+    }
+
+    /// A continuation may move the tail, but only its own run may do so for this reply.
+    pub(crate) fn detail_page_run(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+        first: (u64, u64, u64),
+        later: &[u64],
+        (cursor, generation): (&str, u64),
+    ) -> PageRunState {
+        let Some((target, base)) = self.detail_draw(space, owner, id, first) else {
+            return PageRunState::Superseded;
+        };
+        let input = target.effective_input.as_ref();
+        let kept = target.pages.kept(input);
+        let run = self.page_run(space, id, Audience::Client(owner), generation);
+        let exact = match run {
+            PageRunState::Published(result) => kept.split_last().is_some_and(|(tail, prefix)| {
+                tail.result_id == result
+                    && tail.cursor.as_ref() == cursor
+                    && tail.generation == generation
+                    && match paging_of(&base.descriptor).map(|paging| paging.mode) {
+                        Some(PagingMode::Append) => prefix
+                            .iter()
+                            .map(|page| page.result_id)
+                            .eq(later.iter().copied()),
+                        Some(PagingMode::Snapshot) => prefix.is_empty(),
+                        None => false,
+                    }
+                    && self.selection.pages.get_by_id(space, id, result).is_some()
+            }),
+            PageRunState::Superseded => false,
+            _ => {
+                target.pages.offer(input) == Some(cursor)
+                    && kept
+                        .iter()
+                        .map(|page| page.result_id)
+                        .eq(later.iter().copied())
+            }
+        };
+        if !exact {
+            PageRunState::Superseded
+        } else if !self.detail_ready(&(space.clone(), id.to_owned()), owner) {
+            PageRunState::Pending
+        } else {
+            run
+        }
     }
 
     pub(crate) fn detail_manifest(
