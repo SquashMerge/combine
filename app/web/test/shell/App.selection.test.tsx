@@ -366,10 +366,10 @@ describe('App placed GitHub followers', () => {
     vi.unstubAllGlobals();
   });
 
-  type ListRow = typeof firstRecord;
-  type Follower = {
+  type ListRow = Pick<typeof firstRecord, 'ref' | 'title' | 'updated_at'>;
+  type Follower<Row extends ListRow> = {
     kind: string;
-    draw(row: ListRow, label: string): { record: JsonObject; marker: string };
+    draw(row: Row, label: string): { record: JsonObject; marker: string };
   };
 
   function tile(panel: string): LayoutNode {
@@ -384,10 +384,10 @@ describe('App placed GitHub followers', () => {
     return section;
   }
 
-  async function clickThroughFollowers(
+  async function clickThroughFollowers<Row extends ListRow>(
     source: { kind: string; panelType: string; key: string },
-    rows: readonly [ListRow, ListRow],
-    followers: readonly Follower[],
+    rows: readonly [Row, Row],
+    followers: readonly Follower<Row>[],
   ) {
     measureRows();
     const panels = new MemoryPanelPort();
@@ -414,7 +414,9 @@ describe('App placed GitHub followers', () => {
             ...base.plugin!.announcement!, resultId: id as DecimalU64, generation: generation as DecimalU64,
             targetGeneration: generation as DecimalU64, recordType, records: records.length,
           };
-          const extra = definition.paging === undefined ? {} : { page: { next_cursor: null, truncated: false } };
+          const extra = definition.paging === undefined
+            ? { type: recordType }
+            : { type: recordType, page: { next_cursor: null, truncated: false } };
           return {
             entry: { ...entry, plugin: { ...plugin, announcement } },
             content: { ...result(kind, id, records, extra), kindHash: hash,
@@ -504,28 +506,32 @@ describe('App placed GitHub followers', () => {
 
   it('PR row clicks update all placed followers', async () => {
     const pr = (row: ListRow, title: string) => ({
-      ...row, title, author: 'contributor', head: 'feature', base: 'main',
+      ref: row.ref, title, state: 'Open', author: 'contributor', head: 'feature', base: 'main',
       url: `https://github.com/${row.ref.scope}/pull/${row.ref.id}`,
-      checks: { state: 'success' }, review: { state: 'approved' },
+      updated_at: row.updated_at, assignees: [],
+      checks: { state: 'Passing', total: 1, failed: 0 }, review: { state: 'Approved' },
     });
     await clickThroughFollowers({ kind: 'pr-list', panelType: 'pull-requests', key: 'selected_pr' }, [
       pr(firstRecord, 'Amber pull request'), pr(anotherRecord, 'Cobalt pull request'),
     ], [
       { kind: 'pr-detail', draw: (row, label) => {
         const marker = `${label} PR description`;
-        return { marker, record: { pull_request: row, body_markdown: marker, comments: [], links: [] } };
+        return { marker, record: {
+          pull_request: { ...row, additions: 1, deletions: 1 }, body_markdown: marker, comments: [], links: [],
+        } };
       } },
       { kind: 'checks', draw: (row, label) => {
         const marker = `${label} build check`;
         return { marker, record: {
-          ref: { ...row.ref, id: `${row.ref.id}:1` }, name: marker, state: 'success',
+          ref: { ...row.ref, id: `pr-${row.ref.id}-check-1` }, name: marker, state: 'Passed',
+          native_state: 'SUCCESS', url: row.url,
           subject: { ref: row.ref, type: 'pull_request' },
         } };
       } },
       { kind: 'diff', draw: (_row, label) => {
         const marker = `src/${label.toLowerCase()}.ts`;
         return { marker, record: {
-          path: marker, status: 'modified', additions: 1, deletions: 1, truncated: false,
+          path: marker, status: 'Modified', binary: false, additions: 1, deletions: 1, truncated: false,
           patch: `diff --git a/${marker} b/${marker}\n--- a/${marker}\n+++ b/${marker}\n@@ -1 +1 @@\n-before\n+${label}\n`,
         } };
       } },
@@ -533,8 +539,12 @@ describe('App placed GitHub followers', () => {
   });
 
   it('issue row clicks update placed issue detail', async () => {
+    const issue = (row: typeof firstRecord, title: string) => ({
+      ...row, title, state: 'Open', native_state: 'OPEN',
+      url: `https://github.com/${row.ref.scope}/issues/${row.ref.id}`,
+    });
     await clickThroughFollowers({ kind: 'issue-list', panelType: 'issues', key: 'selected_issue' }, [
-      { ...firstRecord, title: 'Amber issue' }, { ...anotherRecord, title: 'Cobalt issue' },
+      issue(firstRecord, 'Amber issue'), issue(anotherRecord, 'Cobalt issue'),
     ], [
       { kind: 'issue-detail', draw: (row, label) => {
         const marker = `${label} issue description`;
