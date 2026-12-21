@@ -670,6 +670,19 @@ mod tests {
         }
     }
 
+    /// Waits for every descriptor of the session's end of the socket to close. On macOS a
+    /// shutdown gives the peer EOF, but its writes keep succeeding until the last descriptor
+    /// of the other end is closed, and a descriptor can briefly outlive the session: std sets
+    /// close-on-exec only after `socketpair`, so a fake ssh another test spawns in that window
+    /// keeps a copy until it exits. A descriptor that stays open still fails the test.
+    fn assert_peer_closed(daemon: &mut UnixStream, what: &str) {
+        let deadline = Instant::now() + WAIT;
+        while daemon.write_all(b"x").is_ok() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn end_session(rig: Rig) -> SessionEnd {
         rig.daemon.shutdown(Shutdown::Both).expect("close");
         rig.ended
@@ -1359,10 +1372,7 @@ mod tests {
             read_message::<ClientMessage, _>(&mut old.daemon).unwrap(),
             None
         );
-        assert!(
-            old.daemon.write_all(b"x").is_err(),
-            "old socket no longer reads"
-        );
+        assert_peer_closed(&mut old.daemon, "old socket no longer reads");
         watch_detail_space(&mut current, &rx);
         enqueue_detail(&mut current, 2, TOKEN);
         assert_eq!(end_session(current), SessionEnd::Closed);
@@ -1423,10 +1433,7 @@ mod tests {
                 read_message::<ClientMessage, _>(&mut old.daemon).unwrap(),
                 None
             );
-            assert!(
-                old.daemon.write_all(b"x").is_err(),
-                "original socket no longer reads"
-            );
+            assert_peer_closed(&mut old.daemon, "original socket no longer reads");
             watch_detail_space(&mut current, &rx);
             enqueue_detail(&mut current, 2, TOKEN);
             assert_eq!(end_session(current), SessionEnd::Closed);
