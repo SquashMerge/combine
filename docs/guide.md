@@ -254,7 +254,7 @@ Combine never writes a `.gitignore` file for `.workspace/`.
 
 - **SSH host won't connect:** Combine runs `ssh -T -o BatchMode=yes <host> <combined_path> connect`, so it cannot answer prompts. Test `ssh <host>` in a terminal to accept the host key, ensure your key is in `ssh-agent` (`ssh-add`), and check that `combined_path` in `hosts.json` is an absolute path (non-interactive SSH does not load your shell `PATH`).
 - **Host ID mismatch:** if you deleted `host.json` or pointed an existing `hosts.json` entry at a different machine, the app refuses it. Remove the stale `host_id` from `hosts.json` only after confirming you are reaching the intended machine.
-- **Protocol version mismatch (`protocol version mismatch: client <c>, daemon <d>`):** the app and every daemon must run the same protocol version (22 in 0.1.0, 23 after it). Upgrade both the app and `combined` on each host, then restart the daemon service.
+- **Protocol version mismatch (`protocol version mismatch: client <c>, daemon <d>`):** the app and every daemon must run the same protocol version (23 in 0.1.0). Upgrade both the app and `combined` on each host, then restart the daemon service.
 - **Daemon won't start or keeps restarting:** check the log (`~/Library/Logs/combined.log` on macOS, `journalctl --user -u combined.service -n 50` on Linux).
   - **Exit 3:** `combined` couldn't reach `herdr-core`. Check `~/.local/bin/herdr-core server status` and verify `herdr_core_socket` in `daemon.json` if you use a non-default session.
   - **Exit 2:** bad `daemon.json`, unreadable `host.json` / `ids.json`, or another `combined` already holding the socket or data directory lock.

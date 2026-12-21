@@ -267,14 +267,14 @@ ls -l "$HOME/Library/Application Support/com.squashmerge.combined/combined.sock"
 
 The socket exists once the daemon has started. If it doesn't, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach herdr-core, exit 2 a configuration problem.
 
-From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply, which holds `welcome` with the same `protocol_version` and the host's ID. The v0.1.0 release installed above speaks protocol 22:
+From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply, which holds `welcome` with the same `protocol_version` and the host's ID. The v0.1.0 release installed above speaks protocol 23:
 
 ```sh
-printf '\000\000\000\047\001{"type":"hello","protocol_version":22}' \
+printf '\000\000\000\047\001{"type":"hello","protocol_version":23}' \
   | ssh -T -o BatchMode=yes homebox /home/me/.local/bin/combined connect | xxd | head
 ```
 
-Builds after v0.1.0 speak protocol 23; for one of those, send `"protocol_version":23` instead (the frame keeps its length). A `hello` for any other version gets `version_mismatch` before the daemon closes.
+A `hello` for any other version gets `version_mismatch` before the daemon closes.
 
 Then start some agents in herdr-core on the host (for example `~/.local/bin/herdr-core run --bg claude`) and open Combine. The host's spaces and terminals appear in the rail. If a host can't be reached, the rail shows why under its name along with a **Retry** button.
 
