@@ -356,6 +356,35 @@ it('reports_uncertainty_without_replay after dismissal and does not invent survi
   expect(calls).toHaveLength(3);
 });
 
+it('announces a late origin error without interrupting another host’s Close question', async () => {
+  await mount();
+  await openManage();
+  const oldWrite = await startClose();
+  selectHost(HOST_B);
+  await result(await call(4, { type: 'inventory' }, HOST_B), inventory([peer]));
+  const opener = button('Close space…', row(peer.id));
+  opener.focus();
+  fireEvent.keyDown(opener, { key: 'Enter' });
+  fireEvent.click(opener, { detail: 0 });
+  await result(await call(5, { type: 'preview_close', space: peer.id }, HOST_B), preview(peer));
+  const question = screen.getByRole('alertdialog', { name: 'Close <Build>?' });
+  const cancel = button('Cancel', question);
+  expect(document.activeElement).toBe(cancel);
+  await result(oldWrite, { type: 'refused', code: 'layout_conflict', message: 'Mac layout changed' });
+  expect(within(question).getByRole('alert').textContent).toContain('mac: Could not close <Build> (/work, sp1).');
+  expect(screen.getByRole('alert').textContent).toContain('Mac layout changed');
+  expect(document.activeElement).toBe(cancel);
+  expect(fireEvent.keyDown(button('Close space', question), { key: 'Enter', repeat: true })).toBe(false);
+  fireEvent.click(button('Close space', question), { detail: 0 });
+  expect(document.activeElement).toBe(cancel);
+  expect(calls).toHaveLength(5);
+  fireEvent.keyUp(cancel, { key: 'Enter' });
+  click('Cancel', question);
+  expect(document.activeElement).toBe(opener);
+  expect(screen.getByRole('alert').textContent).toContain('mac:');
+  expect(calls).toHaveLength(5);
+});
+
 it.each(['not_started', 'unknown'])('reports_uncertainty_without_replay for incomplete Create: %s', async (shell) => {
   await mount();
   await openNewThroughBrowse();
@@ -382,6 +411,30 @@ it('manages_empty_space_without_rail_row', async () => {
   expect(screen.getByText('No herdr spaces on mac.')).toBeTruthy();
   expect(layout.calls).toHaveLength(1);
   expect(calls).toHaveLength(4);
+});
+
+it('keeps a mixed inventory and closes an exact entry with an unusable stored folder', async () => {
+  await mount();
+  const old = { ...managed, folder: 'relative/old' };
+  await openManage([old, peer]);
+  expect(row(old.id).textContent).toContain(old.folder);
+  expect(row(peer.id).textContent).toContain(peer.folder);
+  click('Inspect', row(old.id));
+  await result(await call(2, { type: 'inspect_space', space: old.id }), {
+    type: 'refused', code: 'invalid_directory', message: 'Stored folder is not an absolute path',
+  });
+  expect(screen.queryByTestId('space-start-shell')).toBeNull();
+  click('Close space…', row(old.id));
+  await result(await call(3, { type: 'preview_close', space: old.id }), preview(old));
+  expect(screen.getByRole('alertdialog').textContent).toContain('relative/old · sp1');
+  click('Close space');
+  await result(await call(4, { type: 'close', space: old.id, offer: OFFER }), {
+    type: 'closed', space: old, ended_count: 0,
+  });
+  await result(await call(5, { type: 'inventory' }), inventory([peer]));
+  expect(row(old.id)).toBeNull();
+  expect(row(peer.id)).not.toBeNull();
+  expect(screen.getByText(/Closed <Build> \(relative\/old, sp1\)/)).toBeTruthy();
 });
 
 it('start_shell_is_a_new_explicit_action', async () => {
@@ -418,6 +471,8 @@ it('start_shell_is_a_new_explicit_action', async () => {
   expect(screen.queryByTestId('space-start-shell')).toBeNull();
   expect(screen.getAllByRole('alert')[0]?.textContent).toContain('its outcome is unknown');
   expect(calls).toHaveLength(9);
+  for (const dismiss of screen.getAllByRole('button', { name: 'Dismiss notice' })) fireEvent.click(dismiss);
+  expect(screen.queryByRole('alert')).toBeNull();
   act(() => hostsPort.setBackend('mac', { id: 'herdr-core', instance: 'replacement' }));
   await result(await call(10, { type: 'inventory' }), inventory());
   expect(button('Inspect', row()).disabled).toBe(true);
@@ -437,7 +492,76 @@ it('start_shell_is_a_new_explicit_action', async () => {
   expect(calls).toHaveLength(14);
 });
 
-it.each(['current', 'replaced', 'lost watch', 'changed pin', 'moved again'] as const)(
+it('keeps a known Start target tied to its original pin after an unknown transport outcome', async () => {
+  const { hostsPort } = await mount();
+  await openManage();
+  const empty = { type: 'space_inspection', space: managed, empty: true, offer: OFFER };
+  click('Inspect', row());
+  await result(await call(2, { type: 'inspect_space', space: managed.id }), empty);
+  click('Start shell');
+  const start = await call(3, { type: 'start_shell', space: managed.id, offer: OFFER });
+  click('Done');
+  await act(async () => emit(start, { failure: { effect: 'unknown', code: 'disconnected', message: 'Start reply lost' } }));
+  expect(screen.getByRole('alert').textContent).toContain('Start reply lost');
+  click('Dismiss notice');
+  act(() => hostsPort.setBackend('mac', { id: 'herdr-core', instance: 'replacement' }));
+  click('Manage spaces…');
+  await result(await call(4, { type: 'inventory' }), inventory());
+  expect(button('Inspect', row()).disabled).toBe(true);
+  expect(screen.queryByTestId('space-start-shell')).toBeNull();
+  expect(calls).toHaveLength(4);
+  act(() => hostsPort.push(snapshot([{ ...local, connectionNumber: '2' as DecimalU64 }, remote], '3')));
+  await result(await call(5, { type: 'inventory' }), inventory());
+  expect(screen.queryByTestId('space-start-shell')).toBeNull();
+  click('Inspect', row());
+  await result(await call(6, { type: 'inspect_space', space: managed.id }), { ...empty, offer: '42' });
+  expect(calls).toHaveLength(6);
+  click('Start shell');
+  const recovery = await call(7, { type: 'start_shell', space: managed.id, offer: '42' });
+  expect(recovery.expected).toEqual({ connectionNumber: '2', instance: 'core-local' });
+  await result(recovery, { type: 'shell_started', space: managed, terminal: 'hc:recovered' });
+  await result(await call(8, { type: 'inventory' }), inventory());
+  expect(calls.filter((request) => request.op?.type === 'start_shell')).toEqual([start, recovery]);
+});
+
+it.each(['removed', 'exited'] as const)('discards a watched End offer when the listed ID is %s and replaced', async (change) => {
+  const { hostsPort, layout } = await mount();
+  const path = '/home/local';
+  const live = terminal('hc:live', 'Shell', 'sh', 'running');
+  const listed = (items: typeof live[]) => ({ ...local, spaces: [space(HOST_A, path, items)] });
+  act(() => {
+    hostsPort.push(snapshot([listed([live]), remote], '2'));
+    layout.push(HOST_A, defaultLayoutSnapshot(path));
+  });
+  await openManage();
+  const close = await startClose();
+  const session = { id: live.id, name: live.name, created_ms: INCARNATION, outcome: 'unknown' };
+  await result(close, {
+    type: 'close_incomplete', space: managed, ended_count: 0, remaining: [session], message: 'Incomplete close',
+  });
+  await result(await call(4, { type: 'inventory' }), inventory([]));
+  click('Check sessions');
+  const op = { terminal: live.id, created_ms: INCARNATION };
+  await result(await call(5, { type: 'check_end_recovery', ...op }), { type: 'end_recovery', ...op, current: true });
+  const stale = screen.getByTestId('space-recovery-end');
+  // The replacement may have the same listing, and React can batch away the intermediate snapshot.
+  act(() => {
+    hostsPort.push(snapshot([listed(change === 'removed' ? [] : [{ ...live, state: 'exited' }]), remote], '3'));
+    hostsPort.push(snapshot([listed([live]), remote], '4'));
+  });
+  expect(screen.queryByTestId('space-recovery-end')).toBeNull();
+  expect(screen.getByText('The terminal list changed. Check sessions again.')).toBeTruthy();
+  fireEvent.click(stale, { detail: 1 });
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  expect(calls).toHaveLength(5);
+  click('Check sessions');
+  await result(await call(6, { type: 'check_end_recovery', ...op }), { type: 'end_recovery', ...op, current: false });
+  expect(screen.getByText('No longer the same live session')).toBeTruthy();
+  expect(screen.queryByTestId('space-recovery-end')).toBeNull();
+  expect(layout.calls).toEqual([{ kind: 'watch', hostId: HOST_A, space: path }]);
+});
+
+it.each(['current', 'replaced before question', 'replaced', 'lost watch', 'changed pin', 'moved again'] as const)(
   'incomplete_close_uses_watched_end: %s', async (caseName) => {
     const { hostsPort, layout } = await mount();
     await openManage();
@@ -479,11 +603,22 @@ it.each(['current', 'replaced', 'lost watch', 'changed pin', 'moved again'] as c
     expect(screen.queryByTestId('space-recovery-end')).toBeNull();
     act(() => layout.push(HOST_A, defaultLayoutSnapshot('/now')));
     click('End terminal…');
+    const precheck = await call(9, { type: 'check_end_recovery', terminal: 'hc:live', created_ms: INCARNATION });
+    expect(screen.queryByRole('alertdialog', { name: 'End terminal?' })).toBeNull();
+    await result(precheck, {
+      type: 'end_recovery', terminal: 'hc:live', created_ms: INCARNATION, current: caseName !== 'replaced before question',
+    });
+    if (caseName === 'replaced before question') {
+      expect(screen.queryByRole('alertdialog', { name: 'End terminal?' })).toBeNull();
+      expect(screen.queryByTestId('space-recovery-end')).toBeNull();
+      expect(calls).toHaveLength(9);
+      return;
+    }
     const question = screen.getByRole('alertdialog', { name: 'End terminal?' });
     expect(document.activeElement).toBe(button('Cancel', question));
-    expect(calls).toHaveLength(8);
+    expect(calls).toHaveLength(9);
     click('End', question);
-    const recheck = await call(9, { type: 'check_end_recovery', terminal: 'hc:live', created_ms: INCARNATION });
+    const recheck = await call(10, { type: 'check_end_recovery', terminal: 'hc:live', created_ms: INCARNATION });
     expect(calls.some((request) => request.command === contract.commands.endTerminal)).toBe(false);
     if (caseName === 'lost watch') {
       act(() => layout.emit({ kind: 'disconnected', hostId: HOST_A }));
@@ -496,7 +631,7 @@ it.each(['current', 'replaced', 'lost watch', 'changed pin', 'moved again'] as c
       type: 'end_recovery', terminal: 'hc:live', created_ms: INCARNATION, current: caseName !== 'replaced',
     });
     if (caseName === 'current') {
-      const end = await call(10);
+      const end = await call(11);
       expect(end).toMatchObject({
         command: contract.commands.endTerminal, hostId: HOST_A, space: '/now', terminal: 'hc:live',
         expected: { connectionNumber: '1', instance: 'core-local' },
@@ -504,7 +639,7 @@ it.each(['current', 'replaced', 'lost watch', 'changed pin', 'moved again'] as c
       await act(async () => emit(end, { kind: 'ended', space: '/now', terminal: 'hc:live' }));
     } else {
       expect(screen.getByText(/Did not end Current name/)).toBeTruthy();
-      expect(calls).toHaveLength(9);
+      expect(calls).toHaveLength(10);
     }
     expect(calls.filter((request) => request.op?.type === 'close')).toHaveLength(1);
   },

@@ -1,11 +1,11 @@
 import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { SpaceManagementPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
-import type { HostId, TermId } from '../model/ids';
+import type { DecimalU64, HostId, TermId } from '../model/ids';
 import {
   type ManagedSpace, type ManagementRead, type ManagementResult, type ManagementTarget,
   type ManagementWrite, type RemainingSession, ManagementFailure,
-  managementTarget, managementTargetIsCurrent,
+  isManagementDirectory, managementTarget, managementTargetIsCurrent,
 } from '../model/spaceManagement';
 import { type EndQuestion, recoveryEndQuestion } from './endQuestion';
 import './spaceManagement.css';
@@ -20,7 +20,6 @@ interface Origin {
 export interface SpaceNotice extends Origin {
   message: string;
   error: boolean;
-  shellRecoverySpace?: string;
   remaining?: readonly RemainingSession[];
 }
 
@@ -28,6 +27,52 @@ export interface RecoveryEnd {
   target: ManagementTarget;
   remaining: RemainingSession;
   question: EndQuestion;
+  revision: DecimalU64;
+}
+
+interface ShellPin {
+  instance: string;
+  pending: boolean;
+}
+
+type StartOutcome = 'started' | 'no_effect' | 'incomplete';
+
+/** Keep recovery authority for the life of the window, separate from dismissible messages. */
+export function useShellRecovery() {
+  const pins = useRef<ReadonlyMap<string, ShellPin>>(new Map());
+  const [, showPins] = useState(pins.current);
+  const keyOf = (target: ManagementTarget, space: string) => JSON.stringify([target.hostId, space]);
+  function set(key: string, pin: ShellPin | undefined) {
+    const next = new Map(pins.current);
+    if (pin === undefined) next.delete(key);
+    else next.set(key, pin);
+    pins.current = next;
+    showPins(next);
+  }
+  return {
+    block(target: ManagementTarget, space: string) {
+      const pin = pins.current.get(keyOf(target, space));
+      if (pin === undefined) return null;
+      if (pin.instance !== target.expected.instance) return 'Shell recovery needs the original herdr-core.';
+      return pin.pending ? 'Waiting for the previous Start shell result.' : null;
+    },
+    remember(target: ManagementTarget, space: string) {
+      const key = keyOf(target, space);
+      if (!pins.current.has(key)) set(key, { instance: target.expected.instance, pending: false });
+    },
+    beginStart(target: ManagementTarget, space: string): ((outcome: StartOutcome) => void) | null {
+      const key = keyOf(target, space);
+      const prior = pins.current.get(key);
+      if (prior !== undefined && (prior.pending || prior.instance !== target.expected.instance)) return null;
+      const pending = { instance: target.expected.instance, pending: true };
+      set(key, pending);
+      return (outcome) => {
+        if (pins.current.get(key) !== pending) return;
+        set(key, outcome === 'started' ? undefined : outcome === 'no_effect' ? prior
+          : { instance: pending.instance, pending: false });
+      };
+    },
+  };
 }
 
 function failureText(error: unknown): string {
@@ -64,20 +109,14 @@ function writeNotice(origin: Origin, op: ManagementWrite, label: string, reply: 
     case 'shell_started':
       return notice(`Started a shell in ${name}.`, false);
     case 'commit_unknown':
-      return {
-        ...notice(`Could not confirm the layout change for ${name}. ${reply.message} ${
-          op.type === 'close' ? 'The space or some of its sessions may remain.' : 'Combine did not attempt to start a shell.'
-        } ${refreshAdvice}`),
-        ...(op.type === 'create' ? { shellRecoverySpace: reply.space.id } : {}),
-      };
+      return notice(`Could not confirm the layout change for ${name}. ${reply.message} ${
+        op.type === 'close' ? 'The space or some of its sessions may remain.' : 'Combine did not attempt to start a shell.'
+      } ${refreshAdvice}`);
     case 'create_incomplete':
     case 'start_shell_incomplete':
-      return {
-        ...notice(`${reply.type === 'create_incomplete' ? 'Created' : 'No layout change was made for'} ${name}. ${
-          reply.shell === 'not_started' ? 'The shell did not start.' : 'The shell may have started; its outcome is unknown.'
-        } ${reply.message} Inspect the space before deciding whether to start a shell.`),
-        shellRecoverySpace: reply.space.id,
-      };
+      return notice(`${reply.type === 'create_incomplete' ? 'Created' : 'No layout change was made for'} ${name}. ${
+        reply.shell === 'not_started' ? 'The shell did not start.' : 'The shell may have started; its outcome is unknown.'
+      } ${reply.message} Inspect the space before deciding whether to start a shell.`);
     case 'close_incomplete':
       return {
         ...notice(`Removed ${name}. ${sessionCount(reply.ended_count)} resolved; some sessions may remain. ${reply.message}`),
@@ -100,6 +139,7 @@ function ManagementDialog({
     <div className="confirm-backdrop">
       <section
         className="confirm-close space-management"
+        data-preview={question || undefined}
         data-testid={question ? 'space-close-preview' : 'space-management'}
         role={question ? 'alertdialog' : 'dialog'}
         aria-modal="true"
@@ -142,14 +182,14 @@ interface SpaceManagementProps {
   isOpen(): boolean;
   enterHeld(): boolean;
   port: SpaceManagementPort;
-  notices: ReactNode;
-  shellRecoveryNotices: readonly SpaceNotice[];
+  renderNotices(messageOnly?: boolean): ReactNode;
+  shellRecovery: ReturnType<typeof useShellRecovery>;
   onNotice(notice: SpaceNotice): void;
   onDismiss(): void;
 }
 
 export function SpaceManagement(props: SpaceManagementProps) {
-  const { initialHost, initialMode, snapshot, notices, onDismiss } = props;
+  const { initialHost, initialMode, snapshot, renderNotices, onDismiss } = props;
   const [choice, setChoice] = useState({ hostId: initialHost, revision: 0 });
   const chosen = useRef(choice);
   const [mode, setMode] = useState(initialMode);
@@ -193,7 +233,7 @@ export function SpaceManagement(props: SpaceManagementProps) {
       <ManagementDialog title={mode === 'new' ? 'New space' : 'Manage spaces'} onEscape={onDismiss}>
         {selector}
         <p role="status">{status}</p>
-        {notices}
+        {renderNotices()}
         <div className="confirm-actions"><button type="button" onClick={onDismiss}>Done</button></div>
       </ManagementDialog>
     );
@@ -222,8 +262,8 @@ interface PreviewState {
 }
 
 function HostManagement({
-  origin, mode, setMode, selector, isCurrent, enterHeld, port, notices, shellRecoveryNotices, onNotice, onDismiss,
-}: Pick<SpaceManagementProps, 'enterHeld' | 'port' | 'notices' | 'shellRecoveryNotices' | 'onNotice' | 'onDismiss'> & {
+  origin, mode, setMode, selector, isCurrent, enterHeld, port, renderNotices, shellRecovery, onNotice, onDismiss,
+}: Pick<SpaceManagementProps, 'enterHeld' | 'port' | 'renderNotices' | 'shellRecovery' | 'onNotice' | 'onDismiss'> & {
   origin: Origin;
   mode: ManagementMode;
   setMode(mode: ManagementMode): void;
@@ -257,9 +297,6 @@ function HostManagement({
   const heldKey = useRef(false);
   const asking = preview !== null;
   const receipt = preview?.receipt;
-  const pinnedElsewhere = (space: ManagedSpace) => shellRecoveryNotices.some((notice) =>
-    notice.shellRecoverySpace === space.id && notice.target.hostId === target.hostId
-    && notice.target.expected.instance !== target.expected.instance);
 
   function isLive() {
     return live.current && isCurrent();
@@ -362,7 +399,7 @@ function HostManagement({
 
   function browse(value: string) {
     changePath(value);
-    if (!value.startsWith('/') || value.includes('\0') || new TextEncoder().encode(value).length > 4096) {
+    if (!isManagementDirectory(value)) {
       setBrowseError('Enter an absolute folder path on this host (at most 4,096 bytes).');
       return;
     }
@@ -399,7 +436,7 @@ function HostManagement({
   }
 
   function inspect(space: ManagedSpace) {
-    if (pinnedElsewhere(space)) return;
+    if (shellRecovery.block(target, space.id) !== null) return;
     clearOffers();
     const deadline = performance.now() + OFFER_LIFETIME_MS;
     void load({ type: 'inspect_space', space: space.id }, (reply) => {
@@ -425,6 +462,8 @@ function HostManagement({
 
   async function write(op: ManagementWrite, stillOffered: () => boolean, label: string) {
     if (writePending.current || !isLive() || !stillOffered()) return;
+    const settleStart = op.type === 'start_shell' ? shellRecovery.beginStart(target, op.space) : undefined;
+    if (settleStart === null) return;
     writePending.current = true;
     setWriting(true);
     stopRead();
@@ -432,8 +471,13 @@ function HostManagement({
     let reply: ManagementResult | null = null;
     try {
       reply = await port.request(target, op, { isCurrent: () => isLive() && stillOffered() });
+      if (op.type === 'create' && (reply.type === 'create_incomplete' || reply.type === 'commit_unknown')) {
+        shellRecovery.remember(target, reply.space.id);
+      }
+      settleStart?.(reply.type === 'shell_started' ? 'started' : reply.type === 'refused' ? 'no_effect' : 'incomplete');
       onNotice(writeNotice(origin, op, label, reply));
     } catch (error) {
+      settleStart?.(error instanceof ManagementFailure && error.effect === 'not_sent' ? 'no_effect' : 'incomplete');
       onNotice(writeFailure(origin, op, label, error));
     } finally {
       writePending.current = false;
@@ -472,9 +516,9 @@ function HostManagement({
       {...(asking ? { description: closeWarning } : {})}
       onEscape={asking ? cancelPreview : onDismiss}
     >
+      <div className="space-management__notices">{renderNotices(asking)}</div>
       <div hidden={asking}>
         {selector}
-        {notices}
         {writing && <p role="status">Waiting for {hostName}. Dismissing this view will not cancel the request.</p>}
         {mode === 'new' ? (
           <>
@@ -525,31 +569,34 @@ function HostManagement({
             {spaces?.length === 0 && <p>No herdr spaces on {hostName}.</p>}
             {spaces !== null && spaces.length !== 0 && (
               <ul className="space-management__list" aria-label={`Spaces on ${hostName}`}>
-                {spaces.map((space) => (
-                  <li className="space-management__row" key={space.id} data-space-id={space.id}>
-                    <b>{space.name}</b>
-                    <span>{space.folder} · <code>{space.id}</code></span>
-                    <div className="space-management__toolbar">
-                      <button type="button" disabled={!enabled || pinnedElsewhere(space)} onClick={() => inspect(space)}>Inspect</button>
-                      <button type="button" disabled={!enabled} onClick={(event) =>
-                        askClose(space, event.currentTarget, event.detail === 0 && enterHeld())}>Close space…</button>
-                    </div>
-                    {pinnedElsewhere(space) && <p>Shell recovery needs the original herdr-core.</p>}
-                    {inspection?.space.id === space.id && !pinnedElsewhere(space) && (
-                      inspection.offer !== null ? (
-                        <div>
-                          <p>{inspection.space.folder} has no live sessions in this space.</p>
-                          <button type="button" data-testid="space-start-shell" disabled={!enabled} onClick={() => {
-                            const offer = inspection.offer;
-                            if (offer !== null) void write({ type: 'start_shell', space: inspection.space.id, offer },
-                              () => startOffer.current === inspection && performance.now() < offerDeadline.current,
-                              spaceLabel(inspection.space));
-                          }}>Start shell</button>
-                        </div>
-                      ) : <p role="status">This space already has a live session.</p>
-                    )}
-                  </li>
-                ))}
+                {spaces.map((space) => {
+                  const blocked = shellRecovery.block(target, space.id);
+                  return (
+                    <li className="space-management__row" key={space.id} data-space-id={space.id}>
+                      <b>{space.name}</b>
+                      <span>{space.folder} · <code>{space.id}</code></span>
+                      <div className="space-management__toolbar">
+                        <button type="button" disabled={!enabled || blocked !== null} onClick={() => inspect(space)}>Inspect</button>
+                        <button type="button" disabled={!enabled} onClick={(event) =>
+                          askClose(space, event.currentTarget, event.detail === 0 && enterHeld())}>Close space…</button>
+                      </div>
+                      {blocked !== null && <p>{blocked}</p>}
+                      {inspection?.space.id === space.id && blocked === null && (
+                        inspection.offer !== null ? (
+                          <div>
+                            <p>{inspection.space.folder} has no live sessions in this space.</p>
+                            <button type="button" data-testid="space-start-shell" disabled={!enabled} onClick={() => {
+                              const offer = inspection.offer;
+                              if (offer !== null) void write({ type: 'start_shell', space: inspection.space.id, offer },
+                                () => startOffer.current === inspection && performance.now() < offerDeadline.current,
+                                spaceLabel(inspection.space));
+                            }}>Start shell</button>
+                          </div>
+                        ) : <p role="status">This space already has a live session.</p>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
             {readType === 'inspect_space' && <p role="status">Checking for live sessions…</p>}
@@ -563,7 +610,7 @@ function HostManagement({
         </div>
       </div>
       {preview !== null && (
-        <>
+        <div className="space-management__preview">
           <p>{hostName} · {preview.space.folder} · <code>{preview.space.id}</code></p>
           <p id={closeWarning}>Closing this space will end its terminal sessions.</p>
           {receipt === undefined ? <p role="status">Checking which terminal sessions belong to this space…</p> : (
@@ -593,7 +640,7 @@ function HostManagement({
                   () => closeOffer.current === receipt && performance.now() < offerDeadline.current, spaceLabel(receipt.space));
               }}>Close space</button>
           </div>
-        </>
+        </div>
       )}
     </ManagementDialog>
   );
@@ -601,13 +648,16 @@ function HostManagement({
 
 const END_OUTCOMES = { failed: 'End was refused', unknown: 'End outcome unknown', not_attempted: 'End was not attempted' };
 
+type SessionCheck = { type: 'current'; revision: DecimalU64 } | { type: 'gone' | 'unverified' };
+
 export function SpaceManagementNotice({
-  notice, snapshot, currentHosts, port, onDismiss, onManage, canEnd, isWatched, onNavigate, onEnd,
+  notice, snapshot, currentHosts, port, messageOnly, onDismiss, onManage, canEnd, isWatched, onNavigate, onEnd,
 }: {
   notice: SpaceNotice;
   snapshot: HostsSnapshot;
   currentHosts(): HostsSnapshot | null;
   port: SpaceManagementPort;
+  messageOnly: boolean;
   onDismiss(): void;
   onManage(host: HostId): void;
   canEnd: boolean;
@@ -622,11 +672,24 @@ export function SpaceManagementNotice({
   const [checking, setChecking] = useState(false);
   const check = useRef<AbortController | null>(null);
   const checkButton = useRef<HTMLButtonElement>(null);
+  const actions = useRef({ messageOnly, isWatched, onEnd });
+  actions.current = { messageOnly, isWatched, onEnd };
   const [proof, setProof] = useState<{
-    target: ManagementTarget; results: ReadonlyMap<TermId, 'current' | 'gone' | 'unverified'>;
+    target: ManagementTarget; results: ReadonlyMap<TermId, SessionCheck>;
   } | null>(null);
   useLayoutEffect(() => () => { check.current?.abort(); }, []);
+  useLayoutEffect(() => {
+    if (messageOnly) check.current?.abort();
+  }, [messageOnly]);
   const verified = proof !== null && managementTargetIsCurrent(snapshot, proof.target) ? proof : null;
+
+  function requestCheck(
+    origin: ManagementTarget, session: RemainingSession, signal: AbortSignal, isCurrent: () => boolean,
+  ) {
+    return port.request(origin, {
+      type: 'check_end_recovery', terminal: session.id, created_ms: session.created_ms,
+    }, { signal, isCurrent });
+  }
 
   async function checkSessions() {
     if (target === null || remaining === undefined || check.current !== null) return;
@@ -636,75 +699,114 @@ export function SpaceManagementNotice({
     check.current = controller;
     setChecking(true);
     setProof(null);
-    const results = new Map<TermId, 'current' | 'gone' | 'unverified'>();
+    const results = new Map<TermId, SessionCheck>();
     // The host admits one management request at a time on this connection.
     for (const session of remaining) {
-      if (!isCurrent()) break;
+      const revision = currentHosts()?.revision;
+      if (revision === undefined || !isCurrent()) break;
       try {
-        const reply = await port.request(target, { type: 'check_end_recovery', terminal: session.id,
-          created_ms: session.created_ms }, { signal: controller.signal, isCurrent });
-        results.set(session.id, reply.type !== 'end_recovery' ? 'unverified' : reply.current ? 'current' : 'gone');
+        const reply = await requestCheck(target, session, controller.signal, isCurrent);
+        results.set(session.id, reply.type !== 'end_recovery' ? { type: 'unverified' }
+          : reply.current ? { type: 'current', revision } : { type: 'gone' });
       } catch {
-        results.set(session.id, 'unverified');
+        results.set(session.id, { type: 'unverified' });
       }
     }
     check.current = null;
-    if (controller.signal.aborted) return;
     if (isCurrent()) setProof({ target, results });
     setChecking(false);
+  }
+
+  async function checkBeforeEnd(recovery: RecoveryEnd, key: boolean, button: HTMLButtonElement) {
+    if (check.current !== null) return;
+    const controller = new AbortController();
+    const isCurrent = () => {
+      const latest = currentHosts();
+      return !controller.signal.aborted && !actions.current.messageOnly
+        && latest?.revision === recovery.revision && managementTargetIsCurrent(latest, recovery.target)
+        && actions.current.isWatched(recovery.question);
+    };
+    if (!isCurrent()) return;
+    check.current = controller;
+    setChecking(true);
+    let result: SessionCheck | null = { type: 'unverified' };
+    try {
+      const reply = await requestCheck(recovery.target, recovery.remaining, controller.signal, isCurrent);
+      if (reply.type === 'end_recovery' && isCurrent()) {
+        if (!reply.current) result = { type: 'gone' };
+        else if (actions.current.onEnd(recovery, key)) result = null;
+      }
+    } catch {
+      // A failed check is not evidence about this incarnation.
+    } finally {
+      check.current = null;
+      setChecking(false);
+      if (document.activeElement === button) checkButton.current?.focus();
+      setProof((current) => {
+        if (current === null) return null;
+        const results = new Map(current.results);
+        if (result === null) results.delete(recovery.remaining.id);
+        else results.set(recovery.remaining.id, result);
+        return { ...current, results };
+      });
+    }
   }
 
   return (
     <section className="space-management-notice" data-testid="space-management-notice">
       <p role={error ? 'alert' : 'status'}><b>{hostName}:</b> {message}</p>
-      {remaining !== undefined && (
-        <>
-          <button ref={checkButton} type="button" data-testid="space-check-sessions" disabled={target === null || checking}
-            onClick={() => { void checkSessions(); }}>Check sessions</button>
-          {target === null && <p>Reconnect to the original herdr-core to check these sessions.</p>}
-          {checking && <p role="status">Checking sessions on {hostName}…</p>}
-          <ul className="space-management__list" aria-label="Unresolved terminal sessions">
-            {remaining.map((session) => {
-              const result = verified?.results.get(session.id);
-              const question = verified !== null && result === 'current'
-                ? recoveryEndQuestion(snapshot, verified.target, session) : null;
-              const recovery = question === null || verified === null ? null
-                : { target: verified.target, remaining: session, question };
-              return (
-                <li className="space-management__row" key={session.id} data-terminal-id={session.id}>
-                  <span>{session.name} · <code>{session.id}</code></span>
-                  <span>{END_OUTCOMES[session.outcome]}</span>
-                  {result === 'gone' && <span>No longer the same live session</span>}
-                  {(result === 'unverified' || (result === 'current' && question === null))
-                    && <span>No unambiguous live terminal to end</span>}
-                  {recovery !== null && (
-                    <>
-                      <span>Current folder: {recovery.question.space.path}</span>
-                      {canEnd && (isWatched(recovery.question) ? (
-                        <button type="button" data-testid="space-recovery-end"
-                          onClick={(event) => {
-                            if (!onEnd(recovery, event.detail === 0)) return;
-                            checkButton.current?.focus();
-                            const results = new Map(verified?.results);
-                            results.delete(session.id);
-                            setProof({ target: recovery.target, results });
-                          }}>End terminal…</button>
-                      ) : (
-                        <button type="button" onClick={() => onNavigate(recovery)}>Go to session</button>
-                      ))}
-                    </>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </>
-      )}
-      <div className="space-management__toolbar">
-        {error && remaining === undefined && (
-          <button type="button" disabled={target === null} onClick={() => onManage(origin.hostId)}>Manage spaces on {hostName}…</button>
+      <div hidden={messageOnly}>
+        {remaining !== undefined && (
+          <>
+            <button ref={checkButton} type="button" data-testid="space-check-sessions" disabled={target === null}
+              aria-disabled={checking}
+              onClick={() => { void checkSessions(); }}>Check sessions</button>
+            {target === null && <p>Reconnect to the original herdr-core to check these sessions.</p>}
+            {checking && <p role="status">Checking sessions on {hostName}…</p>}
+            <ul className="space-management__list" aria-label="Unresolved terminal sessions">
+              {remaining.map((session) => {
+                const result = verified?.results.get(session.id);
+                // The rail list has no incarnation. A newer snapshot, even if batched with
+                // another, cannot inherit proof for an ID that might have gone away and returned.
+                const matchesList = result?.type === 'current' && result.revision === snapshot.revision;
+                const question = verified !== null && matchesList
+                  ? recoveryEndQuestion(snapshot, verified.target, session) : null;
+                const recovery = question === null || verified === null ? null
+                  : { target: verified.target, remaining: session, question, revision: snapshot.revision };
+                return (
+                  <li className="space-management__row" key={session.id} data-terminal-id={session.id}>
+                    <span>{session.name} · <code>{session.id}</code></span>
+                    <span>{END_OUTCOMES[session.outcome]}</span>
+                    {result?.type === 'gone' && <span>No longer the same live session</span>}
+                    {result?.type === 'current' && !matchesList && <span>The terminal list changed. Check sessions again.</span>}
+                    {(result?.type === 'unverified' || (matchesList && question === null))
+                      && <span>No unambiguous live terminal to end</span>}
+                    {recovery !== null && (
+                      <>
+                        <span>Current folder: {recovery.question.space.path}</span>
+                        {canEnd && (isWatched(recovery.question) ? (
+                          <button type="button" data-testid="space-recovery-end"
+                            aria-disabled={checking}
+                            onClick={(event) => {
+                              void checkBeforeEnd(recovery, event.detail === 0, event.currentTarget);
+                            }}>End terminal…</button>
+                        ) : (
+                          <button type="button" onClick={() => onNavigate(recovery)}>Go to session</button>
+                        ))}
+                      </>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </>
         )}
-        <button type="button" onClick={onDismiss}>Dismiss notice</button>
+        <div className="space-management__toolbar">
+          {error && remaining === undefined && (
+            <button type="button" disabled={target === null} onClick={() => onManage(origin.hostId)}>Manage spaces on {hostName}…</button>
+          )}
+          <button type="button" onClick={onDismiss}>Dismiss notice</button>
+        </div>
       </div>
     </section>
   );

@@ -6,6 +6,23 @@
   overflow-wrap: anywhere;
 }
 
+.space-management[data-preview] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.space-management[data-preview] .space-management__notices {
+  flex: 0 0 auto;
+  max-height: 25vh;
+  overflow: auto;
+}
+
+.space-management__preview {
+  min-height: 0;
+  overflow: auto;
+}
+
 .space-management__toolbar,
 .space-management__triggers {
   display: flex;

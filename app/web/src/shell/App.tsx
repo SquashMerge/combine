@@ -98,7 +98,7 @@ import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModal
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
 import {
-  type ManagementMode, type RecoveryEnd, type SpaceNotice, SpaceManagement, SpaceManagementNotice,
+  type ManagementMode, type RecoveryEnd, type SpaceNotice, SpaceManagement, SpaceManagementNotice, useShellRecovery,
 } from './SpaceManagement';
 import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
@@ -375,6 +375,7 @@ export function App({
   const returnManagementFocus = useRef<HTMLElement | null>(null);
   const nextManagementId = useRef(0);
   const [spaceNotices, setSpaceNotices] = useState<{ id: number; notice: SpaceNotice }[]>([]);
+  const shellRecovery = useShellRecovery();
   const checkingRecovery = useRef<ConfirmEnd | null>(null);
   useLayoutEffect(() => {
     if (snapshot !== null) spaceManagementPort?.hostsChanged(snapshot);
@@ -1827,13 +1828,16 @@ export function App({
   }
 
   function currentRecovery(recovery: RecoveryEnd): EndQuestion | null {
-    const question = recoveryEndQuestion(currentHosts(), recovery.target, recovery.remaining);
+    const current = currentHosts();
+    if (current?.revision !== recovery.revision) return null;
+    const question = recoveryEndQuestion(current, recovery.target, recovery.remaining);
     return question !== null && sameSpace(question.space, recovery.question.space) ? question : null;
   }
 
   function askRecoveryEnd(recovery: RecoveryEnd, key: boolean): boolean {
     if (terminalActionPort === undefined || checkingRecovery.current !== null || !watchedForRecovery(recovery.question)
-        || confirmEnd !== null || settingsOpen || detail?.claimed === true
+        || confirmEnd !== null || settingsOpen || detail?.claimed === true || shownQuestion !== null
+        || approveTarget !== null || shownPicker !== null || shownChooser !== null || modalPanel !== null
         || busyTerminalsRef.current.has(terminalKey(recovery.target.hostId, recovery.remaining.id))) return false;
     const question = currentRecovery(recovery);
     if (question === null) return false;
@@ -2200,13 +2204,14 @@ export function App({
     return message === null ? [] : [`Client state for ${host.name}: ${message}`];
   });
   stateErrors.push(...writeErrors.values());
-  const managementNotices = spaceManagementPort === undefined ? null : spaceNotices.map(({ id, notice }) => (
+  const renderManagementNotices = (messageOnly = false) => spaceManagementPort === undefined ? null : spaceNotices.map(({ id, notice }) => (
     <SpaceManagementNotice
       key={id}
       notice={notice}
       snapshot={snapshot}
       currentHosts={currentHosts}
       port={spaceManagementPort}
+      messageOnly={messageOnly}
       onDismiss={() => setSpaceNotices((current) => current.filter((entry) => entry.id !== id))}
       onManage={() => {
         const host = currentHosts()?.hosts.find((candidate) => candidate.hostId === notice.target.hostId);
@@ -2257,7 +2262,7 @@ export function App({
                   openManagement('manage', defaultManagementHost(), event.currentTarget)}>Manage spaces…</button>
               </div>
             )}
-            {managementView === null && managementNotices}
+            {managementView === null && renderManagementNotices()}
             <Notices
               notices={agent.notices}
               onOpen={(notice) => openAndView(notice.space, notice.terminalId)}
@@ -2506,8 +2511,8 @@ export function App({
         port={spaceManagementPort}
         isOpen={() => managementViewRef.current === managementView}
         enterHeld={() => enterDown.current}
-        notices={managementNotices}
-        shellRecoveryNotices={spaceNotices.flatMap(({ notice }) => notice.shellRecoverySpace === undefined ? [] : [notice])}
+        renderNotices={renderManagementNotices}
+        shellRecovery={shellRecovery}
         onNotice={reportSpaceNotice}
         onDismiss={dismissManagement}
       />

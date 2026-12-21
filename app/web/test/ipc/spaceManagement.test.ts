@@ -102,6 +102,31 @@ it('mutation_disconnect_is_unknown', async () => {
   expect(invoke).toHaveBeenCalledTimes(2);
 });
 
+it('keeps stored folders distinct from paths that can authorize a shell', async () => {
+  const port = connectedPort();
+  const badFolder = { id: 'sp1', name: 'Old entry', folder: 'relative/old' };
+  const goodFolder = { id: 'sp2', name: 'Current entry', folder: '/work' };
+  const inventory = { type: 'inventory', spaces: [badFolder, goodFolder] };
+  function reply(result: object) {
+    vi.mocked(invoke).mockImplementationOnce(async () => {
+      const request = String(vi.mocked(invoke).mock.calls.length);
+      emit({ ...contract.spaceManagementReceipt, request, result });
+      return request;
+    });
+  }
+  reply(inventory);
+  await expect(port.request(target, { type: 'inventory' })).resolves.toEqual(inventory);
+  const inspection = { type: 'space_inspection', space: badFolder, empty: true, offer: U64_MAX };
+  reply(inspection);
+  await expect(port.request(target, { type: 'inspect_space', space: badFolder.id }))
+    .rejects.toMatchObject({ code: 'malformed_reply' });
+  reply({ type: 'directory', path: badFolder.folder, parent: null, entries: [], truncated: false });
+  await expect(port.request(target, { type: 'browse', path: badFolder.folder })).rejects.toMatchObject({ code: 'malformed_reply' });
+  const closed = { type: 'closed', space: badFolder, ended_count: 0 };
+  reply(closed);
+  await expect(port.request(target, close)).resolves.toEqual(closed);
+});
+
 it('does not send before listening or after losing authority, and preserves native not_sent', async () => {
   let startListening!: () => void;
   vi.mocked(listen).mockReturnValueOnce(new Promise((resolve) => {

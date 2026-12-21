@@ -82,9 +82,13 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value : invalid('text');
 }
 
+export function isManagementDirectory(path: string): boolean {
+  return path.startsWith('/') && !path.includes('\0') && new TextEncoder().encode(path).length <= 4096;
+}
+
 function directoryPath(value: unknown): string {
   const path = text(value);
-  return path.startsWith('/') && !path.includes('\0') ? path : invalid('directory path');
+  return isManagementDirectory(path) ? path : invalid('directory path');
 }
 
 function bool(value: unknown): boolean {
@@ -113,7 +117,7 @@ function rows<T>(value: unknown, parse: (row: Row) => T, key: (item: T) => strin
 function space(row: Row): ManagedSpace {
   const id = text(row['id']);
   if (id === '') return invalid('space ID');
-  return { id, name: text(row['name']), folder: directoryPath(row['folder']) };
+  return { id, name: text(row['name']), folder: text(row['folder']) };
 }
 
 export function parseManagementFailure(value: unknown): ManagementFailure {
@@ -136,7 +140,8 @@ export function parseManagementResult(value: unknown, op: ManagementOp): Managem
   const type = row['type'];
   const targetSpace = () => {
     const result = space(asRecord(row['space'], 'herdr space'));
-    if (('space' in op && op.space !== result.id) || (op.type === 'create' && op.folder !== result.folder)) {
+    if (('space' in op && op.space !== result.id)
+        || (op.type === 'create' && op.folder !== directoryPath(result.folder))) {
       return invalid('space identity');
     }
     return result;
@@ -161,9 +166,12 @@ export function parseManagementResult(value: unknown, op: ManagementOp): Managem
         truncated: bool(row['truncated']),
       };
     case 'created':
-    case 'shell_started':
+    case 'shell_started': {
       if (op.type !== (type === 'created' ? 'create' : 'start_shell')) break;
-      return { type, space: targetSpace(), terminal: parseTermId(row['terminal']) };
+      const space = targetSpace();
+      if (type === 'shell_started') directoryPath(space.folder);
+      return { type, space, terminal: parseTermId(row['terminal']) };
+    }
     case 'close_preview':
       if (op.type !== 'preview_close') break;
       return {
@@ -182,7 +190,9 @@ export function parseManagementResult(value: unknown, op: ManagementOp): Managem
       const empty = bool(row['empty']);
       const offer = row['offer'] === null ? null : parseDecimalU64(row['offer']);
       if (empty !== (offer !== null)) break;
-      return { type, space: targetSpace(), empty, offer };
+      const space = targetSpace();
+      if (offer !== null) directoryPath(space.folder);
+      return { type, space, empty, offer };
     }
     case 'end_recovery':
       if (op.type !== 'check_end_recovery' || row['terminal'] !== op.terminal || row['created_ms'] !== op.created_ms) break;
