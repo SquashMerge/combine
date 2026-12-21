@@ -98,7 +98,8 @@ import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModal
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
 import {
-  type ManagementMode, type RecoveryEnd, type SpaceNotice, SpaceManagement, SpaceManagementNotice, useShellRecovery,
+  type ManagementMode, type RecoveryEnd, type RecoveryPreview, type SpaceNotice,
+  DependentEndList, SpaceManagement, SpaceManagementNotice, useShellRecovery,
 } from './SpaceManagement';
 import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
@@ -158,7 +159,7 @@ type ConfirmClose = CloseQuestion & { keyHeld: boolean };
 /** An end question, with the same hold on the key that asked for it. */
 type ConfirmEnd = EndQuestion & {
   keyHeld: boolean;
-  recovery?: RecoveryEnd & { watchSession: number; selection: number };
+  recovery?: RecoveryEnd & { preview: RecoveryPreview; watchSession: number; selection: number };
 };
 
 interface ManagementView {
@@ -1834,7 +1835,7 @@ export function App({
     return question !== null && sameSpace(question.space, recovery.question.space) ? question : null;
   }
 
-  function askRecoveryEnd(recovery: RecoveryEnd, key: boolean): boolean {
+  function askRecoveryEnd(recovery: RecoveryEnd, preview: RecoveryPreview, key: boolean): boolean {
     if (terminalActionPort === undefined || checkingRecovery.current !== null || !watchedForRecovery(recovery.question)
         || confirmEnd !== null || settingsOpen || detail?.claimed === true || shownQuestion !== null
         || approveTarget !== null || shownPicker !== null || shownChooser !== null || modalPanel !== null
@@ -1845,7 +1846,7 @@ export function App({
     setConfirmEnd({
       ...question,
       keyHeld: key && enterDown.current,
-      recovery: { ...recovery, watchSession: currentLayoutSession(), selection: selectionCount.current },
+      recovery: { ...recovery, preview, watchSession: currentLayoutSession(), selection: selectionCount.current },
     });
     return true;
   }
@@ -1864,20 +1865,19 @@ export function App({
     const hostName = findHostName(currentHosts(), recovery.target.hostId);
     const report = (reason: string) => reportSpaceNotice({
       target: recovery.target, hostName, error: true,
-      message: `Did not end ${question.name} (${question.terminal}). ${reason} Check sessions again before attempting End.`,
+      message: `${question.name} (${question.terminal}): ${reason} Check sessions again before attempting End.`,
     });
     try {
       const reply = await spaceManagementPort.request(recovery.target, {
-        type: 'check_end_recovery', terminal: question.terminal, created_ms: recovery.remaining.created_ms,
+        type: 'confirm_end_recovery', terminal: question.terminal, folder: question.space.path, offer: recovery.preview.offer,
       }, { isCurrent });
-      if (reply.type === 'end_recovery' && reply.current && isCurrent()
-          && endQuestionStillMatches(currentHosts(), question)) {
-        sendTerminalAction('end', question.space, question.terminal, question.name, question.session);
-      } else {
-        report(reply.type === 'refused' ? reply.message : 'The original session or its current folder watch could not be verified.');
+      if (reply.type === 'refused') {
+        report(reply.message);
+      } else if (reply.type !== 'end_recovery_result' || !reply.ended) {
+        report('End outcome unknown.');
       }
     } catch (cause) {
-      report(errorText(cause));
+      report(`End could not be confirmed. ${errorText(cause)}`);
     } finally {
       checkingRecovery.current = null;
     }
@@ -2365,7 +2365,14 @@ export function App({
             if (!endQuestionStillMatches(snapshotRef.current, shownEndQuestion)) return;
             sendTerminalAction('end', space, terminal, name, session);
           }}
-        />
+        >
+          {shownEndQuestion.recovery !== undefined && (
+            <>
+              <p>{shownEndQuestion.name}</p>
+              <DependentEndList dependents={shownEndQuestion.recovery.preview.dependents} label="Also ends, started from this terminal" />
+            </>
+          )}
+        </ConfirmEndTerminal>
       )}
       {shownQuestion !== null && (
         <ConfirmClosePanel

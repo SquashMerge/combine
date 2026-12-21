@@ -278,12 +278,13 @@ impl ManagementConnection {
 enum OfferKind {
     Close,
     StartShell,
+    EndRecovery,
 }
 
 struct ManagementOffer {
     serial: u64,
     kind: OfferKind,
-    space: String,
+    target: String,
     instance: String,
     expires: Instant,
     proof: SpaceManagementProof,
@@ -346,10 +347,13 @@ fn management_access(op: &SpaceManagementOp) -> ManagementAccess {
     use SpaceManagementOp::*;
     match op {
         Inventory {} | Browse { .. } => ManagementAccess::Read,
-        PreviewClose { .. } | InspectSpace { .. } | CheckEndRecovery { .. } => {
-            ManagementAccess::Authorize
+        PreviewClose { .. }
+        | InspectSpace { .. }
+        | CheckEndRecovery { .. }
+        | PreviewEndRecovery { .. } => ManagementAccess::Authorize,
+        Create { .. } | Close { .. } | StartShell { .. } | ConfirmEndRecovery { .. } => {
+            ManagementAccess::Mutate
         }
-        Create { .. } | Close { .. } | StartShell { .. } => ManagementAccess::Mutate,
     }
 }
 
@@ -359,10 +363,18 @@ fn use_management_offer(
     instance: &str,
 ) -> Result<Option<SpaceManagementProof>, SpaceManagementRefusalCode> {
     use SpaceManagementOp::*;
-    use SpaceManagementRefusalCode::{StaleEmptyCheck, StalePreview};
-    let (kind, space, serial, stale) = match op {
+    use SpaceManagementRefusalCode::{DependenciesChanged, StaleEmptyCheck, StalePreview};
+    let (kind, target, serial, stale) = match op {
         Close { space, offer } => (OfferKind::Close, space, *offer, StalePreview),
         StartShell { space, offer } => (OfferKind::StartShell, space, *offer, StaleEmptyCheck),
+        ConfirmEndRecovery {
+            terminal, offer, ..
+        } => (
+            OfferKind::EndRecovery,
+            &terminal.0,
+            *offer,
+            DependenciesChanged,
+        ),
         _ => return Ok(None),
     };
     let now = Instant::now();
@@ -371,7 +383,7 @@ fn use_management_offer(
     }
     if !slot.as_ref().is_some_and(|entry| {
         entry.kind == kind
-            && entry.space == *space
+            && entry.target == *target
             && entry.serial == serial
             && entry.instance == instance
     }) {
@@ -3645,14 +3657,19 @@ impl Server {
     }
 
     fn manage_spaces(&mut self, conn: ConnectionId, manage: SpaceManagement) {
-        use SpaceManagementOp::{InspectSpace, PreviewClose};
+        use SpaceManagementOp::{
+            ConfirmEndRecovery, InspectSpace, PreviewClose, PreviewEndRecovery,
+        };
         use SpaceManagementRefusalCode::{Busy, HostChanged, Limit, Unavailable, UnsupportedHost};
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
         };
         let request = manage.request;
         let management = &mut state.management;
-        let replacing = matches!(manage.op, PreviewClose { .. } | InspectSpace { .. });
+        let replacing = matches!(
+            manage.op,
+            PreviewClose { .. } | InspectSpace { .. } | PreviewEndRecovery { .. }
+        );
         if replacing {
             management.retire_offer();
         }
@@ -3666,6 +3683,17 @@ impl Server {
         management.wire.replies.fetch_add(1, Ordering::SeqCst);
         let backend = self.driver.backend();
         let access = management_access(&manage.op);
+        let watched = match &manage.op {
+            ConfirmEndRecovery {
+                terminal, folder, ..
+            } => {
+                let space = SpaceId(folder.clone());
+                self.layouts.watched(conn) == Some(&space)
+                    && self.terminals.space_listed(&space)
+                    && self.terminals.space_of_terminal(terminal).as_ref() == Some(&space)
+            }
+            _ => true,
+        };
         let refusal = if state.mcp.is_some() || !management.wire.open.load(Ordering::SeqCst) {
             Some(Unavailable)
         } else if manage.host_id != self.host_id {
@@ -3674,6 +3702,8 @@ impl Server {
             Some(UnsupportedHost)
         } else if backend.instance().as_deref() != Some(&manage.instance) {
             Some(HostChanged)
+        } else if !watched {
+            Some(SpaceManagementRefusalCode::RecoveryNotWatched)
         } else if management.running.is_some() || self.management.blocked(access) {
             Some(Busy)
         } else {
@@ -3757,24 +3787,29 @@ impl Server {
                 && self.driver.backend().instance().as_deref() == Some(&instance);
             match answer {
                 Ok(Some(mut answer)) => {
-                    use SpaceManagementOutcome::{ClosePreview, SpaceInspection};
+                    use SpaceManagementOutcome::{
+                        ClosePreview, EndRecoveryPreview, SpaceInspection,
+                    };
                     let offered = match &answer.result {
                         ClosePreview { offer, space, .. } if *offer == serial => {
-                            Some((OfferKind::Close, space))
+                            Some((OfferKind::Close, &space.id))
                         }
                         SpaceInspection {
                             offer: Some(offer),
                             space,
                             ..
-                        } if *offer == serial => Some((OfferKind::StartShell, space)),
+                        } if *offer == serial => Some((OfferKind::StartShell, &space.id)),
+                        EndRecoveryPreview {
+                            offer, terminal, ..
+                        } if *offer == serial => Some((OfferKind::EndRecovery, &terminal.0)),
                         _ => None,
                     };
-                    if let Some((kind, space)) = offered {
+                    if let Some((kind, target)) = offered {
                         if let Some(proof) = answer.proof.take().filter(|_| can_offer) {
                             management.offer = Some(ManagementOffer {
                                 serial,
                                 kind,
-                                space: space.id.clone(),
+                                target: target.clone(),
                                 instance,
                                 expires: Instant::now() + offer_ttl,
                                 proof,
@@ -3784,6 +3819,9 @@ impl Server {
                                 OfferKind::Close => SpaceManagementRefusalCode::StalePreview,
                                 OfferKind::StartShell => {
                                     SpaceManagementRefusalCode::StaleEmptyCheck
+                                }
+                                OfferKind::EndRecovery => {
+                                    SpaceManagementRefusalCode::DependenciesChanged
                                 }
                             };
                             answer.result = space_management_refused(code);
@@ -5960,7 +5998,7 @@ impl Server {
     }
 
     /// Starts the backend calls end and remove asked for, not awaited; their outcomes arrive as
-    /// `Wake::TerminalAction`. This is the only place the daemon ends or removes a terminal.
+    /// `Wake::TerminalAction`. Space management has its own confirmation and backend path.
     fn pump_terminal_actions(&mut self) {
         for effect in self.terminal_actions.take_effects() {
             let backend = Arc::clone(self.driver.backend());

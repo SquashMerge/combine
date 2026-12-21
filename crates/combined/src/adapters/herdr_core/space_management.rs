@@ -1,16 +1,17 @@
 //! Pinned management of the herdr-app document. Its CAS and terminal RPCs have separate
 //! acknowledgments; nothing after a possible send is replayed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::time::Duration;
 
 use combine_protocol::{
     ClosePreviewTerminal, CloseRemainingTerminal, CloseTerminalOutcome as EndOutcome,
-    DaemonMessage, ManagedSpace, RequestId, ShellOutcome, SpaceManagementOp as Op,
-    SpaceManagementOutcome as Reply, SpaceManagementRefusalCode as Refusal, SpaceManagementResult,
-    TermId, TerminalAttention, WireMessage,
+    DaemonMessage, DependentTerminal, ManagedSpace, RequestId, ShellOutcome,
+    SpaceManagementOp as Op, SpaceManagementOutcome as Reply,
+    SpaceManagementRefusalCode as Refusal, SpaceManagementResult, TermId, TerminalAttention,
+    WireMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
@@ -44,6 +45,7 @@ const METHODS: [&str; 6] = [
     "terminal.kill",
 ];
 const CLOSE_MESSAGE: &str = "The space was removed. Some confirmed sessions could not be resolved.";
+const DEPENDENCY_STOP: &str = "The space was removed. Terminal dependencies changed or could not be verified; no further Ends were sent.";
 
 pub(super) async fn manage(
     env: &Env,
@@ -148,6 +150,22 @@ impl Manager<'_> {
                     current,
                 }
             }
+            Op::PreviewEndRecovery {
+                terminal,
+                created_ms,
+            } => {
+                return self
+                    .preview_end(terminal, created_ms, work.offer, deadline)
+                    .await;
+            }
+            Op::ConfirmEndRecovery { terminal, .. } => {
+                let proof = work
+                    .proof
+                    .and_then(|proof| proof.downcast::<EndPlan>().ok())
+                    .filter(|plan| plan.root.preview.id == terminal)
+                    .ok_or(Refusal::DependenciesChanged)?;
+                self.recover_end(&proof, deadline).await?
+            }
         };
         Ok(result.into())
     }
@@ -217,7 +235,7 @@ impl Manager<'_> {
         let document = peer.document().await?;
         let layout = document.layout()?;
         let entry = layout.find(id)?;
-        let proof = layout.proof(entry, &peer.terminals().await?)?;
+        let proof = layout.close_proof(entry, &peer.terminals().await?)?;
         proof.close_receipt_fits()?;
         let result = Reply::ClosePreview {
             offer,
@@ -226,6 +244,11 @@ impl Manager<'_> {
                 .members
                 .iter()
                 .map(|member| member.preview.clone())
+                .collect(),
+            dependents: proof
+                .dependents
+                .iter()
+                .map(|member| member.dependent(&layout))
                 .collect(),
         };
         Ok(SpaceManagementAnswer {
@@ -302,10 +325,12 @@ impl Manager<'_> {
             let entry = layout
                 .find(&proof.space.id)
                 .map_err(|_| Refusal::StalePreview)?;
-            if proof.raw_space != entry.raw.get()
-                || proof != layout.proof(entry, &peer.terminals().await?)?
-            {
+            let current = layout.close_proof(entry, &peer.terminals().await?)?;
+            if proof.raw_space != entry.raw.get() || proof.members != current.members {
                 return Err(Refusal::StalePreview);
+            }
+            if proof.dependents != current.dependents {
+                return Err(Refusal::DependenciesChanged);
             }
             proof.close_receipt_fits()?;
             let updated = layout.remove(&proof.space.id)?;
@@ -322,16 +347,32 @@ impl Manager<'_> {
         let deadline = Instant::now() + PHASE;
         let mut left = Vec::new();
         let mut ended_count = 0;
-        let mut members = proof.members.into_iter();
+        let confirmed: BTreeMap<_, _> = proof
+            .members
+            .iter()
+            .chain(&proof.dependents)
+            .map(|member| (member.address.as_str(), member))
+            .collect();
+        let mut members = proof.members.iter().chain(&proof.dependents);
+        let mut message = CLOSE_MESSAGE;
         for member in members.by_ref() {
-            match self.end_one(&proof.space.id, &member, deadline).await {
-                End::Resolved => ended_count += 1,
-                End::Failed => left.push(member.remaining(EndOutcome::Failed)),
-                End::Unknown => {
+            match self
+                .end_one(Some(&proof.space.id), member, &confirmed, deadline)
+                .await
+            {
+                Ok(End::Resolved) => ended_count += 1,
+                Ok(End::Failed) => left.push(member.remaining(EndOutcome::Failed)),
+                Ok(End::Unknown) => {
                     left.push(member.remaining(EndOutcome::Unknown));
                     break;
                 }
-                End::Stop => {
+                Err(reason) => {
+                    if matches!(
+                        reason,
+                        Refusal::DependenciesChanged | Refusal::UnverifiedDependencies
+                    ) {
+                        message = DEPENDENCY_STOP;
+                    }
                     left.push(member.remaining(EndOutcome::NotAttempted));
                     break;
                 }
@@ -348,39 +389,105 @@ impl Manager<'_> {
                 space: proof.space,
                 ended_count,
                 remaining: left,
-                message: CLOSE_MESSAGE.into(),
+                message: message.into(),
             }
         }
     }
 
-    async fn end_one(&self, space: &str, member: &Member, deadline: Instant) -> End {
-        let Ok(peer) = self.open(deadline).await else {
-            return End::Stop;
-        };
-        let Ok(doc) = peer.document().await else {
-            return End::Stop;
-        };
-        let Ok(layout) = doc.layout() else {
-            return End::Stop;
-        };
-        if layout.spaces.iter().any(|entry| entry.space.id == space)
-            || layout.owners.contains_key(member.address.as_str())
-        {
-            return End::Stop;
+    async fn preview_end(
+        &self,
+        terminal: TermId,
+        created_ms: u64,
+        offer: u64,
+        deadline: Instant,
+    ) -> Result<SpaceManagementAnswer, Refusal> {
+        let address = address_of(&terminal)
+            .filter(|address| local_id(address))
+            .ok_or(Refusal::AmbiguousOwnership)?;
+        let peer = self.open(deadline).await?;
+        let doc = peer.document().await?;
+        let layout = doc.layout()?;
+        let list = peer.terminals().await?;
+        let graph = Dependencies::read(&list)?;
+        let root = graph.member(address, &layout)?;
+        if root.created_ms != created_ms {
+            return Err(Refusal::DependenciesChanged);
         }
-        match peer.terminal(&member.address).await {
-            Ok(None) => End::Resolved,
-            Ok(Some(facts)) if facts.created_ms == member.created_ms => {
-                if facts.state == State::Finished {
-                    End::Resolved
-                } else if facts.labels.space != member.label {
-                    End::Stop
-                } else {
-                    peer.kill(member).await
-                }
+        let dependents = graph.dependents([address], &layout)?;
+        let result = Reply::EndRecoveryPreview {
+            terminal,
+            offer,
+            dependents: dependents
+                .iter()
+                .map(|member| member.dependent(&layout))
+                .collect(),
+        };
+        Ok(SpaceManagementAnswer {
+            result,
+            proof: Some(Box::new(EndPlan { root, dependents })),
+        })
+    }
+
+    async fn recover_end(&self, plan: &EndPlan, deadline: Instant) -> Result<Reply, Refusal> {
+        let confirmed = std::iter::once(&plan.root)
+            .chain(&plan.dependents)
+            .map(|member| (member.address.as_str(), member))
+            .collect();
+        let ended = match self.end_one(None, &plan.root, &confirmed, deadline).await? {
+            End::Resolved => true,
+            End::Unknown => false,
+            End::Failed => return Err(Refusal::Unavailable),
+        };
+        Ok(Reply::EndRecoveryResult {
+            terminal: plan.root.preview.id.clone(),
+            ended,
+        })
+    }
+
+    async fn end_one(
+        &self,
+        removed: Option<&str>,
+        member: &Member,
+        confirmed: &BTreeMap<&str, &Member>,
+        deadline: Instant,
+    ) -> Result<End, Refusal> {
+        let peer = self.open(deadline).await?;
+        let doc = peer.document().await?;
+        let layout = doc.layout()?;
+        if removed.is_some_and(|id| layout.find(id).is_ok()) {
+            return Err(Refusal::StalePreview);
+        }
+        let Some(facts) = peer.terminal(&member.address).await? else {
+            return Ok(End::Resolved);
+        };
+        if facts.created_ms != member.created_ms {
+            return Err(Refusal::DependenciesChanged);
+        }
+        if facts.state == State::Finished {
+            return Ok(End::Resolved);
+        }
+        let current = layout.member(&facts)?;
+        if !member.matches(&current, removed) {
+            return Err(Refusal::AmbiguousOwnership);
+        }
+        let list = peer
+            .terminals()
+            .await
+            .map_err(|_| Refusal::UnverifiedDependencies)?;
+        let graph = Dependencies::read(&list)?;
+        if !member.matches(&graph.member(&member.address, &layout)?, removed) {
+            return Err(Refusal::DependenciesChanged);
+        }
+        for dependent in graph.dependents([member.address.as_str()], &layout)? {
+            if !confirmed
+                .get(dependent.address.as_str())
+                .is_some_and(|confirmed| confirmed.matches(&dependent, removed))
+            {
+                return Err(Refusal::DependenciesChanged);
             }
-            _ => End::Stop,
         }
+        // herdr-core 0.1.23 doesn't combine the list check and kill in one RPC.
+        peer.kill(member).await
     }
 }
 
@@ -466,7 +573,6 @@ enum End {
     Resolved,
     Failed,
     Unknown,
-    Stop,
 }
 
 struct Peer {
@@ -634,8 +740,8 @@ impl Peer {
         }
     }
 
-    async fn kill(&self, member: &Member) -> End {
-        match self
+    async fn kill(&self, member: &Member) -> Result<End, Refusal> {
+        let end = match self
             .call("terminal.kill", json!({ "terminal": member.address }))
             .await
         {
@@ -657,9 +763,10 @@ impl Peer {
             {
                 End::Failed
             }
-            Err(CallFailure::NotSent) => End::Stop,
+            Err(CallFailure::NotSent) => return Err(Refusal::Unavailable),
             _ => End::Unknown,
-        }
+        };
+        Ok(end)
     }
 }
 
@@ -778,6 +885,24 @@ impl Layout<'_> {
             .ok_or(Refusal::UnknownSpace)
     }
 
+    fn close_proof(&self, entry: &Entry<'_>, reply: &RawValue) -> Result<Proof, Refusal> {
+        let mut proof = self.proof(entry, reply)?;
+        proof.dependents = Dependencies::read(reply)?.dependents(
+            proof.members.iter().map(|member| member.address.as_str()),
+            self,
+        )?;
+        Ok(proof)
+    }
+
+    fn member(&self, facts: &TerminalFacts) -> Result<Member, Refusal> {
+        let owner = self.owners.get(&facts.address);
+        if matches!((owner, &facts.labels.space), (Some(reference), Some(label)) if reference != label)
+        {
+            return Err(Refusal::AmbiguousOwnership);
+        }
+        Ok(facts.member(owner.cloned()))
+    }
+
     fn proof(&self, entry: &Entry<'_>, reply: &RawValue) -> Result<Proof, Refusal> {
         #[derive(Deserialize)]
         struct List<'a> {
@@ -832,7 +957,7 @@ impl Layout<'_> {
             if facts.state == State::Finished {
                 continue;
             }
-            members.push(facts.member());
+            members.push(facts.member(owner.cloned()));
         }
         if self
             .owners
@@ -846,6 +971,7 @@ impl Layout<'_> {
             space: entry.space.clone(),
             raw_space: entry.raw.get().to_owned(),
             members,
+            dependents: Vec::new(),
         })
     }
 
@@ -902,6 +1028,98 @@ fn address_valid(address: &str) -> bool {
     match address.split_once('/') {
         None => local_id(address),
         Some((machine, address)) => local_id(machine) && local_id(address),
+    }
+}
+
+struct Dependencies<'a> {
+    live: BTreeMap<String, &'a RawValue>,
+    children: BTreeMap<String, Vec<String>>,
+}
+
+impl<'a> Dependencies<'a> {
+    fn read(reply: &'a RawValue) -> Result<Self, Refusal> {
+        #[derive(Deserialize)]
+        struct List<'a> {
+            #[serde(borrow)]
+            terminals: Vec<&'a RawValue>,
+            machines: Vec<serde::de::IgnoredAny>,
+        }
+        #[derive(Deserialize)]
+        struct Identity {
+            address: String,
+            state: State,
+        }
+        #[derive(Deserialize)]
+        struct Link {
+            #[serde(deserialize_with = "Deserialize::deserialize")]
+            parent: Option<String>,
+            die_with_parent: bool,
+        }
+
+        let refusal = Refusal::UnverifiedDependencies;
+        let list: List<'_> = raw_object(reply).ok_or(refusal)?;
+        // A core can queue orphaning for peers that terminal.list could not reach.
+        // The set of machines a terminal has called is private in herdr-core.
+        if !list.machines.is_empty() {
+            return Err(refusal);
+        }
+        let mut live = BTreeMap::new();
+        let mut children = BTreeMap::<String, Vec<String>>::new();
+        let mut seen = HashSet::new();
+        for raw in list.terminals {
+            let Identity { address, state } = raw_object(raw).ok_or(refusal)?;
+            if !local_id(&address) || !seen.insert(address.clone()) {
+                return Err(refusal);
+            }
+            if state == State::Finished {
+                continue;
+            }
+            let Link {
+                parent,
+                die_with_parent,
+            } = raw_object(raw).ok_or(refusal)?;
+            if parent
+                .as_ref()
+                .is_some_and(|parent| !address_valid(parent) || parent == &address)
+            {
+                return Err(refusal);
+            }
+            if die_with_parent {
+                children
+                    .entry(parent.ok_or(refusal)?)
+                    .or_default()
+                    .push(address.clone());
+            }
+            live.insert(address, raw);
+        }
+        Ok(Self { live, children })
+    }
+
+    fn member(&self, address: &str, layout: &Layout<'_>) -> Result<Member, Refusal> {
+        let raw = self.live.get(address).ok_or(Refusal::DependenciesChanged)?;
+        layout.member(&TerminalFacts::read(raw)?)
+    }
+
+    fn dependents(
+        &self,
+        roots: impl IntoIterator<Item = &'a str>,
+        layout: &Layout<'_>,
+    ) -> Result<Vec<Member>, Refusal> {
+        let roots: BTreeSet<_> = roots.into_iter().collect();
+        let mut pending: Vec<_> = roots.iter().copied().collect();
+        let mut seen = roots;
+        let mut dependents = BTreeMap::new();
+        while let Some(parent) = pending.pop() {
+            if let Some(children) = self.children.get(parent) {
+                for child in children {
+                    if seen.insert(child) {
+                        pending.push(child);
+                        dependents.insert(child, self.member(child, layout)?);
+                    }
+                }
+            }
+        }
+        Ok(dependents.into_values().collect())
     }
 }
 
@@ -991,7 +1209,7 @@ impl TerminalFacts {
         Ok(facts)
     }
 
-    fn member(&self) -> Member {
+    fn member(&self, owner: Option<String>) -> Member {
         let id = term_id(&self.address);
         let name = [
             self.labels
@@ -1018,6 +1236,7 @@ impl TerminalFacts {
             address: self.address.clone(),
             created_ms: self.created_ms,
             label: self.labels.space.clone(),
+            owner,
             preview: ClosePreviewTerminal {
                 id,
                 name,
@@ -1032,17 +1251,48 @@ struct Proof {
     space: ManagedSpace,
     raw_space: String,
     members: Vec<Member>,
+    dependents: Vec<Member>,
+}
+
+struct EndPlan {
+    root: Member,
+    dependents: Vec<Member>,
 }
 
 #[derive(PartialEq, Eq)]
 struct Member {
     address: String,
     label: Option<String>,
+    owner: Option<String>,
     created_ms: u64,
     preview: ClosePreviewTerminal,
 }
 
 impl Member {
+    fn matches(&self, current: &Self, removed: Option<&str>) -> bool {
+        self.created_ms == current.created_ms
+            && self.label == current.label
+            && self
+                .owner
+                .as_deref()
+                .filter(|owner| Some(*owner) != removed)
+                == current.owner.as_deref()
+    }
+
+    fn dependent(&self, layout: &Layout<'_>) -> DependentTerminal {
+        let space_name = match self.owner.as_ref().or(self.label.as_ref()) {
+            Some(id) => match layout.find(id) {
+                Ok(entry) if !entry.space.name.is_empty() => entry.space.name.clone(),
+                _ => id.clone(),
+            },
+            None => "No named space".into(),
+        };
+        DependentTerminal {
+            terminal: self.preview.clone(),
+            space_name,
+        }
+    }
+
     fn remaining(&self, outcome: EndOutcome) -> CloseRemainingTerminal {
         CloseRemainingTerminal {
             id: self.preview.id.clone(),
@@ -1061,9 +1311,10 @@ impl Proof {
             remaining: self
                 .members
                 .iter()
+                .chain(&self.dependents)
                 .map(|member| member.remaining(EndOutcome::NotAttempted))
                 .collect(),
-            message: CLOSE_MESSAGE.into(),
+            message: DEPENDENCY_STOP.into(),
         })
     }
 }

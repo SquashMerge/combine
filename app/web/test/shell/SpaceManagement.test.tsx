@@ -106,7 +106,12 @@ async function result(request: Call, body: object) {
 const inventory = (spaces = [managed]) => ({ type: 'inventory', spaces });
 const directory = (path = '/work', entries = [{ name: 'work', path: '/work' }], truncated = false) =>
   ({ type: 'directory', path, parent: path === '/' ? null : '/', entries, truncated });
-const preview = (space = managed, terminals: object[] = []) => ({ type: 'close_preview', space, offer: OFFER, terminals });
+const preview = (space = managed, terminals: object[] = [], dependents: object[] = []) =>
+  ({ type: 'close_preview', space, offer: OFFER, terminals, dependents });
+const dependent = {
+  terminal: { id: 'hc:child', name: 'Child shell', attention: 'blocked' },
+  space_name: 'Child space',
+};
 
 async function openNewThroughBrowse(hostId = HOST_A) {
   click('New space…');
@@ -204,14 +209,17 @@ it('shows_exact_close_preview', async () => {
     { id: 'hc:one', name: 'First', attention: 'working' },
     { id: 'hc:two', name: 'Second', attention: 'blocked' },
     { id: 'hc:three', name: 'Third', attention: null },
-  ]));
+  ], [dependent]));
   const question = screen.getByRole('alertdialog', { name: 'Close <Build>?' });
   expect(question.textContent).toContain('mac · /work · sp2');
-  expect(question.textContent).toContain('Closing this space will end its terminal sessions.');
-  expect(question.textContent).toContain('3 terminal sessions');
-  expect(within(question).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+  expect(question.textContent).toContain('Closing this space will end the listed terminal sessions.');
+  expect(question.textContent).toContain('4 terminal sessions');
+  const inSpace = within(question).getByRole('list', { name: 'In this space' });
+  expect(within(inSpace).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
     'First · Working', 'Second · Blocked', 'Third',
   ]);
+  expect(within(question).getByRole('list', { name: 'Also ends, started from a terminal in this space' }).textContent)
+    .toBe('Child shell · Blocked · Child space');
   expect(document.activeElement).toBe(button('Cancel', question));
   button('Close space', question).focus();
   fireEvent.keyDown(document.activeElement!, { key: 'Tab' });
@@ -561,7 +569,7 @@ it.each(['removed', 'exited'] as const)('discards a watched End offer when the l
   expect(layout.calls).toEqual([{ kind: 'watch', hostId: HOST_A, space: path }]);
 });
 
-it.each(['current', 'replaced before question', 'replaced', 'lost watch', 'changed pin', 'moved again'] as const)(
+it.each(['current', 'cancel', 'replaced before question', 'new dependent', 'lost watch', 'changed pin', 'moved again'] as const)(
   'incomplete_close_uses_watched_end: %s', async (caseName) => {
     const { hostsPort, layout } = await mount();
     await openManage();
@@ -603,11 +611,11 @@ it.each(['current', 'replaced before question', 'replaced', 'lost watch', 'chang
     expect(screen.queryByTestId('space-recovery-end')).toBeNull();
     act(() => layout.push(HOST_A, defaultLayoutSnapshot('/now')));
     click('End terminal…');
-    const precheck = await call(9, { type: 'check_end_recovery', terminal: 'hc:live', created_ms: INCARNATION });
+    const precheck = await call(9, { type: 'preview_end_recovery', terminal: 'hc:live', created_ms: INCARNATION });
     expect(screen.queryByRole('alertdialog', { name: 'End terminal?' })).toBeNull();
-    await result(precheck, {
-      type: 'end_recovery', terminal: 'hc:live', created_ms: INCARNATION, current: caseName !== 'replaced before question',
-    });
+    await result(precheck, caseName === 'replaced before question'
+      ? { type: 'refused', code: 'dependencies_changed', message: 'The confirmed terminal changed.' }
+      : { type: 'end_recovery_preview', terminal: 'hc:live', offer: OFFER, dependents: [dependent] });
     if (caseName === 'replaced before question') {
       expect(screen.queryByRole('alertdialog', { name: 'End terminal?' })).toBeNull();
       expect(screen.queryByTestId('space-recovery-end')).toBeNull();
@@ -616,10 +624,19 @@ it.each(['current', 'replaced before question', 'replaced', 'lost watch', 'chang
     }
     const question = screen.getByRole('alertdialog', { name: 'End terminal?' });
     expect(document.activeElement).toBe(button('Cancel', question));
+    expect(within(question).getByRole('list', { name: 'Also ends, started from this terminal' }).textContent)
+      .toBe('Child shell · Blocked · Child space');
+    fireEvent.keyDown(button('Cancel', question), { key: 'Tab', shiftKey: true });
+    const details = within(question).getByRole('region', { name: 'Confirmation details' });
+    expect(document.activeElement).toBe(details);
+    fireEvent.keyDown(details, { key: 'Tab' });
+    expect(document.activeElement).toBe(button('Cancel', question));
     expect(calls).toHaveLength(9);
-    click('End', question);
-    const recheck = await call(10, { type: 'check_end_recovery', terminal: 'hc:live', created_ms: INCARNATION });
-    expect(calls.some((request) => request.command === contract.commands.endTerminal)).toBe(false);
+    if (caseName === 'cancel') {
+      click('Cancel', question);
+      expect(calls).toHaveLength(9);
+      return;
+    }
     if (caseName === 'lost watch') {
       act(() => layout.emit({ kind: 'disconnected', hostId: HOST_A }));
     } else if (caseName === 'changed pin') {
@@ -627,20 +644,20 @@ it.each(['current', 'replaced before question', 'replaced', 'lost watch', 'chang
     } else if (caseName === 'moved again') {
       act(() => hostsPort.push(snapshot([{ ...local, spaces: [...local.spaces, space(HOST_A, '/moved', [left])] }, remote], '3')));
     }
-    await result(recheck, {
-      type: 'end_recovery', terminal: 'hc:live', created_ms: INCARNATION, current: caseName !== 'replaced',
-    });
-    if (caseName === 'current') {
-      const end = await call(11);
-      expect(end).toMatchObject({
-        command: contract.commands.endTerminal, hostId: HOST_A, space: '/now', terminal: 'hc:live',
-        expected: { connectionNumber: '1', instance: 'core-local' },
+    if (caseName === 'current' || caseName === 'new dependent') {
+      click('End', question);
+      const end = await call(10, {
+        type: 'confirm_end_recovery', terminal: 'hc:live', folder: '/now', offer: OFFER,
       });
-      await act(async () => emit(end, { kind: 'ended', space: '/now', terminal: 'hc:live' }));
+      await result(end, caseName === 'current'
+        ? { type: 'end_recovery_result', terminal: 'hc:live', ended: true }
+        : { type: 'refused', code: 'dependencies_changed', message: 'The confirmed terminal or its dependents changed.' });
+      if (caseName === 'new dependent') expect(screen.getByText(/its dependents changed/)).toBeTruthy();
     } else {
-      expect(screen.getByText(/Did not end Current name/)).toBeTruthy();
-      expect(calls).toHaveLength(10);
+      expect(screen.queryByRole('alertdialog', { name: 'End terminal?' })).toBeNull();
+      expect(calls).toHaveLength(9);
     }
+    expect(calls.some((request) => request.command === contract.commands.endTerminal)).toBe(false);
     expect(calls.filter((request) => request.op?.type === 'close')).toHaveLength(1);
   },
 );

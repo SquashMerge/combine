@@ -148,6 +148,8 @@ tagged_object! {
         "inspect_space" => InspectSpace { space: String },
         "start_shell" => StartShell { space: String, offer: u64 },
         "check_end_recovery" => CheckEndRecovery { terminal: TermId, created_ms: u64 },
+        "preview_end_recovery" => PreviewEndRecovery { terminal: TermId, created_ms: u64 },
+        "confirm_end_recovery" => ConfirmEndRecovery { terminal: TermId, folder: String, offer: u64 },
     }
 }
 
@@ -197,6 +199,7 @@ tagged_object! {
             offer: u64,
             space: ManagedSpace,
             terminals: Vec<ClosePreviewTerminal>,
+            dependents: Vec<DependentTerminal>,
         },
         "closed" => Closed { space: ManagedSpace, ended_count: u32 },
         "space_inspection" => SpaceInspection {
@@ -207,6 +210,12 @@ tagged_object! {
         },
         "shell_started" => ShellStarted { space: ManagedSpace, terminal: TermId },
         "end_recovery" => EndRecovery { terminal: TermId, created_ms: u64, current: bool },
+        "end_recovery_preview" => EndRecoveryPreview {
+            terminal: TermId,
+            offer: u64,
+            dependents: Vec<DependentTerminal>,
+        },
+        "end_recovery_result" => EndRecoveryResult { terminal: TermId, ended: bool },
         "refused" => Refused { code: SpaceManagementRefusalCode, message: String },
         "commit_unknown" => CommitUnknown { space: ManagedSpace, message: String },
         "create_incomplete" => CreateIncomplete {
@@ -240,6 +249,13 @@ object_record! {
     pub struct SpaceDirectoryEntry {
         pub name: String,
         pub path: String,
+    }
+}
+
+object_record! {
+    pub struct DependentTerminal {
+        pub terminal: ClosePreviewTerminal,
+        pub space_name: String,
     }
 }
 
@@ -296,6 +312,9 @@ pub enum SpaceManagementRefusalCode {
     InvalidName,
     UnknownSpace,
     AmbiguousOwnership,
+    UnverifiedDependencies,
+    DependenciesChanged,
+    RecoveryNotWatched,
     StalePreview,
     StaleEmptyCheck,
     SpaceNotEmpty,

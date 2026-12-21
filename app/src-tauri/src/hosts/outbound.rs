@@ -219,6 +219,18 @@ impl PendingManagement {
                     ..
                 },
             ) => terminal == actual && created_ms == actual_ms,
+            (
+                Op::PreviewEndRecovery { terminal, .. },
+                Reply::EndRecoveryPreview {
+                    terminal: actual, ..
+                },
+            )
+            | (
+                Op::ConfirmEndRecovery { terminal, .. },
+                Reply::EndRecoveryResult {
+                    terminal: actual, ..
+                },
+            ) => terminal == actual,
             _ => false,
         }
     }

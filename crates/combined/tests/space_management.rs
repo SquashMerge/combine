@@ -151,7 +151,7 @@ impl Core {
                 self.effects.push(("doc.set", request.params()));
                 json!({"version": self.version}).into()
             }
-            "terminal.list" => json!({"terminals": self.terminals}).into(),
+            "terminal.list" => json!({"terminals": self.terminals, "machines": []}).into(),
             "terminal.get" => {
                 let params = request.params();
                 self.terminals
@@ -165,7 +165,8 @@ impl Core {
                 self.next_shell += 1;
                 let record = json!({
                     "address": format!("shell{}", self.next_shell), "created_ms": self.next_shell,
-                    "state": "live", "cwd": params["cwd"], "labels": params["labels"], "argv": ["/bin/sh"]
+                    "state": "live", "cwd": params["cwd"], "labels": params["labels"], "argv": ["/bin/sh"],
+                    "parent": null, "die_with_parent": false
                 });
                 self.terminals.push(record.clone());
                 self.effects.push(("terminal.run", params));
@@ -407,7 +408,7 @@ fn record(id: &str, label: Option<&str>, created_ms: u64, folder: &str) -> Value
     let labels = label.map_or_else(|| json!({}), |space| json!({"herdr.space": space}));
     json!({
         "address": id, "created_ms": created_ms, "cwd": folder, "state": "live",
-        "labels": labels, "argv": ["/bin/sh"],
+        "labels": labels, "argv": ["/bin/sh"], "parent": null, "die_with_parent": false,
     })
 }
 
@@ -457,6 +458,7 @@ fn close_offer(
             offer,
             space,
             terminals,
+            ..
         } if space.id == id => (offer, terminals),
         other => panic!("expected a close offer for {id}: {other:?}"),
     }
@@ -686,6 +688,7 @@ fn close_exact_zero_one_many() {
             offer,
             space,
             terminals,
+            ..
         } = call(&mut client, 2, preview("a"))
         else {
             panic!("an unrelated record without an incarnation must not block a preview");
@@ -1499,6 +1502,91 @@ fn close_post_commit_fences() {
 }
 
 #[test]
+fn close_refuses_unreadable_parent_links_without_effects() {
+    let rig = Rig::new();
+    let root = record("t1", Some("a"), 1, rig.folder());
+    let unknown = record("t2", Some("b"), 2, rig.folder());
+    rig.layout(vec![space("a", rig.folder(), vec![])], vec![root, unknown]);
+    let mut client = rig.client();
+    let (offer, _) = close_offer(&mut client, 1, "a");
+    rig.update(|core| {
+        core.terminals[1].as_object_mut().unwrap().remove("parent");
+    });
+    refused(
+        call(&mut client, 2, close("a", offer)),
+        Code::UnverifiedDependencies,
+    );
+    refused(
+        call(&mut client, 3, preview("a")),
+        Code::UnverifiedDependencies,
+    );
+    assert!(rig.effect_methods().is_empty());
+}
+
+#[test]
+fn close_rechecks_transitive_dependents_after_commit() {
+    let rig = Rig::new();
+    let mut child = record("t2", Some("b"), 2, rig.folder());
+    child["parent"] = json!("t1");
+    child["die_with_parent"] = json!(true);
+    let mut grandchild = record("t3", Some("b"), 3, rig.folder());
+    grandchild["parent"] = json!("t2");
+    grandchild["die_with_parent"] = json!(true);
+    rig.layout(
+        vec![
+            space("a", rig.folder(), vec![]),
+            space("b", rig.folder(), vec![]),
+        ],
+        vec![record("t1", Some("a"), 1, rig.folder()), child, grandchild],
+    );
+    let mut client = rig.client();
+    let Reply::ClosePreview {
+        offer, dependents, ..
+    } = call(&mut client, 1, preview("a"))
+    else {
+        panic!("expected confirmed dependencies");
+    };
+    assert_eq!(
+        dependents
+            .iter()
+            .map(|row| row.terminal.id.0.as_str())
+            .collect::<Vec<_>>(),
+        ["hc:t2", "hc:t3"]
+    );
+    assert!(dependents.iter().all(|row| row.space_name == "b"));
+    let mut late = record("t4", Some("b"), 4, rig.folder());
+    late["parent"] = json!("t3");
+    late["die_with_parent"] = json!(true);
+    rig.next("doc.set", move |core, request| {
+        let reply = core.respond(request);
+        core.terminals.push(late);
+        reply
+    });
+    let Reply::CloseIncomplete {
+        ended_count,
+        remaining,
+        message,
+        ..
+    } = call(&mut client, 2, close("a", offer))
+    else {
+        panic!("a larger cascade must stop the post-commit kill batch");
+    };
+    assert_eq!(ended_count, 0);
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|row| row.id.0.as_str())
+            .collect::<Vec<_>>(),
+        ["hc:t1", "hc:t2", "hc:t3"]
+    );
+    assert!(remaining
+        .iter()
+        .all(|row| row.outcome == CloseTerminalOutcome::NotAttempted));
+    assert!(message.contains("dependencies changed"));
+    assert_eq!(rig.effect_methods(), ["doc.set"]);
+}
+
+#[test]
 fn end_recovery_checks_incarnation() {
     let rig = Rig::new();
     rig.layout(
@@ -1866,6 +1954,7 @@ fn strict_facts_and_encoded_reply_limits() {
             offer: u64::MAX,
             space: managed.clone(),
             terminals: terminals.clone(),
+            dependents: vec![],
         })
         .is_ok(),
         "the preview fits before accounting for a close receipt"

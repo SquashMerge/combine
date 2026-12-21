@@ -41,27 +41,39 @@ export type ManagementRead =
   | { type: 'inventory' }
   | { type: 'browse'; path: string }
   | { type: 'preview_close' | 'inspect_space'; space: string }
-  | { type: 'check_end_recovery'; terminal: TermId; created_ms: DecimalU64 };
+  | { type: 'check_end_recovery' | 'preview_end_recovery'; terminal: TermId; created_ms: DecimalU64 };
 
 export type ManagementWrite =
   | { type: 'create'; folder: string; name: string }
   | { type: 'close' | 'start_shell'; space: string; offer: DecimalU64 };
-export type ManagementOp = ManagementRead | ManagementWrite;
+type ConfirmEndRecovery = { type: 'confirm_end_recovery'; terminal: TermId; folder: string; offer: DecimalU64 };
+export type ManagementOp = ManagementRead | ManagementWrite | ConfirmEndRecovery;
 
-export function isManagementWrite(op: ManagementOp): op is ManagementWrite {
-  return op.type === 'create' || op.type === 'close' || op.type === 'start_shell';
+export function isManagementWrite(op: ManagementOp): op is ManagementWrite | ConfirmEndRecovery {
+  return op.type === 'create' || op.type === 'close' || op.type === 'start_shell' || op.type === 'confirm_end_recovery';
+}
+
+export interface PreviewTerminal {
+  id: TermId;
+  name: string;
+  attention: 'working' | 'blocked' | null;
+}
+
+export interface DependentTerminal {
+  terminal: PreviewTerminal;
+  space_name: string;
 }
 
 export type ManagementResult =
   | { type: 'inventory'; spaces: ManagedSpace[] }
   | { type: 'directory'; path: string; parent: string | null; entries: { name: string; path: string }[]; truncated: boolean }
   | { type: 'created' | 'shell_started'; space: ManagedSpace; terminal: TermId }
-  | { type: 'close_preview'; space: ManagedSpace; offer: DecimalU64; terminals: {
-      id: TermId; name: string; attention: 'working' | 'blocked' | null;
-    }[] }
+  | { type: 'close_preview'; space: ManagedSpace; offer: DecimalU64; terminals: PreviewTerminal[]; dependents: DependentTerminal[] }
   | { type: 'closed'; space: ManagedSpace; ended_count: number }
   | { type: 'space_inspection'; space: ManagedSpace; empty: boolean; offer: DecimalU64 | null }
   | { type: 'end_recovery'; terminal: TermId; created_ms: DecimalU64; current: boolean }
+  | { type: 'end_recovery_preview'; terminal: TermId; offer: DecimalU64; dependents: DependentTerminal[] }
+  | { type: 'end_recovery_result'; terminal: TermId; ended: boolean }
   | { type: 'refused'; code: string; message: string }
   | { type: 'commit_unknown'; space: ManagedSpace; message: string }
   | { type: 'create_incomplete' | 'start_shell_incomplete'; space: ManagedSpace; shell: 'not_started' | 'unknown'; message: string }
@@ -104,6 +116,7 @@ type Row = Record<string, unknown>;
 const REFUSALS = new Set([
   'unsupported_host', 'host_changed', 'layout_missing', 'layout_unreadable', 'invalid_directory',
   'invalid_name', 'unknown_space', 'ambiguous_ownership', 'stale_preview', 'stale_empty_check',
+  'unverified_dependencies', 'dependencies_changed', 'recovery_not_watched',
   'space_not_empty', 'layout_conflict', 'busy', 'limit', 'unavailable',
 ]);
 
@@ -118,6 +131,19 @@ function space(row: Row): ManagedSpace {
   const id = text(row['id']);
   if (id === '') return invalid('space ID');
   return { id, name: text(row['name']), folder: text(row['folder']) };
+}
+
+function previewTerminal(row: Row): PreviewTerminal {
+  const attention = row['attention'];
+  if (attention !== null && attention !== 'working' && attention !== 'blocked') return invalid('attention');
+  return { id: parseTermId(row['id']), name: text(row['name']), attention };
+}
+
+function dependents(value: unknown): DependentTerminal[] {
+  return rows(value, (row) => ({
+    terminal: previewTerminal(asRecord(row['terminal'], 'dependent terminal')),
+    space_name: text(row['space_name']),
+  }), (item) => item.terminal.id);
 }
 
 export function parseManagementFailure(value: unknown): ManagementFailure {
@@ -172,16 +198,17 @@ export function parseManagementResult(value: unknown, op: ManagementOp): Managem
       if (type === 'shell_started') directoryPath(space.folder);
       return { type, space, terminal: parseTermId(row['terminal']) };
     }
-    case 'close_preview':
+    case 'close_preview': {
       if (op.type !== 'preview_close') break;
+      const terminals = rows(row['terminals'], previewTerminal, (item) => item.id);
+      const extra = dependents(row['dependents']);
+      const inSpace = new Set(terminals.map((terminal) => terminal.id));
+      if (extra.some(({ terminal }) => inSpace.has(terminal.id))) break;
       return {
         type, space: targetSpace(), offer: parseDecimalU64(row['offer']),
-        terminals: rows(row['terminals'], (item) => {
-          const attention = item['attention'];
-          if (attention !== null && attention !== 'working' && attention !== 'blocked') return invalid('attention');
-          return { id: parseTermId(item['id']), name: text(item['name']), attention } as const;
-        }, (item) => item.id),
+        terminals, dependents: extra,
       };
+    }
     case 'closed':
       if (op.type !== 'close') break;
       return { type, space: targetSpace(), ended_count: count(row['ended_count']) };
@@ -197,6 +224,15 @@ export function parseManagementResult(value: unknown, op: ManagementOp): Managem
     case 'end_recovery':
       if (op.type !== 'check_end_recovery' || row['terminal'] !== op.terminal || row['created_ms'] !== op.created_ms) break;
       return { type, terminal: op.terminal, created_ms: op.created_ms, current: bool(row['current']) };
+    case 'end_recovery_preview': {
+      if (op.type !== 'preview_end_recovery' || row['terminal'] !== op.terminal) break;
+      const extra = dependents(row['dependents']);
+      if (extra.some(({ terminal }) => terminal.id === op.terminal)) break;
+      return { type, terminal: op.terminal, offer: parseDecimalU64(row['offer']), dependents: extra };
+    }
+    case 'end_recovery_result':
+      if (op.type !== 'confirm_end_recovery' || row['terminal'] !== op.terminal) break;
+      return { type, terminal: op.terminal, ended: bool(row['ended']) };
     case 'commit_unknown':
       if (op.type !== 'create' && op.type !== 'close') break;
       return { type, space: targetSpace(), message: text(row['message']) };

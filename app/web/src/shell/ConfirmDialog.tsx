@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import type { KeyboardEvent, MouseEvent } from 'react';
+import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
 
 interface ConfirmDialogProps {
   title: string;
   text: string;
+  children?: ReactNode;
   confirmLabel: string;
   /** The confirm button reads as destructive. */
   danger?: boolean;
@@ -26,6 +27,7 @@ function isActivationKey(key: string): boolean {
 export function ConfirmDialog({
   title,
   text,
+  children,
   confirmLabel,
   danger = false,
   keyHeld = false,
@@ -34,6 +36,7 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const cancel = useRef<HTMLButtonElement>(null);
   const confirm = useRef<HTMLButtonElement>(null);
+  const details = useRef<HTMLDivElement>(null);
   const heldKey = useRef(keyHeld);
   const [holding, setHolding] = useState(keyHeld);
 
@@ -89,8 +92,10 @@ export function ConfirmDialog({
     }
     if (event.key !== 'Tab') return;
     event.preventDefault();
-    const other = document.activeElement === cancel.current ? confirm.current : cancel.current;
-    other?.focus();
+    const stops = [details.current, cancel.current, confirm.current].filter((element) => element !== null);
+    const index = stops.findIndex((element) => element === document.activeElement);
+    const next = (index + (event.shiftKey ? -1 : 1) + stops.length) % stops.length;
+    stops[next]?.focus();
   }
 
   return (
@@ -110,6 +115,11 @@ export function ConfirmDialog({
       >
         <h2 id="confirm-close-title">{title}</h2>
         <p id="confirm-close-text">{text}</p>
+        {children != null && (
+          <div ref={details} className="confirm-details" role="region" aria-label="Confirmation details" tabIndex={0}>
+            {children}
+          </div>
+        )}
         <div className="confirm-actions">
           <button
             ref={cancel}

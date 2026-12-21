@@ -3,7 +3,8 @@ import type { SpaceManagementPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import type { DecimalU64, HostId, TermId } from '../model/ids';
 import {
-  type ManagedSpace, type ManagementRead, type ManagementResult, type ManagementTarget,
+  type DependentTerminal, type ManagedSpace, type ManagementRead, type ManagementResult, type ManagementTarget,
+  type PreviewTerminal,
   type ManagementWrite, type RemainingSession, ManagementFailure,
   isManagementDirectory, managementTarget, managementTargetIsCurrent,
 } from '../model/spaceManagement';
@@ -28,6 +29,32 @@ export interface RecoveryEnd {
   remaining: RemainingSession;
   question: EndQuestion;
   revision: DecimalU64;
+}
+
+export type RecoveryPreview = Extract<ManagementResult, { type: 'end_recovery_preview' }>;
+
+function TerminalEndName({ terminal }: { terminal: PreviewTerminal }) {
+  return (
+    <>
+      {terminal.name}
+      {terminal.attention === 'working' && <span className="space-management__working"> · Working</span>}
+      {terminal.attention === 'blocked' && <span className="space-management__blocked"> · Blocked</span>}
+    </>
+  );
+}
+
+export function DependentEndList({ dependents, label }: { dependents: readonly DependentTerminal[]; label: string }) {
+  if (dependents.length === 0) return null;
+  return (
+    <>
+      <p>{label}</p>
+      <ul className="space-management__list" aria-label={label}>
+        {dependents.map(({ terminal, space_name }) => (
+          <li key={terminal.id}><TerminalEndName terminal={terminal} /> · {space_name}</li>
+        ))}
+      </ul>
+    </>
+  );
 }
 
 interface ShellPin {
@@ -612,21 +639,21 @@ function HostManagement({
       {preview !== null && (
         <div className="space-management__preview">
           <p>{hostName} · {preview.space.folder} · <code>{preview.space.id}</code></p>
-          <p id={closeWarning}>Closing this space will end its terminal sessions.</p>
-          {receipt === undefined ? <p role="status">Checking which terminal sessions belong to this space…</p> : (
+          <p id={closeWarning}>Closing this space will end the listed terminal sessions.</p>
+          {receipt === undefined ? <p role="status">Checking which terminal sessions would end…</p> : (
             <>
-              <p>{sessionCount(receipt.terminals.length)}</p>
+              <p>{sessionCount(receipt.terminals.length + receipt.dependents.length)}</p>
               {receipt.terminals.length !== 0 && (
-                <ul className="space-management__list" aria-label="Terminal sessions to end">
-                  {receipt.terminals.map((terminal) => (
-                    <li key={terminal.id}>
-                      {terminal.name}
-                      {terminal.attention === 'working' && <span className="space-management__working"> · Working</span>}
-                      {terminal.attention === 'blocked' && <span className="space-management__blocked"> · Blocked</span>}
-                    </li>
-                  ))}
-                </ul>
+                <>
+                  <p>In this space</p>
+                  <ul className="space-management__list" aria-label="In this space">
+                    {receipt.terminals.map((terminal) => (
+                      <li key={terminal.id}><TerminalEndName terminal={terminal} /></li>
+                    ))}
+                  </ul>
+                </>
               )}
+              <DependentEndList dependents={receipt.dependents} label="Also ends, started from a terminal in this space" />
             </>
           )}
           <div className="confirm-actions">
@@ -648,7 +675,7 @@ function HostManagement({
 
 const END_OUTCOMES = { failed: 'End was refused', unknown: 'End outcome unknown', not_attempted: 'End was not attempted' };
 
-type SessionCheck = { type: 'current'; revision: DecimalU64 } | { type: 'gone' | 'unverified' };
+type SessionCheck = { type: 'current'; revision: DecimalU64 } | { type: 'gone' } | { type: 'unverified'; message?: string };
 
 export function SpaceManagementNotice({
   notice, snapshot, currentHosts, port, messageOnly, onDismiss, onManage, canEnd, isWatched, onNavigate, onEnd,
@@ -663,7 +690,7 @@ export function SpaceManagementNotice({
   canEnd: boolean;
   isWatched(question: EndQuestion): boolean;
   onNavigate(recovery: RecoveryEnd): void;
-  onEnd(recovery: RecoveryEnd, key: boolean): boolean;
+  onEnd(recovery: RecoveryEnd, preview: RecoveryPreview, key: boolean): boolean;
 }) {
   const { target: origin, hostName, message, error, remaining } = notice;
   const host = snapshot.hosts.find((entry) => entry.hostId === origin.hostId);
@@ -731,10 +758,13 @@ export function SpaceManagementNotice({
     setChecking(true);
     let result: SessionCheck | null = { type: 'unverified' };
     try {
-      const reply = await requestCheck(recovery.target, recovery.remaining, controller.signal, isCurrent);
-      if (reply.type === 'end_recovery' && isCurrent()) {
-        if (!reply.current) result = { type: 'gone' };
-        else if (actions.current.onEnd(recovery, key)) result = null;
+      const reply = await port.request(recovery.target, {
+        type: 'preview_end_recovery', terminal: recovery.remaining.id, created_ms: recovery.remaining.created_ms,
+      }, { signal: controller.signal, isCurrent });
+      if (reply.type === 'end_recovery_preview' && isCurrent()) {
+        if (actions.current.onEnd(recovery, reply, key)) result = null;
+      } else if (reply.type === 'refused' && isCurrent()) {
+        result = { type: 'unverified', message: reply.message };
       }
     } catch {
       // A failed check is not evidence about this incarnation.
@@ -781,6 +811,7 @@ export function SpaceManagementNotice({
                     {result?.type === 'current' && !matchesList && <span>The terminal list changed. Check sessions again.</span>}
                     {(result?.type === 'unverified' || (matchesList && question === null))
                       && <span>No unambiguous live terminal to end</span>}
+                    {result?.type === 'unverified' && result.message !== undefined && <span role="alert">{result.message}</span>}
                     {recovery !== null && (
                       <>
                         <span>Current folder: {recovery.question.space.path}</span>

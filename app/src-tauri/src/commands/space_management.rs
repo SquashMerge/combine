@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use combine_protocol::{
-    ClosePreviewTerminal, CloseRemainingTerminal, CloseTerminalOutcome, ErrorCode, HostId,
-    ManagedSpace, ShellOutcome, SpaceDirectoryEntry, SpaceManagementOp, SpaceManagementOutcome,
-    SpaceManagementRefusalCode, TermId,
+    ClosePreviewTerminal, CloseRemainingTerminal, CloseTerminalOutcome, DependentTerminal,
+    ErrorCode, HostId, ManagedSpace, ShellOutcome, SpaceDirectoryEntry, SpaceManagementOp,
+    SpaceManagementOutcome, SpaceManagementRefusalCode, TermId,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -46,6 +46,15 @@ pub(super) enum IpcOp {
         terminal: TermId,
         created_ms: DecimalU64,
     },
+    PreviewEndRecovery {
+        terminal: TermId,
+        created_ms: DecimalU64,
+    },
+    ConfirmEndRecovery {
+        terminal: TermId,
+        folder: String,
+        offer: DecimalU64,
+    },
 }
 
 impl From<IpcOp> for SpaceManagementOp {
@@ -70,6 +79,22 @@ impl From<IpcOp> for SpaceManagementOp {
             } => Self::CheckEndRecovery {
                 terminal,
                 created_ms: created_ms.0,
+            },
+            IpcOp::PreviewEndRecovery {
+                terminal,
+                created_ms,
+            } => Self::PreviewEndRecovery {
+                terminal,
+                created_ms: created_ms.0,
+            },
+            IpcOp::ConfirmEndRecovery {
+                terminal,
+                folder,
+                offer,
+            } => Self::ConfirmEndRecovery {
+                terminal,
+                folder,
+                offer: offer.0,
             },
         }
     }
@@ -114,6 +139,7 @@ enum IpcResult {
         offer: DecimalU64,
         space: ManagedSpace,
         terminals: Vec<ClosePreviewTerminal>,
+        dependents: Vec<DependentTerminal>,
     },
     Closed {
         space: ManagedSpace,
@@ -132,6 +158,15 @@ enum IpcResult {
         terminal: TermId,
         created_ms: DecimalU64,
         current: bool,
+    },
+    EndRecoveryPreview {
+        terminal: TermId,
+        offer: DecimalU64,
+        dependents: Vec<DependentTerminal>,
+    },
+    EndRecoveryResult {
+        terminal: TermId,
+        ended: bool,
     },
     Refused {
         code: SpaceManagementRefusalCode,
@@ -181,10 +216,12 @@ impl From<SpaceManagementOutcome> for IpcResult {
                 offer,
                 space,
                 terminals,
+                dependents,
             } => Self::ClosePreview {
                 offer: DecimalU64(offer),
                 space,
                 terminals,
+                dependents,
             },
             Wire::Closed { space, ended_count } => Self::Closed { space, ended_count },
             Wire::SpaceInspection {
@@ -206,6 +243,18 @@ impl From<SpaceManagementOutcome> for IpcResult {
                 created_ms: DecimalU64(created_ms),
                 current,
             },
+            Wire::EndRecoveryPreview {
+                terminal,
+                offer,
+                dependents,
+            } => Self::EndRecoveryPreview {
+                terminal,
+                offer: DecimalU64(offer),
+                dependents,
+            },
+            Wire::EndRecoveryResult { terminal, ended } => {
+                Self::EndRecoveryResult { terminal, ended }
+            }
             Wire::Refused { code, message } => Self::Refused { code, message },
             Wire::CommitUnknown { space, message } => Self::CommitUnknown { space, message },
             Wire::CreateIncomplete {

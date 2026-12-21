@@ -930,6 +930,12 @@ li[data-dimmed="true"] > .terminal-entry .name {
   margin: 0 0 16px;
 }
 
+.confirm-details {
+  max-height: 45vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .confirm-actions {
   display: flex;
   justify-content: flex-end;

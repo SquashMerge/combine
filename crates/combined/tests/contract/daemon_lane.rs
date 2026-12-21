@@ -13,8 +13,8 @@ use combine_protocol::{
     Attach, AttachmentId, BackendGeneration, ClientMessage, CloseReason, Cursor, DaemonMessage,
     Detach, Epoch, ImageData, ImageFormat, Input, JsonRpcMessage, ListTemplates, Mcp, McpCaller,
     McpOpen, OwnershipGeneration, PasteImage, RequestId, RequestOwnership, Resume, SpaceManagement,
-    SpaceManagementOp, SpaceManagementOutcome, SpawnSource, SpawnTerminal, TermId, Terminals,
-    WatchTerminals, MAX_IMAGE_CHUNK,
+    SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode, SpawnSource,
+    SpawnTerminal, TermId, Terminals, WatchLayout, WatchTerminals, MAX_IMAGE_CHUNK,
 };
 use combined::ports::{Blocked, PromptOutcome};
 use serde::{Deserialize, Serialize};
@@ -493,34 +493,63 @@ pub fn space_management(
     ));
 
     let neighbor = target.seed_grouped_terminal(&folder, "neighbor")?;
+    let outlives = target.seed_grouped_child(&folder, "neighbor", Some(recovered_address), true)?;
+    let close_recovered = |offer| Op::Close {
+        space: "empty-start".into(),
+        offer,
+    };
+    let preview_recovered = || Op::PreviewClose {
+        space: "empty-start".into(),
+    };
     let Reply::ClosePreview {
-        offer, terminals, ..
-    } = manage(
-        &mut bridge,
-        Op::PreviewClose {
-            space: "empty-start".into(),
+        offer, dependents, ..
+    } = manage(&mut bridge, preview_recovered())?
+    else {
+        return Err("expected a preview before starting the dependent".into());
+    };
+    assert!(dependents.is_empty(), "outlive_parent must not be included");
+    let dependent =
+        target.seed_grouped_child(&folder, "neighbor", Some(recovered_address), false)?;
+    assert!(matches!(
+        manage(&mut bridge, close_recovered(offer))?,
+        Reply::Refused {
+            code: SpaceManagementRefusalCode::DependenciesChanged,
+            ..
         },
-    )?
+    ));
+    assert_eq!(
+        read_layout(target)?.version,
+        2,
+        "stale confirmation must not write the layout"
+    );
+    for address in [recovered_address, &dependent, &neighbor, &outlives] {
+        assert_eq!(terminal_record(target, address)?["state"], "live");
+    }
+    let Reply::ClosePreview {
+        offer,
+        terminals,
+        dependents,
+        ..
+    } = manage(&mut bridge, preview_recovered())?
     else {
         return Err("expected a preview of the recovered space".into());
     };
     assert_eq!(terminals.len(), 1);
     assert_eq!(terminals[0].id, terminal);
     assert_eq!(terminals[0].attention, None);
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(dependents[0].terminal.id.0, format!("hc:{dependent}"));
+    assert_eq!(dependents[0].space_name, "neighbor");
     assert!(matches!(
-        manage(
-            &mut bridge,
-            Op::Close {
-                space: "empty-start".into(),
-                offer
-            }
-        )?,
-        Reply::Closed { ended_count: 1, .. },
+        manage(&mut bridge, close_recovered(offer))?,
+        Reply::Closed { ended_count: 2, .. },
     ));
     assert!(wait_until(MESSAGE_WAIT, || {
         terminal_record(target, recovered_address).is_ok_and(|record| record["state"] == "finished")
     }));
     assert_eq!(terminal_record(target, &neighbor)?["state"], "live");
+    assert_eq!(terminal_record(target, &dependent)?["state"], "finished");
+    assert_eq!(terminal_record(target, &outlives)?["state"], "live");
     expected["spaces"].as_array_mut().unwrap().remove(0);
     let after_close = read_layout(target)?;
     assert_eq!(after_close.version, 3);
@@ -553,7 +582,7 @@ pub fn space_management(
         (&space.name[..], &space.folder[..]),
         ("Lane shell", folder.as_str())
     );
-    managed_shell(
+    let shell = managed_shell(
         target,
         terminal.0.strip_prefix("hc:").unwrap(),
         &folder,
@@ -584,6 +613,52 @@ pub fn space_management(
         .spaces
         .iter()
         .any(|row| row.id == folder && row.terminals.contains(&terminal)));
+    let address = terminal.0.strip_prefix("hc:").unwrap();
+    let child = target.seed_grouped_child(&folder, "neighbor", Some(address), false)?;
+    let Reply::EndRecoveryPreview {
+        offer, dependents, ..
+    } = manage(
+        &mut bridge,
+        Op::PreviewEndRecovery {
+            terminal: terminal.clone(),
+            created_ms: shell["created_ms"].as_u64().unwrap(),
+        },
+    )?
+    else {
+        return Err("expected a recovery End preview".into());
+    };
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(dependents[0].terminal.id.0, format!("hc:{child}"));
+    let end = || Op::ConfirmEndRecovery {
+        terminal: terminal.clone(),
+        folder: folder.clone(),
+        offer,
+    };
+    assert!(matches!(
+        manage(&mut bridge, end())?,
+        Reply::Refused {
+            code: SpaceManagementRefusalCode::RecoveryNotWatched,
+            ..
+        },
+    ));
+    assert_eq!(terminal_record(target, address)?["state"], "live");
+    bridge.send(&ClientMessage::WatchLayout(WatchLayout {
+        request: RequestId(102),
+        space: folder.clone(),
+    }));
+    wait_daemon(&bridge, |message| match message {
+        DaemonMessage::Layout(layout) if layout.request == Some(RequestId(102)) => Some(()),
+        _ => None,
+    })?;
+    assert!(matches!(
+        manage(&mut bridge, end())?,
+        Reply::EndRecoveryResult { ended: true, .. }
+    ));
+    assert!(wait_until(MESSAGE_WAIT, || {
+        terminal_record(target, &child).is_ok_and(|row| row["state"] == "finished")
+    }));
+    assert_eq!(terminal_record(target, &neighbor)?["state"], "live");
+    assert_eq!(read_layout(target)?.version, 4);
     drop(bridge);
     daemon.terminate();
     require_clean_exit("daemon", daemon.wait_exit())

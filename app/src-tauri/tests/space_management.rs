@@ -380,6 +380,7 @@ fn native_session_routing() {
                 offer,
                 space: space.clone(),
                 terminals: vec![],
+                dependents: vec![],
             },
         ),
         (
@@ -415,9 +416,31 @@ fn native_session_routing() {
                 created_ms,
             },
             ResultBody::EndRecovery {
-                terminal: term,
+                terminal: term.clone(),
                 created_ms,
                 current: true,
+            },
+        ),
+        (
+            Op::PreviewEndRecovery {
+                terminal: term.clone(),
+                created_ms,
+            },
+            ResultBody::EndRecoveryPreview {
+                terminal: term.clone(),
+                offer,
+                dependents: vec![],
+            },
+        ),
+        (
+            Op::ConfirmEndRecovery {
+                terminal: term.clone(),
+                folder: space.folder.clone(),
+                offer,
+            },
+            ResultBody::EndRecoveryResult {
+                terminal: term,
+                ended: true,
             },
         ),
     ] {
