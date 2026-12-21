@@ -42,7 +42,7 @@ use combined::ports::{
 };
 use combined::testing::{attach, wait_until, HeldLoaderEngine, ShortTempDir, WireClient};
 use combined::wiring::loader::build_view_check;
-use panel_support::{markdown, named, ANSWER_WAIT};
+use panel_support::{markdown, named, StallingStore, StoreOp, ANSWER_WAIT};
 use plugin_support::{
     as_of_ms, entry, finished_ms, layout_names, log_result, row_result, settings_text, World,
     QUIET, SETTINGS,
@@ -6637,28 +6637,393 @@ fn approve_also_approves_the_settings_values_read() {
     assert!(after.unapproved_settings.is_empty());
 }
 
-/// A change to the settings is known while its read is held: the manifest last evaluated may be
-/// stale, so it is neither shown nor approved, and nothing is written to trust.json.
+fn send_manifest(world: &mut World, panel: &str) -> RequestId {
+    let request = world.request();
+    world
+        .client
+        .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+            request,
+            space: world.space.0.clone(),
+            panel: panel.to_owned(),
+        }));
+    request
+}
+
+fn manifest_answered(message: &DaemonMessage, request: RequestId) -> bool {
+    match message {
+        DaemonMessage::ExecutionManifest(reply) => reply.request == request,
+        DaemonMessage::Error(error) => error.request == Some(request),
+        _ => false,
+    }
+}
+
+/// This control reply shares the manifest's output lane, but needs no file read.
+fn send_manifest_barrier(world: &mut World) -> RequestId {
+    let request = world.request();
+    world.client.send(&ClientMessage::GetKind(GetKind {
+        request,
+        hash: "not a hash".to_owned(),
+    }));
+    request
+}
+
+fn manifest_barrier(world: &mut World, pending: &[RequestId]) {
+    let request = send_manifest_barrier(world);
+    world
+        .next(&world.client, ANSWER_WAIT, |message| {
+            assert!(
+                !pending.iter().any(|id| manifest_answered(message, *id)),
+                "unexpected manifest answer before the barrier: {message:?}"
+            );
+            matches!(message, DaemonMessage::Error(error) if error.request == Some(request))
+                .then_some(())
+        })
+        .expect("the control reply passes the manifest wait");
+}
+
+fn store_reads(store: &StallingStore, path: &str) -> usize {
+    store
+        .log()
+        .iter()
+        .filter(|op| matches!(op, StoreOp::Read(read) if read == path))
+        .count()
+}
+
+fn wait_for_store_read(store: &StallingStore, path: &str, before: usize) {
+    assert!(
+        daemon_support::wait_until(ANSWER_WAIT, || store_reads(store, path) > before),
+        "the read of {path} didn't start"
+    );
+}
+
+fn manifest_hash(summary: &combine_protocol::PanelSummary) -> Option<&str> {
+    summary.plugin.as_ref()?.manifest_hash.as_deref()
+}
+
+const PLUGIN_LOCK: &str = "plugins.lock.json";
+const MANIFEST_REREAD: &str =
+    "a change to the space's settings or plugin lockfile is still being read";
+
+fn inject_workspace_notifications(world: &World, store: &StallingStore) {
+    // FSEvents rescan and first arm both report these as independent path notifications.
+    for path in ["layout.json", "panels", SETTINGS, PLUGIN_LOCK] {
+        let before = store.changes_taken(path);
+        world.rig.store.notify_outside(&world.space, path);
+        assert!(
+            daemon_support::wait_until(ANSWER_WAIT, || store.changes_taken(path) > before),
+            "the watcher notification for {path} wasn't taken"
+        );
+    }
+}
+
+fn open_timeout_detail(world: &mut World) -> combine_protocol::DetailModalView {
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                r#"{"version":1,"name":"reread","release":"1.0.0",
+            "detail_panels":[{"source":"list","targets":["detail"]}],"panels":{
+                "list":{"title":"Issues","kind":"combine@1/issue-list","loader":"l.js"},
+                "detail":{"title":"Detail","kind":"combine@1/issue-detail","loader":"l.js"}}}"#,
+            ),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    world.write(
+        "layout.json",
+        r#"{"version":1,"root":{"type":"tile","id":"main","panels":["issues"],"active":"issues"}}"#,
+    );
+    world.panel("issues", "reread@1/list");
+    let ready = world.watch_entry("issues", |panel| manifest_hash(panel).is_some());
+    world.trust.approve(
+        manifest_hash(&ready).unwrap(),
+        &world.space.0,
+        "issues",
+        BTreeMap::new(),
+    );
+    assert!(world.engine.wait_for_runs(1));
+    let value = selection_ref("7");
+    let result = json!({"type":"combine/issue@1","records":[{
+        "ref":value, "title":"Issue", "state":"Open", "native_state":"open",
+        "url":"https://github.com/demo/project/issues/7", "assignees":[], "labels":[]
+    }],"page":{"next_cursor":null,"truncated":false}});
+    world.finish(0, &result.to_string());
+    let offer = announced(world, "issues");
+    let activation = world.request();
+    world.client.send(&ClientMessage::SelectDetailRow(
+        combine_protocol::SelectDetailRow::new(
+            activation,
+            world.space.0.clone(),
+            "selected_issue".to_owned(),
+            combine_protocol::SelectionJson::new(value.to_string()).unwrap(),
+            "issues".to_owned(),
+            offer.result_id,
+            offer.result_id,
+            0,
+            None,
+        ),
+    ));
+    world
+        .next(&world.client, ANSWER_WAIT, |message| match message {
+            DaemonMessage::DetailModalState(state) if state.activation == activation => {
+                Some(state.views[0].clone())
+            }
+            DaemonMessage::DetailRowSelected(reply) if reply.request == activation => {
+                assert!(
+                    matches!(
+                        reply.outcome,
+                        combine_protocol::DetailRowSelectedOutcome::Applied {
+                            detail_outcome: combine_protocol::DetailOutcome::Opened,
+                            ..
+                        }
+                    ),
+                    "{reply:?}"
+                );
+                None
+            }
+            _ => None,
+        })
+        .expect("the detail activation publishes a committed handle")
+}
+
+#[test]
+fn manifest_reread_stalled_inputs_expire_without_io() {
+    let (mut world, store) = World::stalling();
+    let view = open_timeout_detail(&mut world);
+    let source_hash = world.manifest("issues").unwrap().manifest_hash;
+    let view_hash = view.plugin.manifest_hash.unwrap();
+    let approval_count = world.trust.recorded().len();
+
+    let stalled = store.stall(&world.space, SETTINGS);
+    let before = store_reads(&store, SETTINGS);
+    world.rig.store.notify_outside(&world.space, SETTINGS);
+    wait_for_store_read(&store, SETTINGS, before);
+    let started = Instant::now();
+    let mut requests = vec![
+        (send_manifest(&mut world, "issues"), "issues"),
+        (send_manifest(&mut world, &view.panel), view.panel.as_str()),
+    ];
+    let ids: Vec<_> = requests.iter().map(|(id, _)| *id).collect();
+    manifest_barrier(&mut world, &ids);
+
+    // Nothing else goes to the daemon until both timeouts have arrived. The blocked read
+    // stays blocked, so housekeeping, not an I/O completion, must make progress.
+    let watchdog = started + Duration::from_secs(15);
+    while !requests.is_empty() {
+        let (at, message) = world
+            .client
+            .recv_timed(watchdog.saturating_duration_since(Instant::now()))
+            .expect("housekeeping must answer a stalled manifest request");
+        if let Some(index) = requests
+            .iter()
+            .position(|(id, _)| manifest_answered(&message, *id))
+        {
+            let (_, panel) = requests.remove(index);
+            // The daemon clock measures whole milliseconds.
+            assert!(at.duration_since(started) >= Duration::from_millis(4_999));
+            let DaemonMessage::Error(error) = message else {
+                panic!("answered with a stale manifest")
+            };
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+            assert_eq!(
+                error.message,
+                format!("the panel {panel} has no execution manifest yet: {MANIFEST_REREAD}")
+            );
+        } else {
+            assert!(
+                !ids.iter().any(|id| manifest_answered(&message, *id)),
+                "duplicate: {message:?}"
+            );
+        }
+    }
+    assert_eq!(store_reads(&store, SETTINGS), before + 1);
+
+    let barrier = world.request();
+    world.client.send(&ClientMessage::ListTemplates(
+        combine_protocol::ListTemplates {
+            request: barrier,
+            space: world.space.0.clone(),
+        },
+    ));
+    stalled.release();
+    world
+        .next(&world.client, ANSWER_WAIT, |message| {
+            assert!(
+                !ids.iter().any(|id| manifest_answered(message, *id)),
+                "late reply: {message:?}"
+            );
+            matches!(message, DaemonMessage::Templates(reply) if reply.request == barrier)
+                .then_some(())
+        })
+        .expect("the layout lane has passed the stalled read");
+    manifest_barrier(&mut world, &ids);
+    assert_eq!(world.manifest("issues").unwrap().manifest_hash, source_hash);
+    assert_eq!(
+        world.manifest(&view.panel).unwrap().manifest_hash,
+        view_hash
+    );
+    assert_eq!(world.trust.recorded().len(), approval_count);
+}
+
+#[test]
+fn manifest_reread_watcher_sequences_one_request() {
+    let (mut world, store) = World::stalling();
+    world.write(SETTINGS, &settings_text("PROJ"));
+    world.panel("a", "jira@1/proj");
+    let ready = world.watch_entry("a", |panel| manifest_hash(panel).is_some());
+    let hash = manifest_hash(&ready).unwrap();
+
+    let assert_unchanged = |world: &mut World, request| {
+        let answer = world.answer(request);
+        let DaemonMessage::ExecutionManifest(reply) = answer else {
+            panic!("the original request must answer unchanged: {answer:?}");
+        };
+        assert_eq!(reply.manifest_hash, hash);
+        manifest_barrier(world, &[request]);
+        assert_eq!(world.manifest("a").unwrap().manifest_hash, hash);
+    };
+
+    for path in [SETTINGS, PLUGIN_LOCK] {
+        assert_eq!(world.manifest("a").unwrap().manifest_hash, hash);
+        let stall = store.stall(&world.space, path);
+        let before = store_reads(&store, path);
+        world.rig.store.notify_outside(&world.space, path);
+        wait_for_store_read(&store, path, before);
+        let request = send_manifest(&mut world, "a");
+        manifest_barrier(&mut world, &[request]);
+        stall.release();
+        assert_unchanged(&mut world, request);
+    }
+
+    for (lock_first, first_arm) in [(false, false), (true, false), (false, true)] {
+        if first_arm {
+            // The panel has already been evaluated before the newly watched files appear.
+            world.rig.store.write_quiet(
+                &world.space,
+                PLUGIN_LOCK,
+                br#"{"version":1,"plugins":{}}"#.to_vec(),
+            );
+        }
+        let earlier_settings = lock_first.then(|| {
+            let stall = store.stall(&world.space, SETTINGS);
+            let before = store_reads(&store, SETTINGS);
+            world.rig.store.notify_outside(&world.space, SETTINGS);
+            wait_for_store_read(&store, SETTINGS, before);
+            stall
+        });
+        let settings = store.stall(&world.space, SETTINGS);
+        let lock = store.stall(&world.space, PLUGIN_LOCK);
+        let settings_before = store_reads(&store, SETTINGS);
+        let lock_before = store_reads(&store, PLUGIN_LOCK);
+        world.rig.store.write_quiet(
+            &world.space,
+            SETTINGS,
+            br#"{ "version": 1, "settings": { "jira.project": "PROJ", "unused.value": true } }"#
+                .to_vec(),
+        );
+        inject_workspace_notifications(&world, &store);
+        if first_arm {
+            // The panel lane can publish membership while inputs are fenced, but this
+            // revision has no settled manifest to bind.
+            world.panel("late", "jira@1/proj");
+            world.entry_until("late", |_| true);
+            let request = send_manifest(&mut world, "late");
+            let barrier = send_manifest_barrier(&mut world);
+            world
+                .next(&world.client, ANSWER_WAIT, |message| match message {
+                    DaemonMessage::Error(error) if error.request == Some(barrier) => {
+                        panic!("the request without a baseline was parked")
+                    }
+                    DaemonMessage::Error(error) if error.request == Some(request) => {
+                        assert_eq!(error.code, ErrorCode::InvalidRequest);
+                        assert!(error.message.ends_with(MANIFEST_REREAD), "{error:?}");
+                        Some(())
+                    }
+                    message if manifest_answered(message, request) => {
+                        panic!("stale reply: {message:?}")
+                    }
+                    _ => None,
+                })
+                .expect("the request without a baseline is refused immediately");
+        }
+        let request = send_manifest(&mut world, "a");
+        manifest_barrier(&mut world, &[request]);
+        if let Some(earlier) = earlier_settings {
+            // The rescan supersedes the read already in flight. Its replacement queues
+            // behind the lock read, so lock is the first accepted outcome in this case.
+            earlier.release();
+            wait_for_store_read(&store, PLUGIN_LOCK, lock_before);
+            lock.release();
+            wait_for_store_read(&store, SETTINGS, settings_before);
+            manifest_barrier(&mut world, &[request]);
+            settings.release();
+        } else {
+            wait_for_store_read(&store, SETTINGS, settings_before);
+            settings.release();
+            wait_for_store_read(&store, PLUGIN_LOCK, lock_before);
+            manifest_barrier(&mut world, &[request]);
+            lock.release();
+        }
+        assert_unchanged(&mut world, request);
+    }
+
+    for (path, contents) in [
+        (SETTINGS, settings_text("OTHER")),
+        (PLUGIN_LOCK, "[".to_owned()),
+    ] {
+        let stall = store.stall(&world.space, path);
+        let before = store_reads(&store, path);
+        world
+            .rig
+            .store
+            .write_quiet(&world.space, path, contents.into_bytes());
+        world.rig.store.notify_outside(&world.space, path);
+        wait_for_store_read(&store, path, before);
+        let request = send_manifest(&mut world, "a");
+        manifest_barrier(&mut world, &[request]);
+        stall.release();
+        let answer = world.answer(request);
+        let DaemonMessage::Error(error) = answer else {
+            panic!("a changed publication must refuse the original request: {answer:?}");
+        };
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            error.message,
+            "the execution manifest of panel a changed before it could be read; request it again"
+        );
+        manifest_barrier(&mut world, &[request]);
+        if path == SETTINGS {
+            let changed = world.manifest("a").unwrap();
+            assert_ne!(changed.manifest_hash, hash);
+            assert_eq!(changed.params[0].value, json!("OTHER"));
+        } else {
+            let message = expect_error(world.manifest("a"), ErrorCode::InvalidRequest);
+            assert!(
+                message.contains(PLUGIN_LOCK) && !message.ends_with(MANIFEST_REREAD),
+                "{message}"
+            );
+        }
+    }
+    assert!(world.trust.recorded().is_empty());
+}
+
+/// A held settings read can't expose or approve the previous manifest. Only the manifest
+/// request can wait, and only an unchanged reread answers it.
 #[test]
 fn a_held_settings_read_shows_and_approves_no_manifest() {
     let (mut world, store) = World::stalling();
     world.write(SETTINGS, &settings_text("PROJ"));
     world.panel("a", "jira@1/proj");
-    world.watch();
-    let shown = world.wait_manifest("a").manifest_hash;
+    let ready = world.watch_entry("a", |panel| manifest_hash(panel).is_some());
+    let shown = manifest_hash(&ready).unwrap().to_owned();
 
     let stall = store.stall(&world.space, SETTINGS);
-    world.write(SETTINGS, &settings_text("OTHER"));
-    let deadline = Instant::now() + ANSWER_WAIT;
-    while !store.entered() {
-        assert!(Instant::now() < deadline, "the settings read never started");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(
-        expect_error(world.manifest("a"), ErrorCode::InvalidRequest),
-        "the panel a has no execution manifest yet: a change to the space's settings or plugin \
-         lockfile is still being read"
-    );
+    let before = store_reads(&store, SETTINGS);
+    world.rig.store.notify_outside(&world.space, SETTINGS);
+    wait_for_store_read(&store, SETTINGS, before);
+    let request = send_manifest(&mut world, "a");
+    manifest_barrier(&mut world, &[request]);
     assert_eq!(
         expect_error(world.approve_with("a", &shown), ErrorCode::ManifestChanged),
         "the execution manifest of panel a changed since it was shown; review it again"
@@ -6666,16 +7031,18 @@ fn a_held_settings_read_shows_and_approves_no_manifest() {
     assert!(world.trust.recorded().is_empty());
 
     stall.release();
-    let deadline = Instant::now() + ANSWER_WAIT;
-    let fresh = loop {
-        if let Ok(manifest) = world.manifest("a") {
-            if manifest.manifest_hash != shown {
-                break manifest;
-            }
-        }
-        assert!(Instant::now() < deadline, "the manifest never changed");
-        std::thread::sleep(Duration::from_millis(10));
+    let DaemonMessage::ExecutionManifest(unchanged) = world.answer(request) else {
+        panic!("the unchanged reread must answer the original request");
     };
+    assert_eq!(unchanged.manifest_hash, shown);
+    manifest_barrier(&mut world, &[request]);
+
+    world.write(SETTINGS, &settings_text("OTHER"));
+    let changed = world.entry_until("a", |panel| {
+        manifest_hash(panel).is_some_and(|hash| hash != shown)
+    });
+    let fresh = world.manifest("a").unwrap();
+    assert_eq!(manifest_hash(&changed), Some(fresh.manifest_hash.as_str()));
     expect_error(world.approve_with("a", &shown), ErrorCode::ManifestChanged);
     assert!(world.trust.recorded().is_empty());
     assert_eq!(world.engine.runs(), 0);
