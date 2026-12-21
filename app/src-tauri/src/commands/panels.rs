@@ -33,7 +33,9 @@ use tauri::{AppHandle, Emitter, Runtime, State};
 
 use super::spawn::IpcSkippedPanel;
 use crate::hosts::model::DecimalU64;
-use crate::hosts::outbound::{present_decimal, DetailCall, DetailDelivery, Outbound, RequestKind};
+use crate::hosts::outbound::{
+    check_refresh_retry, present_decimal, DetailCall, DetailDelivery, Outbound, RequestKind,
+};
 use crate::hosts::panels::{
     DetailEvent, DetailOperation, DetailReply, EmitOutcome, PanelReply, RefreshOutcome,
     SelectionOutcome, SessionPanels,
@@ -170,6 +172,9 @@ pub struct IpcPluginPanel {
     pub announcement: Option<IpcResultAnnouncement>,
     #[serde(skip_serializing_if = "is_false")]
     pub selection_empty: bool,
+    /// The failed run a Retry names (#425), while the panel has no result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_generation: Option<DecimalU64>,
 }
 
 impl From<PluginPanel> for IpcPluginPanel {
@@ -185,6 +190,7 @@ impl From<PluginPanel> for IpcPluginPanel {
                 plugin.announcement.map(Into::into)
             },
             selection_empty: plugin.selection_empty,
+            failed_generation: plugin.failed_generation.map(DecimalU64),
         }
     }
 }
@@ -1671,8 +1677,9 @@ pub fn request_page(
         .map_err(|err| err.to_string())
 }
 
-/// Queues a refresh for the committed draw on this registration. Only `panels-changed`
-/// reports admission or refusal; the invoke result just says the request was queued.
+/// Queues a refresh for the committed draw on this registration, or with no `result_id` a
+/// Retry of a panel with no result (#425), naming the `revision` it was shown failing. Only `panels-changed` reports admission or refusal;
+/// the invoke result just says the request was queued.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn request_panel_refresh(
@@ -1681,11 +1688,18 @@ pub fn request_panel_refresh(
     native_session: DecimalU64,
     space: String,
     panel: String,
-    result_id: DecimalU64,
+    result_id: Option<DecimalU64>,
+    revision: Option<DecimalU64>,
     target_generation: Option<DecimalU64>,
     provenance: PanelRefreshProvenance,
     token: String,
 ) -> Result<(), String> {
+    check_refresh_retry(
+        result_id.as_ref(),
+        revision.as_ref(),
+        target_generation.as_ref(),
+        provenance,
+    )?;
     service
         .outbound()
         .send_refresh(&HostId(host_id), native_session.0, token, |request| {
@@ -1693,7 +1707,8 @@ pub fn request_panel_refresh(
                 request,
                 space,
                 panel,
-                result_id: result_id.0,
+                result_id: result_id.map(|id| id.0),
+                revision: revision.map(|revision| revision.0),
                 target_generation: target_generation.map(|generation| generation.0),
                 provenance,
             }
@@ -1999,6 +2014,7 @@ mod tests {
                             later_pages: Vec::new(),
                         }),
                         selection_empty: false,
+                        failed_generation: None,
                     },
                 ),
                 summary(
@@ -2016,6 +2032,7 @@ mod tests {
                         manifest_hash: None,
                         announcement: None,
                         selection_empty: false,
+                        failed_generation: None,
                     },
                 ),
             ],

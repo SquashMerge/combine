@@ -24,7 +24,7 @@ fn protocol_version_is_23() {
 }
 
 #[test]
-fn versions_19_through_22_are_refused_in_both_directions() {
+fn versions_before_23_are_refused_in_both_directions() {
     for older in [19, 20, 21, 22] {
         let hello = control_frame(&format!(r#"{{"type":"hello","protocol_version":{older}}}"#));
         let mut sent = Vec::new();

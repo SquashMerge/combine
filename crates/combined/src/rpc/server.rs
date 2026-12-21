@@ -4484,6 +4484,7 @@ impl Server {
             space,
             panel,
             result_id,
+            revision: shown_revision,
             target_generation,
             provenance,
         } = refresh;
@@ -4544,8 +4545,30 @@ impl Server {
                     "the space's panel or selection inputs aren't settled".to_owned(),
                 ));
             }
-            let mut offer = private
-                .map_or(&state.result_offers, |active| &active.offers)
+            let offers = private.map_or(&state.result_offers, |active| &active.offers);
+            let Some(result_id) = result_id else {
+                // A retry of a panel the connection was offered no result for (#425): the
+                // connection's ordinary explicit refresh, behind the same fences, bound to the
+                // failure it was shown. It names that failed run's target generation, and a
+                // placed panel's retry the revision that failed; a private handle is one target
+                // for its life and names none.
+                let shown = if private.is_some() {
+                    shown_revision.is_none()
+                } else {
+                    shown_revision == Some(revision)
+                };
+                let Some(failed_generation) = target_generation.filter(|_| shown) else {
+                    return Ok(None);
+                };
+                if offers.contains_key(&panel) {
+                    return Ok(None);
+                }
+                return self
+                    .scheduler
+                    .retry_failed(&space, &panel, conn, failed_generation, now)
+                    .map_err(|why| panel_refresh_refusal(&panel, why));
+            };
+            let mut offer = offers
                 .get(&panel)
                 .filter(|offer| offer.revision == revision)
                 .map(ResultOffer::first_page);
@@ -11308,7 +11331,8 @@ mod tests {
                             request: RequestId(request),
                             space: space.clone(),
                             panel: handle.to_owned(),
-                            result_id: offered.result_id,
+                            result_id: Some(offered.result_id),
+                            revision: None,
                             target_generation: offered.target_generation,
                             provenance: PanelRefreshProvenance::Gesture,
                         })
@@ -12023,7 +12047,8 @@ mod tests {
                     request: RequestId(24),
                     space: rig.space.0.clone(),
                     panel: view.panel.clone(),
-                    result_id: offered.result_id,
+                    result_id: Some(offered.result_id),
+                    revision: None,
                     target_generation: offered.target_generation,
                     provenance: PanelRefreshProvenance::Gesture,
                 }),
@@ -12605,7 +12630,8 @@ mod tests {
                         request: RequestId(request),
                         space: space.clone(),
                         panel: view.panel.clone(),
-                        result_id: offered.result_id,
+                        result_id: Some(offered.result_id),
+                        revision: None,
                         target_generation: offered.target_generation,
                         provenance: PanelRefreshProvenance::Gesture,
                     })
@@ -14762,7 +14788,8 @@ mod tests {
                 request: RequestId(2),
                 space: rig.space.0.clone(),
                 panel: "issues".to_owned(),
-                result_id: rig.server.conns[&conn].result_offers["issues"].result_id,
+                result_id: Some(rig.server.conns[&conn].result_offers["issues"].result_id),
+                revision: None,
                 target_generation: None,
                 provenance: PanelRefreshProvenance::Gesture,
             };
@@ -14811,7 +14838,7 @@ mod tests {
                 request: RequestId(60),
                 space: refresh.space,
                 panel: refresh.panel,
-                result_id: refresh.result_id,
+                result_id: refresh.result_id.unwrap(),
                 target_generation: None,
                 topic: "plugin/focus/chosen".to_owned(),
                 payload: combine_protocol::EventPayload::new("{}").unwrap(),
@@ -14870,7 +14897,8 @@ mod tests {
                     request: RequestId(65),
                     space: emit.space.clone(),
                     panel: emit.panel.clone(),
-                    result_id: emit.result_id,
+                    result_id: Some(emit.result_id),
+                    revision: None,
                     target_generation: emit.target_generation,
                     provenance: PanelRefreshProvenance::Gesture,
                 },
@@ -14910,7 +14938,7 @@ mod tests {
                     request: RequestId(70),
                     space: first.space,
                     panel: first.panel,
-                    result_id: first.result_id,
+                    result_id: first.result_id.unwrap(),
                     target_generation: None,
                     topic: "plugin/focus/chosen".to_owned(),
                     payload: combine_protocol::EventPayload::new("{}").unwrap(),
@@ -15120,7 +15148,7 @@ mod tests {
                 request: draw.request,
                 space: draw.space,
                 panel: draw.panel,
-                result_id: draw.result_id,
+                result_id: draw.result_id.unwrap(),
                 target_generation: None,
                 topic: "plugin/focus/chosen".to_owned(),
                 payload: combine_protocol::EventPayload::new("{}").unwrap(),
@@ -15297,7 +15325,10 @@ mod tests {
                     "{blocked}"
                 );
                 assert!(state.panel_out.is_empty() && state.page_asks.is_empty());
-                assert_eq!(state.result_offers["issues"].result_id, refresh.result_id);
+                assert_eq!(
+                    Some(state.result_offers["issues"].result_id),
+                    refresh.result_id
+                );
                 match blocked {
                     "watch" => assert_eq!(state.watch_unanswered.take(), Some(RequestId(1))),
                     "store" => assert!(rig.server.scheduler_dirty.remove(&rig.space)),
@@ -15326,7 +15357,7 @@ mod tests {
             let now = rig.server.clock.now();
             let state = rig.server.conns.get_mut(&conn).unwrap();
             state.watch_unanswered = None;
-            let later = refresh.result_id + 1;
+            let later = refresh.result_id.unwrap() + 1;
             state
                 .result_offers
                 .get_mut("issues")
@@ -15336,7 +15367,7 @@ mod tests {
             rig.server.request_panel_refresh(
                 conn,
                 RequestPanelRefresh {
-                    result_id: later,
+                    result_id: Some(later),
                     ..refresh.clone()
                 },
                 now,

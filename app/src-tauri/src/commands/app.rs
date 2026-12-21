@@ -670,6 +670,7 @@ mod tests {
                         refresh: None,
                         announcement: None,
                         selection_empty: false,
+                        failed_generation: None,
                     },
                 }],
             })
@@ -772,6 +773,35 @@ mod tests {
             assert!(call(body.clone()).is_err(), "callId is single use");
             invokes.insert(op.into(), json!({"args":call_args(body),"ack":ack}));
         }
+        // A Retry of a private View with no result (#425) names no result: only a gesture,
+        // with no target generation, and no present null.
+        for invalid in [
+            json!({"type":"request_panel_refresh","callId":20,"panel":handle,
+                "targetGeneration":generation,"provenance":"automatic"}),
+            // A retry names the failed run's generation.
+            json!({"type":"request_panel_refresh","callId":21,"panel":handle,"provenance":"gesture"}),
+            json!({"type":"request_panel_refresh","callId":22,"panel":handle,
+                "resultId":null,"targetGeneration":generation,"provenance":"gesture"}),
+            // A private handle names one target for its life: its retry names no revision.
+            json!({"type":"request_panel_refresh","callId":22,"panel":handle,
+                "revision":"1","targetGeneration":generation,"provenance":"gesture"}),
+        ] {
+            assert!(call(invalid.clone()).is_err(), "{invalid}");
+        }
+        assert!(rx.try_recv().is_err(), "a refused retry never enqueues");
+        let retry = (1u64 << 63) + 3 + 6;
+        let ack = call(
+            json!({"type":"request_panel_refresh","callId":23,"panel":handle,
+            "targetGeneration":generation,"provenance":"gesture"}),
+        )
+        .unwrap();
+        assert_eq!(ack, retry.to_string());
+        let bytes = queued().encode().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes[5..]).unwrap(),
+            json!({"type":"request_panel_refresh","request":retry,"space":"/work","panel":handle,
+                "target_generation":u64::MAX-1,"provenance":"gesture"})
+        );
         let retire = json!({"type":"retire"});
         assert_eq!(call(retire.clone()).unwrap(), Value::Null);
         assert!(
@@ -827,13 +857,14 @@ mod tests {
             rx.try_recv().is_err(),
             "refused related shapes never enqueue"
         );
+        // Request 9 went to the private Retry above.
         let ack = invoke("set_selection", related).unwrap();
-        assert_eq!(ack, "9");
+        assert_eq!(ack, "10");
         let frame = queued().encode().unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&frame[5..]).unwrap(),
             json!({
-                "type":"select_detail_row","request":9,"space":"/work","source_panel":handle,
+                "type":"select_detail_row","request":10,"space":"/work","source_panel":handle,
                 "first_result_id":9_007_199_254_740_993_u64,"target_generation":u64::MAX-1,
                 "related":{"list":"record","index":31,"source_activation":2}
             })
@@ -1092,7 +1123,8 @@ mod tests {
                 request: RequestId(1),
                 space: "/work".to_owned(),
                 panel: "issues".to_owned(),
-                result_id: 9_007_199_254_740_993,
+                result_id: Some(9_007_199_254_740_993),
+                revision: None,
                 target_generation: Some(9_007_199_254_740_995),
                 provenance: PanelRefreshProvenance::Automatic,
             })
@@ -1123,6 +1155,46 @@ mod tests {
                 ..
             }))
         ));
+
+        // A Retry of a panel with no result (#425): no `resultId`, a gesture, no generation.
+        let retry = &contract["requestPanelRefreshRetryInvoke"];
+        let mut retry_args = retry["args"].clone();
+        retry_args["nativeSession"] = json!(current.generation().to_string());
+        // As for `targetGeneration`, a null `resultId` argument is an absent one; the checks
+        // still refuse an automatic Retry or one that names no failed run.
+        for (key, invalid) in [
+            ("provenance", json!("automatic")),
+            ("targetGeneration", Value::Null),
+            // Only a retry names a revision.
+            ("resultId", json!("9007199254740993")),
+            ("revision", json!("01")),
+        ] {
+            let mut bad = retry_args.clone();
+            bad[key] = invalid;
+            assert!(invoke(bad).is_err(), "retry {key}");
+            assert!(new_rx.try_recv().is_err(), "retry {key} enqueued a frame");
+        }
+        let queued = invoke(retry_args).unwrap().deserialize::<Value>().unwrap();
+        assert_eq!(queued, retry["ack"]);
+        let Outgoing::Message(message) = new_rx.try_recv().unwrap() else {
+            panic!("expected a retry frame");
+        };
+        assert_eq!(
+            message,
+            ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                request: RequestId(3),
+                space: "/work".to_owned(),
+                panel: "issues".to_owned(),
+                result_id: None,
+                revision: Some(9_007_199_254_740_997),
+                target_generation: Some(9_007_199_254_740_995),
+                provenance: PanelRefreshProvenance::Gesture,
+            })
+        );
+        assert_eq!(
+            &message.encode().unwrap()[5..],
+            br#"{"type":"request_panel_refresh","request":3,"space":"/work","panel":"issues","revision":9007199254740997,"target_generation":9007199254740995,"provenance":"gesture"}"#
+        );
         app.state::<HostsService>().stop();
     }
 

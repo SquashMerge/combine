@@ -29,3 +29,26 @@ describe('TableStatusHost', () => {
     expect(shown.childNodes).toHaveLength(0);
   });
 });
+
+describe('the toolbar note', () => {
+  it('says retrying in place of loading newer while a Retry is in flight (#425), in the same live region', () => {
+    const host = new TableStatusHost(() => undefined);
+    const slot = document.createElement('span');
+    document.body.append(slot);
+    host.attach(slot);
+    const failed: ToolbarStatus = { glyph: 'cross', word: 'Last run failed', detail: '· updated 5 min ago', pending: false, loaded: null };
+    host.show(failed);
+    const note = slot.querySelector('.data-panel-pending')!;
+    expect(note.getAttribute('role')).toBe('status');
+    expect(note.textContent).toBe('');
+    host.show({ ...failed, retrying: true });
+    expect(slot.querySelector('.data-panel-pending')).toBe(note);
+    expect(note.textContent).toBe('· retrying…');
+    host.show({ ...failed, pending: true, retrying: true });
+    expect(note.textContent).toBe('· retrying…');
+    host.show({ ...failed, pending: true });
+    expect(note.textContent).toBe('· loading newer…');
+    host.show(failed);
+    expect(note.textContent).toBe('');
+  });
+});

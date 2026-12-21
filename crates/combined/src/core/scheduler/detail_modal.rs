@@ -1313,11 +1313,15 @@ impl DetailTarget {
             .as_ref()
             .and_then(|eval| eval.fill.as_deref());
         let mut announcement = announcement_of(id, &self.panel, fill);
+        announcement.failed_generation = None;
         let target = &self.panel.clients[&self.owner];
         let mut mark = LastGoodMark::Current;
         if announcement.error.is_none() {
             match &target.last {
                 Some(last) if last.outcome == RunOutcome::Failed => {
+                    if draw.is_none() {
+                        announcement.failed_generation = Some(last.generation);
+                    }
                     announcement.state = PanelState::Failed;
                     announcement.error = Some((
                         last.code.clone().unwrap_or_else(|| "failed".to_owned()),

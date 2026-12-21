@@ -588,6 +588,15 @@ fn an_interval_reader_failing_the_same_way_again_marks_no_wire_change() {
         "the first failure is announced"
     );
 
+    let shown = |s: &SelectionRig| {
+        let announced = &s
+            .rig
+            .sched
+            .client_announcements(&space, A, Millis(s.rig.now))["detail"];
+        (announced.error.clone(), announced.failed_generation)
+    };
+    let (error, mut generation) = shown(&s);
+    assert!(generation.is_some(), "a failure names its run (#425)");
     for _ in 0..3 {
         let at = s.rig.now + 10_000;
         s.rig.tick(at);
@@ -597,10 +606,18 @@ fn an_interval_reader_failing_the_same_way_again_marks_no_wire_change() {
             "an admitted retry is not shown"
         );
         s.fail(&run, "the source is down");
-        assert!(
-            s.pushes(&space).is_empty(),
-            "the same failure again is not a change"
+        // The same failure on a later run is announced once more: only its run's generation
+        // changes, and a Retry binds to the failed run shown (#425). The admitted retry
+        // above is still not a change (#332).
+        assert_eq!(
+            s.pushes(&space),
+            std::slice::from_ref(&space),
+            "the same failure on a later run re-announces its generation"
         );
+        let (again, later) = shown(&s);
+        assert_eq!(again, error, "the failure shown is unchanged");
+        assert!(later > generation, "the later failed run is named");
+        generation = later;
     }
 
     let at = s.rig.now + 10_000;
