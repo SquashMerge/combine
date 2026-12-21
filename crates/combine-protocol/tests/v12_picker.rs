@@ -147,7 +147,10 @@ fn the_client_has_three_new_requests() {
     let decoded: Vec<&str> = client_goldens()
         .iter()
         .map(|(_, message, _)| message.type_name())
-        .filter(|name| !v11_requests.contains(name) && !["input", "automatic_reply"].contains(name))
+        .filter(|name| {
+            !v11_requests.contains(name)
+                && !["input", "automatic_reply", "space_management"].contains(name)
+        })
         .collect();
     assert_eq!(
         decoded,

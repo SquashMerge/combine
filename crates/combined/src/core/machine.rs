@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use combine_protocol::{
     Attach, AttachRequestOptions, Attached, AttachmentId, AutomaticReply, BackendGeneration,
     ClientMessage, CloseReason, Cursor, DaemonMessage, Display, Epoch, ErrorCode, ErrorMessage,
-    Gap, Ownership, OwnershipGeneration, RequestId, Resumed, TermId,
+    Gap, Ownership, OwnershipGeneration, RequestId, Resumed, SpaceManagementOutcome,
+    SpaceManagementRefusalCode, SpaceManagementResult, TermId,
 };
 
 use super::config::{validate, ConfigError, CoreConfig};
@@ -497,6 +498,16 @@ impl Core {
                 UNEXPECTED_SPAWN,
                 Some(spawn.request),
                 None,
+            ),
+            ClientMessage::SpaceManagement(manage) => self.push_control(
+                connection,
+                DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+                    request: manage.request,
+                    result: SpaceManagementOutcome::Refused {
+                        code: SpaceManagementRefusalCode::Unavailable,
+                        message: "space management is handled by the server, not by core".into(),
+                    },
+                }),
             ),
             ClientMessage::GetPanel(get) => self.send_error(
                 connection,

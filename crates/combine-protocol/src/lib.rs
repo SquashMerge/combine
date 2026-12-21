@@ -30,6 +30,7 @@ mod mcp;
 mod panels;
 mod plugins;
 mod results;
+mod space_management;
 mod spawn;
 mod stream;
 mod terminals;
@@ -89,6 +90,11 @@ pub use plugins::{
 pub use results::{
     ColumnKind, ManifestParam, ParamSource, RecordsJson, ResultAnnouncement, ResultColumn,
     ResultDescriptor, ResultJson, ResultMark, XAxis, LATER_PAGES_MAX,
+};
+pub use space_management::{
+    ClosePreviewTerminal, CloseRemainingTerminal, CloseTerminalOutcome, ManagedSpace, ShellOutcome,
+    SpaceDirectoryEntry, SpaceManagement, SpaceManagementOp, SpaceManagementOutcome,
+    SpaceManagementRefusalCode, SpaceManagementResult, TerminalAttention,
 };
 pub use spawn::{SkippedPanel, SpawnSource, TemplateInfo};
 pub use stream::{read_message, write_message};

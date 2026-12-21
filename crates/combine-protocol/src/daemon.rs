@@ -19,6 +19,7 @@ use crate::mcp::Mcp;
 use crate::panels::{ClosedPanel, PanelError, PanelState, PanelSummary, Renderer};
 use crate::plugins::SpacePlugins;
 use crate::results::{ManifestParam, RecordsJson, ResultDescriptor, ResultJson};
+use crate::space_management::SpaceManagementResult;
 use crate::spawn::{SkippedPanel, TemplateInfo};
 use crate::terminals::{BackendInfo, SpaceInfo, TerminalInfo};
 
@@ -1121,6 +1122,7 @@ pub enum DaemonMessage {
     Layout(Layout),
     Templates(Templates),
     Spawned(Spawned),
+    SpaceManagementResult(SpaceManagementResult),
     Panels(Panels),
     Panel(Panel),
     PanelResult(PanelResult),
@@ -1173,6 +1175,7 @@ impl DaemonMessage {
             Self::Layout(_) => "layout",
             Self::Templates(_) => "templates",
             Self::Spawned(_) => "spawned",
+            Self::SpaceManagementResult(_) => "space_management_result",
             Self::Panels(_) => "panels",
             Self::Panel(_) => "panel",
             Self::PanelResult(_) => "panel_result",
@@ -1236,7 +1239,7 @@ impl DaemonMessage {
     /// The stream is an attachment's seven events, in cursor order, plus the
     /// in-order `gap { request: None }` after the last of them. Control
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
-    /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
+    /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`, `space_management_result`,
     /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
     /// `panel_created`, `setting_saved`, `selection_set`, `selection_cleared`, `event_emitted`, `space_plugins`,
     /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,

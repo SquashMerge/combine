@@ -182,6 +182,7 @@ fn one_line(message: &str) -> Cow<'_, str> {
     }
 }
 
+// Only MCP payloads cross stdio, not control receipts such as space_management_result.
 fn mcp_line(message: &DaemonMessage) -> Option<Cow<'_, str>> {
     match message {
         DaemonMessage::Mcp(Mcp { message }) => Some(one_line(message.as_str())),
@@ -457,7 +458,9 @@ fn relay_daemon(reader: &mut BufReader<UnixStream>) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use combine_protocol::{EventCursor, EventEmitted, JsonRpcMessage};
+    use combine_protocol::{
+        EventCursor, EventEmitted, JsonRpcMessage, SpaceManagementOutcome, SpaceManagementResult,
+    };
 
     use super::*;
 
@@ -472,6 +475,14 @@ mod tests {
         let (message, _) = DaemonMessage::decode(&frame).unwrap();
         assert!(mcp_line(&message).is_none());
 
+        let receipt = DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+            request: RequestId(4),
+            result: SpaceManagementOutcome::Inventory { spaces: vec![] },
+        });
+        let frame = receipt.encode().unwrap();
+        let (message, _) = DaemonMessage::decode(&frame).unwrap();
+        assert!(mcp_line(&message).is_none());
+
         let json_rpc = DaemonMessage::Mcp(Mcp {
             message: JsonRpcMessage::new("{\r\n\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}".into())
                 .unwrap(),
@@ -481,15 +492,19 @@ mod tests {
             Some(r#"{  "jsonrpc":"2.0","id":4,"result":{}}"#)
         );
 
-        let text = br#"{"type":"emit_event","request":4,"space":"/work","panel":"issues","result_id":1,"topic":"plugin/issues/chosen","payload":{}}"#;
-        let Line::Frame(frame) = classify_line(text) else {
-            panic!("expected an opaque MCP frame");
-        };
-        let (ClientMessage::Mcp(Mcp { message }), _) = ClientMessage::decode(&frame).unwrap()
-        else {
-            panic!("stdio must not create an emit_event control frame");
-        };
-        assert_eq!(message.as_str().as_bytes(), text);
+        for text in [
+            br#"{"type":"emit_event","request":4,"space":"/work","panel":"issues","result_id":1,"topic":"plugin/issues/chosen","payload":{}}"#.as_slice(),
+            br#"{"type":"space_management","request":4,"host_id":"h","instance":"i","op":{"type":"inventory"}}"#,
+        ] {
+            let Line::Frame(frame) = classify_line(text) else {
+                panic!("expected an opaque MCP frame");
+            };
+            let (ClientMessage::Mcp(Mcp { message }), _) = ClientMessage::decode(&frame).unwrap()
+            else {
+                panic!("stdio must not create a desktop control frame");
+            };
+            assert_eq!(message.as_str().as_bytes(), text);
+        }
     }
 
     fn reply(line: Line) -> String {
