@@ -751,7 +751,6 @@ fn close_preserves_same_folder_neighbors() {
         ("peer", Some("b")),
         ("unmanaged", None),
         ("unmanaged-template", Some("")),
-        ("elsewhere/inactive", Some("a")),
         ("child", None),
     ]
     .into_iter()
@@ -790,13 +789,7 @@ fn close_preserves_same_folder_neighbors() {
                 .filter(|term| term["state"] == "live")
                 .map(|term| term["address"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            [
-                "peer",
-                "unmanaged",
-                "unmanaged-template",
-                "elsewhere/inactive",
-                "child"
-            ]
+            ["peer", "unmanaged", "unmanaged-template", "child"]
         );
     });
 }
@@ -1518,6 +1511,28 @@ fn close_refuses_unreadable_parent_links_without_effects() {
     );
     refused(
         call(&mut client, 3, preview("a")),
+        Code::UnverifiedDependencies,
+    );
+    assert!(rig.effect_methods().is_empty());
+}
+
+#[test]
+fn close_refuses_when_a_linked_core_may_hide_dependents() {
+    let rig = Rig::new();
+    rig.layout(
+        vec![space("a", rig.folder(), vec![])],
+        vec![record("t1", Some("a"), 1, rig.folder())],
+    );
+    let mut client = rig.client();
+    let (offer, _) = close_offer(&mut client, 1, "a");
+    rig.next("terminal.list", |core, _| {
+        FrameReply::from(json!({
+            "terminals": core.terminals,
+            "machines": [{"machine": {"id": "elsewhere"}, "state": "unreachable"}],
+        }))
+    });
+    refused(
+        call(&mut client, 2, close("a", offer)),
         Code::UnverifiedDependencies,
     );
     assert!(rig.effect_methods().is_empty());
