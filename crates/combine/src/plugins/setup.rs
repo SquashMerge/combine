@@ -21,7 +21,7 @@ use crate::approvals::{display_entry, quote_word, settings_lock_path, Confirm, C
 use crate::host_files::parent_dir;
 use crate::host_files::setup::{self as files, Config, Identity, Lock, Snapshot, Stage};
 use crate::plugin_manifest::{valid_plugin_segment, Release};
-use crate::plugin_store;
+use crate::plugin_store::{self, StoreRefusal};
 use crate::settings::{self, EntryState, McpLaunch, SETTINGS_MAX_BYTES};
 use crate::strict_json::parse_strict;
 use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
@@ -30,6 +30,7 @@ const INVENTORY: &str = include_str!("starter_resources.json");
 const RESOURCE_DIR: &str = "combine-starters";
 const SETTINGS_FILE: &str = "settings.json";
 const REVIEW_MAX: usize = 1024 * 1024;
+const SAME_CONFIG: &str = "If you passed --config to setup, reuse the same --config argument (from the same directory if relative).";
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Starter {
@@ -124,11 +125,11 @@ fn resource_problem(starter: Starter, detail: impl std::fmt::Display) -> Stop {
 }
 
 fn flat_tree(root: &Path, expected: &[String]) -> Step<Tree> {
-    let dir_problem = |e| path_problem("read directory", root, e);
+    let dir_problem = |e| tree_problem("read directory", root, e);
     let id = files::directory(root)
         .map_err(dir_problem)?
         .ok_or_else(|| {
-            Stop::Failed(format!(
+            Stop::Refused(format!(
                 "{} is missing",
                 quote_word(&root.to_string_lossy())
             ))
@@ -144,7 +145,7 @@ fn flat_tree(root: &Path, expected: &[String]) -> Step<Tree> {
         let entry = entry.map_err(dir_problem)?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
-            return failed("a starter entry is not UTF-8");
+            return refused("a starter entry is not UTF-8");
         };
         let path = entry.path();
         if expected
@@ -152,24 +153,26 @@ fn flat_tree(root: &Path, expected: &[String]) -> Step<Tree> {
             .is_err()
             || !reads.insert(name.to_owned())
         {
-            return failed(format!("unexpected starter entry {}", quote_word(name)));
+            return refused(format!("unexpected starter entry {}", quote_word(name)));
         }
-        let seen = fs::symlink_metadata(&path).map_err(|e| path_problem("read", &path, e))?;
+        let read_problem = |e| tree_problem("read", &path, e);
+        let seen = fs::symlink_metadata(&path).map_err(read_problem)?;
         if !seen.is_file() {
-            return failed(format!(
+            return refused(format!(
                 "starter entry {} isn't a regular file",
                 quote_word(name)
             ));
         }
-        walker.read_file(&path, name, &seen)?;
-        if files::regular(&path).map_err(|e| path_problem("recheck", &path, e))?
+        phase(Phase::ReadTreeFile).map_err(read_problem)?;
+        walker.read_file_with(&path, name, &seen, read_problem)?;
+        if files::regular(&path).map_err(|e| tree_problem("recheck", &path, e))?
             != Some(Identity::of(&seen))
         {
             return refused("a starter file changed while reading it");
         }
     }
     if reads.len() != expected.len() {
-        return failed("the starter is missing files");
+        return refused("the starter is missing files");
     }
     if files::directory(root).map_err(dir_problem)? != Some(id) {
         return refused("the starter directory changed while reading it");
@@ -329,6 +332,26 @@ fn path_problem(action: &str, path: &Path, error: io::Error) -> Stop {
         Stop::Refused(format!("{message}; run setup again"))
     } else {
         Stop::Failed(message)
+    }
+}
+
+fn tree_problem(action: &str, path: &Path, error: io::Error) -> Stop {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::IsADirectory
+            | io::ErrorKind::NotFound
+            | io::ErrorKind::AlreadyExists
+            | io::ErrorKind::DirectoryNotEmpty
+    ) || error.raw_os_error() == Some(libc::ELOOP)
+    {
+        Stop::Refused(format!(
+            "cannot {action} {}: {error}",
+            quote_word(&path.to_string_lossy())
+        ))
+    } else {
+        path_problem(action, path, error)
     }
 }
 
@@ -538,6 +561,9 @@ impl SourcePlan {
         } else {
             None
         };
+        if !manual.is_empty() {
+            writeln!(manual, "{SAME_CONFIG}").unwrap();
+        }
         Ok(Self {
             replacement,
             review,
@@ -604,19 +630,39 @@ impl Host {
 }
 
 fn store_repair(detail: impl std::fmt::Display) -> Stop {
-    Stop::Refused(format!("unusable plugin store: {detail}; repair with combine plugin install using the matching plugin files"))
+    Stop::Refused(format!("unusable plugin store: {detail}; repair with combine plugin install using the matching plugin files. {SAME_CONFIG}"))
+}
+
+fn with_store_repair(stop: Stop) -> Stop {
+    match stop {
+        Stop::Refused(reason) => store_repair(reason),
+        Stop::Failed(_) => stop,
+    }
+}
+
+fn store_directory(path: &Path) -> Step<Option<Identity>> {
+    files::directory(path)
+        .map_err(|e| with_store_repair(tree_problem("check store directory", path, e)))
 }
 
 fn verify_existing(dir: &Path, install: &PluginInstall) -> Step<plugin_store::Stored> {
     let store = dir.join(PLUGINS_DIR);
     let target = store.join(&install.hash);
-    let root_id = files::directory(&store).map_err(store_repair)?;
-    let target_id = files::directory(&target).map_err(store_repair)?;
-    let stored = plugin_store::load(dir, install).map_err(|e| store_repair(e.reason(install)))?;
+    let root_id = store_directory(&store)?;
+    let target_id = store_directory(&target)?;
+    let stored = phase(Phase::ReadExistingStore)
+        .map_err(|e| StoreRefusal::Io(e.kind()))
+        .and_then(|()| plugin_store::load(dir, install))
+        .map_err(|e| match e {
+            StoreRefusal::Io(kind) => {
+                with_store_repair(tree_problem("read installed plugin", &target, kind.into()))
+            }
+            _ => store_repair(e.reason(install)),
+        })?;
     if root_id.is_none()
         || target_id.is_none()
-        || files::directory(&store).map_err(store_repair)? != root_id
-        || files::directory(&target).map_err(store_repair)? != target_id
+        || store_directory(&store)? != root_id
+        || store_directory(&target)? != target_id
     {
         return refused("the installed plugin store changed; run setup again");
     }
@@ -625,9 +671,9 @@ fn verify_existing(dir: &Path, install: &PluginInstall) -> Step<plugin_store::St
 
 fn verify_target(dir: &Path, record: &PluginInstall, tree: &Tree) -> Step<bool> {
     let store = dir.join(PLUGINS_DIR);
-    let root_id = files::directory(&store).map_err(store_repair)?;
+    let root_id = store_directory(&store)?;
     let target = store.join(&record.hash);
-    if files::directory(&target).map_err(store_repair)?.is_none() {
+    if store_directory(&target)?.is_none() {
         return Ok(false);
     }
     let expected = tree
@@ -635,15 +681,13 @@ fn verify_target(dir: &Path, record: &PluginInstall, tree: &Tree) -> Step<bool> 
         .iter()
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
-    let actual = flat_tree(&target, &expected).map_err(|stop| match stop {
-        Stop::Refused(reason) | Stop::Failed(reason) => store_repair(reason),
-    })?;
+    let actual = flat_tree(&target, &expected).map_err(with_store_repair)?;
     if actual.files != tree.files {
         return Err(store_repair(
             "target files don't match the admitted starter",
         ));
     }
-    if files::directory(&store).map_err(store_repair)? != root_id || root_id.is_none() {
+    if store_directory(&store)? != root_id || root_id.is_none() {
         return refused("the plugin store changed; run setup again");
     }
     Ok(true)
@@ -697,7 +741,7 @@ impl Proposal {
                 ));
             }
             if previous.release == record.release && previous.hash != record.hash {
-                return refused(format!("installed {} {} has a different hash; review the intended files with combine plugin install", record.name, record.release));
+                return refused(format!("installed {} {} has a different hash; review the intended files with combine plugin install. {SAME_CONFIG}", record.name, record.release));
             }
             let stored = verify_existing(dir, previous)?;
             show_files.then_some(stored.files)
@@ -924,18 +968,18 @@ impl Proposal {
 
     fn publish_store(&self, dir: &Path, parent: &File, progress: &mut Progress) -> Step<()> {
         let store = dir.join(PLUGINS_DIR);
-        let problem = |e| path_problem("prepare plugin store", &store, e);
-        if files::directory(&store).map_err(store_repair)?.is_none() {
+        let problem = |e| tree_problem("prepare plugin store", &store, e);
+        if store_directory(&store)?.is_none() {
             fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&store)
                 .map_err(problem)?;
         }
-        let id = files::directory(&store)
-            .map_err(store_repair)?
+        let id = store_directory(&store)?
             .ok_or_else(files::changed)
             .map_err(problem)?;
-        let store_dir = files::open_directory(&store, id).map_err(problem)?;
+        let store_dir =
+            files::open_directory(&store, id).map_err(|e| with_store_repair(problem(e)))?;
         if !verify_target(dir, &self.record, &self.tree)? {
             let target = store.join(&self.record.hash);
             let stage = StoreStage::write(
@@ -944,7 +988,7 @@ impl Proposal {
             )
             .map_err(problem)?;
             phase(Phase::StorePublish).map_err(problem)?;
-            if files::directory(&store).map_err(store_repair)? != Some(id) {
+            if store_directory(&store)? != Some(id) {
                 return refused("the plugin store changed; run setup again");
             }
             if !verify_target(dir, &self.record, &self.tree)? {
@@ -959,7 +1003,7 @@ impl Proposal {
     }
 }
 
-fn stage(path: &Path, bytes: Option<&[u8]>, at: Phase) -> Step<Option<Stage>> {
+fn stage<'a>(path: &Path, bytes: Option<&'a [u8]>, at: Phase) -> Step<Option<Stage<'a>>> {
     bytes
         .map(|bytes| {
             phase(at)
@@ -1003,7 +1047,7 @@ impl StoreStage {
     }
 
     fn publish(mut self, target: &Path, tree: &Tree) -> Step<()> {
-        let problem = |e| path_problem("publish store", target, e);
+        let problem = |e| tree_problem("publish store", target, e);
         let expected = tree
             .files
             .iter()
@@ -1079,6 +1123,8 @@ impl Progress {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
+    ReadExistingStore,
+    ReadTreeFile,
     TrustStage,
     SettingsStage,
     StorePublish,
@@ -1129,6 +1175,10 @@ pub fn run(
         let resource = Resource::read(starter, &executable)?;
         prepare(starter, config, resource, show_files, host_dirs)?.run(confirm, out)
     })();
+    report_result(result, err)
+}
+
+fn report_result(result: Step<()>, err: &mut dyn Write) -> u8 {
     match result {
         Ok(()) => 0,
         Err(stop) => {
@@ -2150,6 +2200,247 @@ mod tests {
             trust
         );
         assert!(scene.no_terminal().starts_with("Up to date"));
+    }
+
+    #[test]
+    fn edited_document_stages_do_not_publish() {
+        for (phase, name, installed) in [
+            (Phase::TrustRename, TRUST_FILE, false),
+            (Phase::SettingsRename, SETTINGS_FILE, true),
+        ] {
+            let scene = Scene::new(Starter::Linear);
+            let legacy = scene.legacy("1.0.0");
+            scene.write_settings(&json!({"version": 1}));
+            let settings = read_doc(&scene.config, SETTINGS_FILE, SETTINGS_MAX_BYTES).unwrap();
+            let stage = scene
+                .config
+                .join(format!(".{name}.{}.tmp", std::process::id()));
+            let edit = stage.clone();
+            let _hook = inject(move |at| {
+                if at == phase {
+                    let before = files::regular(&edit)?;
+                    let mut bytes = fs::read(&edit)?;
+                    let byte = bytes.iter_mut().find(|byte| **byte == b'1').unwrap();
+                    *byte = b'2';
+                    fs::write(&edit, bytes)?;
+                    assert!(before.is_some() && files::regular(&edit)? == before);
+                }
+                Ok(())
+            });
+            let mut prompt = Prompt {
+                calls: Vec::new(),
+                answer: Ok(true),
+            };
+            let result = scene
+                .propose(false)
+                .unwrap()
+                .run(&mut prompt, &mut Vec::new());
+            let expected = if installed {
+                "Plugin installed/updated; source settings were not changed"
+            } else {
+                "Plugin install was not committed"
+            };
+            assert!(
+                matches!(&result, Err(Stop::Refused(message)) if message.starts_with(expected)
+                    && message.contains(name) && message.contains("path or contents changed")),
+                "expected refusal for edited {name} stage, got {result:?}",
+            );
+            assert_eq!(prompt.calls.len(), 1);
+            assert_eq!(
+                read_doc(&scene.config, SETTINGS_FILE, SETTINGS_MAX_BYTES).unwrap(),
+                settings
+            );
+            assert!(!stage.exists(), "the edited stage still belongs to setup");
+            assert!(scene.settings().mcp().approvals().is_empty());
+            let trust = scene.trust();
+            if installed {
+                assert_eq!(trust.plugins()[0].release, Release::parse("1.0.1").unwrap());
+            } else {
+                assert_eq!(trust.plugins(), &[legacy]);
+            }
+        }
+    }
+
+    #[test]
+    fn replaced_document_stage_is_not_unlinked() {
+        let scene = Scene::new(Starter::Linear);
+        let legacy = scene.legacy("1.0.0");
+        let stage = scene
+            .config
+            .join(format!(".{TRUST_FILE}.{}.tmp", std::process::id()));
+        let moved = scene.config.join("moved-stage");
+        let replacement = stage.clone();
+        let saved = moved.clone();
+        let _hook = inject(move |at| {
+            if at == Phase::TrustRename {
+                fs::rename(&replacement, &saved)?;
+                fs::copy(&saved, &replacement)?;
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            scene.failing_apply(),
+            Stop::Refused(message) if message.contains("Plugin install was not committed")
+                && message.contains("path or contents changed")
+        ));
+        assert_eq!(fs::read(stage).unwrap(), fs::read(moved).unwrap());
+        assert_eq!(scene.trust().plugins(), &[legacy]);
+        assert!(!scene.config.join(SETTINGS_FILE).exists());
+    }
+
+    #[test]
+    fn follow_up_commands_keep_the_selected_config() {
+        let guidance = "reuse the same --config argument";
+        for starter in [Starter::Github, Starter::Linear] {
+            let mut scene = Scene::new(starter);
+            let home = scene._scratch.path().join("home");
+            fs::create_dir(&home).unwrap();
+            let custom = scene.config.join("other host/daemon override.json");
+            scene.config = super::super::trust_dir_path(Some(custom), Some(&home)).unwrap();
+            scene.apply();
+            scene.update_settings(|settings| match starter {
+                Starter::Github => {
+                    settings["approvals"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("github-issues");
+                }
+                Starter::Linear => {
+                    settings["mcp"]["approvals"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("linear");
+                }
+                _ => unreachable!(),
+            });
+            let out = scene.no_terminal();
+            match starter {
+                Starter::Github => assert!(out.contains("combine approvals approve github-issues")),
+                Starter::Linear => {
+                    assert!(out.contains("combine approvals mcp approve linear"));
+                    assert!(out.contains("combine approvals mcp approve-tool linear list_issues"));
+                }
+                _ => unreachable!(),
+            }
+            assert!(out.contains(guidance), "{out}");
+
+            let hash = scene.trust().plugins()[0].hash.clone();
+            fs::remove_file(
+                scene
+                    .config
+                    .join(PLUGINS_DIR)
+                    .join(hash)
+                    .join("sources.json"),
+            )
+            .unwrap();
+            let mut err = Vec::new();
+            assert_eq!(report_result(scene.propose(false).map(drop), &mut err), 1);
+            let err = String::from_utf8(err).unwrap();
+            assert!(
+                err.contains("repair with combine plugin install") && err.contains(guidance),
+                "{err}"
+            );
+            assert_eq!(fs::read_dir(home).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn store_preflight_distinguishes_io_from_damage() {
+        for read in [Phase::ReadExistingStore, Phase::ReadTreeFile] {
+            let scene = Scene::new(Starter::Linear);
+            let hash = if read == Phase::ReadExistingStore {
+                scene.legacy("1.0.0").hash
+            } else {
+                // A good but unreferenced target reaches the candidate check independently
+                // of the existing-install loader.
+                let hash = scene.propose(false).unwrap().record.hash;
+                let _hook = fault(Phase::TrustRename);
+                assert!(
+                    matches!(scene.failing_apply(), Stop::Failed(message) if message.contains("complete unreferenced store"))
+                );
+                hash
+            };
+            let resource = Resource::read_at(scene.starter, &shipped()).unwrap();
+            let hook = inject(move |phase| {
+                if phase == read {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            });
+            let outcome = Proposal::build(
+                scene.starter,
+                &scene.config,
+                resource,
+                BTreeMap::new(),
+                false,
+            );
+            let mut err = Vec::new();
+            assert_eq!(report_result(outcome.map(drop), &mut err), 2);
+            let err = String::from_utf8(err).unwrap();
+            assert!(
+                err.contains("permission denied") && !err.contains("repair with"),
+                "{err}"
+            );
+            drop(hook);
+
+            let missing = scene.config.join(PLUGINS_DIR).join(hash).join("README.md");
+            fs::remove_file(missing).unwrap();
+            let mut err = Vec::new();
+            assert_eq!(report_result(scene.propose(false).map(drop), &mut err), 1);
+            assert!(String::from_utf8(err)
+                .unwrap()
+                .contains("repair with combine plugin install"));
+            assert!(!scene.config.join(SETTINGS_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn store_io_during_commit_preserves_partial_result() {
+        for (arm, read, installed) in [
+            (Phase::SettingsStage, Phase::ReadExistingStore, false),
+            (Phase::SettingsRename, Phase::ReadTreeFile, true),
+        ] {
+            let scene = Scene::new(Starter::Linear);
+            let legacy = scene.legacy("1.0.0");
+            let proposal = scene.propose(false).unwrap();
+            let mut armed = false;
+            let _hook = inject(move |at| {
+                armed |= at == arm;
+                if armed && at == read {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            });
+            let mut prompt = Prompt {
+                calls: Vec::new(),
+                answer: Ok(true),
+            };
+            let result = proposal.run(&mut prompt, &mut Vec::new());
+            let mut err = Vec::new();
+            assert_eq!(report_result(result, &mut err), 2);
+            let err = String::from_utf8(err).unwrap();
+            let expected = if installed {
+                "Plugin installed/updated; source settings were not changed"
+            } else {
+                "Plugin install was not committed"
+            };
+            assert!(
+                err.contains(expected) && err.contains("permission denied"),
+                "{err}"
+            );
+            assert_eq!(prompt.calls.len(), 1);
+            assert!(!scene.config.join(SETTINGS_FILE).exists());
+            if installed {
+                assert_eq!(
+                    scene.trust().plugins()[0].release,
+                    Release::parse("1.0.1").unwrap()
+                );
+            } else {
+                assert_eq!(scene.trust().plugins(), &[legacy]);
+            }
+        }
     }
 
     #[test]

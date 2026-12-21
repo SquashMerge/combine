@@ -25,7 +25,7 @@ The Issue detail panel fills the shared issue-detail kind (`combine@1/issue-deta
 - **A selected issue** of the panel's `site`, of any project, shows. An issue of another site, or a GitHub, Linear or other backend's issue, shows empty, and nothing runs.
 - **A selected pull request** shows the Jira issue its text names. Only github.com pull requests count: the loader reads the pull request with `gh pr view` (title, branch name and body), and one on another host shows empty with no call. Keys follow the pattern `[A-Z][A-Z0-9_]+-[0-9]+`, upper case only, and are searched in the title, then the branch, then the body, left to right. The first key found shows. With the `project` parameter set, only keys of that project count, and a pull request with none shows empty. A key that isn't a Jira key of the shape Jira allows (a project key of 2 to 10 characters, an item number from 1 without leading zeros) shows empty with no call.
 - **`project`** is optional, and used only for pull requests. Setting it skips lookups of tokens such as `UTF-8`, `SHA-256` or `CVE-2024-1234`. Without it, those are looked up and show empty. When the space sets `jira.project`, the filter always applies to this panel; there is no per-panel way to switch it off.
-- **A key the site doesn't hold** shows empty and isn't an error. acli exits with status 1 for such a key and for every real failure, and the daemon never reads its error text, so the loader runs the sign-in check (`acli jira auth status`) before each lookup, and reads an exit 1 right after a successful check as "the site doesn't hold the key". A key you aren't allowed to see counts the same way. The lookup's entry declares that exit as a not-found exit (`not_found`, see "Install"), so it doesn't back off: the panel stays empty on every refresh and every quick re-selection. A failed sign-in check is an error and the lookup doesn't run; a failed lookup of another kind (a timeout, an exit other than 1, unusable output) is an error too.
+- **A key the site doesn't hold** shows empty and isn't an error. acli exits with status 1 for such a key and for every real failure, and the daemon never reads its error text, so the loader runs the sign-in check (`acli jira auth status`) before each lookup, and reads an exit 1 right after a successful check as "the site doesn't hold the key". A key you aren't allowed to see counts the same way. The lookup's entry declares that exit as a not-found exit (`not_found`, see [the source reference](#1-add-the-allowlist-entries)), so it doesn't back off: the panel stays empty on every refresh and every quick re-selection. A failed sign-in check is an error and the lookup doesn't run; a failed lookup of another kind (a timeout, an exit other than 1, unusable output) is an error too.
 - **Limits of that reading.** Any exit 1 of the lookup after a successful check reads as "not held", so these also show empty, with no error: acli refusing a field or flag of the lookup after an upgrade (see "Check the commands by hand"), a Jira-side error that fails one lookup, acli signed in to another Jira site than `site` (compare `acli jira auth status` with `jira.site`), and a network drop or lost sign-in between the check and the lookup. The next refresh or selection tries again. If another panel of the space makes the check fail between this panel's check and its lookup, the lookup's failure is counted and a re-selection within its backoff shows `rate_limited`.
 - **Calls.** One run makes at most three calls in turn, within the run's 10 s: the pull request read, the sign-in check and the lookup. A call the run's budget cuts short is a `source_timeout` error, never empty.
 - **Record.** The issue (title, state from the status category as in the list, status name, URL, assignees, labels, priority), the description as Markdown, and the comments with their authors and times. The record has no `ext`. The Updated time is `fields.updated`, with a colon put in an offset such as `+0530`.
@@ -187,7 +187,7 @@ Placing a panel from the picker approves it when every space setting value it re
 
 ## Check the commands by hand
 
-Before you install 2.1.0 on a host, and again after any `acli` or `gh` upgrade, run these four read-only commands once yourself, in your own terminal. They are not run by tests or agents. Each runs the program as the daemon does, with a minimal environment. Use the program paths of your entries, and a real key for `PROJ-123`, a key the site doesn't hold for `PROJ-999999` and a pull request you can see for `OWNER/NAME`:
+Before setting up Jira on a host, and again after any `acli` or `gh` upgrade, run these four read-only commands once yourself, in your own terminal. They are not run by tests or agents. Each runs the program as the daemon does, with a minimal environment. Use the program paths of your entries, and a real key for `PROJ-123`, a key the site doesn't hold for `PROJ-999999` and a pull request you can see for `OWNER/NAME`:
 
 ```sh
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 HOME="$HOME" /opt/homebrew/bin/acli jira auth status; echo "exit $?"
@@ -203,7 +203,7 @@ Expected results, in order:
 3. `exit 1`.
 4. `exit 0` with the four pull request fields.
 
-Any other result means the entries don't fit this host's `acli` or `gh`: don't install 2.1.0. Also check that `acli jira auth status` names the panel's `site`.
+Any other result means the entries don't fit this host's `acli` or `gh`. Resolve the mismatch before setting up Jira, and check that `acli jira auth status` names the panel's `site`.
 
 ## Upgrading the starter
 
@@ -211,7 +211,7 @@ After upgrading Combine, rerun `combine plugin setup jira`. With Jira 2.1.1, upd
 
 ## Upgrading from 2.0.0 to 2.1.0
 
-2.1.0 adds the Issue detail panel and three allowlist entries. Update each host in this order.
+The 2.1.0 release added the Issue detail panel and three allowlist entries. These were the manual upgrade steps for that release.
 
 | Labels | From 2.0.0 |
 | --- | --- |
@@ -219,7 +219,7 @@ After upgrading Combine, rerun `combine plugin setup jira`. With Jira 2.1.1, upd
 | `jira-issue-detail`, `jira-auth-status`, `jira-pr-view` | Add |
 
 1. Update Combine, both `combined` and `combine`, to a release with not-found exits. An older daemon refuses a `settings.json` that holds `not_found` and keeps its last good allowlist; an older `combine approvals` refuses the file.
-2. Merge `jira-issue-detail`, `jira-auth-status` and `jira-pr-view` by label from "Install" above into the host's `settings.json`, with this host's `acli` and `gh` paths. Keep `jira-issues` and its approval.
+2. Merge `jira-issue-detail`, `jira-auth-status` and `jira-pr-view` by label from [the source reference](#1-add-the-allowlist-entries) into the host's `settings.json`, with this host's `acli` and `gh` paths. Keep `jira-issues` and its approval.
 3. Approve the three new entries: `combine approvals approve jira-issue-detail`, `combine approvals approve jira-auth-status` and `combine approvals approve jira-pr-view`.
 4. Check the commands by hand (see "Check the commands by hand").
 5. Reinstall the plugin with `combine plugin install plugins/jira`, in the same scope as before. If a space pins the plugin in `.workspace/plugins.lock.json`, change the pin to `2.1.0` and the new hash, or the panel fails with `lockfile_mismatch`.
@@ -236,7 +236,7 @@ From 1.x, do "Upgrading to 2.0.0" first.
 | --- | --- |
 | `jira-issues` | Replace |
 
-1. Replace the `jira-issues` entry in the host's `settings.json` with the one in "Install" above. Replace it by label, never append a second one: a repeated label makes the file invalid and the daemon keeps its last good allowlist.
+1. Replace the `jira-issues` entry in the host's `settings.json` with the one in [the source reference](#1-add-the-allowlist-entries). Replace it by label, never append a second one: a repeated label makes the file invalid and the daemon keeps its last good allowlist.
 2. The old approval now reads `changed`, because the entry's words and slots differ. Run `combine approvals approve jira-issues` in your terminal.
 3. Reinstall the plugin with `combine plugin install plugins/jira`, in the same scope as before.
 4. Panels placed as `jira@1/open-issues` show `plugin_wrong_major` once no major-1 install remains. Don't edit panel files: place the panel again from the picker as `jira@2/issue-list` and approve its new execution manifest.

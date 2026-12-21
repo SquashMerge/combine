@@ -171,7 +171,7 @@ fn write_temp(temp: &Path, bytes: &[u8]) -> io::Result<()> {
 pub(crate) mod setup {
     use super::{open_for_read, parent_dir};
     use std::fs::{self, File, Metadata, OpenOptions};
-    use std::io::{self, Read, Write};
+    use std::io::{self, Read, Seek, Write};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
 
@@ -396,19 +396,21 @@ pub(crate) mod setup {
         }
     }
 
-    pub(crate) struct Stage {
+    pub(crate) struct Stage<'a> {
         temp: PathBuf,
         target: PathBuf,
         id: Identity,
         file: File,
+        expected: &'a [u8],
         published: bool,
     }
 
-    impl Stage {
-        pub(crate) fn write(target: &Path, bytes: &[u8]) -> io::Result<Self> {
+    impl<'a> Stage<'a> {
+        pub(crate) fn write(target: &Path, bytes: &'a [u8]) -> io::Result<Self> {
             let name = target.file_name().unwrap().to_string_lossy();
             let temp = parent_dir(target).join(format!(".{name}.{}.tmp", std::process::id()));
             let file = OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
@@ -418,6 +420,7 @@ pub(crate) mod setup {
                 target: target.to_owned(),
                 id: Identity::of(&file.metadata()?),
                 file,
+                expected: bytes,
                 published: false,
             };
             stage.file.write_all(bytes)?;
@@ -425,10 +428,21 @@ pub(crate) mod setup {
             Ok(stage)
         }
 
-        /// Rename is the visibility point. The caller must separately sync the parent and
-        /// distinguish a failed sync from a failed rename.
+        fn owns_path(&self) -> io::Result<bool> {
+            Ok(stat(&self.temp)?
+                .is_some_and(|meta| meta.is_file() && Identity::of(&meta) == self.id))
+        }
+
+        /// Check the bytes through the original, exclusively created file descriptor. The
+        /// target and stage checks don't exclude edits in the final comparison/rename window.
+        /// The caller must separately sync the parent after a successful rename.
         pub(crate) fn publish(mut self) -> io::Result<Identity> {
-            if regular(&self.temp)? != Some(self.id) {
+            self.file.rewind()?;
+            let mut actual = Vec::with_capacity(self.expected.len());
+            (&self.file)
+                .take(self.expected.len() as u64 + 1)
+                .read_to_end(&mut actual)?;
+            if actual != self.expected || !self.owns_path()? {
                 return Err(changed());
             }
             fs::rename(&self.temp, &self.target)?;
@@ -437,9 +451,9 @@ pub(crate) mod setup {
         }
     }
 
-    impl Drop for Stage {
+    impl Drop for Stage<'_> {
         fn drop(&mut self) {
-            if !self.published && regular(&self.temp).ok().flatten() == Some(self.id) {
+            if !self.published && self.owns_path().unwrap_or(false) {
                 let _ = fs::remove_file(&self.temp);
             }
         }
