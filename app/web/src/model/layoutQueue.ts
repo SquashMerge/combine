@@ -2,15 +2,15 @@ import { type DecimalU64, compareDecimalU64 } from './ids';
 import {
   type LayoutOp,
   type LayoutSnapshot,
+  SPLIT_RATIO,
   type SplitDirection,
   layoutTiles,
-  opTiles,
+  opsTilesHeld,
 } from './layout';
 
 export const STALE_NOTICE = "Layout changed elsewhere; your change wasn't applied.";
 
 const STALE_LAYOUT = 'stale_layout';
-const SPLIT_RATIO = 0.5;
 
 export type SendMutation = (base: DecimalU64, ops: LayoutOp[]) => Promise<DecimalU64>;
 
@@ -24,16 +24,18 @@ export interface LayoutQueueOptions {
  * What the held layout must show for an intent to be sent: `tile` exists and, when `panel` is
  * set, holds that panel. Checked before the first send and before a stale retry, so an intent
  * made against a layout another client has since changed is dropped rather than applied to
- * whatever the daemon finds.
+ * whatever the daemon finds. `exactly` asks for more: the tile's panels equal that list, in
+ * order, so a batch that closes a tile or places a tab by index never meets a tile that changed.
  */
-interface Requirement {
+export interface LayoutRequirement {
   tile: string;
   panel?: string;
+  exactly?: readonly string[];
 }
 
 interface Intent {
   ops: LayoutOp[];
-  requires: Requirement[];
+  requires: LayoutRequirement[];
   stale: boolean;
   /** Called when the intent is given up on instead of applied, after its notice if it has one. */
   onRefused?: () => void;
@@ -85,7 +87,12 @@ export class LayoutQueue {
     this.newTileId = newTileId;
   }
 
-  enqueue(ops: LayoutOp[], requires: Requirement[] = [], onRefused?: () => void, onApplied?: () => void): void {
+  /** The ID the next tile this queue creates will have. */
+  nextTileId(): string {
+    return this.newTileId();
+  }
+
+  enqueue(ops: LayoutOp[], requires: LayoutRequirement[] = [], onRefused?: () => void, onApplied?: () => void): void {
     this.intents.push({
       ops,
       requires,
@@ -253,14 +260,16 @@ export class LayoutQueue {
     const { held } = this;
     if (held === null) return;
     const tiles = layoutTiles(held.root);
-    const holds = ({ tile, panel }: Requirement): boolean => {
+    const holds = ({ tile, panel, exactly }: LayoutRequirement): boolean => {
       const found = tiles.get(tile);
-      return found !== undefined && (panel === undefined || found.panels.includes(panel));
+      return (
+        found !== undefined &&
+        (panel === undefined || found.panels.includes(panel)) &&
+        (exactly === undefined ||
+          (found.panels.length === exactly.length && found.panels.every((p, i) => p === exactly[i])))
+      );
     };
-    if (
-      !intent.ops.every((op) => opTiles(op).every((tile) => tiles.has(tile))) ||
-      !intent.requires.every(holds)
-    ) {
+    if (!opsTilesHeld(intent.ops, tiles) || !intent.requires.every(holds)) {
       this.refuse(intent, STALE_NOTICE);
       return;
     }

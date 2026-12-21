@@ -4,6 +4,12 @@ import { type Dict, dictGet } from './dict';
 
 export type SplitDirection = 'h' | 'v';
 
+/** The ratio a new split starts at: the first child's share of the split. */
+export const SPLIT_RATIO = 0.5;
+
+/** The most ops the daemon accepts in one batch. */
+export const MAX_WIRE_OPS = 32;
+
 export type LayoutNode =
   | { type: 'split'; dir: SplitDirection; ratio: number; a: LayoutNode; b: LayoutNode }
   | { type: 'tile'; id: string; panels: string[]; active: string | null };
@@ -33,6 +39,7 @@ export type LayoutOp =
       newTile: string;
       ratio: number;
       panel: string | null;
+      newFirst?: boolean;
     }
   | { op: 'close_tile'; tile: string }
   | { op: 'add_panel'; panel: string; tile: string | null }
@@ -183,6 +190,19 @@ export function opTiles(op: LayoutOp): string[] {
     case 'remove_panel':
       return [];
   }
+}
+
+/**
+ * Whether every tile the ops name exists in `tiles`, or is the `newTile` of a `split_tile` earlier
+ * in the same batch. An op's tiles are checked before its own `newTile` is added.
+ */
+export function opsTilesHeld(ops: readonly LayoutOp[], tiles: { has(tile: string): boolean }): boolean {
+  const created = new Set<string>();
+  for (const op of ops) {
+    if (!opTiles(op).every((tile) => tiles.has(tile) || created.has(tile))) return false;
+    if (op.op === 'split_tile') created.add(op.newTile);
+  }
+  return true;
 }
 
 /** The tab a tile shows: the stored choice, else the tile's own active tab, else its first. */
