@@ -84,7 +84,7 @@ pub fn space_management_refused(code: SpaceManagementRefusalCode) -> SpaceManage
         InvalidName => "Enter a name of 1–256 bytes without control characters.",
         UnknownSpace => "The space is no longer in the layout.",
         AmbiguousOwnership => "The current terminal ownership could not be verified.",
-        UnverifiedDependencies => "Could not verify every terminal that would end. Check parent links and herdr-core machine connections.",
+        UnverifiedDependencies => "Could not verify every terminal that would end. Check parent links and linked machines on this host.",
         DependenciesChanged => "The confirmed terminal or its dependents changed. Preview again before ending any sessions.",
         RecoveryNotWatched => "Open the terminal's current folder before using recovery End.",
         StalePreview => "Preview the space again before closing it.",
