@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "cli": [],
+  "mcp": [
+    {
+      "server": {
+        "label": "linear",
+        "transport": "http",
+        "url": "https://mcp.linear.app/mcp",
+        "bearer_env": "LINEAR_API_KEY",
+        "timeout_ms": 8000,
+        "ttl_ms": 0
+      },
+      "tools": [
+        "get_issue",
+        "list_comments",
+        "list_issues"
+      ]
+    }
+  ]
+}

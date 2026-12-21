@@ -29,11 +29,15 @@ use crate::plugin_manifest::{
 use crate::plugin_store::{self, PLUGINS_DIR};
 use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
 
+pub mod setup;
+mod starter_sources;
+
 const TRUST_FILE: &str = "trust.json";
 const TRUST_LOCK: &str = ".trust.json.lock";
 const MANIFEST_FILE: &str = "plugin.json";
 
 /// Why a command stopped: a refusal exits 1, anything else exits 2.
+#[derive(Debug)]
 enum Stop {
     Refused(String),
     Failed(String),

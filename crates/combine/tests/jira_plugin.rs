@@ -22,6 +22,19 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         })
         .collect();
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    assert_eq!(
+        files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "README.md",
+            "issue-detail.js",
+            "issue-list.js",
+            "plugin.json",
+            "sources.json"
+        ],
+    );
     let refs: Vec<(&str, &[u8])> = files
         .iter()
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
@@ -29,7 +42,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "jira".to_owned(),
-        release: Release::parse("2.1.0").unwrap(),
+        release: Release::parse("2.1.1").unwrap(),
         hash: plugin_hash(&refs),
         at_ms: 1,
     };
@@ -37,7 +50,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         .unwrap_or_else(|refusal| panic!("{}", refusal.reason(&install)));
     assert_eq!(stored.files, files);
     assert_eq!(stored.manifest.name, "jira");
-    assert_eq!(stored.manifest.release, Release::parse("2.1.0").unwrap());
+    assert_eq!(stored.manifest.release, Release::parse("2.1.1").unwrap());
     assert_eq!(
         stored.manifest.capabilities,
         [

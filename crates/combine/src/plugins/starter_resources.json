@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "starters": [
+    {
+      "name": "github",
+      "release": "2.2.1",
+      "files": [
+        "README.md",
+        "action-runs.js",
+        "checks.js",
+        "diff.js",
+        "issue-detail.js",
+        "issues.js",
+        "plugin.json",
+        "pr-detail.js",
+        "pull-requests.js",
+        "sources.json"
+      ],
+      "tree_hash": "6a3cce38f02a2130f58bdf9b05710221e668ed1b5ed52b80a780c2e117b22e56"
+    },
+    {
+      "name": "jira",
+      "release": "2.1.1",
+      "files": [
+        "README.md",
+        "issue-detail.js",
+        "issue-list.js",
+        "plugin.json",
+        "sources.json"
+      ],
+      "tree_hash": "035f5e33cc371948efc9bd8d368e9043789371ec1674319a6ea07400d51ce441"
+    },
+    {
+      "name": "linear",
+      "release": "1.0.1",
+      "files": [
+        "README.md",
+        "issue-detail.js",
+        "issue-list.js",
+        "plugin.json",
+        "sources.json"
+      ],
+      "tree_hash": "3bcdaa0f74a762fb35ac78bb3a4c3e36194b421e177dcea30f7fd6d9224b96cd"
+    }
+  ]
+}

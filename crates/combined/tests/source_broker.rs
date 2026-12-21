@@ -2119,7 +2119,7 @@ async fn mcp_a_one_millisecond_timeout_reaches_the_runner_with_its_exact_deadlin
 }
 
 #[tokio::test]
-async fn mcp_a_cold_timeline_still_spends_the_callers_elapsed_budget() {
+async fn mcp_deadline_uses_spent_and_remaining_budget() {
     // The MCP timeline's origin is set lazily, so the first call can reach the broker at or
     // near zero. Time the call spent before then must still count against it.
     let (mcp, mut probe) = HeldMcp::new();
@@ -2173,6 +2173,27 @@ async fn mcp_a_cold_timeline_still_spends_the_callers_elapsed_budget() {
         Some(McpFailure::Timeout)
     );
     drop(late);
+    assert!(probe.started.try_recv().is_err());
+
+    // Linear's two sequential detail calls share the loader's 10 s run. Its 8 s
+    // server timeout is a ceiling, not a fresh independent run for each call.
+    assert_eq!(CLI_KILL_GRACE_MS, 500);
+    assert_eq!(RUN_MARGIN_MS, 500);
+    let (mcp, mut probe) = HeldMcp::new();
+    let rig = mcp_rig(&mcp_stdio(8000, 0), mcp, SourceLimits::default());
+    for (spent_ms, loader_left_ms, expected) in
+        [(0, 10_000, 8500), (2000, 8000, 6500), (2000, 4000, 3500)]
+    {
+        let call = McpCall {
+            spent_ms,
+            loader_left_ms,
+            ..mcp_call(&rig.mcp, "/work", TOOL, json!({}), MCP_WAIT)
+        };
+        assert_eq!(
+            rig.broker.mcp_pending(&call, zero).unwrap().deadline(),
+            McpTime(Duration::from_millis(expected)),
+        );
+    }
     assert!(probe.started.try_recv().is_err());
 }
 

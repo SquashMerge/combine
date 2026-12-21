@@ -167,6 +167,285 @@ fn write_temp(temp: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Stricter path, snapshot and staging operations used by the two-document setup writer.
+pub(crate) mod setup {
+    use super::{open_for_read, parent_dir};
+    use std::fs::{self, File, Metadata, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct Identity(u64, u64);
+
+    impl Identity {
+        pub(crate) fn of(meta: &Metadata) -> Self {
+            Self(meta.dev(), meta.ino())
+        }
+    }
+
+    pub(crate) fn stat(path: &Path) -> io::Result<Option<Metadata>> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn invalid(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, message)
+    }
+
+    pub(crate) fn changed() -> io::Error {
+        io::Error::new(io::ErrorKind::WouldBlock, "path or contents changed")
+    }
+
+    pub(crate) fn regular(path: &Path) -> io::Result<Option<Identity>> {
+        stat(path)?
+            .map(|meta| {
+                if !meta.is_file() {
+                    return Err(invalid(
+                        "expected a regular file, not a link or special file",
+                    ));
+                }
+                Ok(Identity::of(&meta))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn directory(path: &Path) -> io::Result<Option<Identity>> {
+        stat(path)?
+            .map(|meta| {
+                if !meta.is_dir() {
+                    return Err(invalid(
+                        "expected a real directory, not a link or special file",
+                    ));
+                }
+                Ok(Identity::of(&meta))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn open_directory(path: &Path, id: Identity) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        if Identity::of(&file.metadata()?) != id || directory(path)? != Some(id) {
+            return Err(changed());
+        }
+        Ok(file)
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Config {
+        selected: PathBuf,
+        ancestor: PathBuf,
+        id: Identity,
+        path: PathBuf,
+    }
+
+    impl Config {
+        pub(crate) fn pin(selected: &Path) -> io::Result<Self> {
+            let selected = std::path::absolute(selected)?;
+            let mut ancestor = selected.as_path();
+            while stat(ancestor)?.is_none() {
+                if ancestor.file_name().is_none() {
+                    return Err(invalid("unresolved config directory traversal"));
+                }
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| invalid("no existing config ancestor"))?;
+            }
+            // canonicalize refuses a dangling alias; only already-resolved directories may
+            // be symbolic. A missing suffix is created literally, one component at a time.
+            let suffix = selected.strip_prefix(ancestor).map_err(io::Error::other)?;
+            let ancestor = ancestor.canonicalize()?;
+            let id = directory(&ancestor)?.ok_or_else(changed)?;
+            let mut path = ancestor.clone();
+            path.push(suffix);
+            if suffix.as_os_str().is_empty() {
+                path = ancestor.clone();
+            }
+            Ok(Self {
+                selected,
+                ancestor,
+                id,
+                path,
+            })
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub(crate) fn check(&self) -> io::Result<()> {
+            if Self::pin(&self.selected).map_err(|_| changed())? != *self {
+                return Err(changed());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn materialize(&self) -> io::Result<Self> {
+            self.check()?;
+            let mut path = self.ancestor.clone();
+            let mut id = self.id;
+            let suffix = self
+                .path
+                .strip_prefix(&self.ancestor)
+                .map_err(io::Error::other)?;
+            for piece in suffix.components() {
+                let parent = open_directory(&path, id)?;
+                path.push(piece);
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            changed()
+                        } else {
+                            e
+                        }
+                    })?;
+                id = directory(&path)?.ok_or_else(changed)?;
+                parent.sync_all()?;
+            }
+            let ready = Self::pin(&self.selected).map_err(|_| changed())?;
+            if ready.ancestor != self.path || ready.id != id {
+                return Err(changed());
+            }
+            Ok(ready)
+        }
+
+        pub(crate) fn open(&self) -> io::Result<File> {
+            open_directory(&self.path, self.id)
+        }
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Snapshot {
+        pub id: Identity,
+        pub bytes: Vec<u8>,
+    }
+
+    impl Snapshot {
+        pub(crate) fn read(path: &Path, max: usize) -> io::Result<Option<Self>> {
+            let Some(id) = regular(path)? else {
+                return Ok(None);
+            };
+            let file = open_for_read(path, false)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || Identity::of(&meta) != id {
+                return Err(changed());
+            }
+            let mut bytes = Vec::new();
+            (&file).take(max as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > max {
+                return Err(invalid("document exceeds its byte limit"));
+            }
+            if regular(path)? != Some(id) {
+                return Err(changed());
+            }
+            Ok(Some(Self { id, bytes }))
+        }
+    }
+
+    pub(crate) struct Lock {
+        path: PathBuf,
+        id: Identity,
+        _file: File,
+    }
+
+    impl Lock {
+        pub(crate) fn take(path: PathBuf) -> io::Result<Self> {
+            let prior = regular(&path)?;
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            if prior.is_none() {
+                options.create_new(true);
+            }
+            let file = options.open(&path).map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound => changed(),
+                _ => e,
+            })?;
+            let meta = file.metadata()?;
+            let id = Identity::of(&meta);
+            if !meta.is_file() || prior.is_some_and(|prior| prior != id) {
+                return Err(changed());
+            }
+            let lock = Self {
+                path,
+                id,
+                _file: file,
+            };
+            lock.check()?;
+            lock._file.try_lock().map_err(io::Error::from)?;
+            lock.check()?;
+            Ok(lock)
+        }
+
+        pub(crate) fn check(&self) -> io::Result<()> {
+            if regular(&self.path)? != Some(self.id) {
+                return Err(changed());
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) struct Stage {
+        temp: PathBuf,
+        target: PathBuf,
+        id: Identity,
+        file: File,
+        published: bool,
+    }
+
+    impl Stage {
+        pub(crate) fn write(target: &Path, bytes: &[u8]) -> io::Result<Self> {
+            let name = target.file_name().unwrap().to_string_lossy();
+            let temp = parent_dir(target).join(format!(".{name}.{}.tmp", std::process::id()));
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            let mut stage = Self {
+                temp,
+                target: target.to_owned(),
+                id: Identity::of(&file.metadata()?),
+                file,
+                published: false,
+            };
+            stage.file.write_all(bytes)?;
+            stage.file.sync_all()?;
+            Ok(stage)
+        }
+
+        /// Rename is the visibility point. The caller must separately sync the parent and
+        /// distinguish a failed sync from a failed rename.
+        pub(crate) fn publish(mut self) -> io::Result<Identity> {
+            if regular(&self.temp)? != Some(self.id) {
+                return Err(changed());
+            }
+            fs::rename(&self.temp, &self.target)?;
+            self.published = true;
+            Ok(self.id)
+        }
+    }
+
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            if !self.published && regular(&self.temp).ok().flatten() == Some(self.id) {
+                let _ = fs::remove_file(&self.temp);
+            }
+        }
+    }
+}
+
 /// A test's stand-in for another program editing the file while the new one is staged.
 #[cfg(test)]
 pub(crate) mod staging {

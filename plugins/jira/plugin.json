@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "jira",
-  "release": "2.1.0",
+  "release": "2.1.1",
   "description": "Jira work items through the Atlassian CLI (acli): a project's open work items, and the Jira issue behind the selected issue or pull request",
   "capabilities": {
     "cli": ["jira-auth-status", "jira-issue-detail", "jira-issues", "jira-pr-view"]

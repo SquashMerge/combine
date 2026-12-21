@@ -1,13 +1,15 @@
 # Linear plugin for Combine
 
+On the host that will run the panels, run `combine plugin setup linear` from your terminal. Review the bundled release and its Linear MCP server and three tools. Give the daemon a Linear API key in `LINEAR_API_KEY` separately; setup does not read or store it. Set `linear.workspace` and `linear.team` in the space before placing panels and reviewing their first-use approvals.
+
 **Linear issues** (`linear@1/issue-list`) shows a team's issues in the same issue-list View as GitHub and Jira. **Linear issue detail** (`linear@1/issue-detail`) follows the selected issue and shows its description and comments in the same detail View as GitHub. Place the panels independently.
 
-## Install and approve access
+## Manual install and source reference
 
 1. Give the `combined` process a Linear API key in its environment. Prefer a read-only, team-restricted key. In the host's `settings.json` (next to `daemon.json`), add this definition to `mcp.servers`, preserving any other entries:
 
    ```json
-   {"label":"linear","transport":"http","url":"https://mcp.linear.app/mcp","bearer_env":"LINEAR_API_KEY","timeout_ms":2250,"ttl_ms":0}
+   {"label":"linear","transport":"http","url":"https://mcp.linear.app/mcp","bearer_env":"LINEAR_API_KEY","timeout_ms":8000,"ttl_ms":0}
    ```
 
    This is the official Streamable HTTP `/mcp` endpoint. Put the variable **name** in the host definition, not the key itself. The panel does not read the environment, choose the URL or see the bearer.
@@ -29,6 +31,8 @@
 3. From a checkout, run `combine plugin install plugins/linear` and review the install. Set the workspace and team as below, then choose **Linear issues** or **Linear issue detail** in the panel picker. If a panel is untrusted, choose **Review and approve** in its header, or use `combine trust list` and `combine trust approve <manifest hash>`.
 
    Installing plugin bytes, approving a panel's execution manifest and its space-setting values, and approving the MCP definition and tool are separate decisions. A new or changed setting value read by the panel may require approval even if it loses page-size precedence. Reinstalling changed plugin files also changes the execution manifest.
+
+After upgrading Combine, rerun `combine plugin setup linear`. Version 1.0.1 reviews the change from the old 2250 ms definition to 8000 ms if you used the old value; the two detail calls still share one loader run budget. Update an applicable project pin to the release and actual hash shown by setup, and review changed execution manifests separately.
 
 ## Workspace, team and page size
 

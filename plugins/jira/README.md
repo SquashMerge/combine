@@ -1,5 +1,7 @@
 # The jira plugin
 
+On the host that will run the panels, install `acli` and `gh`, sign in with `acli jira auth login` and `gh auth login`, then run `combine plugin setup jira` from your terminal. Review the bundled release and its source definitions for both programs. Set `jira.site` and `jira.project` in the space, then place the panels and review their first-use approvals separately.
+
 A first-party Combine plugin with two panels: the open work items of a Jira project, and the detail of the Jira issue behind the selected issue or pull request. It runs `acli`, the Atlassian CLI, on the space's host (and `gh`, for a pull request's text) and refreshes every 60 seconds.
 
 | Panel type | Reference | Shows | Columns |
@@ -83,7 +85,7 @@ Each size must be an integer from 1 through 200, but `acli` is asked for at most
 
 All three bindings are read and checked even when a higher-priority size wins: a setting that is read still needs approval, and an invalid value still stops the run with `invalid_params`.
 
-## Install
+## Manual install and source reference
 
 `acli` must be installed and signed in to the Jira site on each host whose spaces show these panels. Check with `acli jira auth status`; sign in with `acli jira auth login`. The daemon runs `acli` with only `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LANG` and `HOME`, so `acli` uses the credentials it stored under your home folder, not variables from your shell. `gh` must be installed and signed in to GitHub.com on a host whose Issue detail panel follows pull requests (`gh auth login`). It needs a Combine daemon and CLI with not-found exits (SPEC.md, "Refresh and cache"). Install the plugin only on such a host: elsewhere its panels fail with `source_failed` or `not_approved`.
 
@@ -202,6 +204,10 @@ Expected results, in order:
 4. `exit 0` with the four pull request fields.
 
 Any other result means the entries don't fit this host's `acli` or `gh`: don't install 2.1.0. Also check that `acli jira auth status` names the panel's `site`.
+
+## Upgrading the starter
+
+After upgrading Combine, rerun `combine plugin setup jira`. With Jira 2.1.1, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
 
 ## Upgrading from 2.0.0 to 2.1.0
 

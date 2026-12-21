@@ -1,0 +1,494 @@
+{
+  "version": 1,
+  "cli": [
+    {
+      "label": "github-issues",
+      "program": "gh",
+      "args": [
+        "issue",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,labels,assignees,updatedAt,url"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-issues-repo",
+      "program": "gh",
+      "args": [
+        "issue",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,labels,assignees,updatedAt,url",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-issues-assigned",
+      "program": "gh",
+      "args": [
+        "issue",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,labels,assignees,updatedAt,url",
+        "--assignee",
+        "{assignee}"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        },
+        "assignee": {
+          "type": "string",
+          "pattern": "@me|[A-Za-z0-9][A-Za-z0-9-]{0,38}"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-issues-assigned-repo",
+      "program": "gh",
+      "args": [
+        "issue",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,labels,assignees,updatedAt,url",
+        "--assignee",
+        "{assignee}",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        },
+        "assignee": {
+          "type": "string",
+          "pattern": "@me|[A-Za-z0-9][A-Za-z0-9-]{0,38}"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-issues-unassigned",
+      "program": "gh",
+      "args": [
+        "issue",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,labels,assignees,updatedAt,url",
+        "--search",
+        "no:assignee"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-issues-unassigned-repo",
+      "program": "gh",
+      "args": [
+        "issue",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,labels,assignees,updatedAt,url",
+        "--search",
+        "no:assignee",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-prs",
+      "program": "gh",
+      "args": [
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-prs-repo",
+      "program": "gh",
+      "args": [
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-prs-assigned",
+      "program": "gh",
+      "args": [
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
+        "--assignee",
+        "{assignee}"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        },
+        "assignee": {
+          "type": "string",
+          "pattern": "@me|[A-Za-z0-9][A-Za-z0-9-]{0,38}"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-prs-assigned-repo",
+      "program": "gh",
+      "args": [
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
+        "--assignee",
+        "{assignee}",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        },
+        "assignee": {
+          "type": "string",
+          "pattern": "@me|[A-Za-z0-9][A-Za-z0-9-]{0,38}"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-prs-unassigned",
+      "program": "gh",
+      "args": [
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
+        "--search",
+        "no:assignee"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-prs-unassigned-repo",
+      "program": "gh",
+      "args": [
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "{limit}",
+        "--json",
+        "number,title,state,author,assignees,isDraft,reviewDecision,statusCheckRollup,headRefName,baseRefName,updatedAt,url",
+        "--search",
+        "no:assignee",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 200
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-runs",
+      "program": "gh",
+      "args": [
+        "run",
+        "list",
+        "--limit",
+        "50",
+        "--json",
+        "databaseId,workflowName,headBranch,event,status,conclusion,startedAt,url"
+      ],
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-runs-repo",
+      "program": "gh",
+      "args": [
+        "run",
+        "list",
+        "--limit",
+        "50",
+        "--json",
+        "databaseId,workflowName,headBranch,event,status,conclusion,startedAt,url",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "repo": {
+          "type": "string",
+          "pattern": "[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "github-issue-detail",
+      "program": "gh",
+      "args": [
+        "issue",
+        "view",
+        "{number}",
+        "--json",
+        "number,title,state,assignees,labels,updatedAt,url,body,comments",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "number": {
+          "type": "integer",
+          "min": 1,
+          "max": 2147483647
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000,
+      "ttl_ms": 0
+    },
+    {
+      "label": "github-pr-detail",
+      "program": "gh",
+      "args": [
+        "pr",
+        "view",
+        "{number}",
+        "--json",
+        "number,title,state,isDraft,author,url,headRefName,baseRefName,updatedAt,assignees,reviewDecision,statusCheckRollup,additions,deletions,body,comments",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "number": {
+          "type": "integer",
+          "min": 1,
+          "max": 2147483647
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000,
+      "ttl_ms": 0
+    },
+    {
+      "label": "github-pr-checks",
+      "program": "gh",
+      "args": [
+        "pr",
+        "checks",
+        "{number}",
+        "--json",
+        "name,state,link,startedAt,completedAt,bucket",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "number": {
+          "type": "integer",
+          "min": 1,
+          "max": 2147483647
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000,
+      "ttl_ms": 0
+    },
+    {
+      "label": "github-pr-diff",
+      "program": "gh",
+      "args": [
+        "pr",
+        "diff",
+        "{number}",
+        "--color",
+        "never",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "number": {
+          "type": "integer",
+          "min": 1,
+          "max": 2147483647
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "text",
+      "timeout_ms": 8000,
+      "ttl_ms": 0
+    }
+  ],
+  "mcp": []
+}
