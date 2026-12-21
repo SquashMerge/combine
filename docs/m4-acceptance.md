@@ -616,11 +616,11 @@ installed app, daemon, core, agents or credentials. Stop at the first failed che
    by label, using the verified absolute programs and keeping the arguments, slots and other
    fields. Keep `jira-issue-detail` and `jira-auth-status` paired: the former includes
    `"not_found": {"status":1,"check":"jira-auth-status"}`. For Linear, add the shipped
-   [Linear definition](../plugins/linear/README.md#install-and-approve-access) as an entry in
+   [Linear definition](../plugins/linear/README.md#manual-install-and-source-reference) as an entry in
    `mcp.servers`:
 
    ```json
-   {"label":"linear","transport":"http","url":"https://mcp.linear.app/mcp","bearer_env":"LINEAR_API_KEY","timeout_ms":2250,"ttl_ms":0}
+   {"label":"linear","transport":"http","url":"https://mcp.linear.app/mcp","bearer_env":"LINEAR_API_KEY","timeout_ms":8000,"ttl_ms":0}
    ```
 
 2. In `"$space_dir/.workspace/settings.json"` set version 1 and the following settings,

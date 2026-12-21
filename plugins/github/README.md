@@ -1,5 +1,7 @@
 # The github plugin
 
+On the host that will run the panels, install `gh`, sign in with `gh auth login`, then run `combine plugin setup github` from your terminal. Review the bundled release and its GitHub CLI definitions. Setup installs or updates the host plugin and grants only the new or changed source definitions you accept. Set `github.repo` if needed, then place the panels and review any first-use approvals separately.
+
 A first-party Combine plugin with seven panel types: three tables for a space's GitHub repository, a detail panel for the selected GitHub.com issue, and three panels for the selected GitHub.com pull request. Each one runs `gh`, the GitHub CLI, on the space's host and refreshes every 60 seconds.
 
 | Panel type | Reference | Shows | Fields |
@@ -85,7 +87,7 @@ Both configured page-size bindings are read and validated even if a higher-prior
 
 Issues can relate keys in the original GitHub issue title to Jira issues when the space sets both `jira.project` (an uppercase project key such as `PROJ`) and `jira.site` (a plain DNS hostname such as `example.atlassian.net`, not a URL). Only distinct keys for that project are linked, up to 32 in title order. No body is fetched. Missing or semantically invalid strings mean no links; a value of the wrong type is an `invalid_params` error. These settings still need approval if read, even if they produce no links. Pull requests and Action runs do not read them.
 
-## Install
+## Manual install and source reference
 
 You need `gh` installed and signed in on each host whose spaces show these panels: run `gh auth status` there. The daemon runs `gh` with only `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LANG` and `HOME`, so `gh` uses the credentials it stored under your home folder or in the keychain, not a `GH_TOKEN` from your shell.
 
@@ -389,7 +391,11 @@ In the app, open the panel picker (or the tile chooser's Plugin option) and pick
 
 Placing a panel from the picker approves its new execution manifest only when every space setting value it reads is one you have approved. Absent settings don't count; configured settings that lose page-size precedence or produce no Jira links still count. Otherwise the panel is untrusted until you approve its execution manifest: use **Review and approve** in its header, or `combine trust list` and `combine trust approve <manifest hash>` in your terminal. This does not approve CLI entries.
 
-## Upgrading from 2.1.0 to 2.2.0
+## Upgrading the starter
+
+After upgrading Combine, rerun `combine plugin setup github`. With GitHub 2.2.1, update a pin in `.workspace/plugins.lock.json` to the release and actual hash shown by setup if the space uses this host install. Same-major panel references stay valid; approve changed execution manifests at first use.
+
+## Historical: upgrading from 2.1.0 to 2.2.0
 
 1. Merge `github-pr-detail`, `github-pr-checks` and `github-pr-diff` by label into the host's `settings.json`. Use the actual absolute path to `gh` (the export behavior above is for 2.106.1). Keep all fifteen existing definitions and their approvals. Approve each new definition in your own terminal on that host with `combine approvals approve <label>`.
 2. Reinstall with `combine plugin install plugins/github` in the same scope. Existing `github@2/...` references and panel layouts stay valid. If `.workspace/plugins.lock.json` pins `github`, set `release` to `2.2.0` and `hash` to the actual installed hash. A stale pin fails with `lockfile_mismatch`, without fallback.

@@ -29,11 +29,15 @@ use crate::plugin_manifest::{
 use crate::plugin_store::{self, PLUGINS_DIR};
 use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
 
+pub mod setup;
+mod starter_sources;
+
 const TRUST_FILE: &str = "trust.json";
 const TRUST_LOCK: &str = ".trust.json.lock";
 const MANIFEST_FILE: &str = "plugin.json";
 
 /// Why a command stopped: a refusal exits 1, anything else exits 2.
+#[derive(Debug)]
 enum Stop {
     Refused(String),
     Failed(String),
@@ -145,17 +149,28 @@ impl Walker {
     /// Reads the file once. The open neither follows a symlink nor waits on a FIFO put there
     /// after the walk, and the opened file must be the regular file the walk saw.
     fn read_file(&mut self, path: &Path, relative: &str, seen: &fs::Metadata) -> Step<()> {
+        self.read_file_with(path, relative, seen, |e| {
+            Stop::Failed(format!("cannot read {}: {e}", path.display()))
+        })
+    }
+
+    fn read_file_with(
+        &mut self,
+        path: &Path,
+        relative: &str,
+        seen: &fs::Metadata,
+        io_error: impl Fn(io::Error) -> Stop,
+    ) -> Step<()> {
         if self.files.len() >= PLUGIN_FILES_MAX {
             return refused(format!(
                 "the plugin holds more than {PLUGIN_FILES_MAX} files"
             ));
         }
-        let io_error = |e: io::Error| Stop::Failed(format!("cannot read {}: {e}", path.display()));
         let file = host_files::open_for_read(path, false).map_err(|e| match e.raw_os_error() {
             Some(libc::ELOOP) => symlink_refusal(relative),
             _ => io_error(e),
         })?;
-        let opened = file.metadata().map_err(io_error)?;
+        let opened = file.metadata().map_err(&io_error)?;
         if !opened.is_file() || opened.dev() != seen.dev() || opened.ino() != seen.ino() {
             return Err(symlink_refusal(relative));
         }

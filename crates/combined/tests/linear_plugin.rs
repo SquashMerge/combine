@@ -1099,8 +1099,8 @@ fn assert_detail_unset(rig: &mut Rig, dispatches: usize) {
 }
 
 #[test]
-fn detail_admits_selection_and_comments() {
-    if !with_bearer("detail_admits_selection_and_comments") {
+fn linear_detail_calls_get_issue_then_list_comments() {
+    if !with_bearer("linear_detail_calls_get_issue_then_list_comments") {
         return;
     }
     let mut rig = Rig::start(settings());
@@ -1108,7 +1108,11 @@ fn detail_admits_selection_and_comments() {
     let dispatches = rig.dispatches();
     start_detail(&mut rig);
     assert_detail_unset(&mut rig, dispatches);
-    rig.grant(&["get_issue", "list_comments"], 2250, false, false);
+    let shipped: Value =
+        serde_json::from_str(include_str!("../../../plugins/linear/sources.json")).unwrap();
+    let timeout = shipped["mcp"][0]["server"]["timeout_ms"].as_u64().unwrap();
+    assert_eq!(timeout, 8000);
+    rig.grant(&["get_issue", "list_comments"], timeout, false, false);
 
     let data = detail_fixture();
     let selected = &listed["ref"];
@@ -1143,6 +1147,10 @@ fn detail_admits_selection_and_comments() {
         &data["issue"]["description"],
         &comments,
         None,
+    );
+    assert_eq!(
+        detail_calls().map(|(name, _)| name),
+        ["get_issue", "list_comments"]
     );
     rig.assert_tool_calls(&detail_calls());
 
@@ -1457,7 +1465,7 @@ fn detail_resolves_shared_issue_kind() {
     let contents: Value = serde_json::from_str(result.result.as_str()).unwrap();
     assert_eq!(contents["records"][0]["issue"], listed);
     let execution = linear_execution(&mut rig, "detail");
-    assert_eq!(execution["plugin"]["release"], "1.0.0");
+    assert_eq!(execution["plugin"]["release"], "1.0.1");
     assert_eq!(
         execution["params"],
         json!({"workspace":"Acme","team":"eng"})

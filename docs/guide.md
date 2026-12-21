@@ -87,18 +87,102 @@ Combine ships six built-in starter kinds:
 
 ### Starter plugins
 
-Three first-party plugins live under `plugins/` in the Combine repository. Each plugin's README has the exact allowlist/MCP snippets and setup steps:
+The [daemon/CLI archive](install.md#2-install-combined-and-combine) includes all three starters. Run setup on the agent host as the user who runs `combined`, not on a separate desktop client. Setup shows the plugin and its pending source grants before asking once for confirmation. It doesn't sign in, place panels or approve their execution and inputs.
 
-- **GitHub** (`plugins/github/`, `github@2`): `issues`, `pull-requests`, `action-runs`, `issue-detail`, `pr-detail`, `checks`, `diff`. Runs `gh` on the host (use `gh 2.106.1` for the detail, checks and diff panels). Defaults to the space's GitHub checkout; override with `github.repo` or filter with `github.assignee` in `.workspace/settings.json`.
-- **Jira** (`plugins/jira/`, `jira@2`): `issue-list` (open work items) and `issue-detail` (follows both `selected_issue` and `selected_pr` — clicking a GitHub PR scans its title, branch and body for a Jira key). Runs `acli` (and `gh` for PR lookup). Requires `jira.site` and (for the list) `jira.project` in `.workspace/settings.json`.
-- **Linear** (`plugins/linear/`, `linear@1`): `issue-list` and `issue-detail`. Calls the official Streamable HTTP Linear MCP server (`https://mcp.linear.app/mcp`) using an API key from an environment variable on the daemon (`bearer_env`). Requires `linear.workspace` and `linear.team` in `.workspace/settings.json`.
+For `gh` and `acli`, setup uses `/opt/homebrew/bin` with a native arm64 Mac build. With an x86_64 Mac build (including under Rosetta), it uses `/opt/homebrew/bin` if that exact path is a directory, otherwise `/usr/local/bin`. It checks only the chosen directory on macOS, even if a tool is missing there. On Linux it checks `/usr/bin` then `/usr/local/bin`. It doesn't search your shell's `PATH`.
 
-To set up a starter plugin on a host:
+#### GitHub
 
-1. Add and approve its CLI entries (`combine approvals approve <label>`) or MCP server and tools (`combine approvals mcp approve ...`).
-2. Install the plugin from a checkout: `combine plugin install plugins/github` (or `plugins/jira`, `plugins/linear`). Add `--project ~/projects/your-repo` to scope it to one project instead of the whole host.
-3. Add any required space settings to `<project>/.workspace/settings.json` (or fill them in when prompted by the panel picker).
-4. In the app, click a tile's `+` → **Plugin** and place the panels you want.
+1. Install the [GitHub CLI](https://cli.github.com/) and run `gh auth login` for GitHub.com. The detail, checks and diff panels are verified with `gh 2.106.1`.
+2. Run `combine plugin setup github` and review its `gh` definitions.
+3. Place **Issues**, **Pull requests** or **Action runs** from the GitHub plugin in the panel picker. They use the space's GitHub checkout unless you set `github.repo` to `owner/name` in `.workspace/settings.json`. Issues and Pull requests can also filter with `github.assignee`. Select a row to open details, or place **Issue detail**, **Pull request detail**, **Checks** and **Diff** where you want them.
+
+#### Jira
+
+1. [Install Atlassian CLI (`acli`)](https://developer.atlassian.com/cloud/acli/guides/install-acli/) and `gh`. Run `acli jira auth login` to sign in to Jira Cloud, then `acli jira auth status` to verify the site. Run `gh auth login` for GitHub.com if you haven't already; the Jira detail panel uses `gh` for pull request lookup.
+2. Run `combine plugin setup jira` and review the definitions for both programs.
+3. From an issue URL like `https://acme.atlassian.net/browse/ENG-123`, use `acme.atlassian.net` (the `*.atlassian.net` host, without `https://` or a path) for `jira.site`, and `ENG` (the project key before `-123`) for `jira.project`. Set both in the panel picker or add them to `<project>/.workspace/settings.json`:
+
+   ```json
+   {"version":1,"settings":{"jira.site":"acme.atlassian.net","jira.project":"ENG"}}
+   ```
+
+4. Place **Open issues** and **Issue detail** from the Jira plugin in the panel picker. When you select a GitHub.com pull request in this space, the placed Jira detail panel shows the issue for the first matching project key in the PR's title, branch, then body. Separately, a GitHub issue whose title contains a matching key gets a typed Jira `relates` link in the Issues panel when `jira.site` and `jira.project` are valid. That link doesn't require fetching the Jira issue.
+
+#### Linear
+
+1. In your Linear account's **Security & access** settings, create a personal API key. Prefer a read-only key restricted to the team you want to use. Put the key in the [daemon's service environment](#linear-api-key-on-the-daemon) and restart the service.
+2. Run `combine plugin setup linear` and review the official Linear MCP server and its three tool grants. Setup does not read or store the API key.
+3. From an issue URL like `https://linear.app/acme/issue/ENG-123/example`, use `acme` (the workspace slug) for `linear.workspace`, and `ENG` (the team key from `ENG-123`) for `linear.team`. Set both in the picker or in `<project>/.workspace/settings.json`:
+
+   ```json
+   {"version":1,"settings":{"linear.workspace":"acme","linear.team":"ENG"}}
+   ```
+
+4. Place **Linear issues** from the Linear plugin in the panel picker and select a row to open its details. Place **Linear issue detail** too if you want to keep it open beside the list.
+
+#### Placing and approving starter panels
+
+Use the tile's `+` → **Plugin**. When the picker asks for a space setting, saving it there approves that value. If you edit `.workspace/settings.json` directly, keep the other keys under `settings`; the edit itself doesn't approve the new values. The picker only auto-approves a new execution manifest if every setting value it reads is already approved. Otherwise, use **Review and approve** in the panel (or detail popup) to review its execution manifest and the setting values it reads. These approvals are separate from the source grants in setup.
+
+#### Linear API key on the daemon
+
+The host's `settings.json` holds `bearer_env: "LINEAR_API_KEY"`, the name only. Don't put the key itself in either the host's `settings.json` or the space's `.workspace/settings.json`. Set it on the `combined` service, not just in the shell that runs setup. Enter the key in a private file only after the permission step succeeds. Use an editor that preserves mode `0600` while writing and doesn't leave backup, swap or history copies of the key. Don't paste the key into a shell command or commit the file.
+
+**macOS (launchd).** Restrict the installed plist before editing it:
+
+```sh
+plist="$HOME/Library/LaunchAgents/com.squashmerge.combined.plist"
+chmod 0600 "$plist"
+```
+
+Once `chmod` succeeds, edit that plist. Add this inside the outer `<dict>` (or add the key to the existing `EnvironmentVariables` dictionary), replacing the placeholder with your key:
+
+```xml
+<key>EnvironmentVariables</key>
+<dict>
+    <key>LINEAR_API_KEY</key>
+    <string>REPLACE_WITH_LINEAR_API_KEY</string>
+</dict>
+```
+
+Reload the installed agent; use `bootout` only if it's already loaded:
+
+```sh
+launchctl bootout "gui/$(id -u)" "$plist"
+launchctl bootstrap "gui/$(id -u)" "$plist"
+```
+
+**Linux (systemd user service).** Prepare a private environment file before editing it. This keeps any existing file contents:
+
+```sh
+(
+  set -eu
+  umask 077
+  file="$HOME/.config/combine/linear.env"
+  mkdir -p "$HOME/.config/combine"
+  test ! -L "$file"
+  if [ ! -e "$file" ]; then
+    (set -C; : >"$file")
+  fi
+  test -f "$file"
+  chmod 0600 "$file"
+)
+```
+
+Once preparation succeeds, edit `~/.config/combine/linear.env` and add `LINEAR_API_KEY=REPLACE_WITH_LINEAR_API_KEY`, replacing the placeholder with your key. Run `systemctl --user edit combined.service` and create a drop-in that holds only the path, not the key:
+
+```ini
+[Service]
+EnvironmentFile=%h/.config/combine/linear.env
+```
+
+After saving, reload and restart:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart combined.service
+```
 
 ## Selection and the detail popup
 
@@ -141,7 +225,7 @@ When a panel runs code or reaches an external tool on your host, Combine separat
    combine approvals mcp approve-tool <label> <tool>
    ```
    For HTTPS servers, `settings.json` stores only the environment variable name (`bearer_env`), never the secret; set that variable in the daemon's service environment (such as the launchd plist's `EnvironmentVariables`) and restart `combined`. Stdio MCP servers are supported on macOS; HTTPS works on both macOS and Linux.
-3. **Plugin installs (`combine plugin install <dir>`):** a first install shows every file and its SHA-256 hash, panel types, kinds, event declarations and declared capabilities; a reinstall with changes shows what changed from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again.
+3. **Plugin installs (`combine plugin install <dir>`):** a first install shows every file and its SHA-256 hash, panel types, kinds, event declarations and declared capabilities; a reinstall with changes shows what changed from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again. For the three shipped starters only, `combine plugin setup` combines install review with review of explicitly listed new or changed source definitions and grants.
 4. **Panel execution manifests (`combine trust` or the app):** every plugin panel has a hashed execution manifest covering the space folder, plugin hash, panel type, declared capabilities, resolved parameters, space settings read, and kind contract/selection reads. Until approved, the panel shows `untrusted` and runs nothing. Approve from the panel header's **Review and approve** button, or in a terminal on the host:
    ```sh
    combine trust list
