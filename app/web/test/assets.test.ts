@@ -5,7 +5,7 @@ import { filesUnder, read, srcRoot, stripComments, webRoot } from './support/css
 
 const PACKAGES = [
   ['manrope', 'Manrope', '5.3.2'],
-  ['inter', 'Inter', '5.3.1'],
+  ['inter', 'Inter', '5.3.2'],
   ['jetbrains-mono', 'JetBrains-Mono', '5.3.1'],
 ] as const;
 
