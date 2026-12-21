@@ -863,6 +863,65 @@ fn ownership_refuses_ambiguity() {
 }
 
 #[test]
+fn close_refuses_contradictory_finished_membership() {
+    let rig = Rig::new();
+    let folder = rig.folder();
+    let mut exited = record("exited", Some("a"), 1, folder);
+    exited["state"] = json!("finished");
+    rig.layout(
+        vec![
+            space(
+                "a",
+                folder,
+                vec![tab("old", "exited"), tab("current", "live")],
+            ),
+            space("b", folder, vec![]),
+        ],
+        vec![exited, record("live", Some("a"), 2, folder)],
+    );
+    let mut client = rig.client();
+    let (offer, terminals) = close_offer(&mut client, 1, "a");
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0].id, TermId("hc:live".into()));
+
+    rig.update(|core| core.terminals[0]["labels"]["herdr.space"] = json!("b"));
+    refused(
+        call(&mut client, 2, close("a", offer)),
+        Code::AmbiguousOwnership,
+    );
+    rig.update(|core| assert_eq!(core.requests, ["doc.get", "terminal.list"].repeat(2)));
+}
+
+#[test]
+fn inspect_and_start_refuse_contradictory_finished_membership() {
+    let rig = Rig::new();
+    let folder = rig.folder();
+    let mut exited = record("exited", Some("a"), 1, folder);
+    exited["state"] = json!("finished");
+    rig.layout(
+        vec![space("a", folder, vec![]), space("b", folder, vec![])],
+        vec![exited.clone()],
+    );
+    let mut client = rig.client();
+    let offer = empty_offer(&mut client, 1, "a");
+
+    rig.layout(
+        vec![
+            space("a", folder, vec![]),
+            space("b", folder, vec![tab("old", "exited")]),
+        ],
+        vec![exited],
+    );
+    let inspection = call(&mut rig.client(), 2, inspect("a"));
+    refused(
+        call(&mut client, 3, start("a", offer)),
+        Code::AmbiguousOwnership,
+    );
+    refused(inspection, Code::AmbiguousOwnership);
+    rig.update(|core| assert_eq!(core.requests, ["doc.get", "terminal.list"].repeat(3)));
+}
+
+#[test]
 fn close_rechecks_preview_on_retry() {
     for change in [
         "new member",
