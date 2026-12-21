@@ -352,7 +352,7 @@ impl Draw {
         value: Value,
         pr: bool,
     ) -> Self {
-        Self::with_rows(trust, source, panel_params, settings, &[value], pr)
+        Self::with_rows(trust, source, panel_params, settings, &[value], pr, None)
     }
 
     fn with_rows(
@@ -362,6 +362,7 @@ impl Draw {
         settings: Value,
         values: &[Value],
         pr: bool,
+        placed_source: Option<&str>,
     ) -> Self {
         let engine = HeldLoaderEngine::new();
         let server = PanelServer::start(PanelServerConfig {
@@ -376,8 +377,25 @@ impl Draw {
                 .to_string()
                 .into_bytes(),
         );
-        server.store.write_outside(&server.space, "layout.json",
-            json!({"version":1,"root":{"type":"tile","id":"main","panels":["list"],"active":"list"}}).to_string().into_bytes());
+        let (panels, active): (&[&str], &str) = if let Some(plugin) = placed_source {
+            server.store.write_outside(
+                &server.space,
+                "panels/source/panel.json",
+                json!({"version":1,"plugin":plugin,"params":{}})
+                    .to_string()
+                    .into_bytes(),
+            );
+            (&["list", "source"], "source")
+        } else {
+            (&["list"], "list")
+        };
+        server.store.write_outside(
+            &server.space,
+            "layout.json",
+            json!({"version":1,"root":{"type":"tile","id":"main","panels":panels,"active":active}})
+                .to_string()
+                .into_bytes(),
+        );
         if settings != json!({}) {
             server.store.write_outside(
                 &server.space,
@@ -700,14 +718,22 @@ fn placed_offer(client: &WireClient, panel: &str, previous: Option<u64>) -> Resu
     })
 }
 
-fn publish_placed_source(draw: &mut Draw, result: Value, pr: bool) -> RelatedSource {
-    let space = draw.server.space.0.clone();
-    let plugin = if pr {
+fn github_detail_plugin(pr: bool) -> &'static str {
+    if pr {
         "github@2/pr-detail"
     } else {
         "github@2/issue-detail"
-    };
+    }
+}
+
+fn publish_placed_source(draw: &mut Draw, result: Value, pr: bool) -> RelatedSource {
+    let plugin = github_detail_plugin(pr);
     place_detail(draw, "source", plugin, json!({}), "source", 3);
+    publish_existing_placed_source(draw, result)
+}
+
+fn publish_existing_placed_source(draw: &mut Draw, result: Value) -> RelatedSource {
+    let space = draw.server.space.0.clone();
     let shown = manifest(&mut draw.owner, &space, "source", 4);
     approve(&mut draw.owner, &space, "source", shown.manifest_hash, 5);
     let slot = draw.engine.runs();
@@ -719,6 +745,22 @@ fn publish_placed_source(draw: &mut Draw, result: Value, pr: bool) -> RelatedSou
         activation: None,
         offer: placed_offer(&draw.owner, "source", None),
     }
+}
+
+fn related_draw(panel_type: &str, pr: bool, placed: bool) -> Draw {
+    let trust = Arc::new(FixedHostTrust::new());
+    install(&trust, "github");
+    // Seed the placed source before watching. A live placement's write echo can make
+    // the layout temporarily non-authoritative while the test is exercising draw replacement.
+    Draw::with_rows(
+        trust,
+        panel_type,
+        json!({}),
+        json!({}),
+        &[github_ref(7)],
+        pr,
+        placed.then(|| github_detail_plugin(pr)),
+    )
 }
 
 #[track_caller]
@@ -763,14 +805,7 @@ fn related_ref_current_entry() {
                 (RelatedDetailList::Detail, 82),
                 (RelatedDetailList::Record, 92),
             ] {
-                let mut draw = Draw::open(
-                    "github",
-                    panel_type,
-                    json!({}),
-                    json!({}),
-                    github_ref(7),
-                    pr,
-                );
+                let mut draw = related_draw(panel_type, pr, !private);
                 let mut noncanonical = github_ref(7);
                 noncanonical["id"] = json!("07");
                 let mut mixed_case = github_ref(7);
@@ -792,7 +827,7 @@ fn related_ref_current_entry() {
                 let mut source = if private {
                     publish_private_source(&mut draw, result.clone())
                 } else {
-                    publish_placed_source(&mut draw, result.clone(), pr)
+                    publish_existing_placed_source(&mut draw, result.clone())
                 };
                 let space = draw.server.space.0.clone();
                 let (mut foreign, _) = WireClient::open(&draw.server.socket);
@@ -871,21 +906,14 @@ fn related_ref_current_entry() {
         }
     }
 
-    let mut draw = Draw::open(
-        "github",
-        "github@2/issues",
-        json!({}),
-        json!({}),
-        github_ref(7),
-        false,
-    );
+    let mut draw = related_draw("github@2/issues", false, true);
     let body = linked_record(
         &draw.value,
         false,
         json!([link("issue", github_ref(9))]),
         json!([]),
     );
-    let mut source = publish_placed_source(&mut draw, body, false);
+    let mut source = publish_existing_placed_source(&mut draw, body);
     let space = draw.server.space.0.clone();
     draw.owner
         .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
@@ -1388,6 +1416,7 @@ fn private_diff_page_lifetime(switch_space: bool) {
         json!({}),
         &[selected, next.clone()],
         true,
+        None,
     );
     let space = draw.server.space.0.clone();
     draw.row(3, 2);
@@ -2911,6 +2940,7 @@ fn jira_detail_counts_as_an_inactive_pin_for_both_read_keys() {
             json!({}),
             &[selected, next.clone()],
             pr,
+            None,
         );
         draw.server.store.write_outside(
             &draw.server.space, "panels/jira/panel.json",
