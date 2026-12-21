@@ -826,11 +826,11 @@ impl Layout<'_> {
                 continue;
             }
             let facts = TerminalFacts::read(raw)?;
-            if facts.state == State::Finished {
-                continue;
-            }
             if matches!((owner, label), (Some(reference), Some(label)) if reference != label) {
                 return Err(invalid);
+            }
+            if facts.state == State::Finished {
+                continue;
             }
             members.push(facts.member());
         }
