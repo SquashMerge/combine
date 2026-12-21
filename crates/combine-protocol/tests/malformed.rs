@@ -341,6 +341,8 @@ fn space_management_requests_reject_unknown_and_invalid_fields() {
         r#"{"type":"start_shell","space":"sp1","offer":"1"}"#,
         r#"{"type":"check_end_recovery","terminal":"hc:t1"}"#,
         r#"{"type":"check_end_recovery","terminal":"hc:t1","created_ms":18446744073709551616}"#,
+        r#"{"type":"preview_end_recovery","terminal":"hc:t1","created_ms":null}"#,
+        r#"{"type":"confirm_end_recovery","terminal":"hc:t1","offer":1}"#,
     ] {
         let request = format!(
             r#"{{"type":"space_management","request":8,"host_id":"host","instance":"core","op":{op}}}"#
@@ -381,10 +383,16 @@ fn space_management_receipt_records_must_be_closed_objects() {
             r#"["work","/work"]"#,
         ),
         (
-            r#"{"type":"close_preview","offer":1,"space":{"id":"sp1","name":"Project","folder":"/work"},"terminals":[RECORD]}"#,
+            r#"{"type":"close_preview","offer":1,"space":{"id":"sp1","name":"Project","folder":"/work"},"terminals":[RECORD],"dependents":[]}"#,
             r#""id":"t1","name":"Shell","attention":null"#,
             r#""attention":null"#,
             r#"["t1","Shell",null]"#,
+        ),
+        (
+            r#"{"type":"end_recovery_preview","terminal":"hc:t1","offer":1,"dependents":[RECORD]}"#,
+            r#""terminal":{"id":"hc:t2","name":"Shell","attention":null},"space_name":"Other""#,
+            r#""space_name":"Other""#,
+            r#"[{"id":"hc:t2","name":"Shell","attention":null},"Other"]"#,
         ),
         (
             r#"{"type":"close_incomplete","space":{"id":"sp1","name":"Project","folder":"/work"},"ended_count":0,"remaining":[RECORD],"message":"check sessions"}"#,
@@ -422,8 +430,9 @@ fn space_management_receipts_reject_unknown_and_invalid_outcomes() {
         r#"{"type":"refused","code":"busy","message":"no","effect":"unknown"}"#.into(),
         r#"{"type":"directory","path":"/","entries":[],"truncated":false}"#.into(),
         r#"{"type":"inventory","spaces":[{"id":"sp1","name":"Project","folder":"/work","tabs":[]}]}"#.into(),
-        format!(r#"{{"type":"close_preview","offer":1,"space":{space},"terminals":[{{"id":"hc:t1","name":"Shell"}}]}}"#),
-        format!(r#"{{"type":"close_preview","offer":1,"space":{space},"terminals":[{{"id":"hc:t1","name":"Shell","attention":"idle"}}]}}"#),
+        format!(r#"{{"type":"close_preview","offer":1,"space":{space},"terminals":[]}}"#),
+        format!(r#"{{"type":"close_preview","offer":1,"space":{space},"terminals":[{{"id":"hc:t1","name":"Shell"}}],"dependents":[]}}"#),
+        format!(r#"{{"type":"close_preview","offer":1,"space":{space},"terminals":[{{"id":"hc:t1","name":"Shell","attention":"idle"}}],"dependents":[]}}"#),
         format!(r#"{{"type":"closed","space":{space},"ended_count":4294967296}}"#),
         format!(r#"{{"type":"space_inspection","space":{space},"empty":false}}"#),
         format!(r#"{{"type":"space_inspection","space":{space},"empty":false,"offer":1}}"#),
