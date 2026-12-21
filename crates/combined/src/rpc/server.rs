@@ -27,18 +27,18 @@ use combine_protocol::{
     PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened,
     PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus,
     Renderer, ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh,
-    SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult, SpacePlugins,
-    SubscriptionDelivery, TermId, WireMessage,
+    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode,
+    SpaceManagementResult, SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
 use futures::StreamExt;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinError;
 use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
-use super::connection::{self, ConnEvent, WriterCmd};
+use super::connection::{self, ConnEvent, ManagementWire, WriterCmd};
 use super::flush::{FlushAt, FlushSchedule};
 use super::layout_lane::{LayoutIo, LayoutOutcome, LayoutQueued, LayoutWork, WatchSetup};
 use super::mcp_channel::{self, ChannelStart, McpLink, Offer};
@@ -78,12 +78,13 @@ use crate::model::{
     TileId,
 };
 use crate::ports::{
-    BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, HostTrust, HostTrustSnapshot, LoaderEmission, LoaderEmitError, LoaderEngine,
-    LoaderEngineError, LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun,
-    LoaderView, LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, PromptOutcome, RunFence,
-    ScheduledLoaderRequest, ScheduledViewOutcome, StoreError, TerminalBackend, Trace, TrustState,
-    TrustWriteError, WallClock,
+    space_management_refused, BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError,
+    DiagramVerdict, FileChange, FileMark, HostDirectories, HostTrust, HostTrustSnapshot,
+    LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
+    LoaderPreflight, LoaderRequest, LoaderRun, LoaderView, LoaderViewKey, LoaderViewReceipt,
+    LoaderViewVerdict, PromptOutcome, ReadHostDirectory, RunFence, ScheduledLoaderRequest,
+    ScheduledViewOutcome, SpaceManagementAnswer, SpaceManagementProof, SpaceManagementWork,
+    StoreError, TerminalBackend, Trace, TrustState, TrustWriteError, WallClock,
 };
 #[cfg(feature = "test-support")]
 use crate::ports::{LoaderEmitProbe, LoaderMailbox};
@@ -122,6 +123,9 @@ const DETAIL_APPROVAL_HOLD_MAX: Millis = Millis(10_000);
 const SETTING_SAVES_MAX: usize = 4;
 /// How many `send_prompt` requests a connection may have running.
 const PROMPT_REQUESTS_MAX: usize = 4;
+const MANAGEMENT_WORKERS: usize = 4;
+const MANAGEMENT_REPLIES: usize = 16;
+pub(super) const MANAGEMENT_OFFER_TTL: Duration = Duration::from_secs(60);
 /// The `request_page` requests a connection may have admitted and not answered.
 const PAGE_REQUESTS_MAX: usize = 4;
 /// The number of View emit debits in any rolling second for a panel and connection.
@@ -187,6 +191,7 @@ struct ConnState {
     spawn_out: VecDeque<DaemonMessage>,
     /// Replies to `end_terminal` and `remove_terminal`, in the order they arose.
     terminal_out: VecDeque<DaemonMessage>,
+    management: ManagementConnection,
     /// The connection's MCP channel, once its `mcp_open` was accepted. Dropping it closes the
     /// channel.
     mcp: Option<McpLink>,
@@ -242,6 +247,214 @@ struct ConnState {
     /// The connection's last message is queued and its input is ignored. It still counts
     /// toward `max_connections` until its writer reports the socket closed.
     closing: bool,
+}
+
+#[derive(Default)]
+struct ManagementConnection {
+    wire: Arc<ManagementWire>,
+    replies: VecDeque<DaemonMessage>,
+    running: Option<u64>,
+    issuing: Option<u64>,
+    offer: Option<ManagementOffer>,
+}
+
+impl ManagementConnection {
+    fn retire_offer(&mut self) {
+        self.issuing = None;
+        self.offer = None;
+    }
+
+    fn close(&mut self) {
+        self.wire.open.store(false, Ordering::SeqCst);
+        self.retire_offer();
+    }
+
+    fn reply(&mut self, request: RequestId, result: SpaceManagementOutcome) {
+        self.replies.push_back(management_receipt(request, result));
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum OfferKind {
+    Close,
+    StartShell,
+}
+
+struct ManagementOffer {
+    serial: u64,
+    kind: OfferKind,
+    space: String,
+    instance: String,
+    expires: Instant,
+    proof: SpaceManagementProof,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManagementAccess {
+    Read,
+    Authorize,
+    Mutate,
+}
+
+struct ManagementLane {
+    directories: Arc<dyn HostDirectories>,
+    workers: Arc<Semaphore>,
+    running: FuturesUnordered<BoxFuture<'static, ManagementDone>>,
+    serial: u64,
+    readers: usize,
+    writing: bool,
+}
+
+impl ManagementLane {
+    fn new(directories: Arc<dyn HostDirectories>) -> Self {
+        Self {
+            directories,
+            workers: Arc::new(Semaphore::new(MANAGEMENT_WORKERS)),
+            running: FuturesUnordered::new(),
+            serial: 0,
+            readers: 0,
+            writing: false,
+        }
+    }
+
+    fn blocked(&self, access: ManagementAccess) -> bool {
+        match access {
+            ManagementAccess::Read => false,
+            ManagementAccess::Authorize => self.writing,
+            ManagementAccess::Mutate => self.writing || self.readers != 0,
+        }
+    }
+
+    fn enter(&mut self, access: ManagementAccess) {
+        match access {
+            ManagementAccess::Read => {}
+            ManagementAccess::Authorize => self.readers += 1,
+            ManagementAccess::Mutate => self.writing = true,
+        }
+    }
+
+    fn leave(&mut self, access: ManagementAccess) {
+        match access {
+            ManagementAccess::Read => {}
+            ManagementAccess::Authorize => self.readers -= 1,
+            ManagementAccess::Mutate => self.writing = false,
+        }
+    }
+}
+
+fn management_access(op: &SpaceManagementOp) -> ManagementAccess {
+    use SpaceManagementOp::*;
+    match op {
+        Inventory {} | Browse { .. } => ManagementAccess::Read,
+        PreviewClose { .. } | InspectSpace { .. } | CheckEndRecovery { .. } => {
+            ManagementAccess::Authorize
+        }
+        Create { .. } | Close { .. } | StartShell { .. } => ManagementAccess::Mutate,
+    }
+}
+
+fn use_management_offer(
+    slot: &mut Option<ManagementOffer>,
+    op: &SpaceManagementOp,
+    instance: &str,
+) -> Result<Option<SpaceManagementProof>, SpaceManagementRefusalCode> {
+    use SpaceManagementOp::*;
+    use SpaceManagementRefusalCode::{StaleEmptyCheck, StalePreview};
+    let (kind, space, serial, stale) = match op {
+        Close { space, offer } => (OfferKind::Close, space, *offer, StalePreview),
+        StartShell { space, offer } => (OfferKind::StartShell, space, *offer, StaleEmptyCheck),
+        _ => return Ok(None),
+    };
+    let now = Instant::now();
+    if slot.as_ref().is_some_and(|entry| entry.expires <= now) {
+        *slot = None;
+    }
+    if !slot.as_ref().is_some_and(|entry| {
+        entry.kind == kind
+            && entry.space == *space
+            && entry.serial == serial
+            && entry.instance == instance
+    }) {
+        return Err(stale);
+    }
+    Ok(slot.take().map(|entry| entry.proof))
+}
+
+struct ManagementDone {
+    conn: ConnectionId,
+    request: RequestId,
+    serial: u64,
+    instance: String,
+    access: ManagementAccess,
+    answer: Result<Option<SpaceManagementAnswer>, JoinError>,
+}
+
+fn management_receipt(request: RequestId, result: SpaceManagementOutcome) -> DaemonMessage {
+    DaemonMessage::SpaceManagementResult(SpaceManagementResult { request, result })
+}
+
+fn management_directories(
+    directories: Arc<dyn HostDirectories>,
+    worker: OwnedSemaphorePermit,
+) -> Box<ReadHostDirectory> {
+    let worker = Arc::new(worker);
+    Box::new(move |path, mode| {
+        let dirs = Arc::clone(&directories);
+        let worker = Arc::clone(&worker);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let _worker = worker;
+                dirs.read(path, mode)
+            })
+            .await
+            .map_err(|_| SpaceManagementRefusalCode::Unavailable)?
+        })
+    })
+}
+
+fn management_answer_fits(request: RequestId, answer: &SpaceManagementOutcome) -> bool {
+    management_receipt(request, answer.clone()).encode().is_ok()
+}
+
+/// A directory alone may be trimmed. Mutations must have bounded all exact receipts
+/// before the first possible send; if that invariant fails, close instead of lying.
+fn fit_management_answer(
+    request: RequestId,
+    access: ManagementAccess,
+    answer: SpaceManagementAnswer,
+) -> Option<SpaceManagementAnswer> {
+    use SpaceManagementOutcome as Reply;
+    if management_answer_fits(request, &answer.result) {
+        return Some(answer);
+    }
+    if let Reply::Directory {
+        path,
+        parent,
+        entries,
+        ..
+    } = answer.result
+    {
+        let prefix = |n: usize| Reply::Directory {
+            path: path.clone(),
+            parent: parent.clone(),
+            entries: entries[..n].to_vec(),
+            truncated: true,
+        };
+        if management_answer_fits(request, &prefix(0)) {
+            let (mut lo, mut hi) = (0, entries.len());
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if management_answer_fits(request, &prefix(mid)) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return Some(prefix(lo).into());
+        }
+    }
+    (access != ManagementAccess::Mutate)
+        .then(|| space_management_refused(SpaceManagementRefusalCode::Limit).into())
 }
 
 /// A reply owed on the panel control lane.
@@ -931,6 +1144,7 @@ enum LayoutOut {
 }
 
 enum Wake {
+    Management(ManagementDone),
     Shutdown,
     Accept(io::Result<UnixStream>),
     Inbox(ConnEvent),
@@ -1243,6 +1457,7 @@ type Checking = FuturesUnordered<BoxFuture<'static, CheckDone>>;
 
 struct Server {
     driver: Driver,
+    management: ManagementLane,
     terminals: TerminalList,
     host_id: HostId,
     ids: IdReservation,
@@ -1458,6 +1673,7 @@ pub async fn serve_watched(
         file_store,
         layout_timing,
         project_dirs,
+        host_directories,
         diagram_check,
         wall_clock,
         scratch,
@@ -1526,6 +1742,7 @@ pub async fn serve_watched(
     watch_retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut server = Server {
         driver,
+        management: ManagementLane::new(host_directories),
         terminals,
         host_id,
         ids,
@@ -2816,6 +3033,7 @@ impl Server {
                 () = &mut shutdown => Wake::Shutdown,
                 accepted = self.listener.accept() => Wake::Accept(accepted.map(|(stream, _)| stream)),
                 Some(event) = self.inbox.recv() => Wake::Inbox(event),
+                Some(done) = self.management.running.next(), if !self.management.running.is_empty() => Wake::Management(done),
                 () = std::future::poll_fn(|cx| self.driver.poll_event(cx, clock.now())) => Wake::Driver,
                 item = next_item(&mut self.watch), if self.watch.is_some() => Wake::Watch(item),
                 item = next_item(&mut self.changes), if self.changes.is_some() => Wake::File(item),
@@ -2852,6 +3070,7 @@ impl Server {
                     tokio::time::sleep(ACCEPT_BACKOFF).await;
                 }
                 Wake::Inbox(event) => self.handle_event(event),
+                Wake::Management(done) => self.finish_management(done),
                 Wake::Driver => {}
                 Wake::Watch(Some(event)) => {
                     self.terminals.apply_event(&event);
@@ -3022,7 +3241,20 @@ impl Server {
                     let setup = lane_result(result, "the watch setup was cancelled")?;
                     self.apply_watch_setup(setup);
                 }
-                Wake::Housekeeping => self.driver.core_mut().tick(self.clock.now()),
+                Wake::Housekeeping => {
+                    self.driver.core_mut().tick(self.clock.now());
+                    let now = Instant::now();
+                    for state in self.conns.values_mut() {
+                        if state
+                            .management
+                            .offer
+                            .as_ref()
+                            .is_some_and(|offer| offer.expires <= now)
+                        {
+                            state.management.offer = None;
+                        }
+                    }
+                }
                 Wake::WatchRetry => self.retry_watches(),
             }
             self.accept_selection_changes();
@@ -3093,6 +3325,7 @@ impl Server {
         let (writer, commands) = mpsc::channel(WRITER_QUEUE);
         let results_unwritten = Arc::new(AtomicUsize::new(0));
         let batches_unwritten = Arc::new(AtomicUsize::new(0));
+        let management = ManagementConnection::default();
         let started = connection::spawn(connection::Spawn {
             conn,
             stream,
@@ -3103,6 +3336,7 @@ impl Server {
             admitted,
             results_unwritten: Arc::clone(&results_unwritten),
             batches_unwritten: Arc::clone(&batches_unwritten),
+            management: Arc::clone(&management.wire),
         });
         if let Err(error) = started {
             eprintln!("combined: cannot start a connection thread: {error}");
@@ -3124,6 +3358,7 @@ impl Server {
                 layout_stale: false,
                 spawn_out: VecDeque::new(),
                 terminal_out: VecDeque::new(),
+                management,
                 panel_out: VecDeque::new(),
                 selection_out: VecDeque::new(),
                 detail: DetailConnection::default(),
@@ -3215,29 +3450,7 @@ impl Server {
                             group,
                         );
                     }
-                    ClientMessage::SpaceManagement(manage) => {
-                        let (code, message) = if self.conns[&conn].mcp.is_some() {
-                            (
-                                SpaceManagementRefusalCode::Unavailable,
-                                "space management is not available on an MCP channel",
-                            )
-                        } else {
-                            (
-                                SpaceManagementRefusalCode::UnsupportedHost,
-                                "this host does not support herdr space management",
-                            )
-                        };
-                        self.queue_terminal_out(
-                            conn,
-                            DaemonMessage::SpaceManagementResult(SpaceManagementResult {
-                                request: manage.request,
-                                result: SpaceManagementOutcome::Refused {
-                                    code,
-                                    message: message.into(),
-                                },
-                            }),
-                        );
-                    }
+                    ClientMessage::SpaceManagement(manage) => self.manage_spaces(conn, manage),
                     ClientMessage::GetPanel(get) => self.get_panel(conn, get),
                     ClientMessage::GetPanelResult(get) => self.get_panel_result(conn, get),
                     ClientMessage::GetKind(get) => self.get_kind(conn, get),
@@ -3369,6 +3582,8 @@ impl Server {
                 state.layout_stale = false;
                 state.spawn_out.clear();
                 state.terminal_out.clear();
+                state.management.close();
+                state.management.replies.clear();
                 state.panel_out.clear();
                 state.selection_out.clear();
                 state.detail.kinds.clear();
@@ -3427,6 +3642,168 @@ impl Server {
                 }
             }
         }
+    }
+
+    fn manage_spaces(&mut self, conn: ConnectionId, manage: SpaceManagement) {
+        use SpaceManagementOp::{InspectSpace, PreviewClose};
+        use SpaceManagementRefusalCode::{Busy, HostChanged, Limit, Unavailable, UnsupportedHost};
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let request = manage.request;
+        let management = &mut state.management;
+        let replacing = matches!(manage.op, PreviewClose { .. } | InspectSpace { .. });
+        if replacing {
+            management.retire_offer();
+        }
+        let limit = self.options.watch_answer_limit.min(MANAGEMENT_REPLIES);
+        if management.wire.replies.load(Ordering::SeqCst) >= limit {
+            eprintln!("combined: connection {} left {limit} space management replies unread; disconnecting", conn.0);
+            self.driver.core_mut().disconnect(conn, self.clock.now());
+            self.remove(conn);
+            return;
+        }
+        management.wire.replies.fetch_add(1, Ordering::SeqCst);
+        let backend = self.driver.backend();
+        let access = management_access(&manage.op);
+        let refusal = if state.mcp.is_some() || !management.wire.open.load(Ordering::SeqCst) {
+            Some(Unavailable)
+        } else if manage.host_id != self.host_id {
+            Some(HostChanged)
+        } else if !backend.supports_space_management() || backend.instance().is_none() {
+            Some(UnsupportedHost)
+        } else if backend.instance().as_deref() != Some(&manage.instance) {
+            Some(HostChanged)
+        } else if management.running.is_some() || self.management.blocked(access) {
+            Some(Busy)
+        } else {
+            None
+        };
+        let refuse = |state: &mut ManagementConnection, code| {
+            state.reply(request, space_management_refused(code));
+        };
+        if let Some(code) = refusal {
+            return refuse(management, code);
+        }
+        let Ok(worker) = Arc::clone(&self.management.workers).try_acquire_owned() else {
+            return refuse(management, Busy);
+        };
+        let Some(serial) = self.management.serial.checked_add(1) else {
+            return refuse(management, Limit);
+        };
+        let proof = match use_management_offer(&mut management.offer, &manage.op, &manage.instance)
+        {
+            Ok(proof) => proof,
+            Err(stale) => return refuse(management, stale),
+        };
+        self.management.serial = serial;
+        management.running = Some(serial);
+        management.issuing = replacing.then_some(serial);
+        self.management.enter(access);
+        let instance = manage.instance;
+        let work = SpaceManagementWork {
+            instance: instance.clone(),
+            op: manage.op,
+            offer: serial,
+            proof,
+        };
+        let backend = Arc::clone(backend);
+        let directories = Arc::clone(&self.management.directories);
+        let wire = Arc::clone(&management.wire);
+        let task = tokio::spawn(async move {
+            // This is the start cutoff. Disconnect can still withdraw work before this point;
+            // once started, it finishes on its original pin, even with nobody listening.
+            if !wire.open.load(Ordering::SeqCst) {
+                return Some(space_management_refused(Unavailable).into());
+            }
+            let read = management_directories(directories, worker);
+            let answer = backend.manage_spaces(work, read.as_ref()).await;
+            fit_management_answer(request, access, answer)
+        });
+        self.management.running.push(Box::pin(async move {
+            ManagementDone {
+                conn,
+                request,
+                serial,
+                instance,
+                access,
+                answer: task.await,
+            }
+        }));
+    }
+
+    fn finish_management(&mut self, done: ManagementDone) {
+        #[cfg(not(feature = "test-support"))]
+        let offer_ttl = MANAGEMENT_OFFER_TTL;
+        #[cfg(feature = "test-support")]
+        let offer_ttl = self.options.management_offer_ttl;
+        let ManagementDone {
+            conn,
+            request,
+            serial,
+            instance,
+            access,
+            answer,
+        } = done;
+        let live = self
+            .conns
+            .get_mut(&conn)
+            .filter(|state| !state.closing && state.management.running == Some(serial));
+        if let Some(state) = live {
+            let management = &mut state.management;
+            management.running = None;
+            let can_offer = management.issuing.take() == Some(serial)
+                && management.wire.open.load(Ordering::SeqCst)
+                && self.driver.backend().instance().as_deref() == Some(&instance);
+            match answer {
+                Ok(Some(mut answer)) => {
+                    use SpaceManagementOutcome::{ClosePreview, SpaceInspection};
+                    let offered = match &answer.result {
+                        ClosePreview { offer, space, .. } if *offer == serial => {
+                            Some((OfferKind::Close, space))
+                        }
+                        SpaceInspection {
+                            offer: Some(offer),
+                            space,
+                            ..
+                        } if *offer == serial => Some((OfferKind::StartShell, space)),
+                        _ => None,
+                    };
+                    if let Some((kind, space)) = offered {
+                        if let Some(proof) = answer.proof.take().filter(|_| can_offer) {
+                            management.offer = Some(ManagementOffer {
+                                serial,
+                                kind,
+                                space: space.id.clone(),
+                                instance,
+                                expires: Instant::now() + offer_ttl,
+                                proof,
+                            });
+                        } else {
+                            let code = match kind {
+                                OfferKind::Close => SpaceManagementRefusalCode::StalePreview,
+                                OfferKind::StartShell => {
+                                    SpaceManagementRefusalCode::StaleEmptyCheck
+                                }
+                            };
+                            answer.result = space_management_refused(code);
+                        }
+                    }
+                    management.reply(request, answer.result);
+                }
+                result => {
+                    if let Err(error) = result {
+                        eprintln!("combined: space management worker failed: {error}");
+                    } else {
+                        eprintln!("combined: space management mutation receipt exceeded one frame");
+                    }
+                    self.driver.core_mut().disconnect(conn, self.clock.now());
+                    self.remove(conn);
+                }
+            }
+        }
+        // Authorizing reads stay admitted through installation or discard of their offers.
+        self.management.leave(access);
     }
 
     /// Opens the connection's MCP channel, or answers why not. It never blocks: the tool thread
@@ -3503,6 +3880,7 @@ impl Server {
         };
         displace_detail(state);
         state.mcp = Some(link);
+        state.management.close();
         self.mcp_slots += 1;
         self.stats.mcp_started();
         self.ensure_mcp_space(&space);
@@ -5157,6 +5535,7 @@ impl Server {
         self.client_answers
             .retain(|answer| answer.call.conn != conn);
         if let Some(state) = self.conns.remove(&conn) {
+            state.management.wire.open.store(false, Ordering::SeqCst);
             self.stats.removed();
             let _ = state.socket.shutdown(Shutdown::Both);
             if state.mcp.is_some() {
@@ -5207,6 +5586,7 @@ impl Server {
                 || state.layout_stale
                 || !state.spawn_out.is_empty()
                 || !state.terminal_out.is_empty()
+                || !state.management.replies.is_empty()
                 || !state.panel_out.is_empty()
                 || !state.selection_out.is_empty()
                 || state.detail.retired.is_some()
@@ -7281,6 +7661,7 @@ impl Server {
             }
             batch.extend(state.spawn_out.drain(..));
             batch.extend(state.terminal_out.drain(..));
+            batch.extend(state.management.replies.drain(..));
             let private = if opening.is_none() && !detail_snapshot_invalid {
                 state.detail.active.as_ref()
             } else {
@@ -8253,6 +8634,56 @@ fn layout_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn management_directory_wait_can_end_before_its_worker_slot_is_free() {
+        use crate::ports::{DirectoryRead, HostDirectory};
+
+        struct HeldDirectory {
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            release: Mutex<thread_channel::Receiver<()>>,
+        }
+
+        impl HostDirectories for HeldDirectory {
+            fn read(
+                &self,
+                _: String,
+                _: DirectoryRead,
+            ) -> Result<HostDirectory, SpaceManagementRefusalCode> {
+                self.entered
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                let _ = self.release.lock().unwrap().recv();
+                Err(SpaceManagementRefusalCode::Unavailable)
+            }
+        }
+
+        let (entered, wait) = oneshot::channel();
+        let (release, held) = thread_channel::channel();
+        let workers = Arc::new(Semaphore::new(1));
+        let reader = management_directories(
+            Arc::new(HeldDirectory {
+                entered: Mutex::new(Some(entered)),
+                release: Mutex::new(held),
+            }),
+            Arc::clone(&workers).try_acquire_owned().unwrap(),
+        );
+        let task = tokio::spawn(reader("/work".into(), DirectoryRead::Check));
+        drop(reader);
+        wait.await.unwrap();
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        assert!(
+            workers.try_acquire().is_err(),
+            "the blocking read still has its worker"
+        );
+        release.send(()).unwrap();
+        let _worker = workers.acquire().await.unwrap();
+    }
 
     fn refusal_answer(refusal: PageRefusal) -> DaemonMessage {
         page_refusal_answer(

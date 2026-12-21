@@ -3,18 +3,100 @@
 //! A [`TermId`] is `<prefix>:<address>`. The prefix is fixed per backend and the address is
 //! non-empty. Outside the adapter the ID is opaque: nothing here or in core parses it.
 
-use std::fmt;
+use std::{any::Any, fmt};
 
 use async_trait::async_trait;
 use combine_protocol::{
     AttachRequestOptions, BackendGeneration, CloseReason, Display, Fidelity, OwnershipGeneration,
+    SpaceDirectoryEntry, SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode,
     TermId,
 };
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
 use crate::model::{SpawnSpec, TermEvent, TermInfo};
 
 pub type BackendResult<T> = Result<T, BackendError>;
+
+/// Host filesystem metadata, separate from project paths and `.workspace` reads.
+pub trait HostDirectories: Send + Sync {
+    fn read(
+        &self,
+        path: String,
+        mode: DirectoryRead,
+    ) -> Result<HostDirectory, SpaceManagementRefusalCode>;
+}
+
+#[derive(Clone, Copy)]
+pub enum DirectoryRead {
+    Check,
+    Browse,
+}
+
+pub struct HostDirectory {
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<SpaceDirectoryEntry>,
+    pub truncated: bool,
+}
+
+/// The daemon supplies this lane so a blocking directory read can outlive its caller's
+/// deadline without giving up the worker slot it occupies.
+pub type ReadHostDirectory = dyn Fn(
+        String,
+        DirectoryRead,
+    ) -> BoxFuture<'static, Result<HostDirectory, SpaceManagementRefusalCode>>
+    + Send
+    + Sync;
+
+/// Backend-owned facts, carried only inside a one-use, connection-bound server offer.
+pub type SpaceManagementProof = Box<dyn Any + Send>;
+
+pub struct SpaceManagementWork {
+    pub instance: String,
+    pub op: SpaceManagementOp,
+    pub offer: u64,
+    pub proof: Option<SpaceManagementProof>,
+}
+
+pub struct SpaceManagementAnswer {
+    pub result: SpaceManagementOutcome,
+    pub proof: Option<SpaceManagementProof>,
+}
+
+impl From<SpaceManagementOutcome> for SpaceManagementAnswer {
+    fn from(result: SpaceManagementOutcome) -> Self {
+        Self {
+            result,
+            proof: None,
+        }
+    }
+}
+
+pub fn space_management_refused(code: SpaceManagementRefusalCode) -> SpaceManagementOutcome {
+    use SpaceManagementRefusalCode::*;
+    let message = match code {
+        UnsupportedHost => "This host does not support space management.",
+        HostChanged => "The selected host or backend instance changed.",
+        LayoutMissing => "The host has no layout document.",
+        LayoutUnreadable => "The host's layout document could not be used.",
+        InvalidDirectory => "Choose an existing, readable absolute directory on the host.",
+        InvalidName => "Enter a name of 1–256 bytes without control characters.",
+        UnknownSpace => "The space is no longer in the layout.",
+        AmbiguousOwnership => "The current terminal ownership could not be verified.",
+        StalePreview => "Preview the space again before closing it.",
+        StaleEmptyCheck => "Inspect the space again before starting a shell.",
+        SpaceNotEmpty => "The space already has a live terminal.",
+        LayoutConflict => "The layout kept changing. Refresh before trying again.",
+        Busy => "Another space management operation is in progress.",
+        Limit => "The space management request or answer exceeds a limit.",
+        Unavailable => "Space management is unavailable on this connection or host.",
+    };
+    SpaceManagementOutcome::Refused {
+        code,
+        message: message.into(),
+    }
+}
 
 /// An attachment's events, each paired with the backend generation that produced it.
 pub type AttachEvents = BoxStream<'static, (BackendGeneration, AttachEvent)>;
@@ -178,6 +260,18 @@ pub trait TerminalBackend: Send + Sync {
     /// Takes an exited terminal off the backend's list; the watch then reports it Lost.
     /// Err(StillRunning) while its program runs; Ok when the backend no longer has it.
     async fn remove(&self, id: &TermId) -> BackendResult<()>;
+    /// Whether this backend implements host-level space management at all. Its live
+    /// capabilities and pin must still be checked on each operation.
+    fn supports_space_management(&self) -> bool {
+        false
+    }
+    async fn manage_spaces(
+        &self,
+        _work: SpaceManagementWork,
+        _directories: &ReadHostDirectory,
+    ) -> SpaceManagementAnswer {
+        space_management_refused(SpaceManagementRefusalCode::UnsupportedHost).into()
+    }
     /// Pastes text into the program and submits it, as a person sending a message would. Never
     /// forces past a blocked program. `Err(InvalidRequest)` without `prompt_delivery`.
     async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome>;

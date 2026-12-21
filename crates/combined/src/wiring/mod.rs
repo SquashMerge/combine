@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::adapters::fs::config as config_file;
 use crate::adapters::fs::config::DaemonConfigFile;
 use crate::adapters::fs::data_dir::DataDir;
-use crate::adapters::fs::file_store::FsFileStore;
+use crate::adapters::fs::file_store::{FsFileStore, FsHostDirectories};
 use crate::adapters::fs::git_probe::FsGitProbe;
 use crate::adapters::fs::host_id;
 use crate::adapters::fs::host_trust::FsHostTrust;
@@ -248,6 +248,7 @@ pub fn server_parts_with_panels(
         file_store,
         layout_timing,
         project_dirs: Box::new(FsProjectDirs),
+        host_directories: Arc::new(FsHostDirectories),
         diagram_check: panels.diagram_check,
         wall_clock: panels.wall_clock,
         scratch: panels.scratch,

@@ -18,6 +18,7 @@ mod jsonrpc;
 mod pair;
 mod put;
 mod send;
+mod space_management;
 mod status;
 mod watch;
 
@@ -40,7 +41,7 @@ use self::pair::{OpenError, OpenParams};
 use crate::model::{SpawnSpec, TermEvent, TermInfo};
 use crate::ports::{
     AttachOptions, Attachment, BackendError, BackendResult, Capabilities, PromptOutcome, PutResult,
-    TerminalBackend,
+    ReadHostDirectory, SpaceManagementAnswer, SpaceManagementWork, TerminalBackend,
 };
 
 pub use self::caller::HerdrCoreCallerIdentity;
@@ -301,6 +302,18 @@ impl TerminalBackend for HerdrCoreBackend {
 
     fn instance(&self) -> Option<String> {
         self.env.core_id.clone()
+    }
+
+    fn supports_space_management(&self) -> bool {
+        true
+    }
+
+    async fn manage_spaces(
+        &self,
+        work: SpaceManagementWork,
+        directories: &ReadHostDirectory,
+    ) -> SpaceManagementAnswer {
+        space_management::manage(&self.env, work, directories).await
     }
 
     fn capabilities(&self) -> Capabilities {

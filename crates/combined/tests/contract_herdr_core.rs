@@ -341,6 +341,14 @@ fn spawn_terminal_names_adopted_tabs_on_herdr_core() {
 }
 
 #[test]
+fn space_management_roundtrip() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    daemon_lane::run("space_management_roundtrip", daemon_lane::space_management);
+}
+
+#[test]
 fn two_panels_recover_across_a_herdr_core_restart() {
     if herdr_core_target::lane().is_err() {
         return;
