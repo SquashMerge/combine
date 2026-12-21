@@ -346,8 +346,9 @@ function pluginView(
       glyph: 'cross',
       word: 'Failed',
       lines,
-      // With a result offered but not yet drawn, the panel is still loading it.
-      retryable: announcement === null,
+      // With a result offered but not yet drawn, the panel is still loading it. A Retry names
+      // the failed run shown, which only a loader failure has.
+      retryable: announcement === null && plugin.failedGeneration !== undefined,
     });
   }
   if (announcement === null) return plugin.selectionEmpty === true

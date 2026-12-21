@@ -698,6 +698,7 @@ it('offers Retry on a private View whose first run failed, through the modal por
   const failing = view(0, 'issue-detail', 'combine/issue_detail@1', { state: 'failed',
     error: { code: 'source_timeout', message: 'gh timed out', line: null, column: null, snippet: null } });
   failing.plugin.announcement = null;
+  failing.plugin.failedGeneration = parseDecimalU64('6');
   const modal = renderModal([failing]);
   const heading = screen.getByRole('heading', { name: 'Issue detail' });
   expect(document.activeElement).toBe(heading);
@@ -710,7 +711,7 @@ it('offers Retry on a private View whose first run failed, through the modal por
   expect(modal.port.refreshRequests).toHaveLength(1);
   const [sent] = modal.port.refreshRequests;
   expect(sent).toMatchObject({ hostId: HOST_A, nativeSession: scope.nativeSession, space: '/work',
-    panel: failing.panel, provenance: 'gesture' });
+    panel: failing.panel, targetGeneration: '6', provenance: 'gesture' });
   expect(sent).not.toHaveProperty('resultId');
   // A private handle names one target for its life: its Retry names no revision.
   expect(sent).not.toHaveProperty('revision');

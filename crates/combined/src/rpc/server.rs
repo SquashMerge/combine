@@ -4097,19 +4097,23 @@ impl Server {
             let Some(result_id) = result_id else {
                 // A retry of a panel the connection was offered no result for (#425): the
                 // connection's ordinary explicit refresh, behind the same fences, bound to the
-                // failure it was shown. A placed panel's retry names the revision that failed;
-                // a private handle is one target for its life and names none.
+                // failure it was shown. It names that failed run's target generation, and a
+                // placed panel's retry the revision that failed; a private handle is one target
+                // for its life and names none.
                 let shown = if private.is_some() {
                     shown_revision.is_none()
                 } else {
                     shown_revision == Some(revision)
                 };
-                if !shown || offers.contains_key(&panel) {
+                let Some(failed_generation) = target_generation.filter(|_| shown) else {
+                    return Ok(None);
+                };
+                if offers.contains_key(&panel) {
                     return Ok(None);
                 }
                 return self
                     .scheduler
-                    .retry_failed(&space, &panel, conn, now)
+                    .retry_failed(&space, &panel, conn, failed_generation, now)
                     .map_err(|why| panel_refresh_refusal(&panel, why));
             };
             let mut offer = offers

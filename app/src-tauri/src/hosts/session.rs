@@ -1460,6 +1460,7 @@ mod tests {
                     refresh: None,
                     announcement: None,
                     selection_empty: false,
+                    failed_generation: None,
                 },
             }],
         })

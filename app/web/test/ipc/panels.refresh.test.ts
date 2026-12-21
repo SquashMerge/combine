@@ -274,13 +274,14 @@ it('does not share the legacy request-ID inbox with paging or generic errors', a
   expect(state).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: error.code, message: error.message }));
 });
 
-it('sends a Retry (#425) with no result ID or generation in the exact contract shape', async () => {
+it('sends a Retry (#425) with no result ID, naming the failed run and revision, in the exact contract shape', async () => {
   const { requestPanelRefreshRetryInvoke: retry } = JSON.parse(
     readFileSync(resolve(import.meta.dirname, '../fixtures/ipc-contract.json'), 'utf8'),
   ) as { requestPanelRefreshRetryInvoke: { args: PanelRefreshRequest & { token: string }; ack: null } };
   const { token, ...request } = retry.args;
   expect(request).not.toHaveProperty('resultId');
-  expect(request).not.toHaveProperty('targetGeneration');
+  expect(request).toHaveProperty('targetGeneration');
+  expect(request).toHaveProperty('revision');
   vi.spyOn(crypto, 'getRandomValues').mockImplementation((bytes) => {
     (bytes as Uint8Array).set(token.match(/../g)!.map((byte) => parseInt(byte, 16)));
     return bytes;

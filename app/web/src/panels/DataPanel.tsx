@@ -171,6 +171,7 @@ function retryFingerprint(entry: PanelEntry, session: number, native: DecimalU64
   const offer = plugin?.announcement ?? null;
   return JSON.stringify([
     session, native ?? null, connected, revision, state, error?.code ?? null, error?.message ?? null,
+    plugin?.failedGeneration ?? null,
     offer?.resultId ?? null, offer?.generation ?? null, offer?.descriptorHash ?? null, offer?.mark ?? null,
   ]);
 }
@@ -672,18 +673,24 @@ function DataPanelInstance({
     const offered = watch.currentFirstPage();
     const shown = machine.plugin.drawn;
     if (offered !== null && !drawnIsOffered(shown, offered)) return;
+    const failedGeneration = latest.summary.plugin?.failedGeneration;
+    let request: PanelRefreshRequest;
+    if (offered === null || shown === null) {
+      if (failedGeneration === undefined) return;
+      request = {
+        hostId, nativeSession: native, space, panel: panelId, provenance: 'gesture',
+        // Binds the Retry to the failure shown: the failed run's target generation, and a
+        // placed panel's revision. A private handle is one target for its life and names none.
+        targetGeneration: failedGeneration,
+        ...(privateView ? {} : { revision: latest.summary.revision }),
+      };
+    } else {
+      request = {
+        hostId, nativeSession: native, space, panel: panelId, resultId: shown.resultId, provenance: 'gesture',
+        ...(offered.targetGeneration === undefined ? {} : { targetGeneration: offered.targetGeneration }),
+      };
+    }
     const from = retryFingerprint(latest, props.session, native, props.connected);
-    const request: PanelRefreshRequest = offered === null || shown === null
-      ? {
-          hostId, nativeSession: native, space, panel: panelId, provenance: 'gesture',
-          // Binds the Retry to the failure shown: a placed panel's revision. A private handle
-          // is one target for its life and names none.
-          ...(privateView ? {} : { revision: latest.summary.revision }),
-        }
-      : {
-          hostId, nativeSession: native, space, panel: panelId, resultId: shown.resultId, provenance: 'gesture',
-          ...(offered.targetGeneration === undefined ? {} : { targetGeneration: offered.targetGeneration }),
-        };
     const attempt: RetryAttempt = { controller: new AbortController(), from, phase: 'sending' };
     // The answer still counts once admission has advanced the target generation: only another
     // result, failure, session or watch ends the attempt.

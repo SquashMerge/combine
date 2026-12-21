@@ -304,12 +304,11 @@ it('only exact disconnects end outstanding private waits; tagged late replies ar
   stop();
 });
 
-it('sends a private Retry (#425) with no result ID or generation over the detail modal call', async () => {
+it('sends a private Retry (#425) with no result ID, naming the failed run, over the detail modal call', async () => {
   const { owner, stop } = await openDetail();
   const pending = owner.port.requestPanelRefresh(
-    { ...scope, panel: handle, provenance: 'gesture' }, new AbortController().signal);
-  const { resultId: _resultId, targetGeneration: _generation, ...retry } =
-    calls.request_panel_refresh!.args.call as Record<string, unknown>;
+    { ...scope, panel: handle, targetGeneration, provenance: 'gesture' }, new AbortController().signal);
+  const { resultId: _resultId, ...retry } = calls.request_panel_refresh!.args.call as Record<string, unknown>;
   expect(invoke).toHaveBeenLastCalledWith(commands.detailModalCall, {
     ...calls.request_panel_refresh!.args, call: { ...retry, callId: 1 },
   });

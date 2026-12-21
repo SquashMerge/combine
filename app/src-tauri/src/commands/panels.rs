@@ -172,6 +172,9 @@ pub struct IpcPluginPanel {
     pub announcement: Option<IpcResultAnnouncement>,
     #[serde(skip_serializing_if = "is_false")]
     pub selection_empty: bool,
+    /// The failed run a Retry names (#425), while the panel has no result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_generation: Option<DecimalU64>,
 }
 
 impl From<PluginPanel> for IpcPluginPanel {
@@ -187,6 +190,7 @@ impl From<PluginPanel> for IpcPluginPanel {
                 plugin.announcement.map(Into::into)
             },
             selection_empty: plugin.selection_empty,
+            failed_generation: plugin.failed_generation.map(DecimalU64),
         }
     }
 }
@@ -2010,6 +2014,7 @@ mod tests {
                             later_pages: Vec::new(),
                         }),
                         selection_empty: false,
+                        failed_generation: None,
                     },
                 ),
                 summary(
@@ -2027,6 +2032,7 @@ mod tests {
                         manifest_hash: None,
                         announcement: None,
                         selection_empty: false,
+                        failed_generation: None,
                     },
                 ),
             ],

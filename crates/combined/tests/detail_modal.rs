@@ -2579,13 +2579,15 @@ esac
 
     // #425: a private View whose first run failed is retried with a refresh that names no
     // result. Only the owning watch may ask; it is admitted like any explicit refresh.
+    let failed_generation = state.views[0].plugin.failed_generation;
+    assert!(failed_generation.is_some());
     let retry = |request: u64| RequestPanelRefresh {
         request: RequestId(request),
         space: space.clone(),
         panel: state.views[0].panel.clone(),
         result_id: None,
         revision: None,
-        target_generation: None,
+        target_generation: failed_generation,
         provenance: PanelRefreshProvenance::Gesture,
     };
     let (mut stranger, _) = WireClient::open(&server.socket);
@@ -4981,7 +4983,8 @@ fn d2_mounted_pr_fixtures_pass_daemon_validation() {
 }
 
 /// #425: a private View whose first run failed is retried once per failure shown: a duplicate
-/// behind the held retry is ignored, and once a result is offered a retry naming none is too.
+/// behind the held retry is ignored, a retry of the first failure can't rerun a second one, and
+/// once a result is offered a retry naming none is ignored too.
 #[test]
 fn a_private_retry_is_single_use_while_its_run_is_held() {
     let mut draw = Draw::open(
@@ -5001,26 +5004,38 @@ fn a_private_retry_is_single_use_while_its_run_is_held() {
     let slot = draw.engine.runs();
     approve(&mut draw.owner, &space, &panel, shown.manifest_hash, 5);
     assert!(draw.engine.wait_for_runs(slot + 1));
-    draw.engine.finish(
-        slot,
-        Ok(LoaderRun {
-            output: LoaderOutput::Failed(combined::ports::LoaderFailure {
-                code: combined::ports::RunErrorCode::LoaderError,
-                summary: "gh timed out".to_owned(),
-                loader_message: None,
+    let fail = |draw: &Draw, run: usize, summary: &str| {
+        draw.engine.finish(
+            run,
+            Ok(LoaderRun {
+                output: LoaderOutput::Failed(combined::ports::LoaderFailure {
+                    code: combined::ports::RunErrorCode::LoaderError,
+                    summary: summary.to_owned(),
+                    loader_message: None,
+                }),
+                trace: combined::ports::Trace::new(),
+                finished_ms: 1_800_000_000_000,
+                stream: None,
             }),
-            trace: combined::ports::Trace::new(),
-            finished_ms: 1_800_000_000_000,
-            stream: None,
-        }),
-    );
-    snapshot(&draw.owner, 3, |state| {
-        state.views.first().is_some_and(|view| {
-            view.state == PanelState::Failed && view.plugin.announcement.is_none()
-        })
-    });
+        );
+        let failed = snapshot(&draw.owner, 3, |state| {
+            state.views.first().is_some_and(|view| {
+                view.state == PanelState::Failed
+                    && view.plugin.announcement.is_none()
+                    && view
+                        .error
+                        .as_ref()
+                        .is_some_and(|error| error.message.contains(summary))
+            })
+        });
+        failed.views[0]
+            .plugin
+            .failed_generation
+            .expect("a failed private View names its failed run")
+    };
+    let first = fail(&draw, slot, "gh timed out");
 
-    let ask = |draw: &mut Draw, request: u64| {
+    let ask = |draw: &mut Draw, request: u64, failed_generation: u64| {
         draw.owner
             .send(&ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
                 request: RequestId(request),
@@ -5028,7 +5043,7 @@ fn a_private_retry_is_single_use_while_its_run_is_held() {
                 panel: panel.clone(),
                 result_id: None,
                 revision: None,
-                target_generation: None,
+                target_generation: Some(failed_generation),
                 provenance: PanelRefreshProvenance::Gesture,
             }));
         receive(&draw.owner, ANSWER_WAIT, |message| match message {
@@ -5041,18 +5056,42 @@ fn a_private_retry_is_single_use_while_its_run_is_held() {
             _ => None,
         })
     };
-    assert_eq!(ask(&mut draw, 10), PanelRefreshRequestedOutcome::Admitted);
+    assert_eq!(
+        ask(&mut draw, 9, first + 1),
+        PanelRefreshRequestedOutcome::Ignored
+    );
+    assert_eq!(
+        ask(&mut draw, 10, first),
+        PanelRefreshRequestedOutcome::Admitted
+    );
     assert!(draw.engine.wait_for_runs(slot + 2));
-    assert_eq!(ask(&mut draw, 11), PanelRefreshRequestedOutcome::Ignored);
+    assert_eq!(
+        ask(&mut draw, 11, first),
+        PanelRefreshRequestedOutcome::Ignored
+    );
     assert_eq!(
         draw.engine.runs(),
         slot + 2,
         "the duplicate started nothing"
     );
 
+    let second = fail(&draw, slot + 1, "gh timed out again");
+    assert_ne!(second, first);
+    assert_eq!(
+        ask(&mut draw, 12, first),
+        PanelRefreshRequestedOutcome::Ignored,
+        "a retry of the first failure can't rerun the second"
+    );
+    assert_eq!(draw.engine.runs(), slot + 2);
+    assert_eq!(
+        ask(&mut draw, 13, second),
+        PanelRefreshRequestedOutcome::Admitted
+    );
+    assert!(draw.engine.wait_for_runs(slot + 3));
+
     held_result(
         &draw.engine,
-        slot + 1,
+        slot + 2,
         linked_record(&draw.value, false, json!([]), json!([])),
     );
     snapshot(&draw.owner, 3, |state| {
@@ -5061,6 +5100,9 @@ fn a_private_retry_is_single_use_while_its_run_is_held() {
             .first()
             .is_some_and(|view| view.plugin.announcement.is_some())
     });
-    assert_eq!(ask(&mut draw, 12), PanelRefreshRequestedOutcome::Ignored);
-    assert_eq!(draw.engine.runs(), slot + 2);
+    assert_eq!(
+        ask(&mut draw, 14, second),
+        PanelRefreshRequestedOutcome::Ignored
+    );
+    assert_eq!(draw.engine.runs(), slot + 3);
 }

@@ -833,7 +833,7 @@ fn serde_error_text_is_capped_before_it_is_kept() {
 /// a frame-long panel ID costs the same with or without a refusal.
 #[test]
 fn a_frame_long_retry_is_bounded_whether_it_decodes_or_is_refused() {
-    let head = r#"{"type":"request_panel_refresh","request":1,"space":"/work","provenance":"#;
+    let head = r#"{"type":"request_panel_refresh","request":1,"space":"/work","target_generation":3,"provenance":"#;
     for (case, provenance, ok) in [
         ("retry gesture", "gesture", true),
         ("retry automatic", "automatic", false),

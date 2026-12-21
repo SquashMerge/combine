@@ -64,7 +64,8 @@ function entry(
   };
 }
 
-const failed = (error: PanelSummary['error'] = TIMEOUT) => entry(null, { state: 'failed', error });
+const failed = (error: PanelSummary['error'] = TIMEOUT, failedGeneration = '9') =>
+  entry(null, { state: 'failed', error, plugin: { failedGeneration: failedGeneration as DecimalU64 } });
 
 function content(resultId: string): PanelResultContent {
   const descriptor = parseDescriptor({ record_type: 'combine/log@1' });
@@ -127,10 +128,10 @@ describe('Retry on a failed panel (#425)', () => {
     expect(panel.port.refreshRequests).toHaveLength(1);
     const [sent] = panel.port.refreshRequests;
     expect(sent).toMatchObject({
-      hostId: HOST, nativeSession: NATIVE, space: '/work', panel: 'p', revision: '1', provenance: 'gesture',
+      hostId: HOST, nativeSession: NATIVE, space: '/work', panel: 'p', revision: '1', targetGeneration: '9',
+      provenance: 'gesture',
     });
     expect(sent).not.toHaveProperty('resultId');
-    expect(sent).not.toHaveProperty('targetGeneration');
     expect(note(panel.section())).toBe('· retrying…');
     expect(retryButton().getAttribute('aria-disabled')).toBe('true');
 
@@ -189,6 +190,17 @@ describe('Retry on a failed panel (#425)', () => {
     expect(retryButton().getAttribute('aria-disabled')).toBeNull();
     fireEvent.click(retryButton());
     expect(panel.port.refreshRequests).toHaveLength(2);
+  });
+
+  it('ends the retry at once when the run fails again, even with the same message', async () => {
+    const panel = mount(failed());
+    fireEvent.click(retryButton());
+    await act(async () => panel.port.refreshRequests[0]!.resolve({ outcome: 'admitted' }));
+    panel.rerender(failed(TIMEOUT, '10'));
+    expect(note(panel.section())).toBe('');
+    expect(retryButton().getAttribute('aria-disabled')).toBeNull();
+    fireEvent.click(retryButton());
+    expect(panel.port.refreshRequests[1]).toMatchObject({ targetGeneration: '10', revision: '1' });
   });
 
   it('ends the retry at once when the run fails again with another message', async () => {
@@ -320,6 +332,8 @@ describe('Retry on a failed panel (#425)', () => {
       entry(null, { state: 'untrusted' }),
       // A result offered but not yet drawn: the panel is loading it.
       entry('5', { state: 'failed', error: TIMEOUT, announce: { mark: 'failed' } }),
+      // A failure that names no failed run, such as a settings problem: nothing to rerun.
+      entry(null, { state: 'failed', error: { ...TIMEOUT, code: 'invalid_params', message: 'bad project' } }),
     ]) {
       mount(shown);
       expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();

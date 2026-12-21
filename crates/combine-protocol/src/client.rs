@@ -441,9 +441,10 @@ impl<'de> Deserialize<'de> for PanelRefreshProvenance {
 /// The daemon answers at admission, not when the loader finishes.
 ///
 /// With no `result_id` (protocol 23), it asks to retry a panel the client holds no result
-/// for, such as one whose first run failed: only a `gesture`, and with no `target_generation`.
-/// A placed panel's retry names the `revision` it was shown failing; a private handle, which
-/// names one target for its life, names none. A named draw carries no `revision`.
+/// for, such as one whose first run failed: only a `gesture`, whose `target_generation` is the
+/// `failed_generation` the panel was shown with. A placed panel's retry also names the
+/// `revision` it was shown failing; a private handle, which names one target for its life,
+/// names none. A named draw carries no `revision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestPanelRefresh {
     pub request: RequestId,
@@ -491,8 +492,8 @@ impl RequestPanelRefresh {
         Ok(message)
     }
 
-    /// A refresh that names no drawn result is a retry: a gesture with no target generation.
-    /// Only a retry names a revision.
+    /// A refresh that names no drawn result is a retry: a gesture naming the failed run's
+    /// target generation. Only a retry names a revision.
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.result_id.is_some() {
             if self.revision.is_some() {
@@ -500,8 +501,8 @@ impl RequestPanelRefresh {
             }
             return Ok(());
         }
-        if self.target_generation.is_some() {
-            return Err("a refresh without result_id can't carry target_generation");
+        if self.target_generation.is_none() {
+            return Err("a refresh without result_id must name the failed target_generation");
         }
         if self.provenance != PanelRefreshProvenance::Gesture {
             return Err("a refresh without result_id must be a gesture");

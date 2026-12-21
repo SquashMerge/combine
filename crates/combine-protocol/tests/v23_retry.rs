@@ -1,16 +1,17 @@
-//! Protocol 23: a refresh that names no drawn result, the Retry of a failed panel (#425).
+//! Protocol 23: a refresh that names no drawn result, the Retry of a failed panel (#425), and
+//! the failed run's generation a `panels` entry names for it.
 
 mod common;
 
 use combine_protocol::{
-    ClientMessage, DecodeError, EncodeError, PanelRefreshProvenance, RequestId,
-    RequestPanelRefresh, WireMessage, PROTOCOL_VERSION,
+    ClientMessage, DaemonMessage, DecodeError, EncodeError, PanelRefreshProvenance, PanelState,
+    PluginPanel, RequestId, RequestPanelRefresh, WireMessage, PROTOCOL_VERSION,
 };
-use common::{control_frame, decode_client};
+use common::{control_frame, decode_client, decode_daemon};
 
-const RETRY: &str = r#"{"type":"request_panel_refresh","request":18446744073709551615,"space":"/work","panel":"issues","revision":18446744073709551614,"provenance":"gesture"}"#;
+const RETRY: &str = r#"{"type":"request_panel_refresh","request":18446744073709551615,"space":"/work","panel":"issues","revision":18446744073709551614,"target_generation":9007199254740993,"provenance":"gesture"}"#;
 /// A private handle's retry names no revision.
-const PRIVATE: &str = r#"{"type":"request_panel_refresh","request":7,"space":"/work","panel":"@detail/3/0","provenance":"gesture"}"#;
+const PRIVATE: &str = r#"{"type":"request_panel_refresh","request":7,"space":"/work","panel":"@detail/3/0","target_generation":5,"provenance":"gesture"}"#;
 
 fn retry() -> RequestPanelRefresh {
     RequestPanelRefresh {
@@ -19,7 +20,7 @@ fn retry() -> RequestPanelRefresh {
         panel: "issues".into(),
         result_id: None,
         revision: Some(u64::MAX - 1),
-        target_generation: None,
+        target_generation: Some(9_007_199_254_740_993),
         provenance: PanelRefreshProvenance::Gesture,
     }
 }
@@ -35,6 +36,7 @@ fn a_retry_round_trips_byte_for_byte_without_result_id() {
         request: RequestId(7),
         panel: "@detail/3/0".into(),
         revision: None,
+        target_generation: Some(5),
         ..retry()
     };
     for (json, retry) in [(RETRY, retry()), (PRIVATE, private)] {
@@ -46,21 +48,19 @@ fn a_retry_round_trips_byte_for_byte_without_result_id() {
 }
 
 #[test]
-fn a_retry_must_be_a_gesture_with_no_target_generation() {
+fn a_retry_must_be_a_gesture_naming_the_failed_generation() {
+    let generation = r#""target_generation":9007199254740993"#;
+    let revision = r#""revision":18446744073709551614"#;
     for json in [
         RETRY.replace(r#""gesture""#, r#""automatic""#),
-        RETRY.replace(r#""provenance":"#, r#""target_generation":3,"provenance":"#),
+        RETRY.replace(&format!("{generation},"), ""),
+        RETRY.replace(generation, r#""target_generation":null"#),
+        RETRY.replace(generation, r#""target_generation":"5""#),
         RETRY.replace(r#""provenance":"#, r#""result_id":null,"provenance":"#),
-        RETRY.replace(r#""revision":18446744073709551614"#, r#""revision":null"#),
-        RETRY.replace(r#""revision":18446744073709551614"#, r#""revision":"1""#),
-        RETRY.replace(
-            r#""revision":18446744073709551614"#,
-            r#""revision":18446744073709551616"#,
-        ),
-        RETRY.replace(
-            r#""revision":18446744073709551614"#,
-            r#""revision":1,"revision":2"#,
-        ),
+        RETRY.replace(revision, r#""revision":null"#),
+        RETRY.replace(revision, r#""revision":"1""#),
+        RETRY.replace(revision, r#""revision":18446744073709551616"#),
+        RETRY.replace(revision, r#""revision":1,"revision":2"#),
         // Only a retry names a revision.
         RETRY.replace(r#""revision":"#, r#""result_id":7,"revision":"#),
     ] {
@@ -79,7 +79,7 @@ fn a_retry_that_isnt_a_plain_gesture_doesnt_encode() {
             ..retry()
         },
         RequestPanelRefresh {
-            target_generation: Some(3),
+            target_generation: None,
             ..retry()
         },
         RequestPanelRefresh {
@@ -113,5 +113,40 @@ fn a_named_draw_keeps_its_protocol_21_shape() {
         });
         let bytes = message.encode().unwrap();
         assert_eq!(ClientMessage::decode(&bytes).unwrap().0, message);
+    }
+}
+
+const FAILED: &str = r#"{"type":"panels","request":null,"space":"/work","panels":[{"id":"issues","title":null,"renderer":"records","revision":12,"state":"failed","error":{"code":"loader_error","message":"jira timed out","line":null,"column":null,"snippet":null},"created_by":null,"lifetime":"persistent","plugin":{"reference":"jira@1/issue-list","kind":null,"refresh":null,"manifest_hash":null,"announcement":null,"failed_generation":9007199254740993}}],"closed":[],"skipped":[],"error":null}"#;
+
+#[test]
+fn a_failed_panel_names_its_failed_generation_and_omits_it_otherwise() {
+    let DaemonMessage::Panels(panels) = decode_daemon(FAILED).unwrap() else {
+        panic!("expected panels");
+    };
+    let entry = &panels.panels[0];
+    assert_eq!(entry.state, PanelState::Failed);
+    let plugin = entry.plugin.as_ref().unwrap();
+    assert_eq!(plugin.failed_generation, Some(9_007_199_254_740_993));
+    let message = DaemonMessage::Panels(panels.clone());
+    let frame = message.encode().unwrap();
+    assert!(String::from_utf8_lossy(&frame).contains(r#""failed_generation":9007199254740993"#));
+    assert_eq!(DaemonMessage::decode(&frame).unwrap().0, message);
+
+    let without = PluginPanel {
+        failed_generation: None,
+        ..plugin.clone()
+    };
+    let json = serde_json::to_string(&without).unwrap();
+    assert!(!json.contains("failed_generation"), "{json}");
+
+    for bad in [
+        FAILED.replace("9007199254740993}", "null}"),
+        FAILED.replace("9007199254740993}", r#""1"}"#),
+        FAILED.replace("9007199254740993}", "18446744073709551616}"),
+    ] {
+        assert!(
+            matches!(decode_daemon(&bad), Err(DecodeError::BadJson { .. })),
+            "{bad}"
+        );
     }
 }

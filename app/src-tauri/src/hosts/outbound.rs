@@ -303,7 +303,8 @@ pub(crate) fn present_decimal<'de, D: serde::Deserializer<'de>>(
 }
 
 /// A refresh that names no drawn result is a retry of a panel with none (#425): only a gesture,
-/// and with no target generation. Only a retry names the revision it was shown failing.
+/// naming the failed run's target generation. Only a retry names the revision it was shown
+/// failing.
 pub(crate) fn check_refresh_retry(
     result_id: Option<&DecimalU64>,
     revision: Option<&DecimalU64>,
@@ -316,9 +317,9 @@ pub(crate) fn check_refresh_retry(
             None => Ok(()),
         };
     }
-    if target_generation.is_some() || provenance != PanelRefreshProvenance::Gesture {
+    if target_generation.is_none() || provenance != PanelRefreshProvenance::Gesture {
         return Err(
-            "a refresh without a result ID must be a gesture without a target generation"
+            "a refresh without a result ID must be a gesture naming the failed target generation"
                 .to_owned(),
         );
     }
@@ -1834,6 +1835,7 @@ mod tests {
                     refresh: None,
                     announcement: None,
                     selection_empty: false,
+                    failed_generation: None,
                 },
             }],
         }
@@ -2299,6 +2301,7 @@ mod tests {
                         manifest_hash: None,
                         announcement: None,
                         selection_empty: false,
+                        failed_generation: None,
                     },
                 }],
             })

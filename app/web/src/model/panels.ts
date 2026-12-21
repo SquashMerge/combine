@@ -71,6 +71,11 @@ export interface PluginPanel {
   announcement: ResultAnnouncement | null;
   /** Missing on older callers; the parser supplies false. */
   selectionEmpty?: boolean;
+  /**
+   * The target generation of the failed run shown while the panel has no result (#425,
+   * protocol 23). A Retry names it, so it reruns only that failure.
+   */
+  failedGeneration?: DecimalU64;
 }
 
 /** The currently resolved fill, which need not have produced the last good result. */
@@ -307,7 +312,8 @@ interface PanelDrawRequest {
 export interface PanelRefreshRequest extends Omit<PanelDrawRequest, 'resultId'> {
   /**
    * The drawn result to refresh. A Retry of a panel the watch was offered no result for (#425,
-   * protocol 23) names none, and is then a gesture with no `targetGeneration`.
+   * protocol 23) names none, and is then a gesture whose `targetGeneration` is the panel's
+   * `failedGeneration`.
    */
   resultId?: DecimalU64;
   /**
@@ -780,6 +786,10 @@ function parsePlugin(value: unknown, what: string): PluginPanel | null {
   if (selectionEmpty && r['announcement'] !== null) {
     throw new ModelError(`${what}.announcement must be null when selectionEmpty is true`);
   }
+  const failedGeneration = r['failedGeneration'];
+  if (failedGeneration !== undefined && r['announcement'] !== null) {
+    throw new ModelError(`${what}.failedGeneration needs a null announcement`);
+  }
   return {
     reference: str(r['reference'], `${what}.reference`),
     kind: parsePanelKind(r['kind'], `${what}.kind`),
@@ -787,6 +797,7 @@ function parsePlugin(value: unknown, what: string): PluginPanel | null {
     manifestHash: nullableStr(r['manifestHash'], `${what}.manifestHash`),
     announcement: parseAnnouncement(r['announcement'], `${what}.announcement`),
     selectionEmpty,
+    ...(failedGeneration === undefined ? {} : { failedGeneration: parseDecimalU64(failedGeneration) }),
   };
 }
 

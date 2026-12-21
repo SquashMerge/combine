@@ -384,6 +384,7 @@ mod tests {
                         refresh: None,
                         announcement: None,
                         selection_empty: false,
+                        failed_generation: None,
                     },
                 }],
             })
@@ -489,14 +490,15 @@ mod tests {
         // A Retry of a private View with no result (#425) names no result: only a gesture,
         // with no target generation, and no present null.
         for invalid in [
-            json!({"type":"request_panel_refresh","callId":20,"panel":handle,"provenance":"automatic"}),
-            json!({"type":"request_panel_refresh","callId":21,"panel":handle,
-                "targetGeneration":generation,"provenance":"gesture"}),
+            json!({"type":"request_panel_refresh","callId":20,"panel":handle,
+                "targetGeneration":generation,"provenance":"automatic"}),
+            // A retry names the failed run's generation.
+            json!({"type":"request_panel_refresh","callId":21,"panel":handle,"provenance":"gesture"}),
             json!({"type":"request_panel_refresh","callId":22,"panel":handle,
-                "resultId":null,"provenance":"gesture"}),
+                "resultId":null,"targetGeneration":generation,"provenance":"gesture"}),
             // A private handle names one target for its life: its retry names no revision.
             json!({"type":"request_panel_refresh","callId":22,"panel":handle,
-                "revision":"1","provenance":"gesture"}),
+                "revision":"1","targetGeneration":generation,"provenance":"gesture"}),
         ] {
             assert!(call(invalid.clone()).is_err(), "{invalid}");
         }
@@ -504,7 +506,7 @@ mod tests {
         let retry = (1u64 << 63) + 3 + 6;
         let ack = call(
             json!({"type":"request_panel_refresh","callId":23,"panel":handle,
-            "provenance":"gesture"}),
+            "targetGeneration":generation,"provenance":"gesture"}),
         )
         .unwrap();
         assert_eq!(ack, retry.to_string());
@@ -512,7 +514,7 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes[5..]).unwrap(),
             json!({"type":"request_panel_refresh","request":retry,"space":"/work","panel":handle,
-                "provenance":"gesture"})
+                "target_generation":u64::MAX-1,"provenance":"gesture"})
         );
         let retire = json!({"type":"retire"});
         assert_eq!(call(retire.clone()).unwrap(), Value::Null);
@@ -873,10 +875,10 @@ mod tests {
         let mut retry_args = retry["args"].clone();
         retry_args["nativeSession"] = json!(current.generation().to_string());
         // As for `targetGeneration`, a null `resultId` argument is an absent one; the checks
-        // still refuse an automatic or generation-bearing Retry.
+        // still refuse an automatic Retry or one that names no failed run.
         for (key, invalid) in [
             ("provenance", json!("automatic")),
-            ("targetGeneration", json!("9007199254740995")),
+            ("targetGeneration", Value::Null),
             // Only a retry names a revision.
             ("resultId", json!("9007199254740993")),
             ("revision", json!("01")),
@@ -899,13 +901,13 @@ mod tests {
                 panel: "issues".to_owned(),
                 result_id: None,
                 revision: Some(9_007_199_254_740_997),
-                target_generation: None,
+                target_generation: Some(9_007_199_254_740_995),
                 provenance: PanelRefreshProvenance::Gesture,
             })
         );
         assert_eq!(
             &message.encode().unwrap()[5..],
-            br#"{"type":"request_panel_refresh","request":3,"space":"/work","panel":"issues","revision":9007199254740997,"provenance":"gesture"}"#
+            br#"{"type":"request_panel_refresh","request":3,"space":"/work","panel":"issues","revision":9007199254740997,"target_generation":9007199254740995,"provenance":"gesture"}"#
         );
         app.state::<HostsService>().stop();
     }
