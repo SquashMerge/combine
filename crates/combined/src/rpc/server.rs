@@ -4032,6 +4032,7 @@ impl Server {
             space,
             panel,
             result_id,
+            revision: shown_revision,
             target_generation,
             provenance,
         } = refresh;
@@ -4095,10 +4096,20 @@ impl Server {
             let offers = private.map_or(&state.result_offers, |active| &active.offers);
             let Some(result_id) = result_id else {
                 // A retry of a panel the connection was offered no result for (#425): the
-                // connection's ordinary explicit refresh, behind the same fences.
+                // connection's ordinary explicit refresh, behind the same fences, bound to the
+                // failure it was shown. A placed panel's retry names the revision that failed;
+                // a private handle is one target for its life and names none.
+                let shown = if private.is_some() {
+                    shown_revision.is_none()
+                } else {
+                    shown_revision == Some(revision)
+                };
+                if !shown || offers.contains_key(&panel) {
+                    return Ok(None);
+                }
                 return self
                     .scheduler
-                    .retry_undrawn(&space, &panel, conn, offers.contains_key(&panel), now)
+                    .retry_failed(&space, &panel, conn, now)
                     .map_err(|why| panel_refresh_refusal(&panel, why));
             };
             let mut offer = offers
@@ -10812,6 +10823,7 @@ mod tests {
                             space: space.clone(),
                             panel: handle.to_owned(),
                             result_id: Some(offered.result_id),
+                            revision: None,
                             target_generation: offered.target_generation,
                             provenance: PanelRefreshProvenance::Gesture,
                         })
@@ -11527,6 +11539,7 @@ mod tests {
                     space: rig.space.0.clone(),
                     panel: view.panel.clone(),
                     result_id: Some(offered.result_id),
+                    revision: None,
                     target_generation: offered.target_generation,
                     provenance: PanelRefreshProvenance::Gesture,
                 }),
@@ -12109,6 +12122,7 @@ mod tests {
                         space: space.clone(),
                         panel: view.panel.clone(),
                         result_id: Some(offered.result_id),
+                        revision: None,
                         target_generation: offered.target_generation,
                         provenance: PanelRefreshProvenance::Gesture,
                     })
@@ -14266,6 +14280,7 @@ mod tests {
                 space: rig.space.0.clone(),
                 panel: "issues".to_owned(),
                 result_id: Some(rig.server.conns[&conn].result_offers["issues"].result_id),
+                revision: None,
                 target_generation: None,
                 provenance: PanelRefreshProvenance::Gesture,
             };
@@ -14374,6 +14389,7 @@ mod tests {
                     space: emit.space.clone(),
                     panel: emit.panel.clone(),
                     result_id: Some(emit.result_id),
+                    revision: None,
                     target_generation: emit.target_generation,
                     provenance: PanelRefreshProvenance::Gesture,
                 },

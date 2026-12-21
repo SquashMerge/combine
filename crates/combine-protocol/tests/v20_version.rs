@@ -9,7 +9,7 @@ const HOST: &str = "3f2b8c1e-5d4a-4e6f-9a7b-1c2d3e4f5a6b";
 const VALUE: &str = r#"{"id":18446744073709551615, "numbers":[-0,1.00], "label":"\u0041"}"#;
 
 #[test]
-fn protocol_version_is_22() {
+fn protocol_version_is_23() {
     assert_eq!(PROTOCOL_VERSION, 23);
     let hello = control_frame(r#"{"type":"hello","protocol_version":23}"#);
     let welcome = control_frame(&format!(
@@ -24,7 +24,7 @@ fn protocol_version_is_22() {
 }
 
 #[test]
-fn versions_19_through_22_are_refused_in_both_directions() {
+fn versions_before_23_are_refused_in_both_directions() {
     for older in [19, 20, 21, 22] {
         let hello = control_frame(&format!(r#"{{"type":"hello","protocol_version":{older}}}"#));
         let mut sent = Vec::new();

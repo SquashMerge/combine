@@ -712,6 +712,8 @@ it('offers Retry on a private View whose first run failed, through the modal por
   expect(sent).toMatchObject({ hostId: HOST_A, nativeSession: scope.nativeSession, space: '/work',
     panel: failing.panel, provenance: 'gesture' });
   expect(sent).not.toHaveProperty('resultId');
+  // A private handle names one target for its life: its Retry names no revision.
+  expect(sent).not.toHaveProperty('revision');
   expect(retry.getAttribute('aria-disabled')).toBe('true');
   await act(async () => sent!.resolve({ outcome: 'admitted' }));
 

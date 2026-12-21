@@ -1674,7 +1674,7 @@ pub fn request_page(
 }
 
 /// Queues a refresh for the committed draw on this registration, or with no `result_id` a
-/// Retry of a panel with no result (#425). Only `panels-changed` reports admission or refusal;
+/// Retry of a panel with no result (#425), naming the `revision` it was shown failing. Only `panels-changed` reports admission or refusal;
 /// the invoke result just says the request was queued.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -1685,11 +1685,17 @@ pub fn request_panel_refresh(
     space: String,
     panel: String,
     result_id: Option<DecimalU64>,
+    revision: Option<DecimalU64>,
     target_generation: Option<DecimalU64>,
     provenance: PanelRefreshProvenance,
     token: String,
 ) -> Result<(), String> {
-    check_refresh_retry(result_id.as_ref(), target_generation.as_ref(), provenance)?;
+    check_refresh_retry(
+        result_id.as_ref(),
+        revision.as_ref(),
+        target_generation.as_ref(),
+        provenance,
+    )?;
     service
         .outbound()
         .send_refresh(&HostId(host_id), native_session.0, token, |request| {
@@ -1698,6 +1704,7 @@ pub fn request_panel_refresh(
                 space,
                 panel,
                 result_id: result_id.map(|id| id.0),
+                revision: revision.map(|revision| revision.0),
                 target_generation: target_generation.map(|generation| generation.0),
                 provenance,
             }

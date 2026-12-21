@@ -32,7 +32,7 @@ import {
   isViewEmitKind,
   matchesViewEmitOffer,
 } from './dataPanelMachine';
-import { PENDING_COPY, RETRYING_COPY, dataView, shownError } from './dataPanelView';
+import { PENDING_COPY, RETRYING_COPY, dataView, drawnIsOffered, shownError } from './dataPanelView';
 import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
 import { TableStatusHost, type ToolbarStatus } from './tableStatus';
 import { useNow } from './useNow';
@@ -160,14 +160,18 @@ interface RetryProblem {
   from: string;
 }
 
-/** What ends a Retry when it changes: the session, the connection and the panel's run state. */
+/**
+ * What ends a Retry when it changes: the session, the connection, and the failure or result
+ * shown. Not the target generation: admitting the Retry itself advances it while the same
+ * failure and result stay listed, and the run it started is what the attempt waits for.
+ */
 function retryFingerprint(entry: PanelEntry, session: number, native: DecimalU64 | undefined, connected: boolean): string {
   if (entry.kind !== 'listed') return JSON.stringify([entry.kind, session, native ?? null, connected]);
   const { revision, state, error, plugin } = entry.summary;
   const offer = plugin?.announcement ?? null;
   return JSON.stringify([
     session, native ?? null, connected, revision, state, error?.code ?? null, error?.message ?? null,
-    offer?.resultId ?? null, offer?.generation ?? null, offer?.targetGeneration ?? null, offer?.mark ?? null,
+    offer?.resultId ?? null, offer?.generation ?? null, offer?.descriptorHash ?? null, offer?.mark ?? null,
   ]);
 }
 
@@ -662,30 +666,36 @@ function DataPanelInstance({
     if (!props.connected || !machine.connected || machine.closed || native === undefined || watch === undefined
       || !watch.isLive() || latest.kind !== 'listed' || latest.summary.state !== 'failed') return;
     // Last run failed refreshes the drawn result only while the watch still offers it; with an
-    // offer not drawn yet, the panel is loading it and there is nothing to retry.
+    // offer not drawn yet, the panel is loading it and there is nothing to retry. The request
+    // is built from the offer as it reads now, so its generation is the send's fence; the host
+    // checks it again.
     const offered = watch.currentFirstPage();
     const shown = machine.plugin.drawn;
-    if (offered !== null && (shown === null || offered.resultId !== shown.resultId
-      || offered.generation !== shown.announcement.generation
-      || offered.descriptorHash !== shown.announcement.descriptorHash)) return;
+    if (offered !== null && !drawnIsOffered(shown, offered)) return;
+    const from = retryFingerprint(latest, props.session, native, props.connected);
     const request: PanelRefreshRequest = offered === null || shown === null
-      ? { hostId, nativeSession: native, space, panel: panelId, provenance: 'gesture' }
+      ? {
+          hostId, nativeSession: native, space, panel: panelId, provenance: 'gesture',
+          // Binds the Retry to the failure shown: a placed panel's revision. A private handle
+          // is one target for its life and names none.
+          ...(privateView ? {} : { revision: latest.summary.revision }),
+        }
       : {
           hostId, nativeSession: native, space, panel: panelId, resultId: shown.resultId, provenance: 'gesture',
           ...(offered.targetGeneration === undefined ? {} : { targetGeneration: offered.targetGeneration }),
         };
-    const attempt: RetryAttempt = {
-      controller: new AbortController(),
-      from: retryFingerprint(latest, props.session, native, props.connected),
-      phase: 'sending',
-    };
+    const attempt: RetryAttempt = { controller: new AbortController(), from, phase: 'sending' };
+    // The answer still counts once admission has advanced the target generation: only another
+    // result, failure, session or watch ends the attempt.
     const isLive = () => {
       const offer = watch.currentFirstPage();
       return retryRef.current?.controller === attempt.controller && !current.current.closed
         && sessionProps.current.connected && nativeRef.current === native && pageAttemptsRef.current === watch
         && live.current.port === retryPort && watch.isLive()
+        && retryFingerprint(entryRef.current, sessionProps.current.session, nativeRef.current,
+          sessionProps.current.connected) === from
         && (offered === null ? offer === null : offer !== null && offer.resultId === offered.resultId
-          && offer.generation === offered.generation && offer.targetGeneration === offered.targetGeneration);
+          && drawnIsOffered(current.current.plugin.drawn, offer));
     };
     retryRef.current = attempt;
     setRetry(attempt);
@@ -711,7 +721,7 @@ function DataPanelInstance({
         setRetryProblem({ message: message || 'The host did not provide a reason.', from: attempt.from });
       },
     );
-  }, [hostId, space, panelId, endRetry]);
+  }, [hostId, space, panelId, privateView, endRetry]);
 
   useLayoutEffect(
     () => () => {

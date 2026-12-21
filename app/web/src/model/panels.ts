@@ -310,6 +310,11 @@ export interface PanelRefreshRequest extends Omit<PanelDrawRequest, 'resultId'> 
    * protocol 23) names none, and is then a gesture with no `targetGeneration`.
    */
   resultId?: DecimalU64;
+  /**
+   * A placed panel's Retry names the revision it was shown failing, which the host requires to be
+   * current; a private handle's names none. A refresh of a drawn result names none.
+   */
+  revision?: DecimalU64;
   provenance: 'automatic' | 'gesture';
 }
 

@@ -3156,15 +3156,16 @@ impl Scheduler {
 
     /// Retries a panel the connection was offered no result for, such as one whose first run
     /// failed (#425): a gesture through the connection's ordinary explicit refresh, after the
-    /// same evaluation, readiness and input checks as a View refresh. `offered` says whether the
-    /// connection holds a first-page offer for the panel; with one, the client is behind its
-    /// offer and `Ok(None)` ignores the request without pumping, as for a stale draw.
-    pub fn retry_undrawn(
+    /// same evaluation, readiness and input checks as a View refresh. The caller checks the
+    /// watch, the shown revision and that no first page is offered. It is bound to the failure
+    /// shown: the connection's target must be idle, with its last run failed. A duplicate behind
+    /// an admitted retry, or a retry behind a newer admission such as a selection change, finds
+    /// work waiting or running and `Ok(None)` ignores it without pumping.
+    pub fn retry_failed(
         &mut self,
         space: &SpaceId,
         panel: &str,
         connection: ConnectionId,
-        offered: bool,
         now: Millis,
     ) -> Result<Option<Refreshed>, SelectionRefreshRefusal> {
         use SelectionRefreshRefusal::{Evaluation, Exhausted, Input};
@@ -3188,9 +3189,6 @@ impl Scheduler {
         ) {
             return Err(Input(SelectionReadRefusal::InvalidInput));
         }
-        if offered {
-            return Ok(None);
-        }
         let target = if entry.dependent {
             let target = self
                 .current_client_target(space, panel, connection)
@@ -3202,6 +3200,13 @@ impl Scheduler {
         } else {
             &entry.shared
         };
+        let failed = target
+            .last
+            .as_ref()
+            .is_some_and(|last| last.outcome == RunOutcome::Failed);
+        if !target.idle() || !failed {
+            return Ok(None);
+        }
         if !self.can_admit_view(target, Priority::Jump) {
             return Err(Exhausted);
         }

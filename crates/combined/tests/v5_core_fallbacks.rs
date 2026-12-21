@@ -342,6 +342,7 @@ fn view_refresh_without_panel_wiring_gets_a_correlated_refusal() {
             space: "/work/repo".to_owned(),
             panel: "issues".to_owned(),
             result_id: Some(7),
+            revision: None,
             target_generation: None,
             provenance: wire::PanelRefreshProvenance::Gesture,
         }),

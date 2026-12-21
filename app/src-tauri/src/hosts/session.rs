@@ -1047,6 +1047,7 @@ mod tests {
                         space: "/work".to_owned(),
                         panel: "issues".to_owned(),
                         result_id: Some(17),
+                        revision: None,
                         target_generation: None,
                         provenance: PanelRefreshProvenance::Gesture,
                     },
@@ -1934,6 +1935,7 @@ mod tests {
                         space: "/work".to_owned(),
                         panel: "issues".to_owned(),
                         result_id: Some(17),
+                        revision: None,
                         target_generation: None,
                         provenance: combine_protocol::PanelRefreshProvenance::Gesture,
                     }

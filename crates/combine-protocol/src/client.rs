@@ -442,6 +442,8 @@ impl<'de> Deserialize<'de> for PanelRefreshProvenance {
 ///
 /// With no `result_id` (protocol 23), it asks to retry a panel the client holds no result
 /// for, such as one whose first run failed: only a `gesture`, and with no `target_generation`.
+/// A placed panel's retry names the `revision` it was shown failing; a private handle, which
+/// names one target for its life, names none. A named draw carries no `revision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestPanelRefresh {
     pub request: RequestId,
@@ -449,6 +451,8 @@ pub struct RequestPanelRefresh {
     pub panel: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_generation: Option<u64>,
     pub provenance: PanelRefreshProvenance,
@@ -467,6 +471,8 @@ impl RequestPanelRefresh {
             #[serde(default, deserialize_with = "deserialize_present")]
             result_id: Option<u64>,
             #[serde(default, deserialize_with = "deserialize_present")]
+            revision: Option<u64>,
+            #[serde(default, deserialize_with = "deserialize_present")]
             target_generation: Option<u64>,
             provenance: PanelRefreshProvenance,
         }
@@ -477,6 +483,7 @@ impl RequestPanelRefresh {
             space: frame.space,
             panel: frame.panel,
             result_id: frame.result_id,
+            revision: frame.revision,
             target_generation: frame.target_generation,
             provenance: frame.provenance,
         };
@@ -485,8 +492,12 @@ impl RequestPanelRefresh {
     }
 
     /// A refresh that names no drawn result is a retry: a gesture with no target generation.
+    /// Only a retry names a revision.
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.result_id.is_some() {
+            if self.revision.is_some() {
+                return Err("a refresh with result_id can't carry revision");
+            }
             return Ok(());
         }
         if self.target_generation.is_some() {

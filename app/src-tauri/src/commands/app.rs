@@ -494,6 +494,9 @@ mod tests {
                 "targetGeneration":generation,"provenance":"gesture"}),
             json!({"type":"request_panel_refresh","callId":22,"panel":handle,
                 "resultId":null,"provenance":"gesture"}),
+            // A private handle names one target for its life: its retry names no revision.
+            json!({"type":"request_panel_refresh","callId":22,"panel":handle,
+                "revision":"1","provenance":"gesture"}),
         ] {
             assert!(call(invalid.clone()).is_err(), "{invalid}");
         }
@@ -833,6 +836,7 @@ mod tests {
                 space: "/work".to_owned(),
                 panel: "issues".to_owned(),
                 result_id: Some(9_007_199_254_740_993),
+                revision: None,
                 target_generation: Some(9_007_199_254_740_995),
                 provenance: PanelRefreshProvenance::Automatic,
             })
@@ -873,6 +877,9 @@ mod tests {
         for (key, invalid) in [
             ("provenance", json!("automatic")),
             ("targetGeneration", json!("9007199254740995")),
+            // Only a retry names a revision.
+            ("resultId", json!("9007199254740993")),
+            ("revision", json!("01")),
         ] {
             let mut bad = retry_args.clone();
             bad[key] = invalid;
@@ -891,13 +898,14 @@ mod tests {
                 space: "/work".to_owned(),
                 panel: "issues".to_owned(),
                 result_id: None,
+                revision: Some(9_007_199_254_740_997),
                 target_generation: None,
                 provenance: PanelRefreshProvenance::Gesture,
             })
         );
         assert_eq!(
             &message.encode().unwrap()[5..],
-            br#"{"type":"request_panel_refresh","request":3,"space":"/work","panel":"issues","provenance":"gesture"}"#
+            br#"{"type":"request_panel_refresh","request":3,"space":"/work","panel":"issues","revision":9007199254740997,"provenance":"gesture"}"#
         );
         app.state::<HostsService>().stop();
     }

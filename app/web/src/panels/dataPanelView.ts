@@ -125,6 +125,17 @@ function base(state: DataViewState, overrides: Partial<DataView> = {}): DataView
 const LOADING: Partial<DataView> = { glyph: 'half-ring', word: 'Loading…' };
 
 /**
+ * Whether `offer` names the drawn result: what Last run failed's Retry refreshes (#425). While a
+ * different offer is still being pulled there is nothing to retry, so Retry is neither drawn nor
+ * sent.
+ */
+export function drawnIsOffered(drawn: DrawnResult | null, offer: Readonly<ResultAnnouncement> | null): boolean {
+  return drawn !== null && offer !== null && offer.resultId === drawn.resultId
+    && offer.generation === drawn.announcement.generation
+    && offer.descriptorHash === drawn.announcement.descriptorHash;
+}
+
+/**
  * The notices of the result `meta` describes. `announcement` is a plugin panel's, of that same
  * result, whose `recordsCapped` decides the "showing first" line; null for a static panel.
  */
@@ -325,7 +336,7 @@ function pluginView(
         pending: newer.pending,
         greyed: true,
         content: true,
-        retryable: true,
+        retryable: drawnIsOffered(drawn, announcement),
         ...noticesOf(drawn.meta, described, drawn.hasTable, pages),
       });
     }

@@ -126,7 +126,9 @@ describe('Retry on a failed panel (#425)', () => {
     fireEvent.click(button);
     expect(panel.port.refreshRequests).toHaveLength(1);
     const [sent] = panel.port.refreshRequests;
-    expect(sent).toMatchObject({ hostId: HOST, nativeSession: NATIVE, space: '/work', panel: 'p', provenance: 'gesture' });
+    expect(sent).toMatchObject({
+      hostId: HOST, nativeSession: NATIVE, space: '/work', panel: 'p', revision: '1', provenance: 'gesture',
+    });
     expect(sent).not.toHaveProperty('resultId');
     expect(sent).not.toHaveProperty('targetGeneration');
     expect(note(panel.section())).toBe('· retrying…');
@@ -236,6 +238,7 @@ describe('Retry on a failed panel (#425)', () => {
       hostId: HOST, nativeSession: NATIVE, space: '/work', panel: 'p', resultId: '5', targetGeneration: '3',
       provenance: 'gesture',
     });
+    expect(panel.port.refreshRequests[0]).not.toHaveProperty('revision');
     expect(note(panel.section())).toBe('· retrying…');
     await act(async () => panel.port.refreshRequests[0]!.resolve({ outcome: 'admitted' }));
 
@@ -245,6 +248,57 @@ describe('Retry on a failed panel (#425)', () => {
     await act(async () => panel.port.resultSends[1]!.resolve(content('6')));
     await waitFor(() => expect(screen.getByText('line of 6')).toBeTruthy());
     expect(panel.section().getAttribute('data-view-state')).toBe('current');
+  });
+
+  it.each(['before', 'after'] as const)(
+    'keeps retrying when admission advances the target generation %s its receipt',
+    async (when) => {
+      const failedAt = (generation: string) => entry('5', {
+        state: 'failed', error: TIMEOUT, announce: { mark: 'failed', targetGeneration: generation as DecimalU64 },
+      });
+      const panel = mount(entry('5', { announce: { targetGeneration: '3' as DecimalU64 } }));
+      await waitFor(() => expect(panel.port.resultSends).toHaveLength(1));
+      await act(async () => panel.port.resultSends[0]!.resolve(content('5')));
+      panel.rerender(failedAt('3'));
+      fireEvent.click(retryButton());
+      const sent = panel.port.refreshRequests[0]!;
+      expect(sent.targetGeneration).toBe('3');
+
+      // The host admits the run and lists the same failure and result under a newer generation.
+      if (when === 'before') panel.rerender(failedAt('4'));
+      await act(async () => sent.resolve({ outcome: 'admitted' }));
+      if (when === 'after') panel.rerender(failedAt('4'));
+      expect(sent.signal.aborted).toBe(false);
+      expect(note(panel.section())).toBe('· retrying…');
+      expect(retryButton().getAttribute('aria-disabled')).toBe('true');
+      fireEvent.click(retryButton());
+      expect(panel.port.refreshRequests).toHaveLength(1);
+      expect(screen.queryByText(/Couldn't retry/)).toBeNull();
+
+      // Only the held run's own outcome ends it: here another failure.
+      panel.rerender(entry('5', {
+        state: 'failed', error: { ...TIMEOUT, message: 'jira timed out after 30 s' },
+        announce: { mark: 'failed', targetGeneration: '4' as DecimalU64 },
+      }));
+      expect(note(panel.section())).toBe('');
+      expect(retryButton().getAttribute('aria-disabled')).toBeNull();
+    },
+  );
+
+  it('offers no Retry while a different failed offer is pulled over the drawn result', async () => {
+    const panel = mount(entry('5'));
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(1));
+    await act(async () => panel.port.resultSends[0]!.resolve(content('5')));
+    panel.rerender(entry('6', { state: 'failed', error: TIMEOUT, announce: { mark: 'failed' } }));
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(2));
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(panel.port.refreshRequests).toHaveLength(0);
+
+    await act(async () => panel.port.resultSends[1]!.resolve(content('6')));
+    await waitFor(() => expect(screen.getByText('line of 6')).toBeTruthy());
+    expect(panel.section().getAttribute('data-view-state')).toBe('last-run-failed');
+    fireEvent.click(retryButton());
+    expect(panel.port.refreshRequests[0]).toMatchObject({ resultId: '6', provenance: 'gesture' });
   });
 
   it('offers no retry while disconnected, without a watch, or for failures a retry cannot fix', () => {
