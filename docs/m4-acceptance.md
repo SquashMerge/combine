@@ -534,8 +534,8 @@ installed app, daemon, core, agents or credentials. Stop at the first failed che
 
 1. Follow D3 §1 from one checkout at the revision under test. Verify the bundle identifier,
    signature and executable, and require both `"$release/combine" --version` and
-   `"$release/combined" --version` to report the same protocol (22 on the 0.1 build, 23 after
-   it). The app must be from that same build
+   `"$release/combined" --version` to report the same protocol (23 on v0.1.0; 22 only on the pre-release
+   build these runs were first done on). The app must be from that same build
    with default features. Work in the dedicated shell outside herdr-core.
 2. Follow the first block of D3 §2 up to, but not including, `private_hc lane_hc server start`.
    Save the fresh scratch root's identity before putting credentials in it:
