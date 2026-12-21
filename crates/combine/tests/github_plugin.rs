@@ -46,7 +46,8 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
             "issues.js",
             "plugin.json",
             "pr-detail.js",
-            "pull-requests.js"
+            "pull-requests.js",
+            "sources.json",
         ]
     );
     let refs: Vec<(&str, &[u8])> = files
@@ -56,7 +57,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "github".to_owned(),
-        release: Release::parse("2.2.0").unwrap(),
+        release: Release::parse("2.2.1").unwrap(),
         hash: plugin_hash(&refs),
         at_ms: 1,
     };
@@ -64,7 +65,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         .unwrap_or_else(|refusal| panic!("{}", refusal.reason(&install)));
     assert_eq!(stored.files, files);
     assert_eq!(stored.manifest.name, "github");
-    assert_eq!(stored.manifest.release, Release::parse("2.2.0").unwrap());
+    assert_eq!(stored.manifest.release, Release::parse("2.2.1").unwrap());
     assert_eq!(
         stored.manifest.capabilities,
         [
