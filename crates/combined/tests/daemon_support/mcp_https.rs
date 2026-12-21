@@ -43,8 +43,17 @@ impl Request {
     }
 
     pub fn initialize(&self) -> Value {
+        self.initialize_version(&self.body["params"]["protocolVersion"])
+    }
+
+    /// Fixtures that issue a session ID must negotiate a revision with sessions.
+    pub fn initialize_session(&self) -> Reply {
+        Reply::json(self.initialize_version(&json!("2025-11-25"))).session()
+    }
+
+    fn initialize_version(&self, version: &Value) -> Value {
         self.respond(json!({
-            "protocolVersion":self.body["params"]["protocolVersion"],
+            "protocolVersion":version,
             "capabilities":{"tools":{}},
             "serverInfo":{"name":"combine-test","version":"1"}
         }))

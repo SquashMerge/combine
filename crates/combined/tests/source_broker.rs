@@ -3276,7 +3276,7 @@ async fn mcp_cancelled_https_startup_holds_shared_permit_until_worker_join() {
     let server = mcp_https::HttpsServer::start(move |request| {
         let held = held.clone();
         async move {
-            let mut response = mcp_https::Reply::json(request.initialize()).session();
+            let mut response = request.initialize_session();
             response.hold = Some(held);
             response
         }
