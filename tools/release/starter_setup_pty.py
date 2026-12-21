@@ -25,68 +25,83 @@ def run_pty(argv, *, cwd, env, answer=b"y\n", mode="tty", before_answer=None):
 
     Release tests can import this with the copied CLI, an unrelated cwd and an isolated
     environment. before_answer runs after the complete prompt but before input is sent.
+    The transcript contains PTY bytes followed by unmodified, merged stdout/stderr.
     In 'pipe' mode stdin holds yes despite an attached controlling tty. In 'no-ctty'
     mode stdin is a terminal but the child has no controlling terminal.
     """
     if mode not in ("tty", "pipe", "no-ctty"):
         raise ValueError(f"unknown terminal mode {mode}")
-    master, slave = pty.openpty()
-    reader = None
-    if mode == "pipe":
-        reader, writer = os.pipe()
-        try:
-            os.write(writer, b"yes\n")
-        finally:
-            os.close(writer)
-
-    def terminal_session():
-        os.setsid()
-        if mode != "no-ctty":
-            fcntl.ioctl(1, termios.TIOCSCTTY, 0)
-
+    master = slave = reader = None
     process = None
     try:
+        master, slave = pty.openpty()
+        if mode == "pipe":
+            reader, writer = os.pipe()
+            try:
+                os.write(writer, b"yes\n")
+            finally:
+                os.close(writer)
+
+        def attach_terminal():
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        has_ctty = mode != "no-ctty"
         process = subprocess.Popen(
             argv, cwd=cwd, env=env, stdin=reader if reader is not None else slave,
-            stdout=slave, stderr=slave, preexec_fn=terminal_session,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+            preexec_fn=attach_terminal if has_ctty else None,
+            pass_fds=(slave,) if has_ctty else (),
         )
         os.close(slave)
         slave = None
         deadline = time.monotonic() + 10
-        transcript = bytearray()
+        terminal = bytearray()
+        output = bytearray()
+        # A fast exit can close the PTY before its reader drains it. Keep ordinary
+        # output on the pipe and drain it even after the PTY hangs up.
+        streams = {master: terminal, process.stdout.fileno(): output}
         answered = False
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
-                raise AssertionError(f"setup terminal timed out: {transcript[-4096:]!r}")
-            try:
-                chunk = os.read(master, 65536)
-            except OSError as error:
-                if error.errno != errno.EIO:
-                    raise
-                break
-            if not chunk:
-                break
-            transcript.extend(chunk)
-            if len(transcript) > 2 * 1024 * 1024:
-                raise AssertionError("setup terminal transcript is too large")
-            if mode == "tty" and not answered and PROMPT in transcript:
-                if before_answer is not None:
-                    before_answer(bytes(transcript))
-                os.write(master, answer)
-                answered = True
-        code = process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        while streams:
+            remaining = max(0, deadline - time.monotonic())
+            if not remaining or not (ready := select.select(streams, [], [], remaining)[0]):
+                raise AssertionError(
+                    f"setup terminal timed out: tty={terminal[-4096:]!r}, output={output[-4096:]!r}"
+                )
+            for fd in ready:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError as error:
+                    if fd != master or error.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if not chunk:
+                    del streams[fd]
+                    continue
+                streams[fd].extend(chunk)
+                if len(terminal) + len(output) > 2 * 1024 * 1024:
+                    raise AssertionError("setup terminal transcript is too large")
+                if fd == master and mode == "tty" and not answered and PROMPT in terminal:
+                    if before_answer is not None:
+                        before_answer(bytes(terminal))
+                    os.write(master, answer)
+                    answered = True
+        code = process.wait(timeout=max(0, deadline - time.monotonic()))
         expected = 1 if mode == "tty" else 0
-        if transcript.count(PROMPT) != expected:
+        transcript = bytes(terminal + output)
+        if terminal.count(PROMPT) != expected or PROMPT in output:
             raise AssertionError(f"expected {expected} setup prompts, got {transcript!r}")
-        return code, bytes(transcript)
+        return code, transcript
     finally:
-        if process is not None and process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
-        for fd in (reader, slave, master):
-            if fd is not None:
-                os.close(fd)
+        try:
+            if process is not None:
+                process.stdout.close()
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+        finally:
+            for fd in (reader, slave, master):
+                if fd is not None:
+                    os.close(fd)
 
 
 def isolated_env(home):
