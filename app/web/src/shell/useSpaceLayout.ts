@@ -3,7 +3,7 @@ import type { LayoutPort, PanelPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
 import type { LayoutEvent, LayoutSnapshot, SplitDirection } from '../model/layout';
-import { type IntentOutcome, LayoutQueue } from '../model/layoutQueue';
+import { type IntentOutcome, LayoutQueue, STALE_NOTICE } from '../model/layoutQueue';
 import {
   type PanelList,
   type PanelsEvent,
@@ -12,9 +12,23 @@ import {
   isLoadingList,
 } from '../model/panels';
 import { type SpaceKey, spaceKeyId } from '../model/space';
+import {
+  type DragSource,
+  type DropTarget,
+  MOVE_TOO_LARGE_NOTICE,
+  type MoveOutcome,
+  type MovePlan,
+  planMove,
+} from '../model/tileDrop';
 import { createPageAttempts, type PageAttempts } from '../panels/laterPages';
 
 const NOT_CONNECTED = 'not connected';
+
+export interface MoveResult {
+  /** Runs once the daemon has applied the move, with the tab its destination tile now shows. */
+  onApplied?: (shows: MovePlan['shows']) => void;
+  onRefused?: () => void;
+}
 
 export interface SelectionLifecycle {
   onEvent(event: PanelsEvent): void;
@@ -67,6 +81,12 @@ export interface SpaceLayoutView {
   setRatio: (leaves: string[], ratio: number, onRefused?: () => void) => void;
   /** Moves the panel to the tile at the index. */
   movePanelTo: (panel: string, toTile: string, index: number) => void;
+  /**
+   * Drops a tab or a tile on a target, as one batch planned against the newest layout received, and
+   * returns what the plan came to. A stale or too large plan sends nothing and says why. With no
+   * watch or no layout to plan against, `outcome.onRefused` runs.
+   */
+  move: (source: DragSource, target: DropTarget, outcome?: MoveResult) => MoveOutcome['kind'];
   /**
    * The newest panel list received for the space, even one that arrived since the last render, or
    * null while the space isn't the watched one, the host isn't connected or no list has come.
@@ -566,6 +586,28 @@ export function useSpaceLayout(
     [],
   );
 
+  const move = useCallback(
+    (source: DragSource, target: DropTarget, outcome: MoveResult = {}): MoveOutcome['kind'] => {
+      const current = queue.current;
+      const root = heldRef.current?.snapshot.root;
+      if (current === null || root === undefined) {
+        outcome.onRefused?.();
+        return 'none';
+      }
+      const plan = planMove(root, source, target, current.nextTileId());
+      if (plan.kind === 'move') {
+        const { shows } = plan;
+        current.enqueue(plan.ops, plan.requires, outcome.onRefused, () => outcome.onApplied?.(shows));
+      } else if (plan.kind === 'stale') {
+        setNotice(STALE_NOTICE);
+      } else if (plan.kind === 'too-large') {
+        setNotice(MOVE_TOO_LARGE_NOTICE);
+      }
+      return plan.kind;
+    },
+    [],
+  );
+
   const currentSnapshot = useCallback((space: SpaceKey): LayoutSnapshot | null => {
     const current = heldRef.current;
     const target = watched.current;
@@ -654,6 +696,7 @@ export function useSpaceLayout(
       replacePanel,
       setRatio,
       movePanelTo,
+      move,
       currentPanels,
       currentPlugins,
       currentSnapshot,
@@ -678,6 +721,7 @@ export function useSpaceLayout(
       replacePanel,
       setRatio,
       movePanelTo,
+      move,
       currentPanels,
       currentPlugins,
       currentSnapshot,

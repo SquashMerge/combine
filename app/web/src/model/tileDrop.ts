@@ -191,7 +191,9 @@ function planTab(
 
   if (target.zone === 'tab') {
     const k = target.index;
-    if (!Number.isInteger(k) || k < 0 || k > to.panels.length) return NONE;
+    if (!Number.isInteger(k) || k < 0) return NONE;
+    // Past the end: the tile has lost a tab since the drop was aimed.
+    if (k > to.panels.length) return STALE;
     if (t === s) {
       if (k === at || k === at + 1) return NONE;
       return checked({
@@ -258,9 +260,8 @@ function planTile(
   const ops: LayoutOp[] = [];
   const requires: LayoutRequirement[] = [{ tile: s, exactly: from.panels }];
   if (target.zone === 'tab') {
-    if (!Number.isInteger(target.index) || target.index < 0 || target.index > to.panels.length) {
-      return NONE;
-    }
+    if (!Number.isInteger(target.index) || target.index < 0) return NONE;
+    if (target.index > to.panels.length) return STALE;
     base = target.index;
     requires.push({ tile: t, exactly: to.panels });
   } else if (target.zone === 'center') {

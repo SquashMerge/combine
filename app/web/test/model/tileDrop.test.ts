@@ -216,9 +216,14 @@ describe('planMove for a tab', () => {
   });
 
   it('refuses slots outside the strip', () => {
-    expect(moveKind(two, tab('S', 'a'), slot('T', 3))).toBe('none');
     expect(moveKind(two, tab('S', 'a'), slot('T', -1))).toBe('none');
-    expect(moveKind(two, tab('S', 'a'), slot('S', 4))).toBe('none');
+    expect(moveKind(two, tab('S', 'a'), slot('T', 0.5))).toBe('none');
+  });
+
+  it('a slot past the end is stale: the tile has lost a tab', () => {
+    expect(moveKind(two, tab('S', 'a'), slot('T', 3))).toBe('stale');
+    expect(moveKind(two, tab('S', 'a'), slot('S', 4))).toBe('stale');
+    expect(moveKind(two, whole('S', 'a'), slot('T', 3))).toBe('stale');
   });
 
   it('a non-shown tab moves like any other', () => {

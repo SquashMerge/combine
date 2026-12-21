@@ -688,6 +688,8 @@ button[aria-current="true"] .read-only {
   min-height: 40px;
   padding: 0 14px;
   border-bottom: 1px solid var(--raised);
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .tile-bar [role="tablist"] {
@@ -898,6 +900,41 @@ li[data-dimmed="true"] > .terminal-entry .name {
 
 .layout[data-offline] .tile {
   opacity: 0.85;
+}
+
+/* Dragging a tab or a tile: a shield keeps the gesture from what is under it, terminals included,
+   and a preview shows where the drop would land. The layer takes no box, so the tiles keep theirs. */
+.tile-drop-layer {
+  display: contents;
+}
+
+.tile-drop-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  cursor: grabbing;
+  background: transparent;
+}
+
+.tile-drop-preview {
+  position: fixed;
+  z-index: 901;
+  pointer-events: none;
+  box-sizing: border-box;
+  background: var(--selection);
+  border: 2px solid var(--lavender);
+  border-radius: 4px;
+}
+
+.tile-drop-preview[data-zone="tab"] {
+  background: var(--lavender);
+  border: 0;
+  border-radius: 0;
+}
+
+[role="tab"][data-dragging="true"],
+.tile[data-dragging="true"] > .tile-bar {
+  opacity: var(--disabled-opacity);
 }
 
 .confirm-backdrop {
