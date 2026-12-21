@@ -60,9 +60,12 @@ def tar_path(member, *, deb):
 
 
 def check_header(tar, member, name, *, deb):
-    # All checked paths fit in the ordinary header. tarfile can hide a second name
-    # (PAX/GNU overrides) or turn legacy files named 'dir/' into directories.
-    tar.fileobj.seek(member.offset_data - tarfile.BLOCKSIZE)
+    # Checked names fit in ordinary headers. Don't use tarfile's normalized spelling
+    # for name overrides: PAX and GNU headers can hide trailing slashes.
+    header_offset = member.offset_data - tarfile.BLOCKSIZE
+    if member.offset != header_offset or {"path", "GNU.sparse.name"} & member.pax_headers.keys():
+        raise Problem(f"{name or '.'} is not a canonical archive header (extended name or header)")
+    tar.fileobj.seek(header_offset)
     header = tar.fileobj.read(tarfile.BLOCKSIZE)
     raw_name = header[:100].split(b"\0", 1)[0]
     if header[257:265] == tarfile.POSIX_MAGIC:
@@ -75,7 +78,7 @@ def check_header(tar, member, name, *, deb):
         spellings.add(b"./" + physical)
     if member.isdir():
         spellings |= {path + b"/" for path in spellings}
-    if raw_name not in spellings or member.pax_headers.get("path", "").endswith("//"):
+    if raw_name not in spellings:
         raise Problem(f"{name or '.'} is not a canonical archive header")
     if member.isdir() and header[156:157] != tarfile.DIRTYPE:
         raise Problem(f"{name or '.'} is not a real directory header")

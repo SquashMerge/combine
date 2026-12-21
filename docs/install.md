@@ -75,7 +75,7 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 Keep the subshell on its own: if you place it to the left of `&&` or `||`, or inside an `if`, the shell ignores `set -e` and runs later steps even after a failure.
 
-Put `$HOME/.local/bin` on your `PATH`, or invoke `$HOME/.local/bin/combine` directly. The helper stages the copies before replacing the installed artifacts, but the two binaries and starter tree do not change as one transaction. If the helper reports an incomplete install, check the error and rerun `sh ./install-cli` from a freshly unpacked, verified archive. A CLI with missing or mismatched starter resources refuses setup.
+Put `$HOME/.local/bin` on your `PATH`, or invoke `$HOME/.local/bin/combine` directly. The helper allows only one install at a time in that directory. If an interrupted installer left an empty `.combine-install.lock` there, remove it with `rmdir` only after checking that no installer is running. The helper stages the copies before replacing the installed artifacts, but the two binaries and starter tree do not change as one transaction. If the helper reports an incomplete install, check the error and rerun `sh ./install-cli` from a freshly unpacked, verified archive. A CLI with missing or mismatched starter resources refuses setup.
 
 On macOS, files downloaded with a browser are quarantined (`curl` does not set the flag). If macOS refuses to run a binary, clear the flag: `xattr -d com.apple.quarantine ~/.local/bin/combined ~/.local/bin/combine`.
 
@@ -126,13 +126,22 @@ The daemon should run whenever you are logged in, and start again when it stops.
 
 ### macOS: launchd
 
-The plist runs `/opt/homebrew/bin/combined serve`. Point it at the binary you installed and at your log file while you install it:
+The plist runs `/opt/homebrew/bin/combined serve`. For a new service, point it at the binary you installed and at your log file. Create the plist privately and don't overwrite an existing one, which may already contain service credentials:
 
 ```sh
 mkdir -p ~/Library/LaunchAgents ~/Library/Logs
-sed -e "s#__HOME__#$HOME#g" -e "s#/opt/homebrew/bin/combined#$HOME/.local/bin/combined#" \
-  "combined-$version-$target/com.squashmerge.combined.plist" \
-  > ~/Library/LaunchAgents/com.squashmerge.combined.plist
+(
+  set -euC
+  umask 077
+  sed -e "s#__HOME__#$HOME#g" -e "s#/opt/homebrew/bin/combined#$HOME/.local/bin/combined#" \
+    "combined-$version-$target/com.squashmerge.combined.plist" \
+    > ~/Library/LaunchAgents/com.squashmerge.combined.plist
+)
+```
+
+After creating the plist, load the service:
+
+```sh
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.squashmerge.combined.plist
 launchctl print "gui/$(id -u)/com.squashmerge.combined" | head -20
 tail ~/Library/Logs/combined.log

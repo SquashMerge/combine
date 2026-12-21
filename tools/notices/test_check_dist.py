@@ -47,6 +47,16 @@ def member(path, kind):
     return info
 
 
+def add_extra(tar, entries):
+    for entry in entries:
+        if isinstance(entry, tuple):
+            info, data = entry
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        else:
+            tar.addfile(entry)
+
+
 class Fixture:
     starters = {f"{RESOURCE_DIR}/{name}": data for name, data in verify_head(ROOT).items()}
 
@@ -99,8 +109,7 @@ class Fixture:
                 members["combined"] = SCRIPT_BODY
             members.update(self.starters if starters is None else starters)
             add_members(tar, top, members)
-            for info in extra:
-                tar.addfile(info)
+            add_extra(tar, extra)
         return path
 
     def deb(self, dirs=None, license_bytes=LICENSE, notices=NOTICES, compression="gz", members=None, extra=(), starters=None):
@@ -117,8 +126,7 @@ class Fixture:
                     info.size = len(data)
                     tar.addfile(info, io.BytesIO(data))
             add_members(tar, "./usr/lib/Combine", self.starters if starters is None else starters)
-            for info in extra:
-                tar.addfile(info)
+            add_extra(tar, extra)
         if compression == "gz":
             data_name, data = "data.tar.gz", gzip.compress(raw.getvalue())
         else:
@@ -378,6 +386,29 @@ class CheckDistTest(unittest.TestCase):
         raw = gzip.decompress(archive.read_bytes())
         archive.write_bytes(gzip.compress(raw + fake.tobuf()))
         self.assert_fails(archive, "unexpected data after the archive terminator")
+
+    def test_starter_file_rejects_pax_path_with_trailing_slash(self):
+        missing = {name: data for name, data in self.fx.starters.items() if name != STARTER}
+        for build, prefix in ((self.fx.tarball, TOP), (self.fx.deb, "./usr/lib/Combine")):
+            with self.subTest(prefix=prefix):
+                path = f"{prefix}/{STARTER}"
+                file = member(path, tarfile.REGTYPE)
+                file.pax_headers = {"path": path + "/"}
+                self.assert_fails(
+                    build(starters=missing, extra=((file, self.fx.starters[STARTER]),)),
+                    "not a canonical archive header",
+                )
+
+    def test_starter_ancestor_rejects_gnu_directory_with_double_slash(self):
+        for build, prefix in ((self.fx.tarball, TOP), (self.fx.deb, "./usr/lib/Combine")):
+            with self.subTest(prefix=prefix):
+                path = f"{prefix}/{RESOURCE_DIR}/jira"
+                longname = member("././@LongLink", tarfile.GNUTYPE_LONGNAME)
+                directory = member(path, tarfile.DIRTYPE)
+                self.assert_fails(
+                    build(extra=((longname, (path + "//\0").encode("ascii")), directory)),
+                    "not a canonical archive header",
+                )
 
     def test_starter_tar_needs_an_executable_installer(self):
         for absent in ("combine", "install-cli"):

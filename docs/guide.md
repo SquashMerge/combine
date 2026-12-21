@@ -95,7 +95,7 @@ For `gh` and `acli`, setup checks `/opt/homebrew/bin` on Apple silicon (includin
 
 1. Install the [GitHub CLI](https://cli.github.com/) and run `gh auth login` for GitHub.com. The detail, checks and diff panels are verified with `gh 2.106.1`.
 2. Run `combine plugin setup github` and review its `gh` definitions.
-3. In the space, place the GitHub Issues, Pull requests or Action runs panel. They use the space's GitHub checkout unless you set `github.repo` to `owner/name` in `.workspace/settings.json`. Issues and Pull requests can also filter with `github.assignee`. Select a row to open details, or place the Issue detail, Pull request detail, Checks and Diff panels where you want them.
+3. Place **Issues**, **Pull requests** or **Action runs** from the GitHub plugin in the panel picker. They use the space's GitHub checkout unless you set `github.repo` to `owner/name` in `.workspace/settings.json`. Issues and Pull requests can also filter with `github.assignee`. Select a row to open details, or place **Issue detail**, **Pull request detail**, **Checks** and **Diff** where you want them.
 
 #### Jira
 
@@ -107,7 +107,7 @@ For `gh` and `acli`, setup checks `/opt/homebrew/bin` on Apple silicon (includin
    {"version":1,"settings":{"jira.site":"acme.atlassian.net","jira.project":"ENG"}}
    ```
 
-4. Place Jira Issue list and Jira Issue detail. When you select a GitHub.com pull request in this space, the placed Jira Issue detail panel shows the issue for the first matching project key in the PR's title, branch, then body. Separately, a GitHub **issue** whose title contains a matching key gets a typed Jira `relates` link in the Issues panel when `jira.site` and `jira.project` are valid. That link doesn't require fetching the Jira issue.
+4. Place **Open issues** and **Issue detail** from the Jira plugin in the panel picker. When you select a GitHub.com pull request in this space, the placed Jira detail panel shows the issue for the first matching project key in the PR's title, branch, then body. Separately, a GitHub issue whose title contains a matching key gets a typed Jira `relates` link in the Issues panel when `jira.site` and `jira.project` are valid. That link doesn't require fetching the Jira issue.
 
 #### Linear
 
@@ -119,7 +119,7 @@ For `gh` and `acli`, setup checks `/opt/homebrew/bin` on Apple silicon (includin
    {"version":1,"settings":{"linear.workspace":"acme","linear.team":"ENG"}}
    ```
 
-4. Place Linear Issues and select a row to open its details. Place Linear Issue detail too if you want to keep it open beside the list.
+4. Place **Linear issues** from the Linear plugin in the panel picker and select a row to open its details. Place **Linear issue detail** too if you want to keep it open beside the list.
 
 #### Placing and approving starter panels
 
@@ -127,9 +127,16 @@ Use the tile's `+` → **Plugin**. When the picker asks for a space setting, sav
 
 #### Linear API key on the daemon
 
-The host's `settings.json` holds `bearer_env: "LINEAR_API_KEY"`, the name only. Don't put the key itself in either the host's `settings.json` or the space's `.workspace/settings.json`. Set it on the `combined` service, not just in the shell that runs setup. Replace the placeholders below in the local service configuration; don't commit them with a real key.
+The host's `settings.json` holds `bearer_env: "LINEAR_API_KEY"`, the name only. Don't put the key itself in either the host's `settings.json` or the space's `.workspace/settings.json`. Set it on the `combined` service, not just in the shell that runs setup. Enter the key in a private file only after the permission step succeeds. Use an editor that preserves mode `0600` while writing and doesn't leave backup, swap or history copies of the key. Don't paste the key into a shell command or commit the file.
 
-**macOS (launchd).** Edit the installed `~/Library/LaunchAgents/com.squashmerge.combined.plist`. Add this inside the outer `<dict>` (or add the key to the existing `EnvironmentVariables` dictionary):
+**macOS (launchd).** Restrict the installed plist before editing it:
+
+```sh
+plist="$HOME/Library/LaunchAgents/com.squashmerge.combined.plist"
+chmod 0600 "$plist"
+```
+
+Once `chmod` succeeds, edit that plist. Add this inside the outer `<dict>` (or add the key to the existing `EnvironmentVariables` dictionary), replacing the placeholder with your key:
 
 ```xml
 <key>EnvironmentVariables</key>
@@ -139,23 +146,38 @@ The host's `settings.json` holds `bearer_env: "LINEAR_API_KEY"`, the name only. 
 </dict>
 ```
 
-Keep the plist private. Reload the installed agent; use `bootout` only if it's already loaded:
+Reload the installed agent; use `bootout` only if it's already loaded:
 
 ```sh
-plist="$HOME/Library/LaunchAgents/com.squashmerge.combined.plist"
-chmod 0600 "$plist"
 launchctl bootout "gui/$(id -u)" "$plist"
 launchctl bootstrap "gui/$(id -u)" "$plist"
 ```
 
-**Linux (systemd user service).** Run `systemctl --user edit combined.service` and create a drop-in:
+**Linux (systemd user service).** Prepare a private environment file before editing it. This keeps any existing file contents:
+
+```sh
+(
+  set -eu
+  umask 077
+  file="$HOME/.config/combine/linear.env"
+  mkdir -p "$HOME/.config/combine"
+  test ! -L "$file"
+  if [ ! -e "$file" ]; then
+    (set -C; : >"$file")
+  fi
+  test -f "$file"
+  chmod 0600 "$file"
+)
+```
+
+Once preparation succeeds, edit `~/.config/combine/linear.env` and add `LINEAR_API_KEY=REPLACE_WITH_LINEAR_API_KEY`, replacing the placeholder with your key. Run `systemctl --user edit combined.service` and create a drop-in that holds only the path, not the key:
 
 ```ini
 [Service]
-Environment="LINEAR_API_KEY=REPLACE_WITH_LINEAR_API_KEY"
+EnvironmentFile=%h/.config/combine/linear.env
 ```
 
-Or use `EnvironmentFile=%h/.config/combine/linear.env` instead of the `Environment=` line. Create that file privately (mode `0600`, for example create it with `umask 077`) with one line, `LINEAR_API_KEY=REPLACE_WITH_LINEAR_API_KEY`. Keep any drop-in holding the key private too. After saving, reload and restart:
+After saving, reload and restart:
 
 ```sh
 systemctl --user daemon-reload
