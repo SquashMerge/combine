@@ -1,7 +1,7 @@
 //! The in-memory host model and the display-trim choke point.
 //!
 //! [`HostRegistry`] is the only way text reaches a snapshot. It trims external text only:
-//! `detail` fields, `config.error` and terminal names and commands. `Dropped.reason` and
+//! `detail` fields, `config.error`, backend IDs and terminal text. `Dropped.reason` and
 //! `Failed.message` are Combine text and are stored whole.
 
 use combine_protocol::HostId;
@@ -101,10 +101,7 @@ impl HostRegistry {
         {
             host.spaces = spaces;
             host.spaces_live = true;
-            host.backend = Some(BackendView {
-                id: display_text(&backend.id),
-                instance: backend.instance,
-            });
+            host.backend = Some(backend);
             self.revision += 1;
         }
     }
@@ -115,6 +112,7 @@ impl HostRegistry {
         self.current_backend(host_id, expected).is_some()
     }
 
+    /// The live backend as reported by the daemon, before display normalization.
     pub(super) fn current_backend(
         &self,
         host_id: &HostId,
@@ -134,10 +132,14 @@ impl HostRegistry {
     }
 
     pub fn snapshot(&self) -> HostsSnapshot {
+        let mut hosts = self.hosts.clone();
+        for backend in hosts.iter_mut().filter_map(|host| host.backend.as_mut()) {
+            backend.id = display_text(&backend.id);
+        }
         HostsSnapshot {
             revision: DecimalU64(self.revision),
             config: self.config.clone(),
-            hosts: self.hosts.clone(),
+            hosts,
         }
     }
 }

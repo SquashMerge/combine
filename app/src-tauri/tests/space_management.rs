@@ -244,6 +244,23 @@ fn native_session_routing() {
         service.manage_spaces(&remote_id, &unsupported, inventory.clone()),
         Err(ManagementSendError::UnsupportedHost),
     );
+
+    backend(
+        &mut remote,
+        None,
+        "herdr-core ",
+        Some("normalized-label-core"),
+    );
+    let normalized_label = session(&snapshot_rx, &remote_id, |h| {
+        let backend = h.backend.as_ref().unwrap();
+        backend.id == "herdr-core" && backend.instance.as_deref() == Some("normalized-label-core")
+    });
+    assert_eq!(
+        service.manage_spaces(&remote_id, &normalized_label, inventory.clone()),
+        Err(ManagementSendError::UnsupportedHost),
+        "a display label cannot authorize management",
+    );
+
     backend(&mut remote, None, "herdr-core", Some("remote-core"));
     let expected = session(&snapshot_rx, &remote_id, |h| {
         h.backend.as_ref().unwrap().instance.as_deref() == Some("remote-core")
@@ -300,7 +317,7 @@ fn native_session_routing() {
     assert_eq!(
         request,
         RequestId(remote_watch.0 + 1),
-        "no refused invoke was sent"
+        "refused invokes did not consume a request ID"
     );
     receipt(&mut local, request, empty.clone());
     backend(&mut local, None, "herdr-core", Some("local-barrier"));
