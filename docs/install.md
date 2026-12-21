@@ -21,13 +21,13 @@ One machine can be both an agent host and a client. Install herdr-core, `combine
 
 Every file is on the [GitHub release](https://github.com/SquashMerge/combine/releases), alongside `SHA256SUMS`. The Linux builds are made on Ubuntu 24.04 and need its glibc (2.39) or newer. The macOS app is signed ad hoc (not with an Apple Developer ID) and isn't notarized; see [Install the app](#5-install-the-app).
 
-On Linux, the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. It also can't open links in your browser yet ([#413](https://github.com/SquashMerge/combine/issues/413)), and its global shortcuts use the Super key instead of Ctrl ([#414](https://github.com/SquashMerge/combine/issues/414)). On a Linux agent host, the daemon can't launch stdio MCP servers for plugin loaders; HTTPS MCP servers work. See the [user guide](guide.md) for details.
+On Linux, the app has no dock badge and no image paste: Ctrl+V in a terminal always sends `^V`, as it does in a Linux terminal. Its app shortcuts use Ctrl where macOS uses Cmd (Ctrl+K for the command palette), and links open in your browser through the system's `xdg-open` (see [Requirements](#requirements)). On a Linux agent host, the daemon can't launch stdio MCP servers for plugin loaders; HTTPS MCP servers work. See the [user guide](guide.md) for details.
 
 ## Requirements
 
 - **herdr-core 0.1** (`herdr-core`, also called `hc`) on every agent host. Combine talks to it through its socket and never starts it.
 - **OpenSSH.** The app runs `/usr/bin/ssh`; each remote agent host runs an SSH server you can log in to with a key (macOS: System Settings, General, Sharing, Remote Login).
-- **Linux app:** WebKitGTK 4.1. The `.deb` depends on it; the AppImage carries what it needs.
+- **Linux app:** WebKitGTK 4.1, and `xdg-open` from `xdg-utils` to open links in your browser. The `.deb` depends on both. The AppImage carries WebKitGTK but not `xdg-open`: it runs the host's, from `/usr/bin`, `/usr/local/bin` or `/run/current-system/sw/bin`, so install `xdg-utils` if it's missing (`sudo apt install xdg-utils` on Debian or Ubuntu). Without it, links don't open.
 
 ## 1. Install herdr-core
 
@@ -211,8 +211,8 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 )
 ```
 
-- **Debian or Ubuntu:** `apt` pulls in WebKitGTK. Launch the app with `combine-app`.
-- **AppImage:** run `~/.local/bin/Combine.AppImage`, or `Combine.AppImage` once `~/.local/bin` is on your `PATH` (Ubuntu's default `~/.profile` adds it when the folder exists at login; otherwise add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile). It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without FUSE 2, pass `--appimage-extract-and-run`.
+- **Debian or Ubuntu:** `apt` pulls in WebKitGTK and `xdg-utils`. Launch the app with `combine-app`.
+- **AppImage:** run `~/.local/bin/Combine.AppImage`, or `Combine.AppImage` once `~/.local/bin` is on your `PATH` (Ubuntu's default `~/.profile` adds it when the folder exists at login; otherwise add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile). It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04); without FUSE 2, pass `--appimage-extract-and-run`. It opens links with the host's `xdg-open`, so install `xdg-utils` if it's missing (`sudo apt install xdg-utils` on Debian or Ubuntu).
 
 The Debian package and the AppImage carry `LICENSE` and `THIRD-PARTY-NOTICES.txt` in the app's folder under `/usr/lib/`.
 

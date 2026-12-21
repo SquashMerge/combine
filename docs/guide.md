@@ -121,8 +121,6 @@ Each link entry can offer up to two separate controls:
 - **Open in browser:** opens an `http://` or `https://` URL in your system browser (Combine's webview never navigates).
 - **Open detail:** follows a related issue or pull request reference inside Combine. It's offered from the built-in issue and pull request detail Views, and reaches GitHub issues and pull requests on `github.com`, Jira issues on the space's resolved Jira site, and Linear issues in its resolved workspace and team, through the starter plugins. If a matching detail panel is placed in the space, that panel updates (without switching tabs); otherwise the detail popup opens or updates to show the related item. This works from both placed detail panels and inside the detail popup itself.
 
-> **Linux:** opening links in the browser doesn't work on Linux yet ([#413](https://github.com/SquashMerge/combine/issues/413)). Copy the link instead.
-
 ## Approvals and trust
 
 Repository files, agent-built panels, CLI output and MCP tool responses are treated as **untrusted data**. Nothing checked into a repository runs on its own. Static Mermaid diagrams, Markdown notes and static records run no code, so they render sanitized without approval.
@@ -208,7 +206,7 @@ No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo
 | **Dialogs & popups** | `Escape` | Close the active dialog, picker, palette or detail popup |
 | **Terminals (macOS)** | `Cmd+V` or `Ctrl+V` | Paste an image from the clipboard into the host terminal folder when no plain text is on the clipboard |
 
-> **Linux:** the global shortcuts currently use the Super key, not Ctrl, so the command palette and Settings shortcuts may be taken by your desktop ([#414](https://github.com/SquashMerge/combine/issues/414)).
+> **Linux:** the app shortcuts use `Ctrl` where macOS uses `Cmd`: `Ctrl+K` opens the command palette and `Ctrl+,` opens **Settings**. A focused terminal keeps `Ctrl+K` for its program (in a shell it deletes to the end of the line), so open the palette from outside the terminal.
 
 ## Where settings and files live
 

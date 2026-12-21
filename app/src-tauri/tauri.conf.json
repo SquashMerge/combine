@@ -11,6 +11,7 @@
     "targets": ["app"],
     "icon": ["icons/icon.png", "icons/icon.icns"],
     "resources": { "../../LICENSE": "LICENSE", "../../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt" },
-    "macOS": { "signingIdentity": "-" }
+    "macOS": { "signingIdentity": "-" },
+    "linux": { "deb": { "depends": ["xdg-utils"] } }
   }
 }

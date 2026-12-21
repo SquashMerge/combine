@@ -1,5 +1,6 @@
 import type { PanelLifetime } from '../model/panels';
 import { ConfirmDialog } from './ConfirmDialog';
+import { shortcutLabel } from './platform';
 
 interface ConfirmClosePanelProps {
   label: string;
@@ -26,7 +27,7 @@ const WORDING = {
   persistent: {
     title: 'Close panel?',
     text: (label: string) =>
-      `Closing ${label} takes it off the screen. Its files stay in the project, and you can reopen it from ⌘K.`,
+      `Closing ${label} takes it off the screen. Its files stay in the project, and you can reopen it from ${shortcutLabel('K')}.`,
     confirm: 'Close',
     danger: false,
   },
