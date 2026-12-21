@@ -633,7 +633,19 @@ struct Membership {
 }
 
 impl Membership {
-    fn count(&mut self, raw: &RawValue, address: &str) -> Option<()> {
+    fn in_tree(root: &RawValue, address: &str) -> Option<Self> {
+        let mut membership = Self::default();
+        visit_membership(root, |terminal| {
+            membership.slots += 1;
+            membership.target += usize::from(terminal == Some(address));
+        })?;
+        Some(membership)
+    }
+}
+
+/// Visits every recognized slot, including floats and inactive children of stacks.
+pub(super) fn visit_membership(root: &RawValue, mut visit: impl FnMut(Option<&str>)) -> Option<()> {
+    let mut content = |raw: &RawValue| {
         let content: Content = raw_object(raw)?;
         let forms = [
             content.terminal.as_deref(),
@@ -645,44 +657,38 @@ impl Membership {
         if forms.into_iter().flatten().count() != 1 {
             return None;
         }
-        self.slots += 1;
-        self.target += usize::from(content.terminal.as_deref() == Some(address));
+        visit(content.terminal.as_deref());
         Some(())
-    }
-
-    fn in_tree(root: &RawValue, address: &str) -> Option<Self> {
-        let mut membership = Self::default();
-        let mut nodes = vec![(root, 0)];
-        while let Some((raw, depth)) = nodes.pop() {
-            // The core itself parses JSON with serde_json's recursion limit. Don't walk
-            // arbitrarily deep raw input from a malformed peer.
-            if depth >= 128 {
-                return None;
-            }
-            let node: Node<'_> = raw_object(raw)?;
-            if let Some(floating) = node.floating {
-                for raw in floating {
-                    let record: Float<'_> = raw_object(raw)?;
-                    membership.count(record.content, address)?;
-                }
-            }
-            match node.kind.as_str() {
-                "block" if node.children.is_none() => membership.count(node.content?, address)?,
-                "row" | "column" | "stack" if node.content.is_none() => {
-                    if node.kind == "stack" {
-                        if let Some(active) = node.active {
-                            serde_json::from_str::<Option<String>>(active.get()).ok()?;
-                        }
-                    }
-                    let children: Vec<&RawValue> =
-                        serde_json::from_str(node.children?.get()).ok()?;
-                    nodes.extend(children.into_iter().map(|child| (child, depth + 1)));
-                }
-                _ => return None,
+    };
+    let mut nodes = vec![(root, 0)];
+    while let Some((raw, depth)) = nodes.pop() {
+        // The core itself parses JSON with serde_json's recursion limit. Don't walk
+        // arbitrarily deep raw input from a malformed peer.
+        if depth >= 128 {
+            return None;
+        }
+        let node: Node<'_> = raw_object(raw)?;
+        if let Some(floating) = node.floating {
+            for raw in floating {
+                let record: Float<'_> = raw_object(raw)?;
+                content(record.content)?;
             }
         }
-        Some(membership)
+        match node.kind.as_str() {
+            "block" if node.children.is_none() => content(node.content?)?,
+            "row" | "column" | "stack" if node.content.is_none() => {
+                if node.kind == "stack" {
+                    if let Some(active) = node.active {
+                        serde_json::from_str::<Option<String>>(active.get()).ok()?;
+                    }
+                }
+                let children: Vec<&RawValue> = serde_json::from_str(node.children?.get()).ok()?;
+                nodes.extend(children.into_iter().map(|child| (child, depth + 1)));
+            }
+            _ => return None,
+        }
     }
+    Some(())
 }
 
 /// `None` means a recognized document we're still waiting to see adoption in. The slices

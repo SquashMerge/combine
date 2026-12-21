@@ -18,8 +18,8 @@ use crate::core::{
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
-    CallerIdentity, DiagramCheck, FileStore, HostTrust, LoaderEngine, ProjectDirs, ScratchStore,
-    WallClock,
+    CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine, ProjectDirs,
+    ScratchStore, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -93,6 +93,9 @@ pub struct ServeOptions {
     /// loop. The request is running by then, so a test can wait for it before a cancel.
     #[cfg(feature = "test-support")]
     pub event_stream_handoffs: Arc<AtomicUsize>,
+    /// Test builds only: exercise expiry without waiting a full minute.
+    #[cfg(feature = "test-support")]
+    pub management_offer_ttl: Duration,
 }
 
 impl Default for ServeOptions {
@@ -116,6 +119,8 @@ impl Default for ServeOptions {
             extra_verified_apps: Vec::new(),
             #[cfg(feature = "test-support")]
             event_stream_handoffs: Arc::default(),
+            #[cfg(feature = "test-support")]
+            management_offer_ttl: server::MANAGEMENT_OFFER_TTL,
         }
     }
 }
@@ -132,6 +137,7 @@ pub struct ServerParts {
     pub layout_timing: LayoutTiming,
     /// Checks the folders a spawn would start in.
     pub project_dirs: Box<dyn ProjectDirs>,
+    pub host_directories: Arc<dyn HostDirectories>,
     /// Validates the Mermaid source of panels.
     pub diagram_check: Arc<dyn DiagramCheck>,
     /// The time of day, for the scratch panels' stamps.
