@@ -89,7 +89,7 @@ Combine ships six built-in starter kinds:
 
 The [daemon/CLI archive](install.md#2-install-combined-and-combine) includes all three starters. Run setup on the agent host as the user who runs `combined`, not on a separate desktop client. Setup shows the plugin and its pending source grants before asking once for confirmation. It doesn't sign in, place panels or approve their execution and inputs.
 
-For `gh` and `acli`, setup checks `/opt/homebrew/bin` on Apple silicon (including under Rosetta), `/usr/local/bin` on Intel Mac, and `/usr/bin` then `/usr/local/bin` on Linux. It doesn't search your shell's `PATH`.
+For `gh` and `acli`, setup uses `/opt/homebrew/bin` with a native arm64 Mac build. With an x86_64 Mac build (including under Rosetta), it uses `/opt/homebrew/bin` if that exact path is a directory, otherwise `/usr/local/bin`. It checks only the chosen directory on macOS, even if a tool is missing there. On Linux it checks `/usr/bin` then `/usr/local/bin`. It doesn't search your shell's `PATH`.
 
 #### GitHub
 
