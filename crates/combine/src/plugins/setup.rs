@@ -7,7 +7,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
 
@@ -248,22 +247,15 @@ enum Platform {
 
 fn platform_dirs(
     platform: Platform,
-    arm_flag: impl FnOnce() -> io::Result<std::process::Output>,
-) -> Step<&'static [&'static str]> {
-    const ARM: &[&str] = &["/opt/homebrew/bin"];
-    const INTEL: &[&str] = &["/usr/local/bin"];
+    metadata: impl FnOnce(&Path) -> io::Result<fs::Metadata>,
+) -> &'static [&'static str] {
+    const ARM_BIN: &str = "/opt/homebrew/bin";
+    const ARM: &[&str] = &[ARM_BIN];
     match platform {
-        Platform::MacArm => Ok(ARM),
-        Platform::Linux => Ok(&["/usr/bin", "/usr/local/bin"]),
-        Platform::MacX86 => {
-            let output = arm_flag()
-                .map_err(|e| Stop::Failed(format!("cannot detect macOS host architecture: {e}")))?;
-            match (output.status.success(), std::str::from_utf8(&output.stdout).map(str::trim)) {
-                (true, Ok("1")) => Ok(ARM),
-                (true, Ok("0" | "")) => Ok(INTEL),
-                _ => failed("cannot detect macOS host architecture with /usr/sbin/sysctl -in hw.optional.arm64"),
-            }
-        }
+        Platform::MacArm => ARM,
+        Platform::MacX86 if metadata(Path::new(ARM_BIN)).is_ok_and(|m| m.is_dir()) => ARM,
+        Platform::MacX86 => &["/usr/local/bin"],
+        Platform::Linux => &["/usr/bin", "/usr/local/bin"],
     }
 }
 
@@ -277,14 +269,7 @@ fn host_dirs() -> Step<&'static [&'static str]> {
     } else {
         return failed("starter CLI executable locations are not defined on this host");
     };
-    platform_dirs(platform, || {
-        Command::new("/usr/sbin/sysctl")
-            .args(["-in", "hw.optional.arm64"])
-            .env_clear()
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-    })
+    Ok(platform_dirs(platform, |path| fs::metadata(path)))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -1197,7 +1182,6 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::os::unix::fs::symlink;
-    use std::os::unix::process::ExitStatusExt;
 
     use crate::plugin_manifest::plugin_hash;
     use crate::settings::Settings;
@@ -1919,38 +1903,31 @@ mod tests {
 
     #[test]
     fn platform_candidates_and_missing_tools() {
-        let probe = |status, text: &[u8]| {
-            Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(status),
-                stdout: text.to_vec(),
-                stderr: Vec::new(),
-            })
-        };
         assert_eq!(
-            platform_dirs(Platform::MacArm, || panic!("native arm doesn't probe")).unwrap(),
+            platform_dirs(Platform::MacArm, |_| panic!("native arm doesn't probe")),
             ["/opt/homebrew/bin"]
         );
         assert_eq!(
-            platform_dirs(Platform::MacX86, || probe(0, b"1\n")).unwrap(),
-            ["/opt/homebrew/bin"]
-        );
-        for text in [b"0\n".as_slice(), b""] {
-            assert_eq!(
-                platform_dirs(Platform::MacX86, || probe(0, text)).unwrap(),
-                ["/usr/local/bin"]
-            );
-        }
-        assert_eq!(
-            platform_dirs(Platform::Linux, || panic!("Linux doesn't probe")).unwrap(),
+            platform_dirs(Platform::Linux, |_| panic!("Linux doesn't probe")),
             ["/usr/bin", "/usr/local/bin"]
         );
-        for (status, text) in [(1 << 8, b"1".as_slice()), (0, b"other"), (0, b"\xff")] {
-            assert!(
-                matches!(platform_dirs(Platform::MacX86, || probe(status, text)), Err(Stop::Failed(message)) if message.contains("host architecture"))
-            );
-        }
 
         let scratch = ShortTempDir::new();
+        let arm_bin = scratch.path().join("opt/homebrew/bin");
+        let x86_dirs = || {
+            platform_dirs(Platform::MacX86, |path| {
+                assert_eq!(path, Path::new("/opt/homebrew/bin"));
+                fs::metadata(&arm_bin)
+            })
+        };
+        fs::create_dir_all(arm_bin.parent().unwrap()).unwrap();
+        assert_eq!(x86_dirs(), ["/usr/local/bin"]);
+        fs::write(&arm_bin, b"not a directory").unwrap();
+        assert_eq!(x86_dirs(), ["/usr/local/bin"]);
+        fs::remove_file(&arm_bin).unwrap();
+        fs::create_dir(&arm_bin).unwrap();
+        assert_eq!(x86_dirs(), ["/opt/homebrew/bin"]);
+
         let first = scratch.path().join("first");
         let second = scratch.path().join("second");
         fs::create_dir(&first).unwrap();
