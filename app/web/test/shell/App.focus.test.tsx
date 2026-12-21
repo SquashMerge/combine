@@ -5,6 +5,7 @@ import type { BackendView, HostsSnapshot, TerminalSummary } from '../../src/mode
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
 import { ACTIVE_TERMINAL_TAB, terminalTabId } from '../../src/model/terminalTabs';
+import { RESIZE_DEBOUNCE_MS } from '../../src/panels/attachmentMachine';
 import { App } from '../../src/shell/App';
 import { type FakeXterm, fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
@@ -1098,12 +1099,28 @@ describe('App selection takes input (#311)', () => {
     const { terminalPort, fake } = await mountApp();
     const stream = await streamFor(terminalPort, 'term-1');
     await goLive(fake, stream, 7);
-    sizeTerminalViews();
-    act(() => stream.emit(ownershipEvent(7, 4, 7)));
-    await act(async () => {});
-    await clickSpace('alpha');
-    expect(fake.instances[0]?.focused).toBe(true);
-    expect(claims(stream)).toEqual([]);
+    // Becoming the owner starts the usual resize debounce. Fake timers let the test send that
+    // resize before the click, so a real timer can't land it after the click instead.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      sizeTerminalViews();
+      act(() => stream.emit(ownershipEvent(7, 4, 7)));
+      await act(async () => {});
+      act(() => vi.advanceTimersByTime(RESIZE_DEBOUNCE_MS));
+      await act(async () => {});
+      const beforeClick = claims(stream);
+      expect(beforeClick).toEqual([
+        { op: 'resize', attachment: '7', size: { cols: 100, rows: 20 }, ownershipGeneration: '4' },
+      ]);
+      await clickSpace('alpha');
+      // Any resize the click scheduled would be sent once its debounce runs out.
+      act(() => vi.advanceTimersByTime(RESIZE_DEBOUNCE_MS));
+      await act(async () => {});
+      expect(fake.instances[0]?.focused).toBe(true);
+      expect(claims(stream)).toEqual(beforeClick);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('clicking the selected space whose live terminal another viewer owns takes input at once', async () => {
