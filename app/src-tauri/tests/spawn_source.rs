@@ -1,7 +1,6 @@
-//! S8's AC3 on the Tauri side: the app starts a terminal only through the `spawn_terminal`
-//! command, the user's click in Add terminal. These textual checks hold that layout: outside
-//! `commands/spawn.rs`, no production code builds a `spawn_terminal` or `list_templates`
-//! message. Test modules at the end of a file are left out, and so are comment lines.
+//! Starting a terminal from the desktop requires a user gesture: Add terminal still uses
+//! `spawn_terminal`, while Create space and Start shell use guarded management requests.
+//! Test modules at the end of a file are left out, and so are comment lines.
 //!
 //! This is a guard over today's spellings, not a proof of exclusivity: an imported variant (`use
 //! ClientMessage::SpawnTerminal`) or an aliased payload type would get past it. Review still owns
@@ -51,11 +50,11 @@ fn production_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-fn builders_in(path: &Path) -> Vec<String> {
+fn builders_in(path: &Path, builders: &[&str]) -> Vec<String> {
     let text = fs::read_to_string(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
     production_lines(&text)
         .into_iter()
-        .filter(|line| BUILDERS.iter().any(|builder| line.contains(builder)))
+        .filter(|line| builders.iter().any(|builder| line.contains(builder)))
         .map(|line| line.trim().to_string())
         .collect()
 }
@@ -68,7 +67,7 @@ fn only_the_spawn_command_builds_spawn_requests() {
     rust_files(&src, &mut files);
     assert!(files.contains(&command), "commands/spawn.rs is missing");
 
-    let found = builders_in(&command);
+    let found = builders_in(&command, &BUILDERS);
     for builder in [
         "ClientMessage::SpawnTerminal(",
         "ClientMessage::ListTemplates(",
@@ -81,7 +80,7 @@ fn only_the_spawn_command_builds_spawn_requests() {
 
     let mut elsewhere = Vec::new();
     for file in files.iter().filter(|file| **file != command) {
-        for line in builders_in(file) {
+        for line in builders_in(file, &BUILDERS) {
             elsewhere.push(format!("{}: {line}", file.display()));
         }
     }
@@ -90,6 +89,32 @@ fn only_the_spawn_command_builds_spawn_requests() {
         "spawn requests built outside commands/spawn.rs:\n{}",
         elsewhere.join("\n")
     );
+}
+
+#[test]
+fn space_management_shell_gestures_use_only_the_guarded_route() {
+    let src = src_dir();
+    let command = src.join("commands/space_management.rs");
+    let service = src.join("hosts/service.rs");
+    let outbound = src.join("hosts/outbound.rs");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+
+    for (spelling, owner) in [
+        (".manage_spaces(", command),
+        (".send_management(", service),
+        ("ClientMessage::SpaceManagement(SpaceManagement {", outbound),
+    ] {
+        let found: Vec<_> = files
+            .iter()
+            .flat_map(|file| {
+                builders_in(file, &[spelling])
+                    .into_iter()
+                    .map(move |_| file)
+            })
+            .collect();
+        assert_eq!(found, [&owner], "unexpected route for {spelling}");
+    }
 }
 
 #[test]

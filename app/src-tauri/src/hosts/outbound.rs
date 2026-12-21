@@ -23,7 +23,8 @@ use combine_protocol::{
     ApprovePanel, ClientMessage, DetailModalState, DetailModalView, DetailOutcome, EmitEvent,
     ErrorCode, GetExecutionManifest, GetKind, GetPanelResult, HostId, PanelRefreshProvenance,
     RequestId, RequestPage, RequestPanelRefresh, RetireDetailModal, SelectDetailRow,
-    SelectRelatedDetail, SetSelection, WireMessage, DETAIL_HANDLE_PREFIX,
+    SelectRelatedDetail, SetSelection, SpaceManagement, SpaceManagementOp, SpaceManagementOutcome,
+    WireMessage, DETAIL_HANDLE_PREFIX,
 };
 use serde::Deserialize;
 
@@ -39,6 +40,8 @@ const MAX_DRAW_REQUESTS: usize = 4;
 const DRAW_DEADLINE: Duration = Duration::from_secs(5);
 const DETAIL_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_DETAIL_CALLS: usize = 16;
+const MAX_MANAGEMENT_REQUESTS: usize = 16;
+const MANAGEMENT_DEADLINE: Duration = Duration::from_secs(30);
 const PRIVATE_REQUEST: u64 = 1 << 63;
 
 pub(super) fn is_private_request(request: RequestId) -> bool {
@@ -146,6 +149,79 @@ impl std::error::Error for SendError {}
 pub enum SelectionSendError {
     Transport(SendError),
     Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagementSendError {
+    SessionChanged,
+    UnsupportedHost,
+    InstanceUnavailable,
+    Busy,
+    Transport(SendError),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ManagementFailure {
+    Daemon { code: ErrorCode, message: String },
+    MalformedReply,
+    Disconnected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ManagementReply {
+    pub host_id: HostId,
+    pub connection_number: DecimalU64,
+    pub request: RequestId,
+    pub outcome: Result<SpaceManagementOutcome, ManagementFailure>,
+}
+
+struct PendingManagement {
+    connection_number: DecimalU64,
+    op: SpaceManagementOp,
+    expires: Instant,
+}
+
+impl PendingManagement {
+    fn matches(&self, outcome: &SpaceManagementOutcome) -> bool {
+        use SpaceManagementOp as Op;
+        use SpaceManagementOutcome as Reply;
+
+        match (&self.op, outcome) {
+            (_, Reply::Refused { .. }) | (Op::Inventory {}, Reply::Inventory { .. }) => true,
+            (Op::Browse { path }, Reply::Directory { path: actual, .. }) => path == actual,
+            (
+                Op::Create { folder, .. },
+                Reply::Created { space, .. }
+                | Reply::CreateIncomplete { space, .. }
+                | Reply::CommitUnknown { space, .. },
+            ) => folder == &space.folder,
+            (Op::PreviewClose { space }, Reply::ClosePreview { space: actual, .. })
+            | (
+                Op::Close { space, .. },
+                Reply::Closed { space: actual, .. }
+                | Reply::CloseIncomplete { space: actual, .. }
+                | Reply::CommitUnknown { space: actual, .. },
+            )
+            | (Op::InspectSpace { space }, Reply::SpaceInspection { space: actual, .. })
+            | (
+                Op::StartShell { space, .. },
+                Reply::ShellStarted { space: actual, .. }
+                | Reply::StartShellIncomplete { space: actual, .. },
+            ) => space == &actual.id,
+            (
+                Op::CheckEndRecovery {
+                    terminal,
+                    created_ms,
+                },
+                Reply::EndRecovery {
+                    terminal: actual,
+                    created_ms: actual_ms,
+                    ..
+                },
+            ) => terminal == actual && created_ms == actual_ms,
+            _ => false,
+        }
+    }
 }
 
 impl From<SendError> for SelectionSendError {
@@ -676,6 +752,9 @@ fn validate_detail_token(token: &str) -> Result<(), String> {
 struct State {
     next_generation: u64,
     slots: BTreeMap<String, SessionSlot>,
+    /// Indexed by the writer's registration, not by a host's public connection number.
+    /// An old registration can drain its own outstanding requests even after replacement.
+    management: BTreeMap<u64, BTreeMap<u64, PendingManagement>>,
     /// Each host's next request ID. It outlives the host's sessions.
     next_requests: BTreeMap<String, u64>,
     /// Each host's image budget: true while an image's data waits on its queue. It outlives
@@ -734,6 +813,54 @@ impl Outbound {
             generation,
             closer,
         }
+    }
+
+    pub(super) fn send_management(
+        &self,
+        host_id: &HostId,
+        connection_number: DecimalU64,
+        instance: String,
+        op: SpaceManagementOp,
+    ) -> Result<RequestId, ManagementSendError> {
+        let mut state = self.state();
+        let State {
+            slots,
+            next_requests,
+            management,
+            ..
+        } = &mut *state;
+        let slot = slots
+            .get(&host_id.0)
+            .ok_or(ManagementSendError::Transport(SendError::NotConnected))?;
+        let now = Instant::now();
+        let pending = management.entry(slot.generation).or_default();
+        pending.retain(|_, owner| owner.expires > now);
+        if pending.len() >= MAX_MANAGEMENT_REQUESTS {
+            return Err(ManagementSendError::Busy);
+        }
+        let next = next_requests.entry(host_id.0.clone()).or_insert(1);
+        let request = low_request(*next).map_err(ManagementSendError::Transport)?;
+        let message = ClientMessage::SpaceManagement(SpaceManagement {
+            request,
+            host_id: host_id.clone(),
+            instance,
+            op: op.clone(),
+        });
+        encodable(&message).map_err(ManagementSendError::Transport)?;
+        // The reader takes the same lock, so an immediate reply can't beat this owner.
+        slot.tx
+            .send(Outgoing::Message(message))
+            .map_err(|_| ManagementSendError::Transport(SendError::NotConnected))?;
+        pending.insert(
+            request.0,
+            PendingManagement {
+                connection_number,
+                op,
+                expires: now + MANAGEMENT_DEADLINE,
+            },
+        );
+        *next += 1;
+        Ok(request)
     }
 
     /// Checks registration and installs correlation before the writer can expose the request.
@@ -1338,6 +1465,41 @@ impl Registration {
             .filter(|slot| slot.generation == self.generation)
     }
 
+    pub(super) fn management_reply(
+        &self,
+        request: RequestId,
+        outcome: impl FnOnce() -> Result<SpaceManagementOutcome, ManagementFailure>,
+        emit: impl FnOnce(ManagementReply),
+    ) -> bool {
+        let mut state = self.outbound.state();
+        if !self.is_current(&state) {
+            return false;
+        }
+        let Some(pending) = state
+            .management
+            .get_mut(&self.generation)
+            .and_then(|pending| pending.remove(&request.0))
+        else {
+            return false;
+        };
+        if pending.expires > Instant::now() {
+            let outcome = outcome().and_then(|result| {
+                if pending.matches(&result) {
+                    Ok(result)
+                } else {
+                    Err(ManagementFailure::MalformedReply)
+                }
+            });
+            emit(ManagementReply {
+                host_id: self.host_id.clone(),
+                connection_number: pending.connection_number,
+                request,
+                outcome,
+            });
+        }
+        true
+    }
+
     pub(crate) fn watch_answer(&self, request: RequestId, space: &str) -> Option<DetailDelivery> {
         let mut state = self.outbound.state();
         let slot = self.slot(&mut state)?;
@@ -1632,6 +1794,7 @@ impl Registration {
         for item in std::iter::once(failed).chain(queue.try_iter()) {
             match item {
                 Outgoing::Message(ClientMessage::RetireDetailModal(_)) => close = true,
+                Outgoing::Message(ClientMessage::SpaceManagement(_)) => close = true,
                 Outgoing::Batch(batch) if batch.retires_detail => close = true,
                 Outgoing::Message(ClientMessage::RequestPanelRefresh(refresh)) => {
                     if let Some(slot) = slot.as_mut() {
@@ -1667,8 +1830,25 @@ impl Registration {
     }
 
     /// Removes the slot and announces its end before another session can register.
-    pub(super) fn retire(&self, disconnected: impl FnOnce()) {
+    pub(super) fn retire(
+        &self,
+        disconnected: impl FnOnce(),
+        emit_management: impl Fn(ManagementReply),
+    ) {
         let mut state = self.outbound.state();
+        if let Some(pending) = state.management.remove(&self.generation) {
+            let now = Instant::now();
+            for (request, owner) in pending {
+                if owner.expires > now {
+                    emit_management(ManagementReply {
+                        host_id: self.host_id.clone(),
+                        connection_number: owner.connection_number,
+                        request: RequestId(request),
+                        outcome: Err(ManagementFailure::Disconnected),
+                    });
+                }
+            }
+        }
         if self.is_current(&state) {
             state.slots.remove(&self.host_id.0);
             disconnected();
@@ -1678,7 +1858,7 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.retire(|| {});
+        self.retire(|| {}, |_| {});
     }
 }
 
@@ -1693,6 +1873,67 @@ mod tests {
 
     fn watch(request: RequestId) -> ClientMessage {
         ClientMessage::WatchTerminals(WatchTerminals { request })
+    }
+
+    #[test]
+    fn a_replaced_registration_cannot_answer_a_management_request() {
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (first_tx, first_rx) = mpsc::channel();
+        let first = outbound.register(&host, first_tx);
+        let issue = |number| {
+            outbound
+                .send_management(
+                    &host,
+                    DecimalU64(number),
+                    "core".into(),
+                    SpaceManagementOp::Inventory {},
+                )
+                .unwrap()
+        };
+        let request = issue(1);
+        assert!(matches!(
+            first_rx.try_recv(),
+            Ok(Outgoing::Message(ClientMessage::SpaceManagement(_)))
+        ));
+        let (second_tx, second_rx) = mpsc::channel();
+        let second = outbound.register(&host, second_tx);
+        // Real request IDs never repeat. Force a collision to test the registration check,
+        // independently of the request counter.
+        outbound.set_next_request(&host, request);
+        assert_eq!(issue(2), request);
+        assert!(matches!(
+            second_rx.try_recv(),
+            Ok(Outgoing::Message(ClientMessage::SpaceManagement(_)))
+        ));
+
+        let inventory = || Ok(SpaceManagementOutcome::Inventory { spaces: Vec::new() });
+        assert!(!first.management_reply(request, inventory, |_| panic!("stale reply")));
+        let (tx, rx) = mpsc::channel();
+        first.retire(
+            || panic!("no longer current"),
+            |reply| tx.send(reply).unwrap(),
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Ok(ManagementReply {
+                host_id: host.clone(),
+                connection_number: DecimalU64(1),
+                request,
+                outcome: Err(ManagementFailure::Disconnected),
+            })
+        );
+        assert!(second.management_reply(request, inventory, |reply| tx.send(reply).unwrap()));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(ManagementReply {
+                host_id: host,
+                connection_number: DecimalU64(2),
+                request,
+                outcome: inventory(),
+            })
+        );
+        assert!(!second.management_reply(request, inventory, |_| panic!("duplicate reply")));
     }
 
     const TEST_DETAIL_TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -2393,7 +2634,7 @@ mod tests {
         let request = outbound
             .send_selection(&host, current.generation(), "retire".into(), selection)
             .unwrap();
-        current.retire(|| {});
+        current.retire(|| {}, |_| {});
         current.selection_reply(request, None, |_| panic!("retired correlation"));
         assert_eq!(
             outbound.send_selection(&host, current.generation(), "late".into(), selection),

@@ -112,16 +112,25 @@ impl HostRegistry {
     /// Whether the host with this ID is connected, with a live list from the connection and the
     /// backend instance `expected` names.
     pub fn is_current_session(&self, host_id: &HostId, expected: &ExpectedSession) -> bool {
-        self.hosts.iter().any(|host| {
-            host.host_id.as_ref() == Some(host_id)
-                && host.connection == ConnectionState::Connected
-                && host.spaces_live
-                && host.connection_number == expected.connection_number
-                && host
-                    .backend
-                    .as_ref()
-                    .is_some_and(|backend| backend.instance == expected.instance)
-        })
+        self.current_backend(host_id, expected).is_some()
+    }
+
+    pub(super) fn current_backend(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+    ) -> Option<&BackendView> {
+        self.hosts
+            .iter()
+            .find(|host| {
+                host.host_id.as_ref() == Some(host_id)
+                    && host.connection == ConnectionState::Connected
+                    && host.spaces_live
+                    && host.connection_number == expected.connection_number
+            })?
+            .backend
+            .as_ref()
+            .filter(|backend| backend.instance == expected.instance)
     }
 
     pub fn snapshot(&self) -> HostsSnapshot {
