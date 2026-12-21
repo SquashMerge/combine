@@ -4379,8 +4379,9 @@ impl D2Space {
             ..Default::default()
         });
         let space = &server.space;
+        // Seed the persisted fixture before the watch; its first evaluation reads these inputs.
         for panel in panels {
-            server.store.write_outside(
+            server.store.write_quiet(
                 space,
                 &format!("panels/{}/panel.json", panel.id),
                 json!({"version":1,"plugin":panel.reference})
@@ -4388,7 +4389,7 @@ impl D2Space {
                     .into_bytes(),
             );
         }
-        server.store.write_outside(
+        server.store.write_quiet(
             space,
             "settings.json",
             json!({"version":1,"settings":{
@@ -4412,7 +4413,7 @@ impl D2Space {
                 b: Box::new(b),
             })
             .unwrap();
-        server.store.write_outside(
+        server.store.write_quiet(
             space,
             "layout.json",
             json!({"version":1,"root":layout}).to_string().into_bytes(),
@@ -4435,8 +4436,9 @@ impl D2Space {
             serial: 0,
             served: Cell::new(false),
         };
-        let first = test.d2_watch(Instant::now() + ANSWER_WAIT);
-        test.d2_until_panels(first, Instant::now() + ANSWER_WAIT, |snapshot| {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        let first = test.d2_watch(deadline);
+        let ready = test.d2_until_panels(first, deadline, |snapshot| {
             panels.iter().all(|panel| {
                 snapshot.panels.iter().any(|summary| {
                     summary.id == panel.id
@@ -4452,7 +4454,13 @@ impl D2Space {
             })
         });
         for panel in panels {
-            test.d2_approve(panel.id);
+            let hash = ready
+                .panels
+                .iter()
+                .find(|entry| entry.id == panel.id)
+                .and_then(|entry| entry.plugin.as_ref()?.manifest_hash.as_deref())
+                .expect("the watched panel published its manifest");
+            test.d2_approve(panel.id, hash);
         }
         let deadline = Instant::now() + ANSWER_WAIT;
         let first = test.d2_watch(deadline);
@@ -4562,37 +4570,26 @@ impl D2Space {
         })
     }
 
-    fn d2_approve(&mut self, panel: &str) {
+    fn d2_approve(&mut self, panel: &str, hash: &str) {
         let deadline = Instant::now() + ANSWER_WAIT;
         let space = self.server.space.0.clone();
-        let manifest = loop {
-            let request = self.d2_request();
-            self.client
-                .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
-                    request,
-                    space: space.clone(),
-                    panel: panel.to_owned(),
-                }));
-            let reply = self.d2_answer(deadline, |message| match message {
-                DaemonMessage::ExecutionManifest(reply) if reply.request == request => {
-                    Some(Ok(reply))
-                }
-                DaemonMessage::Error(error) if error.request == Some(request) => Some(Err(error)),
-                _ => None,
-            });
-            match reply {
-                    Ok(manifest) => break manifest,
-                    // #408: a watcher reread can briefly withhold even an already resolved manifest.
-                    Err(error)
-                        if error.code == ErrorCode::InvalidRequest
-                            && error.message.ends_with(
-                                "a change to the space's settings or plugin lockfile is still being read",
-                            ) => {}
-                    Err(error) => panic!("{panel}: {error:?}"),
-                }
-        };
+        let request = self.d2_request();
+        self.client
+            .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                request,
+                space: space.clone(),
+                panel: panel.to_owned(),
+            }));
+        let manifest = self.d2_answer(deadline, |message| match message {
+            DaemonMessage::ExecutionManifest(reply) if reply.request == request => Some(reply),
+            DaemonMessage::Error(error) if error.request == Some(request) => {
+                panic!("{panel}: {error:?}")
+            }
+            _ => None,
+        });
         assert_eq!(manifest.space, space);
         assert_eq!(manifest.panel, panel);
+        assert_eq!(manifest.manifest_hash, hash);
         assert!(
             !manifest.approved,
             "{panel} must need separate execution approval"
