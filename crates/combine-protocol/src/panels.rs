@@ -161,6 +161,15 @@ pub struct PluginPanel {
     pub announcement: Option<ResultAnnouncement>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub selection_empty: bool,
+    /// Protocol 23 (#425): the target generation of the failed run this connection is shown,
+    /// while the panel has no result to announce. A Retry names it, so it can only rerun that
+    /// failure. Omitted otherwise.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::codec::deserialize_present"
+    )]
+    pub failed_generation: Option<u64>,
 }
 
 pub const DETAIL_HANDLE_PREFIX: &str = "@detail/";

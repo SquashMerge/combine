@@ -1,6 +1,6 @@
 import { GLYPH_PARTS, type GlyphShape } from '../model/glyphs';
 import type { TableToolbarSlot } from '../model/tableSession';
-import { LOADED_ROWS_COPY, PENDING_COPY } from './dataPanelView';
+import { LOADED_ROWS_COPY, PENDING_COPY, RETRYING_COPY } from './dataPanelView';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -12,6 +12,8 @@ export interface ToolbarStatus {
   detail: string | null;
   /** A newer result is being pulled or drawn. */
   pending: boolean;
+  /** A Retry is sent or its run may still be going (#425): it says so in place of `pending`. */
+  retrying?: boolean;
   /** The records loaded when more exist than are drawn: the count reads `first N loaded`. */
   loaded: number | null;
 }
@@ -96,8 +98,9 @@ function paint(painted: Painted, status: ToolbarStatus | null): void {
   }
   setText(painted.word, status?.word ?? '');
   setText(painted.detail, status?.detail ?? '');
-  if (status?.pending === true) {
-    if (painted.pending.textContent !== `· ${PENDING_COPY}`) painted.pending.replaceChildren(separator(), PENDING_COPY);
+  const note = status?.retrying === true ? RETRYING_COPY : status?.pending === true ? PENDING_COPY : null;
+  if (note !== null) {
+    if (painted.pending.textContent !== `· ${note}`) painted.pending.replaceChildren(separator(), note);
   } else if (painted.pending.firstChild !== null) {
     painted.pending.replaceChildren();
   }

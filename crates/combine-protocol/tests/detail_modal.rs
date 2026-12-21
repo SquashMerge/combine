@@ -153,6 +153,7 @@ fn view(slot: u32) -> DetailModalView {
             manifest_hash: None,
             announcement: None,
             selection_empty: false,
+            failed_generation: None,
         },
     }
 }

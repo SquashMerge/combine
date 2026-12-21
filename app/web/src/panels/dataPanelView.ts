@@ -60,6 +60,11 @@ export interface DataView {
    * it. The status says so beside the age; nothing is added above the content, so it never moves.
    */
   pending: boolean;
+  /**
+   * The panel's last run failed and the panel offers Retry (#425): Failed with no result offered,
+   * or Last run failed over a drawn one.
+   */
+  retryable: boolean;
 }
 
 /** The `error.code`s of a plugin panel whose plugin this host can't run. */
@@ -94,6 +99,8 @@ const UNTRUSTED_COPY = "This panel's loader isn't approved on this host.";
 const DROPPED_COPY = 'The result was dropped to save memory; it comes back at the next refresh.';
 /** What the status says, after a `·`, while a newer result or revision is pulled or drawn. */
 export const PENDING_COPY = 'loading newer…';
+/** What the status says, after a `·`, while a Retry is sent or its run may still be going. */
+export const RETRYING_COPY = 'retrying…';
 export const LOADED_ROWS_COPY = 'Filters and sort apply to the loaded rows only.';
 export const PAGES_MISSING_COPY = 'Some loaded pages are no longer kept; refresh to load them again.';
 
@@ -110,11 +117,23 @@ function base(state: DataViewState, overrides: Partial<DataView> = {}): DataView
     notices: [],
     showing: null,
     pending: false,
+    retryable: false,
     ...overrides,
   };
 }
 
 const LOADING: Partial<DataView> = { glyph: 'half-ring', word: 'Loading…' };
+
+/**
+ * Whether `offer` names the drawn result: what Last run failed's Retry refreshes (#425). While a
+ * different offer is still being pulled there is nothing to retry, so Retry is neither drawn nor
+ * sent.
+ */
+export function drawnIsOffered(drawn: DrawnResult | null, offer: Readonly<ResultAnnouncement> | null): boolean {
+  return drawn !== null && offer !== null && offer.resultId === drawn.resultId
+    && offer.generation === drawn.announcement.generation
+    && offer.descriptorHash === drawn.announcement.descriptorHash;
+}
 
 /**
  * The notices of the result `meta` describes. `announcement` is a plugin panel's, of that same
@@ -317,6 +336,7 @@ function pluginView(
         pending: newer.pending,
         greyed: true,
         content: true,
+        retryable: drawnIsOffered(drawn, announcement),
         ...noticesOf(drawn.meta, described, drawn.hasTable, pages),
       });
     }
@@ -326,6 +346,9 @@ function pluginView(
       glyph: 'cross',
       word: 'Failed',
       lines,
+      // With a result offered but not yet drawn, the panel is still loading it. A Retry names
+      // the failed run shown, which only a loader failure has.
+      retryable: announcement === null && plugin.failedGeneration !== undefined,
     });
   }
   if (announcement === null) return plugin.selectionEmpty === true

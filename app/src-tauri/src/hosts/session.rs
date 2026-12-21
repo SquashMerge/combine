@@ -1046,7 +1046,8 @@ mod tests {
                         request,
                         space: "/work".to_owned(),
                         panel: "issues".to_owned(),
-                        result_id: 17,
+                        result_id: Some(17),
+                        revision: None,
                         target_generation: None,
                         provenance: PanelRefreshProvenance::Gesture,
                     },
@@ -1459,6 +1460,7 @@ mod tests {
                     refresh: None,
                     announcement: None,
                     selection_empty: false,
+                    failed_generation: None,
                 },
             }],
         })
@@ -1724,7 +1726,7 @@ mod tests {
             DetailCall::RequestPanelRefresh {
                 call_id: 5,
                 panel: panel.clone(),
-                result_id: DecimalU64(17),
+                result_id: Some(DecimalU64(17)),
                 target_generation: Some(DecimalU64(3)),
                 provenance: PanelRefreshProvenance::Gesture,
             },
@@ -1933,7 +1935,8 @@ mod tests {
                         request,
                         space: "/work".to_owned(),
                         panel: "issues".to_owned(),
-                        result_id: 17,
+                        result_id: Some(17),
+                        revision: None,
                         target_generation: None,
                         provenance: combine_protocol::PanelRefreshProvenance::Gesture,
                     }

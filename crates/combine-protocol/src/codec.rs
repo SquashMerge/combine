@@ -326,6 +326,10 @@ impl sealed::Sealed for ClientMessage {
                 m.validate().map_err(invalid_shape)?;
                 to_json(self)
             }
+            Self::RequestPanelRefresh(m) => {
+                m.validate().map_err(invalid_shape)?;
+                to_json(self)
+            }
             _ => to_json(self),
         }
     }

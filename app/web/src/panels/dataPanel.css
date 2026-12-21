@@ -73,6 +73,12 @@
   margin-left: auto;
 }
 
+.data-panel-actions {
+  flex: none;
+  margin: 0;
+  padding: 4px 8px;
+}
+
 .data-panel-status,
 .data-panel-error {
   flex: none;

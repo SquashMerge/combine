@@ -48,7 +48,8 @@ fn refresh(
         request: RequestId(number),
         space: world.space.0.clone(),
         panel: panel.to_owned(),
-        result_id: draw.result_id,
+        result_id: Some(draw.result_id),
+        revision: None,
         target_generation: draw.target_generation,
         provenance,
     }
@@ -317,7 +318,8 @@ fn invalid_targets_are_correlated_operational_errors_and_start_no_work() {
         request: RequestId(820),
         space: world.space.0.clone(),
         panel: "unapproved".to_owned(),
-        result_id: 1,
+        result_id: Some(1),
+        revision: None,
         target_generation: None,
         provenance: Gesture,
     };
@@ -364,6 +366,255 @@ fn invalid_targets_are_correlated_operational_errors_and_start_no_work() {
     refresh.panel = "unapproved".to_owned();
     assert_eq!(
         ask(&world, &mut client, refresh),
+        Err(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(world.engine.runs(), 0);
+}
+
+/// A Retry (#425): a gesture that names no drawn result, only the failure shown: the panel's
+/// revision and the failed run's target generation.
+fn retry(world: &World, number: u64, panel: &str, shown: (u64, u64)) -> RequestPanelRefresh {
+    RequestPanelRefresh {
+        request: RequestId(number),
+        space: world.space.0.clone(),
+        panel: panel.to_owned(),
+        result_id: None,
+        revision: Some(shown.0),
+        target_generation: Some(shown.1),
+        provenance: Gesture,
+    }
+}
+
+fn send(
+    world: &mut World,
+    refresh: RequestPanelRefresh,
+) -> Result<PanelRefreshRequestedOutcome, ErrorCode> {
+    world
+        .client
+        .send(&ClientMessage::RequestPanelRefresh(refresh.clone()));
+    answer(world, &world.client, &refresh)
+}
+
+/// The failure shown once the panel's entry is Failed with `message` and no result: its revision
+/// and the failed run's target generation.
+fn failed_with(world: &World, panel: &str, message: &str) -> (u64, u64) {
+    let failed = world.entry_until(panel, |entry| {
+        entry.state == PanelState::Failed
+            && entry
+                .error
+                .as_ref()
+                .is_some_and(|error| error.message.contains(message))
+    });
+    let plugin = failed.plugin.unwrap();
+    assert!(plugin.announcement.is_none());
+    (
+        failed.revision,
+        plugin
+            .failed_generation
+            .expect("a failed panel with no result names its failed run"),
+    )
+}
+
+fn fail_run_with(world: &World, i: usize, summary: &str) {
+    world.engine.finish(
+        i,
+        Ok(combined::ports::LoaderRun {
+            output: combined::ports::LoaderOutput::Failed(combined::ports::LoaderFailure {
+                code: combined::ports::RunErrorCode::LoaderError,
+                summary: summary.to_owned(),
+                loader_message: None,
+            }),
+            trace: combined::ports::Trace::new(),
+            finished_ms: plugin_support::finished_ms(),
+            stream: None,
+        }),
+    );
+}
+
+#[test]
+fn a_retry_reruns_only_the_failure_shown_once_and_is_ignored_once_offered() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.approve_directly("p");
+    assert!(world.engine.wait_for_runs(1));
+    fail_run_with(&world, 0, "the source timed out");
+    let shown = failed_with(&world, "p", "the source timed out");
+
+    let mut stranger = world.rig.client();
+    assert_eq!(
+        ask(&world, &mut stranger, retry(&world, 830, "p", shown)),
+        Err(ErrorCode::InvalidRequest),
+        "a connection that doesn't watch the space can't retry"
+    );
+    for (number, revision, generation) in [
+        (831, Some(shown.0 + 1), shown.1),
+        (832, Some(shown.0 - 1), shown.1),
+        (833, None, shown.1),
+        (838, Some(shown.0), shown.1 + 1),
+        (839, Some(shown.0), shown.1 - 1),
+    ] {
+        let stale = RequestPanelRefresh {
+            revision,
+            target_generation: Some(generation),
+            ..retry(&world, number, "p", shown)
+        };
+        assert_eq!(
+            send(&mut world, stale),
+            Ok(Ignored),
+            "a retry names the failure shown, not {revision:?} at {generation}"
+        );
+    }
+    assert_eq!(world.engine.runs(), 1);
+
+    let first = retry(&world, 834, "p", shown);
+    assert_eq!(send(&mut world, first.clone()), Ok(Admitted));
+    assert!(world.engine.wait_for_runs(2), "the retry runs the loader");
+    assert!(world.engine.run(1).scheduled);
+    let duplicate = retry(&world, 835, "p", shown);
+    assert_eq!(
+        send(&mut world, duplicate),
+        Ok(Ignored),
+        "a duplicate behind the held retry neither admits nor supersedes it"
+    );
+    assert_eq!(world.engine.runs(), 2);
+
+    fail_run_with(&world, 1, "the source timed out again");
+    let again = failed_with(&world, "p", "the source timed out again");
+    assert_eq!(again.0, shown.0);
+    assert_ne!(again.1, shown.1, "each failed run has its own generation");
+    let late = retry(&world, 836, "p", shown);
+    assert_eq!(
+        send(&mut world, late),
+        Ok(Ignored),
+        "a retry of the first failure can't rerun the second"
+    );
+    assert_eq!(world.engine.runs(), 2);
+    let fresh = retry(&world, 840, "p", again);
+    assert_eq!(
+        send(&mut world, fresh),
+        Ok(Admitted),
+        "the failure now shown can be retried"
+    );
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &plugin_support::log_result(1));
+    let draw = drawn(&world, "p", None);
+    assert!(
+        world
+            .next(&world.client, QUIET, |message| response(
+                message,
+                first.request
+            ))
+            .is_none(),
+        "loader completion must not answer the retry again"
+    );
+
+    let offered = retry(&world, 837, "p", again);
+    assert_eq!(
+        send(&mut world, offered),
+        Ok(Ignored),
+        "with a result offered, a retry that names none is behind its offer"
+    );
+    assert_eq!(world.engine.runs(), 3);
+    assert_eq!(rewatch_offer(&mut world, "p").as_ref(), Some(&draw));
+}
+
+fn select(world: &mut World, request: u64, id: &str) {
+    world
+        .client
+        .send(&ClientMessage::SetSelection(SetSelection {
+            request: RequestId(request),
+            space: world.space.0.clone(),
+            key: "selected_issue".to_owned(),
+            value: SelectionJson::new(
+                json!({
+                    "backend":"github","site":"github.com","scope":"demo/project","id":id
+                })
+                .to_string(),
+            )
+            .unwrap(),
+            reason: SelectionReason::Gesture,
+            expected: None,
+        }));
+}
+
+#[test]
+fn a_retry_reruns_a_followed_panel_for_the_requesters_current_failure_only() {
+    let mut world = World::selection();
+    select(&mut world, 840, "7");
+    assert!(world.engine.wait_for_runs(3));
+    fail_run_with(&world, 2, "issue 7 timed out");
+    let seven = failed_with(&world, "detail", "issue 7 timed out");
+
+    let mut other = world.rig.client();
+    watch_panels(&mut other, &world.space, 841);
+    assert_eq!(
+        ask(&world, &mut other, retry(&world, 842, "detail", seven)),
+        Err(ErrorCode::InvalidRequest),
+        "a watch with no followed value has nothing to retry"
+    );
+    assert_eq!(world.engine.runs(), 3);
+
+    let first = retry(&world, 843, "detail", seven);
+    assert_eq!(send(&mut world, first), Ok(Admitted));
+    assert!(world.engine.wait_for_runs(4));
+    assert_eq!(
+        world.engine.run(3).request.selection,
+        world.engine.run(2).request.selection
+    );
+    let duplicate = retry(&world, 844, "detail", seven);
+    assert_eq!(
+        send(&mut world, duplicate),
+        Ok(Ignored),
+        "a duplicate behind the held retry is ignored"
+    );
+    fail_run_with(&world, 3, "issue 7 timed out again");
+    let seven = failed_with(&world, "detail", "issue 7 timed out again");
+
+    // A newer selection replaces the failure shown. Issue 7's retry, still on its way, can't
+    // run issue 8's target in its place: not while issue 8's run is held, nor once it failed.
+    select(&mut world, 845, "8");
+    assert!(world.engine.wait_for_runs(5));
+    let held = retry(&world, 846, "detail", seven);
+    assert_eq!(
+        send(&mut world, held),
+        Ok(Ignored),
+        "a retry behind a newer selection's admission is ignored"
+    );
+    fail_run_with(&world, 4, "issue 8 timed out");
+    let eight = failed_with(&world, "detail", "issue 8 timed out");
+    let late = retry(&world, 847, "detail", seven);
+    assert_eq!(
+        send(&mut world, late),
+        Ok(Ignored),
+        "issue 7's retry can't rerun issue 8's failure"
+    );
+    assert_eq!(world.engine.runs(), 5);
+    let fresh = retry(&world, 848, "detail", eight);
+    assert_eq!(send(&mut world, fresh), Ok(Admitted));
+    assert!(world.engine.wait_for_runs(6));
+    assert_eq!(
+        world.engine.run(5).request.selection,
+        world.engine.run(4).request.selection
+    );
+    world.finish(5, "[]");
+    drawn(&world, "detail", None);
+}
+
+#[test]
+fn a_retry_of_an_unapproved_panel_is_refused_and_starts_no_work() {
+    let mut world = World::start();
+    world.panel("unapproved", "jira@1/log");
+    let entry = world.watch_entry("unapproved", |panel| panel.state == PanelState::Untrusted);
+    assert_eq!(entry.plugin.unwrap().failed_generation, None);
+    let mut client = world.rig.client();
+    watch_panels(&mut client, &world.space, 850);
+    assert_eq!(
+        ask(
+            &world,
+            &mut client,
+            retry(&world, 851, "unapproved", (entry.revision, 1))
+        ),
         Err(ErrorCode::InvalidRequest)
     );
     assert_eq!(world.engine.runs(), 0);
