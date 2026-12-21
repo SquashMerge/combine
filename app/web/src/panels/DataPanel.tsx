@@ -32,7 +32,7 @@ import {
   isViewEmitKind,
   matchesViewEmitOffer,
 } from './dataPanelMachine';
-import { PENDING_COPY, dataView, shownError } from './dataPanelView';
+import { PENDING_COPY, RETRYING_COPY, dataView, shownError } from './dataPanelView';
 import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
 import { TableStatusHost, type ToolbarStatus } from './tableStatus';
 import { useNow } from './useNow';
@@ -139,6 +139,37 @@ export interface DataPanelProps {
 }
 
 const NO_RECORDS = "The host sent no records for this panel.";
+
+/**
+ * How long a Retry the host admitted says "retrying…" while nothing about the panel changes
+ * (#425). The wire never shows a running loader, and a run that fails again the same way changes
+ * nothing on it, so after this the failure shows again with Retry, while the run may go on.
+ */
+export const RETRY_SETTLE_MS = 15_000;
+
+/** A Retry pressed on a failed panel: sent and awaiting admission, or admitted and settling. */
+interface RetryAttempt {
+  controller: AbortController;
+  /** The panel as it read when Retry was pressed; any change ends the attempt. */
+  from: string;
+  phase: 'sending' | 'admitted';
+}
+
+interface RetryProblem {
+  message: string;
+  from: string;
+}
+
+/** What ends a Retry when it changes: the session, the connection and the panel's run state. */
+function retryFingerprint(entry: PanelEntry, session: number, native: DecimalU64 | undefined, connected: boolean): string {
+  if (entry.kind !== 'listed') return JSON.stringify([entry.kind, session, native ?? null, connected]);
+  const { revision, state, error, plugin } = entry.summary;
+  const offer = plugin?.announcement ?? null;
+  return JSON.stringify([
+    session, native ?? null, connected, revision, state, error?.code ?? null, error?.message ?? null,
+    offer?.resultId ?? null, offer?.generation ?? null, offer?.targetGeneration ?? null, offer?.mark ?? null,
+  ]);
+}
 
 interface DrawScope {
   port: DataPanelPort;
@@ -253,6 +284,9 @@ function DataPanelInstance({
   const drawRequests = useRef(new Set<DrawRequest>());
   const [emitProblem, setEmitProblem] = useState<DrawProblem | null>(null);
   const [relatedProblem, setRelatedProblem] = useState<DrawProblem | null>(null);
+  const [retry, setRetry] = useState<RetryAttempt | null>(null);
+  const retryRef = useRef<RetryAttempt | null>(null);
+  const [retryProblem, setRetryProblem] = useState<RetryProblem | null>(null);
   const retireDrawRequests = useCallback(() => {
     for (const request of drawRequests.current) {
       if (request.isLive()) continue;
@@ -588,6 +622,97 @@ function DataPanelInstance({
     if (storedTable !== undefined) tables.current?.seed(storedTable);
   }, [storedTable]);
 
+  // A Retry (#425) ends when the panel changes from how it read when Retry was pressed: a newer
+  // result, another failure, a new session or a lost connection. Its refusal goes with it.
+  const retryFrom = retryFingerprint(entry, session, nativeSession, connected);
+  const endRetry = useCallback((attempt: RetryAttempt) => {
+    if (retryRef.current !== attempt) return;
+    retryRef.current = null;
+    attempt.controller.abort();
+    setRetry(null);
+  }, []);
+  useLayoutEffect(() => {
+    const attempt = retryRef.current;
+    if (attempt !== null && attempt.from !== retryFrom) endRetry(attempt);
+    setRetryProblem((problem) => problem !== null && problem.from !== retryFrom ? null : problem);
+  }, [retryFrom, endRetry]);
+  useEffect(() => {
+    if (retry?.phase !== 'admitted') return;
+    const timer = setTimeout(() => endRetry(retry), RETRY_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [retry, endRetry]);
+  useLayoutEffect(() => () => {
+    const attempt = retryRef.current;
+    if (attempt !== null) endRetry(attempt);
+  }, [endRetry]);
+
+  /**
+   * Retries a failed panel (#425) with the explicit refresh a View gesture sends: for Last run
+   * failed, of the drawn result the watch still offers; for Failed with no result offered, a
+   * refresh that names none. Nothing is sent while one is in flight.
+   */
+  const startRetry = useCallback(() => {
+    if (retryRef.current !== null) return;
+    const latest = entryRef.current;
+    const machine = current.current;
+    const native = nativeRef.current;
+    const watch = pageAttemptsRef.current;
+    const { port: retryPort } = live.current;
+    const props = sessionProps.current;
+    if (!props.connected || !machine.connected || machine.closed || native === undefined || watch === undefined
+      || !watch.isLive() || latest.kind !== 'listed' || latest.summary.state !== 'failed') return;
+    // Last run failed refreshes the drawn result only while the watch still offers it; with an
+    // offer not drawn yet, the panel is loading it and there is nothing to retry.
+    const offered = watch.currentFirstPage();
+    const shown = machine.plugin.drawn;
+    if (offered !== null && (shown === null || offered.resultId !== shown.resultId
+      || offered.generation !== shown.announcement.generation
+      || offered.descriptorHash !== shown.announcement.descriptorHash)) return;
+    const request: PanelRefreshRequest = offered === null || shown === null
+      ? { hostId, nativeSession: native, space, panel: panelId, provenance: 'gesture' }
+      : {
+          hostId, nativeSession: native, space, panel: panelId, resultId: shown.resultId, provenance: 'gesture',
+          ...(offered.targetGeneration === undefined ? {} : { targetGeneration: offered.targetGeneration }),
+        };
+    const attempt: RetryAttempt = {
+      controller: new AbortController(),
+      from: retryFingerprint(latest, props.session, native, props.connected),
+      phase: 'sending',
+    };
+    const isLive = () => {
+      const offer = watch.currentFirstPage();
+      return retryRef.current?.controller === attempt.controller && !current.current.closed
+        && sessionProps.current.connected && nativeRef.current === native && pageAttemptsRef.current === watch
+        && live.current.port === retryPort && watch.isLive()
+        && (offered === null ? offer === null : offer !== null && offer.resultId === offered.resultId
+          && offer.generation === offered.generation && offer.targetGeneration === offered.targetGeneration);
+    };
+    retryRef.current = attempt;
+    setRetry(attempt);
+    setRetryProblem(null);
+    retryPort.requestPanelRefresh(request, attempt.controller.signal, isLive).then(
+      ({ outcome }) => {
+        if (retryRef.current !== attempt) return;
+        if (outcome === 'ignored') {
+          // The host has moved on from what this watch shows; its newer state is on the way.
+          endRetry(attempt);
+          return;
+        }
+        const admitted: RetryAttempt = { ...attempt, phase: 'admitted' };
+        retryRef.current = admitted;
+        setRetry(admitted);
+      },
+      (cause: unknown) => {
+        if (retryRef.current !== attempt) return;
+        const cancelled = attempt.controller.signal.aborted || !isLive();
+        endRetry(attempt);
+        if (cancelled) return;
+        const message = shownError(cause instanceof Error ? cause.message : String(cause));
+        setRetryProblem({ message: message || 'The host did not provide a reason.', from: attempt.from });
+      },
+    );
+  }, [hostId, space, panelId, endRetry]);
+
   useLayoutEffect(
     () => () => {
       dispatch({ kind: 'unmount' });
@@ -635,13 +760,18 @@ function DataPanelInstance({
   const armed = base !== undefined && tail !== undefined && cursor !== null
     && pageAttempts?.canAuto({ base, tail, cursor }) === true ? sentinel : undefined;
 
-  const view = dataView(state, entry, panelId, nowMs, pages);
+  const described = dataView(state, entry, panelId, nowMs, pages);
+  const retrying = retry !== null && described.retryable;
+  // A refusal stays beside the failure it was for, until the panel changes or Retry is pressed again.
+  const view = retryProblem === null || !described.retryable ? described
+    : { ...described, lines: [...described.lines, { text: `Couldn't retry: ${retryProblem.message}`, alert: true }] };
   const shown = drawn?.view;
   const host = statusHost.current;
   shownSlot.current = host.shown;
   const onTable = view.content && shownSlot.current;
   const toolbarStatus: ToolbarStatus | null = view.word === null ? null : {
     glyph: view.glyph, word: view.word, detail: view.detail, pending: view.pending, loaded: view.showing?.count ?? null,
+    retrying,
   };
   // The routine paging notes fold into the table's count; every other notice stays a line.
   const showing = onTable ? view.showing : null;
@@ -924,10 +1054,10 @@ function DataPanelInstance({
             {/* Always there, so a refresh changes only its text; empty, it takes no room. A polite
                 status, so it is announced without taking the focus. */}
             <span className="data-panel-pending" role="status">
-              {view.pending && (
+              {(retrying || view.pending) && (
                 <>
                   <span aria-hidden="true">· </span>
-                  {PENDING_COPY}
+                  {retrying ? RETRYING_COPY : PENDING_COPY}
                 </>
               )}
             </span>
@@ -956,6 +1086,21 @@ function DataPanelInstance({
           <MarkedTextView text={line.text} />
         </p>
       ))}
+      {view.retryable && (
+        <p className="data-panel-actions">
+          {/* Stays in place and focusable while a Retry is in flight, so a keyboard press never
+              loses the focus; it only refuses to send another. Nothing ever focuses it. */}
+          <button
+            type="button"
+            className="data-panel-retry"
+            aria-disabled={retrying || !connected || nativeSession === undefined || pageAttempts === undefined
+              ? 'true' : undefined}
+            onClick={startRetry}
+          >
+            Retry
+          </button>
+        </p>
+      )}
       {notices.map((notice) => (
         <p key={notice} className="data-panel-status" role="status">
           {notice}

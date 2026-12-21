@@ -3154,6 +3154,61 @@ impl Scheduler {
         )
     }
 
+    /// Retries a panel the connection was offered no result for, such as one whose first run
+    /// failed (#425): a gesture through the connection's ordinary explicit refresh, after the
+    /// same evaluation, readiness and input checks as a View refresh. `offered` says whether the
+    /// connection holds a first-page offer for the panel; with one, the client is behind its
+    /// offer and `Ok(None)` ignores the request without pumping, as for a stale draw.
+    pub fn retry_undrawn(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        connection: ConnectionId,
+        offered: bool,
+        now: Millis,
+    ) -> Result<Option<Refreshed>, SelectionRefreshRefusal> {
+        use SelectionRefreshRefusal::{Evaluation, Exhausted, Input};
+
+        let key = (space.clone(), panel.to_owned());
+        let entry = self.refreshable(&key).map_err(Evaluation)?;
+        if !self.selection_ready(space) {
+            return Err(Input(SelectionReadRefusal::NotReady));
+        }
+        if !self.selection_connected(connection) {
+            return Err(Input(SelectionReadRefusal::Gone));
+        }
+        let eval = entry
+            .eval
+            .as_ref()
+            .filter(|eval| eval.runnable())
+            .ok_or(Input(SelectionReadRefusal::NotReady))?;
+        if !matches!(
+            eval.launch.as_ref().map(|launch| &launch.kind),
+            Some(LaunchKind::Loader { .. })
+        ) {
+            return Err(Input(SelectionReadRefusal::InvalidInput));
+        }
+        if offered {
+            return Ok(None);
+        }
+        let target = if entry.dependent {
+            let target = self
+                .current_client_target(space, panel, connection)
+                .map_err(Input)?;
+            if !target.eligible || target.effective_input.is_none() {
+                return Err(Input(SelectionReadRefusal::NotReady));
+            }
+            target
+        } else {
+            &entry.shared
+        };
+        if !self.can_admit_view(target, Priority::Jump) {
+            return Err(Exhausted);
+        }
+        self.refresh_for_connection(space, panel, connection, now)
+            .map(Some)
+    }
+
     /// Requests a first page from a shown `(result_id, target_generation, provenance)`.
     /// `offer` is that connection's current first-page `(revision, generation, result_id)`.
     /// The caller checks the watch and store; the scheduler checks the evaluated input and

@@ -1042,7 +1042,7 @@ fn refresh_detail(rig: &mut Rig, draw: &ResultAnnouncement) {
             request,
             space: rig.panel.space.0.clone(),
             panel: "detail".to_owned(),
-            result_id: draw.result_id,
+            result_id: Some(draw.result_id),
             target_generation: draw.target_generation,
             provenance: PanelRefreshProvenance::Gesture,
         }));

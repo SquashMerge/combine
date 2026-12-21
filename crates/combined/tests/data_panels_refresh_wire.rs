@@ -48,7 +48,7 @@ fn refresh(
         request: RequestId(number),
         space: world.space.0.clone(),
         panel: panel.to_owned(),
-        result_id: draw.result_id,
+        result_id: Some(draw.result_id),
         target_generation: draw.target_generation,
         provenance,
     }
@@ -317,7 +317,7 @@ fn invalid_targets_are_correlated_operational_errors_and_start_no_work() {
         request: RequestId(820),
         space: world.space.0.clone(),
         panel: "unapproved".to_owned(),
-        result_id: 1,
+        result_id: Some(1),
         target_generation: None,
         provenance: Gesture,
     };
@@ -364,6 +364,147 @@ fn invalid_targets_are_correlated_operational_errors_and_start_no_work() {
     refresh.panel = "unapproved".to_owned();
     assert_eq!(
         ask(&world, &mut client, refresh),
+        Err(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(world.engine.runs(), 0);
+}
+
+/// A held run's answer: the loader failed, so a panel with no last good result has no offer.
+fn fail_run(world: &World, i: usize) {
+    world.engine.finish(
+        i,
+        Ok(combined::ports::LoaderRun {
+            output: combined::ports::LoaderOutput::Failed(combined::ports::LoaderFailure {
+                code: combined::ports::RunErrorCode::LoaderError,
+                summary: "the source timed out".to_owned(),
+                loader_message: None,
+            }),
+            trace: combined::ports::Trace::new(),
+            finished_ms: plugin_support::finished_ms(),
+            stream: None,
+        }),
+    );
+}
+
+/// A Retry (#425): a gesture that names no drawn result.
+fn retry(world: &World, number: u64, panel: &str) -> RequestPanelRefresh {
+    RequestPanelRefresh {
+        request: RequestId(number),
+        space: world.space.0.clone(),
+        panel: panel.to_owned(),
+        result_id: None,
+        target_generation: None,
+        provenance: Gesture,
+    }
+}
+
+#[test]
+fn a_retry_reruns_a_shared_panel_whose_first_run_failed_and_is_ignored_once_offered() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.approve_directly("p");
+    assert!(world.engine.wait_for_runs(1));
+    fail_run(&world, 0);
+    let failed = world.entry_until("p", |panel| panel.state == PanelState::Failed);
+    assert!(failed.plugin.unwrap().announcement.is_none());
+
+    let mut stranger = world.rig.client();
+    assert_eq!(
+        ask(&world, &mut stranger, retry(&world, 830, "p")),
+        Err(ErrorCode::InvalidRequest),
+        "a connection that doesn't watch the space can't retry"
+    );
+    assert_eq!(world.engine.runs(), 1);
+
+    let first = retry(&world, 831, "p");
+    world
+        .client
+        .send(&ClientMessage::RequestPanelRefresh(first.clone()));
+    assert_eq!(answer(&world, &world.client, &first), Ok(Admitted));
+    assert!(world.engine.wait_for_runs(2), "the retry runs the loader");
+    assert!(world.engine.run(1).scheduled);
+    world.finish(1, &plugin_support::log_result(1));
+    let draw = drawn(&world, "p", None);
+    assert!(
+        world
+            .next(&world.client, QUIET, |message| response(
+                message,
+                first.request
+            ))
+            .is_none(),
+        "loader completion must not answer the retry again"
+    );
+
+    let late = retry(&world, 832, "p");
+    world
+        .client
+        .send(&ClientMessage::RequestPanelRefresh(late.clone()));
+    assert_eq!(
+        answer(&world, &world.client, &late),
+        Ok(Ignored),
+        "with a result offered, a retry that names none is behind its offer"
+    );
+    assert_eq!(world.engine.runs(), 2);
+    assert_eq!(rewatch_offer(&mut world, "p").as_ref(), Some(&draw));
+}
+
+#[test]
+fn a_retry_reruns_a_followed_panel_for_the_requesters_selection_only() {
+    let mut world = World::selection();
+    world
+        .client
+        .send(&ClientMessage::SetSelection(SetSelection {
+            request: RequestId(840),
+            space: world.space.0.clone(),
+            key: "selected_issue".to_owned(),
+            value: SelectionJson::new(
+                json!({
+                    "backend":"github","site":"github.com","scope":"demo/project","id":"7"
+                })
+                .to_string(),
+            )
+            .unwrap(),
+            reason: SelectionReason::Gesture,
+            expected: None,
+        }));
+    assert!(world.engine.wait_for_runs(3));
+    fail_run(&world, 2);
+    let failed = world.entry_until("detail", |panel| panel.state == PanelState::Failed);
+    assert!(failed.plugin.unwrap().announcement.is_none());
+
+    let mut other = world.rig.client();
+    watch_panels(&mut other, &world.space, 841);
+    assert_eq!(
+        ask(&world, &mut other, retry(&world, 842, "detail")),
+        Err(ErrorCode::InvalidRequest),
+        "a watch with no followed value has nothing to retry"
+    );
+    assert_eq!(world.engine.runs(), 3);
+
+    let gesture = retry(&world, 843, "detail");
+    world
+        .client
+        .send(&ClientMessage::RequestPanelRefresh(gesture.clone()));
+    assert_eq!(answer(&world, &world.client, &gesture), Ok(Admitted));
+    assert!(world.engine.wait_for_runs(4));
+    assert_eq!(
+        world.engine.run(3).request.selection,
+        world.engine.run(2).request.selection
+    );
+    world.finish(3, "[]");
+    drawn(&world, "detail", None);
+}
+
+#[test]
+fn a_retry_of_an_unapproved_panel_is_refused_and_starts_no_work() {
+    let mut world = World::start();
+    world.panel("unapproved", "jira@1/log");
+    world.watch_entry("unapproved", |panel| panel.state == PanelState::Untrusted);
+    let mut client = world.rig.client();
+    watch_panels(&mut client, &world.space, 850);
+    assert_eq!(
+        ask(&world, &mut client, retry(&world, 851, "unapproved")),
         Err(ErrorCode::InvalidRequest)
     );
     assert_eq!(world.engine.runs(), 0);

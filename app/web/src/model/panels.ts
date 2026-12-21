@@ -304,7 +304,12 @@ interface PanelDrawRequest {
   targetGeneration?: DecimalU64;
 }
 
-export interface PanelRefreshRequest extends PanelDrawRequest {
+export interface PanelRefreshRequest extends Omit<PanelDrawRequest, 'resultId'> {
+  /**
+   * The drawn result to refresh. A Retry of a panel the watch was offered no result for (#425,
+   * protocol 23) names none, and is then a gesture with no `targetGeneration`.
+   */
+  resultId?: DecimalU64;
   provenance: 'automatic' | 'gesture';
 }
 

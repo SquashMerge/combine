@@ -341,7 +341,7 @@ fn view_refresh_without_panel_wiring_gets_a_correlated_refusal() {
             request: wire::RequestId(42),
             space: "/work/repo".to_owned(),
             panel: "issues".to_owned(),
-            result_id: 7,
+            result_id: Some(7),
             target_generation: None,
             provenance: wire::PanelRefreshProvenance::Gesture,
         }),

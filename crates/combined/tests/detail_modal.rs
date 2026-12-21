@@ -513,7 +513,7 @@ impl RelatedSource {
                 request: RequestId(request),
                 space: draw.server.space.0.clone(),
                 panel: self.panel.clone(),
-                result_id: self.offer.result_id,
+                result_id: Some(self.offer.result_id),
                 target_generation: self.offer.target_generation,
                 provenance: PanelRefreshProvenance::Gesture,
             }));
@@ -1445,7 +1445,7 @@ fn private_diff_page_lifetime(switch_space: bool) {
                 request: RequestId(id + 4),
                 space: space.clone(),
                 panel: handle.clone(),
-                result_id: result,
+                result_id: Some(result),
                 target_generation: generation,
                 provenance: PanelRefreshProvenance::Gesture,
             }),
@@ -2522,7 +2522,7 @@ esac
         request: RequestId(20),
         space: space.clone(),
         panel: original.panel.clone(),
-        result_id: offered.result_id,
+        result_id: Some(offered.result_id),
         target_generation: offered.target_generation,
         provenance: PanelRefreshProvenance::Gesture,
     }));
@@ -2574,12 +2574,42 @@ esac
     });
     assert!(state.views[0].plugin.announcement.is_none());
 
+    // #425: a private View whose first run failed is retried with a refresh that names no
+    // result. Only the owning watch may ask; it is admitted like any explicit refresh.
+    let retry = |request: u64| RequestPanelRefresh {
+        request: RequestId(request),
+        space: space.clone(),
+        panel: state.views[0].panel.clone(),
+        result_id: None,
+        target_generation: None,
+        provenance: PanelRefreshProvenance::Gesture,
+    };
+    let (mut stranger, _) = WireClient::open(&server.socket);
+    watch(&mut stranger, space, 60);
+    stranger.send(&ClientMessage::RequestPanelRefresh(retry(61)));
+    receive(&stranger, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Error(error) if error.request == Some(RequestId(61)) => Some(()),
+        DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(61) => {
+            panic!("another watch retried a private View: {reply:?}")
+        }
+        _ => None,
+    });
+    client.send(&ClientMessage::RequestPanelRefresh(retry(62)));
+    receive(&client, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(62) => {
+            assert_eq!(reply.outcome, PanelRefreshRequestedOutcome::Admitted);
+            Some(())
+        }
+        DaemonMessage::Error(error) if error.request == Some(RequestId(62)) => panic!("{error:?}"),
+        _ => None,
+    });
+
     std::fs::write(scratch.path().join("foreign-list"), []).unwrap();
     client.send(&ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
         request: RequestId(23),
         space: space.clone(),
         panel: "list".to_owned(),
-        result_id: first.result_id,
+        result_id: Some(first.result_id),
         target_generation: first.target_generation,
         provenance: PanelRefreshProvenance::Gesture,
     }));

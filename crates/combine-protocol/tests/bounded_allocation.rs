@@ -828,3 +828,32 @@ fn serde_error_text_is_capped_before_it_is_kept() {
     );
     bad_json::<DaemonMessage>("unknown variant, daemon", &code, 4 * frame_cap);
 }
+
+/// A Retry names no result (#425, protocol 23). Its shape is checked after the bounded parse, so
+/// a frame-long panel ID costs the same with or without a refusal.
+#[test]
+fn a_frame_long_retry_is_bounded_whether_it_decodes_or_is_refused() {
+    let head = r#"{"type":"request_panel_refresh","request":1,"space":"/work","provenance":"#;
+    for (case, provenance, ok) in [
+        ("retry gesture", "gesture", true),
+        ("retry automatic", "automatic", false),
+    ] {
+        let wire = one_long_value(
+            &format!(r#"{head}"{provenance}","panel":""#),
+            br"\u00e9",
+            r#"""#,
+        );
+        if ok {
+            match ClientMessage::decode(&wire) {
+                Ok((ClientMessage::RequestPanelRefresh(retry), _)) => {
+                    assert_eq!(retry.result_id, None);
+                    assert!(retry.panel.len() > 100_000);
+                }
+                other => panic!("{case}: expected request_panel_refresh, got {other:?}"),
+            }
+            bounded::<ClientMessage>(case, &wire, FRAME_CAP, 2 * FRAME_CAP);
+        } else {
+            bad_json::<ClientMessage>(case, &wire, 2 * FRAME_CAP);
+        }
+    }
+}

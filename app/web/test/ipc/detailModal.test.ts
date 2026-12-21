@@ -303,3 +303,19 @@ it('only exact disconnects end outstanding private waits; tagged late replies ar
   expect(ordinary.mock.calls.map(([event]) => event.kind)).toEqual(['selection_reply', 'disconnected', 'disconnected']);
   stop();
 });
+
+it('sends a private Retry (#425) with no result ID or generation over the detail modal call', async () => {
+  const { owner, stop } = await openDetail();
+  const pending = owner.port.requestPanelRefresh(
+    { ...scope, panel: handle, provenance: 'gesture' }, new AbortController().signal);
+  const { resultId: _resultId, targetGeneration: _generation, ...retry } =
+    calls.request_panel_refresh!.args.call as Record<string, unknown>;
+  expect(invoke).toHaveBeenLastCalledWith(commands.detailModalCall, {
+    ...calls.request_panel_refresh!.args, call: { ...retry, callId: 1 },
+  });
+  expect(Object.keys(invoke.mock.lastCall![1].call)).not.toContain('resultId');
+  const admitted = events.detailModal.refreshAdmitted;
+  emit({ ...admitted, event: { ...admitted.event, callId: 1 } });
+  await expect(pending).resolves.toEqual({ outcome: 'admitted' });
+  stop();
+});

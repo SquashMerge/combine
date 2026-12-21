@@ -693,3 +693,32 @@ it('lets nested controls consume Escape and requires a down/up on the same backd
   fireEvent.click(scrim);
   expect(modal.close).toHaveBeenCalledTimes(1);
 });
+
+it('offers Retry on a private View whose first run failed, through the modal port, without taking the focus', async () => {
+  const failing = view(0, 'issue-detail', 'combine/issue_detail@1', { state: 'failed',
+    error: { code: 'source_timeout', message: 'gh timed out', line: null, column: null, snippet: null } });
+  failing.plugin.announcement = null;
+  const modal = renderModal([failing]);
+  const heading = screen.getByRole('heading', { name: 'Issue detail' });
+  expect(document.activeElement).toBe(heading);
+  expect(screen.getByText('gh timed out')).toBeTruthy();
+  const retry = screen.getByRole('button', { name: 'Retry' });
+  expect(document.activeElement).toBe(heading);
+  expect(modal.port.refreshRequests).toHaveLength(0);
+
+  fireEvent.click(retry);
+  expect(modal.port.refreshRequests).toHaveLength(1);
+  const [sent] = modal.port.refreshRequests;
+  expect(sent).toMatchObject({ hostId: HOST_A, nativeSession: scope.nativeSession, space: '/work',
+    panel: failing.panel, provenance: 'gesture' });
+  expect(sent).not.toHaveProperty('resultId');
+  expect(retry.getAttribute('aria-disabled')).toBe('true');
+  await act(async () => sent!.resolve({ outcome: 'admitted' }));
+
+  const drawn = view(0, 'issue-detail', 'combine/issue_detail@1');
+  modal.update([drawn]);
+  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  await modal.draw(drawn, 'issue-detail', [{ issue, body_markdown: 'Fixed', comments: [] }]);
+  expect(await screen.findByText(issue.title)).toBeTruthy();
+  expect(modal.port.refreshRequests).toHaveLength(1);
+});

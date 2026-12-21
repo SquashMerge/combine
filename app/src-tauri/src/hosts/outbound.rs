@@ -283,7 +283,8 @@ pub enum DetailCall {
     RequestPanelRefresh {
         call_id: u32,
         panel: String,
-        result_id: DecimalU64,
+        #[serde(default, deserialize_with = "present_decimal")]
+        result_id: Option<DecimalU64>,
         #[serde(default, deserialize_with = "present_decimal")]
         target_generation: Option<DecimalU64>,
         provenance: PanelRefreshProvenance,
@@ -299,6 +300,24 @@ pub(crate) fn present_decimal<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<DecimalU64>, D::Error> {
     DecimalU64::deserialize(d).map(Some)
+}
+
+/// A refresh that names no drawn result is a retry of a panel with none (#425): only a gesture,
+/// and with no target generation.
+pub(crate) fn check_refresh_retry(
+    result_id: Option<&DecimalU64>,
+    target_generation: Option<&DecimalU64>,
+    provenance: PanelRefreshProvenance,
+) -> Result<(), String> {
+    if result_id.is_none()
+        && (target_generation.is_some() || provenance != PanelRefreshProvenance::Gesture)
+    {
+        return Err(
+            "a refresh without a result ID must be a gesture without a target generation"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 impl DetailCall {
@@ -353,7 +372,7 @@ impl DetailCall {
                     request,
                     space,
                     panel,
-                    result_id: result_id.0,
+                    result_id: result_id.map(|id| id.0),
                     target_generation: target_generation.map(|g| g.0),
                     provenance,
                 }),
@@ -961,6 +980,15 @@ impl Outbound {
         call: DetailCall,
     ) -> Result<Option<RequestId>, String> {
         validate_detail_token(&token)?;
+        if let DetailCall::RequestPanelRefresh {
+            result_id,
+            target_generation,
+            provenance,
+            ..
+        } = &call
+        {
+            check_refresh_retry(result_id.as_ref(), target_generation.as_ref(), *provenance)?;
+        }
         let mut state = self.state();
         let State {
             slots,
@@ -2286,7 +2314,7 @@ mod tests {
             call(DetailCall::RequestPanelRefresh {
                 call_id,
                 panel: panel.into(),
-                result_id: DecimalU64(17),
+                result_id: Some(DecimalU64(17)),
                 target_generation: None,
                 provenance: PanelRefreshProvenance::Gesture,
             })
@@ -2706,7 +2734,7 @@ fn v5_refresh_budget_expiry_and_failed_send_do_not_displace_paging() {
         request,
         space: "/work".to_owned(),
         panel: "issues".to_owned(),
-        result_id: 9,
+        result_id: Some(9),
         target_generation: None,
         provenance: PanelRefreshProvenance::Gesture,
     };
@@ -2790,7 +2818,7 @@ fn e4_emit_owners_expire_and_release_failed_writes_without_displacing_other_oper
                 request,
                 space: "/work".to_owned(),
                 panel: "issues".to_owned(),
-                result_id: 17,
+                result_id: Some(17),
                 target_generation: None,
                 provenance: PanelRefreshProvenance::Gesture,
             },
