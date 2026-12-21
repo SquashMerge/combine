@@ -1,0 +1,22 @@
+#!/bin/sh
+# Refuse drift before regeneration, then compare the result to the same committed blob.
+set -eu
+cd "$(dirname "$0")/../.."
+
+notice=THIRD-PARTY-NOTICES.txt
+ref=$(mktemp "${TMPDIR:-/tmp}/combine-notices.XXXXXX")
+trap 'rm -f "$ref"' 0
+trap 'exit 1' HUP INT TERM
+git cat-file blob "HEAD:$notice" >"$ref"
+
+check_head() {
+  if ! cmp -s "$ref" "$notice"; then
+    echo "check-notices-head: $notice differs from HEAD" >&2
+    exit 1
+  fi
+}
+
+check_head
+python3 -I -B tools/notices/build_notices.py --check
+python3 -I -B tools/notices/build_notices.py
+check_head

@@ -7,6 +7,7 @@ import gzip
 import importlib.util
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -18,15 +19,37 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SCRIPT = HERE / "check_dist.py"
+sys.path.insert(0, str(ROOT / "tools/release"))
+from starter_inventory import RESOURCE_DIR, stage_head, verify_head
 
 PELE = b"Pele MIT text\nLucide ISC text\n"
 LICENSE = b"Business Source License 1.1\n"
 NOTICES = b"Third-party notices\n\n" + PELE + b"\nmore\n"
 SCRIPT_BODY = b"#!/bin/sh\ntouch ran-marker\n"
 MARKER = "ran-marker"
+TOP = "combined-1.0.0-aarch64-apple-darwin"
+STARTER = f"{RESOURCE_DIR}/jira/sources.json"
+
+
+def add_members(tar, prefix, files):
+    for name, data in files.items():
+        info = tarfile.TarInfo(f"{prefix}/{name}")
+        info.size = len(data)
+        info.mode = 0o755 if name in ("combine", "combined", "install-cli") else 0o644
+        tar.addfile(info, io.BytesIO(data))
+
+
+def member(path, kind):
+    info = tarfile.TarInfo(path)
+    info.type = kind
+    if kind in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+        info.linkname = "elsewhere"
+    return info
 
 
 class Fixture:
+    starters = {f"{RESOURCE_DIR}/{name}": data for name, data in verify_head(ROOT).items()}
+
     def __init__(self, base):
         self.base = Path(base)
         self.cwd = self.base / "cwd"
@@ -58,28 +81,29 @@ class Fixture:
                 target.symlink_to(real)
             else:
                 target.write_bytes(notices)
+        for rel, data in self.starters.items():
+            path = app / "Contents" / "Resources" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
         return app
 
-    def tarball(self, top="combined-1.0.0-x", license_bytes=LICENSE, notices=NOTICES, binary=True, extra=()):
-        path = self.art / "combined-1.0.0-x.tar.gz"
+    def tarball(self, top=TOP, license_bytes=LICENSE, notices=NOTICES, binary=True, extra=(), starters=None):
+        path = self.art / f"{TOP}.tar.gz"
         with tarfile.open(str(path), "w:gz") as tar:
-            members = {"._LICENSE": b"appledouble", "combine": SCRIPT_BODY}
+            members = {"combine": SCRIPT_BODY, "install-cli": SCRIPT_BODY, "com.squashmerge.combined.plist": b"<plist/>"}
             if license_bytes is not None:
                 members["LICENSE"] = license_bytes
             if notices is not None:
                 members["THIRD-PARTY-NOTICES.txt"] = notices
             if binary:
                 members["combined"] = SCRIPT_BODY
-            for name, data in members.items():
-                info = tarfile.TarInfo("./%s/%s" % (top, name))
-                info.size = len(data)
-                info.mode = 0o755
-                tar.addfile(info, io.BytesIO(data))
+            members.update(self.starters if starters is None else starters)
+            add_members(tar, top, members)
             for info in extra:
                 tar.addfile(info)
         return path
 
-    def deb(self, dirs=None, license_bytes=LICENSE, notices=NOTICES, compression="gz", members=None, extra=()):
+    def deb(self, dirs=None, license_bytes=LICENSE, notices=NOTICES, compression="gz", members=None, extra=(), starters=None):
         if dirs is None:
             dirs = {"Combine": ("LICENSE", "THIRD-PARTY-NOTICES.txt")}
         raw = io.BytesIO()
@@ -92,6 +116,7 @@ class Fixture:
                     info = tarfile.TarInfo("./usr/lib/%s/%s" % (folder, name))
                     info.size = len(data)
                     tar.addfile(info, io.BytesIO(data))
+            add_members(tar, "./usr/lib/Combine", self.starters if starters is None else starters)
             for info in extra:
                 tar.addfile(info)
         if compression == "gz":
@@ -157,7 +182,7 @@ class CheckDistTest(unittest.TestCase):
     def test_each_type_fails_on_a_missing_license(self):
         self.assert_fails(self.fx.app(license_bytes=None), "Resources/LICENSE is missing")
         self.assert_fails(self.fx.tarball(license_bytes=None), "/LICENSE is missing")
-        self.assert_fails(self.fx.deb(license_bytes=None), "usr/lib/Combine/LICENSE missing")
+        self.assert_fails(self.fx.deb(license_bytes=None), "usr/lib/Combine/LICENSE is missing")
 
     def test_each_type_fails_on_a_license_off_by_one_byte(self):
         off = LICENSE[:-1] + b"!"
@@ -168,7 +193,7 @@ class CheckDistTest(unittest.TestCase):
     def test_each_type_fails_on_a_missing_notices_file(self):
         self.assert_fails(self.fx.app(notices=None), "THIRD-PARTY-NOTICES.txt is missing")
         self.assert_fails(self.fx.tarball(notices=None), "THIRD-PARTY-NOTICES.txt is missing")
-        self.assert_fails(self.fx.deb(notices=None), "usr/lib/Combine/THIRD-PARTY-NOTICES.txt missing")
+        self.assert_fails(self.fx.deb(notices=None), "usr/lib/Combine/THIRD-PARTY-NOTICES.txt is missing")
 
     def test_each_type_fails_on_a_differing_notices_file(self):
         other = NOTICES + b"x"
@@ -192,18 +217,18 @@ class CheckDistTest(unittest.TestCase):
         self.assert_fails(app, "Info.plist is missing")
 
     def test_tarball_fails_when_top_does_not_match_the_file_name(self):
-        self.assert_fails(self.fx.tarball(top="other"), "combined-1.0.0-x/LICENSE is missing")
+        self.assert_fails(self.fx.tarball(top="other"), "unexpected archive member: other/")
 
     def test_tarball_fails_without_combined(self):
-        self.assert_fails(self.fx.tarball(binary=False), "combined-1.0.0-x/combined is missing")
+        self.assert_fails(self.fx.tarball(binary=False), f"{TOP}/combined is missing")
 
     def test_deb_fails_when_files_sit_in_different_dirs(self):
         deb = self.fx.deb(dirs={"One": ("LICENSE",), "Two": ("THIRD-PARTY-NOTICES.txt",)})
-        self.assert_fails(deb, "usr/lib/Combine/LICENSE")
+        self.assert_fails(deb, "unexpected resource location: usr/lib/One/LICENSE")
 
     def test_deb_fails_when_the_files_sit_outside_the_app_dir(self):
         deb = self.fx.deb(dirs={"Unrelated": ("LICENSE", "THIRD-PARTY-NOTICES.txt")})
-        self.assert_fails(deb, "usr/lib/Combine/LICENSE")
+        self.assert_fails(deb, "unexpected resource location: usr/lib/Unrelated/LICENSE")
 
     def test_deb_fails_when_it_is_not_a_debian_package(self):
         self.assert_fails(self.fx.deb(members=("data",)), "not a Debian package")
@@ -247,17 +272,17 @@ class CheckDistTest(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
     def test_tarball_fails_on_a_later_symlink_at_a_required_path(self):
-        link = tarfile.TarInfo("combined-1.0.0-x/THIRD-PARTY-NOTICES.txt")
+        link = tarfile.TarInfo(f"{TOP}/THIRD-PARTY-NOTICES.txt")
         link.type = tarfile.SYMTYPE
         link.linkname = "../nowhere"
         self.assert_fails(self.fx.tarball(extra=(link,)), "appears more than once")
 
     def test_tarball_fails_on_an_alternate_spelling_of_a_required_path(self):
-        link = tarfile.TarInfo("combined-1.0.0-x/./THIRD-PARTY-NOTICES.txt")
+        link = tarfile.TarInfo(f"{TOP}/./THIRD-PARTY-NOTICES.txt")
         link.type = tarfile.SYMTYPE
         link.linkname = "../nowhere"
-        self.assert_fails(self.fx.tarball(extra=(link,)), "appears more than once")
-        twin = tarfile.TarInfo("combined-1.0.0-x//LICENSE")
+        self.assert_fails(self.fx.tarball(extra=(link,)), "not a canonical archive path")
+        twin = tarfile.TarInfo(f"{TOP}//LICENSE")
         twin.size = len(LICENSE)
         tar = self.fx.tarball()
         with tarfile.open(str(tar), "r:gz") as src:
@@ -266,10 +291,10 @@ class CheckDistTest(unittest.TestCase):
             for m, data in members:
                 out.addfile(m, io.BytesIO(data) if data is not None else None)
             out.addfile(twin, io.BytesIO(LICENSE))
-        self.assert_fails(tar, "appears more than once")
+        self.assert_fails(tar, "not a canonical archive path")
 
     def test_tarball_fails_on_a_symlink_at_a_required_path(self):
-        link = tarfile.TarInfo("./combined-1.0.0-x/THIRD-PARTY-NOTICES.txt")
+        link = tarfile.TarInfo(f"{TOP}/THIRD-PARTY-NOTICES.txt")
         link.type = tarfile.SYMTYPE
         link.linkname = "../nowhere"
         self.assert_fails(self.fx.tarball(notices=None, extra=(link,)), "is not a regular file")
@@ -312,7 +337,129 @@ class CheckDistTest(unittest.TestCase):
         self.assertIn("check_dist: ok %s" % good, result.stdout)
         self.assertIn("check_dist: %s:" % bad, result.stderr)
 
-    def test_tauri_resources_match_checker(self):
+    def test_starter_tar(self):
+        self.assert_ok(self.fx.tarball())
+        data = self.fx.starters[STARTER]
+        changed = self.fx.starters | {STARTER: b"!" + data[1:]}
+        self.assert_fails(self.fx.tarball(starters=changed), f"{STARTER} differs from the reference")
+
+    def test_starter_tar_headers(self):
+        top = member(f"{TOP}/", tarfile.DIRTYPE)
+        starter_root = member(f"{TOP}/{RESOURCE_DIR}/", tarfile.DIRTYPE)
+        self.assert_ok(self.fx.tarball(extra=(top, starter_root)))
+        self.assert_fails(self.fx.tarball(extra=(top, top)), f"{TOP} appears more than once")
+        for name, kind, message in (
+            (TOP, tarfile.SYMTYPE, "is not a directory"),
+            (f"{TOP}/{RESOURCE_DIR}/jira", tarfile.FIFOTYPE, "is not a directory"),
+            (f"{TOP}/{RESOURCE_DIR}//", tarfile.DIRTYPE, "not a canonical archive header"),
+            (f"./{TOP}/{RESOURCE_DIR}", tarfile.DIRTYPE, "not a canonical archive path"),
+            (f"/{TOP}/{RESOURCE_DIR}", tarfile.DIRTYPE, "not a canonical archive path"),
+            (f"{TOP}/elsewhere/../{RESOURCE_DIR}", tarfile.DIRTYPE, "not a canonical archive path"),
+            (f"{TOP}/{RESOURCE_DIR}/jira/unexpected", tarfile.DIRTYPE, "unexpected archive member"),
+            (f"{TOP}/.DS_Store", tarfile.REGTYPE, "unexpected archive member"),
+        ):
+            with self.subTest(name=name, kind=kind):
+                self.assert_fails(self.fx.tarball(extra=(member(name, kind),)), message)
+        missing = {name: data for name, data in self.fx.starters.items() if name != STARTER}
+        self.assert_fails(self.fx.tarball(starters=missing), f"{STARTER} is missing")
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.DIRTYPE):
+            with self.subTest(kind=kind):
+                wrong = member(f"{TOP}/{STARTER}", kind)
+                self.assert_fails(self.fx.tarball(starters=missing, extra=(wrong,)), "is not a regular file")
+
+    def test_starter_tar_rejects_hidden_members(self):
+        rel = f"{TOP}/{STARTER}"
+        fake = member(f"{TOP}/unexpected", tarfile.REGTYPE)
+        fake.pax_headers = {"path": rel}
+        missing = {name: data for name, data in self.fx.starters.items() if name != STARTER}
+        self.assert_fails(self.fx.tarball(starters=missing, extra=(fake,)), "not a canonical archive header")
+
+        archive = self.fx.tarball()
+        raw = gzip.decompress(archive.read_bytes())
+        archive.write_bytes(gzip.compress(raw + fake.tobuf()))
+        self.assert_fails(archive, "unexpected data after the archive terminator")
+
+    def test_starter_tar_needs_an_executable_installer(self):
+        for absent in ("combine", "install-cli"):
+            with self.subTest(absent=absent):
+                path = self.fx.tarball()
+                with tarfile.open(path, "r:gz") as tar:
+                    files = [(m, tar.extractfile(m).read()) for m in tar]
+                with tarfile.open(path, "w:gz") as out:
+                    for m, data in files:
+                        if m.name != f"{TOP}/{absent}":
+                            out.addfile(m, io.BytesIO(data))
+                self.assert_fails(path, f"{TOP}/{absent} is missing")
+                with tarfile.open(path, "w:gz") as out:
+                    for m, data in files:
+                        if m.name == f"{TOP}/{absent}":
+                            m.mode = 0o644
+                        out.addfile(m, io.BytesIO(data))
+                self.assert_fails(path, f"{TOP}/{absent} is not executable")
+
+    def test_starter_app(self):
+        app = self.fx.app()
+        self.assert_ok(app)
+        starter = app / "Contents/Resources" / STARTER
+        data = starter.read_bytes()
+        starter.write_bytes(b"!" + data[1:])
+        self.assert_fails(app, f"{STARTER} differs from the reference")
+        starter.unlink()
+        self.assert_fails(app, f"{STARTER} is missing")
+        real = self.fx.art / "real-sources"
+        real.write_bytes(data)
+        starter.symlink_to(real)
+        self.assert_fails(app, f"{STARTER} is not a regular file")
+        starter.unlink()
+        os.link(real, starter)
+        self.assert_fails(app, f"{STARTER} is not a regular file")
+        starter.unlink()
+        wrong_case = starter.with_name("SOURCES.json")
+        wrong_case.write_bytes(data)
+        self.assert_fails(app, "unexpected entries in jira")
+
+    def test_starter_app_requires_real_ancestors(self):
+        for name in (RESOURCE_DIR, f"{RESOURCE_DIR}/jira"):
+            with self.subTest(name=name):
+                app = self.fx.app(name=f"Case-{name.rsplit('/', 1)[-1]}.app")
+                tree = app / "Contents/Resources" / name
+                outside = self.fx.art / f"real-{tree.name}"
+                tree.rename(outside)
+                tree.symlink_to(outside)
+                self.assert_fails(app, "is not a directory inside the app")
+        app = self.fx.app()
+        linked = self.fx.art / "Linked.app"
+        linked.symlink_to(app)
+        self.assert_fails(linked, "app is not a real directory")
+        (app / "Contents/Resources" / RESOURCE_DIR / "extra").mkdir()
+        self.assert_fails(app, f"unexpected entries in {RESOURCE_DIR}")
+
+    def test_starter_deb(self):
+        prefix = "usr/lib/Combine"
+        ancestor = member(f"./{prefix}/", tarfile.DIRTYPE)
+        self.assert_ok(self.fx.deb(extra=(member("./", tarfile.DIRTYPE), ancestor)))
+        self.assert_fails(
+            self.fx.deb(extra=(ancestor, member(prefix, tarfile.DIRTYPE))),
+            f"{prefix} appears more than once",
+        )
+        changed = self.fx.starters | {STARTER: b"!" + self.fx.starters[STARTER][1:]}
+        self.assert_fails(self.fx.deb(starters=changed), f"{STARTER} differs from the reference")
+        missing = {name: data for name, data in self.fx.starters.items() if name != STARTER}
+        self.assert_fails(self.fx.deb(starters=missing), f"{STARTER} is missing")
+        for path, kind, message in (
+            ("usr", tarfile.SYMTYPE, "usr is not a directory"),
+            (prefix, tarfile.LNKTYPE, f"{prefix} is not a directory"),
+            (f"{prefix}/{RESOURCE_DIR}/jira", tarfile.FIFOTYPE, "is not a directory"),
+            (f"{prefix}/{STARTER}", tarfile.LNKTYPE, "is not a regular file"),
+            (f"././{prefix}/{STARTER}", tarfile.REGTYPE, "not a canonical archive path"),
+            (f"{prefix}/./{STARTER}", tarfile.REGTYPE, "not a canonical archive path"),
+            (f"{prefix}/{RESOURCE_DIR}/.cache", tarfile.DIRTYPE, "unexpected archive member"),
+            (f"usr/lib/Unrelated/{RESOURCE_DIR}", tarfile.DIRTYPE, "unexpected resource location"),
+        ):
+            with self.subTest(path=path, kind=kind):
+                self.assert_fails(self.fx.deb(starters=missing, extra=(member(path, kind),)), message)
+
+    def test_starter_resources_match_tauri_map(self):
         spec = importlib.util.spec_from_file_location("check_dist", str(SCRIPT))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -324,6 +471,22 @@ class CheckDistTest(unittest.TestCase):
         )
         self.assertEqual(tuple(resources.values()), module.RESOURCE_NAMES)
         self.assertEqual(module.DEB_RESOURCE_DIR, "usr/lib/%s" % conf["productName"])
+        stage = self.fx.base / RESOURCE_DIR
+        starters = stage_head(ROOT, stage)
+        self.assertEqual(len(starters), 20)
+        command = [sys.executable, "-I", "-B", ROOT / "tools/release/starter_bundle_config.py", stage]
+        overlay = json.loads(subprocess.check_output(command, timeout=10))
+        self.assertEqual(overlay, {"bundle": {"resources": resources | {
+            str(stage.resolve() / name): f"{RESOURCE_DIR}/{name}" for name in starters
+        }}})
+        # Keep the path/destination mapping for the real release, not the repo plugin folders.
+        for name, data in starters.items():
+            self.assertEqual((stage / name).read_bytes(), data)
+        changed = stage / "jira/sources.json"
+        changed.write_bytes(b"not the HEAD sidecar")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("does not match HEAD", result.stderr)
 
 
 if __name__ == "__main__":
