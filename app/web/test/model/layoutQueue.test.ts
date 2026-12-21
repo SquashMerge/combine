@@ -584,4 +584,108 @@ describe('LayoutQueue', () => {
     expect(sent).toEqual([]);
     expect(notices).toEqual([STALE_NOTICE]);
   });
+
+  describe('move batches', () => {
+    function held(revision: string, tiles: Record<string, string[]>): LayoutSnapshot {
+      const ids = Object.keys(tiles);
+      const leaf = (id: string): LayoutSnapshot['root'] => ({
+        type: 'tile',
+        id,
+        panels: tiles[id] ?? [],
+        active: null,
+      });
+      let root = leaf(ids[0] ?? 't1');
+      for (const id of ids.slice(1)) {
+        root = { type: 'split', dir: 'h', ratio: 0.5, a: root, b: leaf(id) };
+      }
+      return { ...snap(revision), root };
+    }
+    const splitAndMove: LayoutOp[] = [
+      { op: 'split_tile', tile: 't2', dir: 'h', newTile: 'n1', ratio: 0.5, panel: null },
+      { op: 'move_panel', panel: 'p', toTile: 'n1', index: 0 },
+      { op: 'close_tile', tile: 't1' },
+    ];
+
+    it('hands out the IDs it creates tiles with', () => {
+      let n = 0;
+      const { queue } = setup(() => `n${String(++n)}`);
+      expect(queue.nextTileId()).toBe('n1');
+      expect(queue.nextTileId()).toBe('n2');
+    });
+
+    it('sends a batch that moves into a tile it creates', async () => {
+      const { queue, sent, notices } = setup();
+      queue.onSnapshot(null, held('5', { t1: ['p'], t2: [] }));
+      queue.enqueue(splitAndMove, [{ tile: 't1', exactly: ['p'] }]);
+      await flush();
+      expect(sent.map((s) => s.ops)).toEqual([splitAndMove]);
+      expect(notices).toEqual([]);
+    });
+
+    it('retries the batch with a created tile on the newer base', async () => {
+      const { queue, sent, notices } = setup();
+      queue.onSnapshot(null, held('5', { t1: ['p'], t2: [] }));
+      queue.enqueue(splitAndMove, [{ tile: 't1', exactly: ['p'] }]);
+      await flush();
+      queue.onSnapshot(null, held('6', { t1: ['p'], t2: ['q'] }));
+      queue.onError(rid(1), 'stale_layout', 'stale');
+      await flush();
+      expect(sent.map((s) => s.base)).toEqual(['5', '6']);
+      expect(sent[1]?.ops).toEqual(splitAndMove);
+      expect(notices).toEqual([]);
+    });
+
+    it('refuses a batch that names a tile created later in it', async () => {
+      const { queue, sent, notices } = setup();
+      queue.onSnapshot(null, held('5', { t1: ['p'], t2: [] }));
+      queue.enqueue([splitAndMove[1] as LayoutOp, splitAndMove[0] as LayoutOp]);
+      await flush();
+      expect(sent).toEqual([]);
+      expect(notices).toEqual([STALE_NOTICE]);
+    });
+
+    it('refuses an exactly requirement when the tile gained a tab before the send', async () => {
+      const { queue, sent, notices } = setup();
+      let refused = 0;
+      queue.onSnapshot(null, held('5', { t1: ['p', 'x'], t2: [] }));
+      queue.enqueue(splitAndMove, [{ tile: 't1', exactly: ['p'] }], () => (refused += 1));
+      await flush();
+      expect(sent).toEqual([]);
+      expect(notices).toEqual([STALE_NOTICE]);
+      expect(refused).toBe(1);
+    });
+
+    it('refuses an exactly requirement when the tile changed before the stale retry', async () => {
+      const { queue, sent, notices } = setup();
+      queue.onSnapshot(null, held('5', { t1: ['p'], t2: [] }));
+      queue.enqueue(splitAndMove, [{ tile: 't1', exactly: ['p'] }]);
+      await flush();
+      queue.onSnapshot(null, held('6', { t1: ['p', 'x'], t2: [] }));
+      queue.onError(rid(1), 'stale_layout', 'stale');
+      await flush();
+      expect(sent).toHaveLength(1);
+      expect(notices).toEqual([STALE_NOTICE]);
+    });
+
+    it('refuses an exactly requirement when the order differs', async () => {
+      const { queue, sent, notices } = setup();
+      queue.onSnapshot(null, held('5', { t1: ['b', 'a'], t2: [] }));
+      queue.enqueue([{ op: 'move_panel', panel: 'a', toTile: 't1', index: 0 }], [
+        { tile: 't1', exactly: ['a', 'b'] },
+      ]);
+      await flush();
+      expect(sent).toEqual([]);
+      expect(notices).toEqual([STALE_NOTICE]);
+    });
+
+    it('sends when exactly matches the held panels in order', async () => {
+      const { queue, sent } = setup();
+      queue.onSnapshot(null, held('5', { t1: ['a', 'b'], t2: [] }));
+      queue.enqueue([{ op: 'move_panel', panel: 'a', toTile: 't1', index: 1 }], [
+        { tile: 't1', exactly: ['a', 'b'] },
+      ]);
+      await flush();
+      expect(sent).toHaveLength(1);
+    });
+  });
 });

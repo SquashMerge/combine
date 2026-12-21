@@ -7,7 +7,10 @@ import {
   firstTileId,
   layoutTiles,
   newlyActiveTiles,
+  MAX_WIRE_OPS,
+  SPLIT_RATIO,
   opTiles,
+  opsTilesHeld,
   parseLayoutEvent,
   shownTab,
   tileHolding,
@@ -193,5 +196,50 @@ describe('shownTab', () => {
 
   it.each(INHERITED)('reads only own entries for tile %s', (id) => {
     expect(shownTab({ id, panels: ['a'], active: null }, {})).toBe('a');
+  });
+});
+
+describe('opsTilesHeld', () => {
+  const tiles = new Set(['t1', 't2']);
+  const split = (tile: string, newTile: string): LayoutOp => ({
+    op: 'split_tile',
+    tile,
+    dir: 'h',
+    newTile,
+    ratio: 0.5,
+    panel: null,
+  });
+  const move = (toTile: string): LayoutOp => ({ op: 'move_panel', panel: 'p', toTile, index: 0 });
+
+  it('holds a split followed by a move into the tile it created', () => {
+    expect(opsTilesHeld([split('t1', 'n'), move('n')], tiles)).toBe(true);
+  });
+
+  it('holds ops that name only existing tiles', () => {
+    expect(opsTilesHeld([move('t2'), { op: 'close_tile', tile: 't1' }], tiles)).toBe(true);
+  });
+
+  it('refuses an unknown tile', () => {
+    expect(opsTilesHeld([move('gone')], tiles)).toBe(false);
+    expect(opsTilesHeld([split('gone', 'n')], tiles)).toBe(false);
+  });
+
+  it('refuses a tile created later in the batch', () => {
+    expect(opsTilesHeld([move('n'), split('t1', 'n')], tiles)).toBe(false);
+  });
+
+  it('checks a split tile before adding its own new tile', () => {
+    expect(opsTilesHeld([split('n', 'n')], tiles)).toBe(false);
+  });
+
+  it('holds ops that name no tile', () => {
+    expect(opsTilesHeld([{ op: 'remove_panel', panel: 'p' }], tiles)).toBe(true);
+  });
+});
+
+describe('layout constants', () => {
+  it('names the split ratio and the batch cap', () => {
+    expect(SPLIT_RATIO).toBe(0.5);
+    expect(MAX_WIRE_OPS).toBe(32);
   });
 });
