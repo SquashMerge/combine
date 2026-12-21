@@ -8,23 +8,27 @@ import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 
 const TILE_WIDTH = 400;
 const TAB_WIDTH = 80;
+/** How many tabs fit on one row of a strip before it wraps. */
+let tabsPerRow = Infinity;
 
 function rect(left: number, top: number, width: number, height: number): DOMRect {
   return { left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON: () => ({}) };
 }
 
-/** Tiles side by side, 400 px apart: a 40 px bar with 80 px tabs over a 300 px body. */
+/** Tiles side by side, 400 px apart: a bar of 40 px rows of 80 px tabs over a 300 px body. */
 function geometry(this: Element): DOMRect {
   const tile = this.closest('.tile');
   if (tile === null) return rect(0, 0, 0, 0);
   const left = [...document.querySelectorAll('.tile')].indexOf(tile) * TILE_WIDTH;
-  if (this.matches('.tile-bar')) return rect(left, 0, TILE_WIDTH, 40);
-  if (this.matches('.tile-body')) return rect(left, 40, TILE_WIDTH, 300);
+  const bar = 40 * Math.max(1, Math.ceil(tile.querySelectorAll('.tab-wrap').length / tabsPerRow));
+  if (this.matches('.tile-bar')) return rect(left, 0, TILE_WIDTH, bar);
+  if (this.matches('.tile-body')) return rect(left, bar, TILE_WIDTH, 300);
   if (this.matches('.tab-wrap')) {
     const index = [...(this.parentElement?.children ?? [])].indexOf(this);
-    return rect(left + index * TAB_WIDTH, 0, TAB_WIDTH, 40);
+    const column = index % tabsPerRow;
+    return rect(left + column * TAB_WIDTH, 40 * Math.floor(index / tabsPerRow), TAB_WIDTH, 40);
   }
-  return rect(left, 0, TILE_WIDTH, 340);
+  return rect(left, 0, TILE_WIDTH, bar + 300);
 }
 
 type Point = [number, number];
@@ -117,6 +121,7 @@ function dropOn(element: Element, from: Point, to: Point): void {
 }
 
 beforeEach(() => {
+  tabsPerRow = Infinity;
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(geometry);
 });
 
@@ -215,6 +220,54 @@ describe('the preview', () => {
     expect(previewBox()).toEqual({ zone: 'tab', left: '479px', top: '0px', width: '2px', height: '40px' });
     lift(tabOf('b'), slotAt(1, 1));
     expect(onMove).toHaveBeenCalledWith({ kind: 'tab', tile: 'S', panel: 'b' }, { tile: 'T', zone: 'tab', index: 1 });
+  });
+
+  it('draws a slot of a wrapped strip in the row under the pointer, and drops there', () => {
+    tabsPerRow = 2;
+    const { onMove } = mount({
+      layout: layoutOf({
+        type: 'split',
+        dir: 'h',
+        ratio: 0.5,
+        a: tile('S', ['a', 'b']),
+        b: tile('T', ['x', 'y', 'z']),
+      }),
+    });
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), [570, 20]);
+    expect(previewBox()).toEqual({ zone: 'tab', left: '559px', top: '0px', width: '2px', height: '40px' });
+    move(tab, [410, 60]);
+    expect(previewBox()).toEqual({ zone: 'tab', left: '400px', top: '40px', width: '2px', height: '40px' });
+    move(tab, [490, 60]);
+    expect(previewBox()).toEqual({ zone: 'tab', left: '479px', top: '40px', width: '2px', height: '40px' });
+    lift(tab, [490, 60]);
+    expect(onMove).toHaveBeenCalledWith({ kind: 'tab', tile: 'S', panel: 'b' }, { tile: 'T', zone: 'tab', index: 3 });
+  });
+
+  it('follows a layout that changes under a still pointer, and the drop lands where it shows', () => {
+    const { onMove, rerender } = mount();
+    const withTabs = (tabs: string[]) =>
+      layoutOf({ type: 'split', dir: 'h', ratio: 0.5, a: tile('S', ['a', 'b']), b: tile('T', tabs) });
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), slotAt(1, 3));
+    expect(previewBox()?.left).toBe('479px');
+    rerender({ layout: withTabs(['x', 'y', 'z']) });
+    expect(previewBox()?.left).toBe('639px');
+    lift(tab, slotAt(1, 3));
+    expect(onMove).toHaveBeenCalledWith({ kind: 'tab', tile: 'S', panel: 'b' }, { tile: 'T', zone: 'tab', index: 3 });
+  });
+
+  it('drops the preview when the changed layout leaves no move under the pointer', () => {
+    const { onMove, rerender } = mount();
+    const swapped = layoutOf({ type: 'split', dir: 'h', ratio: 0.5, a: tile('T', ['x']), b: tile('S', ['a', 'b']) });
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), center(1));
+    expect(previewBox()?.zone).toBe('center');
+    rerender({ layout: swapped });
+    expect(preview()).toBeNull();
+    expect(shield()).not.toBeNull();
+    lift(tabOf('b'), center(1));
+    expect(onMove).not.toHaveBeenCalled();
   });
 
   it('left and top offer nothing while FIRST_SIDE_SPLITS is false', () => {
@@ -369,6 +422,17 @@ describe('cancelling', () => {
     expect(onMove).not.toHaveBeenCalled();
   });
 
+  it('a changed layout gives a cancelled drag no preview back', () => {
+    const { rerender } = mount();
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), center(1));
+    fireEvent.keyDown(tab, { key: 'Escape' });
+    rerender({});
+    expect(shield()).toBeNull();
+    expect(preview()).toBeNull();
+    lift(tab, center(1));
+  });
+
   it('release outside', () => {
     const { onMove } = mount();
     dropOn(tabOf('b'), onTab(0, 1), OUTSIDE);
@@ -403,5 +467,72 @@ describe('cancelling', () => {
     expect(shield()).toBeNull();
     lift(tab, center(1));
     expect(onMove).not.toHaveBeenCalled();
+  });
+});
+
+describe('the end of a gesture', () => {
+  const WINDOW_EVENTS = ['pointermove', 'pointerup', 'pointercancel', 'keydown', 'blur'];
+
+  it.each([
+    ['a press', false],
+    ['a drag', true],
+  ])('unmounting during %s takes its window listeners away', (_name, moved) => {
+    const { onMove, view } = mount();
+    const added = vi.spyOn(window, 'addEventListener');
+    const removed = vi.spyOn(window, 'removeEventListener');
+    const tab = tabOf('b');
+    press(tab, onTab(0, 1));
+    if (moved) move(tab, center(1));
+    const listeners = added.mock.calls.filter(([type]) => WINDOW_EVENTS.includes(type));
+    expect(listeners.map(([type]) => type)).toEqual(WINDOW_EVENTS);
+    view.unmount();
+    for (const [type, listener] of listeners) {
+      expect(removed.mock.calls.some((call) => call[0] === type && call[1] === listener)).toBe(true);
+    }
+    lift(document.body, center(1));
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it('swallows no later click when the drop made none', async () => {
+    const { onSelectTab } = mount();
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), center(1));
+    lift(tab, center(1));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    pointerClick(tab);
+    expect(onSelectTab).toHaveBeenCalledWith('S', 'b');
+  });
+
+  it('releases the pointer capture when a drag ends', () => {
+    mount();
+    const release = vi.spyOn(Element.prototype, 'releasePointerCapture');
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), center(1));
+    expect(release).not.toHaveBeenCalled();
+    lift(tab, center(1));
+    expect(release.mock.contexts).toEqual([tab]);
+    expect(release).toHaveBeenCalledWith(1);
+  });
+
+  it('releases the pointer capture as soon as a drag is cancelled, before the pointer goes up', () => {
+    mount();
+    const release = vi.spyOn(Element.prototype, 'releasePointerCapture');
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), center(1));
+    fireEvent.keyDown(tab, { key: 'Escape' });
+    expect(release.mock.contexts).toEqual([tab]);
+    lift(tab, center(1));
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it('neither drops nor ends on the release of another pointer', () => {
+    const { onMove } = mount();
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), center(1));
+    fireEvent.pointerUp(tab, { pointerId: 2, button: 0, buttons: 0, clientX: center(1)[0], clientY: center(1)[1] });
+    expect(onMove).not.toHaveBeenCalled();
+    expect(shield()).not.toBeNull();
+    lift(tab, center(1));
+    expect(onMove).toHaveBeenCalledTimes(1);
   });
 });

@@ -100,12 +100,12 @@ describe('tabSlotAt and previews', () => {
   ];
 
   it('counts the tabs whose midpoint is left of the pointer', () => {
-    expect(tabSlotAt(tabs, -5)).toBe(0);
-    expect(tabSlotAt(tabs, 50)).toBe(0);
-    expect(tabSlotAt(tabs, 51)).toBe(1);
-    expect(tabSlotAt(tabs, 160)).toBe(2);
-    expect(tabSlotAt(tabs, 900)).toBe(3);
-    expect(tabSlotAt([], 10)).toBe(0);
+    expect(tabSlotAt(tabs, -5, 15)).toBe(0);
+    expect(tabSlotAt(tabs, 50, 15)).toBe(0);
+    expect(tabSlotAt(tabs, 51, 15)).toBe(1);
+    expect(tabSlotAt(tabs, 160, 15)).toBe(2);
+    expect(tabSlotAt(tabs, 900, 15)).toBe(3);
+    expect(tabSlotAt([], 10, 15)).toBe(0);
   });
 
   it('fills the matching half of the body for an edge, and all of it for the center', () => {
@@ -118,10 +118,45 @@ describe('tabSlotAt and previews', () => {
 
   it('draws the slot line two pixels wide at the bar height on the slot boundary', () => {
     const bar: Rect = { left: 0, top: 0, width: 400, height: 30 };
-    expect(slotPreview(bar, tabs, 1)).toEqual({ left: 99, top: 0, width: 2, height: 30 });
-    expect(slotPreview(bar, tabs, 0)).toEqual({ left: 0, top: 0, width: 2, height: 30 });
-    expect(slotPreview(bar, tabs, 3)).toEqual({ left: 299, top: 0, width: 2, height: 30 });
-    expect(slotPreview(bar, [], 0)).toEqual({ left: 0, top: 0, width: 2, height: 30 });
+    expect(slotPreview(bar, tabs, 1, 15)).toEqual({ left: 99, top: 0, width: 2, height: 30 });
+    expect(slotPreview(bar, tabs, 0, 15)).toEqual({ left: 0, top: 0, width: 2, height: 30 });
+    expect(slotPreview(bar, tabs, 3, 15)).toEqual({ left: 299, top: 0, width: 2, height: 30 });
+    expect(slotPreview(bar, [], 0, 15)).toEqual({ left: 0, top: 0, width: 2, height: 30 });
+  });
+});
+
+describe('a tab strip wrapped onto two rows', () => {
+  const bar: Rect = { left: 0, top: 0, width: 400, height: 84 };
+  const tabs: Rect[] = [
+    { left: 0, top: 0, width: 100, height: 40 },
+    { left: 100, top: 0, width: 100, height: 40 },
+    { left: 200, top: 0, width: 100, height: 40 },
+    { left: 0, top: 44, width: 100, height: 40 },
+    { left: 100, top: 44, width: 100, height: 40 },
+  ];
+  const slots = (y: number) => [10, 60, 160, 260, 390].map((x) => tabSlotAt(tabs, x, y));
+
+  it('reaches every slot: the rows before the pointer count whole, its own row by x', () => {
+    expect(slots(20)).toEqual([0, 1, 2, 3, 3]);
+    expect(slots(64)).toEqual([3, 4, 5, 5, 5]);
+  });
+
+  it('takes the nearest row when the pointer is between, above or below the rows', () => {
+    expect(tabSlotAt(tabs, 60, 41)).toBe(1);
+    expect(tabSlotAt(tabs, 60, 43)).toBe(4);
+    expect(tabSlotAt(tabs, 60, -30)).toBe(1);
+    expect(tabSlotAt(tabs, 60, 300)).toBe(4);
+  });
+
+  it('draws the line in the row the pointer is in, at that row height', () => {
+    const first = { top: 0, width: 2, height: 40 };
+    const second = { top: 44, width: 2, height: 40 };
+    expect(slotPreview(bar, tabs, 0, 20)).toEqual({ left: 0, ...first });
+    expect(slotPreview(bar, tabs, 1, 20)).toEqual({ left: 99, ...first });
+    expect(slotPreview(bar, tabs, 3, 20)).toEqual({ left: 299, ...first });
+    expect(slotPreview(bar, tabs, 3, 64)).toEqual({ left: 0, ...second });
+    expect(slotPreview(bar, tabs, 4, 64)).toEqual({ left: 99, ...second });
+    expect(slotPreview(bar, tabs, 5, 64)).toEqual({ left: 199, ...second });
   });
 });
 

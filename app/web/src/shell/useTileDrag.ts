@@ -1,4 +1,12 @@
-import { type MouseEvent, type PointerEvent, type RefObject, useEffect, useRef, useState } from 'react';
+import {
+  type MouseEvent,
+  type PointerEvent,
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
   type DragSource,
   type DropTarget,
@@ -24,6 +32,8 @@ interface Gesture {
   pointer: number;
   x: number;
   y: number;
+  /** Where the pointer was last seen. */
+  last: { x: number; y: number };
   element: HTMLElement;
   /** It has moved past the threshold: it is a drag. */
   moved: boolean;
@@ -91,8 +101,8 @@ function hitAt(layout: HTMLElement, x: number, y: number): Hit | null {
     const barRect = rectOf(bar);
     if (within(barRect, x, y)) {
       const tabs = [...bar.querySelectorAll('.tab-wrap')].map(rectOf);
-      const index = tabSlotAt(tabs, x);
-      return { target: { tile, zone: 'tab', index }, preview: slotPreview(barRect, tabs, index) };
+      const index = tabSlotAt(tabs, x, y);
+      return { target: { tile, zone: 'tab', index }, preview: slotPreview(barRect, tabs, index, y) };
     }
     const bodyRect = rectOf(body);
     const zone = zoneAt(bodyRect, x, y);
@@ -133,6 +143,22 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
     if (hit === null || !zoneOffered(hit.target.zone)) return null;
     return { ...hit, kind: latest.current.kindOf(source, hit.target) };
   };
+
+  /** The drag as it shows with the pointer where it was last seen. */
+  const stateAt = ({ source, last }: Gesture): TileDragState => {
+    const drop = dropAt(source, last.x, last.y);
+    const shown = drop !== null && (drop.kind === 'move' || drop.kind === 'too-large') ? drop : null;
+    return { source, target: shown?.target ?? null, preview: shown?.preview ?? null };
+  };
+
+  // What is drawn can change under a still pointer, so every render of an active drag hit-tests
+  // again, and the preview stays where a release would land.
+  useLayoutEffect(() => {
+    const current = gesture.current;
+    if (current === null || current.cancelled || drag === null) return;
+    const next = stateAt(current);
+    if (!sameState(drag, next)) setDrag(next);
+  });
 
   const releaseCapture = (current: Gesture): void => {
     if (!current.captured) return;
@@ -191,6 +217,7 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
       pointer: event.pointerId,
       x: event.clientX,
       y: event.clientY,
+      last: { x: event.clientX, y: event.clientY },
       element: event.currentTarget,
       moved: false,
       cancelled: false,
@@ -221,13 +248,8 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
           }
         }
       }
-      const drop = dropAt(current.source, move.clientX, move.clientY);
-      const shown = drop !== null && (drop.kind === 'move' || drop.kind === 'too-large') ? drop : null;
-      const next: TileDragState = {
-        source: current.source,
-        target: shown?.target ?? null,
-        preview: shown?.preview ?? null,
-      };
+      current.last = { x: move.clientX, y: move.clientY };
+      const next = stateAt(current);
       setDrag((previous) => (previous !== null && sameState(previous, next) ? previous : next));
     };
     const onUp = (up: globalThis.PointerEvent): void => {
