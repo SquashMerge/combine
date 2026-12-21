@@ -181,11 +181,11 @@ impl Manager<'_> {
         }
         let space = ManagedSpace {
             id: new_id()?,
-            name: name.to_owned(),
+            name: plain_name(name),
             folder,
         };
         let entry = serde_json::to_string(&json!({
-            "id": space.id, "name": space.name, "folder": space.folder, "tabs": [],
+            "id": space.id, "name": name, "folder": space.folder, "tabs": [],
         }))
         .map_err(|_| Refusal::LayoutUnreadable)?;
         for attempt in 0..=BACKOFF.len() {
@@ -574,26 +574,10 @@ impl Peer {
         }
     }
 
-    async fn terminals(&self) -> Result<BTreeMap<String, TerminalFacts>, Refusal> {
-        #[derive(Deserialize)]
-        struct List<'a> {
-            #[serde(borrow)]
-            terminals: Vec<&'a RawValue>,
-        }
-        let reply = self
-            .call("terminal.list", json!({ "all": true }))
+    async fn terminals(&self) -> Result<Box<RawValue>, Refusal> {
+        self.call("terminal.list", json!({ "all": true }))
             .await
-            .map_err(|_| Refusal::Unavailable)?;
-        let list: List<'_> = raw_object(&reply).ok_or(Refusal::AmbiguousOwnership)?;
-        let mut facts = BTreeMap::new();
-        for raw in list.terminals {
-            let record = TerminalFacts::read(raw)?;
-            if !is_remote(&record.address) && facts.insert(record.address.clone(), record).is_some()
-            {
-                return Err(Refusal::AmbiguousOwnership);
-            }
-        }
-        Ok(facts)
+            .map_err(|_| Refusal::Unavailable)
     }
 
     async fn terminal(&self, address: &str) -> Result<Option<TerminalFacts>, Refusal> {
@@ -770,7 +754,11 @@ impl Document {
             }
             spaces.push(Entry {
                 raw,
-                space: ManagedSpace { id, name, folder },
+                space: ManagedSpace {
+                    id,
+                    name: plain_name(&name),
+                    folder,
+                },
             });
         }
         Ok(Layout {
@@ -790,34 +778,70 @@ impl Layout<'_> {
             .ok_or(Refusal::UnknownSpace)
     }
 
-    fn proof(
-        &self,
-        entry: &Entry<'_>,
-        records: &BTreeMap<String, TerminalFacts>,
-    ) -> Result<Proof, Refusal> {
-        let target = &entry.space.id;
-        if self
-            .owners
-            .iter()
-            .any(|(address, owner)| owner == target && !records.contains_key(address))
-        {
-            return Err(Refusal::AmbiguousOwnership);
+    fn proof(&self, entry: &Entry<'_>, reply: &RawValue) -> Result<Proof, Refusal> {
+        #[derive(Deserialize)]
+        struct List<'a> {
+            #[serde(borrow)]
+            terminals: Vec<&'a RawValue>,
         }
+        #[derive(Deserialize)]
+        struct Record<'a> {
+            address: String,
+            #[serde(borrow)]
+            labels: &'a RawValue,
+        }
+        #[derive(Deserialize)]
+        struct OwnershipLabel {
+            #[serde(
+                rename = "herdr.space",
+                default,
+                deserialize_with = "super::jsonrpc::present"
+            )]
+            space: Option<String>,
+        }
+
+        let invalid = Refusal::AmbiguousOwnership;
+        let list: List<'_> = raw_object(reply).ok_or(invalid)?;
+        let target = &entry.space.id;
+        let mut seen = HashSet::new();
         let mut members = Vec::new();
-        for (address, facts) in records {
-            if facts.state == State::Finished {
+        for raw in list.terminals {
+            let Record { address, labels } = raw_object(raw).ok_or(invalid)?;
+            if !address_valid(&address) {
+                return Err(invalid);
+            }
+            if is_remote(&address) {
+                TerminalFacts::read(raw)?;
                 continue;
             }
-            let owner = self.owners.get(address);
-            let label = facts.labels.space.as_ref();
+            let owner = self.owners.get(&address);
+            if !seen.insert(address) {
+                return Err(invalid);
+            }
+            // A readable address and label are enough to exclude an unrelated record.
+            // Never use missing or malformed ownership facts to decide an entry is empty.
+            let OwnershipLabel { space: label } = raw_object(labels).ok_or(invalid)?;
+            let label = label.as_ref();
             if owner != Some(target) && label != Some(target) {
                 continue;
             }
+            let facts = TerminalFacts::read(raw)?;
+            if facts.state == State::Finished {
+                continue;
+            }
             if matches!((owner, label), (Some(reference), Some(label)) if reference != label) {
-                return Err(Refusal::AmbiguousOwnership);
+                return Err(invalid);
             }
             members.push(facts.member());
         }
+        if self
+            .owners
+            .iter()
+            .any(|(address, owner)| owner == target && !seen.contains(address))
+        {
+            return Err(invalid);
+        }
+        members.sort_unstable_by(|a, b| a.address.cmp(&b.address));
         Ok(Proof {
             space: entry.space.clone(),
             raw_space: entry.raw.get().to_owned(),

@@ -477,10 +477,11 @@ fn empty_offer(client: &mut WireClient, request: u64, id: &str) -> u64 {
 fn create_cas_before_shell() {
     let rig = Rig::new();
     let mut client = rig.client();
-    let Reply::Created { space, terminal } = call(&mut client, 7, create(rig.folder())) else {
+    let Reply::Created { space, terminal } = call(&mut client, 7, long_named_create(rig.folder()))
+    else {
         panic!("expected acknowledged add and shell");
     };
-    assert_eq!(space.name, "New shell");
+    assert_eq!(space.name, long_space_display_name());
     assert_eq!(space.folder, rig.folder());
     assert_eq!(space.id.len(), 34);
     assert!(space.id.starts_with("sp"));
@@ -498,7 +499,7 @@ fn create_cas_before_shell() {
     assert_eq!(
         core.effects[0].1["value"]["spaces"],
         json!([{
-            "id": space.id, "name": "New shell", "folder": rig.folder(), "tabs": [],
+            "id": space.id, "name": long_space_name().trim(), "folder": rig.folder(), "tabs": [],
         }])
     );
     assert_eq!(
@@ -511,6 +512,36 @@ fn create_cas_before_shell() {
         .document
         .starts_with(r#"{"opaque":{"first":1e0,"second":18446744073709551617},"spaces":["#));
     assert!(core.document.ends_with(r#"],"after":[true,null]}"#));
+}
+
+fn long_space_name() -> String {
+    format!("  Release   \u{202e}{}  ", "x".repeat(90))
+}
+
+fn long_space_display_name() -> String {
+    format!("Release {}…", "x".repeat(55))
+}
+
+fn long_named_create(folder: &str) -> Op {
+    Op::Create {
+        folder: folder.into(),
+        name: long_space_name(),
+    }
+}
+
+fn long_named_space(id: &str, folder: &str, tabs: Vec<Value>) -> Value {
+    let mut entry = space(id, folder, tabs);
+    entry["name"] = json!(format!("\n{}", long_space_name()));
+    entry
+}
+
+fn without_incarnation(mut record: Value) -> Value {
+    record
+        .as_object_mut()
+        .unwrap()
+        .remove("created_ms")
+        .unwrap();
+    record
 }
 
 #[test]
@@ -624,7 +655,10 @@ fn close_exact_zero_one_many() {
         let mut finished = record("exited", Some("a"), 1, rig.folder());
         finished["state"] = json!("finished");
         let mut tabs = vec![tab("old", "exited")];
-        let mut records = vec![finished];
+        let mut records = vec![
+            finished,
+            without_incarnation(record("unrelated", None, 1, rig.folder())),
+        ];
         for i in 0..count {
             let address = format!("t{i}");
             let mut term = record(&address, Some("a"), i as u64 + 10, rig.folder());
@@ -635,9 +669,28 @@ fn close_exact_zero_one_many() {
             }
             records.push(term);
         }
-        rig.layout(vec![space("a", rig.folder(), tabs)], records);
+        rig.layout(vec![long_named_space("a", rig.folder(), tabs)], records);
         let mut client = rig.client();
-        let (offer, terminals) = close_offer(&mut client, 1, "a");
+        let expected = ManagedSpace {
+            id: "a".into(),
+            name: long_space_display_name(),
+            folder: rig.folder().into(),
+        };
+        assert_eq!(
+            call(&mut client, 1, Op::Inventory {}),
+            Reply::Inventory {
+                spaces: vec![expected.clone()],
+            },
+        );
+        let Reply::ClosePreview {
+            offer,
+            space,
+            terminals,
+        } = call(&mut client, 2, preview("a"))
+        else {
+            panic!("an unrelated record without an incarnation must not block a preview");
+        };
+        assert_eq!(space, expected);
         assert_eq!(terminals.len(), count);
         for (i, seen) in terminals.iter().enumerate() {
             assert_eq!(seen.id, TermId(format!("hc:t{i}")));
@@ -655,14 +708,18 @@ fn close_exact_zero_one_many() {
                 );
             }
         }
-        assert!(
-            matches!(call(&mut client, 2, close("a", offer)), Reply::Closed { ended_count, .. } if ended_count as usize == count)
+        assert_eq!(
+            call(&mut client, 3, close("a", offer)),
+            Reply::Closed {
+                space: expected,
+                ended_count: count as u32,
+            },
         );
         let mut effects = vec!["doc.set"];
         effects.extend(std::iter::repeat_n("terminal.kill", count));
         assert_eq!(rig.effect_methods(), effects);
         assert!(
-            matches!(call(&mut client, 3, Op::Inventory {}), Reply::Inventory { spaces } if spaces.is_empty())
+            matches!(call(&mut client, 4, Op::Inventory {}), Reply::Inventory { spaces } if spaces.is_empty())
         );
     }
 }
@@ -835,7 +892,8 @@ fn close_rechecks_preview_on_retry() {
                 "new incarnation" => core.terminals[0]["created_ms"] = json!(12),
                 "renamed space" => {
                     let mut doc: Value = serde_json::from_str(&core.document).unwrap();
-                    doc["spaces"][0]["name"] = json!("changed");
+                    // The display name is unchanged, but confirmation still binds the raw entry.
+                    doc["spaces"][0]["name"] = json!("  a ");
                     core.document = doc.to_string();
                 }
                 _ => unreachable!(),
@@ -998,12 +1056,12 @@ fn cas_unknown_does_not_run_or_kill() {
         ] {
             let rig = Rig::new();
             rig.layout(
-                vec![space("a", rig.folder(), vec![tab("first", "t")])],
+                vec![long_named_space("a", rig.folder(), vec![tab("first", "t")])],
                 vec![record("t", Some("a"), 1, rig.folder())],
             );
             let mut client = rig.client();
             let op = if creating {
-                create(rig.folder())
+                long_named_create(rig.folder())
             } else {
                 let (offer, _) = close_offer(&mut client, 1, "a");
                 close("a", offer)
@@ -1024,9 +1082,9 @@ fn cas_unknown_does_not_run_or_kill() {
             });
             let reply = call(&mut client, 2, op);
             assert!(
-                matches!(reply, Reply::CommitUnknown { space, .. } if if creating {
-                space.name == "New shell"
-            } else { space.id == "a" }),
+                matches!(reply, Reply::CommitUnknown { space, .. }
+                    if space.name == long_space_display_name() && space.folder == rig.folder()
+                        && if creating { space.id.starts_with("sp") } else { space.id == "a" }),
                 "{ack}"
             );
             assert_eq!(
@@ -1097,17 +1155,18 @@ fn shell_failure_leaves_empty_space() {
             });
         }
         let mut client = rig.client();
-        let answer = call(&mut client, 1, create(rig.folder()));
+        let answer = call(&mut client, 1, long_named_create(rig.folder()));
         let Reply::CreateIncomplete { space, shell, .. } = answer else {
             panic!("{fault}: {answer:?}");
         };
         assert_eq!(shell, expected, "{fault}");
+        assert_eq!(space.name, long_space_display_name());
         rig.update(|core| {
             let value: Value = serde_json::from_str(&core.document).unwrap();
             assert_eq!(
                 value["spaces"],
                 json!([{
-                    "id": space.id, "name": "New shell", "folder": rig.folder(), "tabs": [],
+                    "id": space.id, "name": long_space_name().trim(), "folder": rig.folder(), "tabs": [],
                 }])
             );
             assert_eq!(core.version, 2);
@@ -1122,7 +1181,8 @@ fn shell_failure_leaves_empty_space() {
             core.pin = PIN.into();
         });
         assert!(matches!(call(&mut client, 2, inspect(&space.id)),
-            Reply::SpaceInspection { empty, offer, .. } if empty == !live && offer.is_some() == !live));
+            Reply::SpaceInspection { space: inspected, empty, offer }
+                if inspected == space && empty == !live && offer.is_some() == !live));
         assert_eq!(
             rig.effect_methods(),
             if live {
@@ -1143,6 +1203,7 @@ fn start_shell_requires_fresh_empty_offer() {
         "orphan",
         "cwd missing",
         "state missing",
+        "incarnation missing",
         "different core",
         "none",
     ] {
@@ -1150,7 +1211,10 @@ fn start_shell_requires_fresh_empty_offer() {
         let folder = rig.scratch.path().join("cwd");
         fs::create_dir(&folder).unwrap();
         let stored = folder.to_str().unwrap();
-        rig.layout(vec![space("a", stored, vec![])], vec![]);
+        rig.layout(
+            vec![long_named_space("a", stored, vec![])],
+            vec![without_incarnation(record("unrelated", None, 1, stored))],
+        );
         let mut client = rig.client();
         let offer = empty_offer(&mut client, 1, "a");
         send_to(&mut client, 2, HOST, "wrong-pin", start("a", offer));
@@ -1158,7 +1222,7 @@ fn start_shell_requires_fresh_empty_offer() {
         rig.update(|core| {
             let mut doc: Value = serde_json::from_str(&core.document).unwrap();
             match change {
-                "rename" => doc["spaces"][0]["name"] = json!("renamed"),
+                "rename" => doc["spaces"][0]["name"] = json!(long_space_name()),
                 "folder" => doc["spaces"][0]["folder"] = json!(rig.folder()),
                 "reference" => {
                     doc["spaces"][0]["tabs"] = json!([tab("new", "t")]);
@@ -1171,6 +1235,10 @@ fn start_shell_requires_fresh_empty_offer() {
                     term.as_object_mut().unwrap().remove("state");
                     core.terminals.push(term);
                 }
+                "incarnation missing" => {
+                    core.terminals
+                        .push(without_incarnation(record("t", Some("a"), 1, stored)));
+                }
                 "different core" => core.pin = "different".into(),
                 _ => {}
             }
@@ -1178,9 +1246,9 @@ fn start_shell_requires_fresh_empty_offer() {
         });
         let result = call(&mut client, 3, start("a", offer));
         if change == "none" {
-            assert!(
-                matches!(result, Reply::ShellStarted { space, terminal } if space.folder == stored && terminal.0 == "hc:shell1")
-            );
+            assert!(matches!(result, Reply::ShellStarted { space, terminal }
+                    if space.id == "a" && space.name == long_space_display_name()
+                        && space.folder == stored && terminal.0 == "hc:shell1"));
             assert_eq!(rig.effect_methods(), ["terminal.run"]);
             rig.update(|core| {
                 assert_eq!(
@@ -1197,7 +1265,7 @@ fn start_shell_requires_fresh_empty_offer() {
                     "rename" | "folder" | "reference" => Code::StaleEmptyCheck,
                     "orphan" => Code::SpaceNotEmpty,
                     "cwd missing" => Code::InvalidDirectory,
-                    "state missing" => Code::AmbiguousOwnership,
+                    "state missing" | "incarnation missing" => Code::AmbiguousOwnership,
                     "different core" => Code::HostChanged,
                     _ => unreachable!(),
                 },
@@ -1216,7 +1284,7 @@ fn start_shell_requires_fresh_empty_offer() {
 fn start_shell_incomplete_does_not_edit_or_replay() {
     for expected in [ShellOutcome::NotStarted, ShellOutcome::Unknown] {
         let rig = Rig::new();
-        rig.layout(vec![space("a", rig.folder(), vec![])], vec![]);
+        rig.layout(vec![long_named_space("a", rig.folder(), vec![])], vec![]);
         let mut client = rig.client();
         let offer = empty_offer(&mut client, 1, "a");
         let before = rig.update(|core| core.document.clone());
@@ -1226,7 +1294,9 @@ fn start_shell_incomplete_does_not_edit_or_replay() {
         });
         assert!(matches!(
             call(&mut client, 2, start("a", offer)),
-            Reply::StartShellIncomplete { space, shell, .. } if space.id == "a" && shell == expected,
+            Reply::StartShellIncomplete { space, shell, .. } if space.id == "a"
+                && space.name == long_space_display_name() && space.folder == rig.folder()
+                && shell == expected,
         ));
         refused(
             call(&mut client, 3, start("a", offer)),
@@ -1252,7 +1322,7 @@ fn start_shell_incomplete_does_not_edit_or_replay() {
 fn close_post_commit_fences() {
     let rig = Rig::new();
     rig.layout(
-        vec![space("a", rig.folder(), vec![])],
+        vec![long_named_space("a", rig.folder(), vec![])],
         ["a1", "a2", "a3", "a4"]
             .into_iter()
             .enumerate()
@@ -1287,6 +1357,8 @@ fn close_post_commit_fences() {
     };
     assert_eq!(ended_count, 1);
     assert_eq!(closed_space.id, "a");
+    assert_eq!(closed_space.name, long_space_display_name());
+    assert_eq!(closed_space.folder, rig.folder());
     assert_eq!(
         remaining
             .into_iter()
@@ -1402,9 +1474,16 @@ fn end_recovery_checks_incarnation() {
         call(&mut client, 3, check("hc:t7", 17)),
         Code::AmbiguousOwnership,
     );
+    rig.next("terminal.get", |_, _| {
+        FrameReply::from(without_incarnation(record("t7", None, 17, "/")))
+    });
+    refused(
+        call(&mut client, 4, check("hc:t7", 17)),
+        Code::AmbiguousOwnership,
+    );
     rig.update(|core| core.terminals[0]["state"] = json!("finished"));
     assert!(matches!(
-        call(&mut client, 4, check("hc:t7", 17)),
+        call(&mut client, 5, check("hc:t7", 17)),
         Reply::EndRecovery { current: false, .. }
     ));
     assert!(rig.effect_methods().is_empty());
@@ -1600,9 +1679,12 @@ fn check_worker_limit(rig: &Rig, fifth: &mut WireClient) {
 
 fn check_reply_overflow(rig: &Rig) {
     let before = rig.effect_methods();
-    let mut big = space("big", rig.folder(), vec![]);
-    big["name"] = json!("x".repeat(850_000));
-    rig.layout(vec![big], vec![]);
+    // Pack the frame with exact paths, not display names that the adapter will shorten.
+    let folder = "/long-directory".repeat(270);
+    let spaces = (0..210)
+        .map(|i| space(&format!("space-{i}"), &folder, vec![]))
+        .collect();
+    rig.layout(spaces, vec![]);
     let conns = rig.daemon.stats().connections();
     let mut reader = connect_and_never_read(&rig.socket);
     reader.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
@@ -1674,6 +1756,23 @@ fn strict_facts_and_encoded_reply_limits() {
         refused(call(&mut client, 1, preview("a")), Code::AmbiguousOwnership);
         refused(call(&mut client, 1, inspect("a")), Code::AmbiguousOwnership);
         malformed[field] = previous;
+    }
+    for by_reference in [false, true] {
+        let (tabs, label) = if by_reference {
+            (vec![tab("first", "t")], None)
+        } else {
+            (vec![], Some("a"))
+        };
+        let term = record("t", label, 1, rig.folder());
+        rig.layout(vec![space("a", rig.folder(), tabs)], vec![term.clone()]);
+        let (offer, _) = close_offer(&mut client, 1, "a");
+        rig.update(|core| core.terminals[0] = without_incarnation(term));
+        refused(
+            call(&mut client, 2, close("a", offer)),
+            Code::AmbiguousOwnership,
+        );
+        refused(call(&mut client, 3, preview("a")), Code::AmbiguousOwnership);
+        refused(call(&mut client, 4, inspect("a")), Code::AmbiguousOwnership);
     }
     rig.layout(vec![space("a", rig.folder(), vec![])], vec![]);
     let (retired, _) = close_offer(&mut client, 1, "a");
