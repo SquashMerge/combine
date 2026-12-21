@@ -5,6 +5,7 @@ mod mcp_era;
 mod mcp_support;
 mod panel_support;
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,7 @@ use combined::adapters::{
 };
 use combined::core::{
     finish_run, kind_descriptor, KindRegistry, RecordTypeRegistry, ResultOutcome, RunDescriptor,
-    RunReport, Scheduler, SourceBroker, SourceParts,
+    RunReport, Scheduler, SourceBroker, SourceParts, PANELS_LOADING,
 };
 use combined::model::{
     parse_host_settings, KindId, ManifestApproval, Origin, Scope, SpaceId, ValueApproval,
@@ -4310,6 +4311,9 @@ struct D2Space {
     sources: Arc<ShortTempDir>,
     layout: LayoutNode,
     serial: u64,
+    /// Set by the first settled `panels` list. Until then the daemon may answer with the
+    /// documented `the space's panels are loading` placeholder; after it, never again.
+    served: Cell<bool>,
 }
 
 #[track_caller]
@@ -4429,6 +4433,7 @@ impl D2Space {
             sources: scratch,
             layout,
             serial: 0,
+            served: Cell::new(false),
         };
         let first = test.d2_watch(Instant::now() + ANSWER_WAIT);
         test.d2_until_panels(first, Instant::now() + ANSWER_WAIT, |snapshot| {
@@ -4533,6 +4538,13 @@ impl D2Space {
         ready: impl Fn(&Panels) -> bool,
     ) -> Panels {
         let check = |panels: &Panels| {
+            // A watch can be answered, and pushed to, with the loading placeholder before the
+            // space's selection has loaded and any announcement is built (SPEC.md, Selection
+            // contract, Initial load). Only the settled list that follows it counts.
+            if panels.error.as_deref() == Some(PANELS_LOADING) && !self.served.get() {
+                return false;
+            }
+            self.served.set(true);
             assert_eq!(panels.error, None);
             assert!(panels.skipped.is_empty(), "{:?}", panels.skipped);
             ready(panels)
