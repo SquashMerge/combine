@@ -18,7 +18,7 @@ _SPEC.loader.exec_module(el)
 
 class Encoding(unittest.TestCase):
     def test_hello_frame(self):
-        payload = b'{"type":"hello","protocol_version":22}'
+        payload = b'{"type":"hello","protocol_version":23}'
         self.assertEqual(
             el.encode_control({"type": "hello", "protocol_version": el.PROTOCOL_VERSION}),
             (len(payload) + 1).to_bytes(4, "big") + b"\x01" + payload,
@@ -67,7 +67,7 @@ class Decoding(unittest.TestCase):
         self.assertIsNone(decoder.next_frame())
 
     def test_frames_split_across_reads(self):
-        stream = el.encode_control({"type": "welcome", "protocol_version": 22, "host_id": "h"})
+        stream = el.encode_control({"type": "welcome", "protocol_version": 23, "host_id": "h"})
         stream += self.data_frame(1, 1, 1, b"x")
         decoder = el.FrameDecoder()
         got = []
@@ -77,7 +77,7 @@ class Decoding(unittest.TestCase):
             if frame is not None:
                 got.append(el.parse_daemon_frame(*frame))
         self.assertEqual([m["type"] for m in got], ["welcome", "data"])
-        self.assertEqual(got[0]["protocol_version"], 22)
+        self.assertEqual(got[0]["protocol_version"], 23)
         self.assertEqual(got[0]["host_id"], "h")
 
     def test_bad_lengths(self):
@@ -168,6 +168,16 @@ class ScriptedBridge:
         if not self.messages:
             raise el.Timeout("the script ran out")
         return self.messages.pop(0)
+
+
+class Handshake(unittest.TestCase):
+    def test_older_welcome_is_refused(self):
+        args, _ = el.parse_args(["--terminal", "hc:t1", "--", "mock"])
+        bridge = ScriptedBridge([{"type": "welcome", "protocol_version": 22, "host_id": "h"}])
+        session = el.Session(bridge, args, lambda _: None)
+        with self.assertRaisesRegex(el.HarnessError, "harness 23, daemon 22"):
+            session.handshake()
+        self.assertEqual(bridge.sent, [el.encode_control({"type": "hello", "protocol_version": 23})])
 
 
 def cursor(epoch, seq, attachment=7):

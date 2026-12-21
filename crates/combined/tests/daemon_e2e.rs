@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AttachmentId, ClientMessage, CloseReason, Cursor, DaemonMessage, Detach, ErrorCode,
-    ErrorMessage, HostId, RequestId, Resume, SelectionJson, SelectionReason, SetSelection, TermId,
-    WatchTerminals,
+    ErrorMessage, HostId, McpCaller, McpOpen, RequestId, Resume, SelectionJson, SelectionReason,
+    SetSelection, SpaceManagement, SpaceManagementOp, SpaceManagementOutcome,
+    SpaceManagementRefusalCode, SpaceManagementResult, TermId, WatchTerminals,
 };
 use combined::rpc::ServeOptions;
 use combined::testing::{FakeBackend, FakeConfig, ANSWER_WAIT};
@@ -176,7 +177,7 @@ fn combined_connect_relays_only_frames_and_exits_0_when_the_daemon_closes() {
     let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
 
     let (mut bridge, welcome) = BridgeClient::open(&scratch, &socket);
-    assert_eq!(welcome.protocol_version, 22);
+    assert_eq!(welcome.protocol_version, 23);
     // An undecodable frame makes the daemon answer and close; stdin stays open.
     bridge.send_bytes(&frame(1, b"not json"));
     match bridge.recv() {
@@ -213,7 +214,7 @@ fn older_clients_through_combined_connect_get_version_mismatch_before_close() {
     let _server = fake_server(&scratch, "d", backend, HOST, ServeOptions::default());
     let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
 
-    for older in [19, 20, 21] {
+    for older in [19, 20, 21, 22] {
         let mut bridge = BridgeClient::spawn(&scratch, &socket);
         bridge.send(&ClientMessage::Hello(combine_protocol::Hello {
             protocol_version: older,
@@ -222,13 +223,79 @@ fn older_clients_through_combined_connect_get_version_mismatch_before_close() {
             bridge.recv(),
             DaemonMessage::Error(ErrorMessage {
                 code: ErrorCode::VersionMismatch,
-                message: format!("protocol version mismatch: client {older}, daemon 22"),
+                message: format!("protocol version mismatch: client {older}, daemon 23"),
                 request: None,
                 attachment: None,
             })
         );
         assert_eq!(bridge.wait_exit().code(), Some(0));
     }
+}
+
+#[test]
+fn space_management_wire_placeholder_is_correlated() {
+    let scratch = ShortTempDir::new();
+    let (backend, control) = FakeBackend::new(FakeConfig::default());
+    let work = work_dir(&scratch);
+    let folder = work.to_str().unwrap();
+    // The fake backend can spawn but permanently lacks herdr document management.
+    block_on(combined::ports::TerminalBackend::spawn(
+        &*backend,
+        spawn_spec(folder, 80, 24),
+    ))
+    .unwrap();
+    let _server = fake_server(&scratch, "d", backend, HOST, ServeOptions::default());
+    let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
+    let (mut bridge, welcome) = BridgeClient::open(&scratch, &socket);
+
+    let create = |request| {
+        ClientMessage::SpaceManagement(SpaceManagement {
+            request: RequestId(request),
+            host_id: welcome.host_id.clone(),
+            instance: "fake-core".into(),
+            op: SpaceManagementOp::Create {
+                folder: folder.into(),
+                name: "Another space".into(),
+            },
+        })
+    };
+    bridge.send(&create(10));
+    assert!(matches!(
+        bridge.recv(),
+        DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+            request: RequestId(10),
+            result: SpaceManagementOutcome::Refused {
+                code: SpaceManagementRefusalCode::UnsupportedHost,
+                ..
+            },
+        })
+    ));
+
+    bridge.send(&ClientMessage::McpOpen(McpOpen {
+        request: RequestId(11),
+        caller: McpCaller {
+            terminal_id: None,
+            terminal_socket: None,
+            cwd: Some(folder.into()),
+        },
+    }));
+    assert!(matches!(
+        bridge.recv(),
+        DaemonMessage::McpOpened(opened)
+            if opened.request == RequestId(11) && opened.space == folder
+    ));
+    bridge.send(&create(12));
+    assert!(matches!(
+        bridge.recv(),
+        DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+            request: RequestId(12),
+            result: SpaceManagementOutcome::Refused {
+                code: SpaceManagementRefusalCode::Unavailable,
+                ..
+            },
+        })
+    ));
+    assert_eq!(control.spawn_specs().len(), 1);
 }
 
 #[test]

@@ -251,6 +251,7 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::SpacePlugins(plugins) => {
                             registration.notify(|| events.space_plugins(host_id, plugins));
                         }
+                        DaemonMessage::SpaceManagementResult(_) => {}
                         DaemonMessage::Panel(panel) => {
                             panel_reply(PanelReply::Panel(panel));
                         }
@@ -2993,6 +2994,12 @@ mod tests {
 
     #[test]
     fn panels_and_panel_replies_route_to_the_events() {
+        use crate::hosts::{
+            outbound::DetailCall,
+            panels::{DetailEvent, DetailReply},
+        };
+        use combine_protocol::{SpaceManagementOutcome, SpaceManagementResult};
+
         let (mut rig, received) = layout_rig();
         let host = host_id(HOST_A);
         let list = Panels {
@@ -3057,6 +3064,78 @@ mod tests {
                 }
             )
         );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(ScopedEvents(tx)));
+        read_client(&mut rig.daemon);
+        watch_detail_space(&mut rig, &rx);
+        let activation = enqueue_detail(&mut rig, 1, TOKEN);
+        let next = || rx.recv_timeout(WAIT).unwrap().2;
+        write_daemon(&mut rig, opened_detail(activation, "selected_issue"));
+        let SessionPanels::DetailSelection {
+            admission: Some(admission),
+            ..
+        } = next()
+        else {
+            panic!("expected an admitted detail selection");
+        };
+        assert!(admission.receipt_sent());
+        write_daemon(&mut rig, detail_snapshot(activation, 7));
+        assert!(matches!(next(), SessionPanels::Detail(m) if m.activation == activation));
+        let call = |op| {
+            rig.outbound
+                .detail_call(&host_id(HOST_A), 1, "/work".into(), TOKEN.into(), op)
+        };
+        assert_eq!(call(DetailCall::Adopt {}).unwrap(), None);
+        let hash = "ef".repeat(32);
+        let request = call(DetailCall::GetKind {
+            call_id: 1,
+            hash: hash.clone(),
+        })
+        .unwrap()
+        .unwrap();
+        assert!(is_private_request(request));
+        assert!(matches!(
+            read_client(&mut rig.daemon),
+            ClientMessage::GetKind(m) if m.request == request
+        ));
+
+        let management = DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+            request,
+            result: SpaceManagementOutcome::Inventory { spaces: vec![] },
+        });
+        assert!(matches!(
+            PanelTraffic::classify(management.clone()),
+            PanelTraffic::Ordinary(message) if message == management
+        ));
+        write_daemon(&mut rig, management);
+        panel_barrier(&mut rig, &rx);
+
+        let kind = Kind {
+            request,
+            hash,
+            definition: KindDefinition::new("{}".into()).unwrap(),
+        };
+        write_daemon(&mut rig, DaemonMessage::Kind(kind.clone()));
+        write_daemon(
+            &mut rig,
+            DaemonMessage::Panels(Panels {
+                request: None,
+                space: "/work".into(),
+                panels: vec![],
+                closed: vec![],
+                skipped: vec![],
+                error: None,
+            }),
+        );
+        assert!(matches!(next(), SessionPanels::Detail(m)
+            if m.activation == activation && matches!(&m.event,
+                DetailEvent::Reply { call_id: 1, reply: DetailReply::Kind(reply) } if reply == &kind
+            )
+        ));
+        assert!(matches!(next(), SessionPanels::List(_)));
         assert_eq!(end_session(rig), SessionEnd::Closed);
     }
 

@@ -220,6 +220,18 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             )),
         ),
         (
+            "space_management",
+            ClientMessage::SpaceManagement(SpaceManagement {
+                request: RequestId(8),
+                host_id: HostId(s("host")),
+                instance: s("core"),
+                op: SpaceManagementOp::Inventory {},
+            }),
+            control_frame(
+                r#"{"type":"space_management","request":8,"host_id":"host","instance":"core","op":{"type":"inventory"}}"#,
+            ),
+        ),
+        (
             "attach",
             ClientMessage::Attach(Attach {
                 request: RequestId(1),
@@ -571,6 +583,22 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             control_frame(&format!(
                 r#"{{"type":"welcome","protocol_version":{PROTOCOL_VERSION},"host_id":"3f2b8c1e-5d4a-4e6f-9a7b-1c2d3e4f5a6b"}}"#
             )),
+        ),
+        (
+            "space_management_result",
+            DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+                request: RequestId(8),
+                result: SpaceManagementOutcome::Inventory {
+                    spaces: vec![HerdrSpace {
+                        id: s("sp1"),
+                        name: s("Working space"),
+                        folder: s("/work"),
+                    }],
+                },
+            }),
+            control_frame(
+                r#"{"type":"space_management_result","request":8,"result":{"type":"inventory","spaces":[{"id":"sp1","name":"Working space","folder":"/work"}]}}"#,
+            ),
         ),
         (
             "attached",

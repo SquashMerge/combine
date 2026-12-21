@@ -26,7 +26,8 @@ use combine_protocol::{
     PageRefusalCode, PageRequested, PageRequestedOutcome, PanelApproved, PanelClosed, PanelKind,
     PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened,
     PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus,
-    Renderer, ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh, SpacePlugins,
+    Renderer, ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh,
+    SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult, SpacePlugins,
     SubscriptionDelivery, TermId, WireMessage,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
@@ -3214,6 +3215,29 @@ impl Server {
                             group,
                         );
                     }
+                    ClientMessage::SpaceManagement(manage) => {
+                        let (code, message) = if self.conns[&conn].mcp.is_some() {
+                            (
+                                SpaceManagementRefusalCode::Unavailable,
+                                "space management is not available on an MCP channel",
+                            )
+                        } else {
+                            (
+                                SpaceManagementRefusalCode::UnsupportedHost,
+                                "this host does not support herdr space management",
+                            )
+                        };
+                        self.queue_terminal_out(
+                            conn,
+                            DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+                                request: manage.request,
+                                result: SpaceManagementOutcome::Refused {
+                                    code,
+                                    message: message.into(),
+                                },
+                            }),
+                        );
+                    }
                     ClientMessage::GetPanel(get) => self.get_panel(conn, get),
                     ClientMessage::GetPanelResult(get) => self.get_panel_result(conn, get),
                     ClientMessage::GetKind(get) => self.get_kind(conn, get),
@@ -3300,7 +3324,19 @@ impl Server {
                     ClientMessage::ReportRender(report) => self.report_render(conn, report),
                     ClientMessage::McpOpen(open) => self.mcp_open(conn, open),
                     ClientMessage::Mcp(mcp) => self.mcp_message(conn, mcp.message),
-                    message => self.driver.core_mut().client_message(conn, message, now),
+                    message @ (ClientMessage::Hello(_)
+                    | ClientMessage::Attach(_)
+                    | ClientMessage::Resume(_)
+                    | ClientMessage::Detach(_)
+                    | ClientMessage::Ack(_)
+                    | ClientMessage::Resize(_)
+                    | ClientMessage::Focus(_)
+                    | ClientMessage::SetDisplay(_)
+                    | ClientMessage::RequestOwnership(_)
+                    | ClientMessage::Input(_)
+                    | ClientMessage::AutomaticReply(_)) => {
+                        self.driver.core_mut().client_message(conn, message, now)
+                    }
                 }
             }
             ConnEvent::Malformed(conn, text) => {

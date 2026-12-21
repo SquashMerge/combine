@@ -313,6 +313,99 @@ fn binary_message_names_are_not_json_types() {
 }
 
 #[test]
+fn space_management_control_frames_keep_their_direction() {
+    let request = control_frame(&golden_json("space_management"));
+    let receipt = control_frame(&golden_json("space_management_result"));
+    assert_eq!(
+        DaemonMessage::decode(&request),
+        Err(unknown_type("space_management"))
+    );
+    assert_eq!(
+        ClientMessage::decode(&receipt),
+        Err(unknown_type("space_management_result"))
+    );
+}
+
+#[test]
+fn space_management_requests_reject_unknown_and_invalid_fields() {
+    for op in [
+        r#"[]"#,
+        r#"{"type":"unknown"}"#,
+        r#"{"type":"inventory","type":"inventory"}"#,
+        r#"{"type":"inventory","space":"sp1"}"#,
+        r#"{"type":"browse"}"#,
+        r#"{"type":"create","folder":"/work","name":"Project","argv":[]}"#,
+        r#"{"type":"preview_close","space":null}"#,
+        r#"{"type":"close","space":"sp1","offer":3,"terminals":[]}"#,
+        r#"{"type":"close","space":"sp1","offer":-1}"#,
+        r#"{"type":"start_shell","space":"sp1","offer":"1"}"#,
+        r#"{"type":"check_end_recovery","terminal":"hc:t1"}"#,
+        r#"{"type":"check_end_recovery","terminal":"hc:t1","created_ms":18446744073709551616}"#,
+    ] {
+        let request = format!(
+            r#"{{"type":"space_management","request":8,"host_id":"host","instance":"core","op":{op}}}"#
+        );
+        assert!(
+            matches!(decode_client(&request), Err(DecodeError::BadJson { .. })),
+            "{request}"
+        );
+    }
+    for fields in [
+        r#""request":8,"host_id":"host""#,
+        r#""request":8,"host_id":"host","instance":null"#,
+        r#""request":8,"host_id":"host","instance":"core","host_id":"other""#,
+        r#""request":8,"host_id":"host","instance":"core","extra":null"#,
+    ] {
+        let request =
+            format!(r#"{{"type":"space_management",{fields},"op":{{"type":"inventory"}}}}"#);
+        assert!(
+            matches!(decode_client(&request), Err(DecodeError::BadJson { .. })),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn space_management_receipts_reject_unknown_and_invalid_outcomes() {
+    let space = r#"{"id":"sp1","name":"Project","folder":"/work"}"#;
+    for result in [
+        r#"["refused", "unsupported_host", "not supported"]"#.into(),
+        r#"{"type":"unknown"}"#.into(),
+        r#"{"type":"refused","code":"internal","message":"no"}"#.into(),
+        r#"{"type":"refused","code":"busy","message":"no","effect":"unknown"}"#.into(),
+        r#"{"type":"directory","path":"/","entries":[],"truncated":false}"#.into(),
+        r#"{"type":"inventory","spaces":[{"id":"sp1","name":"Project","folder":"/work","tabs":[]}]}"#.into(),
+        format!(r#"{{"type":"close_preview","offer":1,"space":{space},"terminals":[{{"id":"hc:t1","name":"Shell"}}]}}"#),
+        format!(r#"{{"type":"close_preview","offer":1,"space":{space},"terminals":[{{"id":"hc:t1","name":"Shell","attention":"idle"}}]}}"#),
+        format!(r#"{{"type":"closed","space":{space},"ended_count":4294967296}}"#),
+        format!(r#"{{"type":"space_inspection","space":{space},"empty":false}}"#),
+        format!(r#"{{"type":"space_inspection","space":{space},"empty":false,"offer":1}}"#),
+        format!(r#"{{"type":"space_inspection","space":{space},"empty":true,"offer":null}}"#),
+        r#"{"type":"end_recovery","terminal":"hc:t1","created_ms":1,"current":null}"#.into(),
+        format!(r#"{{"type":"commit_unknown","space":{space},"message":"unknown","terminal":"hc:t1"}}"#),
+        format!(r#"{{"type":"create_incomplete","space":{space},"shell":"failed","message":"no shell"}}"#),
+        format!(r#"{{"type":"start_shell_incomplete","space":{space},"shell":null,"message":"no shell"}}"#),
+        format!(r#"{{"type":"close_incomplete","space":{space},"ended_count":0,"remaining":[{{"id":"hc:t1","name":"Shell","outcome":"failed"}}],"message":"check sessions"}}"#),
+        format!(r#"{{"type":"close_incomplete","space":{space},"ended_count":0,"remaining":[{{"id":"hc:t1","created_ms":1,"name":"Shell","outcome":"not_started"}}],"message":"check sessions"}}"#),
+    ] {
+        let receipt = format!(r#"{{"type":"space_management_result","request":8,"result":{result}}}"#);
+        assert!(
+            matches!(decode_daemon(&receipt), Err(DecodeError::BadJson { .. })),
+            "{receipt}"
+        );
+    }
+    for fields in [r#""request":null"#, r#""request":8,"host_id":"host""#] {
+        let receipt = format!(
+            r#"{{"type":"space_management_result",{fields},"result":{{"type":"inventory","spaces":[]}}}}"#
+        );
+        assert!(
+            matches!(decode_daemon(&receipt), Err(DecodeError::BadJson { .. })),
+            "{receipt}"
+        );
+    }
+}
+
+#[test]
 fn bad_json_is_a_typed_error() {
     let client_cases: Vec<Vec<u8>> = vec![
         control_frame("{"),

@@ -14,6 +14,7 @@ use crate::layout::LayoutOp;
 use crate::mcp::{Mcp, McpCaller};
 use crate::panels::{PanelError, RenderStatus};
 use crate::plugins::{CreateParams, ScalarValue};
+use crate::space_management::SpaceManagement;
 use crate::spawn::SpawnSource;
 
 /// The client's first frame. See the handshake in [`crate::client_handshake`].
@@ -1006,6 +1007,7 @@ pub enum ClientMessage {
     MutateLayout(MutateLayout),
     ListTemplates(ListTemplates),
     SpawnTerminal(SpawnTerminal),
+    SpaceManagement(SpaceManagement),
     GetPanel(GetPanel),
     GetPanelResult(GetPanelResult),
     GetKind(GetKind),
@@ -1061,6 +1063,7 @@ impl ClientMessage {
             Self::MutateLayout(_) => "mutate_layout",
             Self::ListTemplates(_) => "list_templates",
             Self::SpawnTerminal(_) => "spawn_terminal",
+            Self::SpaceManagement(_) => "space_management",
             Self::GetPanel(_) => "get_panel",
             Self::GetPanelResult(_) => "get_panel_result",
             Self::GetKind(_) => "get_kind",

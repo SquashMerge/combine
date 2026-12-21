@@ -75,8 +75,9 @@ pub(super) enum PanelTraffic {
 }
 
 impl PanelTraffic {
-    /// Replies in the reserved native request range must never reach a public consumer,
-    /// even when the registration no longer has an owner for them.
+    /// Panel replies in the reserved native request range must never reach a public consumer,
+    /// even when the registration no longer has an owner for them. Other protocols, including
+    /// space management, do not use the panel's request range to choose a recipient.
     pub(super) fn classify(message: DaemonMessage) -> Self {
         use super::outbound::is_private_request;
         Self::Detail(match message {
