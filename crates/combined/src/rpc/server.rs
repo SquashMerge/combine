@@ -2674,8 +2674,8 @@ impl Server {
         }
     }
 
-    fn pause_detail_owner(&mut self, owner: ConnectionId, space: &SpaceId) {
-        let state = self.conns.get_mut(&owner).expect("detail owner");
+    fn pause_detail_workers(&mut self, owner: ConnectionId, space: &SpaceId) {
+        let state = &self.conns[&owner];
         let Some(active) = &state.detail.active else {
             return;
         };
@@ -2683,11 +2683,19 @@ impl Server {
         for ticket in self.scheduler.pause_detail(space, owner, &active.handles) {
             cancel_fence(&self.run_fences, ticket);
         }
-        // An input notification parks proved reads before pausing the owner. A layout-only
-        // pause still refuses queued private manifests, even behind a busy writer.
+    }
+
+    fn pause_detail_owner(&mut self, owner: ConnectionId, space: &SpaceId) {
+        self.pause_detail_workers(owner, space);
+        // Without an input fence, a pause still refuses queued private manifests, even
+        // behind a busy writer.
         if self.scheduler.manifest_inputs_reading(space) {
             return;
         }
+        let state = self.conns.get_mut(&owner).expect("detail owner");
+        let Some(active) = &state.detail.active else {
+            return;
+        };
         for item in &mut state.panel_out {
             if let PanelOut::BoundManifest(ask) = item {
                 if ask.read.space == *space
@@ -3047,41 +3055,45 @@ impl Server {
     }
 
     fn file_changed(&mut self, change: FileChange) {
-        let file = if change.path == SpaceFile::Settings.path() {
-            Some(SpaceFile::Settings)
+        if change.path == SpaceFile::Settings.path() {
+            self.reread_manifest_inputs(&change.space, &[SpaceFile::Settings]);
         } else if change.path == SpaceFile::Lock.path() {
-            Some(SpaceFile::Lock)
-        } else {
-            None
-        };
-        if let Some(file) = file {
-            self.revoke_detail_approvals(&change.space);
-            self.scheduler.space_file_changed(&change.space, file);
-            if self.scheduler.manifest_inputs_reading(&change.space) {
-                self.park_manifest_reads(&change.space);
-            }
-        }
-        if file.is_some() || change.path == LAYOUT_FILE {
-            let owners: Vec<_> = self
-                .conns
-                .iter()
-                .filter_map(|(owner, state)| {
-                    state
-                        .detail
-                        .active
-                        .as_ref()
-                        .filter(|active| active.selection.space == change.space.0)?;
-                    Some(*owner)
-                })
-                .collect();
-            for owner in owners {
+            self.reread_manifest_inputs(&change.space, &[SpaceFile::Lock]);
+        } else if change.path == LAYOUT_FILE {
+            for owner in self.detail_owners(&change.space) {
                 self.pause_detail_owner(owner, &change.space);
             }
-        }
-        if change.path == LAYOUT_FILE {
             self.layouts.apply_change(&change.space);
         } else if change.path == PANELS_DIR || change.path.starts_with(&format!("{PANELS_DIR}/")) {
             self.panel_change(change.space, change.path);
+        }
+    }
+
+    fn detail_owners(&self, space: &SpaceId) -> Vec<ConnectionId> {
+        self.conns
+            .iter()
+            .filter_map(|(owner, state)| {
+                state
+                    .detail
+                    .active
+                    .as_ref()
+                    .filter(|active| active.selection.space == space.0)
+                    .map(|_| *owner)
+            })
+            .collect()
+    }
+
+    fn reread_manifest_inputs(&mut self, space: &SpaceId, files: &[SpaceFile]) {
+        // Close private worker fences before the scheduler marks the orders withdrawn;
+        // after withdrawal pause_detail will no longer return those tickets.
+        for owner in self.detail_owners(space) {
+            self.pause_detail_workers(owner, space);
+        }
+        for &file in files {
+            self.scheduler.space_file_changed(space, file);
+        }
+        if self.scheduler.manifest_inputs_reading(space) {
+            self.park_manifest_reads(space);
         }
     }
 
@@ -4457,7 +4469,7 @@ impl Server {
                     )),
                 );
             }
-            match read.plugin_revision(&self.panels, &self.layouts, conn) {
+            match read.plugin_revision(&self.terminals, &self.panels, &self.layouts, conn) {
                 Ok(revision) => self
                     .scheduler
                     .manifest_identity(&read.space, &read.panel, revision)
@@ -4504,13 +4516,21 @@ impl Server {
             for _ in 0..state.panel_out.len() {
                 let item = match state.panel_out.pop_front().unwrap() {
                     PanelOut::BoundManifest(mut ask) if ask.read.space == *space => {
-                        ask.waited = true;
-                        state.held_manifests.push_back(ask);
-                        continue;
+                        if let Err((code, message)) = ask.read.check_space(&self.terminals) {
+                            PanelOut::Answer(ask.read.error(code, message))
+                        } else {
+                            ask.waited = true;
+                            state.held_manifests.push_back(ask);
+                            continue;
+                        }
                     }
                     PanelOut::Manifest(read) if read.space == *space => {
-                        let answer = match read.plugin_revision(&self.panels, &self.layouts, *conn)
-                        {
+                        let answer = match read.plugin_revision(
+                            &self.terminals,
+                            &self.panels,
+                            &self.layouts,
+                            *conn,
+                        ) {
                             Ok(_) => read.reread_refusal(),
                             Err((code, message)) => read.error(code, message),
                         };
@@ -5467,12 +5487,7 @@ impl Server {
     /// Reads the space's `settings.json` and `plugins.lock.json` again, as a change event to
     /// each would. A read that finds what the scheduler holds changes nothing a client is shown.
     fn read_space_files(&mut self, space: &SpaceId) {
-        self.scheduler
-            .space_file_changed(space, SpaceFile::Settings);
-        self.scheduler.space_file_changed(space, SpaceFile::Lock);
-        if self.scheduler.manifest_inputs_reading(space) {
-            self.park_manifest_reads(space);
-        }
+        self.reread_manifest_inputs(space, &[SpaceFile::Settings, SpaceFile::Lock]);
     }
 
     /// Takes what the layouts and the spawns asked for. A watch joins the watch-setup queue;
@@ -8082,12 +8097,23 @@ fn append_message(key: &StreamKey, append: AppendMessage) -> Option<DaemonMessag
 }
 
 impl ManifestRequest {
+    fn check_space(&self, terminals: &TerminalList) -> Result<(), (ErrorCode, &'static str)> {
+        if terminals.space_listed(&self.space) {
+            Ok(())
+        } else {
+            Err((ErrorCode::UnknownSpace, "the host lists no such space"))
+        }
+    }
+
     fn plugin_revision(
         &self,
+        terminals: &TerminalList,
         panels: &PanelStore,
         layouts: &Layouts,
         conn: ConnectionId,
     ) -> Result<u64, (ErrorCode, String)> {
+        self.check_space(terminals)
+            .map_err(|(code, message)| (code, message.to_owned()))?;
         plugin_target(panels, layouts, conn, &self.space, &self.panel, || {
             format!(
                 "the panel {} runs no code; it has no execution manifest",
@@ -8135,7 +8161,8 @@ impl ManifestRequest {
                 .scheduler
                 .detail_manifest(&self.space, reader.conn, &self.panel)
         } else {
-            if let Err((code, message)) = self.plugin_revision(panels, reader.layouts, reader.conn)
+            if let Err((code, message)) =
+                self.plugin_revision(reader.terminals, panels, reader.layouts, reader.conn)
             {
                 return self.error(code, message);
             }
@@ -8167,7 +8194,12 @@ impl ManifestAsk {
         let read = &self.read;
         let identity = match self.target {
             ManifestTarget::Panel(revision) => {
-                let live = match read.plugin_revision(panels, reader.layouts, reader.conn) {
+                let live = match read.plugin_revision(
+                    reader.terminals,
+                    panels,
+                    reader.layouts,
+                    reader.conn,
+                ) {
                     Ok(live) => live,
                     Err((code, message)) => return Some(read.error(code, message)),
                 };
@@ -9682,6 +9714,9 @@ mod tests {
 
         #[tokio::test]
         async fn manifest_reread_private_companions_keep_exact_activation() {
+            for file in [SpaceFile::Settings, SpaceFile::Lock] {
+                input_notification_cancels_private_worker_before_effect_drain(file).await;
+            }
             for first_arm in [false, true] {
                 unchanged_private_companions(first_arm).await;
             }
@@ -9824,6 +9859,62 @@ mod tests {
             assert!(rig.server.conns[&owner].held_manifests.is_empty());
         }
 
+        async fn input_notification_cancels_private_worker_before_effect_drain(file: SpaceFile) {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            let offered = view.plugin.announcement.as_ref().unwrap();
+            settled_manifest_writer(&mut rig, &mut writer).await;
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                    request: RequestId(20),
+                    space: rig.space.0.clone(),
+                    panel: view.panel.clone(),
+                    result_id: offered.result_id,
+                    target_generation: offered.target_generation,
+                    provenance: PanelRefreshProvenance::Gesture,
+                }),
+            ));
+            rig.server.pump_scheduler();
+            let [(&ticket, fence)] = rig.server.run_fences.iter().collect::<Vec<_>>()[..] else {
+                panic!("the refresh must dispatch one private worker");
+            };
+            let fence = fence.clone();
+            let engine = rig.engine.clone();
+            assert!(tokio::task::spawn_blocking(move || engine.wait_for_runs(1))
+                .await
+                .unwrap());
+            assert!(!fence.is_cancelled());
+            writer_manifest(&mut rig, owner, 21, &view.panel);
+
+            manifest_notification(&mut rig, file.path());
+            // Attempt the worker's real claim before settle drains SchedulerEffect::Cancel.
+            assert!(
+                !fence.claim_start(),
+                "{file:?}: a private worker claimed stale inputs before the effect drain"
+            );
+            assert!(rig.engine.cancelled(0));
+            assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+            assert_eq!(rig.server.conns[&owner].held_manifests.len(), 1);
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 30);
+            assert_no_writer_manifest_answer(&batch, 21);
+
+            rig.engine.finish(0, Err(LoaderEngineError::Cancelled));
+            let done = tokio::time::timeout(crate::testing::ANSWER_WAIT, rig.server.runs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(done, RunDone::Skipped { ticket: skipped } if skipped == ticket));
+            rig.server.run_fences.remove(&ticket);
+            rig.server
+                .scheduler
+                .apply_skipped(ticket, rig.server.clock.now());
+            rig.server.settle().await.unwrap();
+            finish_writer_reread(&mut rig).await;
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 31);
+            assert_writer_manifest(&batch, 21, view.plugin.manifest_hash.as_deref().unwrap());
+        }
+
         async fn unchanged_private_companions(first_arm: bool) {
             let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
             let view = published_private_view(&mut rig, owner, &mut writer, source);
@@ -9874,12 +9965,14 @@ mod tests {
                 Discarded,
                 Changed,
                 Absent,
+                PrivateAbsent,
                 Recreated,
             }
             for publication in [
                 Publication::Discarded,
                 Publication::Changed,
                 Publication::Absent,
+                Publication::PrivateAbsent,
                 Publication::Recreated,
             ] {
                 let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
@@ -9895,8 +9988,10 @@ mod tests {
                 settled_manifest_writer(&mut rig, &mut writer).await;
                 hold_writer(&mut rig, owner, 30);
                 writer_manifest(&mut rig, owner, 20, "ordinary");
-                let check_private =
-                    matches!(publication, Publication::Discarded | Publication::Changed);
+                let check_private = matches!(
+                    publication,
+                    Publication::Discarded | Publication::Changed | Publication::PrivateAbsent
+                );
                 if check_private {
                     writer_manifest(&mut rig, owner, 21, &view.panel);
                 }
@@ -9918,6 +10013,16 @@ mod tests {
                         rig.store.write_quiet(&rig.space, lock, b"[".to_vec());
                         lock
                     }
+                    Publication::PrivateAbsent => {
+                        // Only the popup reads this setting. The source remains valid and
+                        // the exact committed private handle stays in place.
+                        rig.store.write_quiet(
+                            &rig.space,
+                            settings,
+                            br#"{"version":1,"settings":{"focus.mode":42}}"#.to_vec(),
+                        );
+                        settings
+                    }
                     Publication::Recreated => settings,
                 };
                 manifest_notification(&mut rig, first);
@@ -9933,7 +10038,9 @@ mod tests {
                         manifest_notification(&mut rig, settings);
                         manifest_notification(&mut rig, lock);
                     }
-                    Publication::Changed => manifest_notification(&mut rig, lock),
+                    Publication::Changed | Publication::PrivateAbsent => {
+                        manifest_notification(&mut rig, lock)
+                    }
                     Publication::Absent => manifest_notification(&mut rig, settings),
                     Publication::Recreated => {
                         rig.store
@@ -9946,7 +10053,10 @@ mod tests {
                 }
                 rig.server.apply_layout_outcome(initial);
                 rig.server.settle().await.unwrap();
-                if matches!(publication, Publication::Changed | Publication::Absent) {
+                if matches!(
+                    publication,
+                    Publication::Changed | Publication::Absent | Publication::PrivateAbsent
+                ) {
                     assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
                     assert!(rig.server.conns[&owner].panel_out.iter().any(|item|
                         matches!(item, PanelOut::Answer(answer) if writer_manifest_answer(answer, 20))),
@@ -9955,7 +10065,22 @@ mod tests {
                 while rig.server.layout_running.is_some() {
                     finish_writer_reread(&mut rig).await;
                 }
-                if matches!(publication, Publication::Changed | Publication::Absent) {
+                if matches!(publication, Publication::PrivateAbsent) {
+                    let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+                    assert_eq!(active.selection.request, RequestId(3));
+                    assert_eq!(active.handles, [view.panel.as_str()]);
+                    assert!(
+                        matches!(
+                            rig.server.scheduler.detail_manifest(&rig.space, owner, &view.panel),
+                            Err(ManifestRefusal::NoManifest(why)) if why.contains("params.mode")
+                        ),
+                        "the same committed handle must authoritatively publish an absent manifest"
+                    );
+                }
+                if matches!(
+                    publication,
+                    Publication::Changed | Publication::Absent | Publication::PrivateAbsent
+                ) {
                     let (path, clean) = if first == settings {
                         (settings, clean_settings.as_slice())
                     } else {
@@ -9989,6 +10114,9 @@ mod tests {
                         "changed before it could be read; request it again",
                     );
                     if check_private {
+                        let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
+                        assert_eq!(active.selection.request, RequestId(3));
+                        assert_eq!(active.handles, [view.panel.as_str()]);
                         assert_manifest_refusal(
                             &batch,
                             21,
@@ -10063,7 +10191,9 @@ mod tests {
         #[tokio::test]
         async fn manifest_reread_expiry_and_backlog_are_isolated() {
             manifest_expiry_wins_at_settlement().await;
+            reparking_keeps_the_original_manifest_deadline().await;
             manifest_backlog_does_not_follow_other_output().await;
+            ordinary_manifest_scope_uses_the_live_space_list().await;
             for renewed in [false, true] {
                 let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
                 let view = published_private_view(&mut rig, owner, &mut writer, source);
@@ -10119,6 +10249,79 @@ mod tests {
                         view.plugin.manifest_hash.as_deref().unwrap(),
                     );
                 }
+            }
+        }
+
+        async fn reparking_keeps_the_original_manifest_deadline() {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            settled_manifest_writer(&mut rig, &mut writer).await;
+            hold_writer(&mut rig, owner, 30);
+
+            let intake = Millis(200);
+            let deadline = intake.saturating_add(MANIFEST_HOLD_MAX);
+            manifest_notification(&mut rig, SpaceFile::Settings.path());
+            for (request, panel) in [(20, "issues"), (21, view.panel.as_str())] {
+                rig.server.get_execution_manifest(
+                    owner,
+                    GetExecutionManifest {
+                        request: RequestId(request),
+                        space: rig.space.0.clone(),
+                        panel: panel.to_owned(),
+                    },
+                    intake,
+                );
+            }
+            rig.server.pump_scheduler();
+            let read = rig.server.layout_running.take().expect("settings read");
+            let outcome = tokio::time::timeout(crate::testing::ANSWER_WAIT, read)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                LayoutOutcome::SpaceFile {
+                    file: SpaceFile::Settings,
+                    ..
+                }
+            ));
+            rig.server.apply_layout_outcome(outcome);
+            rig.server.accept_selection_changes();
+            rig.server.release_selection_changes();
+            rig.server.reconcile_detail_modals();
+            rig.server.settle_held_manifests(Millis(deadline.0 - 2));
+            let state = &rig.server.conns[&owner];
+            assert_eq!(state.panel_out.len(), 2);
+            assert!(state
+                .panel_out
+                .iter()
+                .all(|item| matches!(item, PanelOut::BoundManifest(_))));
+            assert!(state.held_manifests.is_empty());
+
+            // A real lockfile notification catches the ready replies behind the busy writer.
+            manifest_notification(&mut rig, SpaceFile::Lock.path());
+            rig.server.pump_scheduler();
+            assert!(rig.server.layout_running.is_some());
+            rig.server.settle_held_manifests(Millis(deadline.0 - 1));
+            let state = &rig.server.conns[&owner];
+            assert!(state.panel_out.is_empty());
+            assert_eq!(state.held_manifests.len(), 2);
+            rig.server.settle_held_manifests(deadline);
+            writer.batch();
+            rig.server.flush(deadline);
+            assert!(
+                !writer.queue.is_empty(),
+                "the re-parked replies must expire at their original deadline"
+            );
+            let batch = writer.batch();
+            for id in [20, 21] {
+                assert_manifest_refusal(&batch, id, Scheduler::MANIFEST_INPUTS_READING);
+            }
+            assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+            finish_writer_reread(&mut rig).await;
+            let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 31);
+            for id in [20, 21] {
+                assert_no_writer_manifest_answer(&batch, id);
             }
         }
 
@@ -10292,6 +10495,107 @@ mod tests {
             let survivor = manifest_barrier_batch(&mut rig, witness, &mut witness_writer, 32);
             for id in [20, 21] {
                 assert_no_writer_manifest_answer(&survivor, id);
+            }
+        }
+
+        async fn ordinary_manifest_scope_uses_the_live_space_list() {
+            #[derive(Clone, Copy, Debug)]
+            enum Unlisted {
+                AtIntake,
+                BeforeParking,
+                WhileHeld,
+                AtSend,
+            }
+
+            for unlisted in [
+                Unlisted::AtIntake,
+                Unlisted::BeforeParking,
+                Unlisted::WhileHeld,
+                Unlisted::AtSend,
+            ] {
+                let (mut rig, owner, mut writer, _) = detail_writer_draw().await;
+                settled_manifest_writer(&mut rig, &mut writer).await;
+                let revision = rig
+                    .server
+                    .panels
+                    .get(&rig.space, "issues")
+                    .unwrap()
+                    .0
+                    .revision;
+                hold_writer(&mut rig, owner, 30);
+                if matches!(unlisted, Unlisted::BeforeParking) {
+                    writer_manifest(&mut rig, owner, 20, "issues");
+                }
+                if matches!(unlisted, Unlisted::BeforeParking | Unlisted::AtIntake) {
+                    rig.server.terminals.apply_list(&[]);
+                }
+                manifest_notification(&mut rig, SpaceFile::Settings.path());
+                if !matches!(unlisted, Unlisted::BeforeParking) {
+                    writer_manifest(&mut rig, owner, 20, "issues");
+                }
+                if matches!(unlisted, Unlisted::WhileHeld | Unlisted::AtSend) {
+                    assert_eq!(rig.server.conns[&owner].held_manifests.len(), 1);
+                    if matches!(unlisted, Unlisted::AtSend) {
+                        rig.server.settle().await.unwrap();
+                        finish_writer_reread(&mut rig).await;
+                        assert!(matches!(
+                            rig.server.conns[&owner].panel_out.front(),
+                            Some(PanelOut::BoundManifest(_))
+                        ));
+                    }
+                    rig.server.terminals.apply_list(&[]);
+                } else {
+                    assert!(
+                        rig.server.conns[&owner].held_manifests.is_empty(),
+                        "{unlisted:?}: an unlisted space must not be admitted"
+                    );
+                }
+                assert!(!rig.server.terminals.space_listed(&rig.space));
+                assert_eq!(rig.server.layouts.watched(owner), Some(&rig.space));
+                assert_eq!(
+                    rig.server
+                        .panels
+                        .get(&rig.space, "issues")
+                        .unwrap()
+                        .0
+                        .revision,
+                    revision
+                );
+                match unlisted {
+                    Unlisted::WhileHeld => {
+                        assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+                        rig.server.settle_held_manifests(rig.server.clock.now());
+                        assert!(
+                            rig.server.conns[&owner].held_manifests.is_empty(),
+                            "the space was lost while the read was still held"
+                        );
+                    }
+                    Unlisted::AtSend => {
+                        assert!(rig
+                            .server
+                            .scheduler
+                            .execution_manifest(&rig.space, "issues")
+                            .is_ok());
+                    }
+                    _ => {}
+                }
+                writer.batch();
+                let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 31);
+                assert_writer_error(&batch, 20, ErrorCode::UnknownSpace);
+                assert_eq!(
+                    batch
+                        .iter()
+                        .filter(|msg| writer_manifest_answer(msg, 20))
+                        .count(),
+                    1,
+                    "{unlisted:?}"
+                );
+                if rig.server.scheduler.manifest_inputs_reading(&rig.space) {
+                    rig.server.settle().await.unwrap();
+                    finish_writer_reread(&mut rig).await;
+                }
+                let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 32);
+                assert_no_writer_manifest_answer(&batch, 20);
             }
         }
 

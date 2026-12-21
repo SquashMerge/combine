@@ -862,13 +862,11 @@ impl Scheduler {
     }
 
     fn publish_detail_manifest(&mut self, key: &Key, owner: ConnectionId) {
-        if self.detail_ready(key, owner) {
-            self.details
-                .entries
-                .get_mut(key)
-                .unwrap()
-                .panel
-                .publish_manifest(true);
+        if !self.detail_ready(key, owner) {
+            return;
+        }
+        if let Some(entry) = self.details.entries.get_mut(key) {
+            entry.panel.publish_manifest(true);
         }
     }
 
