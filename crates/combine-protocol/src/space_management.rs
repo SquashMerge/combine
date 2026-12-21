@@ -1,6 +1,8 @@
-//! Host-level management of exact herdr space IDs, separate from folder-space snapshots.
+//! Host-level space management, separate from folder-space snapshots.
 
-use serde::de::Error as _;
+use std::{fmt, marker::PhantomData};
+
+use serde::de::{value::MapAccessDeserializer, Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
@@ -59,6 +61,51 @@ macro_rules! tagged_object {
     };
 }
 
+/// Drive the ordinary closed-struct decoder with a map only, not Serde's positional form.
+fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(PhantomData))
+}
+
+macro_rules! object_record {
+    (pub struct $name:ident { $($(#[$meta:meta])* pub $field:ident: $ty:ty),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+        pub struct $name {
+            $(pub $field: $ty),+
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    $($(#[$meta])* $field: $ty),+
+                }
+
+                let Fields { $($field),+ } = deserialize_object(deserializer)?;
+                Ok(Self { $($field),+ })
+            }
+        }
+    };
+}
+
 /// A request bound to a configured host and its current backend instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SpaceManagement {
@@ -91,7 +138,7 @@ impl SpaceManagement {
 }
 
 tagged_object! {
-    /// `space` arguments are exact, unqualified herdr IDs, never folder paths.
+    /// `space` arguments are opaque, unqualified space IDs, never folder paths.
     pub enum SpaceManagementOp {
         "inventory" => Inventory {},
         "browse" => Browse { path: String },
@@ -137,7 +184,7 @@ impl SpaceManagementResult {
 
 tagged_object! {
     pub enum SpaceManagementOutcome {
-        "inventory" => Inventory { spaces: Vec<HerdrSpace> },
+        "inventory" => Inventory { spaces: Vec<ManagedSpace> },
         "directory" => Directory {
             path: String,
             #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -145,35 +192,35 @@ tagged_object! {
             entries: Vec<SpaceDirectoryEntry>,
             truncated: bool,
         },
-        "created" => Created { space: HerdrSpace, terminal: TermId },
+        "created" => Created { space: ManagedSpace, terminal: TermId },
         "close_preview" => ClosePreview {
             offer: u64,
-            space: HerdrSpace,
+            space: ManagedSpace,
             terminals: Vec<ClosePreviewTerminal>,
         },
-        "closed" => Closed { space: HerdrSpace, ended_count: u32 },
+        "closed" => Closed { space: ManagedSpace, ended_count: u32 },
         "space_inspection" => SpaceInspection {
-            space: HerdrSpace,
+            space: ManagedSpace,
             empty: bool,
             #[serde(deserialize_with = "Deserialize::deserialize")]
             offer: Option<u64>,
         },
-        "shell_started" => ShellStarted { space: HerdrSpace, terminal: TermId },
+        "shell_started" => ShellStarted { space: ManagedSpace, terminal: TermId },
         "end_recovery" => EndRecovery { terminal: TermId, created_ms: u64, current: bool },
         "refused" => Refused { code: SpaceManagementRefusalCode, message: String },
-        "commit_unknown" => CommitUnknown { space: HerdrSpace, message: String },
+        "commit_unknown" => CommitUnknown { space: ManagedSpace, message: String },
         "create_incomplete" => CreateIncomplete {
-            space: HerdrSpace,
+            space: ManagedSpace,
             shell: ShellOutcome,
             message: String,
         },
         "start_shell_incomplete" => StartShellIncomplete {
-            space: HerdrSpace,
+            space: ManagedSpace,
             shell: ShellOutcome,
             message: String,
         },
         "close_incomplete" => CloseIncomplete {
-            space: HerdrSpace,
+            space: ManagedSpace,
             ended_count: u32,
             remaining: Vec<CloseRemainingTerminal>,
             message: String,
@@ -181,28 +228,28 @@ tagged_object! {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HerdrSpace {
-    pub id: String,
-    pub name: String,
-    pub folder: String,
+object_record! {
+    pub struct ManagedSpace {
+        pub id: String,
+        pub name: String,
+        pub folder: String,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpaceDirectoryEntry {
-    pub name: String,
-    pub path: String,
+object_record! {
+    pub struct SpaceDirectoryEntry {
+        pub name: String,
+        pub path: String,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClosePreviewTerminal {
-    pub id: TermId,
-    pub name: String,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub attention: Option<TerminalAttention>,
+object_record! {
+    pub struct ClosePreviewTerminal {
+        pub id: TermId,
+        pub name: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        pub attention: Option<TerminalAttention>,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,13 +259,13 @@ pub enum TerminalAttention {
     Blocked,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CloseRemainingTerminal {
-    pub id: TermId,
-    pub created_ms: u64,
-    pub name: String,
-    pub outcome: CloseTerminalOutcome,
+object_record! {
+    pub struct CloseRemainingTerminal {
+        pub id: TermId,
+        pub created_ms: u64,
+        pub name: String,
+        pub outcome: CloseTerminalOutcome,
+    }
 }
 
 /// The outcome for an unresolved member in a close, not a statement about its liveness.

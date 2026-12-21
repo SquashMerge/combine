@@ -366,6 +366,53 @@ fn space_management_requests_reject_unknown_and_invalid_fields() {
 }
 
 #[test]
+fn space_management_receipt_records_must_be_closed_objects() {
+    for (result, fields, duplicate, positional) in [
+        (
+            r#"{"type":"inventory","spaces":[RECORD]}"#,
+            r#""id":"sp1","name":"Project","folder":"/work""#,
+            r#""id":"sp1""#,
+            r#"["sp1","Project","/work"]"#,
+        ),
+        (
+            r#"{"type":"directory","path":"/","parent":null,"entries":[RECORD],"truncated":false}"#,
+            r#""name":"work","path":"/work""#,
+            r#""path":"/work""#,
+            r#"["work","/work"]"#,
+        ),
+        (
+            r#"{"type":"close_preview","offer":1,"space":{"id":"sp1","name":"Project","folder":"/work"},"terminals":[RECORD]}"#,
+            r#""id":"t1","name":"Shell","attention":null"#,
+            r#""attention":null"#,
+            r#"["t1","Shell",null]"#,
+        ),
+        (
+            r#"{"type":"close_incomplete","space":{"id":"sp1","name":"Project","folder":"/work"},"ended_count":0,"remaining":[RECORD],"message":"check sessions"}"#,
+            r#""id":"t1","created_ms":1,"name":"Shell","outcome":"failed""#,
+            r#""created_ms":1"#,
+            r#"["t1",1,"Shell","failed"]"#,
+        ),
+    ] {
+        let receipt = |record: &str| {
+            let result = result.replace("RECORD", record);
+            format!(r#"{{"type":"space_management_result","request":8,"result":{result}}}"#)
+        };
+        let valid = receipt(&format!("{{{fields}}}"));
+        assert!(decode_daemon(&valid).is_ok(), "{valid}");
+        for invalid in [
+            receipt(positional),
+            receipt(&format!(r#"{{{fields},"extra":null}}"#)),
+            receipt(&format!("{{{fields},{duplicate}}}")),
+        ] {
+            assert!(
+                matches!(decode_daemon(&invalid), Err(DecodeError::BadJson { .. })),
+                "{invalid}"
+            );
+        }
+    }
+}
+
+#[test]
 fn space_management_receipts_reject_unknown_and_invalid_outcomes() {
     let space = r#"{"id":"sp1","name":"Project","folder":"/work"}"#;
     for result in [

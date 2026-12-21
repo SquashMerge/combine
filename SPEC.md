@@ -1637,7 +1637,7 @@ Every machine that runs agents runs a daemon that listens only on a local Unix s
   - A frame that can't be decoded is a protocol error: truncated, over the cap, an unknown kind or message type, or bad JSON. The receiver closes the connection, and the daemon sends `malformed` first. The codec returns each of these as a typed error and never panics.
   - The daemon answers a first frame that can't be decoded with `malformed`, and a first message that isn't `hello` with `invalid_request`, before it closes. It waits 10 s in total, from admission, for the `hello` to arrive in full, and closes without a reply when the time runs out.
   - `ErrorMessage::trimmed_message` cuts a peer's `error` message to 256 bytes (`MAX_ERROR_DETAIL`) on a character boundary. It is applied before a peer's error text is logged or put in the `Display` of `HandshakeError::Refused`. It is not the client's display rule (see Handshake), which it neither replaces nor restates.
-- **Neutrality:** the general terminal and folder-space protocol names nothing from a particular backend. The dedicated version 23 management frames address entries in a herdr document; they don't expose that backend's transport.
+- **Neutrality:** protocol types name nothing from a particular backend:
   - no backend name;
   - none of herdr-core's frame-kind spellings (`AUTOMATIC_INPUT`, `CREDIT` and the rest) or kind numbers;
   - no channel or credit message.

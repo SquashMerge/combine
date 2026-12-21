@@ -92,7 +92,7 @@ pub use results::{
     ResultDescriptor, ResultJson, ResultMark, XAxis, LATER_PAGES_MAX,
 };
 pub use space_management::{
-    ClosePreviewTerminal, CloseRemainingTerminal, CloseTerminalOutcome, HerdrSpace, ShellOutcome,
+    ClosePreviewTerminal, CloseRemainingTerminal, CloseTerminalOutcome, ManagedSpace, ShellOutcome,
     SpaceDirectoryEntry, SpaceManagement, SpaceManagementOp, SpaceManagementOutcome,
     SpaceManagementRefusalCode, SpaceManagementResult, TerminalAttention,
 };

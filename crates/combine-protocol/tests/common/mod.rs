@@ -589,7 +589,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             DaemonMessage::SpaceManagementResult(SpaceManagementResult {
                 request: RequestId(8),
                 result: SpaceManagementOutcome::Inventory {
-                    spaces: vec![HerdrSpace {
+                    spaces: vec![ManagedSpace {
                         id: s("sp1"),
                         name: s("Working space"),
                         folder: s("/work"),
