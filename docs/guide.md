@@ -22,9 +22,9 @@ Combine puts all of your machines in one window. The left column is the **rail**
 
 These two actions in the rail work on the spaces that herdr-core keeps on a host. The host must be connected.
 
-- **New space…** picks a host, browses to an existing folder on it (or takes a typed absolute path) and asks for a name. **Create** adds the space and starts one shell in that folder.
+- **New space…** picks a host, browses to an existing folder on it (or takes a typed absolute path) and asks for a name. **Create** adds the space and then tries to start one shell in that folder. If the shell doesn't start, Combine says so and the space stays.
 - **Manage spaces…** lists every space on the host, including empty ones. **Close space…** first shows which terminal sessions will end, including those started from a terminal in the space, and closes only after you confirm. Your project files are not touched.
-- If herdr-core can't confirm what happened, Combine says so and doesn't try again by itself. Use **Refresh** to see the current list.
+- If herdr-core can't confirm what happened, Combine says so and doesn't try again by itself. Open **Manage spaces…** and use **Refresh** to see the current list.
 
 ## Agent terminals
 

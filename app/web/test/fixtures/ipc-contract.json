@@ -13,7 +13,6 @@
     "hostId":"6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c","connectionNumber":"1","request":"2",
     "failure":{"code":"internal","effect":"unknown","message":"The daemon could not reply"}
   },
-  "detailSelectionInvoke":{"args":{"hostId":"host-1","nativeSession":"1","space":"/work","mutation":"gesture-1","key":"selected_issue","valueJson":"{\"id\":18446744073709551615}","reason":"gesture","detail":{"token":"0123456789abcdef0123456789abcdef","sourcePanel":"issues","firstResultId":"18446744073709551615","rowResultId":"9007199254740993","rowIndex":999,"targetGeneration":"18446744073709551614"}},"ack":"2"},
   "detailModalCallInvokes":{
     "adopt":{"args":{"hostId":"host-1","nativeSession":"1","space":"/work","token":"0123456789abcdef0123456789abcdef","call":{"type":"adopt"}},"ack":null},
     "retire":{"args":{"hostId":"host-1","nativeSession":"1","space":"/work","token":"0123456789abcdef0123456789abcdef","call":{"type":"retire"}},"ack":null},
