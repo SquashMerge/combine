@@ -1,0 +1,72 @@
+.space-management {
+  box-sizing: border-box;
+  width: min(520px, 90vw);
+  max-height: 75vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.space-management__toolbar,
+.space-management__triggers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.space-management__triggers {
+  margin-bottom: 12px;
+}
+
+.space-management__field {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+  margin-block: 8px;
+}
+
+.space-management__field :is(input, select) {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  font: inherit;
+  color: var(--text);
+  background: var(--ink);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+}
+
+.space-management__list {
+  margin-block: 8px 12px;
+  padding-inline-start: 20px;
+}
+
+.space-management__row {
+  margin-block: 8px;
+}
+
+.space-management__row > :is(b, span) {
+  display: block;
+}
+
+.space-management__working {
+  color: var(--amber);
+}
+
+.space-management__blocked {
+  color: var(--danger);
+}
+
+.space-management-notice {
+  margin-bottom: 12px;
+  padding: 8px;
+  background: var(--surface);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.space-management-notice p {
+  margin: 0 0 8px;
+}

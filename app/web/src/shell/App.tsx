@@ -29,6 +29,7 @@ import type {
   OpenUrlPort,
   PanelPort,
   PromptPort,
+  SpaceManagementPort,
   SpawnPort,
   TerminalActionPort,
 } from '../ipc/port';
@@ -61,6 +62,7 @@ import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, existingTerminalRows, pinTarget } from '../model/tileChooser';
 import { type ActionSession, type TerminalActionKind, actionSessionOf, sameSession } from '../model/terminalActions';
+import { managementTarget, managementTargetIsCurrent } from '../model/spaceManagement';
 import {
   ACTIVE_TERMINAL_TAB,
   type TerminalTabsContext,
@@ -83,6 +85,7 @@ import {
   type EndQuestion,
   endQuestionStillMatches,
   listedTerminal,
+  recoveryEndQuestion,
 } from './endQuestion';
 import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
@@ -94,6 +97,9 @@ import { RecordsModal } from './RecordsModal';
 import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
+import {
+  type ManagementMode, type RecoveryEnd, type SpaceNotice, SpaceManagement, SpaceManagementNotice,
+} from './SpaceManagement';
 import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
@@ -111,6 +117,7 @@ interface AppProps {
   clientStatePort: ClientStatePort;
   layoutPort: LayoutPort;
   spawnPort?: SpawnPort;
+  spaceManagementPort?: SpaceManagementPort;
   panelPort?: PanelPort;
   terminalActionPort?: TerminalActionPort;
   promptPort?: PromptPort;
@@ -149,7 +156,17 @@ function hostConnectionNumber(snapshot: HostsSnapshot | null, hostId: HostId): D
 type ConfirmClose = CloseQuestion & { keyHeld: boolean };
 
 /** An end question, with the same hold on the key that asked for it. */
-type ConfirmEnd = EndQuestion & { keyHeld: boolean };
+type ConfirmEnd = EndQuestion & {
+  keyHeld: boolean;
+  recovery?: RecoveryEnd & { watchSession: number; selection: number };
+};
+
+interface ManagementView {
+  id: number;
+  mode: ManagementMode;
+  host: HostId | null;
+  opener: HTMLElement | null;
+}
 
 interface PendingSelection {
   space: SpaceKey;
@@ -340,6 +357,7 @@ export function App({
   clientStatePort,
   layoutPort,
   spawnPort,
+  spaceManagementPort,
   panelPort,
   terminalActionPort,
   promptPort,
@@ -351,6 +369,22 @@ export function App({
   lookController = DEFAULT_LOOK_CONTROLLER,
 }: AppProps) {
   const { snapshot, error, currentSnapshot: currentHosts } = useHostsSnapshot(port);
+  const [managementView, setManagementView] = useState<ManagementView | null>(null);
+  const managementViewRef = useRef<ManagementView | null>(null);
+  const managementTrigger = useRef<HTMLButtonElement>(null);
+  const returnManagementFocus = useRef<HTMLElement | null>(null);
+  const nextManagementId = useRef(0);
+  const [spaceNotices, setSpaceNotices] = useState<{ id: number; notice: SpaceNotice }[]>([]);
+  const checkingRecovery = useRef<ConfirmEnd | null>(null);
+  useLayoutEffect(() => {
+    if (snapshot !== null) spaceManagementPort?.hostsChanged(snapshot);
+  }, [snapshot, spaceManagementPort]);
+  useLayoutEffect(() => {
+    if (managementView !== null) return;
+    const opener = returnManagementFocus.current;
+    returnManagementFocus.current = null;
+    if (opener !== null) (opener.isConnected ? opener : managementTrigger.current)?.focus();
+  }, [managementView]);
   const look = useSyncExternalStore(lookController.subscribe, lookController.getLook);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const shell = useRef<HTMLDivElement>(null);
@@ -1091,6 +1125,8 @@ export function App({
   // The same builder, from what the event handlers last wrote: the selected space, the hosts
   // snapshot, the client state, the space's live layout and its session.
   const { currentSnapshot: currentLayout, currentLayoutSession } = layout;
+  const layoutErrorRef = useRef(layout.error);
+  layoutErrorRef.current = layout.error;
   latestFocusState.current = () => {
     const space = selectedRef.current;
     const live = space === null ? null : currentLayout(space);
@@ -1192,7 +1228,7 @@ export function App({
       setChooser((current) => (current !== null && current.awaitingSplit ? { ...current, awaitingSplit: false } : current));
     }
   }, [chooserTileAcknowledged]);
-  dialogShown.current = shownChooser !== null || shownPicker !== null;
+  dialogShown.current = shownChooser !== null || shownPicker !== null || managementView !== null;
 
   const shownQuestion =
     confirmClose !== null && layoutEditable && questionStillMatches(panelList, confirmClose)
@@ -1763,6 +1799,86 @@ export function App({
     [actionableTerminal],
   );
 
+  function openManagement(mode: ManagementMode, host: HostId | null, opener: HTMLElement | null) {
+    if (settingsOpen || detail?.claimed === true || confirmEnd !== null || shownQuestion !== null
+        || approveTarget !== null || shownChooser !== null || shownPicker !== null) return;
+    competeWithDetail();
+    endChoices();
+    const view = { id: ++nextManagementId.current, mode, host, opener: managementViewRef.current?.opener ?? opener };
+    managementViewRef.current = view;
+    setManagementView(view);
+  }
+
+  function dismissManagement() {
+    returnManagementFocus.current = managementViewRef.current?.opener ?? managementTrigger.current;
+    managementViewRef.current = null;
+    setManagementView(null);
+  }
+
+  function reportSpaceNotice(notice: SpaceNotice) {
+    if (!mounted.current) return;
+    const id = ++nextManagementId.current;
+    setSpaceNotices((current) => [{ id, notice }, ...current]);
+  }
+
+  function watchedForRecovery(question: EndQuestion): boolean {
+    return layoutErrorRef.current === null && selectedRef.current !== null && sameSpace(selectedRef.current, question.space)
+      && currentLayout(question.space) !== null;
+  }
+
+  function currentRecovery(recovery: RecoveryEnd): EndQuestion | null {
+    const question = recoveryEndQuestion(currentHosts(), recovery.target, recovery.remaining);
+    return question !== null && sameSpace(question.space, recovery.question.space) ? question : null;
+  }
+
+  function askRecoveryEnd(recovery: RecoveryEnd, key: boolean): boolean {
+    if (terminalActionPort === undefined || checkingRecovery.current !== null || !watchedForRecovery(recovery.question)
+        || confirmEnd !== null || settingsOpen || detail?.claimed === true
+        || busyTerminalsRef.current.has(terminalKey(recovery.target.hostId, recovery.remaining.id))) return false;
+    const question = currentRecovery(recovery);
+    if (question === null) return false;
+    if (managementViewRef.current !== null) dismissManagement();
+    setConfirmEnd({
+      ...question,
+      keyHeld: key && enterDown.current,
+      recovery: { ...recovery, watchSession: currentLayoutSession(), selection: selectionCount.current },
+    });
+    return true;
+  }
+
+  function recoveryStillMatches(question: ConfirmEnd): boolean {
+    const recovery = question.recovery;
+    return recovery === undefined || (currentRecovery(recovery) !== null && watchedForRecovery(question)
+      && currentLayoutSession() === recovery.watchSession && selectionCount.current === recovery.selection);
+  }
+
+  async function confirmRecoveryEnd(question: ConfirmEnd, recovery: NonNullable<ConfirmEnd['recovery']>) {
+    if (spaceManagementPort === undefined || checkingRecovery.current !== null
+        || !recoveryStillMatches(question)) return;
+    checkingRecovery.current = question;
+    const isCurrent = () => mounted.current && checkingRecovery.current === question && recoveryStillMatches(question);
+    const hostName = findHostName(currentHosts(), recovery.target.hostId);
+    const report = (reason: string) => reportSpaceNotice({
+      target: recovery.target, hostName, error: true,
+      message: `Did not end ${question.name} (${question.terminal}). ${reason} Check sessions again before attempting End.`,
+    });
+    try {
+      const reply = await spaceManagementPort.request(recovery.target, {
+        type: 'check_end_recovery', terminal: question.terminal, created_ms: recovery.remaining.created_ms,
+      }, { isCurrent });
+      if (reply.type === 'end_recovery' && reply.current && isCurrent()
+          && endQuestionStillMatches(currentHosts(), question)) {
+        sendTerminalAction('end', question.space, question.terminal, question.name, question.session);
+      } else {
+        report(reply.type === 'refused' ? reply.message : 'The original session or its current folder watch could not be verified.');
+      }
+    } catch (cause) {
+      report(errorText(cause));
+    } finally {
+      checkingRecovery.current = null;
+    }
+  }
+
   const removeTerminal = useCallback(
     (space: SpaceKey, id: TermId, origin: ActionSession) => {
       const listed = actionableTerminal(space, id, 'exited', origin);
@@ -1810,12 +1926,12 @@ export function App({
   // new connection, even one never rendered offline, or a new backend instance). The render checks
   // the same thing, so a stale question is never drawn while the effect is pending.
   const shownEndQuestion =
-    confirmEnd !== null && endQuestionStillMatches(snapshot, confirmEnd) ? confirmEnd : null;
+    confirmEnd !== null && endQuestionStillMatches(snapshot, confirmEnd) && recoveryStillMatches(confirmEnd) ? confirmEnd : null;
   useEffect(() => {
     setConfirmEnd((question) =>
-      question !== null && !endQuestionStillMatches(snapshot, question) ? null : question,
+      question !== null && (!endQuestionStillMatches(snapshot, question) || !recoveryStillMatches(question)) ? null : question,
     );
-  }, [snapshot]);
+  }, [snapshot, selected, layout.layoutSession, layout.snapshot, layout.error]);
 
   const palettePanels = useMemo<PalettePanels | null>(() => {
     if (selected === null || shownLayout === null || !hostConnected) return null;
@@ -1876,18 +1992,19 @@ export function App({
   // The modal is drawn only over a live layout of a connected host: offline, its scrim would cover
   // the rail with Pin and Close both dead. It comes back from the list once the host reconnects.
   const modalLive = hostConnected && layout.snapshot !== null && layout.panels?.connected === true;
-  const recordsCandidate = panelPort !== undefined && selected !== null && modalLive ? (modalQueue[0] ?? null) : null;
+  const recordsCandidate = panelPort !== undefined && selected !== null && modalLive
+    && managementView === null && shownEndQuestion?.recovery === undefined ? (modalQueue[0] ?? null) : null;
   const modalPanel = detail?.claimed === true ? null : recordsCandidate;
 
   const modalOpen =
     detail !== null || shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null
-    || modalPanel !== null || shownPicker !== null || shownChooser !== null;
+    || modalPanel !== null || shownPicker !== null || shownChooser !== null || managementView !== null;
   overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownEndQuestion !== null
-    || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null;
+    || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null || managementView !== null;
   const modalOpenRef = useRef(modalOpen);
   modalOpenRef.current = modalOpen;
   const openSettings = useCallback(() => {
-    if (activeDetail.current === null) setSettingsOpen(true);
+    if (activeDetail.current === null && managementViewRef.current === null) setSettingsOpen(true);
   }, []);
   // Cmd+, opens Settings; while it or another dialog is open, it does nothing.
   const settingsShortcut = useCallback(() => {
@@ -2083,10 +2200,36 @@ export function App({
     return message === null ? [] : [`Client state for ${host.name}: ${message}`];
   });
   stateErrors.push(...writeErrors.values());
+  const managementNotices = spaceManagementPort === undefined ? null : spaceNotices.map(({ id, notice }) => (
+    <SpaceManagementNotice
+      key={id}
+      notice={notice}
+      snapshot={snapshot}
+      currentHosts={currentHosts}
+      port={spaceManagementPort}
+      onDismiss={() => setSpaceNotices((current) => current.filter((entry) => entry.id !== id))}
+      onManage={() => {
+        const host = currentHosts()?.hosts.find((candidate) => candidate.hostId === notice.target.hostId);
+        if (managementTarget(host)?.expected.instance !== notice.target.expected.instance) return;
+        openManagement('manage', notice.target.hostId, document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      }}
+      canEnd={terminalActionPort !== undefined}
+      isWatched={watchedForRecovery}
+      onNavigate={(recovery) => {
+        const question = currentRecovery(recovery);
+        if (question !== null) openAndView(question.space, question.terminal);
+      }}
+      onEnd={askRecoveryEnd}
+    />
+  ));
+  const defaultManagementHost = () => {
+    const host = currentHosts()?.hosts.find((candidate) => candidate.hostId === selectedRef.current?.hostId);
+    return host !== undefined && isConnected(host) ? host.hostId : null;
+  };
 
   return (
     <TerminalLookContext.Provider value={look.terminal}>
-    <div className="shell" ref={shell} inert={detail?.claimed === true} tabIndex={-1}>
+    <div className="shell" ref={shell} inert={detail?.claimed === true || managementView !== null} tabIndex={-1}>
       <SpaceRail
         snapshot={snapshot}
         selected={selected}
@@ -2105,11 +2248,22 @@ export function App({
         onMoveSpaces={moveSpaces}
         onToggleHost={toggleHost}
         notices={
-          <Notices
-            notices={agent.notices}
-            onOpen={(notice) => openAndView(notice.space, notice.terminalId)}
-            onDismiss={agent.dismiss}
-          />
+          <>
+            {spaceManagementPort !== undefined && (
+              <div className="space-management__triggers">
+                <button type="button" data-testid="space-new" onClick={(event) =>
+                  openManagement('new', defaultManagementHost(), event.currentTarget)}>New space…</button>
+                <button ref={managementTrigger} type="button" data-testid="space-manage" onClick={(event) =>
+                  openManagement('manage', defaultManagementHost(), event.currentTarget)}>Manage spaces…</button>
+              </div>
+            )}
+            {managementView === null && managementNotices}
+            <Notices
+              notices={agent.notices}
+              onOpen={(notice) => openAndView(notice.space, notice.terminalId)}
+              onDismiss={agent.dismiss}
+            />
+          </>
         }
         addTerminal={
           spawnPort === undefined ? undefined : (
@@ -2199,6 +2353,10 @@ export function App({
             // space and the terminal may have changed since the question opened.
             const { space, terminal, name, session } = shownEndQuestion;
             if (selectedIdRef.current !== spaceKeyId(space)) return;
+            if (shownEndQuestion.recovery !== undefined) {
+              void confirmRecoveryEnd(shownEndQuestion, shownEndQuestion.recovery);
+              return;
+            }
             if (!endQuestionStillMatches(snapshotRef.current, shownEndQuestion)) return;
             sendTerminalAction('end', space, terminal, name, session);
           }}
@@ -2338,6 +2496,22 @@ export function App({
         </div>
       )}
     </div>
+    {managementView !== null && spaceManagementPort !== undefined && (
+      <SpaceManagement
+        key={managementView.id}
+        initialMode={managementView.mode}
+        initialHost={managementView.host}
+        snapshot={snapshot}
+        currentHosts={currentHosts}
+        port={spaceManagementPort}
+        isOpen={() => managementViewRef.current === managementView}
+        enterHeld={() => enterDown.current}
+        notices={managementNotices}
+        shellRecoveryNotices={spaceNotices.flatMap(({ notice }) => notice.shellRecoverySpace === undefined ? [] : [notice])}
+        onNotice={reportSpaceNotice}
+        onDismiss={dismissManagement}
+      />
+    )}
     {shownDetail !== null && (
       <DetailModal key={shownDetail.route} scope={shownDetail.scope} views={shownDetail.views} port={shownDetail.owner.port}
         claim={() => claimDetail(shownDetail)} onClose={() => closeDetail(shownDetail)}

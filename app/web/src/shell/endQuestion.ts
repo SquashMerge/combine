@@ -1,6 +1,7 @@
 import type { HostsSnapshot, TerminalSummary } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, sameSpace } from '../model/space';
+import { type ManagementTarget, type RemainingSession, managementTargetIsCurrent } from '../model/spaceManagement';
 import { type ActionSession, actionSessionOf, sameSession } from '../model/terminalActions';
 
 /**
@@ -57,4 +58,22 @@ export function endQuestionStillMatches(
     listed.terminal.state === 'running' &&
     sameSession(listed.session, question.session)
   );
+}
+
+/** The management receipt has no folder-space. Only the current live list can supply it. */
+export function recoveryEndQuestion(
+  snapshot: HostsSnapshot | null,
+  target: ManagementTarget,
+  session: RemainingSession,
+): EndQuestion | null {
+  if (!managementTargetIsCurrent(snapshot, target)) return null;
+  const host = snapshot?.hosts.find((candidate) => candidate.hostId === target.hostId);
+  const matches = host?.spaces.flatMap((space) => space.terminals
+    .filter((terminal) => terminal.id === session.id)
+    .map((terminal) => ({ space: space.key, terminal }))) ?? [];
+  const match = matches[0];
+  if (matches.length !== 1 || match?.terminal.state !== 'running') return null;
+  return {
+    space: match.space, terminal: session.id, name: match.terminal.name, session: target.expected,
+  };
 }
