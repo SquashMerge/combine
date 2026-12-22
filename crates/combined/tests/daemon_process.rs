@@ -12,12 +12,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use combine_protocol::{
-    ClientMessage, CreateAndPlace, CreateParams, DaemonMessage, ErrorCode, ErrorMessage,
-    GetExecutionManifest, GetPanelResult, PanelState, Panels, RequestId, WatchLayout,
-    WatchTerminals,
+    ClientMessage, CreateAndPlace, CreateParams, DaemonMessage, ErrorMessage, GetExecutionManifest,
+    GetPanelResult, PanelState, Panels, RequestId, WatchLayout, WatchTerminals,
 };
 use combined::model::{parse_host_settings, plugin_hash, PluginInstall, Release, Scope, TrustFile};
 use combined::testing::ANSWER_WAIT;
@@ -254,11 +253,6 @@ const BEARER_ENV: &str = "MCP_DAEMON_BEARER";
 const BEARER_VALUE: &str = "fixture-private-bearer-value";
 const CALL_ARG: &str = "fixture-private-call-argument";
 const RAW_PEER_ERROR: &str = "fixture-private-peer-error";
-/// How a refused `get_execution_manifest` ends while a known change to the space's settings or
-/// plugin lockfile is being read (SPEC, `get_execution_manifest`).
-const INPUTS_READING: &str =
-    "a change to the space's settings or plugin lockfile is still being read";
-
 /// A failed wait's message: what it waited for, and the error's code, request and text.
 fn ipc_failure(what: &str, error: &ErrorMessage) -> String {
     format!(
@@ -277,7 +271,8 @@ struct McpDaemon {
 impl McpDaemon {
     fn start(scratch: &ShortTempDir, https: Option<&HttpsServer>, servers: Vec<Value>) -> Self {
         let project = work_dir(scratch);
-        fs::create_dir_all(&project).unwrap();
+        // Start with the folder already present so the first placement isn't also a first arm.
+        fs::create_dir_all(project.join(".workspace")).unwrap();
         let project = project.canonicalize().unwrap();
         let paths = DaemonPaths::in_scratch(scratch, "mcp");
         let config = write_daemon_config(scratch, &paths, "fake");
@@ -468,8 +463,9 @@ impl McpDaemon {
             PanelState::Validated,
             "the loader did not return a result"
         );
-        let result_id = summary.plugin.unwrap().announcement.unwrap().result_id;
-        self.approved_manifest(panel, capability);
+        let plugin = summary.plugin.unwrap();
+        let result_id = plugin.announcement.unwrap().result_id;
+        self.approved_manifest(panel, capability, &plugin.manifest_hash.unwrap());
         let request = self.next_request();
         self.client
             .send(&ClientMessage::GetPanelResult(GetPanelResult {
@@ -490,51 +486,33 @@ impl McpDaemon {
 
     /// Reads the panel's execution manifest, and checks that the placement approved it and that it
     /// names `capability`.
-    ///
-    /// While a known change to the space's settings or plugin lockfile is being read, the daemon
-    /// shows no manifest (SPEC, `get_execution_manifest`). The watcher reports such a change with
-    /// no edit behind it: when it arms the `.workspace/` the first placement created, and after an
-    /// FSEvents rescan under load. Either can land after the panel's result, so that refusal is
-    /// asked again until the read lands; any other error fails the test.
-    fn approved_manifest(&mut self, panel: &str, capability: &str) {
+    fn approved_manifest(&mut self, panel: &str, capability: &str, hash: &str) {
         let what = "the execution approval";
-        let deadline = Instant::now() + ANSWER_WAIT;
-        loop {
-            let request = self.next_request();
-            self.client
-                .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
-                    request,
-                    space: self.space.clone(),
-                    panel: panel.to_owned(),
-                }));
-            let answer = self.answer(what, Some(request), |message| match message {
-                DaemonMessage::ExecutionManifest(manifest) if manifest.request == request => {
-                    assert!(
-                        manifest.approved,
-                        "the user placement did not approve the manifest"
-                    );
-                    let text: Value = serde_json::from_str(&manifest.manifest).unwrap();
-                    assert!(text["capabilities"]["mcp"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|cap| cap == capability));
-                    Some(())
-                }
-                _ => None,
-            });
-            match answer {
-                Ok(()) => return,
-                Err(error)
-                    if error.code == ErrorCode::InvalidRequest
-                        && error.message.ends_with(INPUTS_READING)
-                        && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => panic!("{}", ipc_failure(what, &error)),
+        let request = self.next_request();
+        self.client
+            .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                request,
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+            }));
+        self.answer(what, Some(request), |message| match message {
+            DaemonMessage::ExecutionManifest(manifest) if manifest.request == request => {
+                assert_eq!(manifest.manifest_hash, hash);
+                assert!(
+                    manifest.approved,
+                    "the user placement did not approve the manifest"
+                );
+                let text: Value = serde_json::from_str(&manifest.manifest).unwrap();
+                assert!(text["capabilities"]["mcp"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|cap| cap == capability));
+                Some(())
             }
-        }
+            _ => None,
+        })
+        .unwrap_or_else(|error| panic!("{}", ipc_failure(what, &error)));
     }
 
     fn stop(&mut self) {

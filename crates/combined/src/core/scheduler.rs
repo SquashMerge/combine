@@ -732,11 +732,6 @@ pub const MANIFEST_STILL_READING: &str = "its plugin and parameters are still be
 const NO_MANIFEST_BUILT_IN: &str =
     "the built-in Events panel runs no code and has no execution manifest";
 
-/// Why a plugin panel's manifest isn't shown while a known change to its space's settings or
-/// lockfile is being read: the manifest last evaluated may already be stale.
-const MANIFEST_INPUTS_READING: &str =
-    "a change to the space's settings or plugin lockfile is still being read";
-
 type Key = (SpaceId, String);
 
 /// Whose target a run or a read means: the one shared by every viewer, one connection's, or the
@@ -1036,6 +1031,7 @@ struct PanelSched {
     revision: u64,
     file: PluginPanelFile,
     eval: Option<Evaluation>,
+    published_manifest: Option<PublishedManifest>,
     shared: TargetState,
     /// Once K2 identifies a reader, only an agreeing S1 turn can make it shared again.
     dependent: bool,
@@ -1054,6 +1050,54 @@ struct PanelSched {
     emit_bucket: Option<TokenBucket>,
     /// An Events panel's projection: wanted, or being made off the server loop.
     projection: ProjectionState,
+}
+
+struct PublishedManifest {
+    hash: String,
+    identity: Arc<()>,
+}
+
+impl PanelSched {
+    fn install_evaluation(&mut self, eval: Evaluation, inputs_current: bool) {
+        self.eval = Some(eval);
+        self.publish_manifest(inputs_current);
+    }
+
+    fn publish_manifest(&mut self, can_establish: bool) {
+        if self.eval.as_ref().is_some_and(|eval| eval.pending) {
+            return;
+        }
+        let hash = manifest_of(self).ok().map(|(_, _, hash)| hash);
+        if self
+            .published_manifest
+            .as_ref()
+            .map(|prior| prior.hash.as_str())
+            != hash
+        {
+            // An installed change retires the old identity even if the other file is
+            // still being read. Only a settled evaluation can establish a baseline.
+            self.published_manifest =
+                hash.filter(|_| can_establish)
+                    .map(|hash| PublishedManifest {
+                        hash: hash.to_owned(),
+                        identity: Arc::new(()),
+                    });
+        }
+    }
+
+    /// Retires the identity an evaluation that isn't installed would replace.
+    fn retire_changed_manifest(&mut self, eval: &Evaluation) {
+        let hash = eval.manifest.as_ref().and(eval.hash.as_ref());
+        if !eval.pending && self.published_manifest.as_ref().map(|prior| &prior.hash) != hash {
+            self.published_manifest = None;
+        }
+    }
+
+    fn manifest_identity(&self) -> Option<Arc<()>> {
+        self.published_manifest
+            .as_ref()
+            .map(|prior| Arc::clone(&prior.identity))
+    }
 }
 
 #[derive(Default)]
@@ -3682,9 +3726,7 @@ impl Scheduler {
             }
         }
         self.listing_changed.insert(space.clone());
-        for key in self.keys_of(space) {
-            self.reevaluate(&key, wall);
-        }
+        self.reevaluate_space(space, wall);
         self.pump(now);
         self.note_space(space);
     }
@@ -3714,6 +3756,9 @@ impl Scheduler {
             if let Some(sp) = self.spaces.get_mut(space) {
                 match sp.panels.get_mut(&entry.id) {
                     Some(panel) => {
+                        if panel.revision != entry.revision {
+                            panel.published_manifest = None;
+                        }
                         panel.revision = entry.revision;
                         panel.file = entry.file.clone();
                     }
@@ -3724,6 +3769,7 @@ impl Scheduler {
                                 revision: entry.revision,
                                 file: entry.file.clone(),
                                 eval: None,
+                                published_manifest: None,
                                 shared: TargetState::default(),
                                 dependent: false,
                                 approved_manifest: None,
@@ -3784,11 +3830,11 @@ impl Scheduler {
         self.trust_accepted = true;
         let file = Arc::clone(&self.trust.file);
         self.overlay.retain(|hash, _| file.approval(hash).is_none());
-        for key in self.all_keys() {
-            self.reevaluate(&key, wall);
+        let spaces: Vec<SpaceId> = self.spaces.keys().cloned().collect();
+        for space in &spaces {
+            self.reevaluate_space(space, wall);
         }
         self.pump(now);
-        let spaces: Vec<SpaceId> = self.spaces.keys().cloned().collect();
         self.listing_changed.extend(spaces.iter().cloned());
         for space in &spaces {
             self.note_space(space);
@@ -4304,6 +4350,29 @@ impl Scheduler {
             .ok_or(ResultRefusal::Gone)
     }
 
+    pub(crate) const MANIFEST_INPUTS_READING: &'static str =
+        "a change to the space's settings or plugin lockfile is still being read";
+
+    pub(crate) fn manifest_inputs_reading(&self, space: &SpaceId) -> bool {
+        self.spaces
+            .get(space)
+            .is_some_and(|sp| !sp.inputs_current())
+    }
+
+    /// Comparison evidence for this revision, possibly retained through a reread. It
+    /// neither exposes the manifest nor says it can be read now.
+    pub(crate) fn manifest_identity(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        revision: u64,
+    ) -> Option<Arc<()>> {
+        let entry = self.spaces.get(space)?.panels.get(panel)?;
+        (entry.revision == revision)
+            .then(|| entry.manifest_identity())
+            .flatten()
+    }
+
     /// The panel's execution manifest, what approving it would approve. None is shown while a
     /// known change to the space's settings or lockfile is being read.
     pub fn execution_manifest(
@@ -4321,7 +4390,7 @@ impl Scheduler {
             .ok_or(ManifestRefusal::NotPluginPanel)?;
         if !sp.inputs_current() {
             return Err(ManifestRefusal::NoManifest(
-                MANIFEST_INPUTS_READING.to_owned(),
+                Self::MANIFEST_INPUTS_READING.to_owned(),
             ));
         }
         let (eval, manifest, hash) = manifest_of(entry).map_err(ManifestRefusal::NoManifest)?;
@@ -4466,6 +4535,15 @@ impl Scheduler {
         }
     }
 
+    /// An input to the manifests of `space` changed: its panels are evaluated again, and a
+    /// private View whose manifest that changes loses its identity.
+    fn reevaluate_space(&mut self, space: &SpaceId, wall: u64) {
+        for key in self.keys_of(space) {
+            self.reevaluate(&key, wall);
+        }
+        self.retire_detail_manifests(space);
+    }
+
     fn reevaluate(&mut self, key: &Key, wall: u64) {
         let (space, id) = key;
         let Some(sp) = self.spaces.get(space) else {
@@ -4588,10 +4666,11 @@ impl Scheduler {
     fn apply_evaluation(&mut self, key: &Key, eval: Evaluation) {
         let runnable = eval.runnable();
         let hash = eval.hash.clone();
-        let created = self
-            .spaces
-            .get(&key.0)
-            .is_some_and(|sp| sp.created.contains(&key.1));
+        let Some(space) = self.spaces.get(&key.0) else {
+            return;
+        };
+        let created = space.created.contains(&key.1);
+        let inputs_current = space.inputs_current();
         let Some(panel) = self.panel(key) else {
             return;
         };
@@ -4698,7 +4777,7 @@ impl Scheduler {
                 .map(|(manifest, hash)| PriorManifest { manifest, hash });
         }
         panel.dependent = dependent;
-        panel.eval = Some(eval);
+        panel.install_evaluation(eval, inputs_current);
         if dependent {
             return;
         }
@@ -6350,9 +6429,7 @@ impl Scheduler {
         match trust {
             Some(snapshot) => self.apply_trust(snapshot, now, wall),
             None => {
-                for key in self.keys_of(space) {
-                    self.reevaluate(&key, wall);
-                }
+                self.reevaluate_space(space, wall);
                 self.pump(now);
                 self.note_space(space);
             }
