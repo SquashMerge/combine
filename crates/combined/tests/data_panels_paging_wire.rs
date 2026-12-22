@@ -78,11 +78,16 @@ fn pager(panels: &[&str]) -> World {
 }
 
 /// [`pager`] in `world`.
-fn pager_in(mut world: World, panels: &[&str]) -> World {
+fn pager_in(world: World, panels: &[&str]) -> World {
+    pager_as(world, PAGER, panels)
+}
+
+/// [`pager_in`] with `manifest` as the plugin's.
+fn pager_as(mut world: World, manifest: &str, panels: &[&str]) -> World {
     world.trust.install(
         Scope::Host,
         &[
-            ("plugin.json", PAGER),
+            ("plugin.json", manifest),
             ("l.js", LOADER),
             ("kinds/list.json", LIST),
             ("kinds/snap.json", SNAP),
@@ -1090,6 +1095,48 @@ fn a_failed_catch_up_keeps_the_offer_current() {
     assert!(world.engine.wait_for_runs(7), "c4 is still on offer");
     world.finish(6, &page_text(&["g"], None));
     published(page_answer(&world, &client, 320));
+}
+
+/// A list a catch-up left drawn still names its plugin while a declared source isn't approved:
+/// the panel is `failed`, though its draw isn't. The app shows no link for it (SPEC.md).
+#[test]
+fn a_failed_catch_up_still_names_a_plugin_with_an_unapproved_source() {
+    let manifest = PAGER.replacen(
+        r#""release":"1.0.0","#,
+        r#""release":"1.0.0","capabilities":{"cli":["list"]},"#,
+        1,
+    );
+    // This world's settings hold no source, so the declared one is never approved.
+    let world = pager_as(World::start(), &manifest, &["heard"]);
+    let mut client = world.rig.client();
+    let first = watch(&world, &mut client, 1);
+    let link = |panel: &combine_protocol::PanelSummary| {
+        panel.plugin.as_ref().unwrap().source_approval.clone()
+    };
+    assert_eq!(link(entry(&first, "heard")), None, "only a failed panel");
+    load_two_pages(&world, &mut client);
+
+    start_refresh(&world);
+    answer_and_follow(&world, 3, "d2");
+    answer_and_follow(&world, 4, "d3");
+    world.finish(5, &page_text(&["e", "e"], None));
+
+    let failed = world
+        .next(&client, ANSWER_WAIT, |message| match message {
+            DaemonMessage::Panels(panels) if entry(panels, "heard").state == PanelState::Failed => {
+                Some(entry(panels, "heard").clone())
+            }
+            _ => None,
+        })
+        .expect("the failure is pushed");
+    assert_eq!(failed.error.as_ref().unwrap().code, "later_page_failed");
+    assert_eq!(
+        link(&failed),
+        Some(combine_protocol::PluginTarget {
+            name: "pager".into(),
+            scope: combine_protocol::PluginHome::Host {},
+        })
+    );
 }
 
 #[test]

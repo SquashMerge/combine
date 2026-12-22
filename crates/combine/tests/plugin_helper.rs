@@ -16,7 +16,7 @@ use std::time::Duration;
 use combine_cli::approvals::{display_entry, Confirm, ConfirmError};
 use combine_cli::plugins::{self, helper};
 use combine_cli::settings::{self, EntryState};
-use combine_cli::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile};
+use combine_cli::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
 use combine_protocol::{PluginHelperReply, PROTOCOL_VERSION};
 use combined::testing::ShortTempDir;
 use serde_json::{json, Value};
@@ -1274,6 +1274,64 @@ fn a_damaged_store_refuses_before_writing() {
         )
     );
     assert_eq!(scene.commit(&of, &digest), changed());
+    assert_eq!(scene.files(), before);
+}
+
+/// A trust.json with `room` bytes left under its 8 MiB limit, filled with value approvals.
+fn nearly_full_trust(room: usize) -> Vec<u8> {
+    const LEN: usize = 1_950;
+    let value = |n: usize, len: usize| format!("{n:08}{}", "x".repeat(len - 8));
+    let encode = |values: &mut dyn Iterator<Item = String>| {
+        let records: Vec<Value> = values
+            .map(|value| json!({ "space": "/work", "key": "jira.project", "value": value, "at_ms": 1 }))
+            .collect();
+        let file = json!({ "version": 1, "plugins": [], "manifests": [], "values": records });
+        let text = file.to_string();
+        parse_trust_file(text.as_bytes()).unwrap().encode()
+    };
+    let one = encode(&mut [value(0, LEN)].into_iter()).len();
+    let each = encode(&mut [value(0, LEN), value(1, LEN)].into_iter()).len() - one;
+    let target = TRUST_MAX_BYTES - room;
+    // `count` whole records, then one whose length makes up the rest.
+    let count = (target - one) / each;
+    let last = target - one - count * each + LEN;
+    let mut values = (0..count)
+        .map(|n| value(n, LEN))
+        .chain([value(count, last)]);
+    let text = encode(&mut values);
+    assert_eq!(text.len(), target);
+    text.into_bytes()
+}
+
+/// An install whose record would take trust.json over its limit is refused with the reason, and
+/// isn't blamed on the store folder.
+#[test]
+fn a_trust_file_with_no_room_refuses_an_install() {
+    let scene = Scene::new();
+    fs::create_dir_all(scene.cfg()).unwrap();
+    fs::write(scene.cfg().join("trust.json"), nearly_full_trust(40)).unwrap();
+    let before = scene.files();
+
+    let reply = scene.preview(&starter(host("linear")));
+    let said = sentence(&reply["outcome"]);
+    assert!(
+        said.starts_with(
+            "Combine couldn't prepare this install on this host: proposed trust.json cannot be used ("
+        ),
+        "{said}"
+    );
+    assert!(said.ends_with("Nothing was changed."), "{said}");
+    assert_eq!(reply["digest"], Value::Null);
+
+    let of = folder(&scene.plugin("acme", "1.0.0", json!({})));
+    let (_, digest) = scene.reviewed(&of);
+    assert_eq!(
+        sentence(&scene.commit(&of, &digest)),
+        format!(
+            "Combine couldn't write its files on this host: the new trust.json would be over {TRUST_MAX_BYTES} bytes. Nothing was changed."
+        )
+    );
+    // The staged store folder is taken back with the refused record.
     assert_eq!(scene.files(), before);
 }
 
