@@ -130,7 +130,8 @@ export interface LaterPages {
   held: HeldPage[];
   /** Listed pages the daemon no longer holds. */
   gone: DecimalU64[];
-  pulling: { token: number; resultId: DecimalU64 } | null;
+  /** `targetGeneration` is set for a staged replacement: the one announced when the pull was sent. */
+  pulling: { token: number; resultId: DecimalU64; targetGeneration?: DecimalU64 } | null;
   /** The `request_page` awaiting its answer and the accepted first-page announcement it used. */
   request: (PageOffer & { token: number; session: number; announcement: ResultAnnouncement }) | null;
   /** A page the daemon published that its announcement doesn't list yet. */

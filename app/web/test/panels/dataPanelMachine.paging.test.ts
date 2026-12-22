@@ -321,6 +321,32 @@ describe('the pages follow the first page', () => {
     expect(pagesOf(done.state.plugin)).toMatchObject({ held: [{ resultId: '22' }], problem: null });
   });
 
+  it('pulls a staged page again when the target moved on while its pull was out', () => {
+    const { state, token } = staged();
+    const moved = { targetGeneration: '2' as DecimalU64 };
+    const offered = drive(state, sync('20', ['21'], moved));
+    const refused = drive(offered.state, { kind: 'pageFetchFailed', token, code: 'result_gone', message: 'gone' });
+    oldListKept(refused.state);
+    expect(refused.state.plugin.failed).toBeNull();
+    const again = effectsOf(refused.effects, 'fetchPage');
+    expect(again.map((e) => e.resultId)).toEqual(['21']);
+    const gone = drive(refused.state, { kind: 'pageFetchFailed', token: again[0]!.token, code: 'result_gone', message: 'gone' });
+    expect(gone.state.plugin.failed).toMatchObject({ resultId: '20', stage: 'pages', page: '21' });
+    expect(gone.effects).toEqual([]);
+  });
+
+  it('records a gone page pulled under the target generation still announced', () => {
+    const { state, token } = staged();
+    const moved = { targetGeneration: '2' as DecimalU64 };
+    const offered = drive(state, sync('20', ['21'], moved));
+    const resent = drive(offered.state, { kind: 'pageFetchFailed', token, code: 'superseded', message: 'replaced' });
+    const next = effectsOf(resent.effects, 'fetchPage')[0]!.token;
+    const done = drive(resent.state, { kind: 'pageFetchFailed', token: next, code: 'result_gone', message: 'gone' });
+    oldListKept(done.state);
+    expect(done.state.plugin.failed).toMatchObject({ stage: 'pages', message: 'some loaded pages are no longer kept' });
+    expect(done.effects).toEqual([]);
+  });
+
   it('keeps a staged replacement across a target re-offer', () => {
     const { state, token } = staged();
     const offered = drive(state, sync('20', ['21'], { targetGeneration: '2' as DecimalU64 }));

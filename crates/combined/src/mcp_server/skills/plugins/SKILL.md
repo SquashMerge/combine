@@ -128,7 +128,7 @@ A View's automatic `refresh` requires a current authorized first-page draw. It c
 
 Problems are reported with these codes: `plugin_missing`, `plugin_wrong_major`, `plugin_unavailable`, `lockfile_mismatch`, `lockfile_unusable`, `unknown_panel_type`, `untrusted`, `invalid_params`, `settings_unusable` and `kind_missing`.
 
-Follow a plugin panel with `panel_status` and `list_panels`. `update_panel` changes only its title, and `remove_panel` deletes its folder.
+Follow a plugin panel with `panel_status` and `list_panels`. `update_panel` changes only its title, and `remove_panel` deletes its folder. A `later_page_failed` error from `panel_status` means a background refresh couldn't load a later page again, and the old list still stands.
 
 ## In the app
 

@@ -857,7 +857,7 @@ function settleStaged(
     const effects = [...decision.effects];
     let { nextToken } = state;
     if (pages.pulling === null) {
-      pages.pulling = { token: nextToken, resultId: next };
+      pages.pulling = { token: nextToken, resultId: next, targetGeneration: announcement?.targetGeneration };
       effects.push({ kind: 'fetchPage', token: nextToken, resultId: next });
       nextToken += 1;
     } else if (pages.announced === staged.announced && held.length === staged.held.length) {
@@ -989,9 +989,11 @@ function pageFetchFailed(state: DataState, token: number, code: string | null, m
   const { rendering } = state.plugin;
   const staged = rendering?.staged;
   if (rendering != null && staged?.pulling?.token === token) {
-    const { resultId } = staged.pulling;
+    const { resultId, targetGeneration } = staged.pulling;
+    // A dependent list's daemon refuses a pull once its target has moved on, though the page is kept.
+    const overtaken = code === RESULT_GONE && listedAnnouncement(state)?.targetGeneration !== targetGeneration;
     // A page that is no longer listed was replaced, so what is listed now is pulled instead.
-    if (code === 'superseded' || !staged.announced.includes(resultId)) {
+    if (code === 'superseded' || overtaken || !staged.announced.includes(resultId)) {
       return { state: withStaged(state, rendering, { ...staged, pulling: null }), effects: [] };
     }
     const why = code === RESULT_GONE ? 'some loaded pages are no longer kept' : message;
