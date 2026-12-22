@@ -342,6 +342,21 @@ it('drops on dismissal only the successes that were at the top of the view', asy
   expect(texts()).toEqual([expect.stringContaining('Unreadable')]);
 });
 
+it('scrolls the notices back to a new one', async () => {
+  await mount();
+  await openManage();
+  click('Close space…', row());
+  await result(await call(2, { type: 'preview_close' }), preview());
+  click('Close space');
+  const close = await call(3, { type: 'close' });
+  const pane = document.querySelector('.space-management__notices')!;
+  pane.scrollTop = 400;
+  await result(close, { type: 'closed', space: managed, ended_count: 0 });
+  expect(document.querySelector('.space-management__notices')).toBe(pane);
+  expect(pane.textContent).toContain('Closed <Build>');
+  expect(pane.scrollTop).toBe(0);
+});
+
 it('keeps a success that was below another when the view opened', async () => {
   await mount();
   await openNewThroughBrowse();

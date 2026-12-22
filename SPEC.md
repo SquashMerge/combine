@@ -10,7 +10,7 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 
 - **Create checks the folder itself.** Create was disabled until a Browse had succeeded, and nothing said so. It is now available whenever no request is running: it names a missing name or folder, and browses a typed folder before it sends the create. Editing the name or folder before the create is sent cancels it, even if the edit is undone.
 - **No herdr space IDs on screen.** The space list, the close question and the notices show a space's name and folder. A space without a name shows its folder's name; one with neither shows "Unnamed space" and "No folder". Requests still target the exact ID. The daemon names a dependent terminal's space the same way, where it sent the ID before.
-- **A success stays in its view.** Notices sit above the scrolling part of the view, newest first. Dismissing the view drops a plain success that has been at its top, where it was in sight. Failures, incomplete results and results that arrive after the dismissal are shown in the rail, as before.
+- **A success stays in its view.** Notices sit above the scrolling part of the view, newest first, and a new one scrolls their own pane to its top. Dismissing the view drops a plain success that has been at its top, where it was in sight. Failures, incomplete results and results that arrive after the dismissal are shown in the rail, as before.
 
 **Changes from rev 147 (adopted tabs in space management, #441 image placeholders):**
 

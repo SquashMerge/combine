@@ -213,6 +213,15 @@ function ManagementDialog({
   );
 }
 
+/** The view's notices, newest first. A new one scrolls its pane back to the top, so it is in sight. */
+function NoticePane({ newest, children }: { newest: number | undefined; children: ReactNode }) {
+  const pane = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (pane.current !== null) pane.current.scrollTop = 0;
+  }, [newest]);
+  return <div ref={pane} className="space-management__notices">{children}</div>;
+}
+
 interface SpaceManagementProps {
   initialMode: ManagementMode;
   initialHost: HostId | null;
@@ -222,13 +231,14 @@ interface SpaceManagementProps {
   enterHeld(): boolean;
   port: SpaceManagementPort;
   renderNotices(messageOnly?: boolean): ReactNode;
+  newestNotice: number | undefined;
   shellRecovery: ReturnType<typeof useShellRecovery>;
   onNotice(notice: SpaceNotice): void;
   onDismiss(): void;
 }
 
 export function SpaceManagement(props: SpaceManagementProps) {
-  const { initialHost, initialMode, snapshot, renderNotices, onDismiss } = props;
+  const { initialHost, initialMode, snapshot, renderNotices, newestNotice, onDismiss } = props;
   const [choice, setChoice] = useState({ hostId: initialHost, revision: 0 });
   const chosen = useRef(choice);
   const [mode, setMode] = useState(initialMode);
@@ -270,7 +280,7 @@ export function SpaceManagement(props: SpaceManagementProps) {
         : `Waiting for a verified herdr-core instance on ${host.name}.`;
     return (
       <ManagementDialog title={mode === 'new' ? 'New space' : 'Manage spaces'} onEscape={onDismiss}>
-        <div className="space-management__notices">{renderNotices()}</div>
+        <NoticePane newest={newestNotice}>{renderNotices()}</NoticePane>
         <div className="space-management__body">
           {selector}
           <p role="status">{status}</p>
@@ -303,8 +313,8 @@ interface PreviewState {
 }
 
 function HostManagement({
-  origin, mode, setMode, selector, isCurrent, enterHeld, port, renderNotices, shellRecovery, onNotice, onDismiss,
-}: Pick<SpaceManagementProps, 'enterHeld' | 'port' | 'renderNotices' | 'shellRecovery' | 'onNotice' | 'onDismiss'> & {
+  origin, mode, setMode, selector, isCurrent, enterHeld, port, renderNotices, newestNotice, shellRecovery, onNotice, onDismiss,
+}: Pick<SpaceManagementProps, 'enterHeld' | 'port' | 'renderNotices' | 'newestNotice' | 'shellRecovery' | 'onNotice' | 'onDismiss'> & {
   origin: Origin;
   mode: ManagementMode;
   setMode(mode: ManagementMode): void;
@@ -565,7 +575,7 @@ function HostManagement({
       {...(asking ? { description: closeWarning } : {})}
       onEscape={asking ? cancelPreview : onDismiss}
     >
-      <div className="space-management__notices">{renderNotices(asking)}</div>
+      <NoticePane newest={newestNotice}>{renderNotices(asking)}</NoticePane>
       <div className="space-management__body" hidden={asking}>
         {selector}
         {writing && <p role="status">Waiting for {hostName}. Dismissing this view will not cancel the request.</p>}

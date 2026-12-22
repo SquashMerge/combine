@@ -2530,6 +2530,7 @@ export function App({
         isOpen={() => managementViewRef.current === managementView}
         enterHeld={() => enterDown.current}
         renderNotices={renderManagementNotices}
+        newestNotice={spaceNotices[0]?.id}
         shellRecovery={shellRecovery}
         onNotice={reportSpaceNotice}
         onDismiss={dismissManagement}
