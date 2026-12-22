@@ -109,7 +109,7 @@ Setup changes the host install only. A project install of the matching major win
 
 ## 3. Configure the daemon (optional)
 
-`combined` reads `~/.config/combine/daemon.json` if it exists. With no file, every default applies and fits a normal install — skip this step if you don't need custom paths. Every field is optional and every path must be absolute:
+`combined` reads `~/.config/combine/daemon.json` if it exists. With no file, every default applies and fits a normal install — skip this step if you don't need custom paths. If you create it, `"version": 1` is required. Every other field is optional, and every path must be absolute:
 
 ```json
 {
