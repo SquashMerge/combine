@@ -6,10 +6,10 @@ import { flushSync } from 'react-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createViewActionDispatcher } from '../../../src/panels/viewActionDispatcher';
 import { View } from '../../../src/renderers/view/View';
+import type { RowAnchor, RowAnchorAccess } from '../../../src/renderers/view/rowAnchors';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
+import { geometry, HEIGHT, ROW } from '../../support/viewGeometry';
 
-const HEIGHT = 112;
-const ROW = 28;
 const text = (value: string) => ({ node: 'text', value });
 const list = (item: unknown, on?: unknown) => ({ node: 'list', item, ...(on === undefined ? {} : { on }) });
 const copy = (value: string) => [{ type: 'copy', value }];
@@ -17,54 +17,6 @@ const records = (count: number) => Array.from({ length: count }, (_, i) => ({ na
 
 function show(view: unknown, rows: readonly unknown[], interaction?: ViewInteraction, nowMs = 0) {
   return <View view={view} records={rows} nowMs={nowMs} zone={0} interaction={interaction} />;
-}
-
-function geometry({ observe = true, height = HEIGHT, width = 640, size = () => ROW }:
-  { observe?: boolean; height?: number; width?: number; size?: (index: number) => number } = {}) {
-  const dimensions = { height, width };
-  const observers = new Map<ResizeObserverCallback, Set<Element>>();
-  const disconnect = vi.fn();
-  vi.stubGlobal('ResizeObserver', observe ? class {
-    private targets = new Set<Element>();
-    constructor(private notify: ResizeObserverCallback) { observers.set(notify, this.targets); }
-    observe(element: Element) { this.targets.add(element); }
-    unobserve(element: Element) { this.targets.delete(element); }
-    disconnect() { disconnect(); observers.delete(this.notify); }
-  } : undefined);
-
-  const clientSize = (name: 'clientHeight' | 'clientWidth', dimension: 'height' | 'width') => {
-    const fallback = Object.getOwnPropertyDescriptor(HTMLElement.prototype, name)
-      ?? Object.getOwnPropertyDescriptor(Element.prototype, name);
-    vi.spyOn(HTMLElement.prototype, name, 'get').mockImplementation(function (this: HTMLElement) {
-      return this.isConnected && this.classList.contains('combine-view__list-scroll')
-        ? dimensions[dimension] : fallback?.get?.call(this);
-    });
-  };
-  clientSize('clientHeight', 'height');
-  clientSize('clientWidth', 'width');
-  const rect = HTMLElement.prototype.getBoundingClientRect;
-  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-    if (this.isConnected) {
-      if (this.classList.contains('combine-view__list-scroll')) {
-        return new DOMRect(0, 0, dimensions.width, dimensions.height);
-      }
-      if (this.classList.contains('combine-view__list-item')) {
-        const host = this.parentElement!.parentElement!;
-        return new DOMRect(0, parseFloat(this.style.top) - host.scrollTop, dimensions.width,
-          size(Number(this.dataset.viewIndex)));
-      }
-    }
-    return rect.call(this);
-  });
-  return {
-    dimensions, observers, disconnect,
-    notify: () => act(() => {
-      for (const [notify, targets] of observers) {
-        const entries = [...targets].map((target) => ({ target })) as ResizeObserverEntry[];
-        notify(entries, {} as ResizeObserver);
-      }
-    }),
-  };
 }
 
 afterEach(() => {
@@ -729,4 +681,187 @@ it('reveals a remeasured selection only when it was in view, without moving acti
   expect(selected()).toBe(row(8));
   expect(document.activeElement).toBe(focus);
   expect(interaction.send).not.toHaveBeenCalled();
+});
+
+/** The panel's side of the reading position: one anchor, and each draw's row keys. */
+function readingPosition() {
+  let kept: RowAnchor | undefined;
+  return (rows: readonly { name: string }[]): RowAnchorAccess => ({
+    keyAt: (at) => rows[Number(at.slice(1))]?.name ?? null,
+    read: () => kept,
+    write: (anchor) => { kept = anchor; },
+  });
+}
+
+const named = (...numbers: number[]) => numbers.map((n) => ({ name: `Item ${n}` }));
+const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+const rowNamed = (name: string) => items().find((item) => item.textContent === name);
+const offsetOf = (name: string) => top(rowNamed(name)!) - viewport().scrollTop;
+const holding = (held: string): ViewInteraction['selection'] => ({ pointer: '/name', held, canClear: () => true });
+
+/** A list that each new draw replaces, as a panel does, with rows taller than their estimate. */
+function replaceable(first: readonly number[], held?: string, {
+  size = () => 40, on, detailRows = false,
+}: { size?: (index: number) => number; on?: unknown; detailRows?: boolean } = {}) {
+  const sizes = geometry({ size });
+  const access = readingPosition();
+  let draws = 0;
+  const interaction = { ...gestures(held === undefined ? undefined : holding(held)), detailRows };
+  const drawn = (numbers: readonly number[], selection = interaction.selection, key = draws) => {
+    const rows = named(...numbers);
+    return (
+      <>
+        <button type="button">Elsewhere</button>
+        <View key={key} view={list(text('/name'), on)} records={rows} nowMs={0} zone={0}
+          interaction={{ ...interaction, selection }} rowAnchor={access(rows)} />
+      </>
+    );
+  };
+  const view = render(drawn(first));
+  return {
+    measure: sizes.notify,
+    send: interaction.send,
+    replace(numbers: readonly number[]) {
+      draws += 1;
+      view.rerender(drawn(numbers));
+    },
+    /** The same draw with other records or another held selection. */
+    update: (numbers: readonly number[], selection?: ViewInteraction['selection']) =>
+      view.rerender(drawn(numbers, selection ?? interaction.selection)),
+  };
+}
+
+/** Scrolls so that the named row starts 10 px above the viewport. */
+function readFrom(name: string) {
+  for (let guard = 0; guard < 5 && (rowNamed(name) === undefined || offsetOf(name) !== -10); guard += 1) {
+    scroll(rowNamed(name) === undefined ? Number(name.slice(5)) * 40 : top(rowNamed(name)!) + 10);
+  }
+  expect(offsetOf(name)).toBe(-10);
+}
+
+it('keeps the reading position across a replacement', () => {
+  const site = replaceable(range(0, 100), 'Item 2');
+  readFrom('Item 40');
+  const elsewhere = screen.getByRole('button', { name: 'Elsewhere' });
+  elsewhere.focus();
+
+  site.replace([...range(200, 230), ...range(0, 100)]);
+
+  expect(offsetOf('Item 40')).toBe(-10);
+  expect(rowNamed('Item 2')).toBeUndefined();
+  expect(document.activeElement).toBe(elsewhere);
+});
+
+it('keeps the reading position across two replacements with no user action', () => {
+  const site = replaceable(range(0, 100), 'Item 2');
+  readFrom('Item 40');
+
+  site.replace(range(0, 100).filter((n) => n !== 40));
+  expect(offsetOf('Item 41')).toBe(-10);
+
+  site.replace([...range(200, 210), ...range(0, 100).filter((n) => n !== 40), 40]);
+  expect(offsetOf('Item 41')).toBe(-10);
+  expect(rowNamed('Item 40')).toBeUndefined();
+});
+
+it('anchors on the selected row when it was in view', () => {
+  const site = replaceable(range(0, 100), 'Item 41');
+  scroll(40 * 40);
+  const offset = offsetOf('Item 41');
+
+  site.replace([...range(0, 41), ...range(200, 205), ...range(41, 100)]);
+
+  expect(offsetOf('Item 41')).toBe(offset);
+});
+
+it('lets a scroll after a replacement stand, and anchors the next one there', () => {
+  const site = replaceable(range(0, 100), 'Item 2');
+  readFrom('Item 40');
+  site.replace([...range(200, 205), ...range(0, 100)]);
+
+  readFrom('Item 60');
+  site.update([...range(200, 205), ...range(0, 100)]);
+  expect(offsetOf('Item 60')).toBe(-10);
+
+  site.replace(range(0, 100));
+  expect(offsetOf('Item 60')).toBe(-10);
+});
+
+it('reveals a newly held row after a replacement', () => {
+  const site = replaceable(range(0, 100), 'Item 2');
+  readFrom('Item 40');
+  site.replace([...range(200, 205), ...range(0, 100)]);
+
+  site.update([...range(200, 205), ...range(0, 100)], holding('Item 80'));
+
+  expect(rowNamed('Item 80')?.getAttribute('aria-current')).toBe('true');
+  expect(offsetOf('Item 80')).toBeGreaterThanOrEqual(0);
+  expect(offsetOf('Item 80') + 40).toBeLessThanOrEqual(HEIGHT);
+});
+
+it('reveals the held row again when the records change in place after a replacement', () => {
+  const site = replaceable(range(0, 100), 'Item 2');
+  readFrom('Item 40');
+  site.replace(range(0, 100));
+  expect(rowNamed('Item 2')).toBeUndefined();
+
+  site.update(range(0, 101));
+
+  expect(offsetOf('Item 2')).toBeGreaterThanOrEqual(0);
+});
+
+it('starts at the top and reveals as before when no row survives a replacement', () => {
+  const site = replaceable(range(0, 100), 'Item 250');
+  readFrom('Item 40');
+
+  site.replace(range(200, 300));
+
+  expect(offsetOf('Item 250')).toBeGreaterThanOrEqual(0);
+  expect(offsetOf('Item 250') + 40).toBeLessThanOrEqual(HEIGHT);
+});
+
+it('writes the placed row and its offset while a replacement is too short to put it there', () => {
+  const site = replaceable(range(0, 100));
+  readFrom('Item 90');
+
+  site.replace(range(0, 92));
+  expect(offsetOf('Item 90')).toBe(HEIGHT - 2 * 40);
+
+  site.replace(range(0, 100));
+  expect(offsetOf('Item 90')).toBe(-10);
+});
+
+// Both moves land on a row already wholly in view, so nothing scrolls: only the move itself can
+// end the hold. A row that then grows above the held one tells whether it did.
+it.each([
+  {
+    name: 'a key move',
+    moveFrom: () => { key(rowNamed('Item 41')!, 'ArrowDown'); },
+    moved: () => { expect(document.activeElement).toBe(rowNamed('Item 42')); },
+  },
+  {
+    name: 'a click that opens the row',
+    moveFrom: () => { fireEvent.click(rowNamed('Item 42')!); },
+    moved: (send: ReturnType<typeof replaceable>['send']) => { expect(send).toHaveBeenCalledOnce(); },
+  },
+])('stops holding the placed row after $name', ({ moveFrom, moved }) => {
+  let grown = -1;
+  const site = replaceable(range(0, 100), 'Item 41', {
+    size: (index) => index === grown ? 42 : 40,
+    on: { click: [{ type: 'select', value: '/name' }] },
+    detailRows: true,
+  });
+  readFrom('Item 40');
+  site.replace([...range(200, 205), ...range(0, 100)]);
+  expect(offsetOf('Item 41')).toBe(30);
+  const scrolled = viewport().scrollTop;
+
+  moveFrom();
+  moved(site.send);
+  expect(viewport().scrollTop).toBe(scrolled);
+  grown = indexOf(rowNamed('Item 40')!);
+  site.measure();
+
+  // The first visible row stays where it is, as it does with no replacement behind it.
+  expect([offsetOf('Item 40'), offsetOf('Item 41')]).toEqual([-10, 32]);
 });

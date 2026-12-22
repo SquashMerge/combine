@@ -2,15 +2,15 @@ import { type DecimalU64, compareDecimalU64 } from './ids';
 import {
   type LayoutOp,
   type LayoutSnapshot,
+  SPLIT_RATIO,
   type SplitDirection,
   layoutTiles,
-  opTiles,
+  opsTilesHeld,
 } from './layout';
 
 export const STALE_NOTICE = "Layout changed elsewhere; your change wasn't applied.";
 
 const STALE_LAYOUT = 'stale_layout';
-const SPLIT_RATIO = 0.5;
 
 export type SendMutation = (base: DecimalU64, ops: LayoutOp[]) => Promise<DecimalU64>;
 
@@ -24,18 +24,31 @@ export interface LayoutQueueOptions {
  * What the held layout must show for an intent to be sent: `tile` exists and, when `panel` is
  * set, holds that panel. Checked before the first send and before a stale retry, so an intent
  * made against a layout another client has since changed is dropped rather than applied to
- * whatever the daemon finds.
+ * whatever the daemon finds. `exactly` asks for more: the tile's panels equal that list, in
+ * order, so a batch that closes a tile or places a tab by index never meets a tile that changed.
  */
-interface Requirement {
+export interface LayoutRequirement {
   tile: string;
   panel?: string;
+  exactly?: readonly string[];
 }
+
+/**
+ * The ops for an intent, worked out from the snapshot it is about to be sent against. `none` when
+ * that layout leaves nothing to change, `stale` when it no longer takes the change.
+ */
+export type Replan = (snapshot: LayoutSnapshot) => LayoutOp[] | 'none' | 'stale';
 
 interface Intent {
   ops: LayoutOp[];
-  requires: Requirement[];
+  /** Replaces `ops` before the first send and before a stale retry, once `requires` holds. */
+  replan?: Replan;
+  requires: LayoutRequirement[];
   stale: boolean;
-  /** Called when the intent is given up on instead of applied, after its notice if it has one. */
+  /**
+   * Called when the intent is given up on instead of applied, after its notice if it has one, or
+   * when `replan` leaves nothing to send.
+   */
   onRefused?: () => void;
   /** Called when the daemon has applied the intent: its reply arrived with the layout holding it. */
   onApplied?: () => void;
@@ -85,9 +98,21 @@ export class LayoutQueue {
     this.newTileId = newTileId;
   }
 
-  enqueue(ops: LayoutOp[], requires: Requirement[] = [], onRefused?: () => void, onApplied?: () => void): void {
+  /** A fresh ID, a different one on each call, for a tile a caller's own batch creates. */
+  nextTileId(): string {
+    return this.newTileId();
+  }
+
+  enqueue(
+    ops: LayoutOp[],
+    requires: LayoutRequirement[] = [],
+    onRefused?: () => void,
+    onApplied?: () => void,
+    replan?: Replan,
+  ): void {
     this.intents.push({
       ops,
+      ...(replan === undefined ? {} : { replan }),
       requires,
       stale: false,
       ...(onRefused === undefined ? {} : { onRefused }),
@@ -253,21 +278,32 @@ export class LayoutQueue {
     const { held } = this;
     if (held === null) return;
     const tiles = layoutTiles(held.root);
-    const holds = ({ tile, panel }: Requirement): boolean => {
+    const holds = ({ tile, panel, exactly }: LayoutRequirement): boolean => {
       const found = tiles.get(tile);
-      return found !== undefined && (panel === undefined || found.panels.includes(panel));
+      return (
+        found !== undefined &&
+        (panel === undefined || found.panels.includes(panel)) &&
+        (exactly === undefined ||
+          (found.panels.length === exactly.length && found.panels.every((p, i) => p === exactly[i])))
+      );
     };
-    if (
-      !intent.ops.every((op) => opTiles(op).every((tile) => tiles.has(tile))) ||
-      !intent.requires.every(holds)
-    ) {
+    if (!intent.requires.every(holds)) {
+      this.refuse(intent, STALE_NOTICE);
+      return;
+    }
+    const ops = intent.replan === undefined ? intent.ops : intent.replan(held);
+    if (ops === 'none') {
+      intent.onRefused?.();
+      return;
+    }
+    if (ops === 'stale' || !opsTilesHeld(ops, tiles)) {
       this.refuse(intent, STALE_NOTICE);
       return;
     }
     const flight: InFlight = { intent, base: held.layoutRevision, request: null };
     this.flight = flight;
     const generation = this.generation;
-    this.send(flight.base, intent.ops).then(
+    this.send(flight.base, ops).then(
       (request) => {
         if (generation !== this.generation) return;
         flight.request = request;

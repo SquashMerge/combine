@@ -94,6 +94,7 @@ impl Env {
             new_tile: "side".to_string(),
             ratio: Ratio::new(0.5).unwrap(),
             panel: None,
+            new_first: false,
         }];
         assert_eq!(env.mutate(&mut client, 2, 0, split).layout_revision, 1);
         assert!(wait_until(ANSWER_WAIT, || env.writes() == 1));

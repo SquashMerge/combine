@@ -74,6 +74,14 @@ import {
   terminalTabId,
   terminalTabLabel,
 } from '../model/terminalTabs';
+import {
+  type DragSource,
+  type DropTarget,
+  currentSource,
+  hasMoveTarget,
+  moveKind,
+  moveTargets,
+} from '../model/tileDrop';
 import { AddTerminalMenu } from './AddTerminalMenu';
 import { ApproveSheet } from './ApproveSheet';
 import { busyKey, busyPanelsOf } from './busyPanels';
@@ -89,6 +97,8 @@ import {
   listedTerminal,
   recoveryEndQuestion,
 } from './endQuestion';
+import { addButtonOf, giveFocusTo } from './dialogFocus';
+import { MovePicker } from './MovePicker';
 import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
 import { Notices } from './Notices';
@@ -104,7 +114,6 @@ import {
   DependentEndList, SpaceManagement, SpaceManagementNotice, useShellRecovery,
 } from './SpaceManagement';
 import { Plugins, type PluginsOpening } from './Plugins';
-import { addButtonOf } from './dialogFocus';
 import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
@@ -390,6 +399,12 @@ export function App({
   const returnManagementFocus = useRef<HTMLElement | null>(null);
   const nextManagementId = useRef(0);
   const [spaceNotices, setSpaceNotices] = useState<{ id: number; notice: SpaceNotice }[]>([]);
+  /** The notices the open management view has drawn at the top, where they are in sight. */
+  const noticesInView = useRef<ReadonlySet<number>>(new Set());
+  useLayoutEffect(() => {
+    const top = spaceNotices[0];
+    if (managementView !== null && top !== undefined) noticesInView.current = new Set([...noticesInView.current, top.id]);
+  }, [managementView, spaceNotices]);
   const shellRecovery = useShellRecovery();
   const checkingRecovery = useRef<ConfirmEnd | null>(null);
   useLayoutEffect(() => {
@@ -467,6 +482,9 @@ export function App({
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
   const [busyTerminals, setBusyTerminals] = useState<ReadonlySet<string>>(new Set());
   const [focusIntent, setFocusIntent] = useState<FocusIntent | null>(null);
+  const [movePicker, setMovePicker] = useState<{ space: SpaceKey; source: DragSource; keyHeld: boolean } | null>(null);
+  // The tile a picked move put its tab in, until that tile is drawn and its + can take the focus.
+  const [moveFocus, setMoveFocus] = useState<{ space: string; tile: string } | null>(null);
   // The newest intent made, at once: a re-pin made in the same handler as its pick reads it.
   const focusIntentRef = useRef<FocusIntent | null>(null);
   // The focus state by the newest accepted events, rendered or not (set once the hooks it reads exist).
@@ -507,7 +525,7 @@ export function App({
   const selectedIdRef = useRef<string | null>(null);
   const busyTerminalsRef = useRef<ReadonlySet<string>>(new Set());
   const lastAgentsRef = useRef<LastAgents>(lastAgents);
-  // Whether the chooser or the picker is shown: focus entering a tile then is the dialog handing it
+  // Whether the chooser or a picker is shown: focus entering a tile then is the dialog handing it
   // back, not the user choosing an agent.
   const dialogShown = useRef(false);
   // Whether Enter is down now. A question asked for by a key (not the pointer) while Enter is down
@@ -1257,7 +1275,18 @@ export function App({
       setChooser((current) => (current !== null && current.awaitingSplit ? { ...current, awaitingSplit: false } : current));
     }
   }, [chooserTileAcknowledged]);
-  dialogShown.current = shownChooser !== null || shownPicker !== null || managementView !== null || pluginsView !== null;
+  // The move picker is dropped, as a Cancel, on the same terms, and once its source is gone.
+  const moveSource =
+    movePicker !== null && layout.snapshot !== null && layoutEditable && selected !== null && sameSpace(movePicker.space, selected)
+      ? currentSource(layout.snapshot.root, movePicker.source, restoredTiles?.activeTabs ?? NO_TABS)
+      : null;
+  const shownMovePicker = movePicker === null || moveSource === null ? null : { ...movePicker, source: moveSource };
+  const moveDropped = movePicker !== null && shownMovePicker === null;
+  useEffect(() => {
+    if (moveDropped) setMovePicker(null);
+  }, [moveDropped]);
+  dialogShown.current = shownChooser !== null || shownPicker !== null || shownMovePicker !== null
+    || managementView !== null || pluginsView !== null;
 
   const shownQuestion =
     confirmClose !== null && layoutEditable && questionStillMatches(panelList, confirmClose)
@@ -1482,6 +1511,64 @@ export function App({
     },
     [changeSpaceState, layout, layoutEditable, selectSpace, selectedId],
   );
+
+  // A dropped tab or tile. Once applied, its destination shows it and becomes the focused tile; the
+  // keyboard focus stays where it is (#295).
+  const moveTo = useCallback(
+    (source: DragSource, target: DropTarget, then?: { onApplied: (tile: string) => void; onRefused: () => void }) => {
+      if (selected === null || !layoutEditable) return;
+      const space = selected;
+      layout.move(source, target, {
+        onApplied: (shows) => {
+          if (!mounted.current || selectedIdRef.current !== spaceKeyId(space)) return;
+          changeSpaceState(space, (state) => ({
+            ...state,
+            focusedTile: shows.tile,
+            activeTabs: dictWith(state.activeTabs, shows.tile, shows.panel),
+          }));
+          then?.onApplied(shows.tile);
+        },
+        ...(then === undefined ? {} : { onRefused: then.onRefused }),
+      });
+    },
+    [changeSpaceState, layout, layoutEditable, selected],
+  );
+
+  // A pick in the move picker is a drop, planned against the newest layout received. False when
+  // that layout no longer takes it, so the picker stays open.
+  const pickMove = (target: DropTarget, opener: Element | null): boolean => {
+    if (shownMovePicker === null) return false;
+    const { space } = shownMovePicker;
+    const current = layout.currentSnapshot(space);
+    if (current === null || current.readOnly) return false;
+    const source = currentSource(current.root, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS);
+    if (source === null || moveKind(current.root, source, target) !== 'move') return false;
+    moveTo(source, target, {
+      onApplied: (tile) => setMoveFocus({ space: spaceKeyId(space), tile }),
+      onRefused: () => giveFocusTo(null, opener),
+    });
+    return true;
+  };
+
+  useEffect(() => {
+    if (moveFocus === null) return;
+    setMoveFocus(null);
+    if (moveFocus.space === selectedId) giveFocusTo(null, addButtonOf(moveFocus.tile));
+  }, [moveFocus, selectedId]);
+
+  const openMovePicker = useCallback(
+    (space: SpaceKey, source: DragSource, opener: CloseOpener) => {
+      if (!layoutEditable || selectedId === null || spaceKeyId(space) !== selectedId) return;
+      setMovePicker({ space, source, keyHeld: opener === 'key' && enterDown.current });
+    },
+    [layoutEditable, selectedId],
+  );
+
+  // The name on a tab, as its tile's strip shows it.
+  const tabName = (panel: string): string => {
+    const entry = terminalTabs === null ? null : terminalTabEntry(panel, terminalTabs);
+    return entry === null ? tabLabel(panelList, panel) : terminalTabLabel(panel, entry);
+  };
 
   const openTerminal = useCallback(
     (space: SpaceKey, id: TermId) => {
@@ -1830,7 +1917,8 @@ export function App({
 
   function openManagement(mode: ManagementMode, host: HostId | null, opener: HTMLElement | null) {
     if (settingsOpen || detail?.claimed === true || confirmEnd !== null || shownQuestion !== null
-        || approveTarget !== null || shownChooser !== null || shownPicker !== null || pluginsViewRef.current !== null) return;
+        || approveTarget !== null || shownChooser !== null || shownPicker !== null || shownMovePicker !== null
+        || pluginsViewRef.current !== null) return;
     competeWithDetail();
     endChoices();
     const view = { id: ++nextManagementId.current, mode, host, opener: managementViewRef.current?.opener ?? opener };
@@ -1842,6 +1930,10 @@ export function App({
     returnManagementFocus.current = managementViewRef.current?.opener ?? managementTrigger.current;
     managementViewRef.current = null;
     setManagementView(null);
+    // Drop the plain successes the view has shown. Failures, and results that were never in sight, go to the rail.
+    const shown = noticesInView.current;
+    noticesInView.current = new Set();
+    setSpaceNotices((current) => current.filter(({ id, notice }) => notice.error || !shown.has(id)));
   }
 
   /** From the picker or the detail modal, that dialog is closed by the caller in the same handler. */
@@ -1851,7 +1943,7 @@ export function App({
   ) {
     if (settingsOpen || confirmEnd !== null || shownQuestion !== null || approveTarget !== null || shownChooser !== null
         || (from !== 'detail' && detail?.claimed === true) || (from !== 'picker' && shownPicker !== null)
-        || managementViewRef.current !== null || pluginsViewRef.current !== null) return;
+        || shownMovePicker !== null || managementViewRef.current !== null || pluginsViewRef.current !== null) return;
     competeWithDetail();
     endChoices();
     const view: PluginsView = {
@@ -1877,7 +1969,8 @@ export function App({
   function reportSpaceNotice(notice: SpaceNotice) {
     if (!mounted.current) return;
     const id = ++nextManagementId.current;
-    setSpaceNotices((current) => [{ id, notice }, ...current]);
+    setSpaceNotices((current) => [{ id, notice }, ...current.filter((entry) => !(
+      notice.list && entry.notice.list && entry.notice.target.hostId === notice.target.hostId))]);
   }
 
   function watchedForRecovery(question: EndQuestion): boolean {
@@ -1895,7 +1988,8 @@ export function App({
   function askRecoveryEnd(recovery: RecoveryEnd, preview: RecoveryPreview, key: boolean): boolean {
     if (terminalActionPort === undefined || checkingRecovery.current !== null || !watchedForRecovery(recovery.question)
         || confirmEnd !== null || settingsOpen || detail?.claimed === true || shownQuestion !== null
-        || approveTarget !== null || shownPicker !== null || shownChooser !== null || modalPanel !== null
+        || approveTarget !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
+        || pluginsViewRef.current !== null || modalPanel !== null
         || busyTerminalsRef.current.has(terminalKey(recovery.target.hostId, recovery.remaining.id))) return false;
     const question = currentRecovery(recovery);
     if (question === null) return false;
@@ -2025,6 +2119,14 @@ export function App({
               ...(terminalEntry === null ? {} : { label: terminalTabLabel(panel, terminalEntry) }),
             },
       focusedTile: focusedTileData === undefined ? null : focusedId,
+      canMove: {
+        tab:
+          focusedId !== null && panel !== null &&
+          hasMoveTarget(shownLayout.root, { kind: 'tab', tile: focusedId, panel }),
+        tile:
+          focusedId !== null && panel !== null &&
+          hasMoveTarget(shownLayout.root, { kind: 'tile', tile: focusedId, shown: panel }),
+      },
       editable: layoutEditable,
     };
   }, [selected, shownLayout, hostConnected, layout.panels, panelList, restoredTiles, snapshot, layoutEditable, terminalTabs]);
@@ -2059,10 +2161,11 @@ export function App({
 
   const modalOpen =
     detail !== null || shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null
-    || modalPanel !== null || shownPicker !== null || shownChooser !== null || managementView !== null || pluginsView !== null;
+    || modalPanel !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
+    || managementView !== null || pluginsView !== null;
   overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownEndQuestion !== null
-    || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null || managementView !== null
-    || pluginsView !== null;
+    || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
+    || shownMovePicker !== null || managementView !== null || pluginsView !== null;
   const modalOpenRef = useRef(modalOpen);
   modalOpenRef.current = modalOpen;
   const openSettings = useCallback(() => {
@@ -2369,6 +2472,7 @@ export function App({
           onSplit={splitTile}
           onAddPanel={(tile) => selected !== null && openChooser(selected, tile, enterDown.current)}
           onClose={layout.close}
+          onMove={moveTo}
           onSetRatio={layout.setRatio}
           terminalPort={terminalPort}
           terminalTabs={terminalTabs}
@@ -2417,6 +2521,11 @@ export function App({
         onPinPanel={pinPanel}
         onReopenPanel={reopenPanel}
         onShowActiveTerminal={showActiveTerminalHere}
+        onMovePanel={(space, tile, panel, opener) => openMovePicker(space, { kind: 'tab', tile, panel }, opener)}
+        onMoveTile={(space, tile, opener) => {
+          const shown = palettePanels?.focused?.panel;
+          if (shown !== undefined) openMovePicker(space, { kind: 'tile', tile, shown }, opener);
+        }}
         addTerminal={addTerminalSpace}
         onAddTerminal={openAddTerminal}
         onAddPanel={(space, tile, opener) => openChooser(space, tile, opener === 'key' && enterDown.current)}
@@ -2578,6 +2687,16 @@ export function App({
           })}
         />
       )}
+      {shownMovePicker !== null && layout.snapshot !== null && (
+        <MovePicker
+          source={shownMovePicker.source}
+          groups={moveTargets(layout.snapshot.root, shownMovePicker.source, restoredTiles?.activeTabs ?? NO_TABS)}
+          nameOf={tabName}
+          keyHeld={shownMovePicker.keyHeld}
+          onPick={pickMove}
+          onClose={() => setMovePicker(null)}
+        />
+      )}
       {approveTarget !== null && panelPort !== undefined && selected !== null && sameSpace(approveTarget.space, selected) && (
         <ApproveSheet
           key={`${spaceKeyId(approveTarget.space)}/${approveTarget.panel}`}
@@ -2608,6 +2727,7 @@ export function App({
         isOpen={() => managementViewRef.current === managementView}
         enterHeld={() => enterDown.current}
         renderNotices={renderManagementNotices}
+        newestNotice={spaceNotices[0]?.id}
         shellRecovery={shellRecovery}
         onNotice={reportSpaceNotice}
         onDismiss={dismissManagement}

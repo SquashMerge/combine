@@ -1,5 +1,7 @@
-import { useMemo } from 'react';
+import { type MouseEvent, useMemo, useRef } from 'react';
 import { useSplitResize, type SetRatio } from './useSplitResize';
+import { useTileDrag, type TileDrag } from './useTileDrag';
+import { type DragSource, type DropTarget, moveKind } from '../model/tileDrop';
 import type { Dict } from '../model/dict';
 import type { TermId } from '../model/ids';
 import { type LayoutNode, type LayoutSnapshot, type SplitDirection, layoutTiles, shownTab } from '../model/layout';
@@ -58,6 +60,8 @@ interface TileTreeProps {
   /** Opens the tile chooser for the tile; the + after the tablist is drawn only with it and a panel port. */
   onAddPanel?: (tile: string) => void;
   onClose: (tile: string) => void;
+  /** Moves a dragged tab or tile; without it nothing can be dragged. */
+  onMove?: (source: DragSource, target: DropTarget) => void;
   /** Sends a split's new ratio; the dividers are drawn without it, but do nothing. */
   onSetRatio?: SetRatio;
   terminalPort: TerminalPort;
@@ -98,8 +102,9 @@ interface TileTreeProps {
   actionError?: string | null;
 }
 
-type NodeProps = Omit<TileTreeProps, 'layout' | 'notice' | 'relatedNotice' | 'error' | 'actionError'> & {
+type NodeProps = Omit<TileTreeProps, 'layout' | 'notice' | 'relatedNotice' | 'error' | 'actionError' | 'onMove'> & {
   node: LayoutNode;
+  drag: TileDrag;
   closable: boolean;
   /** Every tab the layout holds. */
   openTabs: ReadonlySet<string>;
@@ -319,6 +324,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     busyPanels,
     offline = null,
     readOnly,
+    drag,
   } = rest;
   const offlineTitle = offline === null ? undefined : OFFLINE_TITLE[offline];
   // An offline layout disables the tab controls with its reason; a read-only layout disables × and Pin.
@@ -335,15 +341,30 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
         : null
       : terminalTabEntry(id, terminalTabs);
   const activeEntry = active === null ? null : terminalEntry(active);
+  const source = drag.drag?.source;
+  const tileDragged = source?.kind === 'tile' && source.tile === node.id;
+  const tabDragged = (panel: string): true | undefined =>
+    source?.kind === 'tab' && source.tile === node.id && source.panel === panel ? true : undefined;
+  const clickTab = (event: MouseEvent<HTMLElement>, panel: string): void => {
+    if (drag.swallowClick(event)) {
+      event.stopPropagation();
+      return;
+    }
+    onSelectTab(node.id, panel);
+  };
   return (
     <div
       className="tile"
       data-tile-id={node.id}
+      data-dragging={tileDragged ? 'true' : undefined}
       aria-current={focused ? 'true' : undefined}
-      onClick={() => onFocus(node.id)}
+      onClick={(event) => {
+        if (drag.swallowClick(event)) return;
+        onFocus(node.id);
+      }}
       onFocus={() => onFocusIn?.(node.id)}
     >
-      <div className="tile-bar">
+      <div className="tile-bar" {...drag.barHandle(node.id, active, node.panels.length)}>
         <div role="tablist" aria-label={`Panels of ${node.id}`}>
           {node.panels.map((panel) => {
             const terminalTab = terminalEntry(panel);
@@ -358,7 +379,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                     data-panel-id={panel}
                     data-panel-entry={terminalTabKind(terminalTab)}
                     aria-selected={panel === active}
-                    onClick={() => onSelectTab(node.id, panel)}
+                    data-dragging={tabDragged(panel)}
+                    {...drag.tabHandle(node.id, panel)}
+                    onClick={(event) => clickTab(event, panel)}
                   >
                     {label}
                   </button>
@@ -392,7 +415,9 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                   data-panel-id={panel}
                   data-panel-entry={panelPort === undefined ? undefined : tabEntry.kind}
                   aria-selected={panel === active}
-                  onClick={() => onSelectTab(node.id, panel)}
+                  data-dragging={tabDragged(panel)}
+                  {...(busy ? {} : drag.tabHandle(node.id, panel))}
+                  onClick={(event) => clickTab(event, panel)}
                 >
                   <MarkedTextView text={labelMarked} />
                 </button>
@@ -527,7 +552,15 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   );
 }
 
-export function TileTree({ layout, notice, relatedNotice, error, actionError = null, ...rest }: TileTreeProps) {
+export function TileTree({ layout, notice, relatedNotice, error, actionError = null, onMove, ...rest }: TileTreeProps) {
+  const main = useRef<HTMLElement>(null);
+  const drag = useTileDrag({
+    layout: main,
+    enabled: onMove !== undefined && (rest.offline ?? null) === null && !layout.readOnly,
+    kindOf: (source, target) => moveKind(layout.root, source, target),
+    onDrop: (source, target) => onMove?.(source, target),
+  });
+  const preview = drag.drag?.preview ?? null;
   const dropped = layout.dropped?.message ?? null;
   const offline = rest.offline ?? null;
   const openTabs = useMemo(
@@ -536,6 +569,7 @@ export function TileTree({ layout, notice, relatedNotice, error, actionError = n
   );
   return (
     <main
+      ref={main}
       className="layout"
       aria-label="Layout"
       data-read-only={layout.readOnly ? 'true' : undefined}
@@ -580,8 +614,17 @@ export function TileTree({ layout, notice, relatedNotice, error, actionError = n
         closable={layout.root.type === 'split'}
         openTabs={openTabs}
         readOnly={layout.readOnly}
+        drag={drag}
         {...rest}
       />
+      {drag.drag !== null && (
+        <div className="tile-drop-layer" aria-hidden="true">
+          <div className="tile-drop-shield" />
+          {preview !== null && (
+            <div className="tile-drop-preview" data-zone={drag.drag.target?.zone} style={preview} />
+          )}
+        </div>
+      )}
     </main>
   );
 }

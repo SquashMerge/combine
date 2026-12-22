@@ -15,6 +15,7 @@ import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space } from '../support/snapshots';
+import { geometry } from '../support/viewGeometry';
 
 const PATH = '/src/alpha';
 const NATIVE = '7' as DecimalU64;
@@ -182,6 +183,8 @@ describe('App paging with a plugin-owned kind', () => {
 });
 
 describe('App paging and the selection', () => {
+  afterEach(() => vi.restoreAllMocks());
+
   it('keeps a page-2 selection through a refresh, and marks it again when Load more brings it back', async () => {
     const app = await mount();
     await app.draw('10', [row(1), row(2)], 'c2');
@@ -215,12 +218,132 @@ describe('App paging and the selection', () => {
     expect(app.panels.selections).toHaveLength(1);
   });
 
+  it('keeps a page-1 selection through a refresh that shrinks the list after Load more', async () => {
+    const app = await mount();
+    await app.draw('10', [row(1), row(2)], 'c2');
+    fireEvent.click(app.rowOf(1));
+    app.applied(app.panels.selections[0]!);
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await act(async () => app.panels.pageRequests[0]!.resolve({ outcome: 'published', resultId: '11' as DecimalU64 }));
+    await app.pullLater('10', '11', [row(3)], null);
+
+    await app.draw('20', [row(2)], null);
+    expect(screen.queryByText('Issue 1')).toBeNull();
+    expect(app.panels.selections).toHaveLength(1);
+  });
+
   it('selects a record of a later page with the ref the assembled list holds', async () => {
     const app = await mount();
     await app.draw('10', [row(1), row(2)], 'c2');
     await app.pullLater('10', '11', [row(3), row(4)], 'c3');
     fireEvent.click(app.rowOf(4));
     expect(app.panels.selections[0]).toMatchObject({ valueJson: JSON.stringify(ref(4)) });
+  });
+
+  /** Selects a row of page 2 and has the daemon apply it. */
+  async function selectedOnPageTwo() {
+    const app = await mount();
+    await app.draw('10', [row(1), row(2)], 'c2');
+    await app.pullLater('10', '11', [row(3)], null);
+    fireEvent.click(app.rowOf(3));
+    app.applied(app.panels.selections[0]!);
+    return app;
+  }
+  type Mounted = Awaited<ReturnType<typeof mount>>;
+  /** A background refresh: a new first page announced with its later page already published. */
+  async function refreshed(app: Mounted, first: string, records: JsonObject[], later: string, more: JsonObject[]) {
+    app.authority([summary(first, [later])], false);
+    await waitFor(() => expect(app.panels.resultSends.some((send) => send.resultId === first)).toBe(true));
+    await act(async () => app.panels.resultSends.find((send) => send.resultId === first)!
+      .resolve(page('a', first, records, 'c2')));
+    await waitFor(() => expect(app.panels.resultSends.some((send) => send.resultId === later)).toBe(true));
+    await act(async () => app.panels.resultSends.find((send) => send.resultId === later)!
+      .resolve(page('a', later, more, null)));
+  }
+  /** A refresh that leaves one complete page: whole-list evidence for Vanishing. */
+  async function shrunk(app: Mounted, resultId: string, records: JsonObject[]) {
+    app.authority([summary(resultId)]);
+    await waitFor(() => expect(app.panels.resultSends.some((send) => send.resultId === resultId)).toBe(true));
+    await act(async () => app.panels.resultSends.find((send) => send.resultId === resultId)!
+      .resolve(page('a', resultId, records, null)));
+    if (app.panels.kindSends.at(-1) !== undefined) await act(async () => app.panels.kindSends.at(-1)!.resolve(definition));
+  }
+
+  it('keeps a page-2 row marked through a background refresh', async () => {
+    const app = await selectedOnPageTwo();
+    await refreshed(app, '20', [row(9), row(1)], '21', [row(3), row(2)]);
+    expect(screen.getByText('Issue 9')).toBeTruthy();
+    expect(current(app.rowOf(3))).toBe(true);
+    expect(app.panels.selections).toHaveLength(1);
+  });
+
+  it('does not clear a removed selection of a list with later pages', async () => {
+    const app = await selectedOnPageTwo();
+    await refreshed(app, '20', [row(1), row(2)], '21', [row(4)]);
+    expect(screen.queryByText('Issue 3')).toBeNull();
+    await shrunk(app, '30', [row(1), row(2)]);
+    expect(screen.queryByText('Issue 4')).toBeNull();
+    expect(app.panels.selections).toHaveLength(1);
+  });
+
+  /** Shows the other space and comes back, under a new watch of this one. */
+  async function leaveAndReturn(app: Mounted) {
+    fireEvent.click(screen.getByRole('button', { name: 'beta' }));
+    expect(document.querySelector('section[data-panel-id="a"]')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+    await waitFor(() => expect(app.layouts.calls.filter((call) => call.kind === 'watch')).toHaveLength(3));
+    act(() => app.layouts.push(HOST_A, layout));
+  }
+
+  it('shows every loaded page and the marked row again after a space switch', async () => {
+    const app = await selectedOnPageTwo();
+    await leaveAndReturn(app);
+    const before = app.panels.resultSends.length;
+    app.authority([summary('10', ['11'])]);
+    await waitFor(() => expect(app.panels.resultSends.length).toBe(before + 1));
+    await act(async () => app.panels.resultSends.at(-1)!.resolve(page('a', '10', [row(1), row(2)], 'c2')));
+    await act(async () => app.panels.kindSends.at(-1)!.resolve(definition));
+    await waitFor(() => expect(app.panels.resultSends.length).toBe(before + 2));
+    await act(async () => app.panels.resultSends.at(-1)!.resolve(page('a', '11', [row(3)], null)));
+    expect(app.panels.resultSends.slice(before).map((send) => send.resultId)).toEqual(['10', '11']);
+    expect(current(app.rowOf(3))).toBe(true);
+  });
+
+  it('keeps the selection of a list that shrank while another space was shown', async () => {
+    const app = await selectedOnPageTwo();
+    await leaveAndReturn(app);
+    await shrunk(app, '30', [row(1), row(2)]);
+    expect(screen.getByText('Issue 2')).toBeTruthy();
+    expect(app.panels.selections.some((mutation) => mutation.reason === 'cleared')).toBe(false);
+  });
+
+  it('keeps the place in a long list across a background refresh', async () => {
+    geometry();
+    const app = await mount();
+    const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => row(from + i));
+    await app.draw('10', range(1, 41), 'c2');
+    await app.pullLater('10', '11', range(41, 81), null);
+    fireEvent.click(app.rowOf(3));
+    app.applied(app.panels.selections[0]!);
+    const list = () => screen.getByTestId('view-list');
+    const offsetOf = (n: number) => parseFloat((app.rowOf(n) as HTMLElement).style.top) - list().scrollTop;
+    const scroll = (top: number) => {
+      list().scrollTop = top;
+      fireEvent.scroll(list());
+    };
+    scroll(49 * 28 + 10);
+    expect(offsetOf(50)).toBe(-10);
+    const before = list();
+
+    await refreshed(app, '20', [row(101), row(102), ...range(1, 41)], '21', range(41, 81));
+    vi.unstubAllGlobals();
+
+    expect(list()).not.toBe(before);
+    expect(offsetOf(50)).toBe(-10);
+    expect(screen.queryByText('Issue 3')).toBeNull();
+    scroll(0);
+    expect(current(app.rowOf(3))).toBe(true);
+    expect(app.panels.selections).toHaveLength(1);
   });
 
   it('still clears a selection that vanished from a complete refreshed first page', async () => {

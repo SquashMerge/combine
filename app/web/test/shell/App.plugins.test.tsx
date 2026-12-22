@@ -140,6 +140,19 @@ it('opens from the rail for the selected host and gives the focus back', async (
   expect(document.activeElement).toBe(opener);
 });
 
+it('does not open over the move picker', async () => {
+  const app = await mount();
+  app.list(summary('validated', false));
+  fireEvent.keyDown(window, { key: 'k', metaKey: true });
+  const entry = within(screen.getByRole('listbox')).getAllByRole('option')
+    .find((option) => option.querySelector('.label')?.textContent === 'Move tile to…')!;
+  fireEvent.click(entry, { detail: 1 });
+  const picker = screen.getByRole('dialog', { name: 'Move this tile to' });
+  fireEvent.click(screen.getByTestId('plugins-open'));
+  expect(screenDialog()).toBeNull();
+  expect(picker.isConnected).toBe(true);
+});
+
 it('opens a failed panel\'s source review from its tile and returns to the link', async () => {
   const app = await mount();
   app.list(summary('failed', true));

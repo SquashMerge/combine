@@ -13,6 +13,7 @@ import type { ActionSession } from '../../src/model/terminalActions';
 import { TileChooser } from '../../src/shell/TileChooser';
 import { MemoryPromptPort } from '../support/memoryPromptPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
+import { focusAsAPressDoes } from '../support/focusAsAPressDoes';
 
 const HOST = 'host-1' as HostId;
 const SPACE: SpaceKey = { hostId: HOST, path: '/work' };
@@ -896,5 +897,30 @@ describe('TileChooser Describe step', () => {
       await act(async () => {});
       expect(view.promptPort?.calls).toHaveLength(1);
     });
+  });
+});
+
+describe('TileChooser after a press on its own text', () => {
+  it('keeps the arrows, the Tab trap and Escape, and returns the focus', () => {
+    const opener = document.body.appendChild(document.createElement('button'));
+    opener.focus();
+    const { onClose } = mount();
+    const dialog = screen.getByRole('dialog');
+    // As the app's shell is: a focusable ancestor, which a press lands on if the dialog can't take it.
+    (dialog.parentElement?.parentElement as HTMLElement).tabIndex = -1;
+    const options = [...dialog.querySelectorAll<HTMLElement>('[data-chooser-option]')];
+    const buttons = [...dialog.querySelectorAll<HTMLElement>('button')];
+    const afterPress = (name: string, init: object = {}) => {
+      focusAsAPressDoes(screen.getByRole('heading', { name: 'Add to this tile' }));
+      fireEvent.keyDown(document.activeElement as Element, { key: name, ...init });
+      return document.activeElement;
+    };
+    expect(afterPress('ArrowDown')).toBe(options[0]);
+    expect(afterPress('ArrowUp')).toBe(options[options.length - 1]);
+    expect(afterPress('Tab')).toBe(buttons[0]);
+    expect(afterPress('Tab', { shiftKey: true })).toBe(buttons[buttons.length - 1]);
+    afterPress('Escape');
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(opener);
   });
 });

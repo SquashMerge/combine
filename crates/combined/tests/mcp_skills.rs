@@ -36,7 +36,7 @@ const HIDDEN_TOOLS: [&str; 3] = ["list_groups", "create_group", "push_panel_data
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 58] = [
+const NOT_TOOLS: [&str; 59] = [
     "approve_panel",
     "as_of",
     "auth_required",
@@ -57,6 +57,7 @@ const NOT_TOOLS: [&str; 58] = [
     "invalid_params",
     "invalid_payload",
     "kind_missing",
+    "later_page_failed",
     "loader_error",
     "lockfile_mismatch",
     "lockfile_unusable",
@@ -961,6 +962,9 @@ fn skills_explain_the_shipped_panel_authoring_contracts() {
                 "adds them in page order and replaces matching keys in place",
                 "uses only the latest page",
                 "`next_cursor: null` or `truncated: true` ends paging",
+                "A background refresh loads the first page and then the pages the user had loaded",
+                "A snapshot cursor names how much of the list to return",
+                "must stay valid across refreshes with the same parameters and selection",
                 "first eligible root record collection in View order",
                 "no `items`, including descendants of layout nodes but never inside an item template",
                 "Both `paging: \"button\"` and `paging: \"infinite\"` keep Load more",

@@ -530,9 +530,12 @@ export function TileChooser({
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       const options = [...root.querySelectorAll<HTMLElement>('[data-chooser-option]')];
       const at = options.indexOf(document.activeElement as HTMLElement);
-      if (options.length === 0 || at < 0) return;
+      // The dialog itself has the focus after a press on its own text: start from the end.
+      if (options.length === 0 || (at < 0 && document.activeElement !== root)) return;
       event.preventDefault();
-      const next = (at + (event.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length;
+      const down = event.key === 'ArrowDown';
+      const from = at < 0 && !down ? 0 : at;
+      const next = (from + (down ? 1 : options.length - 1)) % options.length;
       options[next]?.focus();
       return;
     }
@@ -585,7 +588,7 @@ export function TileChooser({
         if (event.target === event.currentTarget) cancelChooser();
       }}
     >
-      <div ref={dialog} className="panel-picker" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <div ref={dialog} className="panel-picker" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
         <h2 id={titleId}>Add to this tile</h2>
         {step === 'choices' &&
           options.map((option) => {

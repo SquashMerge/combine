@@ -12,6 +12,7 @@ import {
   KittyFlagStack,
   PaintStartScanner,
 } from './kittyKeyboard';
+import { blankImagePlaceholders } from './imagePlaceholders';
 import { isSgrMotionReport, isX10MotionReport } from './mouseReport';
 import { TERMINAL_HISTORY_LINES } from './settings';
 
@@ -59,6 +60,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   const unicode11 = new Unicode11Addon();
   terminal.loadAddon(unicode11);
   terminal.unicode.activeVersion = '11';
+  blankImagePlaceholders(terminal);
 
   // xterm answers DECXCPR through onData synchronously, right after this handler returns false.
   let capturing = false;

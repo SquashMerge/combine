@@ -651,6 +651,40 @@ fn browse_and_revalidate() {
 }
 
 #[test]
+fn adopted_tab_ids_are_readable() {
+    let rig = Rig::new();
+    let spaces = |second: &str| {
+        vec![space(
+            "a",
+            rig.folder(),
+            vec![tab("adopt:tb:t1", "t1"), tab(second, "t2")],
+        )]
+    };
+    let records = || {
+        vec![
+            record("t1", Some("a"), 1, rig.folder()),
+            record("t2", Some("a"), 2, rig.folder()),
+        ]
+    };
+    rig.layout(spaces("adopt:tb:t2"), records());
+    let mut client = rig.client();
+    match call(&mut client, 1, Op::Inventory {}) {
+        Reply::Inventory { spaces } => assert_eq!(spaces.len(), 1),
+        other => panic!("adopted tabs must not hide the inventory: {other:?}"),
+    }
+    let (_, terminals) = close_offer(&mut client, 2, "a");
+    assert_eq!(terminals.len(), 2);
+
+    for bad in ["adopt:tb:t1", ""] {
+        rig.layout(spaces(bad), records());
+        refused(
+            call(&mut client, 3, Op::Inventory {}),
+            Code::LayoutUnreadable,
+        );
+    }
+}
+
+#[test]
 fn close_exact_zero_one_many() {
     for count in [0usize, 1, 3] {
         let rig = Rig::new();
@@ -1599,6 +1633,40 @@ fn close_rechecks_transitive_dependents_after_commit() {
         .all(|row| row.outcome == CloseTerminalOutcome::NotAttempted));
     assert!(message.contains("dependencies changed"));
     assert_eq!(rig.effect_methods(), ["doc.set"]);
+}
+
+#[test]
+fn dependents_name_their_space_without_its_id() {
+    let rig = Rig::new();
+    let child = |id: &str, owner: &str, at: u64| {
+        let mut row = record(id, Some(owner), at, rig.folder());
+        row["parent"] = json!("t1");
+        row["die_with_parent"] = json!(true);
+        row
+    };
+    let mut unnamed = space("sp-unnamed", "/work/project", vec![]);
+    unnamed["name"] = json!("");
+    let mut bare = space("sp-bare", "", vec![]);
+    bare["name"] = json!("");
+    rig.layout(
+        vec![space("a", rig.folder(), vec![]), unnamed, bare],
+        vec![
+            record("t1", Some("a"), 1, rig.folder()),
+            child("t2", "sp-unnamed", 2),
+            child("t3", "sp-bare", 3),
+            child("t4", "sp-gone", 4),
+        ],
+    );
+    let Reply::ClosePreview { dependents, .. } = call(&mut rig.client(), 1, preview("a")) else {
+        panic!("expected a preview");
+    };
+    assert_eq!(
+        dependents
+            .iter()
+            .map(|row| row.space_name.as_str())
+            .collect::<Vec<_>>(),
+        ["project", "Unnamed space", "Unlisted space"]
+    );
 }
 
 #[test]

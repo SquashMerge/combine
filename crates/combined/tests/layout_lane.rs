@@ -102,6 +102,7 @@ fn split_main() -> Vec<LayoutOp> {
         new_tile: "side".to_string(),
         ratio: Ratio::new(0.5).unwrap(),
         panel: None,
+        new_first: false,
     }]
 }
 

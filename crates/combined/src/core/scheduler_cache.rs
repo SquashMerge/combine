@@ -74,6 +74,25 @@ impl<T: AsRef<str>> DependentCache<T> {
         }
     }
 
+    pub(super) fn limits(&self) -> DependentCacheLimits {
+        self.limits
+    }
+
+    /// What an entry is charged against the byte limit: its result, its key and a fixed
+    /// overhead. `None` when the sum overflows.
+    pub(super) fn charge(
+        space: &SpaceId,
+        panel: &str,
+        canonical_input: &str,
+        retained_bytes: usize,
+    ) -> Option<usize> {
+        retained_bytes
+            .checked_add(canonical_input.len())?
+            .checked_add(space.0.len())?
+            .checked_add(panel.len())?
+            .checked_add(ENTRY_OVERHEAD)
+    }
+
     /// Looks up an exact retained result. The input must be the full canonical effective input.
     pub fn get(
         &self,
@@ -213,11 +232,7 @@ impl<T: AsRef<str>> DependentCache<T> {
         retained_bytes: usize,
         superseded: &[u64],
     ) -> Option<PreparedDependentResult<'_, T>> {
-        let bytes = retained_bytes
-            .checked_add(canonical_input.len())?
-            .checked_add(space.0.len())?
-            .checked_add(panel.len())?
-            .checked_add(ENTRY_OVERHEAD)?;
+        let bytes = Self::charge(&space, &panel, &canonical_input, retained_bytes)?;
         let remaining_bytes = self.limits.max_bytes.checked_sub(bytes)?;
         let remaining_entries = self.limits.max_entries.checked_sub(1)?;
         if self.by_id.contains_key(&result.result_id) {

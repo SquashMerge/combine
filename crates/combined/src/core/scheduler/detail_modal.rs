@@ -771,11 +771,12 @@ impl Scheduler {
 
     pub(crate) fn commit_detail(&mut self, detail: PreparedDetail) {
         for (key, target) in detail.targets {
-            let audience = Audience::Client(target.owner);
+            let owner = target.owner;
             self.details.entries.insert(key.clone(), target);
+            self.publish_detail_manifest(&key, owner);
             self.activate_detail_target(&TargetKey {
                 panel: key,
-                audience,
+                audience: Audience::Client(owner),
             });
         }
     }
@@ -852,12 +853,68 @@ impl Scheduler {
             };
             entry.turn = Some(turn);
             entry.panel.eval = Some(eval);
+            self.publish_detail_manifest(&key, owner);
             self.activate_detail_target(&TargetKey {
                 panel: key,
                 audience: Audience::Client(owner),
             });
         }
         true
+    }
+
+    fn publish_detail_manifest(&mut self, key: &Key, owner: ConnectionId) {
+        if !self.detail_ready(key, owner) {
+            return;
+        }
+        if let Some(entry) = self.details.entries.get_mut(key) {
+            entry.panel.publish_manifest(true);
+        }
+    }
+
+    /// A private View isn't reconciled while either file is being read, so an accepted input
+    /// that changes its manifest retires the identity here, as for an ordinary panel.
+    pub(super) fn retire_detail_manifests(&mut self, space: &SpaceId) {
+        let Some(sp) = self.spaces.get(space) else {
+            return;
+        };
+        for ((_, handle), entry) in self
+            .details
+            .entries
+            .iter_mut()
+            .filter(|(key, _)| key.0 == *space)
+        {
+            let eval = evaluate(
+                space,
+                handle,
+                sp,
+                &entry.panel,
+                &self.trust,
+                &self.overlay,
+                &self.kinds,
+            );
+            entry.panel.retire_changed_manifest(&eval);
+        }
+    }
+
+    pub(crate) fn detail_manifest_identity(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+    ) -> Option<Arc<()>> {
+        let entry = self.details.entries.get(&(space.clone(), id.to_owned()))?;
+        (entry.owner == owner)
+            .then(|| entry.panel.manifest_identity())
+            .flatten()
+    }
+
+    pub(crate) fn detail_manifest_ready(
+        &self,
+        space: &SpaceId,
+        owner: ConnectionId,
+        id: &str,
+    ) -> bool {
+        self.detail_ready(&(space.clone(), id.to_owned()), owner)
     }
 
     fn activate_detail_target(&mut self, key: &TargetKey) {
@@ -1205,7 +1262,7 @@ impl Scheduler {
         let key = (space.clone(), id.to_owned());
         if !self.detail_ready(&key, owner) {
             return Err(ManifestRefusal::NoManifest(
-                MANIFEST_INPUTS_READING.to_owned(),
+                Self::MANIFEST_INPUTS_READING.to_owned(),
             ));
         }
         let panel = self.panel(&key).ok_or(ManifestRefusal::NotPluginPanel)?;
@@ -1283,6 +1340,7 @@ impl DetailTarget {
                 revision: 1,
                 file: spec.file,
                 eval: None,
+                published_manifest: None,
                 shared: TargetState::default(),
                 dependent: true,
                 approved_manifest: None,

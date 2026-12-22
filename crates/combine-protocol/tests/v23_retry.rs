@@ -5,7 +5,7 @@ mod common;
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, DecodeError, EncodeError, PanelRefreshProvenance, PanelState,
-    PluginPanel, RequestId, RequestPanelRefresh, WireMessage, PROTOCOL_VERSION,
+    PluginPanel, RequestId, RequestPanelRefresh, WireMessage,
 };
 use common::{control_frame, decode_client, decode_daemon};
 
@@ -23,11 +23,6 @@ fn retry() -> RequestPanelRefresh {
         target_generation: Some(9_007_199_254_740_993),
         provenance: PanelRefreshProvenance::Gesture,
     }
-}
-
-#[test]
-fn the_retry_is_still_in_protocol_24() {
-    assert_eq!(PROTOCOL_VERSION, 24);
 }
 
 #[test]

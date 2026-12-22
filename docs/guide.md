@@ -22,7 +22,7 @@ Combine puts all of your machines in one window. The left column is the **rail**
 
 Two actions in the rail manage the herdr spaces that herdr-core keeps on a connected host:
 
-- **New space…** picks a connected host, lets you browse to an existing folder on it (or type an absolute path) and asks for a name. **Create** adds the space and tries to start one shell in that folder. If the shell doesn't start, Combine tells you and leaves the space in place; inspect it from **Manage spaces…** to start a shell later.
+- **New space…** picks a connected host, asks for a name and an existing folder on it: type an absolute path, or click **Browse** to pick one. **Create** checks the folder, adds the space and tries to start one shell in that folder. If the shell doesn't start, Combine tells you and leaves the space in place; inspect it from **Manage spaces…** to start a shell later.
 - **Manage spaces…** lists every herdr space on the host, including empty ones. **Close space…** previews every terminal session that will end — both sessions in that space and dependent sessions started from a terminal in it (with their own space names) — and closes only after you confirm. Your project files on disk are not touched.
 - If herdr-core can't confirm whether a create, start or close succeeded, Combine reports the outcome as unknown and never retries automatically. Open **Manage spaces…** and click **Refresh** to check the current list.
 
@@ -53,6 +53,8 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 
 Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar to split right, split down, close a tile, or add a panel. Drag split dividers to resize (double-click resets to 50/50).
 
+To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto another spot. Drop it on a tile's edge to make a new tile on that side, on the middle of a tile to add it there, or among the tabs to put it at that place. A tile that a move leaves empty closes, and `Escape` cancels a drag. From the keyboard, use **Move panel to…** (the focused tab) or **Move tile to…** (the focused tile) in the command palette.
+
 ### Panel lifetimes
 
 - **Persistent panels** live in `<project>/.workspace/panels/<id>/` and survive restarts. Closing one removes its tab from the layout without deleting its files; reopen it from the command palette.
@@ -75,7 +77,7 @@ Records tables and kind View tables support:
 - **Sorting:** click a sortable column header (or press `Enter` on it) to toggle ascending, descending and original order. In a View table, only columns whose kind defines a `sort` are sortable.
 - **Filtering:** type in the free-text filter box, or open a column's funnel button for per-column text and value filters. Records tables put a funnel on every column; a View table only on columns its kind marks `filter: true` (the starter issue and pull request kinds don't). Filters and sorting apply to loaded rows only.
 - **Columns:** open **Columns** in the toolbar to show, hide, reorder or rename columns, and drag column separators (or use `←`/`→` on a focused separator) to resize. Double-click or press `Enter` on a separator to fit width.
-- **Paging:** paged kind Views show **Load more** below the View when more records are available (infinite-paging Views also fetch the next page when you scroll to the end). Direct records tables show only their first page, with no **Load more**. See [Known limits](#known-limits) on refresh and loaded pages.
+- **Paging:** paged kind Views show **Load more** below the View when more records are available (infinite-paging Views also fetch the next page when you scroll to the end). Direct records tables show only their first page, with no **Load more**. While an app is connected, an interval or event refresh with unchanged inputs reloads the first page and up to 16 of the later pages you loaded, then swaps them in at once. A refresh you ask for, or a changed input, goes back to the first page. If no app is connected when the first page finishes, the refresh publishes just that page. Private detail views also refresh only the first page.
 - **Copy:** press `Cmd+C` / `Ctrl+C` on a focused row to copy its visible columns, tab-separated.
 
 ### Retrying a failed panel
@@ -289,7 +291,7 @@ No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo
 
 | Context | Shortcut | Action |
 | --- | --- | --- |
-| **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions, retry hosts, settings) |
+| **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions such as **Move panel to…** and **Move tile to…**, retry hosts, settings) |
 | **App** | `Cmd+,` (macOS) / `Ctrl+,` (Linux) | Open **Settings** (theme, Follow herdr, fonts) |
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
 | **Split divider** | `←`/`→` or `↑`/`↓` (`Shift` for 10%, `Home`/`End` to limits) | Resize a focused split divider |
@@ -347,7 +349,6 @@ Combine never writes a `.gitignore` file for `.workspace/`.
 
 ## Known limits
 
-- **Refreshing a list drops extra loaded pages:** when a paged list refreshes (on its interval, on an event, or on manual refresh), it reloads its first page and discards any later pages you loaded with **Load more**. Your selection stays held by key and highlights again if you load that page back.
 - **Closing a space and last-moment terminals:** **Close space…** previews the terminals currently in the space and their dependents, then closes only after you confirm. If another terminal is started from a session in that space at the last moment, closing the space can end that terminal too.
 - **Direct records tables don't page in the app:** only kind panels with a View show **Load more**; direct `produces` tables show only their first page.
 - **Linux differences:** no dock badge, no terminal image paste (`Ctrl+V` sends `^V`), and a Linux daemon cannot launch stdio MCP servers for plugin loaders (HTTPS MCP servers work).

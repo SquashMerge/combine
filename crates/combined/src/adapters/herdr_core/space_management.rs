@@ -23,7 +23,7 @@ use super::jsonrpc::{
     address_of, is_remote, raw_object, raw_response, term_id, RpcError, HERDR_SPACE_LABEL,
 };
 use super::Env;
-use crate::model::{plain_name, NAME_LABEL_MAX_BYTES};
+use crate::model::{folder_name, plain_name, NAME_LABEL_MAX_BYTES};
 use crate::ports::{
     space_management_refused, DirectoryRead, ReadHostDirectory, SpaceManagementAnswer,
     SpaceManagementProof, SpaceManagementWork,
@@ -844,7 +844,7 @@ impl Document {
             }
             for tab in tabs {
                 let tab: Tab<'_> = raw_object(tab).ok_or(invalid)?;
-                if !local_id(&tab.id) || !seen_tabs.insert(tab.id) {
+                if !tab_id(&tab.id) || !seen_tabs.insert(tab.id) {
                     return Err(invalid);
                 }
                 let mut unsafe_ownership = false;
@@ -1022,6 +1022,12 @@ fn local_id(id: &str) -> bool {
         && id.len() <= ID_LIMIT
         && !id.contains(['/', ':'])
         && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Tab IDs are only compared for uniqueness, never used as addresses. herdr-app names the tabs
+/// it adopts `adopt:tb:<terminal>`, so `local_id`'s ban on `:` doesn't apply to them.
+fn tab_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= ID_LIMIT && !id.chars().any(char::is_control)
 }
 
 fn address_valid(address: &str) -> bool {
@@ -1280,10 +1286,13 @@ impl Member {
     }
 
     fn dependent(&self, layout: &Layout<'_>) -> DependentTerminal {
+        // Never the ID: it means nothing to the person who confirms the list.
         let space_name = match self.owner.as_ref().or(self.label.as_ref()) {
-            Some(id) => match layout.find(id) {
-                Ok(entry) if !entry.space.name.is_empty() => entry.space.name.clone(),
-                _ => id.clone(),
+            Some(id) => match layout.find(id).map(|entry| &entry.space) {
+                Ok(space) if !space.name.is_empty() => space.name.clone(),
+                Ok(space) if !space.folder.is_empty() => folder_name(&space.folder),
+                Ok(_) => "Unnamed space".into(),
+                Err(_) => "Unlisted space".into(),
             },
             None => "No named space".into(),
         };

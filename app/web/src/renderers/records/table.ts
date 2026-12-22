@@ -115,6 +115,8 @@ export type ViewTableOptions = DrawingOptions & {
    * starts from what is there and writes every change back. Without it the table keeps its own.
    */
   memory?: ViewTableMemoryAccess;
+  /** Called when a scroll, or any redraw of the rows, may have moved what is read. */
+  onAnchor?: () => void;
   session?: never;
 };
 
@@ -123,6 +125,7 @@ type TableOptions = ViewTableOptions | (DrawingOptions & {
   session?: TableSession<DocumentFragment>;
   presentation?: never;
   memory?: never;
+  onAnchor?: never;
 });
 
 interface TableInvalidations {
@@ -148,6 +151,13 @@ export interface LiveTable extends TableHandle {
    * content. Call it once, when the drawn table first has its geometry, before `setView`.
    */
   restoreScroll(): void;
+  /**
+   * The rows as shown, and where one could be read from: the held row if it is in view, then each
+   * row in view, with its offset below the header. Null while the table has no height.
+   */
+  anchorRows(): { rows: string[]; anchors: { position: number; offset: number }[] } | null;
+  /** Puts this row at this offset below the header, clamped to the content, without revealing the held row. */
+  restoreAnchor(rowId: string, offset: number): void;
 }
 
 interface Header {
@@ -167,7 +177,7 @@ function textsOf(draw: TableDraw): string[][] {
 export function drawTable(
   columns: readonly Column[],
   rows: readonly TableRow[],
-  { onOpen, nowMs, keys, session, presentation, memory, status }: TableOptions,
+  { onOpen, nowMs, keys, session, presentation, memory, status, onAnchor }: TableOptions,
 ): LiveTable {
   let draw: TableDraw = { columns, rows, keys, nowMs };
   let texts = textsOf(draw);
@@ -1046,6 +1056,7 @@ export function drawTable(
     refreshCollection(cause);
     refreshPopover();
     paint(true);
+    onAnchor?.();
   }
 
   function open(position: number): void {
@@ -1071,6 +1082,7 @@ export function drawTable(
       scrolled = { top: scroller.scrollTop, left: scroller.scrollLeft };
       remember();
     }
+    if (!inactive()) onAnchor?.();
     if (collection?.enabled() === false) return;
     if (keyboardReveal?.top !== scroller.scrollTop) keyboardReveal = null;
     paint(false);
@@ -1267,6 +1279,33 @@ export function drawTable(
       // What the user now sees, so a longer draw after a shorter one doesn't jump back.
       scrolled = { top, left };
       remember();
+      paint(false);
+    },
+    anchorRows() {
+      const height = scroller.clientHeight;
+      if (inactive() || height === 0) return null;
+      const top = scroller.scrollTop;
+      // The sticky header covers the first row's height of the scroller.
+      const inView = (position: number) =>
+        (position + 1) * ROW_HEIGHT > top && position * ROW_HEIGHT - top < height - ROW_HEIGHT;
+      const positions = selected !== undefined && inView(selected.position) ? [selected.position] : [];
+      for (let p = Math.floor(top / ROW_HEIGHT); p < order.length && inView(p); p += 1) positions.push(p);
+      return {
+        rows: order.map((index) => draw.keys[index] ?? `#${index}`),
+        anchors: positions.map((position) => ({ position, offset: position * ROW_HEIGHT - top })),
+      };
+    },
+    restoreAnchor(rowId, offset) {
+      if (inactive()) return;
+      const position = order.findIndex((index) => (draw.keys[index] ?? `#${index}`) === rowId);
+      if (position === -1) return;
+      const top = Math.max(0, Math.min(position * ROW_HEIGHT - offset, scroller.scrollHeight - scroller.clientHeight));
+      if (scroller.scrollTop !== top) scroller.scrollTop = top;
+      scrolled = { top, left: scroller.scrollLeft };
+      remember();
+      // This height is already laid out, so the next draw doesn't take it as new and reveal the held row.
+      viewportHeight = scroller.clientHeight;
+      keyboardReveal = null;
       paint(false);
     },
     syncSelection(reveal = true) {
