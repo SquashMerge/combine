@@ -322,6 +322,18 @@ it('reports_refusals_without_modal', async () => {
   expect(calls).toHaveLength(9);
 });
 
+it('replaces a failed list notice instead of stacking another', async () => {
+  await mount();
+  click('Manage spaces…');
+  const failed = (code: string, message: string) => ({ type: 'refused', code, message });
+  await result(await call(1, { type: 'inventory' }), failed('layout_unreadable', 'First failure'));
+  click('Refresh');
+  await result(await call(2, { type: 'inventory' }), failed('layout_unreadable', 'Second failure'));
+  expect(screen.getAllByRole('button', { name: 'Dismiss notice' })).toHaveLength(1);
+  expect(document.body.textContent).toContain('Second failure');
+  expect(document.body.textContent).not.toContain('First failure');
+});
+
 it('expires empty and close offers without sending', async () => {
   await mount();
   await openManage();
