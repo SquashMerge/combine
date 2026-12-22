@@ -164,8 +164,8 @@ fn wait_for_stored_ratio(work: &Path, ratio: f64) {
     }
 }
 
-/// Serves a project over real files, splits it and flushes, then leaves one pending
-/// `set_ratio(0.3)` at revision 2. Returns what the tests need.
+/// A server over a project's real files with a client watching it, as the helpers below leave
+/// them.
 struct Pending {
     server: daemon_support::LayoutServer,
     client: WireClient,

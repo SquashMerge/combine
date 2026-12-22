@@ -245,8 +245,9 @@ describe('planMove for a tab', () => {
     expect(moveKind(root, tab('S', 'b'), slot('S', 0))).toBe('move');
     expect(moveKind(root, tab('S', 'b'), slot('S', 3))).toBe('move');
     expect(moveKind(root, tab('S', 'b'), at('S', 'center'))).toBe('none');
-    expect(moveKind(root, tab('L', 'z'), at('L', 'bottom'))).toBe('none');
-    expect(moveKind(root, tab('L', 'z'), at('L', 'right'))).toBe('none');
+    for (const zone of ['left', 'right', 'top', 'bottom'] as const) {
+      expect(moveKind(root, tab('L', 'z'), at('L', zone))).toBe('none');
+    }
   });
 
   it('refuses slots outside the strip', () => {
@@ -371,7 +372,8 @@ describe('planMove for a whole tile', () => {
   });
 
   it('dropped onto itself, in any zone or slot, is a no-op', () => {
-    for (const target of [at('S', 'right'), at('S', 'center'), at('S', 'bottom'), slot('S', 0), slot('S', 2)]) {
+    const zones = (['left', 'right', 'top', 'bottom', 'center'] as const).map((zone) => at('S', zone));
+    for (const target of [...zones, slot('S', 0), slot('S', 2)]) {
       expect(moveKind(two, whole('S', 'a'), target)).toBe('none');
     }
   });
