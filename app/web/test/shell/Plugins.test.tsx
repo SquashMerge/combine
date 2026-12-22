@@ -459,12 +459,51 @@ describe('the install review', () => {
     expect(block('tools')).toContain("The server is already approved.You're approving these tools: get_issue."
       + 'Already approved tools: list_issues.');
     expect(block('tools')).toContain('Runs in /srv.');
-    expect(block('tools')).toContain('run combine approvals mcp approve tools on mini');
+    expect(block('tools')).toContain('To see it, open settings.json on mini.');
     expect(block('jira-search')).toContain("jira-search isn't set up on mini. Add it to settings.json there");
     expect(block('gone')).toContain("gone isn't set up on mini. Run combine approvals mcp approve <name> --proposal there");
     expect(block('gone')).toContain('Its tools: list_issues, get_issue.');
     expect(block('gone')).not.toContain('approving');
     expect(button('Update and approve 3 sources and 1 tool')).toBeTruthy();
+  });
+
+  it('points at something that shows the saved values in each state', async () => {
+    const screenUnder = mount();
+    const stdio = (label: string, state: SourceReview['state']) => server({
+      label, state, url: null, bearer_env: null, command: 'npx server', cwd: '/srv', env_names: ['KEY'],
+    });
+    await open(screenUnder, 'Review update', install({
+      target: hostTarget('github'), action: { type: 'update', from: '2.2.0' },
+      sources: [
+        stdio('pending', 'approve'), stdio('changed', 'approve_changed'), stdio('approved', 'approved'),
+        stdio('more', 'add_tools'),
+        source({ label: 'cli-pending', env_names: ['A'] }), source({ label: 'cli-approved', state: 'approved', env_names: ['A'] }),
+      ],
+    }));
+    const hint = (label: string) =>
+      /To see it, (.*? on mini)\./.exec(document.querySelector(`[data-source="${label}"]`)!.textContent!)?.[1];
+    // `mcp approve` prints a definition only while it has one to approve.
+    expect(hint('pending')).toBe('run combine approvals mcp approve pending on mini');
+    expect(hint('changed')).toBe('run combine approvals mcp approve changed on mini');
+    expect(hint('approved')).toBe('open settings.json on mini');
+    expect(hint('more')).toBe('open settings.json on mini');
+    expect(hint('cli-pending')).toBe('run combine approvals list on mini');
+    expect(hint('cli-approved')).toBe('run combine approvals list on mini');
+  });
+
+  it('names the project in the command for a server a project install is missing', async () => {
+    const screenUnder = mount();
+    const target: PluginTarget = { name: 'github', scope: { type: 'project', path: '/path/to/my project' } };
+    await open(screenUnder, 'Uninstall', { ...uninstall }, OFFER,
+      listed({ installed: [plugin('github', { target, needs_approval: ['gone'], needs_approval_count: 1 })] }));
+    click('Cancel');
+    click('Review sources');
+    await screenUnder.answer(review({
+      type: 'sources', target, release: '2.2.1',
+      sources: [server({ label: 'gone', state: 'missing', url: null, bearer_env: null, details: [] })],
+    }, null));
+    expect(dialogText()).toContain(
+      'Run combine approvals mcp approve <name> --proposal --project "/path/to/my project" there, then review again.');
   });
 
   it('counts a tool added to an approved server on its own', async () => {
@@ -509,10 +548,8 @@ describe('the install review', () => {
     fireEvent.click(offer, { detail: 1 });
     expect(screenUnder.request().op).toEqual({ type: 'preview', of: { type: 'sources', target: hostTarget('acme') } });
     expect(document.activeElement).toBe(button('Cancel'));
-    // Closing the review without approving leaves the offer, with the focus back on it.
-    click('Cancel');
-    expect(document.activeElement).toBe(screen.getByTestId('plugins-notice-review'));
-    fireEvent.click(screen.getByTestId('plugins-notice-review'), { detail: 1 });
+    // The install's notice doesn't follow into the review it offered.
+    expect(dialogText()).not.toContain('Installed acme 1.0.0.');
     await screenUnder.answer(review({ type: 'sources', target: hostTarget('acme'), release: '1.0.0', sources: [source()] }));
     expect(screen.getByRole('alertdialog', { name: 'Approve sources for acme?' })).toBeTruthy();
     expect(dialogText()).toContain('Its panels need these on mini:');
@@ -520,7 +557,7 @@ describe('the install review', () => {
     await screenUnder.answer({ type: 'done', release: '1.0.0', guidance: null, needs_approval: false });
     expect(dialogText()).toContain('Approved. Retry the panel if it still shows an error.');
     expect(screen.queryByTestId('plugins-notice-review')).toBeNull();
-    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list', 'preview', 'preview', 'confirm', 'list']);
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list', 'preview', 'confirm', 'list']);
   });
 
   it('opens and confirms nothing from a click or Enter carried over from a folder install', async () => {
@@ -616,7 +653,7 @@ describe('source and uninstall reviews', () => {
     const screenUnder = mount();
     await open(screenUnder, 'Uninstall', uninstall);
     expect(screen.getByRole('alertdialog', { name: 'Uninstall github 2.2.1?' })).toBeTruthy();
-    for (const shown of ['This removes it from the whole host mini and deletes the installed copy.',
+    for (const shown of ['This removes it from the whole host mini and deletes the installed copy, unless another install uses it.',
       'Panels already placed stay where they are and show "Plugin missing".',
       'These plugins use it and may stop working: acme.', 'Still set up and approved on mini: cli gh, mcp linear.',
       "Combine couldn't check broken, because its installed copy can't be read.",
@@ -878,7 +915,7 @@ describe('results and progress', () => {
     await screenUnder.answer({ type: 'done', release: '1.0.0', guidance: null, needs_approval: true });
     expect(scrolls('Installed acme 1.0.0. Its sources need your attention.')).toBe(false);
     fireEvent.click(screen.getByTestId('plugins-notice-review'), { detail: 1 });
-    expect(scrolls('Installed acme 1.0.0. Its sources need your attention.')).toBe(false);
+    expect(screen.queryByText('Installed acme 1.0.0. Its sources need your attention.')).toBeNull();
     await screenUnder.answer(review({ type: 'sources', target: hostTarget('acme'), release: '1.0.0', sources: [source()] }));
     click('Approve 1 source');
     await screenUnder.answer({ type: 'refused', code: 'busy', message: null });
@@ -986,6 +1023,71 @@ describe('a click meant for the button that was there', () => {
     now += LATE_CLICK_MS;
     clickAs('Done', 1);
     expect(screenUnder.dismissed()).toBe(1);
+  });
+});
+
+describe('a change that ends while another host is viewed', () => {
+  const choose = (hostId: HostId) => fireEvent.change(screen.getByTestId('plugins-host'), { target: { value: hostId } });
+  const elsewhere = 'A plugin change on mini ended while you viewed another host. Choose mini to see the result.';
+  const unknown = "Combine didn't get a clear answer from mini.";
+  const installed = 'Uninstalled github 2.2.1.';
+  const done: PluginOutcome = { type: 'done', release: '2.2.1', guidance: null, needs_approval: false };
+
+  /** A confirm on mini still on its way, then one on the other host that has ended. */
+  async function twoChanges() {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', uninstall);
+    click('Uninstall');
+    const at = screenUnder.port.requests.length - 1;
+    choose(HOST_B);
+    await open(screenUnder, 'Uninstall', uninstall);
+    click('Uninstall');
+    await screenUnder.answer(done);
+    await screenUnder.answer(listed());
+    return { screenUnder, at };
+  }
+
+  it("keeps this host's result and buttons, and shows the other's when it is chosen", async () => {
+    const { screenUnder, at } = await twoChanges();
+    expect(dialogText()).not.toContain(elsewhere);
+    await screenUnder.answer({ type: 'unknown' }, at);
+    expect(dialogText()).toContain(installed);
+    expect(dialogText()).not.toContain(unknown);
+    expect(screen.getAllByRole('status').map((entry) => entry.textContent)).toContain(elsewhere);
+    // A problem on mini holds back nothing here.
+    fireEvent.click(button('Done'), { detail: 1 });
+    expect(screenUnder.dismissed()).toBe(1);
+
+    choose(HOST_A);
+    expect(screen.getByRole('alert').textContent).toContain(unknown);
+    expect(dialogText()).not.toContain(elsewhere);
+    expect(dialogText()).not.toContain(installed);
+    // Seen, so leaving drops it.
+    choose(HOST_B);
+    expect(dialogText()).not.toContain(elsewhere);
+    choose(HOST_A);
+    expect(dialogText()).not.toContain(unknown);
+  });
+
+  it('says so over a review too', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', uninstall);
+    click('Uninstall');
+    const at = screenUnder.port.requests.length - 1;
+    choose(HOST_B);
+    await open(screenUnder, 'Uninstall', uninstall);
+    await screenUnder.answer(done, at);
+    expect(within(screen.getByRole('alertdialog')).getAllByRole('status').map((entry) => entry.textContent))
+      .toContain(elsewhere);
+  });
+
+  it('keeps the result when the connection changes under the review', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', uninstall);
+    click('Uninstall');
+    screenUnder.push([{ ...mini, connectionNumber: '2' as DecimalU64 }, other]);
+    await screenUnder.fail(new ManagementFailure('disconnected', 'unknown', 'changed'), 2);
+    expect(screen.getByRole('alert').textContent).toContain('may or may not have been made');
   });
 });
 

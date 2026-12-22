@@ -14,6 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use combine_cli::approvals::{display_entry, Confirm, ConfirmError};
+use combine_cli::plugin_manifest::Release;
 use combine_cli::plugins::{self, helper};
 use combine_cli::settings::{self, EntryState};
 use combine_cli::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
@@ -1275,6 +1276,54 @@ fn a_damaged_store_refuses_before_writing() {
     );
     assert_eq!(scene.commit(&of, &digest), changed());
     assert_eq!(scene.files(), before);
+}
+
+#[test]
+fn a_damaged_copy_another_install_uses_names_that_install() {
+    let scene = Scene::new();
+    scene.confirm(&starter(host("linear")));
+    let shared = scene.record("linear");
+    let project = scene.project("proj");
+    let in_proj = Scope::Project(project.to_str().unwrap().to_owned());
+    let record = |scope: &Scope, release: &str, hash: &str| PluginInstall {
+        scope: scope.clone(),
+        release: Release::parse(release).unwrap(),
+        hash: hash.to_owned(),
+        ..shared.clone()
+    };
+    let write =
+        |trust: TrustFile| fs::write(scene.cfg().join("trust.json"), trust.encode()).unwrap();
+    let store = scene.cfg().join("plugins");
+    fs::remove_file(store.join(&shared.hash).join("plugin.json")).unwrap();
+    let said = |named: &str| {
+        format!(
+            "Combine's plugin folder on this host can't be used: {} doesn't hold the files of linear that it should, and linear 1.0.1 ({named}) uses the same folder. Repair or uninstall that install first, then review again.",
+            store.display()
+        )
+    };
+
+    // The host has nothing, and a project uses the folder an install would write.
+    let other = record(&in_proj, "1.0.1", &shared.hash);
+    write(TrustFile::empty().with_install(other.clone()).unwrap());
+    let before = scene.files();
+    assert_eq!(
+        scene.refusal(&starter(host("linear"))),
+        said(&format!("Only {}", project.display()))
+    );
+    assert_eq!(scene.files(), before);
+
+    // A project has an older release, and the host uses that folder.
+    let older = record(&in_proj, "1.0.0", &"a".repeat(64));
+    let trust = TrustFile::empty()
+        .with_install(shared.clone())
+        .unwrap()
+        .with_install(older)
+        .unwrap();
+    write(trust);
+    assert_eq!(
+        scene.refusal(&starter(in_project("linear", &project))),
+        said("Whole host")
+    );
 }
 
 /// A trust.json with `room` bytes left under its 8 MiB limit, filled with value approvals.

@@ -91,6 +91,18 @@ fn store_unusable(detail: impl std::fmt::Display) -> String {
     format!("Combine's plugin folder on this host can't be used: {detail}. Fix it there, then review again.")
 }
 
+/// [`store_unusable`] for a folder that `other` uses too, naming it as the screen lists it.
+fn damaged_elsewhere(detail: String, other: &PluginInstall) -> String {
+    let scope = match &other.scope {
+        Scope::Host => "Whole host".to_owned(),
+        Scope::Project(path) => format!("Only {path}"),
+    };
+    format!(
+        "Combine's plugin folder on this host can't be used: {detail}, and {} {} ({scope}) uses the same folder. Repair or uninstall that install first, then review again.",
+        other.name, other.release
+    )
+}
+
 fn write_failed(detail: impl std::fmt::Display) -> PluginOutcome {
     refused(format!(
         "Combine couldn't write its files on this host: {detail}. Nothing was changed."
@@ -405,10 +417,24 @@ fn starter(paths: &Paths, target: &PluginTarget) -> Result<Built, String> {
     // or a trust.json that can't take the record.
     let admission = admit(&host, record.scope.clone(), &tree, &checked, unusable).map_err(
         |stop| match stop {
-            Stop::Refused(_) => store_unusable(format!(
-                "{} doesn't hold the files of {name} that it should",
-                quote_word(&dir.join(PLUGINS_DIR).to_string_lossy())
-            )),
+            Stop::Refused(_) => {
+                let detail = format!(
+                    "{} doesn't hold the files of {name} that it should",
+                    quote_word(&dir.join(PLUGINS_DIR).to_string_lossy())
+                );
+                // Another install of the same files has a damaged copy, which the screen can
+                // repair or uninstall.
+                let sharer = files.trust.plugins().iter().find(|other| {
+                    other.name == *name
+                        && other.scope != record.scope
+                        && other.hash == checked.hash
+                        && read_installed(dir, other).is_none()
+                });
+                match sharer {
+                    Some(other) => damaged_elsewhere(detail, other),
+                    None => store_unusable(detail),
+                }
+            }
             Stop::Failed(detail) => format!(
                 "Combine couldn't prepare this install on this host: {detail}. Nothing was changed."
             ),

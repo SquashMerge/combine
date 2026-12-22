@@ -3,11 +3,12 @@ import type { PluginManagementPort } from '../ipc/port';
 import type { HostsSnapshot } from '../model/hosts';
 import type { HostId } from '../model/ids';
 import {
-  type InstalledPlugin, type PluginOutcome, type PluginPreview, type PluginRefusalCode, type PluginReview,
-  type RemovedSource, type SourceReview,
+  type InstalledPlugin, type PluginHome, type PluginOutcome, type PluginPreview, type PluginRefusalCode,
+  type PluginReview, type RemovedSource, type SourceReview,
   isPluginFolder, pluginHostTarget,
 } from '../model/pluginManagement';
 import { ManagementFailure } from '../model/spaceManagement';
+import { quoteWord } from '../model/spawn';
 import { trapDialogTab } from './ApproveSheet';
 import './plugins.css';
 
@@ -245,7 +246,11 @@ const noFolder = (): FolderDraft => ({ text: '', focused: false, selection: [0, 
 export function Plugins(props: PluginsProps) {
   const { snapshot, onDismiss } = props;
   const [choice, setChoice] = useState({ hostId: props.initialHost, revision: 0 });
-  const [notice, setNotice] = useState<PluginsNotice | null>(null);
+  // At most one for each host. One for a host that isn't chosen hasn't been seen.
+  const [notices, setNotices] = useState<readonly PluginsNotice[]>([]);
+  // A confirm can end after the choice has moved on, through the functions of an older render.
+  const chosen = useRef(choice.hostId);
+  chosen.current = choice.hostId;
   const problemAt = useRef(-Infinity);
   // Whether the current run of clicks began after the list's buttons were shown.
   const runBeganOnList = useRef(false);
@@ -276,7 +281,9 @@ export function Plugins(props: PluginsProps) {
           const hostId = snapshot.hosts.find((entry) => entry.hostId === event.target.value)?.hostId ?? null;
           opening.current = null;
           folder.current = noFolder();
-          showNotice(null);
+          // What the host being left says has been seen.
+          if (choice.hostId !== null) showNotice(choice.hostId, null);
+          problemAt.current = -Infinity;
           setChoice((current) => ({ hostId, revision: current.revision + 1 }));
         }}
       >
@@ -287,11 +294,24 @@ export function Plugins(props: PluginsProps) {
       </select>
     </label>
   );
-  const shown = notice !== null && notice.hostId === choice.hostId ? notice : null;
+  const shown = notices.find((notice) => notice.hostId === choice.hostId) ?? null;
+  const elsewhere = notices.map((notice) => {
+    const where = snapshot.hosts.find((entry) => entry.hostId === notice.hostId);
+    if (where === undefined || notice.hostId === choice.hostId) return null;
+    return (
+      <p key={notice.hostId} className={notice.error ? 'plugins__problem' : undefined} role="status">
+        A plugin change on <Host value={where.name} /> ended while you viewed another host. Choose{' '}
+        <Host value={where.name} /> to see the result.
+      </p>
+    );
+  });
 
-  function showNotice(next: PluginsNotice | null) {
-    problemAt.current = next?.error === true ? performance.now() : -Infinity;
-    setNotice(next);
+  function showNotice(hostId: HostId, next: PluginsNotice | null) {
+    if (hostId === chosen.current) problemAt.current = next?.error === true ? performance.now() : -Infinity;
+    setNotices((current) => {
+      const rest = current.filter((notice) => notice.hostId !== hostId);
+      return next === null ? rest : [...rest, next];
+    });
   }
 
   // Heard before the click acts, so a click that brings the buttons back does not count for them.
@@ -317,6 +337,7 @@ export function Plugins(props: PluginsProps) {
       <Frame key={key} title="Plugins" onEscape={onDismiss}>
         <div className="plugins__view">
           {shown !== null && <Lines lines={shown.lines} error={shown.error} pinned />}
+          {elsewhere}
           <div className="plugins__scroll">
             {selector}
             <div className="plugins__body" data-plugins-scroll="">
@@ -343,7 +364,8 @@ export function Plugins(props: PluginsProps) {
       selector={selector}
       folder={folder.current}
       notice={shown}
-      onNotice={showNotice}
+      elsewhere={elsewhere}
+      onNotice={(next) => showNotice(next?.hostId ?? host.hostId!, next)}
       strayClick={strayClick}
       onListShown={listShown}
       takeOpening={() => {
@@ -373,6 +395,9 @@ type HostPluginsProps = Pick<PluginsProps, 'currentHosts' | 'isOpen' | 'enterHel
   selector: ReactNode;
   folder: FolderDraft;
   notice: PluginsNotice | null;
+  /** Says which other hosts have a result waiting. */
+  elsewhere: ReactNode;
+  /** Null clears this host's notice. */
   onNotice(notice: PluginsNotice | null): void;
   strayClick(event: MouseEvent): boolean;
   onListShown(): void;
@@ -381,7 +406,7 @@ type HostPluginsProps = Pick<PluginsProps, 'currentHosts' | 'isOpen' | 'enterHel
 
 function HostPlugins({
   hostId, hostName, connectionNumber, currentHosts, isOpen, enterHeld, port, selector, folder, notice,
-  onNotice, strayClick, onListShown, onDismiss, takeOpening,
+  elsewhere, onNotice, strayClick, onListShown, onDismiss, takeOpening,
 }: HostPluginsProps) {
   const name = visible(hostName);
   const [list, setList] = useState<Listed | null>(null);
@@ -593,8 +618,7 @@ function HostPlugins({
         const focused = document.activeElement;
         if (focused === null || focused === document.body) noticeReview.current?.focus();
       } else if (button.isConnected) button.focus();
-      // The notice's button is drawn again when the review it opened closes.
-      else (noticeReview.current ?? done.current)?.focus();
+      else done.current?.focus();
     }
   }, [asked?.serial]);
 
@@ -649,8 +673,8 @@ function HostPlugins({
                   onClick={(event) => {
                     // Nor a second click or a held key carried over from the install.
                     if (event.detail > 1 || (heldKey.current && event.detail === 0)) return;
-                    opener.current = event.currentTarget;
-                    preview(notice.review!, event.detail === 0 && enterHeld());
+                    // The button goes with the notice, so the focus comes back to Done.
+                    ask(notice.review!, done.current, event.detail === 0 && enterHeld());
                   }}
                 >
                   Review sources
@@ -659,6 +683,7 @@ function HostPlugins({
             )}
           </Lines>
         )}
+        {!asking && elsewhere}
         <div className="plugins__scroll">
           {selector}
           <div className="plugins__body" data-plugins-scroll="" role="region" aria-label="Plugin list" tabIndex={0}>
@@ -690,6 +715,7 @@ function HostPlugins({
       {view !== null && asked !== null && (
         <div className="plugins__view" key={asked.serial}>
           {notice !== null && <Lines lines={notice.lines} error={notice.error} pinned />}
+          {elsewhere}
           <div className="plugins__body" data-plugins-scroll="" role="region" aria-label="Review details" tabIndex={0}>
             <div id={summary}>{view.summary}</div>
             {view.body}
@@ -967,7 +993,9 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean): R
       summary: nothing
         ? <p>Nothing here needs your approval. Retry the panel if it still shows an error.</p>
         : <p>Its panels need these on {hostName}:</p>,
-      body: <Sources sources={review.sources} hostName={hostName} installsOnly={false} />,
+      body: (
+        <Sources sources={review.sources} scope={review.target.scope} hostName={hostName} installsOnly={false} />
+      ),
       confirm: offered(`Approve ${granted}`.trim(), 'Approving…'),
       danger: false,
     };
@@ -1018,7 +1046,12 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean): R
         {review.sources.length > 0 && (
           <>
             <p>What it runs on {hostName} ({plural(review.sources.length, 'source')}):</p>
-            <Sources sources={review.sources} hostName={hostName} installsOnly={installsOnly} />
+            <Sources
+              sources={review.sources}
+              scope={review.target.scope}
+              hostName={hostName}
+              installsOnly={installsOnly}
+            />
           </>
         )}
         {installsOnly && unapproved && (
@@ -1083,7 +1116,11 @@ function UninstallSummary({ review, hostName }: {
   return (
     <>
       {target.scope.type === 'host'
-        ? <p>This removes it from the whole host {hostName} and deletes the installed copy.</p>
+        ? (
+          <p>
+            This removes it from the whole host {hostName} and deletes the installed copy, unless another install uses it.
+          </p>
+        )
         : <p>This removes it from <Host value={target.scope.path} />.</p>}
       {review.falls_back === null ? <p>Panels already placed stay where they are and show "Plugin missing".</p> : (
         <p>
@@ -1111,11 +1148,12 @@ function UninstallSummary({ review, hostName }: {
   );
 }
 
-function Sources({ sources, hostName, installsOnly }: {
-  sources: readonly SourceReview[]; hostName: string; installsOnly: boolean;
+function Sources({ sources, scope, hostName, installsOnly }: {
+  sources: readonly SourceReview[]; scope: PluginHome; hostName: string; installsOnly: boolean;
 }) {
   return sources.map((source) => (
-    <SourceBlock key={`${source.kind} ${source.label}`} source={source} hostName={hostName} installsOnly={installsOnly} />
+    <SourceBlock key={`${source.kind} ${source.label}`} source={source} scope={scope} hostName={hostName}
+      installsOnly={installsOnly} />
   ));
 }
 
@@ -1124,26 +1162,34 @@ function EnvNames({ source, hostName, approving }: { source: SourceReview; hostN
   const last = names.pop();
   if (last === undefined) return null;
   const one = names.length === 0;
+  // `mcp approve` prints a definition only while it has one to approve.
   const command = source.kind === 'cli' ? 'combine approvals list'
-    : `combine approvals mcp approve ${visible(source.label)}`;
+    : source.state === 'approve' || source.state === 'approve_changed'
+      ? `combine approvals mcp approve ${visible(source.label)}` : null;
   // A source to be added or replaced gets new values, so the saved ones aren't what is approved.
   const saved = source.state !== 'add' && source.state !== 'replace';
   return (
     <p>
       Also sets <bdi>{one ? last : `${names.join(', ')} and ${last}`}</bdi>. Combine doesn't show{' '}
       {one ? 'its value' : 'their values'} here.
-      {saved && <> To see {one ? 'it' : 'them'}, run <code>{command}</code> on {hostName}.</>}
+      {saved && (
+        <>
+          {' '}To see {one ? 'it' : 'them'},{' '}
+          {command === null ? 'open settings.json' : <>run <code>{command}</code></>} on {hostName}.
+        </>
+      )}
       {saved && approving && ' Approving covers the values saved there now.'}
     </p>
   );
 }
 
 /** One source as every review shows it. `installsOnly` is a review that grants nothing. */
-function SourceBlock({ source, hostName, installsOnly }: {
-  source: SourceReview; hostName: string; installsOnly: boolean;
+function SourceBlock({ source, scope, hostName, installsOnly }: {
+  source: SourceReview; scope: PluginHome; hostName: string; installsOnly: boolean;
 }) {
   const id = useId();
   const { kind, state, label } = source;
+  const project = scope.type === 'project' ? ` --project ${visible(quoteWord(scope.path))}` : '';
   const missing = state === 'missing';
   const all = source.tools.map((tool) => tool.name);
   const approved = source.tools.filter((tool) => tool.approved).map((tool) => tool.name);
@@ -1175,7 +1221,8 @@ function SourceBlock({ source, hostName, installsOnly }: {
           <p>
             <Host value={label} /> isn't set up on {hostName}.{' '}
             {kind === 'cli' ? 'Add it to settings.json there, then review again.'
-              : 'Run combine approvals mcp approve <name> --proposal there, then review again.'}
+              // Without --project the command looks only where it is run for a project's own servers.
+              : <>Run combine approvals mcp approve &lt;name&gt; --proposal{project} there, then review again.</>}
           </p>
           {tools('Its tools', all)}
         </>
