@@ -1636,6 +1636,40 @@ fn close_rechecks_transitive_dependents_after_commit() {
 }
 
 #[test]
+fn dependents_name_their_space_without_its_id() {
+    let rig = Rig::new();
+    let child = |id: &str, owner: &str, at: u64| {
+        let mut row = record(id, Some(owner), at, rig.folder());
+        row["parent"] = json!("t1");
+        row["die_with_parent"] = json!(true);
+        row
+    };
+    let mut unnamed = space("sp-unnamed", "/work/project", vec![]);
+    unnamed["name"] = json!("");
+    let mut bare = space("sp-bare", "", vec![]);
+    bare["name"] = json!("");
+    rig.layout(
+        vec![space("a", rig.folder(), vec![]), unnamed, bare],
+        vec![
+            record("t1", Some("a"), 1, rig.folder()),
+            child("t2", "sp-unnamed", 2),
+            child("t3", "sp-bare", 3),
+            child("t4", "sp-gone", 4),
+        ],
+    );
+    let Reply::ClosePreview { dependents, .. } = call(&mut rig.client(), 1, preview("a")) else {
+        panic!("expected a preview");
+    };
+    assert_eq!(
+        dependents
+            .iter()
+            .map(|row| row.space_name.as_str())
+            .collect::<Vec<_>>(),
+        ["project", "Unnamed space", "Unlisted space"]
+    );
+}
+
+#[test]
 fn end_recovery_checks_incarnation() {
     let rig = Rig::new();
     rig.layout(
