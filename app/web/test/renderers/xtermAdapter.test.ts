@@ -238,6 +238,16 @@ describe('createXtermAdapter', () => {
     h.adapter.dispose();
   });
 
+  it('shows image placeholders as blank cells of the same width (#441)', async () => {
+    const h = make();
+    await write(h.adapter, '|\u{10eeee}\u0305\u0305\u{10eeee}\u0305\u030d|\x1b[?6n');
+    await Promise.resolve();
+    expect(h.replies).toEqual(['\x1b[?1;5R']);
+    const term = terminals.at(-1) as unknown as import('@xterm/xterm').Terminal;
+    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe('|  |');
+    h.adapter.dispose();
+  });
+
   it('routes a DECXCPR reply to onAutomaticReply, not onInput', async () => {
     const h = make();
     await write(h.adapter, '\x1b[?6n');

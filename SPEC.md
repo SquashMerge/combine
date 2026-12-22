@@ -1,10 +1,15 @@
-# Combine — Spec (rev 147)
+# Combine — Spec (rev 148)
 
 Updated 2026-12-21
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 147 (adopted tabs in space management, #441 image placeholders):**
+
+- **Adopted tabs don't hide the space list.** The check on the `herdr-app` document refused every ID with a `:`, but herdr-app names the tabs it adopts `adopt:tb:<terminal>`, so one such tab made the host's whole list unreadable. Tab IDs are now only checked for uniqueness. A newer failed listing replaces the host's previous notice (Version 23 messages (#417 space management)).
+- **Image previews are blank.** A terminal panel can't draw kitty graphics yet, so it shows the protocol's placeholder cells (U+10EEEE and its marks) as spaces of the same width, not as missing glyphs. Drawing the images is #441.
 
 **Changes from rev 146 (third-party notices the same on every host):**
 
