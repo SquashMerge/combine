@@ -15,6 +15,7 @@ import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space } from '../support/snapshots';
+import { geometry } from '../support/viewGeometry';
 
 const PATH = '/src/alpha';
 const NATIVE = '7' as DecimalU64;
@@ -182,6 +183,8 @@ describe('App paging with a plugin-owned kind', () => {
 });
 
 describe('App paging and the selection', () => {
+  afterEach(() => vi.restoreAllMocks());
+
   it('keeps a page-2 selection through a refresh, and marks it again when Load more brings it back', async () => {
     const app = await mount();
     await app.draw('10', [row(1), row(2)], 'c2');
@@ -298,6 +301,35 @@ describe('App paging and the selection', () => {
     await shrunk(app, '30', [row(1), row(2)]);
     expect(screen.getByText('Issue 2')).toBeTruthy();
     expect(app.panels.selections.some((mutation) => mutation.reason === 'cleared')).toBe(false);
+  });
+
+  it('keeps the place in a long list across a background refresh', async () => {
+    geometry();
+    const app = await mount();
+    const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => row(from + i));
+    await app.draw('10', range(1, 41), 'c2');
+    await app.pullLater('10', '11', range(41, 81), null);
+    fireEvent.click(app.rowOf(3));
+    app.applied(app.panels.selections[0]!);
+    const list = () => screen.getByTestId('view-list');
+    const offsetOf = (n: number) => parseFloat((app.rowOf(n) as HTMLElement).style.top) - list().scrollTop;
+    const scroll = (top: number) => {
+      list().scrollTop = top;
+      fireEvent.scroll(list());
+    };
+    scroll(49 * 28 + 10);
+    expect(offsetOf(50)).toBe(-10);
+    const before = list();
+
+    await refreshed(app, '20', [row(101), row(102), ...range(1, 41)], '21', range(41, 81));
+    vi.unstubAllGlobals();
+
+    expect(list()).not.toBe(before);
+    expect(offsetOf(50)).toBe(-10);
+    expect(screen.queryByText('Issue 3')).toBeNull();
+    scroll(0);
+    expect(current(app.rowOf(3))).toBe(true);
+    expect(app.panels.selections).toHaveLength(1);
   });
 
   it('still clears a selection that vanished from a complete refreshed first page', async () => {

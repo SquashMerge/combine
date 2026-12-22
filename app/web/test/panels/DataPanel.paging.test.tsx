@@ -6,30 +6,38 @@ import { parseDescriptor } from '../../src/model/records';
 import { DataPanel } from '../../src/panels/DataPanel';
 import { LOADED_ROWS_COPY } from '../../src/panels/dataPanelView';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { geometry } from '../support/viewGeometry';
 import { PAGED_LIST_KIND, PAGED_TABLE_KIND, PANEL, SPACE, issue, pageContent, pagedAnnouncement, pagedSummary } from '../fixtures/paging';
 
 const HOST = 'host-1' as HostId;
 
 function mount(first = pageContent('10', [issue(1, 'a'), issue(2, 'b'), issue(3, 'c old')], 'c2'), later: string[] = []) {
   const port = new MemoryPanelPort();
-  const props = (laterPages: string[], resultId = '10', targetGeneration = '1' as DecimalU64) => {
+  const props = (
+    laterPages: string[], resultId = '10', targetGeneration = '1' as DecimalU64, session = 1, connected = true,
+  ) => {
     const summary = pagedSummary(resultId, laterPages);
     const announcement = { ...pagedAnnouncement(resultId, laterPages), targetGeneration };
     return {
-      hostId: HOST, space: SPACE, panelId: PANEL, focused: false, session: 1, connected: true, port,
+      hostId: HOST, space: SPACE, panelId: PANEL, focused: false, session, connected, port,
       entry: { kind: 'listed' as const, summary: { ...summary, plugin: { ...summary.plugin!, announcement } } },
     };
   };
   const view = render(<DataPanel {...props(later)} />);
   const announce = (laterPages: string[], resultId = '10', targetGeneration = '1' as DecimalU64) =>
     view.rerender(<DataPanel {...props(laterPages, resultId, targetGeneration)} />);
+  /** The host session ends and another begins, under the same mounted panel. */
+  const reconnect = (resultId: string) => {
+    view.rerender(<DataPanel {...props(later, '10', '1' as DecimalU64, 1, false)} />);
+    view.rerender(<DataPanel {...props(later, resultId, '1' as DecimalU64, 2)} />);
+  };
   const draw = async () => {
     await waitFor(() => expect(port.resultSends).toHaveLength(1));
     await act(async () => port.resultSends[0]!.resolve(first));
     await act(async () => port.kindSends[0]!.resolve(PAGED_LIST_KIND('append')));
     await waitFor(() => expect(screen.getByText('a')).toBeTruthy());
   };
-  return { port, announce, draw, ...view };
+  return { port, announce, reconnect, draw, ...view };
 }
 
 const items = () => screen.getAllByRole('listitem').map((node) => node.textContent);
@@ -148,6 +156,25 @@ describe('DataPanel paging', () => {
 
     expect(drawn()).toBe('d,a,c new');
     expect([...seen].filter((rows) => rows !== 'a,b,c old,d')).toEqual(['d,a,c new']);
+  });
+
+  it('starts without a reading position after a reconnect', async () => {
+    geometry();
+    const rows = [issue(1, 'a'), ...Array.from({ length: 60 }, (_, i) => issue(i + 2))];
+    const panel = mount(pageContent('10', rows, 'c2'));
+    await panel.draw();
+    const list = () => screen.getByTestId('view-list');
+    list().scrollTop = 30 * 28;
+    fireEvent.scroll(list());
+    const before = list();
+
+    panel.reconnect('20');
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(2));
+    await act(async () => panel.port.resultSends[1]!.resolve(pageContent('20', rows, 'c2')));
+    await act(async () => panel.port.kindSends[1]!.resolve(PAGED_LIST_KIND('append')));
+    await waitFor(() => expect(list()).not.toBe(before));
+
+    expect(list().scrollTop).toBe(0);
   });
 
   it('stops at a page the daemon no longer holds and says so, with no Load more', async () => {
