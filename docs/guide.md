@@ -53,6 +53,8 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 
 Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar to split right, split down, close a tile, or add a panel. Drag split dividers to resize (double-click resets to 50/50).
 
+To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto another spot. Drop it on a tile's edge to make a new tile on that side, on the middle of a tile to add it there, or among the tabs to put it at that place. A tile that a move leaves empty closes, and `Escape` cancels a drag. From the keyboard, use **Move panel to…** (the focused tab) or **Move tile to…** (the focused tile) in the command palette.
+
 ### Panel lifetimes
 
 - **Persistent panels** live in `<project>/.workspace/panels/<id>/` and survive restarts. Closing one removes its tab from the layout without deleting its files; reopen it from the command palette.
@@ -271,7 +273,7 @@ No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo
 
 | Context | Shortcut | Action |
 | --- | --- | --- |
-| **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions, retry hosts, settings) |
+| **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions such as **Move panel to…** and **Move tile to…**, retry hosts, settings) |
 | **App** | `Cmd+,` (macOS) / `Ctrl+,` (Linux) | Open **Settings** (theme, Follow herdr, fonts) |
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
 | **Split divider** | `←`/`→` or `↑`/`↓` (`Shift` for 10%, `Home`/`End` to limits) | Resize a focused split divider |

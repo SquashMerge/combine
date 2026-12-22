@@ -117,9 +117,12 @@ export function MovePicker({
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       const options = [...root.querySelectorAll<HTMLElement>('[data-picker-option]')];
       const at = options.indexOf(document.activeElement as HTMLElement);
-      if (options.length === 0 || at < 0) return;
+      // The dialog itself has the focus after a press on its own text: start from the end.
+      if (options.length === 0 || (at < 0 && document.activeElement !== root)) return;
       event.preventDefault();
-      const next = (at + (event.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length;
+      const down = event.key === 'ArrowDown';
+      const from = at < 0 && !down ? 0 : at;
+      const next = (from + (down ? 1 : options.length - 1)) % options.length;
       options[next]?.focus();
       return;
     }
@@ -140,7 +143,7 @@ export function MovePicker({
         if (event.target === event.currentTarget) cancelPicker();
       }}
     >
-      <div ref={dialog} className="panel-picker" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <div ref={dialog} className="panel-picker" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
         <h2 id={titleId}>{source.kind === 'tab' ? `Move ${nameOf(source.panel)} to` : 'Move this tile to'}</h2>
         {groups.map((group) => {
           const headingId = `${titleId}-${String(group.number)}`;

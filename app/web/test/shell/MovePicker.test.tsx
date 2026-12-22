@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { LayoutNode } from '../../src/model/layout';
 import { type DragSource, type DropTarget, MOVE_TOO_LARGE_NOTICE, moveTargets } from '../../src/model/tileDrop';
 import { MovePicker } from '../../src/shell/MovePicker';
+import { focusAsAPressDoes } from '../support/focusAsAPressDoes';
 
 const tile = (id: string, panels: string[]): LayoutNode => ({ type: 'tile', id, panels, active: panels[0] ?? null });
 const split = (a: LayoutNode, b: LayoutNode): LayoutNode => ({ type: 'split', dir: 'h', ratio: 0.5, a, b });
@@ -151,5 +152,33 @@ describe('MovePicker', () => {
     option('T', 'Into this tile').focus();
     update(split(tile('S', ['a', 'b']), tile('E', [])));
     expect(document.activeElement).toBe(option('S', 'New tile on the left'));
+  });
+});
+
+describe('MovePicker after a press on its own text', () => {
+  it('keeps the arrows, the Tab trap and Escape, and returns the focus', () => {
+    const opener = document.body.appendChild(document.createElement('button'));
+    opener.focus();
+    const onClose = vi.fn();
+    render(
+      <MovePicker source={TAB} groups={moveTargets(ROOT, TAB)} nameOf={(panel) => panel} onPick={() => true} onClose={onClose} />,
+    );
+    const dialog = screen.getByRole('dialog');
+    // As the app's shell is: a focusable ancestor, which a press lands on if the dialog can't take it.
+    (dialog.parentElement?.parentElement as HTMLElement).tabIndex = -1;
+    const options = [...dialog.querySelectorAll<HTMLElement>('[data-picker-option]')];
+    const buttons = [...dialog.querySelectorAll<HTMLElement>('button')];
+    const afterPress = (name: string, init: object = {}) => {
+      focusAsAPressDoes(screen.getByRole('heading', { name: 'Move a to' }));
+      fireEvent.keyDown(document.activeElement as Element, { key: name, ...init });
+      return document.activeElement;
+    };
+    expect(afterPress('ArrowDown')).toBe(options[0]);
+    expect(afterPress('ArrowUp')).toBe(options[options.length - 1]);
+    expect(afterPress('Tab')).toBe(buttons[0]);
+    expect(afterPress('Tab', { shiftKey: true })).toBe(buttons[buttons.length - 1]);
+    afterPress('Escape');
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(opener);
   });
 });
