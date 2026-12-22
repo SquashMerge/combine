@@ -21,10 +21,10 @@ use combine_protocol::{
     PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelRefreshProvenance,
     PanelRefreshRequestedOutcome, PanelResult, PanelResultAppend, PanelState, PanelSummary,
     PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability, PluginEntry,
-    PluginPanel, PluginScope, RecordsJson, RefreshKind, RenderStatus, Renderer, ReopenPanel,
-    ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement, ResultDescriptor,
-    ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
-    SkippedPlugin, SpacePlugins, StringFormat,
+    PluginPanel, PluginScope, PluginTarget, RecordsJson, RefreshKind, RenderStatus, Renderer,
+    ReopenPanel, ReportRender, RequestPage, RequestPanelRefresh, ResultAnnouncement,
+    ResultDescriptor, ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing,
+    SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins, StringFormat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -175,6 +175,9 @@ pub struct IpcPluginPanel {
     /// The failed run a Retry names (#425), while the panel has no result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_generation: Option<DecimalU64>,
+    /// The plugin whose source review clears this failure, passed back to the daemon as it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_approval: Option<PluginTarget>,
 }
 
 impl From<PluginPanel> for IpcPluginPanel {
@@ -191,6 +194,7 @@ impl From<PluginPanel> for IpcPluginPanel {
             },
             selection_empty: plugin.selection_empty,
             failed_generation: plugin.failed_generation.map(DecimalU64),
+            source_approval: plugin.source_approval,
         }
     }
 }
@@ -1887,7 +1891,7 @@ mod tests {
 
     use combine_protocol::{
         ColumnKind, Kind, KindDefinition, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
-        PanelReopened, ParamSource, RequestId, ResultColumn, SettingSaved,
+        PanelReopened, ParamSource, PluginHome, RequestId, ResultColumn, SettingSaved,
     };
     use serde_json::{json, Value};
 
@@ -2034,7 +2038,12 @@ mod tests {
                         announcement: None,
                         selection_empty: false,
                         failed_generation: None,
-                        source_approval: None,
+                        source_approval: Some(PluginTarget {
+                            name: "gh".to_string(),
+                            scope: PluginHome::Project {
+                                path: "/work".to_string(),
+                            },
+                        }),
                     },
                 ),
             ],
@@ -2246,6 +2255,10 @@ mod tests {
         let mut plugin = paged_list().panels.remove(0).plugin.unwrap();
         plugin.kind = plugin_list().panels.remove(1).plugin.unwrap().kind;
         plugin.reference = "gh@2/issue-detail".into();
+        plugin.source_approval = Some(PluginTarget {
+            name: "gh".into(),
+            scope: PluginHome::Host {},
+        });
         let snapshot = DaemonMessage::DetailModalState(DetailModalState {
             space: "/work".into(),
             activation,

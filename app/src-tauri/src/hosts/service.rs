@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use combine_protocol::{
-    ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels, RequestId,
-    SpaceManagementOp, SpacePlugins,
+    ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels, PluginOp,
+    RequestId, SpaceManagementOp, SpacePlugins,
 };
 
 use super::attachments::{Attachments, TerminalSink};
@@ -19,7 +19,9 @@ use super::model::{
     BackendView, ConfigStatus, ConnectionState, DecimalU64, ExpectedSession, HostView,
     HostsSnapshot, SpaceView,
 };
-use super::outbound::{ManagementReply, ManagementSendError, Outbound, RequestKind, SendError};
+use super::outbound::{
+    ManagementReply, ManagementSendError, Outbound, PluginReply, RequestKind, SendError,
+};
 use super::panels::PanelReply;
 use super::registry::HostRegistry;
 use super::session::{LayoutSink, LivePhase};
@@ -37,6 +39,10 @@ pub trait SnapshotSink: Send + Sync {
 
 pub trait SpaceManagementSink: Send + Sync {
     fn management_reply(&self, reply: ManagementReply);
+}
+
+pub trait PluginManagementSink: Send + Sync {
+    fn plugin_reply(&self, reply: PluginReply);
 }
 
 pub type ConnectorFor = Box<dyn Fn(&HostConfig) -> Arc<dyn Connector> + Send + Sync>;
@@ -159,6 +165,7 @@ struct Inner {
     hosts: Vec<HostConfig>,
     deps: ServiceDeps,
     management_sink: Option<Arc<dyn SpaceManagementSink>>,
+    plugin_sink: Option<Arc<dyn PluginManagementSink>>,
 }
 
 impl Inner {
@@ -242,6 +249,12 @@ impl HostEvents for Inner {
             sink.management_reply(reply);
         }
     }
+
+    fn plugin_management_reply(&self, reply: PluginReply) {
+        if let Some(sink) = &self.plugin_sink {
+            sink.plugin_reply(reply);
+        }
+    }
 }
 
 struct Running {
@@ -267,6 +280,16 @@ impl HostsService {
         deps: ServiceDeps,
         sink: Arc<dyn SnapshotSink>,
         management_sink: Option<Arc<dyn SpaceManagementSink>>,
+    ) -> HostsService {
+        Self::start_with_management(data_dir, deps, sink, management_sink, None)
+    }
+
+    pub fn start_with_management(
+        data_dir: &Path,
+        deps: ServiceDeps,
+        sink: Arc<dyn SnapshotSink>,
+        management_sink: Option<Arc<dyn SpaceManagementSink>>,
+        plugin_sink: Option<Arc<dyn PluginManagementSink>>,
     ) -> HostsService {
         let path = data_dir.join("hosts.json");
         let (store, loaded) = HostsStore::load(path.clone());
@@ -297,6 +320,7 @@ impl HostsService {
             hosts,
             deps,
             management_sink,
+            plugin_sink,
         });
         let service = HostsService {
             inner,
@@ -390,6 +414,23 @@ impl HostsService {
             instance.to_owned(),
             op,
         )
+    }
+
+    /// As [`Self::manage_spaces`], for any live session: a plugin request names no backend.
+    pub fn manage_plugins(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+        op: PluginOp,
+    ) -> Result<RequestId, ManagementSendError> {
+        let registry = self.inner.registry();
+        if !registry.is_current_session(host_id, expected) {
+            return Err(ManagementSendError::SessionChanged);
+        }
+        self.inner
+            .deps
+            .outbound
+            .send_plugin_management(host_id, expected.connection_number, op)
     }
 
     /// The router for panel streams.

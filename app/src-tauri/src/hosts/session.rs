@@ -133,7 +133,11 @@ impl<'a> ControlCapture<'a> {
             return None;
         }
         let tag: Tag = serde_json::from_slice(&self.payload).ok()?;
-        (tag.kind == "space_management_result").then(|| {
+        matches!(
+            tag.kind.as_str(),
+            "space_management_result" | "plugin_management_result"
+        )
+        .then(|| {
             serde_json::from_slice::<Header>(&self.payload)
                 .ok()
                 .map(|h| h.request)
@@ -217,6 +221,7 @@ impl SessionPhase for LivePhase {
         let mut session: Option<u64> = None;
         let native_session = registration.generation();
         let management_reply = |reply| events.management_reply(reply);
+        let plugin_reply = |reply| events.plugin_management_reply(reply);
         let panel_reply = |reply| {
             registration.notify(|| {
                 events.session_panels(host_id, native_session, SessionPanels::Reply(reply));
@@ -261,11 +266,12 @@ impl SessionPhase for LivePhase {
                                 break SessionEnd::Protocol(e.to_string());
                             };
                             if let Some(request) = request {
-                                registration.management_reply(
-                                    request,
-                                    || Err(ManagementFailure::MalformedReply),
-                                    management_reply,
-                                );
+                                let failed = || Err(ManagementFailure::MalformedReply);
+                                if !registration.management_reply(request, failed, management_reply)
+                                {
+                                    let failed = || Err(ManagementFailure::MalformedReply);
+                                    registration.plugin_reply(request, failed, plugin_reply);
+                                }
                             }
                             continue;
                         }
@@ -280,17 +286,20 @@ impl SessionPhase for LivePhase {
                     };
                     if let DaemonMessage::Error(error) = &message {
                         if error.request.is_some_and(|request| {
+                            let failed = || ManagementFailure::Daemon {
+                                code: error.code,
+                                message: display_text(error.trimmed_message()),
+                            };
                             error.attachment.is_none()
-                                && registration.management_reply(
+                                && (registration.management_reply(
                                     request,
-                                    || {
-                                        Err(ManagementFailure::Daemon {
-                                            code: error.code,
-                                            message: display_text(error.trimmed_message()),
-                                        })
-                                    },
+                                    || Err(failed()),
                                     management_reply,
-                                )
+                                ) || registration.plugin_reply(
+                                    request,
+                                    || Err(failed()),
+                                    plugin_reply,
+                                ))
                         }) {
                             continue;
                         }
@@ -355,6 +364,13 @@ impl SessionPhase for LivePhase {
                                 receipt.request,
                                 || Ok(receipt.result),
                                 management_reply,
+                            );
+                        }
+                        DaemonMessage::PluginManagementResult(receipt) => {
+                            registration.plugin_reply(
+                                receipt.request,
+                                || Ok(receipt.result),
+                                plugin_reply,
                             );
                         }
                         DaemonMessage::Panel(panel) => {
@@ -606,7 +622,7 @@ impl SessionPhase for LivePhase {
             if let Some(session) = session {
                 self.attachments.session_ended_by(host_id, session);
             }
-            registration.retire(
+            registration.retire_session(
                 || {
                     events.layout_disconnected(host_id);
                     events.session_panels(
@@ -616,6 +632,7 @@ impl SessionPhase for LivePhase {
                     );
                 },
                 management_reply,
+                plugin_reply,
             );
             events.spawn_reply(host_id, SpawnReply::Disconnected);
             events.terminal_action_reply(host_id, TerminalActionReply::Disconnected);

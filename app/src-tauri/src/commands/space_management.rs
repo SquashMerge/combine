@@ -311,8 +311,9 @@ pub(super) struct IpcFailure {
     message: String,
 }
 
-impl From<ManagementSendError> for IpcFailure {
-    fn from(error: ManagementSendError) -> Self {
+impl IpcFailure {
+    /// `kind` names the requests in the message: space or plugin.
+    pub(super) fn not_sent(error: ManagementSendError, kind: &str) -> Self {
         let (code, message) = match error {
             ManagementSendError::SessionChanged => (
                 "host_changed",
@@ -326,7 +327,7 @@ impl From<ManagementSendError> for IpcFailure {
                 "unavailable",
                 "the selected host has no confirmed herdr-core instance".into(),
             ),
-            ManagementSendError::Busy => ("busy", "too many space requests are pending".into()),
+            ManagementSendError::Busy => ("busy", format!("too many {kind} requests are pending")),
             ManagementSendError::Transport(error) => (
                 match error {
                     SendError::Unencodable(_) => "invalid_request",
@@ -341,15 +342,13 @@ impl From<ManagementSendError> for IpcFailure {
             message,
         }
     }
-}
 
-impl From<ManagementFailure> for IpcFailure {
-    fn from(error: ManagementFailure) -> Self {
+    pub(super) fn unknown(error: ManagementFailure, kind: &str) -> Self {
         let (code, message) = match error {
             ManagementFailure::Daemon { code, message } => (FailureCode::Daemon(code), message),
             ManagementFailure::MalformedReply => (
                 FailureCode::Native("malformed_reply"),
-                "the daemon sent an invalid space management reply".into(),
+                format!("the daemon sent an invalid {kind} management reply"),
             ),
             ManagementFailure::Disconnected => (
                 FailureCode::Native("disconnected"),
@@ -366,19 +365,19 @@ impl From<ManagementFailure> for IpcFailure {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum IpcOutcome {
-    Result(IpcResult),
+pub(super) enum IpcOutcome<T> {
+    Result(T),
     Failure(IpcFailure),
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct IpcReceipt {
-    host_id: HostId,
-    connection_number: DecimalU64,
-    request: DecimalU64,
+pub(super) struct IpcReceipt<T> {
+    pub(super) host_id: HostId,
+    pub(super) connection_number: DecimalU64,
+    pub(super) request: DecimalU64,
     #[serde(flatten)]
-    outcome: IpcOutcome,
+    pub(super) outcome: IpcOutcome<T>,
 }
 
 struct TauriSpaceManagementSink<R: Runtime>(AppHandle<R>);
@@ -390,8 +389,8 @@ impl<R: Runtime> SpaceManagementSink for TauriSpaceManagementSink<R> {
             connection_number: reply.connection_number,
             request: reply.request.into(),
             outcome: match reply.outcome {
-                Ok(result) => IpcOutcome::Result(result.into()),
-                Err(error) => IpcOutcome::Failure(error.into()),
+                Ok(result) => IpcOutcome::Result(IpcResult::from(result)),
+                Err(error) => IpcOutcome::Failure(IpcFailure::unknown(error, "space")),
             },
         };
         let _ = self.0.emit(MANAGEMENT_EVENT, receipt);
@@ -409,7 +408,8 @@ pub(super) fn manage_herdr_spaces(
     expected: ExpectedSession,
     op: IpcOp,
 ) -> Result<DecimalU64, IpcFailure> {
-    Ok(service
-        .manage_spaces(&host_id, &expected, op.into())?
-        .into())
+    service
+        .manage_spaces(&host_id, &expected, op.into())
+        .map(Into::into)
+        .map_err(|error| IpcFailure::not_sent(error, "space"))
 }

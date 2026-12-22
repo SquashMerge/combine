@@ -89,6 +89,7 @@ describe('parsePanelsChanged', () => {
       manifestHash: null,
       announcement: null,
       selectionEmpty: false,
+      sourceApproval: { name: 'gh', scope: { type: 'project', path: '/work' } },
     });
     expect(retained?.plugin).toMatchObject({
       selectionEmpty: false,
@@ -156,6 +157,25 @@ describe('parsePanelsChanged', () => {
     expect(() => parsePanelsChanged(withAnnouncement({ mark: 'unknown' }))).toThrow('mark');
     expect(() => parsePanelsChanged(withPlugin({ ...plugin, selectionEmpty: 'true' }))).toThrow('selectionEmpty');
     expect(() => parsePanelsChanged(withPlugin({ ...plugin, selectionEmpty: true }))).toThrow('announcement must be null');
+  });
+
+  it('keeps the plugin whose source review a failed panel links to', () => {
+    const { plugin, withPlugin } = pluginEvent();
+    const parsed = (sourceApproval: unknown) => {
+      const event = parsePanelsChanged(withPlugin({ ...plugin, sourceApproval }));
+      if (event.kind !== 'list') throw new Error('a list');
+      return event.list.panels[0]!.plugin;
+    };
+    const listed = parsePanelsChanged(fixture.plugins);
+    if (listed.kind !== 'list') throw new Error('a list');
+    expect(listed.list.panels[0]!.plugin).not.toHaveProperty('sourceApproval');
+    expect(parsed({ name: 'gh', scope: { type: 'host' } })?.sourceApproval).toEqual({
+      name: 'gh', scope: { type: 'host' },
+    });
+    for (const bad of [null, 'gh', {}, { name: 'gh' }, { name: 1, scope: { type: 'host' } },
+      { name: 'gh', scope: { type: 'user' } }, { name: 'gh', scope: { type: 'project' } }]) {
+      expect(() => parsed(bad)).toThrow();
+    }
   });
 
   it('parses_a_pulled_result_a_manifest_and_an_approval', () => {
