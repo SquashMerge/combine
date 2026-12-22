@@ -324,8 +324,8 @@ function HostManagement({
   const [writing, setWriting] = useState(false);
   const writePending = useRef(false);
   const read = useRef<AbortController | null>(null);
-  /** The folder check Create started. It holds the name as it was then. */
-  const createCheck = useRef<AbortController | null>(null);
+  /** The name as typed, ahead of its render: Create compares it right before it sends. */
+  const typedName = useRef('');
   const closeOffer = useRef<Preview | null>(null);
   const startOffer = useRef<Inspection | null>(null);
   const offerDeadline = useRef(0);
@@ -542,21 +542,19 @@ function HostManagement({
   }
 
   function create() {
-    const trimmed = name.trim();
+    const typed = typedName.current;
+    const trimmed = typed.trim();
     if (trimmed === '' || new TextEncoder().encode(trimmed).length > 256 || /\p{Cc}/u.test(trimmed)) {
       setNameError('Enter a name of 1–256 bytes without control characters.');
       return;
     }
     const send = (proof: Directory) => void write(
-      { type: 'create', folder: proof.path, name: trimmed }, () => folderProof.current === proof,
+      { type: 'create', folder: proof.path, name: trimmed }, () => folderProof.current === proof && typedName.current === typed,
       `${trimmed} (${proof.path})`);
     const proof = folderProof.current;
     // A typed folder is checked first, so Create works without a separate Browse.
     if (proof !== null && proof.path === path) send(proof);
-    else {
-      browse(path, send);
-      createCheck.current = read.current;
-    }
+    else browse(path, send);
   }
 
   const enabled = !writing && readType === null;
@@ -577,7 +575,7 @@ function HostManagement({
               Name
               <input data-testid="space-name" disabled={writing} value={name} aria-invalid={nameError !== null}
                 aria-describedby={nameError !== null ? nameMessage : undefined} onChange={(event) => {
-                  if (createCheck.current !== null && createCheck.current === read.current) stopRead();
+                  typedName.current = event.target.value;
                   setName(event.target.value);
                   setNameError(null);
                 }} />

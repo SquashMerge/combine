@@ -1820,10 +1820,11 @@ export function App({
     returnManagementFocus.current = managementViewRef.current?.opener ?? managementTrigger.current;
     managementViewRef.current = null;
     setManagementView(null);
-    // Drop a plain success the view has shown. Failures, and results it never drew, go to the rail.
+    // Drop plain successes the view has shown. A failure can push one out of sight, so it keeps them all.
     const shown = noticesInView.current;
     noticesInView.current = new Set();
-    setSpaceNotices((current) => current.filter(({ id, notice }) => notice.error || !shown.has(id)));
+    setSpaceNotices((current) => current.some(({ notice }) => notice.error) ? current
+      : current.filter(({ id }) => !shown.has(id)));
   }
 
   function reportSpaceNotice(notice: SpaceNotice) {

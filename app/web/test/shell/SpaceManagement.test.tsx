@@ -224,10 +224,12 @@ it('sends no create when the form changes while its folder is checked', async ()
   const renamed = await call(1, { type: 'browse', path: '/work' });
   text('space-name', 'Other');
   await result(renamed, directory());
+  expect(calls).toHaveLength(1);
+  text('space-folder', '/other');
   click('Create');
-  const moved = await call(2, { type: 'browse', path: '/work' });
+  const moved = await call(2, { type: 'browse', path: '/other' });
   text('space-folder', '/elsewhere');
-  await result(moved, directory());
+  await result(moved, directory('/other'));
   expect(calls).toHaveLength(2);
   expect(button('Create').disabled).toBe(false);
 });
@@ -283,6 +285,33 @@ it('sends no create for a name edited in the same update as Create', async () =>
   if (calls[0] !== undefined) await result(calls[0], directory());
   expect(calls.some((request) => request.op?.type === 'create')).toBe(false);
   expect(button('Create').disabled).toBe(false);
+});
+
+it('sends no create for a name edited between the folder reply and the send', async () => {
+  await mount();
+  click('New space…');
+  text('space-name', 'Build');
+  text('space-folder', '/work');
+  click('Create');
+  const check = await call(1, { type: 'browse', path: '/work' });
+  await act(async () => {
+    emit(check, { result: directory() });
+    await Promise.resolve();
+    expect(calls).toHaveLength(1);
+    text('space-name', 'Other');
+  });
+  expect(calls).toHaveLength(1);
+});
+
+it('keeps a shown success while a failure is listed with it', async () => {
+  await mount();
+  await openNewThroughBrowse();
+  click('Create');
+  await result(await call(2, { type: 'create' }), { type: 'created', space: managed, terminal: 'hc:new' });
+  await result(await call(3, { type: 'inventory' }), { type: 'refused', code: 'layout_unreadable', message: 'Unreadable' });
+  click('Done');
+  expect(screen.getAllByTestId('space-management-notice').map((notice) => notice.textContent))
+    .toEqual([expect.stringContaining('Unreadable'), expect.stringContaining('Created space <Build>')]);
 });
 
 it('labels a space that has no name or no folder', async () => {
