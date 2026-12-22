@@ -27,7 +27,11 @@ const SPACE = 0x20;
 
 const isMark = (code: number): boolean => MARKS.some(([from, to]) => code >= from && code <= to);
 
-type Print = (data: Uint32Array, start: number, end: number) => void;
+interface InputHandler {
+  print?: (data: Uint32Array, start: number, end: number) => void;
+  /** xterm sets the join state as it prints and clears it on anything else: a move, a colour. */
+  _parser?: { precedingJoinState?: number };
+}
 
 /**
  * Shows image placeholder cells as spaces (#441). Programs that preview images in Ghostty, as
@@ -36,17 +40,20 @@ type Print = (data: Uint32Array, start: number, end: number) => void;
  *
  * It wraps the step xterm's parser calls with the decoded characters it is about to print, so a
  * hyperlink's URL, a title or a malformed sequence never comes here. xterm has no public hook
- * there: this reads a private field of the exact version package.json pins, and xtermAdapter's
- * tests fail if an upgrade moves it. Without it the glyphs show and nothing else changes.
+ * there: this reads private fields of the exact version package.json pins, and xtermAdapter's
+ * tests fail if an upgrade moves them. Without them the glyphs show and nothing else changes.
  */
 export function blankImagePlaceholders(terminal: Terminal): void {
-  const handler = (terminal as unknown as { _core?: { _inputHandler?: { print?: Print } } })._core
+  const handler = (terminal as unknown as { _core?: { _inputHandler?: InputHandler } })._core
     ?._inputHandler;
   const print = handler?.print;
-  if (handler === undefined || typeof print !== 'function') return;
+  const parser = handler?._parser;
+  if (handler === undefined || typeof print !== 'function' || parser === undefined) return;
   /** How many more marks belong to the last placeholder, which may be in an earlier call. */
   let marks = 0;
   handler.print = (data, start, end) => {
+    // As in xterm, a mark joins the cell before it only if nothing came between them.
+    if (!parser.precedingJoinState) marks = 0;
     // The kept characters move down in place: the parser never reads a printed range again.
     let kept = start;
     for (let i = start; i < end; i += 1) {

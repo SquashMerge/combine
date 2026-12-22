@@ -272,6 +272,18 @@ describe('createXtermAdapter', () => {
       expect(await show(...text.map((byte) => [byte]))).toEqual({ row: '|  |', column: 4, links: [] });
     });
 
+    it.each([
+      ['a line break', '\r\n'],
+      ['a cursor move', '\x1b[1;9H'],
+      ['a colour change', '\x1b[31m'],
+    ])('treats a mark after %s as xterm does after a space', async (_name, between) => {
+      const rest = `${between}\u0305X`;
+      const expected = await show(bytes(` ${rest}`));
+      expect(await show(bytes(`${CELL}${rest}`))).toEqual(expected);
+      expect(await show(bytes(CELL), bytes(between), bytes('\u0305X'))).toEqual(expected);
+      expect((await show(bytes(`${CELL}${between}X`))).column).toBeLessThan(expected.column);
+    });
+
     it('keeps a mark the protocol does not use, and a fourth mark', async () => {
       expect(await show(bytes(`|${CELL}\u0903|`))).toMatchObject({ row: '| \u0903|', column: 4 });
       expect(await show(bytes(`${CELL}${'\u0305'.repeat(4)}|`))).toMatchObject({ row: ' \u0305|' });
