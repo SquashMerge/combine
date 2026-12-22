@@ -29,6 +29,8 @@ interface PanelPickerProps {
   waiting?: string | null;
   onPlaced: (panel: string) => void;
   onClose: () => void;
+  /** Offered where no plugin is installed; it replaces the picker with the Plugins screen. */
+  onOpenPlugins?: () => void;
 }
 
 type Step = { kind: 'list' } | { kind: 'form'; type: PanelTypeListing; settings: SettingsListing };
@@ -70,6 +72,7 @@ export function PanelPicker({
   waiting = null,
   onPlaced,
   onClose,
+  onOpenPlugins,
 }: PanelPickerProps) {
   const titleId = useId();
   const dialog = useRef<HTMLDivElement>(null);
@@ -239,7 +242,21 @@ export function PanelPicker({
           <>
             {loading && <p className="panel-picker-note">Reading the space's plugins and settings…</p>}
             {noPlugins && (
-              <p className="panel-picker-note">No plugins installed. Install one with combine plugin install.</p>
+              <p className="panel-picker-note">No plugins installed.</p>
+            )}
+            {noPlugins && onOpenPlugins !== undefined && (
+              <button
+                type="button"
+                className="panel-picker-plugins"
+                aria-disabled={busy}
+                onKeyDown={onButtonKeyDown}
+                onClick={(event) => {
+                  if (busy || heldKeyClick(event)) return;
+                  onOpenPlugins();
+                }}
+              >
+                Open Plugins
+              </button>
             )}
             {waiting !== null && <p className="panel-picker-note">{waiting}</p>}
             {placing !== null && <p className="panel-picker-note">Placing…</p>}

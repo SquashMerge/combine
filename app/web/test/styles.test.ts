@@ -487,3 +487,34 @@ describe('the data panel header', () => {
     expect(declarations('.data-panel-pending:not(:empty)')).toEqual({ 'margin-left': '8px' });
   });
 });
+
+describe('plugins screen', () => {
+  it('holds one height and wraps what a host sends, so its buttons stay on screen', () => {
+    expect(declarations('.plugins')).toMatchObject({
+      display: 'flex', height: 'min(640px, calc(85vh - 16px))', 'overflow-wrap': 'anywhere',
+      width: 'min(620px, calc(100vw - 32px))',
+    });
+    // A title that shrinks is squeezed to nothing by a long review.
+    expect(declarations('.plugins > h2').flex).toBe('none');
+    expect(declarations('.plugins__body')).toMatchObject({ overflow: 'auto', 'min-height': '0' });
+    expect(declarations('.plugins .confirm-actions')).toEqual({ flex: 'none', 'flex-wrap': 'wrap' });
+    expect(declarations('.plugins .plugins__body .plugins__command')).toMatchObject({
+      'white-space': 'pre-wrap', 'unicode-bidi': 'bidi-override', direction: 'ltr',
+    });
+  });
+
+  it('keeps Cancel and confirm where they can never overlap', () => {
+    expect(declarations('.plugins .plugins__review-actions'))
+      .toEqual({ 'flex-wrap': 'nowrap', 'justify-content': 'space-between' });
+    expect(declarations('.plugins__review-actions button:first-child')).toEqual({ flex: 'none' });
+    expect(declarations('.plugins__review-actions button + button')).toEqual({ 'min-width': '0' });
+  });
+
+  it('keeps notices out of the scrolling text and the list usable in a small window', () => {
+    expect(declarations('.plugins__notice')).toMatchObject({ 'max-height': '40%', overflow: 'auto' });
+    // A basis taken from a long list or review would shrink the notice beside it to a sliver.
+    expect(declarations('.plugins__scroll')).toMatchObject({ flex: '1 1 0', overflow: 'auto', 'min-height': '0' });
+    expect(declarations('.plugins__body').flex).toBe('1 1 0');
+    expect(declarations('.plugins__scroll > .plugins__body').flex).toBe('1 0 120px');
+  });
+});

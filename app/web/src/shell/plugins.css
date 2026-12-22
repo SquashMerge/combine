@@ -1,0 +1,165 @@
+/* The frame is top-aligned at 15vh, so this leaves a margin below it in any window. */
+.plugins {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(620px, calc(100vw - 32px));
+  /* A fixed height: nothing that arrives, opens or goes away moves the buttons at the bottom. */
+  height: min(640px, calc(85vh - 16px));
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.plugins > h2 {
+  flex: none;
+  max-height: 30%;
+  overflow: auto;
+}
+
+.plugins__view {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.plugins__view[hidden] {
+  display: none;
+}
+
+.plugins__body {
+  /* No basis from the content: a long review must not shrink the lines pinned around it. */
+  flex: 1 1 0;
+  min-height: 0;
+  margin-bottom: 12px;
+  overflow: auto;
+}
+
+/* In a small window the host picker and the list scroll together above the buttons. */
+.plugins__scroll {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 0;
+  margin-bottom: 12px;
+  overflow: auto;
+}
+
+.plugins__scroll > .plugins__field {
+  flex: none;
+}
+
+.plugins__scroll > .plugins__body {
+  flex: 1 0 120px;
+  margin-bottom: 0;
+}
+
+.plugins__notice {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 40%;
+  margin-bottom: 8px;
+  overflow: auto;
+}
+
+.plugins .confirm-actions {
+  flex: none;
+  flex-wrap: wrap;
+}
+
+/*
+ * Cancel stays at the left end and confirm at the right, on one row, so confirm is never where
+ * Cancel was while the review loaded.
+ */
+.plugins .plugins__review-actions {
+  flex-wrap: nowrap;
+  justify-content: space-between;
+}
+
+.plugins__review-actions button:first-child {
+  flex: none;
+}
+
+.plugins__review-actions button + button {
+  min-width: 0;
+}
+
+.plugins h3,
+.plugins h4 {
+  margin: 12px 0 8px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.plugins .plugins__body p {
+  margin: 0 0 8px;
+}
+
+.plugins .plugins__notice p {
+  margin: 0 0 4px;
+}
+
+.plugins__field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin-block: 8px;
+}
+
+.plugins__field :is(input, select) {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  font: inherit;
+  color: var(--text);
+  background: var(--ink);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+}
+
+.plugins__list {
+  margin-block: 8px 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.plugins__row,
+.plugins__source {
+  margin-block: 8px;
+  padding: 8px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+}
+
+.plugins__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.plugins .plugins__prose {
+  white-space: pre-wrap;
+}
+
+/* Left to right in logical order, so right-to-left letters can't reorder a command's words. */
+.plugins .plugins__body .plugins__command {
+  direction: ltr;
+  unicode-bidi: bidi-override;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+}
+
+.plugins__problem {
+  color: var(--danger);
+}
+
+.plugins__note {
+  font-weight: 600;
+}
+
+.plugins__hint {
+  color: var(--text-muted);
+}

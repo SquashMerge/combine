@@ -84,6 +84,7 @@ interface TileTreeProps {
   onPinPanel?: (panel: string) => void;
   /** Asked for by the Review and approve button of an untrusted plugin panel. */
   onReviewApprove?: (panel: string) => void;
+  onReviewSources?: DataPanelProps['onReviewSources'];
   /** The stored table view state of a panel: undefined while the client state is unknown, null when none. */
   storedTable?: (panel: string) => unknown;
   /** Stores a table panel's view state for the space, or removes it with null. */
@@ -310,6 +311,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onCloseTab,
     onPinPanel,
     onReviewApprove,
+    onReviewSources,
     storedTable,
     onTableView,
     viewSelection,
@@ -509,6 +511,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                 {...(viewSelection === undefined ? {} : { viewSelection })}
                 {...(relatedDetail === undefined ? {} : { relatedDetail })}
                 {...(onReviewApprove === undefined ? {} : { onReviewApprove })}
+                {...(onReviewSources === undefined ? {} : { onReviewSources })}
                 {...(storedTable === undefined ? {} : { storedTable: storedTable(active) })}
                 {...(onTableView === undefined
                   ? {}
