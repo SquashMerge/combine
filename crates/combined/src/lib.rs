@@ -4,6 +4,7 @@ pub mod adapters {
     pub mod fs;
     pub mod herdr_core;
     pub mod loader;
+    pub mod plugin_host;
     pub mod sources;
 }
 pub mod core;

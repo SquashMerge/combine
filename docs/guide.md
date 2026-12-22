@@ -101,22 +101,40 @@ Combine ships six built-in starter kinds:
 | `combine@1/checks` | Check runs table (Name, State, Subject, Finished) | Reads `selected_pr` |
 | `combine@1/diff` | Per-file unified diff with collapsible unchanged runs and local paging | Reads `selected_pr` |
 
+### The Plugins screen
+
+The Plugins screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0. On 0.1.0, use `combine plugin setup` or `combine plugin install` on the host.
+
+Click **Plugins…** in the rail and choose a host. The screen lists the plugins installed there and the starter plugins you can add. Every change shows what it will do first, and nothing happens until you click to confirm it.
+
+- **Install a starter:** click **Review** next to it, read what it runs on the host, then click the install button. The button also names how many sources and tools you're approving.
+- **Install from a folder:** enter the full path of the folder on that host and click **Review**, then **Install**. This installs for the whole host and approves no source. If the plugin needs sources, click **Review sources** in the notice that follows (or in the list) to approve them.
+- **Update or repair:** click **Review update** or **Repair** on the plugin. An update marks what is new and lists what the plugin no longer uses; a source it drops keeps its approval, if it has one.
+- **Approve sources:** click **Review sources**. A source that isn't set up on the host has to be added there first; the review says how.
+- **Uninstall:** click **Uninstall** and confirm. Panels you placed stay and show **Plugin missing** (unless a project can fall back to the whole-host copy, which the review says), and sources and approvals are kept. If a project's folder is gone, its plugin is listed as such and you can uninstall it.
+
+**Show files** in an install or update review lists every file and what changed. To also see panel types, kinds and events, use `combine plugin install <dir> --show-files`.
+
+The review hides the values of environment variables and shows only their names. A secret written into a command argument or a URL is shown, so keep secrets in the environment. If the screen says another plugin change is in progress, try again in a moment. If it says a change may or may not have been made, check the list before doing anything else.
+
+The screen needs `combine` installed next to `combined` on the host, as the release installer does. A new install for a single project is done with `combine plugin install <dir> --project <path>`.
+
 ### Starter plugins
 
-The [daemon/CLI archive](install.md#2-install-combined-and-combine) bundles starter plugins for GitHub, Jira and Linear. Run `combine plugin setup <provider>` on each agent host as the user who runs `combined`, not on a separate desktop client. Setup shows the plugin and its pending source grants, then asks once before changing anything. It doesn't sign in, place panels or approve panel execution or space settings.
+The [daemon/CLI archive](install.md#2-install-combined-and-combine) bundles starter plugins for GitHub, Jira and Linear. Install them from the [Plugins screen](#the-plugins-screen), or run `combine plugin setup <provider>` on each agent host as the user who runs `combined`, not on a separate desktop client. Both show the plugin and its source grants and ask once before changing anything. Neither signs in, places panels or approves panel execution or space settings.
 
 For `gh` and `acli`, setup checks a fixed directory rather than your shell's `PATH`: on macOS arm64 it uses `/opt/homebrew/bin`; on macOS x86_64 (including under Rosetta) it uses `/opt/homebrew/bin` if that directory exists and otherwise `/usr/local/bin`; on Linux it checks `/usr/bin` then `/usr/local/bin`.
 
 #### GitHub
 
 1. Install the [GitHub CLI](https://cli.github.com/) and run `gh auth login` for GitHub.com. The detail, checks and diff panels are verified with `gh 2.106.1`.
-2. Run `combine plugin setup github` and review its `gh` definitions.
+2. In **Plugins…**, click **Review** next to `github`, check its `gh` definitions and install. Or run `combine plugin setup github` on the host.
 3. Place **Issues**, **Pull requests** or **Action runs** from the GitHub plugin in the panel picker. They use the space's GitHub checkout unless you set `github.repo` to `owner/name` in `.workspace/settings.json`. Issues and Pull requests can also filter with `github.assignee`. Select a row to open details, or place **Issue detail**, **Pull request detail**, **Checks** and **Diff** where you want them.
 
 #### Jira
 
 1. [Install Atlassian CLI (`acli`)](https://developer.atlassian.com/cloud/acli/guides/install-acli/) and `gh`. Run `acli jira auth login` to sign in to Jira Cloud, then `acli jira auth status` to verify the site. Run `gh auth login` for GitHub.com if you haven't already; the Jira detail panel uses `gh` for pull request lookup.
-2. Run `combine plugin setup jira` and review the definitions for both programs.
+2. In **Plugins…**, click **Review** next to `jira`, check the definitions for both programs and install. Or run `combine plugin setup jira` on the host.
 3. From an issue URL like `https://acme.atlassian.net/browse/ENG-123`, use `acme.atlassian.net` (the `*.atlassian.net` host, without `https://` or a path) for `jira.site`, and `ENG` (the project key before `-123`) for `jira.project`. Set both in the panel picker or add them to `<project>/.workspace/settings.json`:
 
    ```json
@@ -128,7 +146,7 @@ For `gh` and `acli`, setup checks a fixed directory rather than your shell's `PA
 #### Linear
 
 1. In your Linear account's **Security & access** settings, create a personal API key. Prefer a read-only key restricted to the team you want to use. Put the key in the [daemon's service environment](#linear-api-key-on-the-daemon) and restart the service.
-2. Run `combine plugin setup linear` and review the official Linear MCP server and its three tool grants. Setup does not read or store the API key.
+2. In **Plugins…**, click **Review** next to `linear`, check the official Linear MCP server and its three tool grants and install. Or run `combine plugin setup linear` on the host. Neither reads or stores the API key.
 3. From an issue URL like `https://linear.app/acme/issue/ENG-123/example`, use `acme` (the workspace slug) for `linear.workspace`, and `ENG` (the team key from `ENG-123`) for `linear.team`. Set both in the picker or in `<project>/.workspace/settings.json`:
 
    ```json
@@ -225,23 +243,23 @@ Each link entry can offer up to two separate controls:
 
 Repository files, agent-built panels, CLI output and MCP tool responses are **untrusted data**. Nothing checked into a repository runs on its own. Static Mermaid diagrams, Markdown notes and static records run no code, so they render sanitized without approval.
 
-When a panel runs code or reaches an external tool on your host, Combine enforces four separate gates. Approving one never grants another:
+When a panel runs code or reaches an external tool on your host, Combine enforces four separate gates. Approving one never grants another, with one exception: installing a starter plugin, from the app or with `combine plugin setup`, also approves the sources its review names, in one step.
 
-1. **CLI allowlist (`combine approvals`):** `~/.config/combine/settings.json` defines each allowed executable (absolute path), fixed argument template and typed argument slots. Loaders can call only labels approved in your terminal:
+1. **CLI allowlist (`combine approvals`):** `~/.config/combine/settings.json` defines each allowed executable (absolute path), fixed argument template and typed argument slots. Loaders can call only labels you approved, with **Review sources** in the app or in a terminal on the host:
    ```sh
    combine approvals list
    combine approvals approve <label>
    combine approvals revoke <label>
    ```
    Editing an entry changes its hash and suspends it (`changed`) until you approve it again.
-2. **MCP sources (`combine approvals mcp`):** scheduled plugin loaders can call MCP tools only on servers and exact tool names you approved on the host. You can inspect proposals from Claude Code or OpenCode configs, approve a proposal or stored definition, and approve each tool separately:
+2. **MCP sources (`combine approvals mcp`):** scheduled plugin loaders can call MCP tools only on servers and exact tool names you approved for the host, with **Review sources** in the app or on the host. On the host you can inspect proposals from Claude Code or OpenCode configs, approve a proposal or stored definition, and approve each tool separately:
    ```sh
    combine approvals mcp list --project ~/projects/your-repo
    combine approvals mcp approve <name> --proposal --project ~/projects/your-repo
    combine approvals mcp approve-tool <label> <tool>
    ```
    For HTTPS servers, `settings.json` stores only `bearer_env` (the variable name), never the secret. Stdio MCP servers are supported on macOS; HTTPS works on both macOS and Linux.
-3. **Plugin installs (`combine plugin install <dir>`):** shows every file and its SHA-256 hash on first install (or the diff when a reinstall changes something; reinstalling an unchanged plugin skips the prompt) along with panel types, kinds, event declarations and capabilities, then asks `Approve? [y/N]` on `/dev/tty`. For the three shipped starters only, `combine plugin setup` combines host install review with review of new or changed source definitions and grants.
+3. **Plugin installs (the Plugins screen or `combine plugin install <dir>`):** nothing is installed until you confirm a summary of the plugin, its panels and its sources. The command asks `Approve? [y/N]` on `/dev/tty`, and `--show-files` adds every file and its SHA-256 hash (or what changed), panel types, kinds, event declarations and capabilities; reinstalling an unchanged plugin skips the prompt. For the three shipped starters only, the app and `combine plugin setup` install and approve the named sources in one step.
 4. **Panel execution manifests (`combine trust` or the app):** every plugin panel has a hashed execution manifest covering the space folder, plugin hash, panel type, declared capabilities, resolved parameters, space settings read, and kind contract/selection reads. Until approved, the panel shows **Untrusted** and runs nothing. Approve with **Review and approve** in the panel, or on the host:
    ```sh
    combine trust list
@@ -267,7 +285,7 @@ Modern MCP clients (protocol `2026-07-28`) also receive:
 - **Built-in skills:** `skill://combine/panels/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/space-events/SKILL.md` and `skill://combine/plugins/SKILL.md` (with `references/view-language.md` and the record JSON schemas).
 - **Events extension:** `events/list`, `events/poll` and `events/stream` for polling or streaming space events without typing prompts into the terminal.
 
-No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo panels, or space settings.
+No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo panels, or space settings, or uninstall a plugin.
 
 ## Keyboard basics
 
@@ -346,7 +364,7 @@ Start from what you see on screen.
   - **What to do:** click **Review and approve** in the panel (or detail popup) to inspect and approve it, or run `combine trust list` and `combine trust approve <manifest hash>` on the host.
 - **CLI source not approved** (under **Failed** or **Last run failed**, with `"the loader called a CLI source that isn't approved on this host and didn't catch the refusal"` or `"the CLI source isn't on this host's allowlist or isn't approved…"`; for MCP, `"MCP tool is not approved"`)
   - **What it means:** the loader tried to call a CLI entry or MCP server/tool that isn't allowlisted on the host, hasn't been approved, was revoked, or changed definition since approval.
-  - **What to do:** on the host, run `combine approvals list` (or `combine approvals mcp list`) to see which entry is `pending`, `changed`, or missing, approve it with `combine approvals approve <label>` (or `combine approvals mcp approve <label>` and `combine approvals mcp approve-tool <label> <tool>`), and press **Retry** on the panel if it's offered. For a shipped starter, you can also rerun `combine plugin setup <provider>` (note that setup won't re-approve an unchanged revoked grant — approve that manually).
+  - **What to do:** if the panel has a **Review sources** button, click it and approve the sources. The button means a source the plugin declares isn't approved, so it can show even when the panel failed for another reason; it goes away once they are all approved (after an approval in a terminal it can stay until the panels in that space next update; pressing **Retry** or reopening the space does it). Otherwise, on the host, run `combine approvals list` (or `combine approvals mcp list`) to see which entry is `pending`, `changed`, or missing, approve it with `combine approvals approve <label>` (or `combine approvals mcp approve <label>` and `combine approvals mcp approve-tool <label> <tool>`), and press **Retry** on the panel if it's offered. For a shipped starter, you can also rerun `combine plugin setup <provider>` (note that setup won't re-approve an unchanged revoked grant — approve that manually).
 - **Failed** or **Last run failed** (other error messages)
   - **What it means:** the loader run failed or the panel configuration has a problem. On **Last run failed**, Combine keeps the previous result greyed out while showing the new error. Common causes in the error text:
     - `auth_required` or `MCP server authentication is required`: the CLI isn't signed in on the host, or an HTTPS MCP server's `bearer_env` variable is unset or rejected. Sign in on the host (`gh auth login`, `acli jira auth login`) or set the variable in the daemon's service environment and restart `combined`.
@@ -356,7 +374,7 @@ Start from what you see on screen.
   - **What to do:** fix the cause shown in the message, then press **Retry** if it's offered (see [Retrying a failed panel](#retrying-a-failed-panel)). Configuration problems such as `lockfile_mismatch`, `invalid_params` and `settings_unusable` may offer no **Retry**; correct the file or setting.
 - **Plugin missing** (`This panel needs <reference>, which isn't installed on this host.`)
   - **What it means:** the plugin isn't installed on this host, the installed plugin is a different major version (`plugin_wrong_major`), or it no longer defines that panel type.
-  - **What to do:** install the plugin with `combine plugin setup <provider>` or `combine plugin install <dir>`. After a major-version upgrade (such as `@1` → `@2`), place the new panel type from the picker instead of editing saved panel files.
+  - **What to do:** install the plugin from **Plugins…**, or on the host with `combine plugin setup <provider>` or `combine plugin install <dir>`. After a major-version upgrade (such as `@1` → `@2`), place the new panel type from the picker instead of editing saved panel files.
 - **Kind missing**
   - **What it means:** a kind the panel fills or follows can't be resolved (the kind's plugin isn't installed at that major, failed its lockfile or View check, or lacks the kind).
   - **What to do:** read the reason on the panel, then check the named plugin's install and `.workspace/plugins.lock.json` pin.

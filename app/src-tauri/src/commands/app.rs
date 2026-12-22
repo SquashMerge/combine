@@ -7,8 +7,8 @@ use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
 use super::{
-    clipboard, hosts, layout, look, open_url, panels, space_management, spawn, state,
-    terminal_actions,
+    clipboard, hosts, layout, look, open_url, panels, plugin_management, space_management, spawn,
+    state, terminal_actions,
 };
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
@@ -27,6 +27,7 @@ macro_rules! with_commands {
             spawn::list_templates,
             spawn::spawn_terminal,
             space_management::manage_herdr_spaces,
+            plugin_management::manage_plugins,
             state::client_state,
             state::set_client_space_state,
             state::set_last_space,
@@ -113,7 +114,7 @@ pub fn run() {
             #[cfg(feature = "csp-probe")]
             let data_dir = super::csp_probe::data_dir()?;
             let terminal_sink = Arc::new(TauriTerminalSink::default());
-            let service = HostsService::start_with_space_management(
+            let service = HostsService::start_with_management(
                 &data_dir,
                 ServiceDeps::system(
                     layout::layout_sink(app.handle().clone()),
@@ -122,6 +123,7 @@ pub fn run() {
                 ),
                 hosts::sink(app.handle().clone()),
                 Some(space_management::sink(app.handle().clone())),
+                Some(plugin_management::sink(app.handle().clone())),
             );
             app.manage(service);
             app.manage(terminal_sink);
@@ -165,23 +167,30 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::mpsc;
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{mpsc, Mutex};
     use std::time::Duration;
 
     use combine_protocol::{
-        ClientMessage, ErrorCode, GetKind, HostId, LayoutSnapshot, RequestId, RequestPage,
+        daemon_handshake, read_message, write_message, BackendInfo, ClientMessage, DaemonMessage,
+        ErrorCode, ErrorMessage, GetKind, HostId, LayoutSnapshot, PluginManagementResult,
+        PluginOutcome, RequestId, RequestPage, Terminals,
     };
     use combined::testing::ShortTempDir;
     use serde_json::{json, Value};
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
     use tauri::webview::InvokeRequest;
-    use tauri::WebviewWindowBuilder;
+    use tauri::{Listener, WebviewWindowBuilder};
 
     use super::*;
+    use crate::hosts::link::{
+        ticking_reader, ConnectError, Connector, ExitInfo, ExitReport, FailureText, Link,
+    };
     use crate::hosts::model::HostsSnapshot;
     use crate::hosts::outbound::{Outgoing, RequestKind};
-    use crate::hosts::service::SnapshotSink;
+    use crate::hosts::service::{PluginManagementSink, SnapshotSink, SpaceManagementSink};
     use crate::hosts::session::LayoutSink;
     use crate::hosts::spawn::{SpawnReply, SpawnSink};
 
@@ -272,23 +281,14 @@ mod tests {
         fn publish(&self, _: &HostsSnapshot) {}
     }
 
-    #[test]
-    fn space_management_invoke_and_event_match_ipc_contract() {
-        use std::net::Shutdown;
-        use std::os::unix::net::UnixStream;
-        use std::sync::Mutex;
-
-        use combine_protocol::{
-            daemon_handshake, read_message, write_message, BackendInfo, CloseRemainingTerminal,
-            CloseTerminalOutcome, DaemonMessage, ErrorMessage, ManagedSpace, SpaceManagement,
-            SpaceManagementOp, SpaceManagementOutcome, SpaceManagementResult, TermId, Terminals,
-        };
-        use tauri::Listener;
-
-        use crate::hosts::link::{
-            ticking_reader, ConnectError, Connector, ExitInfo, ExitReport, FailureText, Link,
-        };
-
+    /// A service with one host, connected to a scripted peer that has reported its backend.
+    fn connect_peer(
+        host: &HostId,
+        backend: &str,
+        instance: Option<&str>,
+        space: Option<Arc<dyn SpaceManagementSink>>,
+        plugins: Option<Arc<dyn PluginManagementSink>>,
+    ) -> (HostsService, UnixStream, ShortTempDir) {
         struct PeerLink(Mutex<Option<Link>>);
         impl Connector for PeerLink {
             fn connect(&self) -> Result<Link, ConnectError> {
@@ -316,6 +316,214 @@ mod tests {
                 }
             }
         }
+
+        const WAIT: Duration = Duration::from_secs(5);
+        let data = ShortTempDir::new();
+        std::fs::write(
+            data.path().join("hosts.json"),
+            r#"{"version":1,"hosts":[{"name":"mac","socket":"/unused/combined.sock"}]}"#,
+        )
+        .unwrap();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(WAIT)).unwrap();
+        peer.set_write_timeout(Some(WAIT)).unwrap();
+        let reader = ticking_reader(client.try_clone().unwrap()).unwrap();
+        let close = client.try_clone().unwrap();
+        let end = client.try_clone().unwrap();
+        let link = Link::new(
+            reader,
+            Box::new(client),
+            Arc::new(move || {
+                let _ = close.shutdown(Shutdown::Both);
+            }),
+            Box::new(NoExit),
+        )
+        .with_end_writes(Arc::new(move || {
+            let _ = end.shutdown(Shutdown::Write);
+        }));
+        let connector = Arc::new(PeerLink(Mutex::new(Some(link))));
+        let mut deps = ServiceDeps::system(
+            Arc::new(Ignore),
+            Arc::new(Ignore),
+            Arc::new(TauriTerminalSink::default()),
+        );
+        deps.connector_for = Box::new(move |_| connector.clone());
+        let (ready, live) = mpsc::channel();
+        let service = HostsService::start_with_management(
+            data.path(),
+            deps,
+            Arc::new(Ready(ready)),
+            space,
+            plugins,
+        );
+        daemon_handshake(&mut peer.try_clone().unwrap(), &mut peer, host).unwrap();
+        let watch = read_message::<ClientMessage, _>(&mut peer)
+            .unwrap()
+            .unwrap();
+        let ClientMessage::WatchTerminals(watch) = watch else {
+            panic!("expected a terminal watch");
+        };
+        write_message(
+            &mut peer,
+            &DaemonMessage::Terminals(Terminals {
+                request: Some(watch.request),
+                spaces: vec![],
+                terminals: vec![],
+                backend: BackendInfo {
+                    id: backend.into(),
+                    instance: instance.map(str::to_owned),
+                },
+            }),
+        )
+        .unwrap();
+        live.recv_timeout(WAIT).unwrap();
+        (service, peer, data)
+    }
+
+    /// An IPC value as the wire has it: the offer is a number there.
+    fn wire(mut value: Value) -> Value {
+        if let Some(offer) = value.get_mut("offer").filter(|offer| !offer.is_null()) {
+            let number: u64 = offer.as_str().expect("a decimal offer").parse().unwrap();
+            *offer = json!(number);
+        }
+        value
+    }
+
+    #[test]
+    fn plugin_management_invoke_and_event_match_ipc_contract() {
+        let contract = ipc_contract();
+        assert_eq!(contract["commands"]["managePlugins"], "manage_plugins");
+        assert_eq!(contract["pluginManagementEvent"], "plugin-management");
+        let target = &contract["pluginManagementTarget"];
+        let host = HostId(target["hostId"].as_str().unwrap().into());
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let (events, received) = mpsc::channel();
+        app.listen("plugin-management", move |event| {
+            events
+                .send(serde_json::from_str::<Value>(event.payload()).unwrap())
+                .unwrap();
+        });
+        let (service, mut peer, _data) = connect_peer(
+            &host,
+            "fake",
+            None,
+            None,
+            Some(plugin_management::sink(app.handle().clone())),
+        );
+        app.manage(service);
+        let invoke = |op: &Value| {
+            let mut args = target.clone();
+            args["op"] = op.clone();
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: "manage_plugins".into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.into(),
+                },
+            )
+            .map(|response| response.deserialize::<Value>().unwrap())
+        };
+        let mut next = || {
+            let message = read_message::<ClientMessage, _>(&mut peer)
+                .unwrap()
+                .unwrap();
+            let ClientMessage::PluginManagement(sent) = message else {
+                panic!("expected a plugin request, got {message:?}");
+            };
+            assert_eq!(sent.host_id, host);
+            (sent, peer.try_clone().unwrap())
+        };
+
+        for bad in [
+            json!({"type":"confirm","offer":u64::MAX}),
+            json!({"type":"confirm","offer":"01"}),
+            json!({"type":"list","offer":"1"}),
+            json!({"type":"preview","of":{"type":"folder","folder":"/x","extra":1}}),
+        ] {
+            assert!(invoke(&bad).is_err(), "{bad}");
+        }
+        let folder = |path: String| json!({"type":"preview","of":{"type":"folder","folder":path}});
+        for long in [
+            format!("/{}", "a".repeat(4_096)),
+            format!("/{}", "é".repeat(2_048)),
+        ] {
+            let refused = invoke(&folder(long)).expect_err("a folder over the limit");
+            assert_eq!(refused["code"], "invalid_request");
+            assert_eq!(refused["effect"], "not_sent");
+        }
+        // The first message the peer reads is this one, so nothing above was sent.
+        let longest = folder(format!("/{}", "a".repeat(4_095)));
+        invoke(&longest).expect("a folder at the limit");
+        let (sent, _) = next();
+        assert_eq!(serde_json::to_value(&sent.op).unwrap(), longest);
+
+        let mut last = None;
+        for case in contract["pluginManagementCases"].as_array().unwrap() {
+            let ack = invoke(&case["op"]).unwrap();
+            let (sent, mut writer) = next();
+            assert_eq!(ack, json!(sent.request.0.to_string()));
+            assert_eq!(
+                serde_json::to_value(&sent.op).unwrap(),
+                wire(case["op"].clone())
+            );
+            let result: PluginOutcome = serde_json::from_value(wire(case["result"].clone()))
+                .unwrap_or_else(|error| panic!("{}: {error}", case["result"]));
+            write_message(
+                &mut writer,
+                &DaemonMessage::PluginManagementResult(PluginManagementResult {
+                    request: sent.request,
+                    result,
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(5)).unwrap(),
+                json!({
+                    "hostId":target["hostId"],"connectionNumber":"1","request":ack,
+                    "result":case["result"],
+                })
+            );
+            last = Some(case["op"].clone());
+        }
+
+        let ack = invoke(&last.expect("a case")).unwrap();
+        let (sent, mut writer) = next();
+        write_message(
+            &mut writer,
+            &DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::Internal,
+                message: "The daemon could not reply".into(),
+                request: Some(sent.request),
+                attachment: None,
+            }),
+        )
+        .unwrap();
+        let mut failure = contract["pluginManagementFailure"].clone();
+        failure["request"] = ack;
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            failure
+        );
+        app.state::<HostsService>().stop();
+    }
+
+    #[test]
+    fn space_management_invoke_and_event_match_ipc_contract() {
+        use combine_protocol::{
+            CloseRemainingTerminal, CloseTerminalOutcome, ManagedSpace, SpaceManagement,
+            SpaceManagementOp, SpaceManagementOutcome, SpaceManagementResult, TermId,
+        };
 
         const HOST_A: &str = "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c";
         const WAIT: Duration = Duration::from_secs(5);
@@ -385,61 +593,17 @@ mod tests {
             .map(|response| response.deserialize::<Value>().unwrap())
         };
         let host = HostId(HOST_A.into());
-        let data = ShortTempDir::new();
-        std::fs::write(
-            data.path().join("hosts.json"),
-            r#"{"version":1,"hosts":[{"name":"mac","socket":"/unused/combined.sock"}]}"#,
-        )
-        .unwrap();
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(WAIT)).unwrap();
-        peer.set_write_timeout(Some(WAIT)).unwrap();
-        let reader = ticking_reader(client.try_clone().unwrap()).unwrap();
-        let close = client.try_clone().unwrap();
-        let end = client.try_clone().unwrap();
-        let link = Link::new(
-            reader,
-            Box::new(client),
-            Arc::new(move || {
-                let _ = close.shutdown(Shutdown::Both);
-            }),
-            Box::new(NoExit),
-        )
-        .with_end_writes(Arc::new(move || {
-            let _ = end.shutdown(Shutdown::Write);
-        }));
-        let connector = Arc::new(PeerLink(Mutex::new(Some(link))));
-        let mut deps = ServiceDeps::system(
-            Arc::new(Ignore),
-            Arc::new(Ignore),
-            Arc::new(TauriTerminalSink::default()),
-        );
-        deps.connector_for = Box::new(move |_| connector.clone());
-        let (ready, live) = mpsc::channel();
-        let service = HostsService::start_with_space_management(
-            data.path(),
-            deps,
-            Arc::new(Ready(ready)),
+        let (service, mut peer, _data) = connect_peer(
+            &host,
+            "herdr-core",
+            Some("core-a"),
             Some(space_management::sink(app.handle().clone())),
+            None,
         );
         app.manage(service);
-        daemon_handshake(&mut peer.try_clone().unwrap(), &mut peer, &host).unwrap();
         let next = |peer: &mut UnixStream| read_message::<ClientMessage, _>(peer).unwrap().unwrap();
-        let ClientMessage::WatchTerminals(watch) = next(&mut peer) else {
-            panic!("expected a terminal watch");
-        };
         let mut writer = peer.try_clone().unwrap();
         let mut send = |message| write_message(&mut writer, &message).unwrap();
-        send(DaemonMessage::Terminals(Terminals {
-            request: Some(watch.request),
-            spaces: vec![],
-            terminals: vec![],
-            backend: BackendInfo {
-                id: "herdr-core".into(),
-                instance: Some("core-a".into()),
-            },
-        }));
-        live.recv_timeout(WAIT).unwrap();
 
         let mut stale = args.clone();
         stale["expected"]["connectionNumber"] = json!("2");
@@ -549,8 +713,8 @@ mod tests {
     fn detail_invokes_use_the_registered_commands_and_exact_acknowledgements() {
         use crate::hosts::panels::{SelectionOutcome, SessionPanels};
         use combine_protocol::{
-            DetailModalState, DetailModalView, DetailOutcome, PanelKind, PanelState, PluginPanel,
-            SelectionSetOutcome, WireMessage,
+            DetailModalState, DetailModalView, DetailOutcome, PanelKind, PanelState, PluginHome,
+            PluginPanel, PluginTarget, SelectionSetOutcome, WireMessage,
         };
 
         let contract = ipc_contract();
@@ -671,6 +835,10 @@ mod tests {
                         announcement: None,
                         selection_empty: false,
                         failed_generation: None,
+                        source_approval: Some(PluginTarget {
+                            name: "gh".into(),
+                            scope: PluginHome::Host {},
+                        }),
                     },
                 }],
             })

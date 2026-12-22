@@ -29,6 +29,7 @@ import type {
   OpenUrlPort,
   PanelPort,
   PromptPort,
+  PluginManagementPort,
   SpaceManagementPort,
   SpawnPort,
   TerminalActionPort,
@@ -62,6 +63,7 @@ import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, existingTerminalRows, pinTarget } from '../model/tileChooser';
 import { type ActionSession, type TerminalActionKind, actionSessionOf, sameSession } from '../model/terminalActions';
+import type { PluginPreview, PluginTarget } from '../model/pluginManagement';
 import { managementTarget, managementTargetIsCurrent } from '../model/spaceManagement';
 import {
   ACTIVE_TERMINAL_TAB,
@@ -111,6 +113,7 @@ import {
   type ManagementMode, type RecoveryEnd, type RecoveryPreview, type SpaceNotice,
   DependentEndList, SpaceManagement, SpaceManagementNotice, useShellRecovery,
 } from './SpaceManagement';
+import { Plugins, type PluginsOpening } from './Plugins';
 import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
@@ -129,6 +132,7 @@ interface AppProps {
   layoutPort: LayoutPort;
   spawnPort?: SpawnPort;
   spaceManagementPort?: SpaceManagementPort;
+  pluginManagementPort?: PluginManagementPort;
   panelPort?: PanelPort;
   terminalActionPort?: TerminalActionPort;
   promptPort?: PromptPort;
@@ -177,6 +181,14 @@ interface ManagementView {
   mode: ManagementMode;
   host: HostId | null;
   opener: HTMLElement | null;
+}
+
+interface PluginsView {
+  id: number;
+  host: HostId | null;
+  review: PluginsOpening | null;
+  /** Where the focus goes on close; null leaves it to the detail the screen was opened from. */
+  returnTo(): HTMLElement | null;
 }
 
 interface PendingSelection {
@@ -369,6 +381,7 @@ export function App({
   layoutPort,
   spawnPort,
   spaceManagementPort,
+  pluginManagementPort,
   panelPort,
   terminalActionPort,
   promptPort,
@@ -403,6 +416,19 @@ export function App({
     returnManagementFocus.current = null;
     if (opener !== null) (opener.isConnected ? opener : managementTrigger.current)?.focus();
   }, [managementView]);
+  const [pluginsView, setPluginsView] = useState<PluginsView | null>(null);
+  const pluginsViewRef = useRef<PluginsView | null>(null);
+  const pluginsTrigger = useRef<HTMLButtonElement>(null);
+  const returnPluginsFocus = useRef<PluginsView['returnTo'] | null>(null);
+  useLayoutEffect(() => {
+    if (snapshot !== null) pluginManagementPort?.hostsChanged(snapshot);
+  }, [snapshot, pluginManagementPort]);
+  useLayoutEffect(() => {
+    if (pluginsView !== null) return;
+    const returnTo = returnPluginsFocus.current;
+    returnPluginsFocus.current = null;
+    returnTo?.()?.focus();
+  }, [pluginsView]);
   const look = useSyncExternalStore(lookController.subscribe, lookController.getLook);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const shell = useRef<HTMLDivElement>(null);
@@ -1260,7 +1286,7 @@ export function App({
     if (moveDropped) setMovePicker(null);
   }, [moveDropped]);
   dialogShown.current = shownChooser !== null || shownPicker !== null || shownMovePicker !== null
-    || managementView !== null;
+    || managementView !== null || pluginsView !== null;
 
   const shownQuestion =
     confirmClose !== null && layoutEditable && questionStillMatches(panelList, confirmClose)
@@ -1891,7 +1917,8 @@ export function App({
 
   function openManagement(mode: ManagementMode, host: HostId | null, opener: HTMLElement | null) {
     if (settingsOpen || detail?.claimed === true || confirmEnd !== null || shownQuestion !== null
-        || approveTarget !== null || shownChooser !== null || shownPicker !== null || shownMovePicker !== null) return;
+        || approveTarget !== null || shownChooser !== null || shownPicker !== null || shownMovePicker !== null
+        || pluginsViewRef.current !== null) return;
     competeWithDetail();
     endChoices();
     const view = { id: ++nextManagementId.current, mode, host, opener: managementViewRef.current?.opener ?? opener };
@@ -1908,6 +1935,36 @@ export function App({
     noticesInView.current = new Set();
     setSpaceNotices((current) => current.filter(({ id, notice }) => notice.error || !shown.has(id)));
   }
+
+  /** From the picker or the detail modal, that dialog is closed by the caller in the same handler. */
+  function openPlugins(
+    host: HostId | null, returnTo: PluginsView['returnTo'], review: PluginPreview | null = null,
+    from?: 'picker' | 'detail',
+  ) {
+    if (settingsOpen || confirmEnd !== null || shownQuestion !== null || approveTarget !== null || shownChooser !== null
+        || (from !== 'detail' && detail?.claimed === true) || (from !== 'picker' && shownPicker !== null)
+        || shownMovePicker !== null || managementViewRef.current !== null || pluginsViewRef.current !== null) return;
+    competeWithDetail();
+    endChoices();
+    const view: PluginsView = {
+      id: ++nextManagementId.current, host, returnTo,
+      review: review === null ? null : { preview: review, keyHeld: enterDown.current },
+    };
+    pluginsViewRef.current = view;
+    setPluginsView(view);
+  }
+
+  function dismissPlugins() {
+    returnPluginsFocus.current = pluginsViewRef.current?.returnTo ?? null;
+    pluginsViewRef.current = null;
+    // The keys and presses made in the screen don't compete with the return to a detail's origin.
+    if (returnDetail.current !== null) returnDetail.current = { ...returnDetail.current, serial: detailSerial.current };
+    setPluginsView(null);
+  }
+
+  /** The element, or the Plugins button once it is gone. */
+  const elementOrTrigger = (element: HTMLElement | null) => () =>
+    element?.isConnected === true ? element : pluginsTrigger.current;
 
   function reportSpaceNotice(notice: SpaceNotice) {
     if (!mounted.current) return;
@@ -1932,7 +1989,7 @@ export function App({
     if (terminalActionPort === undefined || checkingRecovery.current !== null || !watchedForRecovery(recovery.question)
         || confirmEnd !== null || settingsOpen || detail?.claimed === true || shownQuestion !== null
         || approveTarget !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
-        || modalPanel !== null
+        || pluginsViewRef.current !== null || modalPanel !== null
         || busyTerminalsRef.current.has(terminalKey(recovery.target.hostId, recovery.remaining.id))) return false;
     const question = currentRecovery(recovery);
     if (question === null) return false;
@@ -2099,20 +2156,22 @@ export function App({
   // the rail with Pin and Close both dead. It comes back from the list once the host reconnects.
   const modalLive = hostConnected && layout.snapshot !== null && layout.panels?.connected === true;
   const recordsCandidate = panelPort !== undefined && selected !== null && modalLive
-    && managementView === null && shownEndQuestion?.recovery === undefined ? (modalQueue[0] ?? null) : null;
+    && managementView === null && pluginsView === null && shownEndQuestion?.recovery === undefined ? (modalQueue[0] ?? null) : null;
   const modalPanel = detail?.claimed === true ? null : recordsCandidate;
 
   const modalOpen =
     detail !== null || shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null
     || modalPanel !== null || shownPicker !== null || shownChooser !== null || shownMovePicker !== null
-    || managementView !== null;
+    || managementView !== null || pluginsView !== null;
   overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownEndQuestion !== null
     || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
-    || shownMovePicker !== null || managementView !== null;
+    || shownMovePicker !== null || managementView !== null || pluginsView !== null;
   const modalOpenRef = useRef(modalOpen);
   modalOpenRef.current = modalOpen;
   const openSettings = useCallback(() => {
-    if (activeDetail.current === null && managementViewRef.current === null) setSettingsOpen(true);
+    if (activeDetail.current === null && managementViewRef.current === null && pluginsViewRef.current === null) {
+      setSettingsOpen(true);
+    }
   }, []);
   // Cmd+, opens Settings; while it or another dialog is open, it does nothing.
   const settingsShortcut = useCallback(() => {
@@ -2248,7 +2307,7 @@ export function App({
   useLayoutEffect(() => {
     const queued = returnDetail.current;
     const canvas = shell.current;
-    if (detail !== null || queued === null || canvas === null) return;
+    if (detail !== null || pluginsView !== null || queued === null || canvas === null) return;
     returnDetail.current = null;
     const { origin, serial } = queued;
     const currentSpace = () => detailSerial.current === serial && selectedRef.current !== null
@@ -2290,7 +2349,7 @@ export function App({
     };
     const { collection } = findOrigin();
     if (collection === null || !restoreViewRow(collection, origin.value, current, fallback)) fallback();
-  }, [detail]);
+  }, [detail, pluginsView]);
 
   const retry = useCallback((name: string) => void port.retryHost(name), [port]);
   const shownDetail = detail !== null && (detail.claimed
@@ -2338,7 +2397,7 @@ export function App({
 
   return (
     <TerminalLookContext.Provider value={look.terminal}>
-    <div className="shell" ref={shell} inert={detail?.claimed === true || managementView !== null} tabIndex={-1}>
+    <div className="shell" ref={shell} inert={detail?.claimed === true || managementView !== null || pluginsView !== null} tabIndex={-1}>
       <SpaceRail
         snapshot={snapshot}
         selected={selected}
@@ -2358,12 +2417,20 @@ export function App({
         onToggleHost={toggleHost}
         notices={
           <>
-            {spaceManagementPort !== undefined && (
+            {(spaceManagementPort !== undefined || pluginManagementPort !== undefined) && (
               <div className="space-management__triggers">
-                <button type="button" data-testid="space-new" onClick={(event) =>
-                  openManagement('new', defaultManagementHost(), event.currentTarget)}>New space…</button>
-                <button ref={managementTrigger} type="button" data-testid="space-manage" onClick={(event) =>
-                  openManagement('manage', defaultManagementHost(), event.currentTarget)}>Manage spaces…</button>
+                {spaceManagementPort !== undefined && (
+                  <>
+                    <button type="button" data-testid="space-new" onClick={(event) =>
+                      openManagement('new', defaultManagementHost(), event.currentTarget)}>New space…</button>
+                    <button ref={managementTrigger} type="button" data-testid="space-manage" onClick={(event) =>
+                      openManagement('manage', defaultManagementHost(), event.currentTarget)}>Manage spaces…</button>
+                  </>
+                )}
+                {pluginManagementPort !== undefined && (
+                  <button ref={pluginsTrigger} type="button" data-testid="plugins-open" onClick={(event) =>
+                    openPlugins(defaultManagementHost(), elementOrTrigger(event.currentTarget))}>Plugins…</button>
+                )}
               </div>
             )}
             {managementView === null && renderManagementNotices()}
@@ -2422,6 +2489,18 @@ export function App({
           onCloseTab={(_tile, panel, opener) => selected !== null && closePanel(selected, panel, opener)}
           onPinPanel={(panel) => selected !== null && pinPanel(selected, panel)}
           onReviewApprove={(panel) => selected !== null && setApproveTarget({ space: selected, panel })}
+          {...(pluginManagementPort === undefined ? {} : {
+            onReviewSources: (target: PluginTarget, invoker: HTMLButtonElement) => {
+              if (selected === null) return;
+              const panel = invoker.closest<HTMLElement>('.data-panel[data-panel-id]')?.dataset.panelId;
+              openPlugins(selected.hostId, () => {
+                if (invoker.isConnected) return invoker;
+                const drawn = [...(shell.current?.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]') ?? [])]
+                  .find((node) => node.dataset.panelId === panel);
+                return drawn ?? pluginsTrigger.current;
+              }, { type: 'sources', target });
+            },
+          })}
           storedTable={storedTable}
           onTableView={saveTableView}
           {...(selected === null ? {} : { viewSelection: selections.view(selected, layout.panels?.session ?? 0, armDetail) })}
@@ -2597,6 +2676,15 @@ export function App({
             }));
           }}
           onClose={() => setPicker(null)}
+          {...(pluginManagementPort === undefined ? {} : {
+            onOpenPlugins: () => {
+              const { space, tile, opener } = shownPicker;
+              setPicker(null);
+              openPlugins(space.hostId, () => elementOrTrigger(
+                opener instanceof HTMLElement && opener.isConnected ? opener : addButtonOf(tile),
+              )(), null, 'picker');
+            },
+          })}
         />
       )}
       {shownMovePicker !== null && layout.snapshot !== null && (
@@ -2645,11 +2733,31 @@ export function App({
         onDismiss={dismissManagement}
       />
     )}
+    {pluginsView !== null && pluginManagementPort !== undefined && (
+      <Plugins
+        key={pluginsView.id}
+        initialHost={pluginsView.host}
+        initialReview={pluginsView.review}
+        snapshot={snapshot}
+        currentHosts={currentHosts}
+        port={pluginManagementPort}
+        isOpen={() => pluginsViewRef.current === pluginsView}
+        enterHeld={() => enterDown.current}
+        onDismiss={dismissPlugins}
+      />
+    )}
     {shownDetail !== null && (
       <DetailModal key={shownDetail.route} scope={shownDetail.scope} views={shownDetail.views} port={shownDetail.owner.port}
         claim={() => claimDetail(shownDetail)} onClose={() => closeDetail(shownDetail)}
         ownerIsLive={() => shownDetail.owner.isLive() && shownDetail.origin.watch()}
         relatedNotice={shownDetail.claimed ? relatedMessage : null}
+        {...(pluginManagementPort === undefined ? {} : {
+          onReviewSources: (target: PluginTarget) => {
+            // Once the screen closes, the focus returns to what opened the detail.
+            closeDetail(shownDetail);
+            openPlugins(shownDetail.scope.hostId, () => null, { type: 'sources', target }, 'detail');
+          },
+        })}
         {...(relatedDetail !== undefined && shownDetail.owner.activation !== undefined
           ? { relatedDetail: { ...relatedDetail, sourceActivation: shownDetail.owner.activation } } : {})}
         {...(openUrlPort === undefined ? {} : { openUrlPort })}

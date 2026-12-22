@@ -34,6 +34,7 @@ mod scheduler;
 mod scheduler_cache;
 mod selection;
 mod settings_edit;
+mod source_approval;
 mod sources;
 mod spaces;
 mod spawn;
@@ -132,9 +133,9 @@ pub use panel_store::{
 };
 pub use panel_wire::{
     closed_summary, events_type_listing, execution_manifest_reply, panel_error_code, panel_reply,
-    panel_result, panel_summary, panels_loading, panels_message, pin_answer, space_plugins,
-    CLOSED_TRIMMED, PANELS_LOADING, PIN_UNDONE, PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE,
-    SKIPPED_TRIMMED, TRIMMED_REASON,
+    panel_result, panel_summary, panels_loading, panels_message, panels_message_with_settings,
+    pin_answer, space_plugins, CLOSED_TRIMMED, PANELS_LOADING, PIN_UNDONE, PLUGINS_TRIMMED_REASON,
+    PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED, TRIMMED_REASON,
 };
 pub use panels::{
     normalize_cwd, panel_folder_refusal, parse_terminal_panel, shell_spec, template_info,

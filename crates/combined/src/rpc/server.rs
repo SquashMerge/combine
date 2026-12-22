@@ -25,10 +25,11 @@ use combine_protocol::{
     GetPanelResult, HostId, JsonRpcMessage, Kind, KindDefinition, Layout, Mcp, McpOpen, McpOpened,
     PageRefusalCode, PageRequested, PageRequestedOutcome, PanelApproved, PanelClosed, PanelKind,
     PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened,
-    PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus,
-    Renderer, ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh,
-    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode,
-    SpaceManagementResult, SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
+    PanelResultAppend, PanelState, Panels, PinPanel, PluginManagement, PluginManagementResult,
+    PluginOutcome, PluginRefusalCode, RecordsJson, RemoveTerminal, RenderStatus, Renderer,
+    ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh, SpaceManagement,
+    SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult,
+    SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -44,19 +45,20 @@ use super::layout_lane::{LayoutIo, LayoutOutcome, LayoutQueued, LayoutWork, Watc
 use super::mcp_channel::{self, ChannelStart, McpLink, Offer};
 use super::panel_calls::{PanelCall, PanelHandle};
 use super::panel_lane::{LaneOutcome, PanelIo};
+use super::plugin_management::{self, PluginConnection, PluginDone, PluginLane};
 use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     check_emit, classify_topic, dropped_notice, empty_with_errors_summary,
     execution_manifest_reply, finish_run, layout_snapshot, loader_events, merge_listened,
     ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
-    panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer, render,
-    resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn, ActionEffect,
-    ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience, AutomaticClear,
-    BuiltIn, BuiltInNote, CheckedPluginEvent, ClearReason, ClientRender, ConnectionId,
-    CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal,
-    EventAttribution, EventBus, EventDelivery, EventStreams, LastGood, LayoutEffect, LayoutOp,
-    Layouts, ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError,
+    panels_loading, panels_message_with_settings, parse_rfc3339_ms, payload_type, pin_answer,
+    render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
+    ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience,
+    AutomaticClear, BuiltIn, BuiltInNote, CheckedPluginEvent, ClearReason, ClientRender,
+    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver,
+    EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams, LastGood, LayoutEffect,
+    LayoutOp, Layouts, ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError,
     NonNullSelectionValue, PageRefusal, PageRunState, PanelAnnouncement, PanelApiError,
     PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends,
     PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry,
@@ -73,9 +75,9 @@ use crate::core::{
 use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
-    parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, LayoutRevision,
-    Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile, SpaceId, TermEvent, TermInfo,
-    TileId,
+    parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, HostSettings,
+    LayoutRevision, Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile, SpaceId,
+    TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     space_management_refused, BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError,
@@ -194,6 +196,8 @@ struct ConnState {
     /// Replies to `end_terminal` and `remove_terminal`, in the order they arose.
     terminal_out: VecDeque<DaemonMessage>,
     management: ManagementConnection,
+    /// Its replies share `management`'s queue and unread count.
+    plugins: PluginConnection,
     /// The connection's MCP channel, once its `mcp_open` was accepted. Dropping it closes the
     /// channel.
     mcp: Option<McpLink>,
@@ -407,6 +411,10 @@ struct ManagementDone {
 
 fn management_receipt(request: RequestId, result: SpaceManagementOutcome) -> DaemonMessage {
     DaemonMessage::SpaceManagementResult(SpaceManagementResult { request, result })
+}
+
+fn plugin_receipt(request: RequestId, result: PluginOutcome) -> DaemonMessage {
+    DaemonMessage::PluginManagementResult(PluginManagementResult { request, result })
 }
 
 fn management_directories(
@@ -1148,6 +1156,8 @@ impl ResultOffer {
 struct PanelReadWorld<'a> {
     panels: &'a PanelStore,
     scheduler: &'a Scheduler,
+    /// The host's settings as the loaders run with them; `None` names no source to review.
+    settings: Option<&'a HostSettings>,
     now: Millis,
 }
 
@@ -1172,6 +1182,7 @@ enum LayoutOut {
 
 enum Wake {
     Management(ManagementDone),
+    Plugins(PluginDone),
     Shutdown,
     Accept(io::Result<UnixStream>),
     Inbox(ConnEvent),
@@ -1485,6 +1496,7 @@ type Checking = FuturesUnordered<BoxFuture<'static, CheckDone>>;
 struct Server {
     driver: Driver,
     management: ManagementLane,
+    plugins: PluginLane,
     terminals: TerminalList,
     host_id: HostId,
     ids: IdReservation,
@@ -1712,6 +1724,7 @@ pub async fn serve_watched(
         host_trust,
         scheduler: scheduler_settings,
         streams,
+        plugin_host,
     } = parts;
     let Watched { watch, list } = watched;
     let file_store_for_lane = Arc::clone(&file_store);
@@ -1762,6 +1775,10 @@ pub async fn serve_watched(
     let (inbox_tx, inbox) = mpsc::channel(INBOX);
     let event_host = host_id.clone();
     let event_limits = options.events;
+    #[cfg(not(feature = "test-support"))]
+    let plugin_offer_ttl = plugin_management::PLUGIN_OFFER_TTL;
+    #[cfg(feature = "test-support")]
+    let plugin_offer_ttl = options.plugin_offer_ttl;
     let mut housekeeping = tokio::time::interval(options.housekeeping);
     housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut watch_retry =
@@ -1770,6 +1787,7 @@ pub async fn serve_watched(
     let mut server = Server {
         driver,
         management: ManagementLane::new(host_directories),
+        plugins: PluginLane::new(plugin_host, Arc::clone(&mcp_audit), plugin_offer_ttl),
         terminals,
         host_id,
         ids,
@@ -3071,6 +3089,7 @@ impl Server {
                 accepted = self.listener.accept() => Wake::Accept(accepted.map(|(stream, _)| stream)),
                 Some(event) = self.inbox.recv() => Wake::Inbox(event),
                 Some(done) = self.management.running.next(), if !self.management.running.is_empty() => Wake::Management(done),
+                Some(done) = self.plugins.running.next(), if !self.plugins.running.is_empty() => Wake::Plugins(done),
                 () = std::future::poll_fn(|cx| self.driver.poll_event(cx, clock.now())) => Wake::Driver,
                 item = next_item(&mut self.watch), if self.watch.is_some() => Wake::Watch(item),
                 item = next_item(&mut self.changes), if self.changes.is_some() => Wake::File(item),
@@ -3108,6 +3127,7 @@ impl Server {
                 }
                 Wake::Inbox(event) => self.handle_event(event),
                 Wake::Management(done) => self.finish_management(done),
+                Wake::Plugins(done) => self.finish_plugins(done),
                 Wake::Driver => {}
                 Wake::Watch(Some(event)) => {
                     self.terminals.apply_event(&event);
@@ -3290,6 +3310,7 @@ impl Server {
                         {
                             state.management.offer = None;
                         }
+                        state.plugins.expire(now.into_std());
                     }
                 }
                 Wake::WatchRetry => self.retry_watches(),
@@ -3402,6 +3423,7 @@ impl Server {
                 spawn_out: VecDeque::new(),
                 terminal_out: VecDeque::new(),
                 management,
+                plugins: PluginConnection::default(),
                 panel_out: VecDeque::new(),
                 held_manifests: VecDeque::new(),
                 selection_out: VecDeque::new(),
@@ -3495,6 +3517,7 @@ impl Server {
                         );
                     }
                     ClientMessage::SpaceManagement(manage) => self.manage_spaces(conn, manage),
+                    ClientMessage::PluginManagement(manage) => self.manage_plugins(conn, manage),
                     ClientMessage::GetPanel(get) => self.get_panel(conn, get),
                     ClientMessage::GetPanelResult(get) => self.get_panel_result(conn, get),
                     ClientMessage::GetKind(get) => self.get_kind(conn, get),
@@ -3628,6 +3651,7 @@ impl Server {
                 state.terminal_out.clear();
                 state.management.close();
                 state.management.replies.clear();
+                state.plugins.retire_offer();
                 state.panel_out.clear();
                 state.held_manifests.clear();
                 state.selection_out.clear();
@@ -3689,6 +3713,87 @@ impl Server {
         }
     }
 
+    /// Counts a management or plugin reply the connection is now owed, or closes a connection
+    /// that has left too many unread.
+    fn admit_management_reply(&mut self, conn: ConnectionId) -> bool {
+        let Some(state) = self.conns.get(&conn) else {
+            return false;
+        };
+        let limit = self.options.watch_answer_limit.min(MANAGEMENT_REPLIES);
+        let unread = &state.management.wire.replies;
+        if unread.load(Ordering::SeqCst) >= limit {
+            eprintln!(
+                "combined: connection {} left {limit} management replies unread; disconnecting",
+                conn.0
+            );
+            self.driver.core_mut().disconnect(conn, self.clock.now());
+            self.remove(conn);
+            return false;
+        }
+        unread.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// The app's plugin requests. An MCP channel is an agent's, so it is refused here, and no
+    /// MCP tool or loader reaches the lane any other way.
+    fn manage_plugins(&mut self, conn: ConnectionId, manage: PluginManagement) {
+        if !self.admit_management_reply(conn) {
+            return;
+        }
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let PluginManagement {
+            request,
+            host_id,
+            op,
+        } = manage;
+        let open = state.management.wire.open.load(Ordering::SeqCst);
+        let answered = if state.mcp.is_some() || !open || host_id != self.host_id {
+            Some(plugin_management::refused(PluginRefusalCode::Unavailable))
+        } else {
+            self.plugins.start(conn, &mut state.plugins, request, op)
+        };
+        if let Some(result) = answered {
+            state
+                .management
+                .replies
+                .push_back(plugin_receipt(request, result));
+        }
+    }
+
+    fn finish_plugins(&mut self, done: PluginDone) {
+        let connection = self.conns.get_mut(&done.conn).filter(|state| {
+            !state.closing
+                && state.mcp.is_none()
+                && state.management.wire.open.load(Ordering::SeqCst)
+        });
+        let finished = self
+            .plugins
+            .finish(done, connection.map(|state| &mut state.plugins));
+        if finished.committed {
+            self.reread_host_trust();
+            // A grant or an install can change what any space's panels and plugins say.
+            let watched: Vec<SpaceId> = self
+                .conns
+                .keys()
+                .filter_map(|conn| self.layouts.watched(*conn).cloned())
+                .collect();
+            for space in watched {
+                self.mark_panel_watchers(&space);
+                self.mark_plugin_watchers(&space);
+            }
+        }
+        if let Some((request, result)) = finished.reply {
+            if let Some(state) = self.conns.get_mut(&finished.conn) {
+                state
+                    .management
+                    .replies
+                    .push_back(plugin_receipt(request, result));
+            }
+        }
+    }
+
     fn manage_spaces(&mut self, conn: ConnectionId, manage: SpaceManagement) {
         use SpaceManagementOp::{
             ConfirmEndRecovery, InspectSpace, PreviewClose, PreviewEndRecovery,
@@ -3706,14 +3811,13 @@ impl Server {
         if replacing {
             management.retire_offer();
         }
-        let limit = self.options.watch_answer_limit.min(MANAGEMENT_REPLIES);
-        if management.wire.replies.load(Ordering::SeqCst) >= limit {
-            eprintln!("combined: connection {} left {limit} space management replies unread; disconnecting", conn.0);
-            self.driver.core_mut().disconnect(conn, self.clock.now());
-            self.remove(conn);
+        if !self.admit_management_reply(conn) {
             return;
         }
-        management.wire.replies.fetch_add(1, Ordering::SeqCst);
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let management = &mut state.management;
         let backend = self.driver.backend();
         let access = management_access(&manage.op);
         let watched = match &manage.op {
@@ -5823,6 +5927,14 @@ impl Server {
         self.flush_armed = true;
     }
 
+    /// The host's settings as the loaders run with them: the last good ones while the file is
+    /// invalid. `None` for a server without them.
+    fn host_settings(&self) -> Option<Arc<HostSettings>> {
+        self.stream_host
+            .as_ref()
+            .map(|host| host.settings().settings)
+    }
+
     fn has_pending(&self, now: Millis) -> bool {
         let core = self.driver.core();
         self.conns.iter().any(|(conn, state)| {
@@ -5852,6 +5964,7 @@ impl Server {
                         &SpaceId(active.selection.space.clone()),
                         *conn,
                         &active.handles,
+                        self.host_settings().as_deref(),
                     ).is_some_and(|views| views != active.sent.views)
                 })
                 || state.page_asks_due
@@ -7641,9 +7754,11 @@ impl Server {
         self.stats.flush_pass(gap);
         let max_bytes = self.options.max_pull_bytes;
         let wall_ms = self.wall.now_unix_ms();
+        let settings = self.host_settings();
         let panel_world = PanelReadWorld {
             panels: &self.panels,
             scheduler: &self.scheduler,
+            settings: settings.as_deref(),
             now,
         };
         let detail_world = DetailWorld {
@@ -7897,6 +8012,7 @@ impl Server {
                             &SpaceId(active.selection.space.clone()),
                             conn,
                             &active.handles,
+                            settings.as_deref(),
                         )
                         .filter(|views| *views != active.sent.views)
                     {
@@ -8485,6 +8601,7 @@ fn result_answer(
         panels,
         scheduler,
         now,
+        ..
     } = world;
     let ResultOut {
         request,
@@ -8885,11 +9002,12 @@ fn panels_for(
     let PanelReadWorld {
         panels,
         scheduler,
+        settings,
         now,
     } = world;
     let (body, loading, announced) = bodies
         .entry((space.clone(), conn))
-        .or_insert_with(|| panels_body(panels, scheduler, space, conn, now));
+        .or_insert_with(|| panels_body(panels, scheduler, settings, space, conn, now));
     offered.push((conn, space.clone(), announced.clone()));
     state.panels_loading_sent = *loading;
     state.result_offers = body
@@ -8917,6 +9035,7 @@ fn panels_for(
 fn panels_body(
     panels: &PanelStore,
     scheduler: &Scheduler,
+    settings: Option<&HostSettings>,
     space: &SpaceId,
     conn: ConnectionId,
     now: Millis,
@@ -8928,7 +9047,7 @@ fn panels_body(
         Ok(list) => {
             let announced = scheduler.client_announcements(space, conn, now);
             (
-                panels_message(None, space, list, &announced),
+                panels_message_with_settings(None, space, list, &announced, settings),
                 false,
                 announced,
             )
@@ -9614,6 +9733,7 @@ mod tests {
                 let (panels, loading, _) = panels_body(
                     &self.server.panels,
                     &self.server.scheduler,
+                    None,
                     &self.space,
                     conn,
                     now,
@@ -12048,7 +12168,7 @@ mod tests {
             assert!(rig
                 .server
                 .scheduler
-                .detail_views(&rig.space, owner, std::slice::from_ref(handle))
+                .detail_views(&rig.space, owner, std::slice::from_ref(handle), None)
                 .is_none());
             assert!(rig
                 .server
@@ -16329,6 +16449,7 @@ mod tests {
                 PanelReadWorld {
                     panels: &rig.server.panels,
                     scheduler: &rig.server.scheduler,
+                    settings: None,
                     now,
                 },
                 &mut BTreeMap::new(),

@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { withCspProbe } from './ipc/cspProbe';
 import { createTauriLookPort } from './ipc/look';
 import { createTauriPanelPort } from './ipc/panels';
+import { createTauriPluginManagementPort } from './ipc/pluginManagement';
 import { createTauriSpaceManagementPort } from './ipc/spaceManagement';
 import { createTauriSpawnPort } from './ipc/spawn';
 import { createTauriTerminalActionPort } from './ipc/terminalActions';
@@ -51,6 +52,7 @@ void look.ready.then(() =>
           layoutPort: createTauriLayoutPort(),
           spawnPort: createTauriSpawnPort(),
           spaceManagementPort: createTauriSpaceManagementPort(),
+          pluginManagementPort: createTauriPluginManagementPort(),
           terminalActionPort: terminalActions,
           promptPort: terminalActions,
           terminalPort: createTauriTerminalPort(terminalPage),

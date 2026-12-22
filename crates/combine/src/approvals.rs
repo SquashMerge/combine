@@ -93,7 +93,7 @@ fn ask(shown: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> io::Result<
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
-const SETTINGS_LOCK: &str = ".settings.json.lock";
+pub(crate) const SETTINGS_LOCK: &str = ".settings.json.lock";
 
 /// The lock file beside `settings` that `combine approvals` holds while it compares and
 /// replaces settings.json, so two of its writers never both replace the same file.
@@ -163,6 +163,62 @@ fn display_word(word: &ArgWord, entry: &Entry) -> String {
     format!("{{{name}: {kind}}}")
 }
 
+/// An entry's program and words as an approval shows them, without its environment.
+pub(crate) fn command_line(entry: &Entry) -> String {
+    let mut words = vec![quote_word(&entry.program)];
+    words.extend(entry.args.iter().map(|word| display_word(word, entry)));
+    words.join(" ")
+}
+
+/// What an entry's approval covers besides its command, one line each.
+pub(crate) fn detail_lines(entry: &Entry) -> Vec<String> {
+    let marked = |set: Option<u64>, value: u64| {
+        if set.is_some() {
+            format!("{value} ms")
+        } else {
+            format!("{value} ms (default)")
+        }
+    };
+    let mut lines = vec![match entry.mode_or_default() {
+        SourceMode::Stream => {
+            "mode: stream (kept running while its panel is watched, and restarted when it exits)"
+                .to_owned()
+        }
+        SourceMode::Run => format!(
+            "output: {}; timeout: {}; ttl: {}",
+            entry.output_or_default().as_str(),
+            marked(entry.timeout_ms, entry.timeout_ms_or_default()),
+            marked(entry.ttl_ms, entry.ttl_ms_or_default()),
+        ),
+    }];
+    lines.extend(entry.not_found.as_ref().map(|nf| {
+        format!(
+            "not found: exit status {} doesn't back off while {} has no failure on record",
+            nf.status, nf.check
+        )
+    }));
+    lines
+}
+
+/// An MCP stdio server's program and words, without its environment.
+pub(crate) fn mcp_command_line(program: &str, args: &[String]) -> String {
+    let mut words = vec![quote_word(program)];
+    words.extend(args.iter().map(|arg| quote_word(arg)));
+    words.join(" ")
+}
+
+/// What a server's approval covers besides how it is reached, one line each.
+pub(crate) fn mcp_detail_lines(server: &McpServer) -> Vec<String> {
+    vec![format!(
+        "timeout_ms: {}; ttl_ms: {} (Combine defaults for proposals)",
+        server.timeout_ms, server.ttl_ms
+    )]
+}
+
+fn indented(lines: Vec<String>) -> String {
+    lines.iter().map(|line| format!("  {line}\n")).collect()
+}
+
 /// What the user is shown before approving, and what `list` prints for an entry.
 pub fn display_entry(entry: &Entry, state: EntryState) -> String {
     let state = match state {
@@ -174,37 +230,12 @@ pub fn display_entry(entry: &Entry, state: EntryState) -> String {
         .iter()
         .map(|(k, v)| format!("{}={}", quote_word(k), quote_word(v)))
         .collect::<Vec<_>>();
-    words.push(quote_word(&entry.program));
-    words.extend(entry.args.iter().map(|word| display_word(word, entry)));
-    let marked = |set: Option<u64>, value: u64| {
-        if set.is_some() {
-            format!("{value} ms")
-        } else {
-            format!("{value} ms (default)")
-        }
-    };
-    let details = match entry.mode_or_default() {
-        SourceMode::Stream => {
-            "mode: stream (kept running while its panel is watched, and restarted when it exits)"
-                .to_owned()
-        }
-        SourceMode::Run => format!(
-            "output: {}; timeout: {}; ttl: {}",
-            entry.output_or_default().as_str(),
-            marked(entry.timeout_ms, entry.timeout_ms_or_default()),
-            marked(entry.ttl_ms, entry.ttl_ms_or_default()),
-        ),
-    };
-    let not_found = entry.not_found.as_ref().map_or_else(String::new, |nf| {
-        format!(
-            "  not found: exit status {} doesn't back off while {} has no failure on record\n",
-            nf.status, nf.check
-        )
-    });
+    words.push(command_line(entry));
     format!(
-        "{label}: {state}\n  {command}\n  cwd: the space directory\n  {details}\n{not_found}  definition hash: {hash}\n",
+        "{label}: {state}\n  {command}\n  cwd: the space directory\n{details}  definition hash: {hash}\n",
         label = entry.label,
         command = words.join(" "),
+        details = indented(detail_lines(entry)),
         hash = entry.definition_hash,
     )
 }
@@ -614,8 +645,7 @@ fn display_mcp(server: &McpServer) -> String {
                 .iter()
                 .map(|(k, v)| format!("{}={}", quote_word(k), quote_word(v)))
                 .collect::<Vec<_>>();
-            words.push(quote_word(program));
-            words.extend(args.iter().map(|arg| quote_word(arg)));
+            words.push(mcp_command_line(program, args));
             shown.push_str(&format!(
                 "  transport: stdio\n  {}\n  cwd: {}\n",
                 words.join(" "),
@@ -633,10 +663,8 @@ fn display_mcp(server: &McpServer) -> String {
             ));
         }
     }
-    shown.push_str(&format!(
-        "  timeout_ms: {}; ttl_ms: {} (Combine defaults for proposals)\n  definition_hash: {}\n",
-        server.timeout_ms, server.ttl_ms, server.definition_hash,
-    ));
+    shown.push_str(&indented(mcp_detail_lines(server)));
+    shown.push_str(&format!("  definition_hash: {}\n", server.definition_hash));
     shown
 }
 

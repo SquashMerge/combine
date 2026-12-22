@@ -139,7 +139,7 @@ To show records to the user without a plugin, `create_panel` with `renderer` "re
 - `pending`: not approved yet.
 - `changed`: its definition changed since it was approved, so it doesn't run until approved again.
 
-A `pending` or `changed` source answers `not_approved`. Only the user approves a source, with `combine approvals approve <label>` in their own terminal. No tool can.
+A `pending` or `changed` source answers `not_approved`. Only the user approves a source, in the app or with `combine approvals approve <label>`. No tool can.
 
 ## Streaming a log
 

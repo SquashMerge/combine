@@ -6,6 +6,7 @@ import {
   type RelatedDetailSource, type ResultAnnouncement, PanelRequestError,
 } from '../model/panels';
 import { LogPause } from '../model/logPause';
+import type { PluginTarget } from '../model/pluginManagement';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
 import type { RenderOutcome } from '../model/render';
 import { TABLE_VIEW_SAVE_MS, TableSession, type TableToolbarSlot } from '../model/tableSession';
@@ -110,6 +111,8 @@ export interface DataPanelProps {
   openUrlPort?: OpenUrlPort;
   /** Asked for by the Review and approve button of an untrusted panel. */
   onReviewApprove?: (panel: string) => void;
+  /** Asked for by the Review sources button of a failed panel with a source not approved. */
+  onReviewSources?: (target: PluginTarget, invoker: HTMLButtonElement) => void;
   /** Private Views return focus to the invoking button after review. */
   onReviewPrivateApprove?: (invoker: HTMLButtonElement) => void;
   /**
@@ -219,6 +222,7 @@ function DataPanelInstance({
   openUrlPort,
   onReviewApprove,
   onReviewPrivateApprove,
+  onReviewSources,
   onShownRevision,
   storedTable,
   onTableView,
@@ -786,6 +790,9 @@ function DataPanelInstance({
   // A refusal stays beside the failure it was for, until the panel changes or Retry is pressed again.
   const view = retryProblem === null || !described.retryable ? described
     : { ...described, lines: [...described.lines, { text: `Couldn't retry: ${retryProblem.message}`, alert: true }] };
+  const { sourceApproval } = view;
+  const reviewSources = sourceApproval === null || onReviewSources === undefined ? null
+    : (invoker: HTMLButtonElement) => onReviewSources(sourceApproval, invoker);
   const shown = drawn?.view;
   rowKeys.current = pages?.keys ?? [];
   const anchorSession = privateView || pages === null ? undefined : drawn?.session;
@@ -1123,19 +1130,26 @@ function DataPanelInstance({
           <MarkedTextView text={line.text} />
         </p>
       ))}
-      {view.retryable && (
+      {(view.retryable || reviewSources !== null) && (
         <p className="data-panel-actions">
           {/* Stays in place and focusable while a Retry is in flight, so a keyboard press never
               loses the focus; it only refuses to send another. Nothing ever focuses it. */}
-          <button
-            type="button"
-            className="data-panel-retry"
-            aria-disabled={retrying || !connected || nativeSession === undefined || pageAttempts === undefined
-              ? 'true' : undefined}
-            onClick={startRetry}
-          >
-            Retry
-          </button>
+          {view.retryable && (
+            <button
+              type="button"
+              className="data-panel-retry"
+              aria-disabled={retrying || !connected || nativeSession === undefined || pageAttempts === undefined
+                ? 'true' : undefined}
+              onClick={startRetry}
+            >
+              Retry
+            </button>
+          )}
+          {reviewSources !== null && (
+            <button type="button" data-testid="review-sources" onClick={(event) => reviewSources(event.currentTarget)}>
+              Review sources
+            </button>
+          )}
         </p>
       )}
       {notices.map((notice) => (

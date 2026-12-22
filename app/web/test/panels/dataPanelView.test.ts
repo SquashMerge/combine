@@ -553,6 +553,34 @@ describe('dataView', () => {
       "Panel p isn't loaded: bad json",
     ]);
   });
+
+  it('offers a source review only on a failed plugin panel that names its plugin', () => {
+    const target = { name: 'jira', scope: { type: 'host' } } as const;
+    const line = "This plugin has a source you haven't approved on this host.";
+    const failed = (sourceApproval?: typeof target) => dataView(initialState(), pluginEntry(null, {
+      state: 'failed',
+      error: { code: 'not_approved', message: 'no', line: null, column: null, snippet: null },
+      ...(sourceApproval === undefined ? {} : { plugin: { sourceApproval } }),
+    }), 'p', NOW);
+    expect(failed(target).sourceApproval).toEqual(target);
+    expect(text(failed(target).lines)).toEqual(['no', line]);
+    expect(failed().sourceApproval).toBeNull();
+    expect(text(failed().lines)).toEqual(['no']);
+  });
+
+  it('offers a source review on a failed panel that still has a result', () => {
+    const target = { name: 'jira', scope: { type: 'host' } } as const;
+    const entry = pluginEntry('5', {
+      state: 'failed',
+      error: { code: 'not_approved', message: 'no', line: null, column: null, snippet: null },
+      announce: { mark: 'failed' },
+      plugin: { sourceApproval: target },
+    });
+    const v = view(drawn(['5']), entry);
+    expect([v.state, v.content]).toEqual(['last-run-failed', true]);
+    expect(v.sourceApproval).toEqual(target);
+    expect(text(v.lines)).toEqual(["Couldn't refresh: no", "This plugin has a source you haven't approved on this host."]);
+  });
 });
 
 describe('a paged list whose later pages did not load', () => {
@@ -573,6 +601,14 @@ describe('a paged list whose later pages did not load', () => {
     const v = dataView(sync(drawnList(), entry).state, entry, 'issues', 1_500);
     expect([v.state, v.word, v.greyed, v.content, v.retryable]).toEqual(['current', 'Current', false, true, false]);
     expect(v.lines).toEqual([{ text: "Couldn't load more: page 2 timed out", alert: true }]);
+  });
+
+  it('offers no source review for a failed catch-up', () => {
+    const entry = failedCatchUp();
+    if (entry.kind !== 'listed' || entry.summary.plugin == null) throw new Error('not a plugin panel');
+    entry.summary.plugin.sourceApproval = { name: 'github', scope: { type: 'host' } };
+    const v = dataView(sync(drawnList(), entry).state, entry, 'issues', 1_500);
+    expect([v.state, v.sourceApproval]).toEqual(['current', null]);
   });
 
   it('shows one load-more problem at a time', () => {

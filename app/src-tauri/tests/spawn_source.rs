@@ -118,6 +118,35 @@ fn space_management_shell_gestures_use_only_the_guarded_route() {
 }
 
 #[test]
+fn plugin_management_uses_only_the_guarded_route() {
+    let src = src_dir();
+    let command = src.join("commands/plugin_management.rs");
+    let service = src.join("hosts/service.rs");
+    let outbound = src.join("hosts/outbound.rs");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+
+    for (spelling, owner) in [
+        (".manage_plugins(", command),
+        (".send_plugin_management(", service),
+        (
+            "ClientMessage::PluginManagement(PluginManagement {",
+            outbound,
+        ),
+    ] {
+        let found: Vec<_> = files
+            .iter()
+            .flat_map(|file| {
+                builders_in(file, &[spelling])
+                    .into_iter()
+                    .map(move |_| file)
+            })
+            .collect();
+        assert_eq!(found, [&owner], "unexpected route for {spelling}");
+    }
+}
+
+#[test]
 fn a_test_module_and_comments_are_not_production() {
     let text = "use a;\n// ClientMessage::SpawnTerminal(\nfn f() {}\n#[cfg(test)]\nmod tests {\n    ClientMessage::SpawnTerminal(x)\n}\n";
     assert_eq!(production_lines(text), ["use a;", "fn f() {}"]);

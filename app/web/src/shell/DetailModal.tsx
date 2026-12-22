@@ -14,6 +14,7 @@ interface DetailModalProps {
   port: DetailPanelPort;
   openUrlPort?: OpenUrlPort;
   relatedDetail?: DataPanelProps['relatedDetail'];
+  onReviewSources?: DataPanelProps['onReviewSources'];
   relatedNotice?: string | null;
   /** Claim immediately before moving focus. The activating gesture may have lost the race. */
   claim(): boolean;
@@ -33,9 +34,10 @@ function viewEntry(view: DetailView): PanelEntry {
   };
 }
 
-function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, onReviewPrivateApprove }: {
+function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, onReviewSources, onReviewPrivateApprove }: {
   scope: DetailScope; view: DetailView; port: DetailPanelPort; openUrlPort?: OpenUrlPort;
   relatedDetail?: DataPanelProps['relatedDetail'];
+  onReviewSources?: DataPanelProps['onReviewSources'];
   onReviewPrivateApprove(invoker: HTMLButtonElement): void;
 }) {
   const latest = useRef<DetailView | null>(view);
@@ -54,12 +56,12 @@ function DetailViewBody({ scope, view, port, openUrlPort, relatedDetail, onRevie
   return <DataPanel
     hostId={scope.hostId} space={scope.space} panelId={view.panel} nativeSession={scope.nativeSession}
     session={0} entry={viewEntry(view)} port={port} focused connected privateView pageAttempts={attempts}
-    relatedDetail={relatedDetail}
+    relatedDetail={relatedDetail} {...(onReviewSources === undefined ? {} : { onReviewSources })}
     onReviewPrivateApprove={onReviewPrivateApprove} {...(openUrlPort === undefined ? {} : { openUrlPort })}
   />;
 }
 
-export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, relatedNotice, claim, ownerIsLive, onClose }: DetailModalProps) {
+export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, onReviewSources, relatedNotice, claim, ownerIsLive, onClose }: DetailModalProps) {
   const id = useId();
   const [title] = useState(() => views[0]?.title || 'Detail');
   const [tabs] = useState(() => views.map((view) => view.title || 'Detail'));
@@ -185,6 +187,7 @@ export function DetailModal({ scope, views, port, openUrlPort, relatedDetail, re
               aria-labelledby={multi ? `${id}-tab-${at}` : undefined} tabIndex={multi && index === at ? 0 : undefined}>
               {index === at && <DetailViewBody key={view.panel} scope={scope} view={view} port={port}
                 relatedDetail={reviewing === null ? relatedDetail : undefined}
+                {...(onReviewSources === undefined ? {} : { onReviewSources })}
                 onReviewPrivateApprove={(invoker) => setReview({ panel: view.panel, invoker })}
                 {...(openUrlPort === undefined ? {} : { openUrlPort })} />}
             </div>

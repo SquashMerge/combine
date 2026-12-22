@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use combine_protocol::{
     Attach, AttachRequestOptions, Attached, AttachmentId, AutomaticReply, BackendGeneration,
     ClientMessage, CloseReason, Cursor, DaemonMessage, Display, Epoch, ErrorCode, ErrorMessage,
-    Gap, Ownership, OwnershipGeneration, RequestId, Resumed, SpaceManagementOutcome,
-    SpaceManagementRefusalCode, SpaceManagementResult, TermId,
+    Gap, Ownership, OwnershipGeneration, PluginManagementResult, PluginOutcome, PluginRefusalCode,
+    RequestId, Resumed, SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult,
+    TermId,
 };
 
 use super::config::{validate, ConfigError, CoreConfig};
@@ -506,6 +507,16 @@ impl Core {
                     result: SpaceManagementOutcome::Refused {
                         code: SpaceManagementRefusalCode::Unavailable,
                         message: "space management is handled by the server, not by core".into(),
+                    },
+                }),
+            ),
+            ClientMessage::PluginManagement(manage) => self.push_control(
+                connection,
+                DaemonMessage::PluginManagementResult(PluginManagementResult {
+                    request: manage.request,
+                    result: PluginOutcome::Refused {
+                        code: PluginRefusalCode::Unavailable,
+                        message: None,
                     },
                 }),
             ),

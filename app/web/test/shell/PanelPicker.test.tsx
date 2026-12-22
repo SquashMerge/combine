@@ -117,7 +117,7 @@ describe('PanelPicker list', () => {
 
   it('says_no_plugins_installed_when_empty', () => {
     mount(listingOf([]));
-    expect(screen.getByText('No plugins installed. Install one with combine plugin install.')).toBeTruthy();
+    expect(screen.getByText('No plugins installed.')).toBeTruthy();
   });
 
   it('disables every option while the settings are loading, and reads the listing', () => {
@@ -140,6 +140,27 @@ describe('PanelPicker list', () => {
   });
 });
 
+describe('PanelPicker with no plugins', () => {
+  it('offers the Plugins screen, only where there is one to open', () => {
+    mount(listingOf([]));
+    expect(screen.queryByRole('button', { name: 'Open Plugins' })).toBeNull();
+    document.body.replaceChildren();
+    const onOpenPlugins = vi.fn();
+    render(<PanelPicker hostId={HOST} space="/work" tile="t1" listing={listingOf([])} port={new MemoryPanelPort()}
+      onPlaced={() => undefined} onClose={() => undefined} onOpenPlugins={onOpenPlugins} />);
+    const open = screen.getByRole('button', { name: 'Open Plugins' });
+    expect(document.activeElement).toBe(option('Events combine/log@1'));
+    fireEvent.click(open);
+    expect(onOpenPlugins).toHaveBeenCalledOnce();
+  });
+
+  it('draws no button beside installed plugins', () => {
+    render(<PanelPicker hostId={HOST} space="/work" tile="t1" listing={listingOf([entry()])} port={new MemoryPanelPort()}
+      onPlaced={() => undefined} onClose={() => undefined} onOpenPlugins={() => undefined} />);
+    expect(screen.queryByRole('button', { name: 'Open Plugins' })).toBeNull();
+  });
+});
+
 describe('PanelPicker built-in Events', () => {
   it('built_in_events_is_listed_after_the_plugins', () => {
     mount(listingOf([entry()]));
@@ -156,7 +177,7 @@ describe('PanelPicker built-in Events', () => {
 
   it('with_no_plugins_the_note_shows_and_events_is_first_focused', () => {
     mount(listingOf([]));
-    expect(screen.getByText('No plugins installed. Install one with combine plugin install.')).toBeTruthy();
+    expect(screen.getByText('No plugins installed.')).toBeTruthy();
     expect(document.activeElement).toBe(option('Events combine/log@1'));
   });
 

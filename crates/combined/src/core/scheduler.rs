@@ -39,6 +39,7 @@ use super::scheduler_cache::{
 use super::selection::{
     AutomaticClear, ProjectedPanel, Projection, SelectionBatch, SelectionBindings,
 };
+use super::source_approval::PanelSources;
 use super::streams::{RunInputs, StreamStatus};
 use super::trust::{
     creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind, ManifestRead,
@@ -673,6 +674,9 @@ pub struct PanelAnnouncement {
     /// The target generation of the failed run shown, while there is no result to announce
     /// (#425): what a Retry names to rerun exactly that failure.
     pub failed_generation: Option<u64>,
+    /// The sources the panel's plugin declares, while nothing of the plugin's own stops the
+    /// panel.
+    pub(crate) sources: Option<PanelSources>,
 }
 
 /// Why a result can't be handed out.
@@ -902,6 +906,7 @@ struct Evaluation {
     unapproved: Vec<String>,
     problem: Option<Problem>,
     launch: Option<Launch>,
+    sources: Option<PanelSources>,
 }
 
 impl Evaluation {
@@ -949,6 +954,7 @@ impl Evaluation {
             unapproved: Vec::new(),
             problem: None,
             launch: None,
+            sources: None,
         }
     }
 
@@ -971,6 +977,7 @@ impl Evaluation {
             unapproved: Vec::new(),
             problem: Some(problem),
             launch: None,
+            sources: None,
         }
     }
 }
@@ -1669,6 +1676,17 @@ fn evaluate(
     let history = (!panel.starts_with(combine_protocol::DETAIL_HANDLE_PREFIX)).then_some(panel);
     let approved = approval_of(&view, &execution, &hash, history, &resolution.params);
     let problem = approved.is_none().then(|| Problem::untrusted(&hash));
+    let install = Arc::new(EventInstall {
+        name: resolved.install.name.clone(),
+        scope: resolved.install.scope.clone(),
+        release: resolved.install.release,
+        hash: resolved.install.hash.clone(),
+    });
+    let sources = PanelSources {
+        install: Arc::clone(&install),
+        cli: manifest.capabilities.as_slice().into(),
+        mcp: manifest.mcp_capabilities.as_slice().into(),
+    };
     Evaluation {
         pending: false,
         facts: resolved.facts.clone(),
@@ -1691,18 +1709,14 @@ fn evaluate(
             kind: LaunchKind::Loader {
                 loader: Arc::clone(loader),
                 allowed_cli: manifest.capabilities.clone(),
-                mcp_access: McpAccess::Declared(manifest.mcp_capabilities.clone().into()),
+                mcp_access: McpAccess::Declared(Arc::clone(&sources.mcp)),
                 params_json: resolution.json,
-                install: Arc::new(EventInstall {
-                    name: resolved.install.name.clone(),
-                    scope: resolved.install.scope.clone(),
-                    release: resolved.install.release,
-                    hash: resolved.install.hash.clone(),
-                }),
+                install,
             },
             triggers,
             declared,
         }),
+        sources: Some(sources),
     }
 }
 
@@ -1814,6 +1828,7 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
             triggers: compiled.into(),
             declared: Arc::from(patterns),
         }),
+        sources: None,
     }
 }
 
@@ -6405,6 +6420,9 @@ fn announcement_of(id: &str, panel: &PanelSched, fill: Option<&Kind>) -> PanelAn
         error,
         result,
         selection_empty: false,
+        sources: eval
+            .filter(|eval| eval.problem.is_none())
+            .and_then(|eval| eval.sources.clone()),
     }
 }
 

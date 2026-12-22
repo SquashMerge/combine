@@ -22,7 +22,8 @@ use crate::core::records_panel::{records_parts, run_result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
 use crate::core::streams::StreamResult;
 use crate::model::{
-    Lifetime, PanelBody, ParamFormat, ParamKind, ParamProperty, RefreshPolicy, Scope, SpaceId,
+    HostSettings, Lifetime, PanelBody, ParamFormat, ParamKind, ParamProperty, RefreshPolicy, Scope,
+    SpaceId,
 };
 
 /// The `error` of a `panels` message for a space whose panels aren't read yet.
@@ -47,6 +48,14 @@ pub const SKIPPED_TRIMMED: &str =
 /// state, error and `plugin` from `announcement`, the scheduler's view of it: while the scheduler
 /// doesn't know the panel yet it is `validating`, with only its reference.
 pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>) -> PanelSummary {
+    summary(view, announcement, None)
+}
+
+fn summary(
+    view: &PanelView,
+    announcement: Option<&PanelAnnouncement>,
+    settings: Option<&HostSettings>,
+) -> PanelSummary {
     let (state, error, plugin) = match &view.file.body {
         PanelBody::Static(_) => (view.state, failed_error(view), None),
         PanelBody::Plugin(file) => match announcement {
@@ -59,7 +68,7 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
                     column: None,
                     snippet: None,
                 }),
-                Some(plugin_panel(announced)),
+                Some(plugin_panel(announced, settings)),
             ),
             None => (
                 PanelState::Validating,
@@ -72,6 +81,7 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
                     announcement: None,
                     selection_empty: false,
                     failed_generation: None,
+                    source_approval: None,
                 }),
             ),
         },
@@ -92,7 +102,9 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
     }
 }
 
-fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
+/// `source_approval` names the plugin of a `failed` panel while `settings` leave one of its
+/// declared sources unapproved.
+fn plugin_panel(announced: &PanelAnnouncement, settings: Option<&HostSettings>) -> PluginPanel {
     PluginPanel {
         reference: announced.reference.clone(),
         kind: announced.kind.clone(),
@@ -111,11 +123,18 @@ fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
         announcement: announced.result.as_ref().map(result_announcement),
         selection_empty: announced.selection_empty,
         failed_generation: announced.failed_generation,
+        source_approval: settings
+            .filter(|_| announced.state == PanelState::Failed)
+            .and_then(|settings| announced.sources.as_ref()?.to_review(settings)),
     }
 }
 
 impl PanelAnnouncement {
-    pub(crate) fn detail_view(&self, title: &str) -> combine_protocol::DetailModalView {
+    pub(crate) fn detail_view(
+        &self,
+        title: &str,
+        settings: Option<&HostSettings>,
+    ) -> combine_protocol::DetailModalView {
         use crate::core::panel_file::clip_text;
         combine_protocol::DetailModalView {
             panel: self.panel.clone(),
@@ -128,7 +147,7 @@ impl PanelAnnouncement {
                 column: None,
                 snippet: None,
             }),
-            plugin: plugin_panel(self),
+            plugin: plugin_panel(self, settings),
         }
     }
 }
@@ -180,6 +199,18 @@ pub fn panels_message(
     list: PanelList,
     announcements: &BTreeMap<String, PanelAnnouncement>,
 ) -> Panels {
+    panels_message_with_settings(request, space, list, announcements, None)
+}
+
+/// [`panels_message`] with `source_approval` filled from `settings`, the host's as the loaders
+/// run with them.
+pub fn panels_message_with_settings(
+    request: Option<RequestId>,
+    space: &SpaceId,
+    list: PanelList,
+    announcements: &BTreeMap<String, PanelAnnouncement>,
+    settings: Option<&HostSettings>,
+) -> Panels {
     let mut views: Vec<&PanelView> = list
         .panels
         .iter()
@@ -188,7 +219,7 @@ pub fn panels_message(
     views.sort_by(|a, b| a.id.cmp(&b.id));
     let panels: Vec<PanelSummary> = views
         .into_iter()
-        .map(|view| panel_summary(view, announcements.get(&view.id)))
+        .map(|view| summary(view, announcements.get(&view.id), settings))
         .collect();
     let mut closed_views: Vec<&PanelView> = list.closed.iter().collect();
     closed_views.sort_by(|a, b| a.id.cmp(&b.id));

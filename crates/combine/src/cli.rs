@@ -8,7 +8,7 @@ use combine_protocol::PROTOCOL_VERSION;
 
 use crate::approvals::{self, mcp_discovery::Family, ApprovalsAction, McpAction, TtyConfirm};
 use crate::trust::{self, TrustAction};
-use crate::{plugins, relay, settings, socket};
+use crate::{host_files, plugins, relay, settings, socket};
 
 pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine approvals list [--config <path>]
@@ -20,7 +20,8 @@ pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine approvals mcp revoke <label> [--config <path>]
        combine approvals mcp approve-tool <label> <tool> [--config <path>]
        combine approvals mcp revoke-tool <label> <tool> [--config <path>]
-       combine plugin install <dir> [--project <path>] [--config <path>]
+       combine plugin install <dir> [--project <path>] [--config <path>] [--show-files]
+       combine plugin uninstall <name> [--project <dir>] [--config <path>]
        combine plugin setup <github|jira|linear> [--config <daemon.json>] [--show-files]
        combine trust list [--project <path>] [--socket <path>] [--config <path>]
        combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
@@ -41,11 +42,21 @@ pub enum Invocation {
         dir: PathBuf,
         project: Option<PathBuf>,
         config: Option<PathBuf>,
+        show_files: bool,
+    },
+    PluginUninstall {
+        name: String,
+        project: Option<PathBuf>,
+        config: Option<PathBuf>,
     },
     PluginSetup {
         starter: plugins::setup::Starter,
         config: Option<PathBuf>,
         show_files: bool,
+    },
+    /// The daemon's private command, left out of [`USAGE`].
+    PluginHelper {
+        config: PathBuf,
     },
     Trust {
         action: TrustAction,
@@ -270,20 +281,27 @@ fn parse_mcp_approvals(mut args: impl Iterator<Item = OsString>) -> Result<Invoc
 
 fn parse_plugin(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
     let Some(action) = args.next() else {
-        return Err("plugin needs install <dir> or setup <github|jira|linear>".to_string());
+        return Err(
+            "plugin needs install <dir>, uninstall <name> or setup <github|jira|linear>"
+                .to_string(),
+        );
     };
-    if action == "setup" {
-        return parse_plugin_setup(args);
-    }
-    if action.to_str() != Some("install") {
-        return Err(format!(
-            "unknown plugin action {}",
-            action.to_string_lossy()
-        ));
-    }
-    let mut dir: Option<PathBuf> = None;
+    let install = match action.to_str() {
+        Some("setup") => return parse_plugin_setup(args),
+        Some("helper") => return parse_plugin_helper(args),
+        Some("install") => true,
+        Some("uninstall") => false,
+        _ => {
+            return Err(format!(
+                "unknown plugin action {}",
+                action.to_string_lossy()
+            ))
+        }
+    };
+    let mut target: Option<OsString> = None;
     let mut project = None;
     let mut config = None;
+    let mut show_files = false;
     while let Some(arg) = args.next() {
         let slot = match arg.to_str() {
             Some("--project") => Some((&mut project, "--project")),
@@ -298,19 +316,43 @@ fn parse_plugin(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, 
                 Some(value) => *slot = Some(PathBuf::from(value)),
                 None => return Err(format!("{name} needs a value")),
             }
-        } else if dir.is_none() && !arg.to_string_lossy().starts_with("--") {
-            dir = Some(PathBuf::from(arg));
+        } else if install && arg == "--show-files" {
+            if show_files {
+                return Err("--show-files was given twice".to_string());
+            }
+            show_files = true;
+        } else if target.is_none() && !arg.to_string_lossy().starts_with("--") {
+            target = Some(arg);
         } else {
             return Err(format!("unexpected argument {}", arg.to_string_lossy()));
         }
     }
-    match dir {
-        Some(dir) => Ok(Invocation::PluginInstall {
-            dir,
+    match target {
+        Some(dir) if install => Ok(Invocation::PluginInstall {
+            dir: PathBuf::from(dir),
+            project,
+            config,
+            show_files,
+        }),
+        Some(name) => Ok(Invocation::PluginUninstall {
+            name: name.to_string_lossy().into_owned(),
             project,
             config,
         }),
-        None => Err("plugin needs install <dir>".to_string()),
+        None if install => Err("plugin needs install <dir>".to_string()),
+        None => Err("plugin needs uninstall <name>".to_string()),
+    }
+}
+
+fn parse_plugin_helper(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    match (args.next(), args.next()) {
+        (Some(flag), Some(config)) if flag == "--config" => no_more(
+            args,
+            Invocation::PluginHelper {
+                config: PathBuf::from(config),
+            },
+        ),
+        _ => Err("plugin helper needs --config <path>".to_string()),
     }
 }
 
@@ -449,6 +491,7 @@ pub fn main() -> ExitCode {
             dir,
             project,
             config,
+            show_files,
         } => {
             let trust_dir = match plugins::trust_dir_path(config, home().as_deref()) {
                 Ok(path) => path,
@@ -456,6 +499,25 @@ pub fn main() -> ExitCode {
             };
             ExitCode::from(plugins::run(
                 &dir,
+                project.as_deref(),
+                &trust_dir,
+                show_files,
+                &mut TtyConfirm,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            ))
+        }
+        Invocation::PluginUninstall {
+            name,
+            project,
+            config,
+        } => {
+            let trust_dir = match plugins::trust_dir_path(config, home().as_deref()) {
+                Ok(path) => path,
+                Err(reason) => return usage_error(&reason),
+            };
+            ExitCode::from(plugins::uninstall::run(
+                &name,
                 project.as_deref(),
                 &trust_dir,
                 &mut TtyConfirm,
@@ -479,6 +541,16 @@ pub fn main() -> ExitCode {
                 &mut TtyConfirm,
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
+            ))
+        }
+        Invocation::PluginHelper { config } => {
+            // A panic's message could quote a file; the daemon reads no reply as no answer.
+            std::panic::set_hook(Box::new(|_| {}));
+            let trust_dir = host_files::parent_dir(&config);
+            ExitCode::from(plugins::helper::run(
+                trust_dir,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout().lock(),
             ))
         }
         Invocation::Trust {
@@ -566,6 +638,19 @@ mod tests {
     ) -> Result<Invocation, String> {
         Ok(Invocation::PluginInstall {
             dir: PathBuf::from(dir),
+            project: project.map(PathBuf::from),
+            config: config.map(PathBuf::from),
+            show_files: false,
+        })
+    }
+
+    fn plugin_uninstall(
+        name: &str,
+        project: Option<&str>,
+        config: Option<&str>,
+    ) -> Result<Invocation, String> {
+        Ok(Invocation::PluginUninstall {
+            name: name.into(),
             project: project.map(PathBuf::from),
             config: config.map(PathBuf::from),
         })
@@ -685,7 +770,10 @@ mod tests {
             ),
             (
                 vec!["plugin"],
-                Err("plugin needs install <dir> or setup <github|jira|linear>".into()),
+                Err(
+                    "plugin needs install <dir>, uninstall <name> or setup <github|jira|linear>"
+                        .into(),
+                ),
             ),
             (
                 vec!["plugin", "install"],
@@ -709,6 +797,56 @@ mod tests {
                     "/p",
                 ],
                 plugin_install("./jira", Some("/p"), Some("/c/daemon.json")),
+            ),
+            (
+                vec!["plugin", "install", "--show-files", "./jira"],
+                Ok(Invocation::PluginInstall {
+                    dir: "./jira".into(),
+                    project: None,
+                    config: None,
+                    show_files: true,
+                }),
+            ),
+            (
+                vec!["plugin", "install", "a", "--show-files", "--show-files"],
+                Err("--show-files was given twice".into()),
+            ),
+            (
+                vec!["plugin", "uninstall", "jira"],
+                plugin_uninstall("jira", None, None),
+            ),
+            (
+                vec!["plugin", "helper", "--config", "/c/daemon.json"],
+                Ok(Invocation::PluginHelper {
+                    config: PathBuf::from("/c/daemon.json"),
+                }),
+            ),
+            (
+                vec!["plugin", "helper"],
+                Err("plugin helper needs --config <path>".into()),
+            ),
+            (
+                vec!["plugin", "helper", "--config", "/c", "x"],
+                Err("unexpected argument x".into()),
+            ),
+            (
+                vec![
+                    "plugin", "uninstall", "--config", "/c/daemon.json", "jira", "--project",
+                    "/p",
+                ],
+                plugin_uninstall("jira", Some("/p"), Some("/c/daemon.json")),
+            ),
+            (
+                vec!["plugin", "uninstall"],
+                Err("plugin needs uninstall <name>".into()),
+            ),
+            (
+                vec!["plugin", "uninstall", "jira", "--show-files"],
+                Err("unexpected argument --show-files".into()),
+            ),
+            (
+                vec!["plugin", "uninstall", "a", "b"],
+                Err("unexpected argument b".into()),
             ),
             (
                 vec!["plugin", "install", "a", "b"],
@@ -814,7 +952,8 @@ mod tests {
             "combine approvals list [--config <path>]",
             "combine approvals approve <label> [--config <path>]",
             "combine approvals revoke <label> [--config <path>]",
-            "combine plugin install <dir> [--project <path>] [--config <path>]",
+            "combine plugin install <dir> [--project <path>] [--config <path>] [--show-files]",
+            "combine plugin uninstall <name> [--project <dir>] [--config <path>]",
             "combine plugin setup <github|jira|linear> [--config <daemon.json>] [--show-files]",
             "combine trust list [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]",
@@ -822,7 +961,7 @@ mod tests {
         ] {
             assert!(USAGE.contains(form), "{form}");
         }
-        assert_eq!(USAGE.lines().count(), 15);
+        assert_eq!(USAGE.lines().count(), 16);
     }
 
     #[test]
