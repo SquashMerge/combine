@@ -9,6 +9,8 @@ import type { BoundNode, BoundOn } from './binder';
 import { createTypeAhead, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { drawPiece, isPiece, pieceKey, pieceText, syncPieceInteraction } from './pieces';
 import type { PieceInteraction, PieceNode } from './pieces';
+import { resolveAnchor } from './rowAnchors';
+import type { RowAnchorAccess } from './rowAnchors';
 import { refreshViewTooltip, useViewTooltipOn } from './tooltip';
 import {
   dispatchViewEvent, offersRowDetail, registerViewRows, updateViewVisibility, viewElementIsLive, ViewInteractionContext, ViewVisibilityContext,
@@ -145,6 +147,24 @@ function project(node: TableNode, records: readonly unknown[]): Projection {
   };
 }
 
+/** Puts the row an earlier draw was read at, or its nearest survivor, back at the same offset. */
+function placeAnchor(live: ReturnType<RecordsTableFactory>['live'], access: RowAnchorAccess): void {
+  const anchor = access.read();
+  const shown = anchor === undefined ? null : live.anchorRows();
+  if (anchor === undefined || shown === null) return;
+  const target = resolveAnchor(anchor, shown.rows.map((rowId) => access.keyAt(rowId)));
+  if (target !== null) live.restoreAnchor(shown.rows[target.index]!, target.offset);
+}
+
+/** Records the table's reading position: its held row when in view, else the first row in view with a key. */
+function writeAnchor(live: ReturnType<RecordsTableFactory>['live'], access: RowAnchorAccess): void {
+  const shown = live.anchorRows();
+  if (shown === null) return;
+  const order = shown.rows.map((rowId) => access.keyAt(rowId));
+  const at = shown.anchors.find(({ position }) => order[position] !== null);
+  if (at !== undefined) access.write({ key: order[at.position]!, offset: at.offset, order, index: at.position });
+}
+
 function enclosingDisclosures(host: HTMLElement): HTMLDetailsElement[] {
   const disclosures: HTMLDetailsElement[] = [];
   let parent = host.closest('details');
@@ -155,13 +175,14 @@ function enclosingDisclosures(host: HTMLElement): HTMLDetailsElement[] {
   return disclosures;
 }
 
-export function ViewTable({ node, path = '', records, factory, pageEnd }: {
+export function ViewTable({ node, path = '', records, factory, pageEnd, rowAnchor }: {
   node: TableNode;
   /** The table's node path in the View, which names what the panel keeps for it. */
   path?: string;
   records: readonly unknown[];
   factory: RecordsTableFactory | null;
   pageEnd?: ReactNode;
+  rowAnchor?: RowAnchorAccess | undefined;
 }) {
   const interaction = useContext(ViewInteractionContext);
   const tables = useContext(ViewTablesContext);
@@ -170,6 +191,8 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
   const memory = tables?.tables.memory(path);
   const status = tables?.records === path ? tables.tables.status : undefined;
   kept.current = { ...(memory === undefined ? {} : { memory }), ...(status === undefined ? {} : { status }) };
+  const anchorAccess = useRef(rowAnchor);
+  anchorAccess.current = rowAnchor;
   const visibility = useContext(ViewVisibilityContext);
   const hooked = interaction !== undefined;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -368,10 +391,16 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       if (table === null) {
         displayed = next;
         const { columns, rows, keys, nowMs } = next.draw;
-        table = factory(columns, rows, { keys, nowMs, presentation, onOpen: () => {}, ...kept.current });
+        table = factory(columns, rows, {
+          keys, nowMs, presentation, onOpen: () => {}, ...kept.current,
+          onAnchor: () => {
+            if (table !== null && anchorAccess.current !== undefined) writeAnchor(table.live, anchorAccess.current);
+          },
+        });
         host.append(table.root);
         // In the commit that draws it, before the frame is painted: where the last draw was scrolled.
         table.live.restoreScroll();
+        if (anchorAccess.current !== undefined) placeAnchor(table.live, anchorAccess.current);
         setScroller(table.live.scroller);
         table.live.setView();
       } else if (invalidations !== undefined || displayed?.key !== next.key) {

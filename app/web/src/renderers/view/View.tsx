@@ -9,6 +9,7 @@ import type { MarkdownInput } from './markdown';
 import { LoadMore, PageSentinel, recordCollection } from './LoadMore';
 import type { RecordCollection, ViewPaging } from './LoadMore';
 import { isPiece, Piece } from './pieces';
+import type { RowAnchorAccess } from './rowAnchors';
 import { validateView } from './validate';
 import { useViewTooltip, useViewTooltipLayer, useViewTooltipOn } from './tooltip';
 import {
@@ -36,6 +37,8 @@ export interface ViewProps {
   paging?: ViewPaging;
   /** What the panel keeps for the View's tables across its draws. */
   tables?: ViewTables;
+  /** Where the root list or table of the panel's records keeps its reading position. */
+  rowAnchor?: RowAnchorAccess;
 }
 
 function inputsOf(tree: BoundNode | null) {
@@ -85,6 +88,7 @@ interface Drawing {
   fragments?: ReadonlyMap<string, DocumentFragment>;
   markdownFailed: boolean;
   pageEnd: { collection: RecordCollection; marker: ReactElement } | null;
+  anchored: { collection: RecordCollection; access: RowAnchorAccess } | null;
 }
 
 const visible = () => true;
@@ -110,6 +114,8 @@ function DrawNode({ node, path, drawing }: {
   const ref = useViewTooltip<HTMLElement>(() => node.tooltip ?? '', site.ref);
   const pageEnd = drawing.pageEnd?.collection.path === path && drawing.pageEnd.collection.node === node.node
     ? drawing.pageEnd.marker : null;
+  const rowAnchor = drawing.anchored?.collection.path === path && drawing.anchored.collection.node === node.node
+    ? drawing.anchored.access : undefined;
   function children(nodes: readonly BoundNode[]) {
     return nodes.map((child, i) => (
       <DrawNode key={i} node={child} path={`${path}/children/${i}`} drawing={drawing} />
@@ -136,7 +142,7 @@ function DrawNode({ node, path, drawing }: {
       return <Empty text={node.text} tooltip={node.tooltip} />;
     case 'list':
       return (
-        <ViewList items={node.items} tooltip={node.tooltip} records={drawing.records} pageEnd={pageEnd} drawItem={(item, index) => (
+        <ViewList items={node.items} tooltip={node.tooltip} records={drawing.records} pageEnd={pageEnd} rowAnchor={rowAnchor} drawItem={(item, index) => (
           <DrawNode node={item} path={`${path}/items/${index}/item`} drawing={drawing} />
         )} />
       );
@@ -155,7 +161,7 @@ function DrawNode({ node, path, drawing }: {
         </dl>
       );
     case 'table': {
-      const table = <ViewTable node={node} path={path} records={drawing.records} factory={drawing.factory} pageEnd={pageEnd} />;
+      const table = <ViewTable node={node} path={path} records={drawing.records} factory={drawing.factory} pageEnd={pageEnd} rowAnchor={rowAnchor} />;
       return interaction === undefined ? table : <ActionBoundary>{table}</ActionBoundary>;
     }
     case 'markdown':
@@ -205,7 +211,7 @@ function diagnostic(error: ViewError): Diagnostic {
 }
 
 export function View({
-  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, tables,
+  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, tables, rowAnchor,
 }: ViewProps) {
   useViewTooltipLayer();
   const errors = useMemo(() => validateView(view), [view]);
@@ -272,6 +278,11 @@ export function View({
     return { tables, records: root?.node === 'table' ? root.path : null };
   }, [tables, errors, view]);
   useLayoutEffect(() => { visibility?.recheck(); });
+  const anchored = useMemo(() => {
+    if (rowAnchor === undefined || errors.length > 0) return null;
+    const root = recordCollection(view);
+    return root === null ? null : { collection: root, access: rowAnchor };
+  }, [rowAnchor, errors, view]);
 
   if (preparing) return null;
   if (readiness.status === 'failed' && !liveMarkdownFailure) return <Alert {...readiness} />;
@@ -288,6 +299,7 @@ export function View({
     markdownFailed: liveMarkdownFailure,
     pageEnd: sentinel !== undefined && collection !== null
       ? { collection, marker: <PageSentinel binding={sentinel} /> } : null,
+    anchored,
   };
   return (
     <ViewInteractionContext.Provider value={interaction}>
