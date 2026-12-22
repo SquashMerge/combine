@@ -278,8 +278,9 @@ impl App {
 
     /// Confirms `offer`, expecting `done`, and says whether sources still need approval.
     ///
-    /// A new panel runs while the daemon still saves its approval under the trust lock, so a
-    /// confirm just then is `busy`. That keeps the offer, and the user confirms again.
+    /// The daemon can still hold the trust lock just after saving a panel's approval, and a
+    /// confirm just then is `busy`. That keeps the offer, so the user confirms again, which
+    /// works while trust.json is as the review read it ([`Self::create_panel`] sees to that).
     fn confirm(&mut self, offer: u64) -> bool {
         let deadline = Instant::now() + ANSWER_WAIT;
         loop {
@@ -364,8 +365,11 @@ impl App {
         }
     }
 
-    /// Makes a panel as the app's picker does, which approves it, and returns its ID.
+    /// Makes a panel as the app's picker does, which approves it, and returns its ID once the
+    /// approval is in trust.json. The panel itself runs before that, and a review made in
+    /// between is out of date when the file changes.
     fn create_panel(&mut self, plugin: &str, params: Value) -> String {
+        let approved = self.host.approvals().len();
         let request = self.next();
         let params: CreateParams = serde_json::from_value(params).unwrap();
         self.space
@@ -380,6 +384,11 @@ impl App {
         loop {
             if let DaemonMessage::PanelCreated(created) = self.read(ANSWER_WAIT) {
                 if created.request == request {
+                    let deadline = Instant::now() + ANSWER_WAIT;
+                    while self.host.approvals().len() == approved {
+                        assert!(Instant::now() < deadline, "the approval was never saved");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     return created.panel;
                 }
             }
