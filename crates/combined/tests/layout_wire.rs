@@ -109,6 +109,7 @@ fn every_wire_op_converts() {
             new_tile: "c".to_string(),
             ratio: ratio(0.5),
             panel: Some("p2".to_string()),
+            new_first: true,
         },
         wire::LayoutOp::CloseTile {
             tile: "c".to_string(),
@@ -134,6 +135,7 @@ fn every_wire_op_converts() {
             new_tile: t("c"),
             ratio: 0.5,
             panel: Some(p("p2")),
+            new_first: true,
         }
     );
     assert_eq!(ops[4], close("c"));

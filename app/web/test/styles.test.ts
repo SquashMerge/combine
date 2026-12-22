@@ -317,7 +317,7 @@ describe('tabs and tiles', () => {
 });
 
 describe('dialog stacking', () => {
-  it.each(['.confirm-backdrop', '.palette-backdrop', '.settings-backdrop'])(
+  it.each(['.confirm-backdrop', '.palette-backdrop', '.settings-backdrop', '.tile-drop-shield'])(
     'stacks %s above every xterm layer, so a click never reaches a terminal canvas',
     (selector) => {
       const xtermCss = read(join(webRoot, 'node_modules/@xterm/xterm/css/xterm.css'));
@@ -399,7 +399,7 @@ describe('focus and opacity', () => {
     }
   });
 
-  it('uses opacity only for disabled controls, the offline tile, the stale screen, a held instance and the greyed last good result', () => {
+  it('uses opacity only for disabled controls, a drag source, the offline tile, the stale screen, a held instance and the greyed last good result', () => {
     const used = rules
       .filter((r) => r.declarations['opacity'] !== undefined)
       .map((r) => `${r.selector} = ${r.declarations['opacity']}`)
@@ -411,6 +411,7 @@ describe('focus and opacity', () => {
         '.terminal-view[data-held="true"] .terminal-view__viewport = 0',
         '.terminal-view__viewport[data-dimmed="true"] = 0.4',
         'button:disabled, button[aria-disabled="true"] = var(--disabled-opacity)',
+        '[role="tab"][data-dragging="true"], .tile[data-dragging="true"] > .tile-bar = var(--disabled-opacity)',
       ].sort(),
     );
   });

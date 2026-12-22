@@ -20,6 +20,8 @@ export type PaletteAction =
   | { kind: 'pin-panel'; space: SpaceKey; panel: string }
   | { kind: 'reopen-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
+  | { kind: 'move-panel'; space: SpaceKey; tile: string; panel: string }
+  | { kind: 'move-tile'; space: SpaceKey; tile: string }
   | { kind: 'add-panel'; space: SpaceKey; tile: string }
   | { kind: 'add-terminal'; space: SpaceKey }
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
@@ -46,6 +48,10 @@ export interface PaletteHandlers {
   onReopenPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
   onAddTerminal?: (space: SpaceKey) => void;
+  /** Opens the move picker for one tab; `opener` says whether Enter ran the entry. */
+  onMovePanel?: (space: SpaceKey, tile: string, panel: string, opener: CloseOpener) => void;
+  /** Opens the move picker for every tab of the tile. */
+  onMoveTile?: (space: SpaceKey, tile: string, opener: CloseOpener) => void;
   /** Opens the panel picker for the tile; `opener` says whether Enter ran the entry. */
   onAddPanel?: (space: SpaceKey, tile: string, opener: CloseOpener) => void;
   /** `origin` is the session of the list the entry was built from, which the action must still match. */
@@ -73,6 +79,8 @@ export interface PalettePanels {
   focused: { tile: string; panel: string; label?: string } | null;
   /** The focused tile, even when it shows nothing. */
   focusedTile?: string | null;
+  /** Whether the focused tab, and the focused tile, have anywhere to move that changes the layout. */
+  canMove?: { tab: boolean; tile: boolean };
   editable: boolean;
 }
 
@@ -133,6 +141,26 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
       label: 'Show the active terminal here',
       ...described(['in ', { code: folder }]),
       action: { kind: 'show-active-terminal', space, tile: focusedTile },
+    });
+  }
+  if (focused !== null && panels.canMove?.tab === true) {
+    const summary = panels.panels.find((panel) => panel.id === focused.panel);
+    const name = summary?.title ?? focused.label ?? { code: focused.panel };
+    entries.push({
+      id: `move-panel:${key}:${focused.tile}:${focused.panel}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Move panel to…',
+      ...described([name, ' in ', { code: folder }]),
+      action: { kind: 'move-panel', space, tile: focused.tile, panel: focused.panel },
+    });
+  }
+  if (focusedTile !== null && panels.canMove?.tile === true) {
+    entries.push({
+      id: `move-tile:${key}:${focusedTile}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Move tile to…',
+      ...described(['in ', { code: folder }]),
+      action: { kind: 'move-tile', space, tile: focusedTile },
     });
   }
   return entries;
@@ -345,6 +373,12 @@ export function runPaletteAction(
       return;
     case 'show-active-terminal':
       handlers.onShowActiveTerminal?.(action.space, action.tile);
+      return;
+    case 'move-panel':
+      handlers.onMovePanel?.(action.space, action.tile, action.panel, opener);
+      return;
+    case 'move-tile':
+      handlers.onMoveTile?.(action.space, action.tile, opener);
       return;
     case 'add-panel':
       handlers.onAddPanel?.(action.space, action.tile, opener);

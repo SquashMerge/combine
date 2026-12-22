@@ -3,6 +3,8 @@ import { plainText } from '../../src/model/markedText';
 import type { HostView } from '../../src/model/hosts';
 import type { HostId } from '../../src/model/ids';
 import { spaceKeyId } from '../../src/model/space';
+import type { LayoutNode } from '../../src/model/layout';
+import { hasMoveTarget } from '../../src/model/tileDrop';
 import type { ActionSession } from '../../src/model/terminalActions';
 import type { PanelState, PanelSummary } from '../../src/model/panels';
 import {
@@ -306,6 +308,73 @@ describe('paletteEntries', () => {
       runPaletteAction(action, { ...base, onAddPanel: (_space, tile, opener) => calls.push([tile, opener]) }, 'key');
       runPaletteAction(action, base);
       expect(calls).toEqual([['tile-1', 'key']]);
+    });
+
+    const moveEntries = (p: PalettePanels) =>
+      buildPaletteEntries(sample(), p).filter((e) => e.action.kind === 'move-panel' || e.action.kind === 'move-tile');
+
+    it('offers Move panel to… and Move tile to… after the other panel actions', () => {
+      const entries = buildPaletteEntries(sample(), panels({ canMove: { tab: true, tile: true } }));
+      expect(entries.map((e) => e.action.kind).slice(0, 6)).toEqual([
+        'close-panel',
+        'pin-panel',
+        'add-panel',
+        'show-active-terminal',
+        'move-panel',
+        'move-tile',
+      ]);
+      expect(entries[4]).toMatchObject({
+        id: `move-panel:${spaceKeyId(alpha)}:tile-1:wip`,
+        label: 'Move panel to…',
+        detail: 'Wip in alpha',
+        action: { kind: 'move-panel', space: alpha, tile: 'tile-1', panel: 'wip' },
+      });
+      expect(entries[5]).toMatchObject({
+        id: `move-tile:${spaceKeyId(alpha)}:tile-1`,
+        label: 'Move tile to…',
+        detail: 'in alpha',
+        action: { kind: 'move-tile', space: alpha, tile: 'tile-1' },
+      });
+      expect(entries[4]?.group).toBe(entries[0]?.group);
+    });
+
+    it("names a terminal tab by its label in Move panel to…", () => {
+      const [move] = moveEntries(
+        panels({
+          focused: { tile: 'tile-1', panel: '.terminal/i/t1', label: 'claude' },
+          canMove: { tab: true, tile: false },
+        }),
+      );
+      expect(move).toMatchObject({ label: 'Move panel to…', detail: 'claude in alpha' });
+    });
+
+    it('offers no move entry offline or read-only', () => {
+      expect(moveEntries(panels({ canMove: { tab: true, tile: true }, editable: false }))).toEqual([]);
+    });
+
+    it('offers no move entry with nowhere to move', () => {
+      const lone: LayoutNode = { type: 'tile', id: 'tile-1', panels: ['wip'], active: 'wip' };
+      const canMove = {
+        tab: hasMoveTarget(lone, { kind: 'tab', tile: 'tile-1', panel: 'wip' }),
+        tile: hasMoveTarget(lone, { kind: 'tile', tile: 'tile-1', shown: 'wip' }),
+      };
+      expect(moveEntries(panels({ canMove }))).toEqual([]);
+    });
+
+    it('runs the move entries on their handlers with the opener', () => {
+      const calls: string[][] = [];
+      const base = { onSelectSpace: () => {}, onSelectTerminal: () => {}, onRetryHost: () => {} };
+      const handlers = {
+        ...base,
+        onMovePanel: (_space: unknown, tile: string, panel: string, opener: string) => calls.push([tile, panel, opener]),
+        onMoveTile: (_space: unknown, tile: string, opener: string) => calls.push([tile, opener]),
+      };
+      runPaletteAction({ kind: 'move-panel', space: alpha, tile: 'tile-1', panel: 'wip' }, handlers, 'key');
+      runPaletteAction({ kind: 'move-tile', space: alpha, tile: 'tile-1' }, handlers);
+      expect(calls).toEqual([
+        ['tile-1', 'wip', 'key'],
+        ['tile-1', 'pointer'],
+      ]);
     });
 
     it('offers Pin panel only for a scratch panel', () => {

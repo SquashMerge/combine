@@ -1,9 +1,11 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { HostsSnapshot } from '../../src/model/hosts';
 import { type DecimalU64, type HostId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
+import { STALE_NOTICE } from '../../src/model/layoutQueue';
 import type { SpaceKey } from '../../src/model/space';
+import { MOVE_TOO_LARGE_NOTICE } from '../../src/model/tileDrop';
 import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { HOST_A, HOST_B, host, snapshot, space } from '../support/snapshots';
@@ -335,5 +337,87 @@ describe('useSpaceLayout panel ops', () => {
       [{ op: 'add_panel', panel: 'notes', tile: null }],
       [{ op: 'remove_panel', panel: 'notes' }],
     ]);
+  });
+});
+
+describe('useSpaceLayout move', () => {
+  const two = (revision = '1', tabs: string[] = ['a', 'b']): LayoutSnapshot => ({
+    ...layout('/src/one', revision),
+    root: {
+      type: 'split',
+      dir: 'h',
+      ratio: 0.5,
+      a: { type: 'tile', id: 'S', panels: tabs, active: tabs[0] ?? null },
+      b: { type: 'tile', id: 'T', panels: ['x'], active: 'x' },
+    },
+  });
+  const toT = [
+    { kind: 'tab', tile: 'S', panel: 'b' },
+    { tile: 'T', zone: 'center' },
+  ] as const;
+  const mutations = (port: MemoryLayoutPort) =>
+    port.calls.flatMap((call) => (call.kind === 'mutate' ? [call.ops] : []));
+
+  async function watching(snapshotToPush: LayoutSnapshot | null = two()) {
+    const port = new MemoryLayoutPort();
+    const view = mount(port, hosts(), key(HOST_A, '/src/one'));
+    await settle();
+    if (snapshotToPush !== null) act(() => port.push(HOST_A, snapshotToPush));
+    return { port, view };
+  }
+
+  it('reports the shown tab once the daemon has applied the move', async () => {
+    const { port, view } = await watching();
+    const onApplied = vi.fn();
+    act(() => expect(view.result.current.move(...toT, { onApplied })).toBe('move'));
+    expect(mutations(port)).toEqual([[{ op: 'move_panel', panel: 'b', toTile: 'T', index: 1 }]]);
+    expect(onApplied).not.toHaveBeenCalled();
+    await settle();
+    act(() => port.push(HOST_A, two('2', ['a']), '2' as DecimalU64));
+    expect(onApplied.mock.calls).toEqual([[{ tile: 'T', panel: 'b' }]]);
+  });
+
+  it('plans against the newest layout received, not the one rendered', async () => {
+    const { port, view } = await watching();
+    act(() => {
+      port.push(HOST_A, two('2', ['a']));
+      expect(view.result.current.move(...toT)).toBe('stale');
+    });
+    expect(view.result.current.notice).toBe(STALE_NOTICE);
+    expect(mutations(port)).toEqual([]);
+  });
+
+  it('gives a queued move up through onRefused when the layout turns read-only', async () => {
+    const { port, view } = await watching(two('1', ['a', 'b', 'c']));
+    const onRefused = vi.fn();
+    act(() => {
+      view.result.current.move({ kind: 'tab', tile: 'S', panel: 'a' }, { tile: 'T', zone: 'center' });
+      view.result.current.move(...toT, { onRefused });
+    });
+    await settle();
+    act(() => port.push(HOST_A, { ...two('2', ['b', 'c']), readOnly: true }, '2' as DecimalU64));
+    expect(mutations(port)).toHaveLength(1);
+    expect(onRefused).toHaveBeenCalledOnce();
+    expect(view.result.current.notice).toBe(STALE_NOTICE);
+  });
+
+  it('says why a move too large to send is not sent', async () => {
+    const many = Array.from({ length: 33 }, (_, i) => `p${String(i)}`);
+    const { port, view } = await watching(two('1', many));
+    act(() =>
+      expect(
+        view.result.current.move({ kind: 'tile', tile: 'S', shown: 'p0' }, { tile: 'T', zone: 'center' }),
+      ).toBe('too-large'),
+    );
+    expect(view.result.current.notice).toBe(MOVE_TOO_LARGE_NOTICE);
+    expect(mutations(port)).toEqual([]);
+  });
+
+  it('refuses a move with no layout to plan against', async () => {
+    const { port, view } = await watching(null);
+    const onRefused = vi.fn();
+    act(() => expect(view.result.current.move(...toT, { onRefused })).toBe('none'));
+    expect(onRefused).toHaveBeenCalledOnce();
+    expect(mutations(port)).toEqual([]);
   });
 });

@@ -22,7 +22,7 @@ Combine puts all of your machines in one window. The left column is the **rail**
 
 Two actions in the rail manage the herdr spaces that herdr-core keeps on a connected host:
 
-- **New space…** picks a connected host, lets you browse to an existing folder on it (or type an absolute path) and asks for a name. **Create** adds the space and tries to start one shell in that folder. If the shell doesn't start, Combine tells you and leaves the space in place; inspect it from **Manage spaces…** to start a shell later.
+- **New space…** picks a connected host, asks for a name and an existing folder on it: type an absolute path, or click **Browse** to pick one. **Create** checks the folder, adds the space and tries to start one shell in that folder. If the shell doesn't start, Combine tells you and leaves the space in place; inspect it from **Manage spaces…** to start a shell later.
 - **Manage spaces…** lists every herdr space on the host, including empty ones. **Close space…** previews every terminal session that will end — both sessions in that space and dependent sessions started from a terminal in it (with their own space names) — and closes only after you confirm. Your project files on disk are not touched.
 - If herdr-core can't confirm whether a create, start or close succeeded, Combine reports the outcome as unknown and never retries automatically. Open **Manage spaces…** and click **Refresh** to check the current list.
 
@@ -52,6 +52,8 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 ## Panels
 
 Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar to split right, split down, close a tile, or add a panel. Drag split dividers to resize (double-click resets to 50/50).
+
+To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto another spot. Drop it on a tile's edge to make a new tile on that side, on the middle of a tile to add it there, or among the tabs to put it at that place. A tile that a move leaves empty closes, and `Escape` cancels a drag. From the keyboard, use **Move panel to…** (the focused tab) or **Move tile to…** (the focused tile) in the command palette.
 
 ### Panel lifetimes
 
@@ -271,7 +273,7 @@ No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo
 
 | Context | Shortcut | Action |
 | --- | --- | --- |
-| **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions, retry hosts, settings) |
+| **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions such as **Move panel to…** and **Move tile to…**, retry hosts, settings) |
 | **App** | `Cmd+,` (macOS) / `Ctrl+,` (Linux) | Open **Settings** (theme, Follow herdr, fonts) |
 | **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
 | **Split divider** | `←`/`→` or `↑`/`↓` (`Shift` for 10%, `Home`/`End` to limits) | Resize a focused split divider |
