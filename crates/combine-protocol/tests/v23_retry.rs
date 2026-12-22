@@ -26,8 +26,8 @@ fn retry() -> RequestPanelRefresh {
 }
 
 #[test]
-fn the_retry_takes_protocol_23() {
-    assert_eq!(PROTOCOL_VERSION, 23);
+fn the_retry_is_still_in_protocol_24() {
+    assert_eq!(PROTOCOL_VERSION, 24);
 }
 
 #[test]

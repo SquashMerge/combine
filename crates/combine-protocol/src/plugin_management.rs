@@ -421,7 +421,8 @@ object_record! {
 
 object_record! {
     /// A source the installed copy declares and the new one doesn't, or some of its tools when
-    /// the label is still declared. `tools` is empty for a CLI source. Its approval stays.
+    /// its kind and label are still declared. `tools` is empty for a CLI source. When its kind
+    /// and label are both gone, its approval stays.
     pub struct RemovedSource {
         pub kind: SourceKind,
         #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
