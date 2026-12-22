@@ -387,7 +387,8 @@ agents, or run D1 concurrently with D3: both runs deliberately use the dedicated
 
 Follow D3 §1 with one checkout at the revision under test. Use the matched app, `combined` and
 `combine` CLI from that build, with default features. These runs were done on a protocol 22
-build before v0.1.0; v0.1.0 speaks protocol 23, and the three must still match. Verify the bundle ID,
+build before v0.1.0; v0.1.0 speaks protocol 23 and a build from this tree speaks protocol 24, and
+the three must still match. Verify the bundle ID,
 signature and executables as in §1. Work in the dedicated shell, outside herdr-core.
 
 Follow the first block of D3 §2 only up to (but not including) `private_hc lane_hc server start`.
@@ -525,7 +526,7 @@ the fixed `com.squashmerge.combine.m4d3` WebKit and related data as in §6.
 ## M4-D2 — Cross-provider issue selection
 
 The owner runs this by hand on one matched build: protocol 22 for the pre-release build these runs
-were done on, protocol 23 for v0.1.0. Use only authorized
+were done on, protocol 23 for v0.1.0, protocol 24 for a build from this tree. Use only authorized
 read access to Jira, Linear and GitHub.com. Do not run concurrently with D1 or D3: all three
 use the dedicated D3 bundle ID so the fixed-ID WebKit cleanup applies. Never use the
 installed app, daemon, core, agents or credentials. Stop at the first failed check.
@@ -534,8 +535,8 @@ installed app, daemon, core, agents or credentials. Stop at the first failed che
 
 1. Follow D3 §1 from one checkout at the revision under test. Verify the bundle identifier,
    signature and executable, and require both `"$release/combine" --version` and
-   `"$release/combined" --version` to report the same protocol (23 on v0.1.0; 22 only on the pre-release
-   build these runs were first done on). The app must be from that same build
+   `"$release/combined" --version` to report the same protocol (24 on a build from this tree; 23 on
+   v0.1.0; 22 only on the pre-release build these runs were first done on). The app must be from that same build
    with default features. Work in the dedicated shell outside herdr-core.
 2. Follow the first block of D3 §2 up to, but not including, `private_hc lane_hc server start`.
    Save the fresh scratch root's identity before putting credentials in it:

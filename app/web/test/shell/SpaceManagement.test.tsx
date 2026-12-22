@@ -13,6 +13,7 @@ import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort, defaultLayoutSnapshot } from '../support/memoryLayoutPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
@@ -61,7 +62,7 @@ beforeEach(() => {
   });
 });
 
-async function mount(selected: HostId | null = HOST_A, hosts = [local, remote]) {
+async function mount(selected: HostId | null = HOST_A, hosts = [local, remote], panelPort?: MemoryPanelPort) {
   const hostsPort = new MemoryHostsPort(snapshot(hosts));
   const layout = new MemoryLayoutPort();
   const state = new Map<HostId, ClientState>();
@@ -73,7 +74,8 @@ async function mount(selected: HostId | null = HOST_A, hosts = [local, remote]) 
   }
   render(<App port={hostsPort} clientStatePort={new MemoryClientStatePort(state)}
     layoutPort={layout} terminalPort={new MemoryTerminalPort()} createAdapter={fakeXtermFactory().factory}
-    spaceManagementPort={createTauriSpaceManagementPort()} terminalActionPort={createTauriTerminalActionPort()} />);
+    spaceManagementPort={createTauriSpaceManagementPort()} terminalActionPort={createTauriTerminalActionPort()}
+    {...(panelPort === undefined ? {} : { panelPort })} />);
   await screen.findByTestId('space-new');
   if (selected !== null) await waitFor(() => expect(layout.calls[0]).toMatchObject({ kind: 'watch', hostId: selected }));
   return { hostsPort, layout };
@@ -782,9 +784,11 @@ it.each(['removed', 'exited'] as const)('discards a watched End offer when the l
   expect(layout.calls).toEqual([{ kind: 'watch', hostId: HOST_A, space: path }]);
 });
 
-it.each(['current', 'cancel', 'replaced before question', 'new dependent', 'lost watch', 'changed pin', 'moved again'] as const)(
+it.each(['current', 'cancel', 'replaced before question', 'new dependent', 'lost watch', 'changed pin', 'moved again',
+  'move picker opened meanwhile'] as const)(
   'incomplete_close_uses_watched_end: %s', async (caseName) => {
-    const { hostsPort, layout } = await mount();
+    const panelPort = caseName === 'move picker opened meanwhile' ? new MemoryPanelPort() : undefined;
+    const { hostsPort, layout } = await mount(HOST_A, [local, remote], panelPort);
     await openManage();
     const close = await startClose();
     const remaining = [
@@ -823,6 +827,36 @@ it.each(['current', 'cancel', 'replaced before question', 'new dependent', 'lost
     await waitFor(() => expect(layout.calls).toContainEqual({ kind: 'watch', hostId: HOST_A, space: '/now' }));
     expect(screen.queryByTestId('space-recovery-end')).toBeNull();
     act(() => layout.push(HOST_A, defaultLayoutSnapshot('/now')));
+    if (panelPort !== undefined) {
+      // From the rail, where the move picker can be opened while the precheck is still out.
+      click('Done');
+      click('Check sessions');
+      for (const [index, session] of remaining.entries()) {
+        const op = { terminal: session.id, created_ms: session.created_ms };
+        await result(await call(9 + index, { type: 'check_end_recovery', ...op }), {
+          type: 'end_recovery', ...op, current: session.id !== 'hc:gone',
+        });
+      }
+      const tab = { type: 'tile' as const, id: 'main', panels: ['.active-terminal'], active: '.active-terminal' };
+      const empty = { type: 'tile' as const, id: 'side', panels: [], active: null };
+      const root = { type: 'split' as const, dir: 'h' as const, ratio: 0.5, a: tab, b: empty };
+      act(() => layout.push(HOST_A, { ...defaultLayoutSnapshot('/now', '2' as DecimalU64), root }));
+      act(() => panelPort.emit({
+        kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null,
+        list: { space: '/now', panels: [], closedPanels: [], skipped: [], error: null },
+      }));
+      click('End terminal…');
+      const pending = await call(13, { type: 'preview_end_recovery', terminal: 'hc:live', created_ms: INCARNATION });
+      fireEvent.keyDown(window, { key: 'k', metaKey: true });
+      const entry = within(screen.getByRole('listbox')).getAllByRole('option')
+        .find((option) => option.querySelector('.label')?.textContent === 'Move tile to…')!;
+      fireEvent.click(entry, { detail: 1 });
+      const picker = screen.getByRole('dialog', { name: 'Move this tile to' });
+      await result(pending, { type: 'end_recovery_preview', terminal: 'hc:live', offer: OFFER, dependents: [dependent] });
+      expect(screen.queryByRole('alertdialog', { name: 'End terminal?' })).toBeNull();
+      expect(picker.isConnected).toBe(true);
+      return;
+    }
     click('End terminal…');
     const precheck = await call(9, { type: 'preview_end_recovery', terminal: 'hc:live', created_ms: INCARNATION });
     expect(screen.queryByRole('alertdialog', { name: 'End terminal?' })).toBeNull();

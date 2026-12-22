@@ -193,7 +193,31 @@ fn split_main() -> Vec<LayoutOp> {
         new_tile: "side".to_string(),
         ratio: Ratio::new(0.5).unwrap(),
         panel: None,
+        new_first: false,
     }]
+}
+
+/// A left drop of the only panel of `main` on `side`: split with the new tile first, move the
+/// panel there and close the emptied `close` tile.
+fn left_drop(close: &str) -> Vec<LayoutOp> {
+    vec![
+        LayoutOp::SplitTile {
+            tile: "side".to_string(),
+            dir: SplitDirection::H,
+            new_tile: "dropped".to_string(),
+            ratio: Ratio::new(0.5).unwrap(),
+            panel: None,
+            new_first: true,
+        },
+        LayoutOp::MovePanel {
+            panel: ".active-terminal".to_string(),
+            to_tile: "dropped".to_string(),
+            index: 0,
+        },
+        LayoutOp::CloseTile {
+            tile: close.to_string(),
+        },
+    ]
 }
 
 fn set_ratio(ratio: f64) -> LayoutOp {
@@ -257,6 +281,62 @@ fn shutdown_flushes_pending_layout() {
 
     assert_eq!(env.writes(), 1);
     assert_eq!(stored_ratio(&env.stored()), 0.5);
+}
+
+#[test]
+fn split_tile_new_first_batch_applies_atomically() {
+    let mut env = Env::new(HOUR);
+    let mut client = env.client();
+    env.watch(&mut client, 1);
+    env.mutate(&mut client, 2, 0, split_main());
+
+    let reply = env.mutate(&mut client, 3, 1, left_drop("main"));
+
+    assert_eq!(reply.layout_revision, 2);
+    assert_eq!(
+        reply.root,
+        LayoutNode::Split {
+            dir: SplitDirection::H,
+            ratio: Ratio::new(0.5).unwrap(),
+            a: Box::new(LayoutNode::Tile {
+                id: "dropped".to_string(),
+                panels: vec![".active-terminal".to_string()],
+                active: Some(".active-terminal".to_string()),
+            }),
+            b: Box::new(LayoutNode::Tile {
+                id: "side".to_string(),
+                panels: Vec::new(),
+                active: None,
+            }),
+        }
+    );
+    assert!(
+        recv_within_skipping_panels(&client, QUIET).is_none(),
+        "one batch has one reply"
+    );
+    assert!(env.server.server.shutdown().is_none());
+    let SplitNode::Split(stored) = env.stored().root else {
+        panic!("the root is a tile");
+    };
+    let SplitNode::Tile(first) = *stored.a else {
+        panic!("not a tile");
+    };
+    assert_eq!(first.id, TileId::new("dropped").unwrap());
+}
+
+#[test]
+fn a_refused_drop_batch_changes_nothing() {
+    let env = Env::new(HOUR);
+    let mut client = env.client();
+    env.watch(&mut client, 1);
+    let before = env.mutate(&mut client, 2, 0, split_main());
+
+    send_mutate(&mut client, &env.name(), 3, 1, left_drop("missing"));
+    expect_error(&client, ErrorCode::InvalidRequest, 3);
+
+    let after = env.watch(&mut client, 4);
+    assert_eq!(after.layout_revision, before.layout_revision);
+    assert_eq!(after.root, before.root);
 }
 
 #[test]

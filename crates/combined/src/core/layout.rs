@@ -388,6 +388,8 @@ pub enum LayoutOp {
         new_tile: TileId,
         ratio: f64,
         panel: Option<PanelId>,
+        /// The new tile is the split's `a`: left of `tile` or above it.
+        new_first: bool,
     },
     CloseTile {
         tile: TileId,
@@ -577,7 +579,16 @@ fn apply_op(layout: &mut SpaceLayout, op: &LayoutOp) -> Result<(), LayoutError> 
             new_tile,
             ratio,
             panel,
-        } => split_tile(layout, id, *dir, new_tile, *ratio, panel.as_ref())?,
+            new_first,
+        } => split_tile(
+            layout,
+            id,
+            *dir,
+            new_tile,
+            *ratio,
+            panel.as_ref(),
+            *new_first,
+        )?,
         LayoutOp::CloseTile { tile } => close_tile(&mut layout.root, tile)?,
         LayoutOp::AddPanel {
             panel,
@@ -614,6 +625,7 @@ fn split_tile(
     new_tile: &TileId,
     ratio: f64,
     panel: Option<&PanelId>,
+    new_first: bool,
 ) -> Result<(), LayoutError> {
     let mut flat = Flat::default();
     flatten(&layout.root, &mut flat);
@@ -643,11 +655,16 @@ fn split_tile(
         created.active = Some(panel.clone());
     }
     let kept = tile.clone();
+    let (a, b) = if new_first {
+        (created, kept)
+    } else {
+        (kept, created)
+    };
     *node = SplitNode::Split(Split {
         dir,
         ratio,
-        a: Box::new(SplitNode::Tile(kept)),
-        b: Box::new(SplitNode::Tile(created)),
+        a: Box::new(SplitNode::Tile(a)),
+        b: Box::new(SplitNode::Tile(b)),
         extra: Map::new(),
     });
     Ok(())

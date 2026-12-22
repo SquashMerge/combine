@@ -114,6 +114,8 @@ pub enum IpcLayoutOp {
         new_tile: String,
         ratio: f64,
         panel: Option<String>,
+        #[serde(default)]
+        new_first: bool,
     },
     CloseTile {
         tile: String,
@@ -159,12 +161,14 @@ impl TryFrom<IpcLayoutOp> for LayoutOp {
                 new_tile,
                 ratio: value,
                 panel,
+                new_first,
             } => LayoutOp::SplitTile {
                 tile,
                 dir,
                 new_tile,
                 ratio: ratio(value)?,
                 panel,
+                new_first,
             },
             IpcLayoutOp::CloseTile { tile } => LayoutOp::CloseTile { tile },
             IpcLayoutOp::AddPanel { panel, tile } => LayoutOp::AddPanel { panel, tile },
@@ -880,7 +884,8 @@ mod tests {
                     dir: SplitDirection::V,
                     new_tile: "t3".to_string(),
                     ratio: Ratio::new(0.5).expect("finite"),
-                    panel: Some("p1".to_string())
+                    panel: Some("p1".to_string()),
+                    new_first: false
                 },
                 LayoutOp::CloseTile {
                     tile: "t3".to_string()
@@ -913,7 +918,8 @@ mod tests {
         let ops: Vec<IpcLayoutOp> = serde_json::from_value(json!([
             {"op": "move_panel", "panel": "p1", "toTile": "t2", "index": 1},
             {"op": "split_tile", "tile": "t1", "dir": "v", "newTile": "t3", "ratio": 0.5, "panel": null},
-            {"op": "close_tile", "tile": "t3"}
+            {"op": "close_tile", "tile": "t3"},
+            {"op": "split_tile", "tile": "t1", "dir": "h", "newTile": "t4", "ratio": 0.5, "panel": null, "newFirst": true}
         ]))
         .expect("ops decode");
         let wire: Vec<LayoutOp> = ops
@@ -928,7 +934,20 @@ mod tests {
                 index: 1
             }
         );
-        assert!(matches!(wire[1], LayoutOp::SplitTile { .. }));
+        assert!(matches!(
+            wire[1],
+            LayoutOp::SplitTile {
+                new_first: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            wire[3],
+            LayoutOp::SplitTile {
+                new_first: true,
+                ..
+            }
+        ));
     }
 
     #[test]

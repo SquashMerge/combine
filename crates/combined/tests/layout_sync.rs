@@ -445,6 +445,7 @@ fn outside_structure_change_drops_pending_split() {
             new_tile: t("c"),
             ratio: 0.5,
             panel: None,
+            new_first: false,
         }],
         Millis(0),
     )
@@ -1115,6 +1116,7 @@ fn split_main() -> LayoutOp {
         new_tile: t("side"),
         ratio: 0.5,
         panel: None,
+        new_first: false,
     }
 }
 

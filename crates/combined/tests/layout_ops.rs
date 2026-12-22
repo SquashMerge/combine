@@ -200,6 +200,7 @@ fn split_tile_moves_panel_out_and_recomputes_active() {
         new_tile: t("n"),
         ratio: 0.4,
         panel: Some(p("p2")),
+        new_first: false,
     };
     let applied = apply(&two_tiles(), &[op]).unwrap();
     let a = tile_of(&applied.layout.root, "a").unwrap();
@@ -223,6 +224,7 @@ fn split_tile_moves_panel_out_and_recomputes_active() {
         new_tile: t("e"),
         ratio: 0.5,
         panel: None,
+        new_first: false,
     };
     let applied = apply(&two_tiles(), &[empty]).unwrap();
     let e = tile_of(&applied.layout.root, "e").unwrap();
@@ -234,6 +236,63 @@ fn split_tile_moves_panel_out_and_recomputes_active() {
 }
 
 #[test]
+fn split_tile_new_first_puts_new_tile_first() {
+    for dir in [SplitDir::H, SplitDir::V] {
+        for panel in [None, Some(p("p2"))] {
+            let split_a = |new_first| LayoutOp::SplitTile {
+                tile: t("a"),
+                dir,
+                new_tile: t("n"),
+                ratio: 0.3,
+                panel: panel.clone(),
+                new_first,
+            };
+            let second = apply(&two_tiles(), &[split_a(false)]).unwrap();
+            let first = apply(&two_tiles(), &[split_a(true)]).unwrap();
+
+            let SplitNode::Split(root) = &first.layout.root else {
+                panic!("split")
+            };
+            let SplitNode::Split(inner) = &*root.a else {
+                panic!("split")
+            };
+            assert_eq!((inner.dir, inner.ratio), (dir, 0.3));
+            let (SplitNode::Tile(a), SplitNode::Tile(b)) = (&*inner.a, &*inner.b) else {
+                panic!("two tiles")
+            };
+            assert_eq!((&a.id, &b.id), (&t("n"), &t("a")));
+            assert_eq!(a.panels, panel.iter().cloned().collect::<Vec<_>>());
+            assert_eq!(a.active, panel);
+            assert_eq!(Some(b), tile_of(&second.layout.root, "a"));
+            assert_eq!(first.touched, second.touched);
+            assert_eq!(first.origins, second.origins);
+        }
+    }
+
+    let mut current = default_layout();
+    let mut tile_id = "main".to_string();
+    let split_first = |tile: &str, new_tile: &str| LayoutOp::SplitTile {
+        tile: t(tile),
+        dir: SplitDir::H,
+        new_tile: t(new_tile),
+        ratio: 0.5,
+        panel: None,
+        new_first: true,
+    };
+    for level in 0..LAYOUT_MAX_DEPTH - 1 {
+        let new_tile = format!("n{level}");
+        current = apply(&current, &[split_first(&tile_id, &new_tile)])
+            .unwrap()
+            .layout;
+        tile_id = new_tile;
+    }
+    assert_eq!(
+        apply(&current, &[split_first(&tile_id, "deepest")]).unwrap_err(),
+        LayoutError::TooDeep
+    );
+}
+
+#[test]
 fn split_tile_rejects_used_or_malformed_id() {
     let used = LayoutOp::SplitTile {
         tile: t("a"),
@@ -241,6 +300,7 @@ fn split_tile_rejects_used_or_malformed_id() {
         new_tile: t("b"),
         ratio: 0.5,
         panel: None,
+        new_first: false,
     };
     assert_eq!(
         apply(&two_tiles(), &[used]).unwrap_err(),
@@ -254,6 +314,7 @@ fn split_tile_rejects_used_or_malformed_id() {
         new_tile: t("n"),
         ratio: 0.5,
         panel: Some(p("p4")),
+        new_first: false,
     };
     assert!(matches!(
         apply(&two_tiles(), &[foreign]),
@@ -265,6 +326,7 @@ fn split_tile_rejects_used_or_malformed_id() {
         new_tile: t("n"),
         ratio: 1.0,
         panel: None,
+        new_first: false,
     };
     assert!(matches!(
         apply(&two_tiles(), &[bad_ratio]),
@@ -356,6 +418,7 @@ fn ops_exceeding_depth_rejected() {
             new_tile: t(&new_tile),
             ratio: 0.5,
             panel: None,
+            new_first: false,
         };
         current = apply(&current, &[op]).unwrap().layout;
         tile_id = new_tile;
@@ -367,6 +430,7 @@ fn ops_exceeding_depth_rejected() {
         new_tile: t("deepest"),
         ratio: 0.5,
         panel: None,
+        new_first: false,
     };
     assert_eq!(
         apply(&current, &[one_more]).unwrap_err(),
@@ -394,6 +458,7 @@ fn ops_exceeding_size_cap_rejected() {
         new_tile: t("n"),
         ratio: 0.5,
         panel: None,
+        new_first: false,
     };
     let small = padded_to(&default_layout(), 1_000);
     let grown = encode_layout(&apply(&small, std::slice::from_ref(&op)).unwrap().layout)
@@ -435,6 +500,7 @@ fn origin_map_tracks_split_and_close() {
         new_tile: t("n"),
         ratio: 0.5,
         panel: None,
+        new_first: false,
     };
     let after_split = apply_ops(&base, &origins, &[split_b]).unwrap();
     let origins = after_split.origins;
@@ -774,6 +840,7 @@ fn split_then_add_into_the_new_tile_in_one_batch() {
         new_tile: t("n"),
         ratio: 0.5,
         panel: None,
+        new_first: false,
     };
     let applied = apply(&two_tiles(), &[split, add(pinned, Some("n"), true)]).unwrap();
     assert_eq!(panels_of(&applied.layout, "n"), [pinned]);

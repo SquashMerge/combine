@@ -290,6 +290,7 @@ fn op_from_wire(op: wire::LayoutOp) -> Result<LayoutOp, String> {
             new_tile,
             ratio,
             panel: p,
+            new_first,
         } => LayoutOp::SplitTile {
             tile: tile(t)?,
             dir: match dir {
@@ -299,6 +300,7 @@ fn op_from_wire(op: wire::LayoutOp) -> Result<LayoutOp, String> {
             new_tile: tile(new_tile)?,
             ratio: ratio.get(),
             panel: p.map(panel).transpose()?,
+            new_first,
         },
         wire::LayoutOp::CloseTile { tile: t } => LayoutOp::CloseTile { tile: tile(t)? },
         wire::LayoutOp::AddPanel { panel: p, tile: t } => LayoutOp::AddPanel {
