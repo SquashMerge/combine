@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
+import type { ResultAnnouncement } from '../../src/model/panels';
+import type { JsonObject } from '../../src/model/records';
 import { initialState, type Input } from '../../src/panels/dataPanelMachine';
 import { pagesOf } from '../../src/panels/laterPages';
 import {
@@ -7,8 +9,8 @@ import {
 } from '../fixtures/paging';
 
 const first = () => pageContent('10', [issue(1), issue(2)], 'c2');
-const sync = (resultId: string, later: string[] = []): Input => ({
-  kind: 'sync', entry: pagedEntry(resultId, later), session: 1, connected: true, focused: false,
+const sync = (resultId: string, later: string[] = [], changes: Partial<ResultAnnouncement> = {}): Input => ({
+  kind: 'sync', entry: pagedEntry(resultId, later, changes), session: 1, connected: true, focused: false,
 });
 
 
@@ -191,13 +193,133 @@ describe('the pages follow the first page', () => {
     expect(effectsOf(newer.effects, 'fetchPage')).toEqual([]);
   });
 
-  it('drops the held pages when a new first page is presented, and follows its later pages', () => {
+  it('keeps the drawn pages until every listed page of a new first page is held, then swaps once', () => {
     const listed = withLater(['11']);
     const token = effectsOf(listed.effects, 'fetchPage')[0]!.token;
     const held = drive(listed.state, { kind: 'pageFetched', token, content: pageContent('11', [issue(3)], 'c3') });
-    const next = presentNext(held.state, '20', pageContent('20', [issue(1)], 'd2'), ['21']);
-    expect(pagesOf(next.state.plugin)).toMatchObject({ base: { resultId: '20' }, held: [], announced: ['21'] });
+    const next = presentNext(held.state, '20', pageContent('20', [issue(1)], 'd2'), ['21', '22']);
+    expect(next.state.plugin.drawn?.resultId).toBe('10');
+    expect(pagesOf(next.state.plugin).held.map((page) => page.resultId)).toEqual(['11']);
+    expect(effectsOf(next.effects, 'clear')).toEqual([]);
     expect(effectsOf(next.effects, 'fetchPage').map((e) => e.resultId)).toEqual(['21']);
+
+    const again = drive(next.state, {
+      kind: 'prepared', token: next.state.plugin.rendering!.token, outcome: { kind: 'view', hasTable: false },
+    });
+    expect(again.state.plugin.rendering).toBe(next.state.plugin.rendering);
+    expect(again.effects).toEqual([]);
+
+    const one = drive(next.state, {
+      kind: 'pageFetched', token: effectsOf(next.effects, 'fetchPage')[0]!.token,
+      content: pageContent('21', [issue(4)], 'd3'),
+    });
+    expect(one.state.plugin.drawn?.resultId).toBe('10');
+    expect(effectsOf(one.effects, 'fetchPage').map((e) => e.resultId)).toEqual(['22']);
+
+    const two = drive(one.state, {
+      kind: 'pageFetched', token: effectsOf(one.effects, 'fetchPage')[0]!.token,
+      content: pageContent('22', [issue(5)], null),
+    });
+    expect(two.state.plugin.drawn?.resultId).toBe('20');
+    expect(two.state.plugin.rendering).toBeNull();
+    expect(pagesOf(two.state.plugin)).toMatchObject({ base: { resultId: '20' }, announced: ['21', '22'], pulling: null });
+    expect(pagesOf(two.state.plugin).held.map((page) => page.resultId)).toEqual(['21', '22']);
+    expect(effectsOf(two.effects, 'clear')).toHaveLength(1);
+    expect(effectsOf(two.effects, 'fetchPage')).toEqual([]);
+    expect(effectsOf(two.effects, 'fetchResult')).toEqual([]);
+  });
+
+  /** Page 11 of result 10 is held, and result 20 is prepared and waits for its page 21. */
+  function staged(kind?: JsonObject) {
+    const drawn = drawnFirstPage('10', first(), kind === undefined ? {} : { kind });
+    const listed = drive(drawn.state, sync('10', ['11']));
+    const held = drive(listed.state, {
+      kind: 'pageFetched', token: effectsOf(listed.effects, 'fetchPage')[0]!.token,
+      content: pageContent('11', [issue(3)], 'c3'),
+    });
+    const next = presentNext(held.state, '20', pageContent('20', [issue(1)], 'd2'), ['21']);
+    return { state: next.state, token: effectsOf(next.effects, 'fetchPage')[0]!.token };
+  }
+  const page21 = () => pageContent('21', [issue(4)], null);
+  const oldListKept = (state: Parameters<typeof drive>[0]) => {
+    expect(state.plugin.drawn?.resultId).toBe('10');
+    expect(pagesOf(state.plugin).held.map((page) => page.resultId)).toEqual(['11']);
+  };
+
+  it.each([
+    ['is no longer kept', 'result_gone', 'some loaded pages are no longer kept'],
+    ['can not be pulled', null, 'The host disconnected.'],
+  ])('drops a staged replacement whose page is gone: the page %s', (_name, code, message) => {
+    const { state, token } = staged();
+    const done = drive(state, { kind: 'pageFetchFailed', token, code, message: 'The host disconnected.' });
+    oldListKept(done.state);
+    expect(done.state.plugin.rendering).toBeNull();
+    expect(done.state.plugin.failed).toMatchObject({ resultId: '20', stage: 'pages', message });
+    const same = drive(done.state, sync('20', ['21']));
+    expect(same.effects).toEqual([]);
+    const offered = drive(same.state, sync('20', ['21'], { targetGeneration: '2' as DecimalU64 }));
+    expect(effectsOf(offered.effects, 'fetchResult').map((e) => e.resultId)).toEqual(['20']);
+  });
+
+  it('drops a staged replacement whose page is gone: the page is of another result', () => {
+    const { state, token } = staged();
+    const done = drive(state, { kind: 'pageFetched', token, content: pageContent('99', [issue(4)], null) });
+    oldListKept(done.state);
+    expect(done.state.plugin.failed).toMatchObject({ resultId: '20', stage: 'pages' });
+  });
+
+  it('pulls a superseded page of a staged replacement again', () => {
+    const { state, token } = staged();
+    const done = drive(state, { kind: 'pageFetchFailed', token, code: 'superseded', message: 'replaced' });
+    oldListKept(done.state);
+    expect(done.state.plugin.failed).toBeNull();
+    expect(effectsOf(done.effects, 'fetchPage').map((e) => e.resultId)).toEqual(['21']);
+  });
+
+  it('keeps a staged replacement across a target re-offer', () => {
+    const { state, token } = staged();
+    const offered = drive(state, sync('20', ['21'], { targetGeneration: '2' as DecimalU64 }));
+    expect(offered.effects).toEqual([]);
+    const done = drive(offered.state, { kind: 'pageFetched', token, content: page21() });
+    expect(done.state.plugin.drawn?.resultId).toBe('20');
+    expect(effectsOf(done.effects, 'fetchResult')).toEqual([]);
+  });
+
+  it('pulls a re-offer for emits that arrived while the draw was staged', () => {
+    const { state, token } = staged({
+      ...PAGED_LIST_KIND('append'),
+      view: {
+        node: 'list',
+        item: { node: 'text', value: '/title', on: { click: [{ type: 'emit', topic: 'pick', payload: '/id' }] } },
+      },
+    });
+    const offered = drive(state, sync('20', ['21'], { targetGeneration: '2' as DecimalU64 }));
+    const done = drive(offered.state, { kind: 'pageFetched', token, content: page21() });
+    expect(done.state.plugin.drawn?.resultId).toBe('20');
+    expect(effectsOf(done.effects, 'fetchResult').map((e) => e.resultId)).toEqual(['20']);
+  });
+
+  it.each([
+    ['a newer result', sync('30', ['31'])],
+    ['another descriptor', sync('20', ['21'], { descriptorHash: 'other' })],
+  ])('drops a staged replacement for %s', (_name, input) => {
+    const { state, token } = staged();
+    const replaced = drive(state, input);
+    oldListKept(replaced.state);
+    expect(replaced.state.plugin.rendering).toBeNull();
+    expect(effectsOf(replaced.effects, 'fetchResult')).toHaveLength(1);
+    const late = drive(replaced.state, { kind: 'pageFetched', token, content: page21() });
+    expect(late.state).toBe(replaced.state);
+  });
+
+  it('drops a staged replacement on a disconnect', () => {
+    const { state, token } = staged();
+    const gone = drive(state, { kind: 'disconnected' });
+    expect(gone.state.plugin.rendering).toBeNull();
+    expect(gone.state.plugin.drawn?.resultId).toBe('10');
+    expect(pagesOf(gone.state.plugin).held).toEqual([]);
+    const late = drive(gone.state, { kind: 'pageFetched', token, content: page21() });
+    expect(late.state).toBe(gone.state);
   });
 
   it('keeps the request across a new first page so its answer still matches', () => {
