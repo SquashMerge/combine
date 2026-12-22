@@ -910,28 +910,60 @@ describe('a click meant for the button that was there', () => {
     ['unknown', { type: 'unknown' }, 'may or may not have been made'],
   ])('keeps a %s result from a late click on Done or Reload list', async (_type, outcome, text) => {
     const screenUnder = await ended(outcome);
+    // The second click of a double click begun on confirm, however late it is reported.
+    now = 90_000;
+    clickAs('Done', 2);
+    clickAs('Reload list', 2);
     for (const at of [0, LATE_CLICK_MS - 1]) {
       now = 50_000 + at;
       clickAs('Done', 1);
       clickAs('Reload list', 1);
     }
-    now = 90_000;
-    // The second click of a double click, however late it is reported.
-    clickAs('Done', 2);
-    clickAs('Reload list', 2);
     expect(screenUnder.dismissed()).toBe(0);
     expect(screen.getByRole('alert').textContent).toContain(text);
     expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
+    now = 90_000;
     clickAs('Done', 1);
     expect(screenUnder.dismissed()).toBe(1);
   });
 
-  it('closes at once for the keyboard', async () => {
+  it('closes on steady clicking once the window is over', async () => {
     const screenUnder = await ended(partial);
-    clickAs('Done', 0);
+    // One run of clicks on Done: each is soon enough after the last to count up.
+    for (const [at, detail] of [[50, 1], [450, 2], [850, 3]] as const) {
+      now = 50_000 + at;
+      clickAs('Done', detail);
+    }
+    expect(screenUnder.dismissed()).toBe(0);
+    now = 50_000 + 1250;
+    clickAs('Done', 4);
     expect(screenUnder.dismissed()).toBe(1);
+  });
+
+  it('keeps a result from a second Enter, and leaves Escape and the focus alone', async () => {
+    const screenUnder = await ended(partial);
+    expect(document.activeElement).toBe(button('Done'));
+    now += 50;
+    // A native button's Enter is a click on it with no count.
+    clickAs('Done', 0);
+    clickAs('Reload list', 0);
+    expect(screenUnder.dismissed()).toBe(0);
+    expect(screen.getByRole('alert').textContent).toContain('Half was done.');
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
+    expect(document.activeElement).toBe(button('Done'));
     press('Escape');
+    expect(screenUnder.dismissed()).toBe(1);
+    now = 50_000 + LATE_CLICK_MS;
+    clickAs('Done', 0);
     expect(screenUnder.dismissed()).toBe(2);
+  });
+
+  it('does not count a run begun on Cancel for the list', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', uninstall);
+    clickAs('Cancel', 1);
+    clickAs('Done', 2);
+    expect(screenUnder.dismissed()).toBe(0);
   });
 
   it('closes at once after a result that is no problem, but not on a double click', async () => {

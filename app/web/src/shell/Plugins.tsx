@@ -234,8 +234,8 @@ interface FolderDraft {
 }
 
 /**
- * A click this soon after a failed, partial or unknown result was meant for the button that was
- * under the pointer before the screen changed.
+ * A click or key press this soon after a failed, partial or unknown result was meant for what was
+ * there before the screen changed.
  */
 export const LATE_CLICK_MS = 1000;
 
@@ -247,6 +247,8 @@ export function Plugins(props: PluginsProps) {
   const [choice, setChoice] = useState({ hostId: props.initialHost, revision: 0 });
   const [notice, setNotice] = useState<PluginsNotice | null>(null);
   const problemAt = useRef(-Infinity);
+  // Whether the current run of clicks began after the list's buttons were shown.
+  const runBeganOnList = useRef(false);
   const opening = useRef(props.initialReview);
   const hostSelect = useRef<HTMLSelectElement>(null);
   const folder = useRef(noFolder());
@@ -292,10 +294,22 @@ export function Plugins(props: PluginsProps) {
     setNotice(next);
   }
 
-  /** Whether a click must not take the result away: Done and Reload list sit where confirm was. */
+  // Heard before the click acts, so a click that brings the buttons back does not count for them.
+  useEffect(() => {
+    const first = (event: globalThis.MouseEvent) => { if (event.detail === 1) runBeganOnList.current = true; };
+    document.addEventListener('click', first, true);
+    return () => document.removeEventListener('click', first, true);
+  }, []);
+  const listShown = () => { runBeganOnList.current = false; };
+  useLayoutEffect(listShown, [target === null]);
+
+  /**
+   * Whether Done or Reload list must not act, which sit where confirm was: for the rest of a
+   * double click begun before they were shown, and just after a problem.
+   */
   function strayClick(event: MouseEvent): boolean {
-    if (event.detail > 1) return true;
-    return event.detail === 1 && performance.now() - problemAt.current < LATE_CLICK_MS;
+    if (event.detail > 1 && !runBeganOnList.current) return true;
+    return performance.now() - problemAt.current < LATE_CLICK_MS;
   }
 
   if (host === undefined || target === null) {
@@ -331,6 +345,7 @@ export function Plugins(props: PluginsProps) {
       notice={shown}
       onNotice={showNotice}
       strayClick={strayClick}
+      onListShown={listShown}
       takeOpening={() => {
         const first = opening.current;
         opening.current = null;
@@ -360,12 +375,13 @@ type HostPluginsProps = Pick<PluginsProps, 'currentHosts' | 'isOpen' | 'enterHel
   notice: PluginsNotice | null;
   onNotice(notice: PluginsNotice | null): void;
   strayClick(event: MouseEvent): boolean;
+  onListShown(): void;
   takeOpening(): PluginsOpening | null;
 };
 
 function HostPlugins({
   hostId, hostName, connectionNumber, currentHosts, isOpen, enterHeld, port, selector, folder, notice,
-  onNotice, strayClick, onDismiss, takeOpening,
+  onNotice, strayClick, onListShown, onDismiss, takeOpening,
 }: HostPluginsProps) {
   const name = visible(hostName);
   const [list, setList] = useState<Listed | null>(null);
@@ -581,6 +597,10 @@ function HostPlugins({
       else (noticeReview.current ?? done.current)?.focus();
     }
   }, [asked?.serial]);
+
+  useLayoutEffect(() => {
+    if (!asking) onListShown();
+  }, [asking]);
 
   // A reload can take away the focused row. The focus moves only if it is then nowhere.
   useLayoutEffect(() => {
