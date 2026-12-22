@@ -586,6 +586,45 @@ describe('a paged list whose later pages did not load', () => {
     expect(text(v.lines)).toEqual(["Couldn't load more: exit 1"]);
   });
 
+  it.each([
+    { name: 'a failed catch-up', loadMoreFails: false, state: 'failed' as const },
+    { name: "a failed Load more's problem", loadMoreFails: true, state: 'validated' as const },
+  ])("shows a replacement's missing page in place of $name", ({ loadMoreFails, state }) => {
+    let before = drawnList();
+    if (loadMoreFails) {
+      const asked = drive(sync(before, pagedEntry('10')).state, { kind: 'loadMore' });
+      before = drive(asked.state, {
+        kind: 'pageRequested', token: effectsOf(asked.effects, 'requestPage')[0]!.token,
+        outcome: { outcome: 'failed', code: 'loader_failed', message: 'exit 1' },
+      }).state;
+    }
+    const entry: PanelEntry = {
+      kind: 'listed',
+      summary: {
+        ...pagedSummary('20', ['21']),
+        state,
+        error: state === 'validated' ? null
+          : { code: 'later_page_failed', message: 'page 2 timed out', line: null, column: null, snippet: null },
+      },
+    };
+    const synced = sync(before, entry);
+    const fetched = drive(synced.state, {
+      kind: 'fetched', token: effectsOf(synced.effects, 'fetchResult')[0]!.token,
+      content: pageContent('20', [issue(1)], 'd2'),
+    });
+    const prepared = drive(fetched.state, {
+      kind: 'prepared', token: fetched.state.plugin.rendering!.token, outcome: { kind: 'view', hasTable: false },
+    });
+    const failed = drive(prepared.state, {
+      kind: 'pageFetchFailed', token: effectsOf(prepared.effects, 'fetchPage')[0]!.token,
+      code: 'result_gone', message: 'gone',
+    });
+
+    const v = dataView(failed.state, entry, 'issues', 1_500);
+
+    expect(text(v.lines)).toEqual(["Couldn't load more: some loaded pages are no longer kept"]);
+  });
+
   it("says why a replacement wasn't drawn, without greying the list it keeps", () => {
     const entry = pagedEntry('20', ['21']);
     const synced = sync(drawnList(), entry);

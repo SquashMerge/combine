@@ -700,23 +700,27 @@ const offsetOf = (name: string) => top(rowNamed(name)!) - viewport().scrollTop;
 const holding = (held: string): ViewInteraction['selection'] => ({ pointer: '/name', held, canClear: () => true });
 
 /** A list that each new draw replaces, as a panel does, with rows taller than their estimate. */
-function replaceable(first: readonly number[], held?: string) {
-  geometry({ size: () => 40 });
+function replaceable(first: readonly number[], held?: string, {
+  size = () => 40, on, detailRows = false,
+}: { size?: (index: number) => number; on?: unknown; detailRows?: boolean } = {}) {
+  const sizes = geometry({ size });
   const access = readingPosition();
   let draws = 0;
-  const interaction = gestures(held === undefined ? undefined : holding(held));
+  const interaction = { ...gestures(held === undefined ? undefined : holding(held)), detailRows };
   const drawn = (numbers: readonly number[], selection = interaction.selection, key = draws) => {
     const rows = named(...numbers);
     return (
       <>
         <button type="button">Elsewhere</button>
-        <View key={key} view={list(text('/name'))} records={rows} nowMs={0} zone={0}
+        <View key={key} view={list(text('/name'), on)} records={rows} nowMs={0} zone={0}
           interaction={{ ...interaction, selection }} rowAnchor={access(rows)} />
       </>
     );
   };
   const view = render(drawn(first));
   return {
+    measure: sizes.notify,
+    send: interaction.send,
     replace(numbers: readonly number[]) {
       draws += 1;
       view.rerender(drawn(numbers));
@@ -814,4 +818,50 @@ it('starts at the top and reveals as before when no row survives a replacement',
 
   expect(offsetOf('Item 250')).toBeGreaterThanOrEqual(0);
   expect(offsetOf('Item 250') + 40).toBeLessThanOrEqual(HEIGHT);
+});
+
+it('writes the placed row and its offset while a replacement is too short to put it there', () => {
+  const site = replaceable(range(0, 100));
+  readFrom('Item 90');
+
+  site.replace(range(0, 92));
+  expect(offsetOf('Item 90')).toBe(HEIGHT - 2 * 40);
+
+  site.replace(range(0, 100));
+  expect(offsetOf('Item 90')).toBe(-10);
+});
+
+// Both moves land on a row already wholly in view, so nothing scrolls: only the move itself can
+// end the hold. A row that then grows above the held one tells whether it did.
+it.each([
+  {
+    name: 'a key move',
+    moveFrom: () => { key(rowNamed('Item 41')!, 'ArrowDown'); },
+    moved: () => { expect(document.activeElement).toBe(rowNamed('Item 42')); },
+  },
+  {
+    name: 'a click that opens the row',
+    moveFrom: () => { fireEvent.click(rowNamed('Item 42')!); },
+    moved: (send: ReturnType<typeof replaceable>['send']) => { expect(send).toHaveBeenCalledOnce(); },
+  },
+])('stops holding the placed row after $name', ({ moveFrom, moved }) => {
+  let grown = -1;
+  const site = replaceable(range(0, 100), 'Item 41', {
+    size: (index) => index === grown ? 42 : 40,
+    on: { click: [{ type: 'select', value: '/name' }] },
+    detailRows: true,
+  });
+  readFrom('Item 40');
+  site.replace([...range(200, 205), ...range(0, 100)]);
+  expect(offsetOf('Item 41')).toBe(30);
+  const scrolled = viewport().scrollTop;
+
+  moveFrom();
+  moved(site.send);
+  expect(viewport().scrollTop).toBe(scrolled);
+  grown = indexOf(rowNamed('Item 40')!);
+  site.measure();
+
+  // The first visible row stays where it is, as it does with no replacement behind it.
+  expect([offsetOf('Item 40'), offsetOf('Item 41')]).toEqual([-10, 32]);
 });
