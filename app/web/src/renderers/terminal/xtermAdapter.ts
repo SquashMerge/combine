@@ -12,7 +12,7 @@ import {
   KittyFlagStack,
   PaintStartScanner,
 } from './kittyKeyboard';
-import { ImagePlaceholderBlanker } from './imagePlaceholders';
+import { blankImagePlaceholders } from './imagePlaceholders';
 import { isSgrMotionReport, isX10MotionReport } from './mouseReport';
 import { TERMINAL_HISTORY_LINES } from './settings';
 
@@ -60,6 +60,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   const unicode11 = new Unicode11Addon();
   terminal.loadAddon(unicode11);
   terminal.unicode.activeVersion = '11';
+  blankImagePlaceholders(terminal);
 
   // xterm answers DECXCPR through onData synchronously, right after this handler returns false.
   let capturing = false;
@@ -140,7 +141,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   // `CSI ? 1049 l` after a paint start, the point where both parsers are on the main screen:
   // both screens' flags are cleared again there, and the paint then restores them. A fresh
   // attach always begins with a paint. The flags are still kept meanwhile, and the output
-  // reaches xterm unchanged, apart from image placeholders (`ImagePlaceholderBlanker`).
+  // reaches xterm unchanged.
   const c1Controls = new C1Detector();
   let suspended = false;
   let paintPending = false;
@@ -160,9 +161,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     }
     return false;
   });
-  const imagePlaceholders = new ImagePlaceholderBlanker();
-  const writeOutput = (output: Uint8Array, done?: () => void): void => {
-    const bytes = imagePlaceholders.blank(output);
+  const writeOutput = (bytes: Uint8Array, done?: () => void): void => {
     const cuts = [
       ...paintStarts.scan(bytes).map((at) => ({ at, apply: paintStart })),
       ...c1Controls.scan(bytes).map((at) => ({ at, apply: c1Control })),

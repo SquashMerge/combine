@@ -238,14 +238,62 @@ describe('createXtermAdapter', () => {
     h.adapter.dispose();
   });
 
-  it('shows image placeholders as blank cells of the same width (#441)', async () => {
-    const h = make();
-    await write(h.adapter, '|\u{10eeee}\u0305\u0305\u{10eeee}\u0305\u030d|\x1b[?6n');
-    await Promise.resolve();
-    expect(h.replies).toEqual(['\x1b[?1;5R']);
-    const term = terminals.at(-1) as unknown as import('@xterm/xterm').Terminal;
-    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe('|  |');
-    h.adapter.dispose();
+  describe('image placeholders (#441)', () => {
+    const CELL = '\u{10eeee}';
+    const bytes = (text: string) => Array.from(new TextEncoder().encode(text));
+    /** What a fresh terminal shows on its first row, its cursor column and the OSC 8 data it read. */
+    async function show(...writes: number[][]) {
+      const h = make();
+      const term = terminals.at(-1) as unknown as import('@xterm/xterm').Terminal;
+      const links: string[] = [];
+      term.parser.registerOscHandler(8, (data) => {
+        links.push(data);
+        return true;
+      });
+      for (const write of writes) {
+        await new Promise<void>((resolve) => h.adapter.write(Uint8Array.from(write), resolve));
+      }
+      const buffer = term.buffer.active;
+      const shown = { row: buffer.getLine(0)?.translateToString(true), column: buffer.cursorX, links };
+      h.adapter.dispose();
+      return shown;
+    }
+
+    it('shows each with its marks as one blank cell', async () => {
+      const row = bytes(`|\x1b[38;5;42m${CELL}\u0305\u0305${CELL}\u0305\u030d\u030e${CELL}\x1b[0m|`);
+      expect(await show(row)).toEqual({ row: '|   |', column: 5, links: [] });
+    });
+
+    it('shows the same wherever the output is split', async () => {
+      const text = bytes(`|${CELL}\u0305\u{1d185}${CELL}|`);
+      for (let at = 1; at < text.length; at += 1) {
+        expect(await show(text.slice(0, at), text.slice(at))).toEqual({ row: '|  |', column: 4, links: [] });
+      }
+      expect(await show(...text.map((byte) => [byte]))).toEqual({ row: '|  |', column: 4, links: [] });
+    });
+
+    it('keeps a mark the protocol does not use, and a fourth mark', async () => {
+      expect(await show(bytes(`|${CELL}\u0903|`))).toMatchObject({ row: '| \u0903|', column: 4 });
+      expect(await show(bytes(`${CELL}${'\u0305'.repeat(4)}|`))).toMatchObject({ row: ' \u0305|' });
+      expect(await show(bytes('e\u0305|'))).toMatchObject({ row: 'e\u0305|' });
+    });
+
+    it.each([
+      ['a plain opener', []],
+      ['a stray continuation byte after ESC', [0xbb]],
+      ['a byte order mark after ESC', [0xef, 0xbb, 0xbf]],
+    ])("leaves a hyperlink's URL alone: %s", async (_name, stray) => {
+      const url = `;https://example.com/${CELL}\u0305`;
+      const text = [0x1b, ...stray, ...bytes(`]8;${url}\x07link`)];
+      expect(await show(text)).toEqual({ row: 'link', column: 4, links: [url] });
+      for (let at = 1; at < text.length; at += 1) {
+        expect((await show(text.slice(0, at), text.slice(at))).links).toEqual([url]);
+      }
+    });
+
+    it('leaves a malformed control sequence as xterm reads it', async () => {
+      expect(await show(bytes(`X\x1b[5${CELL}qY`))).toMatchObject({ row: 'XqY', column: 3 });
+    });
   });
 
   it('routes a DECXCPR reply to onAutomaticReply, not onInput', async () => {

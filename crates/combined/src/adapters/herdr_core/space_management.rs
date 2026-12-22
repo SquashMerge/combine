@@ -1024,7 +1024,7 @@ fn local_id(id: &str) -> bool {
         && !id.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// Tab IDs are only compared for uniqueness, never addressed or sent. herdr-app names the tabs
+/// Tab IDs are only compared for uniqueness, never used as addresses. herdr-app names the tabs
 /// it adopts `adopt:tb:<terminal>`, so `local_id`'s ban on `:` doesn't apply to them.
 fn tab_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= ID_LIMIT && !id.chars().any(char::is_control)

@@ -1,5 +1,7 @@
-/** UTF-8 for U+10EEEE, the kitty graphics protocol's placeholder cell. */
-const PLACEHOLDER = [0xf4, 0x8e, 0xbb, 0xae];
+import type { Terminal } from '@xterm/xterm';
+
+/** The kitty graphics protocol's placeholder cell. */
+const PLACEHOLDER = 0x10eeee;
 /** The row, column and image ID marks a placeholder can carry. */
 const MAX_MARKS = 3;
 /** The protocol's own marks, as inclusive ranges (kitty's `rowcolumn-diacritics.txt`). */
@@ -22,103 +24,43 @@ const MARKS: readonly (readonly [number, number])[] = [
   [0x1d185, 0x1d189], [0x1d1aa, 0x1d1ad], [0x1d242, 0x1d244],
 ];
 const SPACE = 0x20;
-const ESC = 0x1b;
-const CAN = 0x18;
-const SUB = 0x1a;
-const BEL = 0x07;
-const DEL = 0x7f;
-/** After ESC: DCS, SOS, OSC, PM and APC. Their UTF-8 C1 forms are C2 and this plus 0x40. */
-const STRING_STARTS = [0x50, 0x58, 0x5d, 0x5e, 0x5f];
-const OSC = 0x5d;
 
-const decoder = new TextDecoder();
+const isMark = (code: number): boolean => MARKS.some(([from, to]) => code >= from && code <= to);
 
-function isMark(character: Uint8Array): boolean {
-  const code = decoder.decode(character).codePointAt(0) ?? 0;
-  return MARKS.some(([from, to]) => code >= from && code <= to);
-}
-
-/** The length of the UTF-8 character `lead` starts, or 0 when it starts no multi-byte one. */
-function sequenceLength(lead: number): number {
-  if (lead >= 0xc2 && lead <= 0xdf) return 2;
-  if (lead >= 0xe0 && lead <= 0xef) return 3;
-  if (lead >= 0xf0 && lead <= 0xf4) return 4;
-  return 0;
-}
+type Print = (data: Uint32Array, start: number, end: number) => void;
 
 /**
- * Turns image placeholder cells into spaces (#441). Programs that preview images in Ghostty, as
- * Claude Code does, write U+10EEEE with combining marks where the image goes. xterm.js can't draw
- * the image, so the cells would show as missing glyphs. Each keeps its one-cell width. Only
- * displayed text changes: control strings (a hyperlink's URL, a title, image data) begin and end
- * where xterm's parser says and pass unchanged. A character split between writes is held until
- * its next bytes arrive; xterm would hold it too.
+ * Shows image placeholder cells as spaces (#441). Programs that preview images in Ghostty, as
+ * Claude Code does, print U+10EEEE with combining marks where the image goes. xterm.js can't draw
+ * the image, so the cells would show as missing glyphs. Each keeps its one-cell width.
+ *
+ * It wraps the step xterm's parser calls with the decoded characters it is about to print, so a
+ * hyperlink's URL, a title or a malformed sequence never comes here. xterm has no public hook
+ * there: this reads a private field of the exact version package.json pins, and xtermAdapter's
+ * tests fail if an upgrade moves it. Without it the glyphs show and nothing else changes.
  */
-export class ImagePlaceholderBlanker {
-  private held: number[] = [];
-  /** How many more marks belong to the last placeholder. */
-  private marks = 0;
-  /** The control string the output is inside, by its byte after ESC, or 0. */
-  private string = 0;
-  /** ESC or C2 when the next byte completes a control with it, else 0. */
-  private lead = 0;
-
-  blank(bytes: Uint8Array): Uint8Array {
-    if (this.held.length === 0 && this.marks === 0 && !bytes.includes(0xf4)) {
-      for (const byte of bytes) this.track(byte);
-      return bytes;
-    }
-    const input = this.held.length === 0 ? bytes : Uint8Array.from([...this.held, ...bytes]);
-    this.held = [];
-    const output = new Uint8Array(input.length);
-    let length = 0;
-    let i = 0;
-    while (i < input.length) {
-      const lead = input[i] ?? 0;
-      if (this.string === 0 && (lead === PLACEHOLDER[0] || (this.marks > 0 && sequenceLength(lead) > 0))) {
-        const size = sequenceLength(lead);
-        const character = input.subarray(i, i + size);
-        if (character.length < size && character.every((byte, at) => at === 0 || (byte & 0xc0) === 0x80)) {
-          this.held = Array.from(character);
-          break;
-        }
-        if (PLACEHOLDER.every((byte, at) => character[at] === byte)) {
-          output[length++] = SPACE;
-          this.marks = MAX_MARKS;
-          this.lead = 0;
-          i += size;
-          continue;
-        }
-        if (this.marks > 0 && isMark(character)) {
-          this.marks -= 1;
-          i += size;
-          continue;
-        }
+export function blankImagePlaceholders(terminal: Terminal): void {
+  const handler = (terminal as unknown as { _core?: { _inputHandler?: { print?: Print } } })._core
+    ?._inputHandler;
+  const print = handler?.print;
+  if (handler === undefined || typeof print !== 'function') return;
+  /** How many more marks belong to the last placeholder, which may be in an earlier call. */
+  let marks = 0;
+  handler.print = (data, start, end) => {
+    // The kept characters move down in place: the parser never reads a printed range again.
+    let kept = start;
+    for (let i = start; i < end; i += 1) {
+      const code = data[i] ?? 0;
+      if (code === PLACEHOLDER) {
+        data[kept++] = SPACE;
+        marks = MAX_MARKS;
+      } else if (marks > 0 && isMark(code)) {
+        marks -= 1;
+      } else {
+        marks = 0;
+        data[kept++] = code;
       }
-      this.marks = 0;
-      this.track(lead);
-      output[length++] = lead;
-      i += 1;
     }
-    return output.subarray(0, length);
-  }
-
-  /** Follows control strings as xterm's parser does. */
-  private track(byte: number): void {
-    const lead = this.lead;
-    if (byte === ESC || byte === CAN || byte === SUB) {
-      this.string = 0;
-      this.lead = byte === ESC ? ESC : 0;
-    } else if (lead === 0xc2 && byte >= 0x80 && byte <= 0x9f) {
-      // Every C1 control ends a string; five of them start one.
-      this.string = STRING_STARTS.includes(byte - 0x40) ? byte - 0x40 : 0;
-      this.lead = 0;
-    } else if (lead === ESC && (byte < 0x20 || byte === DEL)) {
-      // xterm runs or ignores these and stays in the escape sequence.
-    } else {
-      if (lead === ESC && STRING_STARTS.includes(byte)) this.string = byte;
-      else if (byte === BEL && this.string === OSC) this.string = 0;
-      this.lead = byte === 0xc2 ? 0xc2 : 0;
-    }
-  }
+    if (kept > start) print.call(handler, data, start, kept);
+  };
 }
