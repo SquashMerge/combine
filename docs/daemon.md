@@ -17,7 +17,7 @@ The daemon's socket is `<daemon data>/combined.sock`, mode 0600. A `hosts.json` 
 
 ## `daemon.json`
 
-Optional. With no file at `~/.config/combine/daemon.json`, every default applies. Every field is optional, paths must be absolute, and an unknown field, another `version`, bad JSON or a relative path stops the start with exit 2.
+Optional. With no file at `~/.config/combine/daemon.json`, every default applies. In a file, `version` is required and every other field is optional. Paths must be absolute, and an unknown field, a missing or different `version`, bad JSON or a relative path stops the start with exit 2.
 
 ```json
 {
