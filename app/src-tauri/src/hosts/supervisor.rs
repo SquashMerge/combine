@@ -180,6 +180,8 @@ pub trait HostEvents: Send + Sync {
     fn panel_result_append(&self, _host_id: &HostId, _append: &PanelResultAppend) {}
     /// A management receipt or transport failure for one enqueued operation.
     fn management_reply(&self, _reply: super::outbound::ManagementReply) {}
+    /// The same for a plugin management request.
+    fn plugin_management_reply(&self, _reply: super::outbound::PluginReply) {}
 }
 
 pub struct SessionIo<'a> {

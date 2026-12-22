@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 use combine_protocol::{
     ApprovePanel, ClientMessage, DetailModalState, DetailModalView, DetailOutcome, EmitEvent,
     ErrorCode, GetExecutionManifest, GetKind, GetPanelResult, HostId, PanelRefreshProvenance,
-    RequestId, RequestPage, RequestPanelRefresh, RetireDetailModal, SelectDetailRow,
-    SelectRelatedDetail, SetSelection, SpaceManagement, SpaceManagementOp, SpaceManagementOutcome,
-    WireMessage, DETAIL_HANDLE_PREFIX,
+    PluginManagement, PluginOp, PluginOutcome, PluginPreview, PluginReview, RequestId, RequestPage,
+    RequestPanelRefresh, RetireDetailModal, SelectDetailRow, SelectRelatedDetail, SetSelection,
+    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, WireMessage, DETAIL_HANDLE_PREFIX,
 };
 use serde::Deserialize;
 
@@ -175,64 +175,126 @@ pub struct ManagementReply {
     pub outcome: Result<SpaceManagementOutcome, ManagementFailure>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct PluginReply {
+    pub host_id: HostId,
+    pub connection_number: DecimalU64,
+    pub request: RequestId,
+    pub outcome: Result<PluginOutcome, ManagementFailure>,
+}
+
+enum PendingOp {
+    Space(SpaceManagementOp),
+    Plugin(PluginOp),
+}
+
+impl PendingOp {
+    fn is_space(&self) -> bool {
+        matches!(self, Self::Space(_))
+    }
+
+    fn is_plugin(&self) -> bool {
+        matches!(self, Self::Plugin(_))
+    }
+}
+
 struct PendingManagement {
     connection_number: DecimalU64,
-    op: SpaceManagementOp,
+    op: PendingOp,
     expires: Instant,
 }
 
-impl PendingManagement {
-    fn matches(&self, outcome: &SpaceManagementOutcome) -> bool {
-        use SpaceManagementOp as Op;
-        use SpaceManagementOutcome as Reply;
-
-        match (&self.op, outcome) {
-            (_, Reply::Refused { .. }) | (Op::Inventory {}, Reply::Inventory { .. }) => true,
-            (Op::Browse { path }, Reply::Directory { path: actual, .. }) => path == actual,
-            (
-                Op::Create { folder, .. },
-                Reply::Created { space, .. }
-                | Reply::CreateIncomplete { space, .. }
-                | Reply::CommitUnknown { space, .. },
-            ) => folder == &space.folder,
-            (Op::PreviewClose { space }, Reply::ClosePreview { space: actual, .. })
-            | (
-                Op::Close { space, .. },
-                Reply::Closed { space: actual, .. }
-                | Reply::CloseIncomplete { space: actual, .. }
-                | Reply::CommitUnknown { space: actual, .. },
-            )
-            | (Op::InspectSpace { space }, Reply::SpaceInspection { space: actual, .. })
-            | (
-                Op::StartShell { space, .. },
-                Reply::ShellStarted { space: actual, .. }
-                | Reply::StartShellIncomplete { space: actual, .. },
-            ) => space == &actual.id,
-            (
-                Op::CheckEndRecovery {
-                    terminal,
-                    created_ms,
-                },
-                Reply::EndRecovery {
-                    terminal: actual,
-                    created_ms: actual_ms,
-                    ..
-                },
-            ) => terminal == actual && created_ms == actual_ms,
-            (
-                Op::PreviewEndRecovery { terminal, .. },
-                Reply::EndRecoveryPreview {
-                    terminal: actual, ..
-                },
-            )
-            | (
-                Op::ConfirmEndRecovery { terminal, .. },
-                Reply::EndRecoveryResult {
-                    terminal: actual, ..
-                },
-            ) => terminal == actual,
-            _ => false,
+/// What a request's owner is told: the reply only when it answers what was asked.
+fn answer<T>(
+    outcome: Result<T, ManagementFailure>,
+    matches: impl FnOnce(&T) -> bool,
+) -> Result<T, ManagementFailure> {
+    outcome.and_then(|result| {
+        if matches(&result) {
+            Ok(result)
+        } else {
+            Err(ManagementFailure::MalformedReply)
         }
+    })
+}
+
+fn space_matches(op: &SpaceManagementOp, outcome: &SpaceManagementOutcome) -> bool {
+    use SpaceManagementOp as Op;
+    use SpaceManagementOutcome as Reply;
+
+    match (op, outcome) {
+        (_, Reply::Refused { .. }) | (Op::Inventory {}, Reply::Inventory { .. }) => true,
+        (Op::Browse { path }, Reply::Directory { path: actual, .. }) => path == actual,
+        (
+            Op::Create { folder, .. },
+            Reply::Created { space, .. }
+            | Reply::CreateIncomplete { space, .. }
+            | Reply::CommitUnknown { space, .. },
+        ) => folder == &space.folder,
+        (Op::PreviewClose { space }, Reply::ClosePreview { space: actual, .. })
+        | (
+            Op::Close { space, .. },
+            Reply::Closed { space: actual, .. }
+            | Reply::CloseIncomplete { space: actual, .. }
+            | Reply::CommitUnknown { space: actual, .. },
+        )
+        | (Op::InspectSpace { space }, Reply::SpaceInspection { space: actual, .. })
+        | (
+            Op::StartShell { space, .. },
+            Reply::ShellStarted { space: actual, .. }
+            | Reply::StartShellIncomplete { space: actual, .. },
+        ) => space == &actual.id,
+        (
+            Op::CheckEndRecovery {
+                terminal,
+                created_ms,
+            },
+            Reply::EndRecovery {
+                terminal: actual,
+                created_ms: actual_ms,
+                ..
+            },
+        ) => terminal == actual && created_ms == actual_ms,
+        (
+            Op::PreviewEndRecovery { terminal, .. },
+            Reply::EndRecoveryPreview {
+                terminal: actual, ..
+            },
+        )
+        | (
+            Op::ConfirmEndRecovery { terminal, .. },
+            Reply::EndRecoveryResult {
+                terminal: actual, ..
+            },
+        ) => terminal == actual,
+        _ => false,
+    }
+}
+
+fn plugin_matches(op: &PluginOp, outcome: &PluginOutcome) -> bool {
+    use PluginOp as Op;
+    use PluginOutcome as Reply;
+
+    match (op, outcome) {
+        (_, Reply::Refused { .. }) | (Op::List {}, Reply::Listed { .. }) => true,
+        (Op::Preview { of }, Reply::Review { review, .. }) => reviews(review, of),
+        (Op::Confirm { .. }, Reply::Done { .. } | Reply::Partial { .. } | Reply::Unknown {}) => {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn reviews(review: &PluginReview, of: &PluginPreview) -> bool {
+    use PluginPreview as Of;
+    use PluginReview as Review;
+
+    match (of, review) {
+        (Of::Folder { .. }, Review::Install { .. }) => true,
+        (Of::Starter { target }, Review::Install { target: actual, .. })
+        | (Of::Sources { target }, Review::Sources { target: actual, .. })
+        | (Of::Uninstall { target }, Review::Uninstall { target: actual, .. }) => target == actual,
+        _ => false,
     }
 }
 
@@ -860,6 +922,51 @@ impl Outbound {
         instance: String,
         op: SpaceManagementOp,
     ) -> Result<RequestId, ManagementSendError> {
+        self.send_correlated(
+            host_id,
+            connection_number,
+            PendingOp::Space(op.clone()),
+            |request| {
+                let message = ClientMessage::SpaceManagement(SpaceManagement {
+                    request,
+                    host_id: host_id.clone(),
+                    instance,
+                    op,
+                });
+                encodable(&message).map(|()| message)
+            },
+        )
+    }
+
+    pub(super) fn send_plugin_management(
+        &self,
+        host_id: &HostId,
+        connection_number: DecimalU64,
+        op: PluginOp,
+    ) -> Result<RequestId, ManagementSendError> {
+        self.send_correlated(
+            host_id,
+            connection_number,
+            PendingOp::Plugin(op.clone()),
+            |request| {
+                let message = ClientMessage::PluginManagement(PluginManagement {
+                    request,
+                    host_id: host_id.clone(),
+                    op,
+                });
+                encodable(&message).map(|()| message)
+            },
+        )
+    }
+
+    /// Queues one management request and records its owner, for either kind.
+    fn send_correlated(
+        &self,
+        host_id: &HostId,
+        connection_number: DecimalU64,
+        op: PendingOp,
+        build: impl FnOnce(RequestId) -> Result<ClientMessage, SendError>,
+    ) -> Result<RequestId, ManagementSendError> {
         let mut state = self.state();
         let State {
             slots,
@@ -878,13 +985,7 @@ impl Outbound {
         }
         let next = next_requests.entry(host_id.0.clone()).or_insert(1);
         let request = low_request(*next).map_err(ManagementSendError::Transport)?;
-        let message = ClientMessage::SpaceManagement(SpaceManagement {
-            request,
-            host_id: host_id.clone(),
-            instance,
-            op: op.clone(),
-        });
-        encodable(&message).map_err(ManagementSendError::Transport)?;
+        let message = build(request).map_err(ManagementSendError::Transport)?;
         // The reader takes the same lock, so an immediate reply can't beat this owner.
         slot.tx
             .send(Outgoing::Message(message))
@@ -1518,6 +1619,23 @@ impl Registration {
             .filter(|slot| slot.generation == self.generation)
     }
 
+    /// Takes the request this registration's current session still owes a reply of one kind.
+    fn take_pending(
+        &self,
+        state: &mut State,
+        request: RequestId,
+        kind: fn(&PendingOp) -> bool,
+    ) -> Option<PendingManagement> {
+        if !self.is_current(state) {
+            return None;
+        }
+        let pending = state.management.get_mut(&self.generation)?;
+        if !kind(&pending.get(&request.0)?.op) {
+            return None;
+        }
+        pending.remove(&request.0)
+    }
+
     pub(super) fn management_reply(
         &self,
         request: RequestId,
@@ -1525,30 +1643,41 @@ impl Registration {
         emit: impl FnOnce(ManagementReply),
     ) -> bool {
         let mut state = self.outbound.state();
-        if !self.is_current(&state) {
-            return false;
-        }
-        let Some(pending) = state
-            .management
-            .get_mut(&self.generation)
-            .and_then(|pending| pending.remove(&request.0))
-        else {
+        let Some(pending) = self.take_pending(&mut state, request, PendingOp::is_space) else {
             return false;
         };
-        if pending.expires > Instant::now() {
-            let outcome = outcome().and_then(|result| {
-                if pending.matches(&result) {
-                    Ok(result)
-                } else {
-                    Err(ManagementFailure::MalformedReply)
-                }
-            });
-            emit(ManagementReply {
-                host_id: self.host_id.clone(),
-                connection_number: pending.connection_number,
-                request,
-                outcome,
-            });
+        if let PendingOp::Space(op) = &pending.op {
+            if pending.expires > Instant::now() {
+                emit(ManagementReply {
+                    host_id: self.host_id.clone(),
+                    connection_number: pending.connection_number,
+                    request,
+                    outcome: answer(outcome(), |result| space_matches(op, result)),
+                });
+            }
+        }
+        true
+    }
+
+    pub(super) fn plugin_reply(
+        &self,
+        request: RequestId,
+        outcome: impl FnOnce() -> Result<PluginOutcome, ManagementFailure>,
+        emit: impl FnOnce(PluginReply),
+    ) -> bool {
+        let mut state = self.outbound.state();
+        let Some(pending) = self.take_pending(&mut state, request, PendingOp::is_plugin) else {
+            return false;
+        };
+        if let PendingOp::Plugin(op) = &pending.op {
+            if pending.expires > Instant::now() {
+                emit(PluginReply {
+                    host_id: self.host_id.clone(),
+                    connection_number: pending.connection_number,
+                    request,
+                    outcome: answer(outcome(), |result| plugin_matches(op, result)),
+                });
+            }
         }
         true
     }
@@ -1847,7 +1976,9 @@ impl Registration {
         for item in std::iter::once(failed).chain(queue.try_iter()) {
             match item {
                 Outgoing::Message(ClientMessage::RetireDetailModal(_)) => close = true,
-                Outgoing::Message(ClientMessage::SpaceManagement(_)) => close = true,
+                Outgoing::Message(
+                    ClientMessage::SpaceManagement(_) | ClientMessage::PluginManagement(_),
+                ) => close = true,
                 Outgoing::Batch(batch) if batch.retires_detail => close = true,
                 Outgoing::Message(ClientMessage::RequestPanelRefresh(refresh)) => {
                     if let Some(slot) = slot.as_mut() {
@@ -1888,17 +2019,39 @@ impl Registration {
         disconnected: impl FnOnce(),
         emit_management: impl Fn(ManagementReply),
     ) {
+        self.retire_session(disconnected, emit_management, |_| {});
+    }
+
+    /// As [`Self::retire`], also telling the owners of unanswered plugin requests.
+    pub(super) fn retire_session(
+        &self,
+        disconnected: impl FnOnce(),
+        emit_management: impl Fn(ManagementReply),
+        emit_plugin: impl Fn(PluginReply),
+    ) {
         let mut state = self.outbound.state();
         if let Some(pending) = state.management.remove(&self.generation) {
             let now = Instant::now();
             for (request, owner) in pending {
-                if owner.expires > now {
-                    emit_management(ManagementReply {
-                        host_id: self.host_id.clone(),
-                        connection_number: owner.connection_number,
-                        request: RequestId(request),
+                if owner.expires <= now {
+                    continue;
+                }
+                let host_id = self.host_id.clone();
+                let connection_number = owner.connection_number;
+                let request = RequestId(request);
+                match owner.op {
+                    PendingOp::Space(_) => emit_management(ManagementReply {
+                        host_id,
+                        connection_number,
+                        request,
                         outcome: Err(ManagementFailure::Disconnected),
-                    });
+                    }),
+                    PendingOp::Plugin(_) => emit_plugin(PluginReply {
+                        host_id,
+                        connection_number,
+                        request,
+                        outcome: Err(ManagementFailure::Disconnected),
+                    }),
                 }
             }
         }
@@ -1987,6 +2140,43 @@ mod tests {
             })
         );
         assert!(!second.management_reply(request, inventory, |_| panic!("duplicate reply")));
+    }
+
+    #[test]
+    fn an_expired_plugin_request_is_neither_answered_nor_reported() {
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (tx, _rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        let issue = || {
+            let request = outbound
+                .send_plugin_management(&host, DecimalU64(1), PluginOp::List {})
+                .unwrap();
+            let mut state = outbound.state();
+            let pending = state
+                .management
+                .get_mut(&registration.generation)
+                .and_then(|pending| pending.get_mut(&request.0))
+                .unwrap();
+            pending.expires = Instant::now();
+            request
+        };
+        let listed = || {
+            Ok(PluginOutcome::Listed {
+                installed: Vec::new(),
+                starters: Vec::new(),
+                starters_missing: false,
+                settings_unusable: false,
+            })
+        };
+        let answered = issue();
+        assert!(registration.plugin_reply(answered, listed, |_| panic!("expired reply")));
+        issue();
+        registration.retire_session(
+            || {},
+            |_| panic!("not a space request"),
+            |_| panic!("expired request"),
+        );
     }
 
     const TEST_DETAIL_TOKEN: &str = "0123456789abcdef0123456789abcdef";
