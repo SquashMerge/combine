@@ -62,7 +62,10 @@ elif args[0] == "tree":
     specs = tuple(args[i + 1] for i, a in enumerate(args) if a == "-p")
     build = {("combined", "combine@0.1.0"): "daemon", ("combine-app",): "app"}[specs]
     target = args[args.index("--target") + 1]
-    sys.stdout.write((root / "cargo-tree" / ("%s-%s.txt" % (build, target))).read_text())
+    lines = (root / "cargo-tree" / ("%s-%s.txt" % (build, target))).read_text().splitlines(True)
+    if "no-proc-macro" in args[args.index("-e") + 1].split(","):
+        lines = [line for line in lines if "(proc-macro)" not in line]
+    sys.stdout.write("".join(lines))
 else:
     sys.exit("fake cargo: unexpected call %r" % args)
 """
@@ -456,7 +459,6 @@ class RustCratesTest(ScratchTest):
                 "  both 1.0.0 (MIT)",
                 "  bsdish 0.4.0 (BSD-3-Clause)",
                 "  combine 4.6.7 (MIT)",
-                "  derive 1.0.0 (MIT)",
                 "  gitdep 0.3.0 (see legal/TERMS)",
                 "  gtk 0.1.0 (MIT)",
                 "  gtkcopy 0.2.0 (MIT)",
@@ -471,13 +473,13 @@ class RustCratesTest(ScratchTest):
             ],
         )
         section = self.section()
-        for absent in ("unified", "devonly", "xtask", "combine-protocol 0.1.0", "\ncombined 0.1.0"):
+        for absent in ("unified", "devonly", "derive", "xtask", "combine-protocol 0.1.0", "\ncombined 0.1.0"):
             self.assertNotIn(absent, section)
 
     def test_cargo_calls_mirror_the_release_builds(self):
         self.generate()
         calls = (self.tree.root / "cargo-calls.log").read_text(encoding="utf-8").splitlines()
-        tree = "tree --frozen -e normal --target %s --prefix none --format {p} %s"
+        tree = "tree --frozen -e normal,no-proc-macro --target %s --prefix none --format {p} %s"
         self.assertEqual(
             calls,
             ["metadata --format-version 1 --frozen "

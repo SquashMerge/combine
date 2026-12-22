@@ -21,6 +21,8 @@ interface Origin {
 export interface SpaceNotice extends Origin {
   message: string;
   error: boolean;
+  /** A failed list. A newer one for the same host replaces it. */
+  list?: true;
   remaining?: readonly RemainingSession[];
 }
 
@@ -407,7 +409,7 @@ function HostManagement({
     setSpaces(null);
     void load({ type: 'inventory' }, (reply) => {
       if (reply.type === 'inventory') setSpaces(reply.spaces);
-    }, (message) => report(`Could not list spaces. ${message}`));
+    }, (message) => onNotice({ ...origin, message: `Could not list spaces. ${message}`, error: true, list: true }));
   }
 
   useEffect(() => {
