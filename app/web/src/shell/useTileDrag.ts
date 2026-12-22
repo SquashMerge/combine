@@ -16,7 +16,6 @@ import {
   slotPreview,
   tabSlotAt,
   zoneAt,
-  zoneOffered,
   zonePreview,
 } from '../model/tileDrop';
 
@@ -140,7 +139,7 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
 
   const dropAt = (source: DragSource, x: number, y: number) => {
     const hit = layout.current === null ? null : hitAt(layout.current, x, y);
-    if (hit === null || !zoneOffered(hit.target.zone)) return null;
+    if (hit === null) return null;
     return { ...hit, kind: latest.current.kindOf(source, hit.target) };
   };
 

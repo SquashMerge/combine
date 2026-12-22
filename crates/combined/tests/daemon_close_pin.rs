@@ -862,6 +862,7 @@ fn split_main(client: &mut WireClient, rig: &PanelRig, request: u64, base: u64) 
             new_tile: "side".to_string(),
             ratio: Ratio::new(0.5).unwrap(),
             panel: None,
+            new_first: false,
         }],
     }));
 }

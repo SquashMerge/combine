@@ -1,10 +1,10 @@
 //! Layout files: parsing, validation, round-tripping and encoding.
 
 use combined::core::{
-    default_layout, encode_layout, parse_layout, validate_layout, LayoutError, LAYOUT_MAX_BYTES,
-    LAYOUT_MAX_DEPTH,
+    apply_ops, default_layout, encode_layout, identity_origins, parse_layout, validate_layout,
+    LayoutError, LayoutOp, LAYOUT_MAX_BYTES, LAYOUT_MAX_DEPTH,
 };
-use combined::model::{PanelId, SplitNode, TileId, ACTIVE_TERMINAL_TAB};
+use combined::model::{PanelId, SplitDir, SplitNode, TileId, ACTIVE_TERMINAL_TAB};
 use serde_json::{json, Value};
 
 fn load(value: &Value) -> Result<combined::model::SpaceLayout, LayoutError> {
@@ -259,4 +259,26 @@ fn ids_enforce_their_rules() {
     assert!(TileId::new("x".repeat(256)).is_ok());
     assert!(PanelId::new("").is_err());
     assert!(PanelId::new("panel-1").is_ok());
+}
+
+#[test]
+fn a_new_first_split_is_written_with_the_new_tile_as_a() {
+    let base = default_layout();
+    let op = LayoutOp::SplitTile {
+        tile: TileId::new("main").unwrap(),
+        dir: SplitDir::V,
+        new_tile: TileId::new("above").unwrap(),
+        ratio: 0.25,
+        panel: None,
+        new_first: true,
+    };
+    let applied = apply_ops(&base, &identity_origins(&base), &[op])
+        .unwrap()
+        .layout;
+    let bytes = encode_layout(&applied).unwrap();
+    let written: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(written["root"]["a"]["id"], "above");
+    assert_eq!(written["root"]["b"]["id"], "main");
+    assert_eq!(written["root"]["ratio"], 0.25);
+    assert_eq!(load(&written).unwrap(), applied);
 }

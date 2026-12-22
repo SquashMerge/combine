@@ -270,15 +270,18 @@ describe('the preview', () => {
     expect(onMove).not.toHaveBeenCalled();
   });
 
-  it('left and top offer nothing while FIRST_SIDE_SPLITS is false', () => {
+  it('left and top preview their half and drop there', () => {
     const { onMove } = mount();
-    for (const zone of [leftEdge(1), topEdge(1)]) {
-      drag(tabOf('b'), onTab(0, 1), zone);
-      expect(shield()).not.toBeNull();
-      expect(preview()).toBeNull();
-      lift(tabOf('b'), zone);
+    const cases = [
+      { to: leftEdge(1), zone: 'left', box: { left: '400px', top: '40px', width: '200px', height: '300px' } },
+      { to: topEdge(1), zone: 'top', box: { left: '400px', top: '40px', width: '400px', height: '150px' } },
+    ];
+    for (const { to, zone, box } of cases) {
+      drag(tabOf('b'), onTab(0, 1), to);
+      expect(previewBox()).toEqual({ zone, ...box });
+      lift(tabOf('b'), to);
+      expect(onMove).toHaveBeenLastCalledWith({ kind: 'tab', tile: 'S', panel: 'b' }, { tile: 'T', zone });
     }
-    expect(onMove).not.toHaveBeenCalled();
   });
 
   it('no-op shows no preview', () => {

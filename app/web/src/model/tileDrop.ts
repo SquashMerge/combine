@@ -30,12 +30,6 @@ export const OPTION_CENTER = 'Into this tile';
 export const OPTION_PLACE_LEFT = 'One place left';
 export const OPTION_PLACE_RIGHT = 'One place right';
 
-/**
- * Whether a split can put the new tile first. The daemon takes `newFirst` only from the protocol
- * version after this one, so until then left and top are not offered. Delete with `zoneOffered`.
- */
-export const FIRST_SIDE_SPLITS: boolean = false;
-
 export type DropZone = 'left' | 'right' | 'top' | 'bottom' | 'center';
 
 export type DropTarget =
@@ -62,10 +56,6 @@ export interface MovePlan {
 }
 
 export type MoveOutcome = MovePlan | { kind: 'none' } | { kind: 'stale' } | { kind: 'too-large' };
-
-export function zoneOffered(zone: DropZone | 'tab'): boolean {
-  return FIRST_SIDE_SPLITS || (zone !== 'left' && zone !== 'top');
-}
 
 function empty(rect: Rect): boolean {
   return !(rect.width > 0 && rect.height > 0);
@@ -338,7 +328,6 @@ export function planMove(
   target: DropTarget,
   newTile: string,
 ): MoveOutcome {
-  if (target.zone !== 'tab' && !zoneOffered(target.zone)) return NONE;
   const tiles = layoutTiles(root);
   const from = tiles.get(source.tile);
   const to = tiles.get(target.tile);
@@ -381,7 +370,7 @@ export function moveGroupHeading(group: MoveGroup, shownLabel: string | null): s
 
 /**
  * Every place the source can be moved to, grouped by tile in tree order. Drops that change
- * nothing, and zones not yet offered, are left out. A drop too large to send is listed disabled.
+ * nothing are left out. A drop too large to send is listed disabled.
  */
 export function moveTargets(
   root: LayoutNode,

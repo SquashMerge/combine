@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import type { LayoutNode, LayoutOp } from '../../src/model/layout';
 import {
   EDGE_ZONE_FRACTION,
-  FIRST_SIDE_SPLITS,
   MOVE_TOO_LARGE_NOTICE,
   type DragSource,
   type DropTarget,
@@ -18,7 +17,6 @@ import {
   slotPreview,
   tabSlotAt,
   zoneAt,
-  zoneOffered,
   zonePreview,
 } from '../../src/model/tileDrop';
 
@@ -294,29 +292,33 @@ describe('planMove for a tab', () => {
   });
 });
 
-describe('left and top while FIRST_SIDE_SPLITS is false', () => {
-  it('plan nothing, for every source and shape', () => {
-    expect(FIRST_SIDE_SPLITS).toBe(false);
-    for (const zone of ['left', 'top'] as const) {
-      expect(zoneOffered(zone)).toBe(false);
-      expect(moveKind(two, tab('S', 'a'), at('T', zone))).toBe('none');
-      expect(moveKind(two, tab('S', 'a'), at('S', zone))).toBe('none');
-      expect(moveKind(two, whole('S', 'a'), at('T', zone))).toBe('none');
-      expect(planMove(two, tab('S', 'a'), at('T', zone), 'new')).toEqual({ kind: 'none' });
-    }
-    for (const zone of ['right', 'bottom', 'center'] as const) expect(zoneOffered(zone)).toBe(true);
-    expect(zoneOffered('tab')).toBe(true);
+describe('left and top', () => {
+  const FIRST = (tileId: string, dir: 'h' | 'v', panel: string | null): LayoutOp => ({
+    op: 'split_tile',
+    tile: tileId,
+    dir,
+    newTile: 'new',
+    ratio: 0.5,
+    panel,
+    newFirst: true,
   });
 
-  it('never builds a newFirst op', () => {
-    const outcomes = (['left', 'right', 'top', 'bottom', 'center'] as const).flatMap((zone) => [
-      planMove(two, tab('S', 'a'), at('T', zone), 'new'),
-      planMove(two, tab('S', 'a'), at('S', zone), 'new'),
-      planMove(two, whole('S', 'a'), at('T', zone), 'new'),
+  it.each([
+    ['left', 'h'],
+    ['top', 'v'],
+  ] as const)('%s splits with the new tile first', (zone, dir) => {
+    expect(plan(two, tab('S', 'a'), at('T', zone)).ops).toEqual([
+      FIRST('T', dir, null),
+      { op: 'move_panel', panel: 'a', toTile: 'new', index: 0 },
     ]);
-    const ops = outcomes.flatMap((o) => (o.kind === 'move' ? o.ops : []));
-    expect(ops.length).toBeGreaterThan(0);
-    expect(ops.some((op) => op.op === 'split_tile' && op.newFirst !== undefined)).toBe(false);
+    expect(plan(two, tab('S', 'a'), at('S', zone)).ops).toEqual([FIRST('S', dir, 'a')]);
+    expect(plan(two, whole('S', 'c'), at('T', zone)).ops[0]).toEqual(FIRST('T', dir, null));
+  });
+
+  it('right and bottom leave newFirst out', () => {
+    for (const zone of ['right', 'bottom'] as const) {
+      expect(plan(two, tab('S', 'a'), at('T', zone)).ops[0]).not.toHaveProperty('newFirst');
+    }
   });
 });
 
@@ -414,7 +416,7 @@ describe('op cap is the plan op count', () => {
 });
 
 describe('moveTargets', () => {
-  it('lists each tile in tree order with its zones, omitting no-ops and left and top', () => {
+  it('lists each tile in tree order with its zones, omitting no-ops', () => {
     const root = split(split(tile('A', ['a1']), tile('B', ['b1', 'b2'])), tile('C', []), 'v');
     const groups = moveTargets(root, tab('A', 'a1'));
     expect(groups.map((g) => [g.tile, g.number, g.shown, g.current])).toEqual([
@@ -424,12 +426,16 @@ describe('moveTargets', () => {
     ]);
     expect(groups[0]?.options).toEqual([]);
     expect(groups[1]?.options.map((o) => o.label)).toEqual([
+      'New tile on the left',
       'New tile on the right',
+      'New tile above',
       'New tile below',
       'Into this tile',
     ]);
     expect(groups[2]?.options.map((o) => o.target)).toEqual([
+      at('C', 'left'),
       at('C', 'right'),
+      at('C', 'top'),
       at('C', 'bottom'),
       at('C', 'center'),
     ]);
@@ -447,14 +453,23 @@ describe('moveTargets', () => {
     expect(label('a')?.map((o) => o.label)).toEqual(['One place right']);
     expect(label('c')?.map((o) => o.label)).toEqual(['One place left']);
     const own = moveTargets(root, tab('S', 'b'))[0]?.options.map((o) => o.label);
-    expect(own).toEqual(['New tile on the right', 'New tile below', 'One place left', 'One place right']);
+    expect(own).toEqual([
+      'New tile on the left',
+      'New tile on the right',
+      'New tile above',
+      'New tile below',
+      'One place left',
+      'One place right',
+    ]);
   });
 
   it('a tile source has no place options and omits its own tile', () => {
     const groups = moveTargets(two, whole('S', 'a'));
     expect(groups[0]?.options).toEqual([]);
     expect(groups[1]?.options.map((o) => o.label)).toEqual([
+      'New tile on the left',
       'New tile on the right',
+      'New tile above',
       'New tile below',
       'Into this tile',
     ]);
@@ -464,7 +479,9 @@ describe('moveTargets', () => {
     const root = split(tile('S', names(30)), tile('T', ['x']));
     const options = moveTargets(root, whole('S', 'p1'))[1]?.options ?? [];
     expect(options.map((o) => [o.label, o.disabled])).toEqual([
+      ['New tile on the left', MOVE_TOO_LARGE_NOTICE],
       ['New tile on the right', MOVE_TOO_LARGE_NOTICE],
+      ['New tile above', MOVE_TOO_LARGE_NOTICE],
       ['New tile below', MOVE_TOO_LARGE_NOTICE],
       ['Into this tile', null],
     ]);

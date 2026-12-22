@@ -39,6 +39,7 @@ fn ops() -> Vec<LayoutOp> {
             new_tile: s("c"),
             ratio: ratio(0.5),
             panel: None,
+            new_first: false,
         },
         LayoutOp::SplitTile {
             tile: s("a"),
@@ -46,6 +47,7 @@ fn ops() -> Vec<LayoutOp> {
             new_tile: s("d"),
             ratio: ratio(0.5),
             panel: Some(s("p2")),
+            new_first: false,
         },
         LayoutOp::CloseTile { tile: s("c") },
     ]
