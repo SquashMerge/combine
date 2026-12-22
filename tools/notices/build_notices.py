@@ -6,9 +6,11 @@ Run it after `npm ci --prefix app/web --ignore-scripts` and `cargo fetch --locke
 texts are read from the installed packages and the fetched crate sources, byte for byte. With
 --check it writes nothing and fails when the committed file differs from what would be generated.
 
-The Rust part comes from `cargo tree --frozen -e normal --target <target>` for each release build
-and target, with `cargo metadata --frozen` for the packages' details: it never touches the network
-or Cargo.lock. --cargo names the cargo to run (the tests use a stand-in).
+The Rust part comes from `cargo tree --frozen -e normal,no-proc-macro --target <target>` for each
+release build and target, with `cargo metadata --frozen` for the packages' details: it never touches
+the network or Cargo.lock. Procedural macros run inside the compiler and aren't in the binaries, and
+cargo resolves their dependencies for the machine it runs on, so leaving them out also gives the same
+file on every host. --cargo names the cargo to run (the tests use a stand-in).
 
 Exit status: 0 written or current, 1 --check found drift (or the file is missing), 2 an input
 problem (a runtime package or crate the generator can't place, a license file it can't find, a
@@ -161,9 +163,10 @@ The crates below are compiled into the release binaries for the release
 targets aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu
 and aarch64-unknown-linux-gnu: combined and combine, built together for the
 daemon tarball, and the desktop app (combine-app). For each build and target
-they are what `cargo tree -e normal` lists with the features that build
-resolves, so no dev- or build-only dependency; the workspace's own crates are
-part of Combine. Each crate's license files are reproduced as it publishes
+they are what `cargo tree -e normal,no-proc-macro` lists with the features that
+build resolves, so no dev- or build-only dependency and no procedural macro,
+which runs only in the compiler; the workspace's own crates are part of
+Combine. Each crate's license files are reproduced as it publishes
 them, nested ones included where the build compiles the code they cover. A
 license text the build compiles in but the package leaves out is added from
 the upstream repository. A crate that publishes no license file gets the
@@ -326,8 +329,8 @@ TREE_LINE = re.compile(r"^(\S+) v(\S+)(?: \(.*\))?$")
 
 def rust_crates(root, cargo, targets=RUST_TARGETS):
     """Every shipped crate, keyed by (name, version, source), with its `cargo metadata` package
-    and {build label: set of targets}. `cargo tree -e normal` for each release build and target
-    gives the selection, with the features that build resolves; metadata only describes the
+    and {build label: set of targets}. `cargo tree -e normal,no-proc-macro` for each release build
+    and target gives the selection, with the features that build resolves; metadata only describes the
     packages it names."""
     filters = []
     for target in targets:
@@ -356,7 +359,7 @@ def rust_crates(root, cargo, targets=RUST_TARGETS):
             tree = run_cargo(
                 root,
                 cargo,
-                ["tree", "--frozen", "-e", "normal", "--target", target, "--prefix", "none",
+                ["tree", "--frozen", "-e", "normal,no-proc-macro", "--target", target, "--prefix", "none",
                  "--format", "{p}"] + selected,
             )
             for line in tree.splitlines():
