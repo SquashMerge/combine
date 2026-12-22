@@ -6,6 +6,8 @@ Combine has three parts:
 - **`combine`**, the CLI on the same machines. It holds `combine mcp` (the agents' MCP shim), `combine approvals`, `combine plugin setup`, `combine plugin install`, `combine plugin uninstall` and `combine trust`. The app's **Plugins** screen also uses it, so keep it next to `combined`.
 - **Combine**, the desktop app. It runs where you sit (a *client*) and reaches each agent host's daemon over SSH, or over a Unix socket on the same machine.
 
+The **Plugins** screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0. On 0.1.0, set up and install plugins with the `combine plugin` commands on the host.
+
 One machine can be both an agent host and a client. To go from nothing to a working panel, follow steps 1 through 7 in order: install herdr-core, `combined`, `combine` and the daemon service on each agent host; then install the desktop app on your client, add your hosts to `hosts.json`, install the starter plugins you want and place your first panel.
 
 `SPEC.md` is the design; [daemon.md](daemon.md) covers running the daemon from source on macOS; [guide.md](guide.md) covers everyday use once Combine is running.
@@ -87,7 +89,7 @@ The tarball also includes `LICENSE` and `THIRD-PARTY-NOTICES.txt` (Combine's lic
 
 ### Starter plugins
 
-The easiest way is from the app, after [step 6](#6-add-hosts): click **Plugins…** in the rail, choose the host, click **Review** next to a starter and confirm. Or, on each host that will run the panels, run the commands you need in your own terminal:
+After 0.1.0, the easiest way is from the app, after [step 6](#6-add-hosts): click **Plugins…** in the rail, choose the host, click **Review** next to a starter and confirm. Or, on each host that will run the panels, run the commands you need in your own terminal:
 
 ```sh
 combine plugin setup github
@@ -103,7 +105,7 @@ Each command shows the bundled release, panels, sources and pending grants, then
 
 **Manual install (alternative):** `combine plugin setup` is only for the three shipped starters at host scope. To install a third-party plugin, install a plugin for one project only (`--project <path>`), or manage host allowlist entries by hand, install the plugin folder with `combine plugin install <dir>` and approve sources with `combine approvals` or `combine approvals mcp`. See [plugins.md](plugins.md) and each starter's `README.md` under `plugins/`.
 
-**After upgrading Combine**, use the same archive installer, then update the starters you use: click **Review update** on the Plugins screen, or rerun setup. An intact, identical install with unchanged source definitions reports **Up to date** without a prompt or writes. Setup doesn't restore an unchanged revoked grant; follow its manual approval instructions if you want the grant back. If setup reports that it installed the plugin but couldn't update the source settings, fix the reported error and rerun to review the remaining changes. If the installed plugin store is damaged, follow the command's repair instructions rather than treating it as up to date.
+**After upgrading Combine**, use the same archive installer, then rerun setup for the starters you use (or, after 0.1.0, click **Review update** on the Plugins screen). An intact, identical install with unchanged source definitions reports **Up to date** without a prompt or writes. Setup doesn't restore an unchanged revoked grant; follow its manual approval instructions if you want the grant back. If setup reports that it installed the plugin but couldn't update the source settings, fix the reported error and rerun to review the remaining changes. If the installed plugin store is damaged, follow the command's repair instructions rather than treating it as up to date.
 
 Setup changes the host install only. A project install of the matching major wins over it. A pin in `.workspace/plugins.lock.json` applies to the selected install's release **and** hash (`lockfile_mismatch`); if your space uses the updated host install, update its pin manually using the release and hash setup prints. Same-major panel references still work, but the changed execution manifest of a panel using the updated host install needs its normal approval. If no install matches a saved panel's major (`plugin_wrong_major`), install a matching release or place the panel again at the new major.
 
@@ -352,7 +354,7 @@ When it worked, an agent started in that project sees Combine's MCP tools (such 
 
 ## Upgrading
 
-Rerun the tarball install from [step 2](#2-install-combined-and-combine) (which updates `combined`, `combine`, `combine-starters`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`), restart the service (see [Run the daemon as a service](#4-run-the-daemon-as-a-service)), and update any starter plugins you use from the Plugins screen (or rerun `combine plugin setup <provider>`).
+Rerun the tarball install from [step 2](#2-install-combined-and-combine) (which updates `combined`, `combine`, `combine-starters`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`), restart the service (see [Run the daemon as a service](#4-run-the-daemon-as-a-service)), and rerun `combine plugin setup <provider>` for any starter plugins you use (or, after 0.1.0, update them from the Plugins screen).
 
 The app and every daemon it connects to must speak the same protocol version. Until Combine promises cross-version compatibility, upgrade the app and all daemons together; a mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host.
 

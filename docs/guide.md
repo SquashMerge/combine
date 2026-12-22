@@ -101,11 +101,13 @@ Combine ships six built-in starter kinds:
 
 ### The Plugins screen
 
+The Plugins screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0. On 0.1.0, use `combine plugin setup` or `combine plugin install` on the host.
+
 Click **Plugins…** in the rail and choose a host. The screen lists the plugins installed there and the starter plugins you can add. Every change shows what it will do first, and nothing happens until you click to confirm it.
 
 - **Install a starter:** click **Review** next to it, read what it runs on the host, then click the install button. The button also names how many sources and tools you're approving.
 - **Install from a folder:** enter the full path of the folder on that host and click **Review**, then **Install**. This installs for the whole host and approves no source. If the plugin needs sources, click **Review sources** in the notice that follows (or in the list) to approve them.
-- **Update or repair:** click **Review update** or **Repair** on the plugin. An update marks what is new and lists what the plugin no longer uses; a source it drops stays approved.
+- **Update or repair:** click **Review update** or **Repair** on the plugin. An update marks what is new and lists what the plugin no longer uses; a source it drops keeps its approval, if it has one.
 - **Approve sources:** click **Review sources**. A source that isn't set up on the host has to be added there first; the review says how.
 - **Uninstall:** click **Uninstall** and confirm. Panels you placed stay and show **Plugin missing** (unless a project can fall back to the whole-host copy, which the review says), and sources and approvals are kept. If a project's folder is gone, its plugin is listed as such and you can uninstall it.
 
@@ -239,7 +241,7 @@ Each link entry can offer up to two separate controls:
 
 Repository files, agent-built panels, CLI output and MCP tool responses are **untrusted data**. Nothing checked into a repository runs on its own. Static Mermaid diagrams, Markdown notes and static records run no code, so they render sanitized without approval.
 
-When a panel runs code or reaches an external tool on your host, Combine enforces four separate gates. Approving one never grants another:
+When a panel runs code or reaches an external tool on your host, Combine enforces four separate gates. Approving one never grants another, with one exception: installing a starter plugin, from the app or with `combine plugin setup`, also approves the sources its review names, in one step.
 
 1. **CLI allowlist (`combine approvals`):** `~/.config/combine/settings.json` defines each allowed executable (absolute path), fixed argument template and typed argument slots. Loaders can call only labels you approved, with **Review sources** in the app or in a terminal on the host:
    ```sh
