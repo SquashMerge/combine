@@ -10851,6 +10851,154 @@ mod tests {
             }
         }
 
+        /// Holds a private manifest ask on a lockfile read, applies `accept` and then `restore`
+        /// before that read lands, and returns the answer with the hash the View was opened with.
+        async fn private_ask_across<T>(
+            accept: impl FnOnce(&mut Rig) -> T,
+            restore: impl FnOnce(&mut Rig, T),
+        ) -> (Vec<DaemonMessage>, String) {
+            let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+            let view = published_private_view(&mut rig, owner, &mut writer, source);
+            settled_manifest_writer(&mut rig, &mut writer).await;
+            hold_writer(&mut rig, owner, 30);
+            writer_manifest(&mut rig, owner, 20, &view.panel);
+            manifest_notification(&mut rig, SpaceFile::Lock.path());
+            rig.server.settle().await.unwrap();
+
+            let accepted = accept(&mut rig);
+            rig.server.settle().await.unwrap();
+            restore(&mut rig, accepted);
+            rig.server.settle().await.unwrap();
+            assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+            while rig.server.layout_running.is_some() {
+                finish_writer_reread(&mut rig).await;
+            }
+            writer.batch();
+            rig.server.flush(rig.server.clock.now());
+            (writer.batch(), view.plugin.manifest_hash.unwrap())
+        }
+
+        fn restore_trust(rig: &mut Rig, original: HostTrustSnapshot) {
+            rig.trust
+                .set((*original.file).clone(), (*original.plugins).clone());
+            rig.server.reread_host_trust();
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_refuses_a_private_ask_across_a_changed_plugin() {
+            let (batch, _) = private_ask_across(
+                |rig| {
+                    let original = rig.trust.current();
+                    let mut plugins = (*original.plugins).clone();
+                    let approved = plugins
+                        .iter_mut()
+                        .filter_map(|plugin| plugin.approved.as_mut().ok())
+                        .find(|approved| approved.manifest.name == "focus")
+                        .unwrap();
+                    let popup = Arc::make_mut(approved)
+                        .manifest
+                        .panels
+                        .get_mut("popup")
+                        .unwrap();
+                    popup.params.properties.get_mut("mode").unwrap().default = Some(json!("after"));
+                    rig.trust.set((*original.file).clone(), plugins);
+                    rig.server.reread_host_trust();
+                    original
+                },
+                restore_trust,
+            )
+            .await;
+            assert_manifest_refusal(&batch, 20, "changed before it could be read");
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_refuses_a_private_ask_across_a_removed_plugin() {
+            let (batch, _) = private_ask_across(
+                |rig| {
+                    let original = rig.trust.current();
+                    rig.trust.uninstall(&Scope::Host, "focus");
+                    rig.server.reread_host_trust();
+                    original
+                },
+                restore_trust,
+            )
+            .await;
+            assert_manifest_refusal(&batch, 20, "changed before it could be read");
+        }
+
+        /// A save installs its settings itself, with the trust state when it recorded the
+        /// value's approval.
+        fn save_settings(rig: &mut Rig, bytes: &[u8], approval_recorded: bool) {
+            rig.store
+                .write_quiet(&rig.space, SpaceFile::Settings.path(), bytes.to_vec());
+            let trust = approval_recorded.then(|| rig.trust.current());
+            rig.server.scheduler.setting_saved(
+                &rig.space,
+                crate::model::parse_space_settings(bytes).unwrap(),
+                ContentHash([bytes.len() as u8; 32]),
+                trust,
+                rig.server.clock.now(),
+                START_WALL_MS,
+            );
+        }
+
+        /// Both saves land before the queued read, so only they ever install the change.
+        async fn private_ask_across_a_saved_setting(approval_recorded: bool) {
+            let (batch, _) = private_ask_across(
+                |rig| {
+                    let bytes = br#"{"version":1,"settings":{"focus.mode":"new"}}"#;
+                    save_settings(rig, bytes, approval_recorded);
+                },
+                |rig, ()| {
+                    let bytes = br#"{"version":1,"settings":{}}"#;
+                    save_settings(rig, bytes, approval_recorded);
+                },
+            )
+            .await;
+            assert_manifest_refusal(&batch, 20, "changed before it could be read");
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_refuses_a_private_ask_across_a_saved_setting() {
+            private_ask_across_a_saved_setting(false).await;
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_refuses_a_private_ask_across_an_approved_saved_setting() {
+            private_ask_across_a_saved_setting(true).await;
+        }
+
+        #[tokio::test]
+        async fn manifest_reread_answers_a_private_ask_across_unrelated_trust_updates() {
+            let (batch, hash) = private_ask_across(
+                |rig| {
+                    rig.trust.approve(
+                        &"abc0".repeat(16),
+                        &rig.space.0,
+                        "unrelated",
+                        BTreeMap::new(),
+                    );
+                    rig.server.reread_host_trust();
+                },
+                |rig, ()| {
+                    rig.trust.install(
+                        Scope::Host,
+                        &[
+                            (
+                                "plugin.json",
+                                r#"{"version":1,"name":"other","release":"1.0.0","panels":{
+                                "log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#,
+                            ),
+                            ("l.js", "export default () => [];"),
+                        ],
+                    );
+                    rig.server.reread_host_trust();
+                },
+            )
+            .await;
+            assert_writer_manifest(&batch, 20, &hash);
+        }
+
         #[tokio::test]
         async fn manifest_reread_expiry_and_backlog_are_isolated() {
             manifest_expiry_wins_at_settlement().await;

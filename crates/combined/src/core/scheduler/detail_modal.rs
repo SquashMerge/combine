@@ -870,7 +870,7 @@ impl Scheduler {
         }
     }
 
-    /// A private View is reconciled only once both inputs are current, so an accepted input
+    /// A private View isn't reconciled while either file is being read, so an accepted input
     /// that changes its manifest retires the identity here, as for an ordinary panel.
     pub(super) fn retire_detail_manifests(&mut self, space: &SpaceId) {
         let Some(sp) = self.spaces.get(space) else {

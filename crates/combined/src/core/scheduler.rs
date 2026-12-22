@@ -3726,10 +3726,7 @@ impl Scheduler {
             }
         }
         self.listing_changed.insert(space.clone());
-        for key in self.keys_of(space) {
-            self.reevaluate(&key, wall);
-        }
-        self.retire_detail_manifests(space);
+        self.reevaluate_space(space, wall);
         self.pump(now);
         self.note_space(space);
     }
@@ -3833,11 +3830,11 @@ impl Scheduler {
         self.trust_accepted = true;
         let file = Arc::clone(&self.trust.file);
         self.overlay.retain(|hash, _| file.approval(hash).is_none());
-        for key in self.all_keys() {
-            self.reevaluate(&key, wall);
+        let spaces: Vec<SpaceId> = self.spaces.keys().cloned().collect();
+        for space in &spaces {
+            self.reevaluate_space(space, wall);
         }
         self.pump(now);
-        let spaces: Vec<SpaceId> = self.spaces.keys().cloned().collect();
         self.listing_changed.extend(spaces.iter().cloned());
         for space in &spaces {
             self.note_space(space);
@@ -4536,6 +4533,15 @@ impl Scheduler {
         if changed {
             self.wire_changed.insert(space.clone());
         }
+    }
+
+    /// An input to the manifests of `space` changed: its panels are evaluated again, and a
+    /// private View whose manifest that changes loses its identity.
+    fn reevaluate_space(&mut self, space: &SpaceId, wall: u64) {
+        for key in self.keys_of(space) {
+            self.reevaluate(&key, wall);
+        }
+        self.retire_detail_manifests(space);
     }
 
     fn reevaluate(&mut self, key: &Key, wall: u64) {
@@ -6423,9 +6429,7 @@ impl Scheduler {
         match trust {
             Some(snapshot) => self.apply_trust(snapshot, now, wall),
             None => {
-                for key in self.keys_of(space) {
-                    self.reevaluate(&key, wall);
-                }
+                self.reevaluate_space(space, wall);
                 self.pump(now);
                 self.note_space(space);
             }
