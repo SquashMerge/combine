@@ -41,16 +41,16 @@ fn ops() -> Vec<String> {
 }
 
 fn cli_source() -> String {
-    r#"{"kind":"cli","label":"gh","state":"approve","command":"/usr/bin/gh pr list","url":null,"cwd":null,"details":["output: json"],"env_names":["GH_HOST"],"bearer_env":null,"tools":[],"dropped_tools":[],"used_by":["acme 1.2.0"]}"#.to_owned()
+    r#"{"kind":"cli","label":"gh","state":"approve","command":"/usr/bin/gh pr list","url":null,"cwd":null,"details":["output: json"],"env_names":["GH_HOST"],"bearer_env":null,"tools":[],"dropped_tools":[],"used_by":["acme 1.2.0"],"added":false}"#.to_owned()
 }
 
 fn mcp_source() -> String {
-    r#"{"kind":"mcp","label":"linear","state":"add_tools","command":null,"url":"https://mcp.example.com/mcp","cwd":"/work","details":[],"env_names":[],"bearer_env":"LINEAR_API_KEY","tools":[{"name":"get_issue","approved":false}],"dropped_tools":["old_tool"],"used_by":[]}"#.to_owned()
+    r#"{"kind":"mcp","label":"linear","state":"add_tools","command":null,"url":"https://mcp.example.com/mcp","cwd":"/work","details":[],"env_names":[],"bearer_env":"LINEAR_API_KEY","tools":[{"name":"get_issue","approved":false,"added":true}],"dropped_tools":["old_tool"],"used_by":[],"added":true}"#.to_owned()
 }
 
 fn install_review(action: &str, notes: &str) -> String {
     format!(
-        r#"{{"type":"install","target":{TARGET},"release":"2.3.0","action":{action},"old_copy_unusable":false,"panels":[{{"title":"Pull requests","added":true}}],"removed_panels":["Checks"],"sources":[{cli},{mcp}],"unchecked":["acme"],"files":[{{"path":"plugin.json","hash":"aa","change":"changed"}}],"skipped":[".git"],"plugin_hash":"bb","notes":{notes}}}"#,
+        r#"{{"type":"install","target":{TARGET},"release":"2.3.0","action":{action},"old_copy_unusable":false,"panels":[{{"title":"Pull requests","added":true}}],"removed_panels":["Checks"],"removed_sources":[{{"kind":"cli","label":"jq","tools":[]}},{{"kind":"mcp","label":"linear","tools":["save_issue"]}}],"sources":[{cli},{mcp}],"unchecked":["acme"],"files":[{{"path":"plugin.json","hash":"aa","change":"changed"}}],"skipped":[".git"],"plugin_hash":"bb","notes":{notes}}}"#,
         cli = cli_source(),
         mcp = mcp_source(),
     )
@@ -65,7 +65,7 @@ fn sources_review() -> String {
 
 fn uninstall_review(kept: &str, falls_back: &str) -> String {
     format!(
-        r#"{{"type":"uninstall","target":{TARGET},"release":"2.2.1","kept_sources":{kept},"falls_back":{falls_back},"dependents":["acme"],"unchecked":[]}}"#
+        r#"{{"type":"uninstall","target":{TARGET},"release":"2.2.1","kept_sources":{kept},"falls_back":{falls_back},"dependents":["acme"],"refreshes":["listens"],"unchecked":[]}}"#
     )
 }
 
@@ -327,6 +327,11 @@ fn malformed_results_are_refused() {
         source(r#""cwd":null,"#, ""),
         source(r#""kind":"cli""#, r#""kind":"http""#),
         source(r#""state":"approve""#, r#""state":"pending""#),
+        source(r#","added":false"#, ""),
+        review_of(&install_review(r#"{"type":"install"}"#, "[]").replace(r#","added":true}],"dropped"#, r#"}],"dropped"#)),
+        review_of(&install_review(r#"{"type":"install"}"#, "[]").replace(r#""removed_sources""#, r#""gone_sources""#)),
+        review_of(&install_review(r#"{"type":"install"}"#, "[]").replace(r#","tools":[]}"#, "}")),
+        review_of(&uninstall_review(r#"{"type":"copy_unusable"}"#, "null").replace(r#""refreshes":["listens"],"#, "")),
         listed(&row.replace(r#""update""#, r#""extra":null,"update""#)),
         listed(&row.replace(r#""update":"1.1.0","#, "")),
         listed(&row.replace(r#""project":"present""#, r#""project":"gone""#)),
@@ -481,6 +486,8 @@ fn result_strings_have_limits() {
         "/review/sources/1/bearer_env",
         "/review/sources/1/tools/0/name",
         "/review/sources/1/dropped_tools/0",
+        "/review/removed_sources/0/label",
+        "/review/removed_sources/1/tools/0",
     ] {
         string_limit(&install, field, NAME);
     }
@@ -504,6 +511,7 @@ fn result_strings_have_limits() {
         "/review/kept_sources/labels/0",
         "/review/falls_back",
         "/review/dependents/0",
+        "/review/refreshes/0",
     ] {
         string_limit(&uninstall, field, NAME);
     }
@@ -543,6 +551,8 @@ fn result_lists_and_counts_have_limits() {
     for (field, max) in [
         ("/review/panels", 16),
         ("/review/removed_panels", 16),
+        ("/review/removed_sources", 64),
+        ("/review/removed_sources/1/tools", 64),
         ("/review/sources", 64),
         ("/review/unchecked", 64),
         ("/review/files", 128),
@@ -569,6 +579,7 @@ fn result_lists_and_counts_have_limits() {
     );
     count_limit(&uninstall, "/review/kept_sources/labels", None, 64);
     count_limit(&uninstall, "/review/dependents", None, 64);
+    count_limit(&uninstall, "/review/refreshes", None, 64);
     count_limit(&uninstall, "/review/unchecked", Some(json!("acme")), 64);
 }
 

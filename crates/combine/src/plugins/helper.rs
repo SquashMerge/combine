@@ -18,6 +18,11 @@
 //!   trust.json and then deletes the store folder no install names.
 //!
 //! Each file is replaced by a rename, so it holds either its old bytes or its new ones.
+//!
+//! A run that is killed can leave temp files, which nothing reads and no later run removes:
+//! `.trust.json.<pid>.tmp` and `.settings.json.<pid>.tmp` beside those files, and
+//! `plugins/.tmp-<pid>-<n>/` or a starter's `plugins/.setup-<pid>.tmp/` in the store, where the
+//! former can also be a damaged store folder that was moved aside.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -396,13 +401,19 @@ fn starter(paths: &Paths, target: &PluginTarget) -> Result<Built, String> {
         .resolve(&executables)
         .map_err(|_| NO_STARTERS)?;
     let unusable = previous.is_some() && before.is_none();
-    let admission =
-        admit(&host, record.scope.clone(), &tree, &checked, unusable).map_err(|_| {
-            store_unusable(format!(
+    // A refusal is a store folder that doesn't hold what it should. A failure is an I/O error
+    // or a trust.json that can't take the record.
+    let admission = admit(&host, record.scope.clone(), &tree, &checked, unusable).map_err(
+        |stop| match stop {
+            Stop::Refused(_) => store_unusable(format!(
                 "{} doesn't hold the files of {name} that it should",
                 quote_word(&dir.join(PLUGINS_DIR).to_string_lossy())
-            ))
-        })?;
+            )),
+            Stop::Failed(detail) => format!(
+                "Combine couldn't prepare this install on this host: {detail}. Nothing was changed."
+            ),
+        },
+    )?;
     let planned = sources::plan(
         files.original_settings(),
         settings,
@@ -678,7 +689,12 @@ fn starter_failure(stop: Stop, progress: &Progress, proposal: &Proposal) -> Plug
     let record = &proposal.record;
     let installed = format!("{} {} was installed", record.name, record.release);
     let message = if sources_changed {
-        "The sources were saved and may already be approved, but Combine couldn't confirm they are on disk.".to_owned()
+        let saved = "The sources were saved and may already be approved, but Combine couldn't confirm they are on disk.";
+        if plugin_changed {
+            format!("{installed}. {saved}")
+        } else {
+            saved.to_owned()
+        }
     } else if progress.trust == Visibility::Visible {
         format!("{installed}, but Combine couldn't confirm it is saved to disk. Its sources weren't changed.")
     } else if plugin_changed {
@@ -736,8 +752,11 @@ fn apply(dir: &Path, built: Built, commit: Commit) -> PluginOutcome {
             })
         }
     };
-    // Each of these writes nothing that counts when it fails. A file edited since the check
-    // above is a change, and its parser's words are never passed on.
+    // Each of these writes nothing that counts when it fails, with one exception: a folder
+    // install first replaces a damaged store folder of the same files, which another scope's
+    // install names, and that repair stays when the record is then refused. The outcome stays
+    // `Refused`, since no install or approval changed. A file edited since the check above is
+    // a change, and its parser's words are never passed on.
     written.unwrap_or_else(|stop| match stop {
         Stop::Failed(detail) if files.unchanged(dir) => write_failed(detail),
         Stop::Failed(_) | Stop::Refused(_) => code(PluginRefusalCode::Changed),
@@ -786,7 +805,7 @@ fn row(
             fix: CopyFix::Reinstall,
         },
     };
-    let unapproved: Vec<String> = match (&copy, settings) {
+    let mut unapproved: Vec<String> = match (&copy, settings) {
         (Some(copy), Some(settings)) => review::declared_sources(&copy.manifest, Some(settings))
             .into_iter()
             .filter(|source| source.state != SourceState::Approved)
@@ -794,11 +813,12 @@ fn row(
             .collect(),
         _ => Vec::new(),
     };
-    let count = u32::try_from(unapproved.len()).unwrap_or(u32::MAX);
+    // A CLI and an MCP source of one label are one name here.
     let mut named = BTreeSet::new();
+    unapproved.retain(|label| named.insert(label.clone()));
+    let count = u32::try_from(unapproved.len()).unwrap_or(u32::MAX);
     let needs_approval = unapproved
         .into_iter()
-        .filter(|label| named.insert(label.clone()))
         .take(NEEDS_APPROVAL_NAMES_MAX)
         .collect();
     InstalledPlugin {
@@ -1006,6 +1026,52 @@ mod tests {
         let mut bytes = fs::read(path).unwrap_or_else(|_| b"{\"version\":1}".to_vec());
         bytes.push(b'\n');
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_write_the_app_cannot_be_told_of_is_unknown() {
+        let long = |bytes: usize| "x".repeat(bytes);
+        let done = |guidance: String| PluginOutcome::Done {
+            release: None,
+            guidance: Some(guidance),
+            needs_approval: false,
+        };
+        let partial = PluginOutcome::Partial {
+            message: long(MESSAGE_MAX_BYTES + 1),
+            plugin_changed: true,
+            sources_changed: false,
+        };
+        // Over one string's limit, and over the whole reply's.
+        for outcome in [
+            done(long(MESSAGE_MAX_BYTES + 1)),
+            done(long(PLUGIN_HELPER_REPLY_MAX_BYTES)),
+            partial,
+        ] {
+            let bytes = encode(outcome, Some("digest".to_owned())).unwrap();
+            let reply: PluginHelperReply = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reply.outcome, PluginOutcome::Unknown {});
+            assert_eq!(reply.digest, None);
+        }
+    }
+
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reply_that_cannot_be_written_exits_1() {
+        let dir = ShortTempDir::new();
+        let request = format!(r#"{{"version":{PROTOCOL_VERSION},"action":{{"type":"list"}}}}"#);
+        let code = run(dir.path(), &mut request.as_bytes(), &mut Closed);
+        assert_eq!(code, 1);
     }
 
     #[test]

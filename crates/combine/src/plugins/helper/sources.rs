@@ -105,6 +105,7 @@ pub(super) fn plan(
                 .map(|tool| ToolReview {
                     name: quote_word(tool),
                     approved: false,
+                    added: false,
                 })
                 .collect()
         };

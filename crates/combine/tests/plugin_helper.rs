@@ -677,6 +677,167 @@ fn a_missing_third_party_source_is_named() {
     }
 }
 
+/// The labels, and `label/tool` names, that `review` marks as new in this copy.
+fn marked_added(review: &Value) -> Vec<String> {
+    let mut added = Vec::new();
+    for source in review["sources"].as_array().unwrap() {
+        let name = format!(
+            "{} {}",
+            source["kind"].as_str().unwrap(),
+            source["label"].as_str().unwrap()
+        );
+        if source["added"].as_bool().unwrap() {
+            added.push(name.clone());
+        }
+        for tool in source["tools"].as_array().unwrap() {
+            if tool["added"].as_bool().unwrap() {
+                added.push(format!("{name}/{}", tool["name"].as_str().unwrap()));
+            }
+        }
+    }
+    added
+}
+
+#[test]
+fn an_update_marks_what_is_new_and_lists_what_is_gone() {
+    let scene = Scene::new();
+    let before = json!({
+        "cli": ["kept", "gone"],
+        "mcp": ["linear/get_issue", "linear/old_tool", "dropped/one", "dropped/two"]
+    });
+    let path = scene.plugin("acme", "1.0.0", before);
+    let of = folder(&path);
+    let (review, _) = scene.reviewed(&of);
+    assert_eq!(marked_added(&review), Vec::<String>::new(), "{review}");
+    assert_eq!(review["removed_sources"], json!([]));
+    scene.confirm(&of);
+    let review = scene.settled(&of);
+    assert_eq!(marked_added(&review), Vec::<String>::new(), "{review}");
+    assert_eq!(review["removed_sources"], json!([]));
+
+    let after = json!({
+        "cli": ["kept", "jq"],
+        "mcp": ["linear/get_issue", "linear/save_issue", "fresh/run"]
+    });
+    scene.plugin("acme", "1.1.0", after);
+    let (review, _) = scene.reviewed(&of);
+    assert_eq!(
+        marked_added(&review),
+        [
+            "cli jq",
+            "mcp fresh",
+            "mcp fresh/run",
+            "mcp linear/save_issue"
+        ],
+        "{review}"
+    );
+    assert_eq!(
+        review["removed_sources"],
+        json!([
+            { "kind": "cli", "label": "gone", "tools": [] },
+            { "kind": "mcp", "label": "dropped", "tools": ["one", "two"] },
+            { "kind": "mcp", "label": "linear", "tools": ["old_tool"] },
+        ])
+    );
+
+    // A source review compares nothing.
+    let installed = scene.settled(&sources(host("acme")));
+    assert_eq!(
+        marked_added(&installed),
+        Vec::<String>::new(),
+        "{installed}"
+    );
+
+    // Nor does an update over a copy that can't be read.
+    scene.break_copy("acme");
+    let (review, _) = scene.reviewed(&of);
+    assert_eq!(review["old_copy_unusable"], true);
+    assert_eq!(marked_added(&review), Vec::<String>::new(), "{review}");
+    assert_eq!(review["removed_sources"], json!([]));
+}
+
+#[test]
+fn a_starter_update_marks_its_sources_too() {
+    let scene = Scene::new();
+    let old = scene.starter_copy("linear", "1.0.0");
+    let manifest = old.join("plugin.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    value["capabilities"] = json!({ "cli": ["extra"], "mcp": ["linear/get_issue"] });
+    fs::write(&manifest, value.to_string()).unwrap();
+    scene.install(&old, None);
+    let (review, _) = scene.reviewed(&starter(host("linear")));
+    assert_eq!(
+        marked_added(&review),
+        ["mcp linear/list_comments", "mcp linear/list_issues"],
+        "{review}"
+    );
+    assert_eq!(
+        review["removed_sources"],
+        json!([{ "kind": "cli", "label": "extra", "tools": [] }])
+    );
+}
+
+#[test]
+fn an_uninstall_names_who_refreshes_on_its_events() {
+    let scene = Scene::new();
+    let emits = scene.plugin("acme", "1.0.0", json!({}));
+    let listens = scene.plugin("listens", "1.0.0", json!({}));
+    for (folder, key, value) in [
+        (
+            &emits,
+            "events",
+            json!({ "created": { "description": "Made", "emitters": ["loader"],
+                "schema": { "type": "object" } } }),
+        ),
+        (
+            &listens,
+            "panels",
+            json!({ "issues": { "title": "Issues", "produces": "combine/issue@1", "loader": "l.js",
+                "refresh": { "on_event": [{ "topic": "plugin/acme/created" }] } } }),
+        ),
+    ] {
+        let manifest = folder.join("plugin.json");
+        let mut plugin: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        plugin[key] = value;
+        fs::write(manifest, plugin.to_string()).unwrap();
+        scene.install(folder, None);
+    }
+    let (review, _) = scene.reviewed(&uninstall(host("acme")));
+    assert_eq!(review["refreshes"], json!(["listens"]));
+    assert_eq!(review["dependents"], json!([]));
+}
+
+#[test]
+fn one_label_of_both_kinds_is_counted_once() {
+    let scene = Scene::new();
+    let capabilities = json!({ "cli": ["linear"], "mcp": ["linear/list_issues"] });
+    scene.install(&scene.plugin("acme", "1.0.0", capabilities), None);
+    let row = scene.row("acme");
+    assert_eq!(row["needs_approval"], json!(["linear"]));
+    assert_eq!(row["needs_approval_count"], 1);
+}
+
+#[test]
+fn an_unreadable_store_folder_is_not_called_damaged() {
+    let scene = Scene::new();
+    let of = starter(host("linear"));
+    let (review, _) = scene.reviewed(&of);
+    let target = scene
+        .cfg()
+        .join("plugins")
+        .join(review["plugin_hash"].as_str().unwrap());
+    fs::create_dir_all(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+    let message = scene.refusal(&of);
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        message.starts_with("Combine couldn't prepare this install on this host: ")
+            && message.ends_with(". Nothing was changed."),
+        "{message}"
+    );
+    assert!(!message.contains("doesn't hold"), "{message}");
+}
+
 fn cli_entry(label: &str) -> Value {
     json!({ "label": label, "program": "/usr/bin/true", "args": [] })
 }

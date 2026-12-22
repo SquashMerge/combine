@@ -312,8 +312,7 @@ pub(super) struct IpcFailure {
 }
 
 impl IpcFailure {
-    /// `kind` names the requests in the message: space or plugin.
-    pub(super) fn not_sent(error: ManagementSendError, kind: &str) -> Self {
+    pub(super) fn not_sent(error: ManagementSendError) -> Self {
         let (code, message) = match error {
             ManagementSendError::SessionChanged => (
                 "host_changed",
@@ -327,7 +326,11 @@ impl IpcFailure {
                 "unavailable",
                 "the selected host has no confirmed herdr-core instance".into(),
             ),
-            ManagementSendError::Busy => ("busy", format!("too many {kind} requests are pending")),
+            // Both kinds count toward one limit.
+            ManagementSendError::Busy => (
+                "busy",
+                "too many space or plugin requests are pending".into(),
+            ),
             ManagementSendError::Transport(error) => (
                 match error {
                     SendError::Unencodable(_) => "invalid_request",
@@ -343,6 +346,7 @@ impl IpcFailure {
         }
     }
 
+    /// `kind` names the request in the message: space or plugin.
     pub(super) fn unknown(error: ManagementFailure, kind: &str) -> Self {
         let (code, message) = match error {
             ManagementFailure::Daemon { code, message } => (FailureCode::Daemon(code), message),
@@ -411,5 +415,19 @@ pub(super) fn manage_herdr_spaces(
     service
         .manage_spaces(&host_id, &expected, op.into())
         .map(Into::into)
-        .map_err(|error| IpcFailure::not_sent(error, "space"))
+        .map_err(IpcFailure::not_sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_queue_is_not_blamed_on_one_kind_of_request() {
+        let failure = IpcFailure::not_sent(ManagementSendError::Busy);
+        assert_eq!(
+            failure.message,
+            "too many space or plugin requests are pending"
+        );
+    }
 }

@@ -1638,6 +1638,7 @@ fn an_update_summary_names_what_changes() {
   panels added: New
   sources: cli jq (not set up)
   sources and tools changed: + cli jq; - cli jira-search
+  what it no longer uses keeps its approval, if it has one
   files: 4 (add --show-files to see every file, panel type, kind and event, any skipped files and what changed)
   plugin hash: {}
   note: new major version: panels made with jira@1 show \"Plugin missing\" until you add them again
@@ -1737,6 +1738,7 @@ fn an_update_summary_names_dropped_sources_tools_and_panels() {
     for line in [
         "  panels removed: board\n",
         "  sources and tools changed: - cli jira-search; + mcp linear/save_issue; - mcp linear/list_issues\n",
+        "  what it no longer uses keeps its approval, if it has one\n",
         "  note: older major version: panels made with jira@2 show \"Plugin missing\" until you add them again\n",
     ] {
         assert!(shown.contains(line), "{line:?} in {shown}");
@@ -1756,6 +1758,7 @@ fn an_update_summary_names_dropped_sources_tools_and_panels() {
         "{shown}"
     );
     assert!(!shown.contains("sources and tools changed"), "{shown}");
+    assert!(!shown.contains("keeps its approval"), "{shown}");
 }
 
 #[test]

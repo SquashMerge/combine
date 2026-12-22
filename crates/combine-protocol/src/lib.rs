@@ -88,8 +88,8 @@ pub use plugin_management::{
     CopyFix, CopyState, FileChange, InstallAction, InstalledPlugin, KeptSources,
     PluginHelperAction, PluginHelperReply, PluginHelperRequest, PluginHome, PluginManagement,
     PluginManagementResult, PluginOp, PluginOutcome, PluginPreview, PluginRefusalCode,
-    PluginReview, PluginTarget, ProjectState, ReviewFile, ReviewNote, ReviewPanel, SourceKind,
-    SourceReview, SourceState, StarterRow, ToolReview, NEEDS_APPROVAL_NAMES_MAX,
+    PluginReview, PluginTarget, ProjectState, RemovedSource, ReviewFile, ReviewNote, ReviewPanel,
+    SourceKind, SourceReview, SourceState, StarterRow, ToolReview, NEEDS_APPROVAL_NAMES_MAX,
     PLUGIN_HELPER_REPLY_MAX_BYTES, PLUGIN_HELPER_REQUEST_MAX_BYTES,
 };
 pub use plugins::{

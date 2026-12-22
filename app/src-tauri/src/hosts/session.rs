@@ -92,6 +92,13 @@ impl LivePhase {
     }
 }
 
+/// Which requests a management reply can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagementKind {
+    Space,
+    Plugin,
+}
+
 /// Keep the JSON payload of a control frame until the wire decoder has accepted it. A rejected
 /// management body can still have an unambiguous request header. The normal codec owns frame
 /// lengths, allocation bounds and decoding for both control and terminal traffic.
@@ -112,9 +119,9 @@ impl<'a> ControlCapture<'a> {
         }
     }
 
-    /// `None` means this is not recognizably a management receipt. `Some(None)` is a
-    /// management receipt with no usable correlation (including a duplicate request field).
-    fn malformed_management(&self) -> Option<Option<RequestId>> {
+    /// `None` means this is not recognizably a management receipt. A receipt's request is
+    /// `None` when it has no usable correlation (including a duplicate request field).
+    fn malformed_management(&self) -> Option<(ManagementKind, Option<RequestId>)> {
         #[derive(Deserialize)]
         struct Tag {
             #[serde(rename = "type")]
@@ -133,15 +140,13 @@ impl<'a> ControlCapture<'a> {
             return None;
         }
         let tag: Tag = serde_json::from_slice(&self.payload).ok()?;
-        matches!(
-            tag.kind.as_str(),
-            "space_management_result" | "plugin_management_result"
-        )
-        .then(|| {
-            serde_json::from_slice::<Header>(&self.payload)
-                .ok()
-                .map(|h| h.request)
-        })
+        let kind = match tag.kind.as_str() {
+            "space_management_result" => ManagementKind::Space,
+            "plugin_management_result" => ManagementKind::Plugin,
+            _ => return None,
+        };
+        let header = serde_json::from_slice::<Header>(&self.payload).ok();
+        Some((kind, header.map(|header| header.request)))
     }
 }
 
@@ -262,16 +267,23 @@ impl SessionPhase for LivePhase {
                         Ok(Some(message)) => message,
                         Err(ReadError::Io(e)) => break SessionEnd::Io(e.to_string()),
                         Err(ReadError::Decode(e @ DecodeError::BadJson { .. })) => {
-                            let Some(request) = frame.malformed_management() else {
+                            let Some((kind, request)) = frame.malformed_management() else {
                                 break SessionEnd::Protocol(e.to_string());
                             };
-                            if let Some(request) = request {
-                                let failed = || Err(ManagementFailure::MalformedReply);
-                                if !registration.management_reply(request, failed, management_reply)
-                                {
+                            match (kind, request) {
+                                (ManagementKind::Space, Some(request)) => {
+                                    let failed = || Err(ManagementFailure::MalformedReply);
+                                    registration.management_reply(
+                                        request,
+                                        failed,
+                                        management_reply,
+                                    );
+                                }
+                                (ManagementKind::Plugin, Some(request)) => {
                                     let failed = || Err(ManagementFailure::MalformedReply);
                                     registration.plugin_reply(request, failed, plugin_reply);
                                 }
+                                (_, None) => {}
                             }
                             continue;
                         }
