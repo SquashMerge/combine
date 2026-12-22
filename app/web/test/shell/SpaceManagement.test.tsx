@@ -256,6 +256,35 @@ it('shows a success in the view, and in the rail only when it arrives later', as
   expect(notice.matches('nav > section')).toBe(false);
 });
 
+it('keeps a success that arrives in the same update as the dismissal', async () => {
+  await mount();
+  await openNewThroughBrowse();
+  click('Create');
+  const create = await call(2, { type: 'create' });
+  await act(async () => {
+    emit(create, { result: { type: 'created', space: managed, terminal: 'hc:new' } });
+    await Promise.resolve();
+    button('Done').click();
+  });
+  expect(screen.queryByTestId('space-management')).toBeNull();
+  expect(screen.getByTestId('space-management-notice').textContent).toContain('Created space <Build>');
+});
+
+it('sends no create for a name edited in the same update as Create', async () => {
+  await mount();
+  click('New space…');
+  text('space-name', 'Build');
+  text('space-folder', '/work');
+  await act(async () => {
+    button('Create').click();
+    text('space-name', 'Other');
+  });
+  // The check may be cancelled before it is even sent.
+  if (calls[0] !== undefined) await result(calls[0], directory());
+  expect(calls.some((request) => request.op?.type === 'create')).toBe(false);
+  expect(button('Create').disabled).toBe(false);
+});
+
 it('labels a space that has no name or no folder', async () => {
   await mount();
   const unnamed = { id: 'sp3', name: '', folder: '/home/project' };

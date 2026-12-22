@@ -270,10 +270,12 @@ export function SpaceManagement(props: SpaceManagementProps) {
         : `Waiting for a verified herdr-core instance on ${host.name}.`;
     return (
       <ManagementDialog title={mode === 'new' ? 'New space' : 'Manage spaces'} onEscape={onDismiss}>
-        {selector}
-        <p role="status">{status}</p>
-        {renderNotices()}
-        <div className="confirm-actions"><button type="button" onClick={onDismiss}>Done</button></div>
+        <div className="space-management__notices">{renderNotices()}</div>
+        <div className="space-management__body">
+          {selector}
+          <p role="status">{status}</p>
+          <div className="confirm-actions"><button type="button" onClick={onDismiss}>Done</button></div>
+        </div>
       </ManagementDialog>
     );
   }
@@ -322,6 +324,8 @@ function HostManagement({
   const [writing, setWriting] = useState(false);
   const writePending = useRef(false);
   const read = useRef<AbortController | null>(null);
+  /** The folder check Create started. It holds the name as it was then. */
+  const createCheck = useRef<AbortController | null>(null);
   const closeOffer = useRef<Preview | null>(null);
   const startOffer = useRef<Inspection | null>(null);
   const offerDeadline = useRef(0);
@@ -530,8 +534,7 @@ function HostManagement({
         }
         if (reply?.type === 'created' || reply?.type === 'create_incomplete') {
           setMode('manage');
-          // Scrolling down to Done would hide the result at the top.
-          done.current?.focus({ preventScroll: true });
+          done.current?.focus();
         }
         else if (reply?.type === 'closed' || reply?.type === 'close_incomplete' || reply?.type === 'shell_started') refresh();
       }
@@ -550,7 +553,10 @@ function HostManagement({
     const proof = folderProof.current;
     // A typed folder is checked first, so Create works without a separate Browse.
     if (proof !== null && proof.path === path) send(proof);
-    else browse(path, send);
+    else {
+      browse(path, send);
+      createCheck.current = read.current;
+    }
   }
 
   const enabled = !writing && readType === null;
@@ -562,7 +568,7 @@ function HostManagement({
       onEscape={asking ? cancelPreview : onDismiss}
     >
       <div className="space-management__notices">{renderNotices(asking)}</div>
-      <div hidden={asking}>
+      <div className="space-management__body" hidden={asking}>
         {selector}
         {writing && <p role="status">Waiting for {hostName}. Dismissing this view will not cancel the request.</p>}
         {mode === 'new' ? (
@@ -571,7 +577,7 @@ function HostManagement({
               Name
               <input data-testid="space-name" disabled={writing} value={name} aria-invalid={nameError !== null}
                 aria-describedby={nameError !== null ? nameMessage : undefined} onChange={(event) => {
-                  if (readType === 'browse') stopRead();
+                  if (createCheck.current !== null && createCheck.current === read.current) stopRead();
                   setName(event.target.value);
                   setNameError(null);
                 }} />
