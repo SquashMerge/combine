@@ -1,12 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostsSnapshot, HostView } from '../../src/model/hosts';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import type {
   InstalledPlugin, PluginOutcome, PluginReview, PluginTarget, SourceReview,
 } from '../../src/model/pluginManagement';
 import { ManagementFailure } from '../../src/model/spaceManagement';
-import { Plugins, type PluginsOpening } from '../../src/shell/Plugins';
+import { LATE_CLICK_MS, Plugins, type PluginsOpening } from '../../src/shell/Plugins';
 import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPort';
 import { HOST_A, HOST_B, host, snapshot } from '../support/snapshots';
 
@@ -32,12 +32,15 @@ const listed = (change: Partial<Extract<PluginOutcome, { type: 'listed' }>> = {}
 const source = (change: Partial<SourceReview> = {}): SourceReview => ({
   kind: 'cli', label: 'gh', state: 'approve', command: '/usr/bin/gh pr list --repo {repo: string matching "a b"}',
   url: null, cwd: null, details: ['output: json; timeout: 8000 ms (default); ttl: 10000 ms (default)'],
-  env_names: [], bearer_env: null, tools: [], dropped_tools: [], used_by: [], ...change,
+  env_names: [], bearer_env: null, tools: [], dropped_tools: [], used_by: [], added: false,
+  ...change,
 });
+
+const tool = (name: string, approved = false, added = false) => ({ name, approved, added });
 
 const server = (change: Partial<SourceReview> = {}): SourceReview => source({
   kind: 'mcp', label: 'linear', command: null, url: 'https://mcp.linear.app/mcp', details: ['timeout_ms: 1'],
-  bearer_env: 'LINEAR_API_KEY', tools: [{ name: 'list_issues', approved: false }, { name: 'get_issue', approved: false }],
+  bearer_env: 'LINEAR_API_KEY', tools: [tool('list_issues'), tool('get_issue')],
   ...change,
 });
 
@@ -45,7 +48,7 @@ type Install = Extract<PluginReview, { type: 'install' }>;
 
 const install = (change: Partial<Install> = {}): Install => ({
   type: 'install', target: hostTarget('jira'), release: '2.1.1', action: { type: 'install' }, old_copy_unusable: false,
-  panels: [{ title: 'Issues', added: true }], removed_panels: [], sources: [source()], unchecked: [],
+  panels: [{ title: 'Issues', added: true }], removed_panels: [], removed_sources: [], sources: [source()], unchecked: [],
   files: [{ path: 'plugin.json', hash: 'abc', change: 'added' }], skipped: ['.git'], plugin_hash: 'f00d', notes: [],
   ...change,
 });
@@ -117,7 +120,7 @@ async function open(screenUnder: Mounted, name: string, body: PluginReview, offe
 const uninstall: PluginReview = {
   type: 'uninstall', target: hostTarget('github'), release: '2.2.1',
   kept_sources: { type: 'known', labels: ['cli gh', 'mcp linear'] }, falls_back: null, dependents: ['acme'],
-  unchecked: ['broken'],
+  refreshes: [], unchecked: ['broken'],
 };
 
 describe('the list', () => {
@@ -365,6 +368,56 @@ describe('the install review', () => {
     expect(button('Update and approve 1 source')).toBeTruthy();
   });
 
+  it('marks what an update newly uses and says what it stops using', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review update', install({
+      target: hostTarget('github'), release: '2.3.0', action: { type: 'update', from: '2.2.1' },
+      sources: [
+        source({ label: 'fresh', added: true }),
+        source({ label: 'same', state: 'approved' }),
+        server({ label: 'linear', state: 'add_tools',
+          tools: [tool('list_issues', true), tool('get_issue', false, true), tool('get_team', false, true)] }),
+        server({ label: 'new-server', added: true, tools: [tool('search', false, true)] }),
+        source({ label: 'both', state: 'approved' }),
+      ],
+      removed_sources: [
+        { kind: 'cli', label: 'old-cli', tools: [] },
+        { kind: 'mcp', label: 'sentry', tools: ['list_errors', 'get_error'] },
+        { kind: 'mcp', label: 'linear', tools: ['save_issue'] },
+        // The CLI source of this label stays: the MCP server is gone.
+        { kind: 'mcp', label: 'both', tools: ['run'] },
+      ],
+    }));
+    const block = (label: string) => document.querySelector(`[data-source="${label}"]`) as HTMLElement;
+    const heading = (label: string) => within(block(label)).getByRole('heading').textContent;
+    expect(heading('fresh')).toBe('fresh · CLI source · New');
+    expect(heading('new-server')).toBe('new-server · MCP server · New');
+    expect(heading('same')).toBe('same · CLI source');
+    expect(heading('linear')).toBe('linear · MCP server');
+    expect(block('linear').textContent).toContain('New tools: get_issue, get_team.');
+    for (const label of ['fresh', 'same', 'new-server']) expect(block(label).textContent).not.toContain('New tools');
+    const lines = [...screen.getByRole('region', { name: 'Review details' }).querySelectorAll('p')]
+      .map((line) => line.textContent).filter((line) => line.startsWith('No longer uses'));
+    expect(lines).toEqual([
+      'No longer uses the CLI source old-cli. Its approval, if it has one, stays.',
+      'No longer uses the MCP server sentry (tools: list_errors, get_error). Its approval, if it has one, stays.',
+      'No longer uses these linear tools: save_issue.',
+      'No longer uses the MCP server both (tools: run). Its approval, if it has one, stays.',
+    ]);
+    // None of it waits for Show files.
+    expect(button('Show files (1)').getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('says what a removed source was even when the new copy uses none', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review update', install({
+      target: hostTarget('github'), action: { type: 'update', from: '2.2.0' }, sources: [],
+      removed_sources: [{ kind: 'cli', label: 'g\u202Eh', tools: [] }],
+    }));
+    expect(dialogText()).toContain('No longer uses the CLI source g\\u{202E}h.');
+    expect(dialogText()).not.toContain('\u202E');
+  });
+
   it('does not call a move to an older major new', async () => {
     const screenUnder = mount();
     await open(screenUnder, 'Review update', install({
@@ -384,7 +437,7 @@ describe('the install review', () => {
         source({ label: 'added', state: 'add', env_names: ['NEW'] }),
         source({ label: 'fresh', env_names: ['OLD'] }),
         server({ label: 'tools', state: 'add_tools', url: null, bearer_env: null, command: 'npx linear', cwd: '/srv',
-          env_names: ['KEY'], tools: [{ name: 'list_issues', approved: true }, { name: 'get_issue', approved: false }] }),
+          env_names: ['KEY'], tools: [tool('list_issues', true), tool('get_issue')] }),
         source({ label: 'jira-search', state: 'missing', command: null, details: [] }),
         server({ label: 'gone', state: 'missing', url: null, bearer_env: null, details: [] }),
       ],
@@ -418,7 +471,7 @@ describe('the install review', () => {
     const screenUnder = mount();
     await open(screenUnder, 'Review update', install({
       target: hostTarget('github'), action: { type: 'update', from: '2.2.0' },
-      sources: [server({ state: 'add_tools', tools: [{ name: 'get_issue', approved: false }] })],
+      sources: [server({ state: 'add_tools', tools: [tool('get_issue')] })],
     }));
     expect(button('Update and approve 1 tool')).toBeTruthy();
   });
@@ -436,10 +489,10 @@ describe('the install review', () => {
       target: hostTarget('acme'), release: '1.0.0',
       sources: [
         source({ env_names: ['A'] }), server({ state: 'approve_changed', dropped_tools: ['save_issue'] }),
-        server({ label: 'more', state: 'add_tools', tools: [{ name: 'get_issue', approved: false }] }),
+        server({ label: 'more', state: 'add_tools', tools: [tool('get_issue')] }),
       ],
     })));
-    expect(dialogText()).toContain("Sources aren't approved here. You'll review them next.");
+    expect(dialogText()).toContain("Sources aren't approved here. You can review them after installing.");
     expect(dialogText()).toContain('Not approved.');
     expect(dialogText()).toContain('It changed since it was approved, so it needs your approval again.');
     expect(dialogText()).toContain('Tools not approved yet: get_issue.');
@@ -448,7 +501,7 @@ describe('the install review', () => {
     await screenUnder.answer({ type: 'done', release: '1.0.0', guidance: null, needs_approval: true });
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
-    expect(dialogText()).toContain('Installed acme 1.0.0. Its sources need your approval.');
+    expect(dialogText()).toContain('Installed acme 1.0.0. Its sources need your attention.');
     const offer = screen.getByTestId('plugins-notice-review');
     expect(document.activeElement).toBe(offer);
     await screenUnder.answer(listed());
@@ -503,7 +556,7 @@ describe('the install review', () => {
     fireEvent.click(screen.getByTestId('plugins-folder-review'), { detail: 1 });
     await screenUnder.answer(review(install({ action: { type: 'up_to_date' } }), null));
     expect(dialogText()).toContain("Its sources aren't approved yet. Use Review sources in the list.");
-    expect(dialogText()).not.toContain("You'll review them next.");
+    expect(dialogText()).not.toContain('You can review them after installing.');
     expect(confirmButton()).toBeNull();
   });
 
@@ -574,6 +627,18 @@ describe('source and uninstall reviews', () => {
     expect(confirmButton()!.textContent).toBe('Uninstalling…');
     await screenUnder.answer({ type: 'done', release: '2.2.1', guidance: null, needs_approval: false });
     expect(dialogText()).toContain('Uninstalled github 2.2.1.');
+  });
+
+  it('names the plugins that refresh on its events apart from those that need it', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', { ...uninstall, refreshes: ['digest', 'b\u202Eoard'] });
+    const lines = [...screen.getByRole('alertdialog').querySelectorAll('p')].map((line) => line.textContent);
+    expect(lines).toContain('These plugins use it and may stop working: acme.');
+    expect(lines).toContain('These plugins have a panel that refreshes on its events: digest, b\\u{202E}oard.');
+    cleanup();
+    const none = mount();
+    await open(none, 'Uninstall', uninstall);
+    expect(dialogText()).not.toContain('refreshes on its events');
   });
 
   it.each([
@@ -811,13 +876,84 @@ describe('results and progress', () => {
     await screenUnder.answer(review(install({ target: hostTarget('acme'), release: '1.0.0' })));
     click('Install');
     await screenUnder.answer({ type: 'done', release: '1.0.0', guidance: null, needs_approval: true });
-    expect(scrolls('Installed acme 1.0.0. Its sources need your approval.')).toBe(false);
+    expect(scrolls('Installed acme 1.0.0. Its sources need your attention.')).toBe(false);
     fireEvent.click(screen.getByTestId('plugins-notice-review'), { detail: 1 });
-    expect(scrolls('Installed acme 1.0.0. Its sources need your approval.')).toBe(false);
+    expect(scrolls('Installed acme 1.0.0. Its sources need your attention.')).toBe(false);
     await screenUnder.answer(review({ type: 'sources', target: hostTarget('acme'), release: '1.0.0', sources: [source()] }));
     click('Approve 1 source');
     await screenUnder.answer({ type: 'refused', code: 'busy', message: null });
     expect(scrolls('Another plugin change is in progress on mini. Try again in a moment.')).toBe(false);
+  });
+});
+
+describe('a click meant for the button that was there', () => {
+  const partial: PluginOutcome = { type: 'partial', message: 'Half was done.', plugin_changed: true, sources_changed: false };
+  let now = 0;
+  beforeEach(() => {
+    now = 50_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  async function ended(outcome: PluginOutcome) {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', uninstall);
+    click('Uninstall');
+    await screenUnder.answer(outcome);
+    await screenUnder.answer(listed());
+    return screenUnder;
+  }
+  const clickAs = (name: string, detail: number) => fireEvent.click(button(name), { detail });
+
+  it.each<[string, PluginOutcome, string]>([
+    ['partial', partial, 'Half was done.'],
+    ['unknown', { type: 'unknown' }, 'may or may not have been made'],
+  ])('keeps a %s result from a late click on Done or Reload list', async (_type, outcome, text) => {
+    const screenUnder = await ended(outcome);
+    for (const at of [0, LATE_CLICK_MS - 1]) {
+      now = 50_000 + at;
+      clickAs('Done', 1);
+      clickAs('Reload list', 1);
+    }
+    now = 90_000;
+    // The second click of a double click, however late it is reported.
+    clickAs('Done', 2);
+    clickAs('Reload list', 2);
+    expect(screenUnder.dismissed()).toBe(0);
+    expect(screen.getByRole('alert').textContent).toContain(text);
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
+    clickAs('Done', 1);
+    expect(screenUnder.dismissed()).toBe(1);
+  });
+
+  it('closes at once for the keyboard', async () => {
+    const screenUnder = await ended(partial);
+    clickAs('Done', 0);
+    expect(screenUnder.dismissed()).toBe(1);
+    press('Escape');
+    expect(screenUnder.dismissed()).toBe(2);
+  });
+
+  it('closes at once after a result that is no problem, but not on a double click', async () => {
+    const screenUnder = await ended({ type: 'done', release: '2.2.1', guidance: null, needs_approval: false });
+    clickAs('Done', 2);
+    expect(screenUnder.dismissed()).toBe(0);
+    clickAs('Done', 1);
+    expect(screenUnder.dismissed()).toBe(1);
+  });
+
+  it('keeps the lost result on a host that has gone', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', uninstall);
+    click('Uninstall');
+    screenUnder.push([away, other]);
+    await screenUnder.fail(new ManagementFailure('disconnected', 'unknown', 'changed'), 2);
+    clickAs('Done', 1);
+    clickAs('Done', 2);
+    expect(screenUnder.dismissed()).toBe(0);
+    now += LATE_CLICK_MS;
+    clickAs('Done', 1);
+    expect(screenUnder.dismissed()).toBe(1);
   });
 });
 
@@ -900,6 +1036,35 @@ describe('the keyboard', () => {
     await screenUnder.answer(review(install({ target: hostTarget('acme') })));
     fireEvent.click(screen.getByTestId('plugins-confirm'), { detail: 0 });
     expect(screenUnder.port.ops()).toEqual(['list', 'preview']);
+  });
+
+  it('leaves the arrows to a notice only when it has text to scroll', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', uninstall);
+    click('Uninstall');
+    await screenUnder.answer({ type: 'refused', code: 'busy', message: null });
+    const notice = screen.getByRole('alert');
+    const details = screen.getByRole('region', { name: 'Review details' });
+    notice.focus();
+    expect(press('ArrowDown')).toBe(false);
+    expect(details.scrollTop).toBe(40);
+    expect(document.activeElement).toBe(notice);
+
+    Object.defineProperty(notice, 'scrollHeight', { configurable: true, value: 100 });
+    Object.defineProperty(notice, 'clientHeight', { configurable: true, value: 40 });
+    expect(press('ArrowDown')).toBe(true);
+    expect(details.scrollTop).toBe(40);
+  });
+
+  it('moves between the list actions from a notice with nothing to scroll', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', uninstall);
+    click('Uninstall');
+    await screenUnder.answer({ type: 'unknown' });
+    await screenUnder.answer(listed());
+    screen.getByRole('alert').focus();
+    press('ArrowDown');
+    expect(document.activeElement!.hasAttribute('data-plugins-option')).toBe(true);
   });
 
   it('starts the arrows after a press on the dialog text, and returns focus on Escape', async () => {

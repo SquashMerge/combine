@@ -106,8 +106,14 @@ export type ReviewNote =
 export interface ToolReview {
   name: string;
   approved: boolean;
+  /** The installed copy didn't declare it. */
+  added: boolean;
 }
 
+/**
+ * `command`, `url`, `cwd`, `details` and tool names are as the terminal prints them. `label`,
+ * `env_names`, `bearer_env` and `used_by` are raw: escape them to show them.
+ */
 export interface SourceReview {
   kind: SourceKind;
   label: string;
@@ -121,24 +127,42 @@ export interface SourceReview {
   tools: ToolReview[];
   dropped_tools: string[];
   used_by: string[];
+  /** The installed copy didn't declare it, which is not the `add` state. */
+  added: boolean;
+}
+
+/**
+ * What the installed copy declares of a source and the new one doesn't: the source, or only
+ * `tools` of it when `sources` still has its kind and label. `label` is raw.
+ */
+export interface RemovedSource {
+  kind: SourceKind;
+  label: string;
+  tools: string[];
 }
 
 export type KeptSources =
   | { type: 'known'; labels: string[] }
   | { type: 'copy_unusable' | 'settings_unusable' };
 
+/**
+ * Panel titles, file and skipped paths, names, labels and kinds are raw strings from the host,
+ * as are a target's name and project path.
+ */
 export type PluginReview =
   | {
     type: 'install'; target: PluginTarget; release: string; action: InstallAction; old_copy_unusable: boolean;
-    panels: ReviewPanel[]; removed_panels: string[]; sources: SourceReview[]; unchecked: string[];
+    panels: ReviewPanel[]; removed_panels: string[]; removed_sources: RemovedSource[]; sources: SourceReview[];
+    unchecked: string[];
     files: ReviewFile[]; skipped: string[]; plugin_hash: string; notes: ReviewNote[];
   }
   | { type: 'sources'; target: PluginTarget; release: string; sources: SourceReview[] }
   | {
     type: 'uninstall'; target: PluginTarget; release: string; kept_sources: KeptSources;
-    falls_back: string | null; dependents: string[]; unchecked: string[];
+    falls_back: string | null; dependents: string[]; refreshes: string[]; unchecked: string[];
   };
 
+/** `guidance` and both messages are raw strings from the host. */
 export type PluginOutcome =
   | {
     type: 'listed'; installed: InstalledPlugin[]; starters: StarterRow[];
@@ -287,15 +311,27 @@ function sourceReview(value: unknown): SourceReview {
     bearer_env: optionalText(row['bearer_env']),
     tools: unique(list(row['tools'], (item) => {
       const tool = record(item);
-      return { name: text(tool['name']), approved: bool(tool['approved']) };
+      return { name: text(tool['name']), approved: bool(tool['approved']), added: bool(tool['added']) };
     }), (tool) => tool.name),
     dropped_tools: texts(row['dropped_tools']),
     used_by: texts(row['used_by']),
+    added: bool(row['added']),
   };
 }
 
 function sourceReviews(value: unknown): SourceReview[] {
   return unique(list(value, sourceReview), (source) => JSON.stringify([source.kind, source.label]));
+}
+
+function removedSources(value: unknown): RemovedSource[] {
+  return unique(list(value, (item) => {
+    const row = record(item);
+    return {
+      kind: member(row['kind'], SOURCE_KINDS, 'source kind'),
+      label: text(row['label']),
+      tools: texts(row['tools']),
+    };
+  }), (source) => JSON.stringify([source.kind, source.label]));
 }
 
 function keptSources(value: unknown): KeptSources {
@@ -331,6 +367,7 @@ function pluginReview(value: unknown, of: PluginPreview): PluginReview {
           return { title: text(panel['title']), added: bool(panel['added']) };
         }),
         removed_panels: texts(row['removed_panels']),
+        removed_sources: removedSources(row['removed_sources']),
         sources: sourceReviews(row['sources']),
         unchecked: texts(row['unchecked']),
         files: unique(list(row['files'], (item) => {
@@ -352,6 +389,7 @@ function pluginReview(value: unknown, of: PluginPreview): PluginReview {
         kept_sources: keptSources(row['kept_sources']),
         falls_back: optionalText(row['falls_back']),
         dependents: texts(row['dependents']),
+        refreshes: texts(row['refreshes']),
         unchecked: texts(row['unchecked']),
       };
   }

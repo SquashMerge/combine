@@ -4,7 +4,7 @@ import type { HostsSnapshot } from '../model/hosts';
 import type { HostId } from '../model/ids';
 import {
   type InstalledPlugin, type PluginOutcome, type PluginPreview, type PluginRefusalCode, type PluginReview,
-  type SourceReview,
+  type RemovedSource, type SourceReview,
   isPluginFolder, pluginHostTarget,
 } from '../model/pluginManagement';
 import { ManagementFailure } from '../model/spaceManagement';
@@ -14,8 +14,8 @@ import './plugins.css';
 /*
  * Every string from a host is shown through `visible`. Paths, file and skipped paths, panel
  * titles, names, labels, kinds, `env_names`, `bearer_env`, guidance and messages arrive raw.
- * A source's `command`, `url`, `cwd`, `details` and tool names arrive as the terminal prints them,
- * which `visible` leaves unchanged.
+ * A source's `command`, `url`, `cwd`, `details` and tool names, a removed source's included, arrive
+ * as the terminal prints them, which `visible` leaves unchanged.
  */
 const HIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Zl}\p{Zp}\u115F\u1160\u3164\uFFA0\u2800]|(?! )\p{Zs}/gu;
 
@@ -126,8 +126,9 @@ const ARROW_SCROLL_PX = 40;
 function onArrow(event: KeyboardEvent, frame: HTMLElement, asking: boolean): void {
   const target = event.target as HTMLElement;
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-  // These take the arrows themselves; a focused notice scrolls its own text.
-  if (target.matches('input, select, textarea, .plugins__notice')) return;
+  // These take the arrows themselves; a focused notice does when it has text to scroll.
+  if (target.matches('input, select, textarea')) return;
+  if (target.matches('.plugins__notice') && target.scrollHeight > target.clientHeight) return;
   const down = event.key === 'ArrowDown';
   const options = asking ? [] : [...frame.querySelectorAll<HTMLElement>('[data-plugins-option]')];
   if (options.length > 0) {
@@ -232,6 +233,12 @@ interface FolderDraft {
   selection: [number, number];
 }
 
+/**
+ * A click this soon after a failed, partial or unknown result was meant for the button that was
+ * under the pointer before the screen changed.
+ */
+export const LATE_CLICK_MS = 1000;
+
 const noFolder = (): FolderDraft => ({ text: '', focused: false, selection: [0, 0] });
 
 /** The Plugins screen: what a chosen host has installed, and every change to it through a review. */
@@ -239,6 +246,7 @@ export function Plugins(props: PluginsProps) {
   const { snapshot, onDismiss } = props;
   const [choice, setChoice] = useState({ hostId: props.initialHost, revision: 0 });
   const [notice, setNotice] = useState<PluginsNotice | null>(null);
+  const problemAt = useRef(-Infinity);
   const opening = useRef(props.initialReview);
   const hostSelect = useRef<HTMLSelectElement>(null);
   const folder = useRef(noFolder());
@@ -266,7 +274,7 @@ export function Plugins(props: PluginsProps) {
           const hostId = snapshot.hosts.find((entry) => entry.hostId === event.target.value)?.hostId ?? null;
           opening.current = null;
           folder.current = noFolder();
-          setNotice(null);
+          showNotice(null);
           setChoice((current) => ({ hostId, revision: current.revision + 1 }));
         }}
       >
@@ -278,6 +286,17 @@ export function Plugins(props: PluginsProps) {
     </label>
   );
   const shown = notice !== null && notice.hostId === choice.hostId ? notice : null;
+
+  function showNotice(next: PluginsNotice | null) {
+    problemAt.current = next?.error === true ? performance.now() : -Infinity;
+    setNotice(next);
+  }
+
+  /** Whether a click must not take the result away: Done and Reload list sit where confirm was. */
+  function strayClick(event: MouseEvent): boolean {
+    if (event.detail > 1) return true;
+    return event.detail === 1 && performance.now() - problemAt.current < LATE_CLICK_MS;
+  }
 
   if (host === undefined || target === null) {
     return (
@@ -293,7 +312,9 @@ export function Plugins(props: PluginsProps) {
               )}
             </div>
           </div>
-          <div className="confirm-actions"><button type="button" onClick={onDismiss}>Done</button></div>
+          <div className="confirm-actions">
+            <button type="button" onClick={(event) => { if (!strayClick(event)) onDismiss(); }}>Done</button>
+          </div>
         </div>
       </Frame>
     );
@@ -308,7 +329,8 @@ export function Plugins(props: PluginsProps) {
       selector={selector}
       folder={folder.current}
       notice={shown}
-      onNotice={setNotice}
+      onNotice={showNotice}
+      strayClick={strayClick}
       takeOpening={() => {
         const first = opening.current;
         opening.current = null;
@@ -337,12 +359,13 @@ type HostPluginsProps = Pick<PluginsProps, 'currentHosts' | 'isOpen' | 'enterHel
   folder: FolderDraft;
   notice: PluginsNotice | null;
   onNotice(notice: PluginsNotice | null): void;
+  strayClick(event: MouseEvent): boolean;
   takeOpening(): PluginsOpening | null;
 };
 
 function HostPlugins({
   hostId, hostName, connectionNumber, currentHosts, isOpen, enterHeld, port, selector, folder, notice,
-  onNotice, onDismiss, takeOpening,
+  onNotice, strayClick, onDismiss, takeOpening,
 }: HostPluginsProps) {
   const name = visible(hostName);
   const [list, setList] = useState<Listed | null>(null);
@@ -480,7 +503,7 @@ function HostPlugins({
         // A folder install approves nothing. Its source review waits to be asked for, so that it
         // never takes the place of the button just clicked.
         if (of.type === 'folder' && outcome.needs_approval) {
-          finish([`${line} Its sources need your approval.`, ...rest], false, { type: 'sources', target: review.target });
+          finish([`${line} Its sources need your attention.`, ...rest], false, { type: 'sources', target: review.target });
         } else finish([line, ...rest], false);
         return;
       }
@@ -630,8 +653,18 @@ function HostPlugins({
           </div>
         </div>
         <div className="confirm-actions">
-          <button type="button" data-testid="plugins-reload" onClick={() => { onNotice(null); load(); }}>Reload list</button>
-          <button ref={done} type="button" onClick={onDismiss}>Done</button>
+          <button
+            type="button"
+            data-testid="plugins-reload"
+            onClick={(event) => {
+              if (strayClick(event)) return;
+              onNotice(null);
+              load();
+            }}
+          >
+            Reload list
+          </button>
+          <button ref={done} type="button" onClick={(event) => { if (!strayClick(event)) onDismiss(); }}>Done</button>
         </div>
       </div>
       {view !== null && asked !== null && (
@@ -971,9 +1004,16 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean): R
         {installsOnly && unapproved && (
           <p>
             {offer === null ? "Its sources aren't approved yet. Use Review sources in the list."
-              : "Sources aren't approved here. You'll review them next."}
+              : "Sources aren't approved here. You can review them after installing."}
           </p>
         )}
+        {review.removed_sources.map((source) => (
+          <Removed
+            key={`${source.kind} ${source.label}`}
+            source={source}
+            kept={review.sources.some((now) => now.kind === source.kind && now.label === source.label)}
+          />
+        ))}
         <Unchecked names={review.unchecked} />
         {review.notes.map((note, index) => (
           <p key={index} className="plugins__note">
@@ -992,6 +1032,18 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean): R
     confirm: offered(label, verb[1]),
     danger: false,
   };
+}
+
+/** What an update stops using: a source, or only tools of one it keeps. */
+function Removed({ source, kept }: { source: RemovedSource; kept: boolean }) {
+  const { kind, label, tools } = source;
+  if (kept) return <p>No longer uses these <Host value={label} /> tools: <Names values={tools} />.</p>;
+  return (
+    <p>
+      No longer uses the {kind === 'cli' ? 'CLI source' : 'MCP server'} <Host value={label} />
+      {tools.length > 0 && <> (tools: <Names values={tools} />)</>}. Its approval, if it has one, stays.
+    </p>
+  );
 }
 
 function Unchecked({ names }: { names: readonly string[] }) {
@@ -1020,6 +1072,9 @@ function UninstallSummary({ review, hostName }: {
         </p>
       )}
       {review.dependents.length > 0 && <p>These plugins use it and may stop working: <Names values={review.dependents} />.</p>}
+      {review.refreshes.length > 0 && (
+        <p>These plugins have a panel that refreshes on its events: <Names values={review.refreshes} />.</p>
+      )}
       <Unchecked names={review.unchecked} />
       {kept.type === 'known' ? kept.labels.length > 0 && (
         <p>Still set up and approved on {hostName}: <Names values={kept.labels} />.</p>
@@ -1073,12 +1128,18 @@ function SourceBlock({ source, hostName, installsOnly }: {
   const all = source.tools.map((tool) => tool.name);
   const approved = source.tools.filter((tool) => tool.approved).map((tool) => tool.name);
   const unapproved = source.tools.filter((tool) => !tool.approved).map((tool) => tool.name);
+  // Every tool of a new source is new, which its heading says.
+  const added = source.added ? [] : source.tools.filter((tool) => tool.added).map((tool) => tool.name);
   const tools = (text: string, names: readonly string[]) =>
     names.length > 0 && <p>{text}: <Names values={names} />.</p>;
   const raw = (text: string, key?: number) => <p key={key} className="plugins__command" dir="ltr">{visible(text)}</p>;
   return (
     <section className="plugins__source" data-source={label} aria-labelledby={id}>
-      <h4 id={id}><Host value={label} /> · {kind === 'cli' ? 'CLI source' : 'MCP server'}</h4>
+      <h4 id={id}>
+        <Host value={label} /> · {kind === 'cli' ? 'CLI source' : 'MCP server'}
+        {source.added && <b> · New</b>}
+      </h4>
+      {tools('New tools', added)}
       {source.command !== null && raw(source.command)}
       {source.url !== null && raw(source.url)}
       {source.details.map((line, index) => raw(line, index))}
