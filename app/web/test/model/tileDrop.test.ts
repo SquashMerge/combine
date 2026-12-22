@@ -9,6 +9,7 @@ import {
   type DropZone,
   type MovePlan,
   type Rect,
+  currentSource,
   hasMoveTarget,
   moveGroupHeading,
   moveKind,
@@ -491,5 +492,23 @@ describe('hasMoveTarget', () => {
     expect(hasMoveTarget(tile('S', ['a', 'b']), tab('S', 'a'))).toBe(true);
     expect(hasMoveTarget(tile('S', ['a']), tab('S', 'a'))).toBe(false);
     expect(hasMoveTarget(tile('S', ['a', 'b']), whole('S', 'a'))).toBe(false);
+  });
+});
+
+describe('currentSource', () => {
+  it('keeps a tab only while its tile holds it', () => {
+    expect(currentSource(two, tab('S', 'a'), {})).toEqual(tab('S', 'a'));
+    expect(currentSource(two, tab('T', 'a'), {})).toBeNull();
+    expect(currentSource(two, tab('gone', 'a'), {})).toBeNull();
+  });
+
+  it('keeps a tile with the tab picked with it, else the one it shows now', () => {
+    expect(currentSource(two, whole('S', 'b'), { S: 'c' })).toEqual(whole('S', 'b'));
+    expect(currentSource(two, whole('S', 'x'), { S: 'c' })).toEqual(whole('S', 'c'));
+  });
+
+  it('drops a tile that is gone or empty', () => {
+    expect(currentSource(two, whole('gone', 'a'), {})).toBeNull();
+    expect(currentSource(tile('S', []), whole('S', 'a'), {})).toBeNull();
   });
 });

@@ -429,3 +429,21 @@ export function moveTargets(
 export function hasMoveTarget(root: LayoutNode, source: DragSource): boolean {
   return moveTargets(root, source).some((group) => group.options.length > 0);
 }
+
+/**
+ * The source as `root` still holds it, or null once its tab has left its tile, or the tile is gone
+ * or empty. A tile keeps the tab it was picked with while that tab is in it, and otherwise takes
+ * the one it shows now.
+ */
+export function currentSource(
+  root: LayoutNode,
+  source: DragSource,
+  activeTabs: Readonly<Dict<string>>,
+): DragSource | null {
+  const info = layoutTiles(root).get(source.tile);
+  if (info === undefined) return null;
+  if (source.kind === 'tab') return info.panels.includes(source.panel) ? source : null;
+  if (info.panels.includes(source.shown)) return source;
+  const shown = shownTab({ id: source.tile, ...info }, activeTabs);
+  return shown === null ? null : { ...source, shown };
+}
