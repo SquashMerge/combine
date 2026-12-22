@@ -164,8 +164,8 @@ fn wait_for_stored_ratio(work: &Path, ratio: f64) {
     }
 }
 
-/// Serves a project over real files, splits it and flushes, then leaves one pending
-/// `set_ratio(0.3)` at revision 2. Returns what the tests need.
+/// A server over a project's real files with a client watching it, as the helpers below leave
+/// them.
 struct Pending {
     server: daemon_support::LayoutServer,
     client: WireClient,
@@ -173,7 +173,8 @@ struct Pending {
     _scratch: ShortTempDir,
 }
 
-fn pending_ratio_change() -> Pending {
+/// Serves a project over real files and splits it into `main` | `side` at revision 1, flushed.
+fn flushed_split() -> Pending {
     let scratch = ShortTempDir::new();
     let fallback = scratch.path().join("spaces");
     let store = Arc::new(FsFileStore::with_fallback(&fallback));
@@ -190,6 +191,7 @@ fn pending_ratio_change() -> Pending {
         new_tile: "side".to_string(),
         ratio: Ratio::new(0.5).unwrap(),
         panel: None,
+        new_first: false,
     }];
     assert_eq!(mutate(&mut client, &space, 2, 0, split).layout_revision, 1);
     // An unwatch flushes. Its write runs on the layout lane, and the reply to the next watch
@@ -197,22 +199,61 @@ fn pending_ratio_change() -> Pending {
     client.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
     assert_eq!(watch(&mut client, &space, 3).layout_revision, 1);
     wait_for_stored_ratio(&server.work, 0.5);
-
-    let set = vec![LayoutOp::SetRatio {
-        leaves: vec!["main".to_string(), "side".to_string()],
-        ratio: Ratio::new(0.3).unwrap(),
-    }];
-    let reply = mutate(&mut client, &space, 4, 1, set);
-    assert_eq!(reply.layout_revision, 2);
-    assert_eq!(
-        stored_ratio(&server.work),
-        0.5,
-        "the change is still pending"
-    );
     Pending {
         _scratch: scratch,
         server,
         client,
+    }
+}
+
+/// [`flushed_split`] with one pending `set_ratio(0.3)` at revision 2.
+fn pending_ratio_change() -> Pending {
+    let mut p = flushed_split();
+    let space = p.server.work.to_str().unwrap().to_string();
+    let set = vec![LayoutOp::SetRatio {
+        leaves: vec!["main".to_string(), "side".to_string()],
+        ratio: Ratio::new(0.3).unwrap(),
+    }];
+    let reply = mutate(&mut p.client, &space, 4, 1, set);
+    assert_eq!(reply.layout_revision, 2);
+    assert_eq!(
+        stored_ratio(&p.server.work),
+        0.5,
+        "the change is still pending"
+    );
+    p
+}
+
+/// [`flushed_split`] with one pending split of `main` that puts the new tile `top` above it.
+fn pending_new_first_split() -> Pending {
+    let mut p = flushed_split();
+    let space = p.server.work.to_str().unwrap().to_string();
+    let split = vec![LayoutOp::SplitTile {
+        tile: "main".to_string(),
+        dir: SplitDirection::V,
+        new_tile: "top".to_string(),
+        ratio: Ratio::new(0.5).unwrap(),
+        panel: None,
+        new_first: true,
+    }];
+    assert_eq!(
+        mutate(&mut p.client, &space, 4, 1, split).layout_revision,
+        2
+    );
+    p
+}
+
+fn tile_ids(root: &LayoutNode) -> Vec<String> {
+    match root {
+        LayoutNode::Split { a, b, .. } => [tile_ids(a), tile_ids(b)].concat(),
+        LayoutNode::Tile { id, .. } => vec![id.clone()],
+    }
+}
+
+fn stored_tile_ids(node: &SplitNode) -> Vec<String> {
+    match node {
+        SplitNode::Split(split) => [stored_tile_ids(&split.a), stored_tile_ids(&split.b)].concat(),
+        SplitNode::Tile(tile) => vec![tile.id.as_str().to_string()],
     }
 }
 
@@ -237,6 +278,7 @@ fn dropping_a_fixture_with_an_unwritten_layout_leaves_no_folder_behind() {
         new_tile: "side".to_string(),
         ratio: Ratio::new(0.5).unwrap(),
         panel: None,
+        new_first: false,
     }];
     assert_eq!(mutate(&mut client, &space, 2, 0, split).layout_revision, 1);
     assert!(
@@ -302,6 +344,45 @@ fn outside_edit_to_same_field_wins_and_reports_dropped_change() {
     assert_eq!(stored_ratio(&p.server.work), 0.7, "nothing was re-applied");
 }
 
+#[test]
+fn new_first_split_rebases_over_a_disjoint_outside_edit() {
+    let mut p = pending_new_first_split();
+    outside_write(&p.server.work, &outside_json(0.7, &["p1"]));
+
+    let push = layout_reply(&p.client, None);
+    assert_eq!(push.layout_revision, 3);
+    assert_eq!(push.dropped, None, "a disjoint edit drops nothing");
+    assert_eq!(ratio_of(&push.root), 0.7, "the outside edit wins");
+    assert_eq!(tile_ids(&push.root), ["top", "main", "side"]);
+
+    assert!(p.server.server.shutdown().is_none());
+    assert_eq!(
+        stored_tile_ids(&stored(&p.server.work).root),
+        ["top", "main", "side"]
+    );
+}
+
+#[test]
+fn new_first_split_is_dropped_by_an_overlapping_outside_edit() {
+    let mut p = pending_new_first_split();
+    let restructured = r#"{"version":1,"root":{"type":"split","dir":"v","ratio":0.6,
+        "a":{"type":"tile","id":"main","panels":[],"active":null},
+        "b":{"type":"tile","id":"other","panels":[],"active":null}},"groups":[]}"#;
+    outside_write(&p.server.work, restructured);
+
+    let push = layout_reply(&p.client, None);
+    assert_eq!(push.layout_revision, 3);
+    assert_eq!(tile_ids(&push.root), ["main", "other"]);
+    let dropped = push.dropped.expect("the pending split is reported dropped");
+    assert_eq!(dropped.op_count, 1);
+
+    assert!(p.server.server.shutdown().is_none());
+    assert_eq!(
+        stored_tile_ids(&stored(&p.server.work).root),
+        ["main", "other"]
+    );
+}
+
 /// AC2 "a quit flushes immediately", on the path a normal client quit takes: the socket closes,
 /// the server sees `Closed`, and removing the connection unwatches its space (which flushes).
 #[test]
@@ -323,6 +404,7 @@ fn normal_connection_close_flushes_pending_layout() {
         new_tile: "side".to_string(),
         ratio: Ratio::new(0.5).unwrap(),
         panel: None,
+        new_first: false,
     }];
     assert_eq!(mutate(&mut client, &space, 2, 0, split).layout_revision, 1);
     assert!(!layout_path.exists(), "nothing is written before the close");
@@ -438,6 +520,7 @@ fn split_main() -> Vec<LayoutOp> {
         new_tile: "side".to_string(),
         ratio: Ratio::new(0.5).unwrap(),
         panel: None,
+        new_first: false,
     }]
 }
 

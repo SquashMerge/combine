@@ -37,6 +37,7 @@ function geometry(this: Element): DOMRect {
 
 type Point = [number, number];
 const center = (i: number): Point => [i * TILE_WIDTH + 200, 190];
+const leftEdge = (i: number): Point => [i * TILE_WIDTH + 20, 190];
 const rightEdge = (i: number): Point => [i * TILE_WIDTH + 380, 190];
 const bottomEdge = (i: number): Point => [i * TILE_WIDTH + 200, 320];
 const slotAt = (i: number, k: number): Point => [i * TILE_WIDTH + k * TAB_WIDTH + 10, 20];
@@ -170,6 +171,19 @@ describe('App drag and drop', () => {
       expect(written.at(-1)).toMatchObject({ focusedTile: 't-new', activeTabs: { 't-new': 'b' } });
     });
     expect(document.activeElement).toBe(document.body);
+  });
+
+  it('left edge puts the new tile first', async () => {
+    const { layoutPort } = await mountApp();
+    await dragTab('b', 0, 1, leftEdge(1));
+    expect(sentOps(layoutPort)).toEqual([
+      [
+        { op: 'split_tile', tile: 'T', dir: 'h', newTile: 't-new', ratio: 0.5, panel: null, newFirst: true },
+        { op: 'move_panel', panel: 'b', toTile: 't-new', index: 0 },
+      ],
+    ]);
+    await reply(layoutPort, split(tile('S', ['a']), split(tile('t-new', ['b']), tile('T', ['x']))));
+    expect(focusedTile()).toBe('t-new');
   });
 
   it('emptied source tile closes', async () => {

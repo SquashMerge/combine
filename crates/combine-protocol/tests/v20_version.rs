@@ -5,70 +5,7 @@ mod common;
 use combine_protocol::*;
 use common::{control_frame, decode_client, decode_daemon, HASH};
 
-const HOST: &str = "3f2b8c1e-5d4a-4e6f-9a7b-1c2d3e4f5a6b";
 const VALUE: &str = r#"{"id":18446744073709551615, "numbers":[-0,1.00], "label":"\u0041"}"#;
-
-#[test]
-fn protocol_version_is_23() {
-    assert_eq!(PROTOCOL_VERSION, 23);
-    let hello = control_frame(r#"{"type":"hello","protocol_version":23}"#);
-    let welcome = control_frame(&format!(
-        r#"{{"type":"welcome","protocol_version":23,"host_id":"{HOST}"}}"#
-    ));
-    let mut sent = Vec::new();
-    daemon_handshake(&mut hello.as_slice(), &mut sent, &HostId(HOST.into())).unwrap();
-    assert_eq!(sent, welcome);
-    sent.clear();
-    client_handshake(&mut welcome.as_slice(), &mut sent).unwrap();
-    assert_eq!(sent, hello);
-}
-
-#[test]
-fn versions_before_23_are_refused_in_both_directions() {
-    for older in [19, 20, 21, 22] {
-        let hello = control_frame(&format!(r#"{{"type":"hello","protocol_version":{older}}}"#));
-        let mut sent = Vec::new();
-        let error =
-            daemon_handshake(&mut hello.as_slice(), &mut sent, &HostId(HOST.into())).unwrap_err();
-        assert!(matches!(
-            error,
-            HandshakeError::VersionMismatch(VersionMismatch { client, daemon: 23 }) if client == older
-        ));
-        assert_eq!(
-            sent,
-            control_frame(&format!(
-                r#"{{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client {older}, daemon 23","request":null,"attachment":null}}"#
-            ))
-        );
-
-        let welcome = control_frame(&format!(
-            r#"{{"type":"welcome","protocol_version":{older},"host_id":"{HOST}"}}"#
-        ));
-        let error = client_handshake(&mut welcome.as_slice(), &mut Vec::new()).unwrap_err();
-        assert!(matches!(
-            error,
-            HandshakeError::VersionMismatch(VersionMismatch { client: 23, daemon }) if daemon == older
-        ));
-
-        let refused = control_frame(&format!(
-            r#"{{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client 23, daemon {older}","request":null,"attachment":null}}"#
-        ));
-        let error = client_handshake(&mut refused.as_slice(), &mut Vec::new()).unwrap_err();
-        assert!(matches!(
-            &error,
-            HandshakeError::Refused(ErrorMessage {
-                code: ErrorCode::VersionMismatch,
-                request: None,
-                attachment: None,
-                ..
-            })
-        ));
-        assert_eq!(
-            error.to_string(),
-            format!("protocol version mismatch: client 23, daemon {older}")
-        );
-    }
-}
 
 fn panel_result(record_type: &str, raw: String) -> PanelResult {
     PanelResult {

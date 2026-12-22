@@ -155,12 +155,17 @@ pub enum LayoutOp {
         to_tile: String,
         index: u32,
     },
+    /// Splits a tile. `tile` stays the split's `a` (left of `h`, above `v`) and the new tile is
+    /// `b`, unless `new_first` puts the new tile there instead (protocol 24). `ratio` is `a`'s
+    /// share either way. `new_first` is omitted when false; missing or `null` reads as false.
     SplitTile {
         tile: String,
         dir: SplitDirection,
         new_tile: String,
         ratio: Ratio,
         panel: Option<String>,
+        #[serde(skip_serializing_if = "is_false")]
+        new_first: bool,
     },
     CloseTile {
         tile: String,
@@ -177,6 +182,10 @@ pub enum LayoutOp {
     },
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Deserialize)]
 struct RawOp {
     op: String,
@@ -188,6 +197,7 @@ struct RawOp {
     index: Option<u32>,
     dir: Option<SplitDirection>,
     new_tile: Option<String>,
+    new_first: Option<bool>,
 }
 
 impl TryFrom<RawOp> for LayoutOp {
@@ -216,6 +226,7 @@ impl TryFrom<RawOp> for LayoutOp {
                 new_tile: raw.new_tile.ok_or_else(|| need("new_tile"))?,
                 ratio: raw.ratio.ok_or_else(|| need("ratio"))?,
                 panel: raw.panel,
+                new_first: raw.new_first.unwrap_or(false),
             }),
             "close_tile" => Ok(LayoutOp::CloseTile {
                 tile: raw.tile.ok_or_else(|| need("tile"))?,

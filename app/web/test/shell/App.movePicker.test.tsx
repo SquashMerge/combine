@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import type { SpaceManagementPort } from '../../src/ipc/port';
 import { type ClientState, defaultClientState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { LayoutNode, LayoutOp, LayoutSnapshot } from '../../src/model/layout';
@@ -43,7 +44,7 @@ function stored(): ClientState {
   };
 }
 
-async function mountApp(root: LayoutNode = TWO) {
+async function mountApp(root: LayoutNode = TWO, spaceManagementPort?: SpaceManagementPort) {
   const hosts = snapshot([host('mac', HOST_A, { kind: 'connected' }, [space(HOST_A, PATH), space(HOST_A, OTHER)])]);
   const layoutPort = new MemoryLayoutPort();
   const panelPort = new MemoryPanelPort();
@@ -64,6 +65,7 @@ async function mountApp(root: LayoutNode = TWO) {
       panelPort={panelPort}
       terminalPort={new MemoryTerminalPort()}
       newTileId={() => 't-new'}
+      {...(spaceManagementPort === undefined ? {} : { spaceManagementPort })}
     />,
   );
   await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
@@ -217,6 +219,18 @@ describe('App move picker', () => {
     cmdK();
     expect(palette()).toBeNull();
     expect(picker()).not.toBeNull();
+  });
+
+  it('"New space…" opens nothing while the picker is open, and opens once it is cancelled', async () => {
+    await mountApp(TWO, { request: () => new Promise(() => {}), hostsChanged: () => {} });
+    const management = () => screen.queryByRole('dialog', { name: 'New space' });
+    await openPicker('Move panel to…');
+    fireEvent.click(screen.getByTestId('space-new'), { detail: 1 });
+    expect(management()).toBeNull();
+    expect(picker()).not.toBeNull();
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
+    fireEvent.click(screen.getByTestId('space-new'), { detail: 1 });
+    expect(management()).not.toBeNull();
   });
 
   it('dropped as cancel on a space change', async () => {

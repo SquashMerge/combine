@@ -9,6 +9,7 @@ const split = (a: LayoutNode, b: LayoutNode): LayoutNode => ({ type: 'split', di
 
 const ROOT = split(tile('S', ['a', 'b']), split(tile('T', ['x']), tile('E', [])));
 const TAB: DragSource = { kind: 'tab', tile: 'S', panel: 'a' };
+const SIDES = ['New tile on the left', 'New tile on the right', 'New tile above', 'New tile below'];
 
 interface Setup {
   root?: LayoutNode;
@@ -53,9 +54,9 @@ describe('MovePicker', () => {
     mount();
     expect(screen.getByRole('dialog', { name: 'Move A to' })).not.toBeNull();
     expect(groups()).toEqual([
-      ['Tile 1: A (current)', ['New tile on the right', 'New tile below', 'One place right']],
-      ['Tile 2: X', ['New tile on the right', 'New tile below', 'Into this tile']],
-      ['Tile 3: empty', ['New tile on the right', 'New tile below', 'Into this tile']],
+      ['Tile 1: A (current)', [...SIDES, 'One place right']],
+      ['Tile 2: X', [...SIDES, 'Into this tile']],
+      ['Tile 3: empty', [...SIDES, 'Into this tile']],
     ]);
   });
 
@@ -86,27 +87,27 @@ describe('MovePicker', () => {
 
   it('keyboard', () => {
     const { onPick, onClose, opener } = mount();
-    expect(document.activeElement).toBe(option('S', 'New tile on the right'));
+    expect(document.activeElement).toBe(option('S', 'New tile on the left'));
     key('ArrowUp');
     expect(document.activeElement).toBe(option('E', 'Into this tile'));
     key('ArrowDown');
     key('ArrowDown');
-    expect(document.activeElement).toBe(option('S', 'New tile below'));
+    expect(document.activeElement).toBe(option('S', 'New tile on the right'));
     key('Tab', { shiftKey: true });
     key('Tab', { shiftKey: true });
     expect(document.activeElement).toBe(cancel());
     key('Tab');
-    expect(document.activeElement).toBe(option('S', 'New tile on the right'));
+    expect(document.activeElement).toBe(option('S', 'New tile on the left'));
     key('ArrowDown');
     // Enter on a focused button clicks it, with no pointer detail.
     fireEvent.click(document.activeElement as Element, { detail: 0 });
-    expect(onPick).toHaveBeenCalledExactlyOnceWith({ tile: 'S', zone: 'bottom' }, opener);
+    expect(onPick).toHaveBeenCalledExactlyOnceWith({ tile: 'S', zone: 'right' }, opener);
     expect(onClose).toHaveBeenCalledOnce();
   });
 
   it('keyboard refuses a held key and auto-repeat', () => {
     const { onPick } = mount({ keyHeld: true });
-    const first = option('S', 'New tile on the right');
+    const first = option('S', 'New tile on the left');
     expect(fireEvent.keyDown(first, { key: 'Enter', repeat: true })).toBe(false);
     fireEvent.click(first, { detail: 0 });
     expect(onPick).not.toHaveBeenCalled();
@@ -149,6 +150,6 @@ describe('MovePicker', () => {
     const { update } = mount();
     option('T', 'Into this tile').focus();
     update(split(tile('S', ['a', 'b']), tile('E', [])));
-    expect(document.activeElement).toBe(option('S', 'New tile on the right'));
+    expect(document.activeElement).toBe(option('S', 'New tile on the left'));
   });
 });
