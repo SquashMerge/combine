@@ -736,6 +736,87 @@ fn shared_first_and_later_pages_emit_receipts_without_refreshing_their_own_panel
 }
 
 #[test]
+fn a_catch_up_pages_emit_keeps_the_event_chain() {
+    let trust = Arc::new(FixedHostTrust::new());
+    let mut pages = panel(None);
+    pages["refresh"] = json!({"on_event":[{"topic":"agent/update","schema":{"type":"object"}}]});
+    pages["produces"] = json!("combine/row@1");
+    pages["paging"] = json!({"mode":"append","key":"/key"});
+    pages["columns"] = json!([{"id":"at","label":"At","type":"text"}]);
+    install(
+        &trust,
+        &manifest(
+            "build",
+            "pages",
+            pages,
+            json!({"ready":topic(json!({"type":"object","required":["key"]}), &["loader"])}),
+        ),
+        r#"export default async ctx => {
+            const key = ctx.page.cursor ?? "first";
+            await ctx.events.emit("plugin/build/ready", {key});
+            return {type:"combine/row@1", records:[{key,cells:{at:key}}],
+                    page:{next_cursor:key === "first" ? "second" : null,truncated:false}};
+        }"#,
+    );
+    let rig = rig(&trust);
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    create(&rig, &trust, "pages", "build@1/pages");
+    let first = last_id(&rig, "pages");
+    let DaemonMessage::PageRequested(reply) = ask(
+        &rig,
+        &mut client,
+        2,
+        ClientMessage::RequestPage(RequestPage {
+            request: RequestId(2),
+            space: rig.space.0.clone(),
+            panel: "pages".into(),
+            cursor: "second".into(),
+        }),
+    ) else {
+        unreachable!()
+    };
+    assert!(
+        matches!(reply.outcome, PageRequestedOutcome::Published { .. }),
+        "{reply:?}"
+    );
+
+    let trigger = rig
+        .panels
+        .emit(&rig.space, "agent/update", "{}", None)
+        .unwrap()
+        .unwrap();
+    status(&rig, "pages", |p| {
+        p.run
+            .as_ref()
+            .and_then(|run| run.last_good.as_ref())
+            .is_some_and(|good| good.result_id != first)
+    });
+
+    let events = plugin_events(&rig);
+    let keys: Vec<&str> = events.iter().map(|event| event.payload.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            r#"{"key":"first"}"#,
+            r#"{"key":"second"}"#,
+            r#"{"key":"first"}"#,
+            r#"{"key":"second"}"#
+        ]
+    );
+    let chain = |event: &BusEvent| -> Vec<u64> {
+        event.cause.as_ref().map_or_else(Vec::new, |cause| {
+            cause.chain().iter().map(|ancestor| ancestor.seq).collect()
+        })
+    };
+    let chains: Vec<Vec<u64>> = events.iter().map(chain).collect();
+    assert_eq!(
+        chains,
+        [vec![], vec![], vec![trigger.seq], vec![trigger.seq]]
+    );
+}
+
+#[test]
 fn standalone_and_sampled_lines_deny_emit_even_with_plugin_attribution() {
     let script = r#"
         async function denied(ctx) {
