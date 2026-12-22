@@ -117,6 +117,7 @@ impl World {
             &plugin,
             None,
             &cfg,
+            false,
             &mut Scripted::answering(true),
             &mut out,
             &mut err,
