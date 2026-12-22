@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::core::params::detail_overrides;
 use crate::core::selection::{NonNullSelectionValue, RefKey, SelectionStore};
-use crate::model::{PluginInstall, PluginRef};
+use crate::model::{HostSettings, PluginInstall, PluginRef};
 
 #[derive(Default)]
 pub(super) struct DetailModalTargets {
@@ -762,7 +762,8 @@ impl Scheduler {
                 &self.overlay,
                 &self.kinds,
             ));
-            views.push(target.view(&id, None, None));
+            // A target that has not run yet has not failed, so it names no source.
+            views.push(target.view(&id, None, None, None));
             targets.push(((space.clone(), id), target));
         }
         Ok(PreparedDetail { targets, views })
@@ -968,6 +969,7 @@ impl Scheduler {
         space: &SpaceId,
         owner: ConnectionId,
         handles: &[String],
+        settings: Option<&HostSettings>,
     ) -> Option<Vec<DetailModalView>> {
         handles
             .iter()
@@ -983,7 +985,7 @@ impl Scheduler {
                     .and_then(|id_num| self.selection.cache.get_by_id(space, id, id_num))
                     .map(|hit| &hit.value);
                 let pages = target.later_page_ids();
-                Some(entry.view(id, draw, Some(pages)))
+                Some(entry.view(id, draw, Some(pages), settings))
             })
             .collect()
     }
@@ -1306,7 +1308,13 @@ impl DetailTarget {
         }
     }
 
-    fn view(&self, id: &str, draw: Option<&LastGood>, pages: Option<Vec<u64>>) -> DetailModalView {
+    fn view(
+        &self,
+        id: &str,
+        draw: Option<&LastGood>,
+        pages: Option<Vec<u64>>,
+        settings: Option<&HostSettings>,
+    ) -> DetailModalView {
         let fill = self
             .panel
             .eval
@@ -1344,7 +1352,7 @@ impl DetailTarget {
             result.later_pages = pages.unwrap_or_default();
             result
         });
-        announcement.detail_view(&self.title)
+        announcement.detail_view(&self.title, settings)
     }
 }
 

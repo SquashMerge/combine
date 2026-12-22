@@ -52,13 +52,13 @@ use crate::core::{
     check_emit, classify_topic, dropped_notice, empty_with_errors_summary,
     execution_manifest_reply, finish_run, layout_snapshot, loader_events, merge_listened,
     ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
-    panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer, render,
-    resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn, ActionEffect,
-    ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience, AutomaticClear,
-    BuiltIn, BuiltInNote, CheckedPluginEvent, ClearReason, ClientRender, ConnectionId,
-    CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal,
-    EventAttribution, EventBus, EventDelivery, EventStreams, LastGood, LayoutEffect, LayoutOp,
-    Layouts, ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError,
+    panels_loading, panels_message_with_settings, parse_rfc3339_ms, payload_type, pin_answer,
+    render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
+    ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience,
+    AutomaticClear, BuiltIn, BuiltInNote, CheckedPluginEvent, ClearReason, ClientRender,
+    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver,
+    EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams, LastGood, LayoutEffect,
+    LayoutOp, Layouts, ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError,
     NonNullSelectionValue, PageRefusal, PageRunState, PanelAnnouncement, PanelApiError,
     PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends,
     PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry,
@@ -75,9 +75,9 @@ use crate::core::{
 use crate::core::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
-    parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, LayoutRevision,
-    Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile, SpaceId, TermEvent, TermInfo,
-    TileId,
+    parse_strict, ContentHash, EventCause, EventCursor, EventEmitter, EventSource, HostSettings,
+    LayoutRevision, Lifetime, Millis, PanelBody, PanelId, Provenance, SpaceFile, SpaceId,
+    TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     space_management_refused, BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError,
@@ -1141,6 +1141,8 @@ impl ResultOffer {
 struct PanelReadWorld<'a> {
     panels: &'a PanelStore,
     scheduler: &'a Scheduler,
+    /// The host's settings as the loaders run with them; `None` names no source to review.
+    settings: Option<&'a HostSettings>,
     now: Millis,
 }
 
@@ -5729,6 +5731,14 @@ impl Server {
         self.flush_armed = true;
     }
 
+    /// The host's settings as the loaders run with them: the last good ones while the file is
+    /// invalid. `None` for a server without them.
+    fn host_settings(&self) -> Option<Arc<HostSettings>> {
+        self.stream_host
+            .as_ref()
+            .map(|host| host.settings().settings)
+    }
+
     fn has_pending(&self, now: Millis) -> bool {
         let core = self.driver.core();
         self.conns.iter().any(|(conn, state)| {
@@ -5758,6 +5768,7 @@ impl Server {
                         &SpaceId(active.selection.space.clone()),
                         *conn,
                         &active.handles,
+                        self.host_settings().as_deref(),
                     ).is_some_and(|views| views != active.sent.views)
                 })
                 || state.page_asks_due
@@ -7547,9 +7558,11 @@ impl Server {
         self.stats.flush_pass(gap);
         let max_bytes = self.options.max_pull_bytes;
         let wall_ms = self.wall.now_unix_ms();
+        let settings = self.host_settings();
         let panel_world = PanelReadWorld {
             panels: &self.panels,
             scheduler: &self.scheduler,
+            settings: settings.as_deref(),
             now,
         };
         let detail_world = DetailWorld {
@@ -7803,6 +7816,7 @@ impl Server {
                             &SpaceId(active.selection.space.clone()),
                             conn,
                             &active.handles,
+                            settings.as_deref(),
                         )
                         .filter(|views| *views != active.sent.views)
                     {
@@ -8386,6 +8400,7 @@ fn result_answer(
         panels,
         scheduler,
         now,
+        ..
     } = world;
     let ResultOut {
         request,
@@ -8709,11 +8724,12 @@ fn panels_for(
     let PanelReadWorld {
         panels,
         scheduler,
+        settings,
         now,
     } = world;
     let (body, loading, announced) = bodies
         .entry((space.clone(), conn))
-        .or_insert_with(|| panels_body(panels, scheduler, space, conn, now));
+        .or_insert_with(|| panels_body(panels, scheduler, settings, space, conn, now));
     offered.push((conn, space.clone(), announced.clone()));
     state.panels_loading_sent = *loading;
     state.result_offers = body
@@ -8741,6 +8757,7 @@ fn panels_for(
 fn panels_body(
     panels: &PanelStore,
     scheduler: &Scheduler,
+    settings: Option<&HostSettings>,
     space: &SpaceId,
     conn: ConnectionId,
     now: Millis,
@@ -8752,7 +8769,7 @@ fn panels_body(
         Ok(list) => {
             let announced = scheduler.client_announcements(space, conn, now);
             (
-                panels_message(None, space, list, &announced),
+                panels_message_with_settings(None, space, list, &announced, settings),
                 false,
                 announced,
             )
@@ -9438,6 +9455,7 @@ mod tests {
                 let (panels, loading, _) = panels_body(
                     &self.server.panels,
                     &self.server.scheduler,
+                    None,
                     &self.space,
                     conn,
                     now,
@@ -10633,7 +10651,7 @@ mod tests {
             assert!(rig
                 .server
                 .scheduler
-                .detail_views(&rig.space, owner, std::slice::from_ref(handle))
+                .detail_views(&rig.space, owner, std::slice::from_ref(handle), None)
                 .is_none());
             assert!(rig
                 .server
@@ -14904,6 +14922,7 @@ mod tests {
                 PanelReadWorld {
                     panels: &rig.server.panels,
                     scheduler: &rig.server.scheduler,
+                    settings: None,
                     now,
                 },
                 &mut BTreeMap::new(),
