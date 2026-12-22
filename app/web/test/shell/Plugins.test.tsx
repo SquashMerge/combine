@@ -140,7 +140,7 @@ describe('the list', () => {
     const rows = [...document.querySelectorAll('[data-plugin]')].map((row) => row.textContent);
     expect(rows[0]).toContain('github 2.2.1 · Whole host');
     expect(rows[0]).toContain('Version 2.3.0 is available.');
-    expect(rows[0]).toContain('Needs your approval: gh, linear and 1 more');
+    expect(rows[0]).toContain('Needs your attention: gh, linear and 1 more');
     expect(rows[1]).toContain('linear 2.2.1 · Only /path/to/project');
     expect(rows[1]).toContain("Combine can't check the project folder.");
     expect(rows[1]).toContain('This copy differs from the one that ships with Combine.');

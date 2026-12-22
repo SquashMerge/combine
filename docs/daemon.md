@@ -141,6 +141,8 @@ Host mini
 
 ## Plugins and panel approvals
 
+The app's **Plugins** screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0.
+
 In the app, **Plugins…** installs, updates, uninstalls and approves sources for plugins on a host (see [guide.md](guide.md#the-plugins-screen)). On the host, these commands manage plugins and the approvals of plugin panels. All of them take `--config <path of daemon.json>` to name the directory of `trust.json` (default `~/.config/combine/`), and none has a flag that skips its question.
 
 ```

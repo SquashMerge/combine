@@ -895,7 +895,7 @@ function PluginRow({ plugin, hostName, askOn }: { plugin: InstalledPlugin; hostN
       {!orphan && update !== null && <p>Version <Host value={update} /> is available.</p>}
       {!orphan && plugin.needs_approval_count > 0 && (
         <p>
-          Needs your approval: <Names values={plugin.needs_approval} />
+          Needs your attention: <Names values={plugin.needs_approval} />
           {unnamed > 0 && ` and ${unnamed} more`}
         </p>
       )}

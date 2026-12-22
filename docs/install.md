@@ -326,7 +326,7 @@ When it worked, the reply contains `"type":"welcome"`, `"protocol_version":23` a
 ### Open your first panel
 
 1. In Combine, pick a space in the rail. If your host has no spaces yet, click **New space…** in the rail to create one in an existing project folder (or start an agent on the host with `~/.local/bin/herdr-core run --bg claude`).
-2. Click `+` on a tile (or split the tile first), choose **Plugin**, and pick a panel from a [starter](#starter-plugins) you installed (for example **Issues** under `github`), or **Built-in → Events** if you skipped starters. If no plugin is installed yet, the picker's **Open Plugins** button takes you to the Plugins screen.
+2. Click `+` on a tile (or split the tile first), choose **Plugin**, and pick a panel from a [starter](#starter-plugins) you installed (for example **Issues** under `github`), or **Built-in → Events** if you skipped starters. If no plugin is installed yet, set up a starter first (after 0.1.0, the picker's **Open Plugins** button takes you to the Plugins screen).
 3. If the panel needs space settings (such as Jira's site and project, or Linear's workspace and team), fill them in and save them for the space when prompted.
 4. When it worked: if the panel reads space settings you haven't approved yet, it shows **Untrusted** with a **Review and approve** button; once approved, it loads and shows **Current** with your data.
 

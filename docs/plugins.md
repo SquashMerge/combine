@@ -290,6 +290,8 @@ The starter format is strict v1 JSON (up to 64 KiB and 32 nesting levels). Both 
 
 ### 1. Install the plugin
 
+The app's **Plugins** screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0. On 0.1.0, use `combine plugin install` on the host.
+
 In the app, click **Plugins…**, choose the host, enter the folder's full path under **Install from a folder**, click **Review**, then **Install**. This installs for the whole host and approves no source. If the plugin needs sources, click **Review sources** afterwards.
 
 Or use the command line on the host, which you need for a new install for one project:
