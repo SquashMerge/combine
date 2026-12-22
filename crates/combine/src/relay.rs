@@ -459,7 +459,8 @@ fn relay_daemon(reader: &mut BufReader<UnixStream>) -> ! {
 #[cfg(test)]
 mod tests {
     use combine_protocol::{
-        EventCursor, EventEmitted, JsonRpcMessage, SpaceManagementOutcome, SpaceManagementResult,
+        EventCursor, EventEmitted, JsonRpcMessage, PluginManagementResult, PluginOutcome,
+        SpaceManagementOutcome, SpaceManagementResult,
     };
 
     use super::*;
@@ -483,6 +484,14 @@ mod tests {
         let (message, _) = DaemonMessage::decode(&frame).unwrap();
         assert!(mcp_line(&message).is_none());
 
+        let receipt = DaemonMessage::PluginManagementResult(PluginManagementResult {
+            request: RequestId(4),
+            result: PluginOutcome::Unknown {},
+        });
+        let frame = receipt.encode().unwrap();
+        let (message, _) = DaemonMessage::decode(&frame).unwrap();
+        assert!(mcp_line(&message).is_none());
+
         let json_rpc = DaemonMessage::Mcp(Mcp {
             message: JsonRpcMessage::new("{\r\n\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}".into())
                 .unwrap(),
@@ -495,6 +504,7 @@ mod tests {
         for text in [
             br#"{"type":"emit_event","request":4,"space":"/work","panel":"issues","result_id":1,"topic":"plugin/issues/chosen","payload":{}}"#.as_slice(),
             br#"{"type":"space_management","request":4,"host_id":"h","instance":"i","op":{"type":"inventory"}}"#,
+            br#"{"type":"plugin_management","request":4,"host_id":"h","op":{"type":"list"}}"#,
         ] {
             let Line::Frame(frame) = classify_line(text) else {
                 panic!("expected an opaque MCP frame");

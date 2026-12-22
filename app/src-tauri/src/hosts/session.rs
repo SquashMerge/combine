@@ -1570,6 +1570,7 @@ mod tests {
                     announcement: None,
                     selection_empty: false,
                     failed_generation: None,
+                    source_approval: None,
                 },
             }],
         })

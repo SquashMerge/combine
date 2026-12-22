@@ -49,6 +49,7 @@ fn plugin_entry() -> PanelSummary {
             }),
             selection_empty: false,
             failed_generation: None,
+            source_approval: None,
         }),
     }
 }

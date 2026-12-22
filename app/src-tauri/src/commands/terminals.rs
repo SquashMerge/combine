@@ -184,6 +184,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::McpOpened(_)
             | DaemonMessage::Mcp(_)
             | DaemonMessage::SpaceManagementResult(_)
+            | DaemonMessage::PluginManagementResult(_)
             | DaemonMessage::Data(_) => return None,
         })
     }

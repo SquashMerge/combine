@@ -3559,7 +3559,8 @@ impl Server {
                     | ClientMessage::SetDisplay(_)
                     | ClientMessage::RequestOwnership(_)
                     | ClientMessage::Input(_)
-                    | ClientMessage::AutomaticReply(_)) => {
+                    | ClientMessage::AutomaticReply(_)
+                    | ClientMessage::PluginManagement(_)) => {
                         self.driver.core_mut().client_message(conn, message, now)
                     }
                 }
