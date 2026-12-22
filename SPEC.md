@@ -3794,8 +3794,9 @@ crates/
     src/adapters/sources/           CLI runner (`CliRunner`) and stream runner (`StreamCliRunner`); and, from M4-M2 (#224), the MCP client for `ctx.mcp` and the broker's MCP side (`McpBroker`: the waits, deadlines and tasks around core's MCP admission, which keeps the state and reads no clock)
     src/adapters/loader/            JS runtimes: QuickJS (rquickjs); the vendored Pele and binder (`vendor/binder.js`, built by `tools/build-binder`); the record-schema host validator (K1 #215); the DiagramCheck and ViewCheck adapters; the LoaderEngine adapter (the loader isolate and the stream lane) and `@combine/loader`
     src/adapters/fs/                file store, git probe, project folder checks, scratch store, daemon config, host settings (settings.json watch), host trust (trust.json watch, plugin store), the file watch loop those two watches share, host ID, ID reservation, safe writes, watcher
+    src/adapters/plugin_host.rs     runs the `combine` installed beside the daemon for one of the app's plugin requests (the plugin helper)
     src/core/                       spaces, attachment logs, ownership, panels, layout, space events, event delivery, loader output (record types, registry, checks), kinds (the kind file's checks and hashes, the built-in `combine/` kinds and their registry), canonical JSON, CLI and MCP sources (approval, args, cache, dedup, backoff, permits), streams (the stream lifecycle, its line limits and appends), plugins, the plugin listing and space settings edits, parameters, trust (the execution manifest and approvals) and the run scheduler, cache, generations
-    src/ports/                      traits core needs: TerminalBackend, GitProbe, SourceRunner, StreamRunner, CliSources, McpSources, McpRunner, SettingsWatch, HostTrust, Monotonic, LoaderEngine, DiagramCheck, ViewCheck, FileStore, ProjectDirs, HostDirectories, ScratchStore, WallClock, CallerIdentity
+    src/ports/                      traits core needs: TerminalBackend, GitProbe, SourceRunner, StreamRunner, CliSources, McpSources, McpRunner, SettingsWatch, HostTrust, Monotonic, LoaderEngine, DiagramCheck, ViewCheck, FileStore, ProjectDirs, HostDirectories, ScratchStore, WallClock, CallerIdentity, PluginHost (`ports/plugin_host.rs`)
     src/model/                      plain data shared by core, ports and adapters
     src/testing/                    in-memory fakes (backend, file store, diagram check, scratch store, wall clock, caller identity, source runner, stream runner, settings, host trust, held loader engine, monotonic clock), test helpers (wire client, short temp directories) and the in-process test daemon (`PanelServer`) that composes the server for the daemon's and the shim's tests (test-support feature)
     tests/
@@ -3842,6 +3843,7 @@ Each rule says what checks it today. `rules.toml` checks layer direction between
 | --- | --- |
 | Core never references an adapter | `rules.toml`: adapters sit above core (order 2 vs 3); core to adapter is upward and deviates |
 | Adapters don't call each other | `rules.toml`: each adapter is its own layer at the same order; peers are forbidden |
+| The daemon runs its own CLI only from `adapters/plugin_host.rs`; plugin installs, uninstalls and source grants asked for by the app are carried out by that CLI, not by daemon code | `rules.toml` (adapter peers) and review |
 | Ports and model never reach into core or adapters | `rules.toml`: shared layer; shared to ordered deviates |
 | Renderers never import `ipc/` or a Tauri package | `rules.toml`: renderers and `ipc/` are peers, and the Tauri packages (TypeScript and JavaScript) are assigned to `ipc/` |
 | Core, ports and model do no I/O (`std::fs`, `std::process`, `std::net`, their tokio versions) | `tools/arch-guard` |

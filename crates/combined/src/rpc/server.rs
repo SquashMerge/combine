@@ -25,10 +25,11 @@ use combine_protocol::{
     GetPanelResult, HostId, JsonRpcMessage, Kind, KindDefinition, Layout, Mcp, McpOpen, McpOpened,
     PageRefusalCode, PageRequested, PageRequestedOutcome, PanelApproved, PanelClosed, PanelKind,
     PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened,
-    PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus,
-    Renderer, ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh,
-    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode,
-    SpaceManagementResult, SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
+    PanelResultAppend, PanelState, Panels, PinPanel, PluginManagement, PluginManagementResult,
+    PluginOutcome, PluginRefusalCode, RecordsJson, RemoveTerminal, RenderStatus, Renderer,
+    ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh, SpaceManagement,
+    SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult,
+    SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -44,6 +45,7 @@ use super::layout_lane::{LayoutIo, LayoutOutcome, LayoutQueued, LayoutWork, Watc
 use super::mcp_channel::{self, ChannelStart, McpLink, Offer};
 use super::panel_calls::{PanelCall, PanelHandle};
 use super::panel_lane::{LaneOutcome, PanelIo};
+use super::plugin_management::{self, PluginConnection, PluginDone, PluginLane};
 use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
@@ -192,6 +194,8 @@ struct ConnState {
     /// Replies to `end_terminal` and `remove_terminal`, in the order they arose.
     terminal_out: VecDeque<DaemonMessage>,
     management: ManagementConnection,
+    /// Its replies share `management`'s queue and unread count.
+    plugins: PluginConnection,
     /// The connection's MCP channel, once its `mcp_open` was accepted. Dropping it closes the
     /// channel.
     mcp: Option<McpLink>,
@@ -403,6 +407,10 @@ struct ManagementDone {
 
 fn management_receipt(request: RequestId, result: SpaceManagementOutcome) -> DaemonMessage {
     DaemonMessage::SpaceManagementResult(SpaceManagementResult { request, result })
+}
+
+fn plugin_receipt(request: RequestId, result: PluginOutcome) -> DaemonMessage {
+    DaemonMessage::PluginManagementResult(PluginManagementResult { request, result })
 }
 
 fn management_directories(
@@ -1157,6 +1165,7 @@ enum LayoutOut {
 
 enum Wake {
     Management(ManagementDone),
+    Plugins(PluginDone),
     Shutdown,
     Accept(io::Result<UnixStream>),
     Inbox(ConnEvent),
@@ -1470,6 +1479,7 @@ type Checking = FuturesUnordered<BoxFuture<'static, CheckDone>>;
 struct Server {
     driver: Driver,
     management: ManagementLane,
+    plugins: PluginLane,
     terminals: TerminalList,
     host_id: HostId,
     ids: IdReservation,
@@ -1697,6 +1707,7 @@ pub async fn serve_watched(
         host_trust,
         scheduler: scheduler_settings,
         streams,
+        plugin_host,
     } = parts;
     let Watched { watch, list } = watched;
     let file_store_for_lane = Arc::clone(&file_store);
@@ -1747,6 +1758,10 @@ pub async fn serve_watched(
     let (inbox_tx, inbox) = mpsc::channel(INBOX);
     let event_host = host_id.clone();
     let event_limits = options.events;
+    #[cfg(not(feature = "test-support"))]
+    let plugin_offer_ttl = plugin_management::PLUGIN_OFFER_TTL;
+    #[cfg(feature = "test-support")]
+    let plugin_offer_ttl = options.plugin_offer_ttl;
     let mut housekeeping = tokio::time::interval(options.housekeeping);
     housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut watch_retry =
@@ -1755,6 +1770,7 @@ pub async fn serve_watched(
     let mut server = Server {
         driver,
         management: ManagementLane::new(host_directories),
+        plugins: PluginLane::new(plugin_host, Arc::clone(&mcp_audit), plugin_offer_ttl),
         terminals,
         host_id,
         ids,
@@ -3046,6 +3062,7 @@ impl Server {
                 accepted = self.listener.accept() => Wake::Accept(accepted.map(|(stream, _)| stream)),
                 Some(event) = self.inbox.recv() => Wake::Inbox(event),
                 Some(done) = self.management.running.next(), if !self.management.running.is_empty() => Wake::Management(done),
+                Some(done) = self.plugins.running.next(), if !self.plugins.running.is_empty() => Wake::Plugins(done),
                 () = std::future::poll_fn(|cx| self.driver.poll_event(cx, clock.now())) => Wake::Driver,
                 item = next_item(&mut self.watch), if self.watch.is_some() => Wake::Watch(item),
                 item = next_item(&mut self.changes), if self.changes.is_some() => Wake::File(item),
@@ -3083,6 +3100,7 @@ impl Server {
                 }
                 Wake::Inbox(event) => self.handle_event(event),
                 Wake::Management(done) => self.finish_management(done),
+                Wake::Plugins(done) => self.finish_plugins(done),
                 Wake::Driver => {}
                 Wake::Watch(Some(event)) => {
                     self.terminals.apply_event(&event);
@@ -3265,6 +3283,7 @@ impl Server {
                         {
                             state.management.offer = None;
                         }
+                        state.plugins.expire(now.into_std());
                     }
                 }
                 Wake::WatchRetry => self.retry_watches(),
@@ -3371,6 +3390,7 @@ impl Server {
                 spawn_out: VecDeque::new(),
                 terminal_out: VecDeque::new(),
                 management,
+                plugins: PluginConnection::default(),
                 panel_out: VecDeque::new(),
                 selection_out: VecDeque::new(),
                 detail: DetailConnection::default(),
@@ -3463,6 +3483,7 @@ impl Server {
                         );
                     }
                     ClientMessage::SpaceManagement(manage) => self.manage_spaces(conn, manage),
+                    ClientMessage::PluginManagement(manage) => self.manage_plugins(conn, manage),
                     ClientMessage::GetPanel(get) => self.get_panel(conn, get),
                     ClientMessage::GetPanelResult(get) => self.get_panel_result(conn, get),
                     ClientMessage::GetKind(get) => self.get_kind(conn, get),
@@ -3559,8 +3580,7 @@ impl Server {
                     | ClientMessage::SetDisplay(_)
                     | ClientMessage::RequestOwnership(_)
                     | ClientMessage::Input(_)
-                    | ClientMessage::AutomaticReply(_)
-                    | ClientMessage::PluginManagement(_)) => {
+                    | ClientMessage::AutomaticReply(_)) => {
                         self.driver.core_mut().client_message(conn, message, now)
                     }
                 }
@@ -3597,6 +3617,7 @@ impl Server {
                 state.terminal_out.clear();
                 state.management.close();
                 state.management.replies.clear();
+                state.plugins.retire_offer();
                 state.panel_out.clear();
                 state.selection_out.clear();
                 state.detail.kinds.clear();
@@ -3657,6 +3678,87 @@ impl Server {
         }
     }
 
+    /// Counts a management or plugin reply the connection is now owed, or closes a connection
+    /// that has left too many unread.
+    fn admit_management_reply(&mut self, conn: ConnectionId) -> bool {
+        let Some(state) = self.conns.get(&conn) else {
+            return false;
+        };
+        let limit = self.options.watch_answer_limit.min(MANAGEMENT_REPLIES);
+        let unread = &state.management.wire.replies;
+        if unread.load(Ordering::SeqCst) >= limit {
+            eprintln!(
+                "combined: connection {} left {limit} management replies unread; disconnecting",
+                conn.0
+            );
+            self.driver.core_mut().disconnect(conn, self.clock.now());
+            self.remove(conn);
+            return false;
+        }
+        unread.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// The app's plugin requests. An MCP channel is an agent's, so it is refused here, and no
+    /// MCP tool or loader reaches the lane any other way.
+    fn manage_plugins(&mut self, conn: ConnectionId, manage: PluginManagement) {
+        if !self.admit_management_reply(conn) {
+            return;
+        }
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let PluginManagement {
+            request,
+            host_id,
+            op,
+        } = manage;
+        let open = state.management.wire.open.load(Ordering::SeqCst);
+        let answered = if state.mcp.is_some() || !open || host_id != self.host_id {
+            Some(plugin_management::refused(PluginRefusalCode::Unavailable))
+        } else {
+            self.plugins.start(conn, &mut state.plugins, request, op)
+        };
+        if let Some(result) = answered {
+            state
+                .management
+                .replies
+                .push_back(plugin_receipt(request, result));
+        }
+    }
+
+    fn finish_plugins(&mut self, done: PluginDone) {
+        let connection = self.conns.get_mut(&done.conn).filter(|state| {
+            !state.closing
+                && state.mcp.is_none()
+                && state.management.wire.open.load(Ordering::SeqCst)
+        });
+        let finished = self
+            .plugins
+            .finish(done, connection.map(|state| &mut state.plugins));
+        if finished.committed {
+            self.reread_host_trust();
+            // A grant or an install can change what any space's panels and plugins say.
+            let watched: Vec<SpaceId> = self
+                .conns
+                .keys()
+                .filter_map(|conn| self.layouts.watched(*conn).cloned())
+                .collect();
+            for space in watched {
+                self.mark_panel_watchers(&space);
+                self.mark_plugin_watchers(&space);
+            }
+        }
+        if let Some((request, result)) = finished.reply {
+            if let Some(state) = self.conns.get_mut(&finished.conn) {
+                state
+                    .management
+                    .replies
+                    .push_back(plugin_receipt(request, result));
+            }
+        }
+    }
+
     fn manage_spaces(&mut self, conn: ConnectionId, manage: SpaceManagement) {
         use SpaceManagementOp::{
             ConfirmEndRecovery, InspectSpace, PreviewClose, PreviewEndRecovery,
@@ -3674,14 +3776,13 @@ impl Server {
         if replacing {
             management.retire_offer();
         }
-        let limit = self.options.watch_answer_limit.min(MANAGEMENT_REPLIES);
-        if management.wire.replies.load(Ordering::SeqCst) >= limit {
-            eprintln!("combined: connection {} left {limit} space management replies unread; disconnecting", conn.0);
-            self.driver.core_mut().disconnect(conn, self.clock.now());
-            self.remove(conn);
+        if !self.admit_management_reply(conn) {
             return;
         }
-        management.wire.replies.fetch_add(1, Ordering::SeqCst);
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let management = &mut state.management;
         let backend = self.driver.backend();
         let access = management_access(&manage.op);
         let watched = match &manage.op {

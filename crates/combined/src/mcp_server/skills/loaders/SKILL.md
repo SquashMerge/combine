@@ -141,13 +141,13 @@ To show records to the user without a plugin, `create_panel` with `renderer` "re
 - `pending`: not approved yet.
 - `changed`: its definition changed since it was approved, so it doesn't run until approved again.
 
-A `pending` or `changed` source answers `not_approved`. Only the user approves a source, with `combine approvals approve <label>` in their own terminal. No tool can.
+A `pending` or `changed` source answers `not_approved`. Only the user approves a source, in the app or with `combine approvals approve <label>`. No tool can.
 
 ## Streaming a log
 
 A plugin panel whose type produces `combine/log@1` can tail a live source instead of re-running.
 
-- The source is a CLI allowlist entry with `"mode": "stream"` in the host's `settings.json`. Only the user adds and approves entries, with `combine approvals approve <label>` in their own terminal. Name the label in your plugin's `capabilities.cli`. A stream entry has no `output`, `timeout_ms` or `ttl_ms`, and `ctx.cli.run` refuses it with `not_approved`.
+- The source is a CLI allowlist entry with `"mode": "stream"` in the host's `settings.json`. Only the user adds entries, and approves them in the app or with `combine approvals approve <label>`. Name the label in your plugin's `capabilities.cli`. A stream entry has no `output`, `timeout_ms` or `ttl_ms`, and `ctx.cli.run` refuses it with `not_approved`.
 - In `load`, call `ctx.cli.stream(label, args)` once. It returns nothing and starts nothing. When `load` succeeds, its result is the base that the stream's lines are appended to: return a snapshot (often the last lines, read with a run entry) or `ok("combine/log@1", [])`.
 - Optionally `export async function onLines(ctx, lines)`. `lines` is an array of up to 100 `{ at, text }`, oldest first: `at` is when the daemon read the line, and `text` is the line with control characters escaped as `\uXXXX`, cut at 4 KiB. Return an array of at most 100 `combine/log@1` records. It has 100 ms and `ctx.params`; `ctx.cli.run` answers `not_approved` and `ctx.cli.stream` throws. Without `onLines`, each line becomes `{ at, text }`.
 - Keep one mapping function and call it from both `load` (on the snapshot) and `onLines`. In `run_loader`, `ctx.cli.stream` throws a `TypeError`: wrap the call in `try`/`catch` when you test there.

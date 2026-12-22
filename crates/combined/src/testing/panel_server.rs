@@ -26,8 +26,8 @@ use crate::core::{
 use crate::mcp_server::McpAudit;
 use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
 use crate::ports::{
-    CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, NoHostTrust, NoSettings,
-    ScratchStore, SettingsWatch, StreamRunner, TerminalBackend,
+    CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, NoHostTrust, NoPluginHost,
+    NoSettings, PluginHost, ScratchStore, SettingsWatch, StreamRunner, TerminalBackend,
 };
 use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle, StreamParts};
 use crate::wiring::ids::IdReservation;
@@ -87,6 +87,8 @@ pub struct PanelServerConfig {
     pub stream_lane: Option<Arc<dyn LoaderEngine>>,
     /// The streams' limits; `None` is production's.
     pub stream_limits: Option<StreamLimits>,
+    /// The plugin helper; `None` manages nothing.
+    pub plugin_host: Option<Arc<dyn PluginHost>>,
 }
 
 impl Default for PanelServerConfig {
@@ -106,6 +108,7 @@ impl Default for PanelServerConfig {
             stream_runner: None,
             stream_lane: None,
             stream_limits: None,
+            plugin_host: None,
         }
     }
 }
@@ -452,6 +455,7 @@ fn launch_server(
     let stream_runner = config.stream_runner.clone();
     let stream_lane = config.stream_lane.clone();
     let stream_limits = config.stream_limits.clone();
+    let plugin_host = config.plugin_host.clone();
     let wall = fixtures.wall.clone();
     let scratch = fixtures.scratch.clone();
     let timing = config.timing;
@@ -497,6 +501,7 @@ fn launch_server(
             parts.mcp_audit = audit;
             parts.host_trust = host_trust.unwrap_or_else(|| Arc::new(NoHostTrust));
             parts.scheduler = scheduler.unwrap_or_else(SchedulerSettings::production);
+            parts.plugin_host = plugin_host.unwrap_or_else(|| Arc::new(NoPluginHost));
             parts.streams = Some(StreamParts {
                 runner: stream_runner.unwrap_or_else(|| Arc::new(FakeStreamRunner::new())),
                 lane: stream_lane.unwrap_or_else(|| Arc::new(ScriptedLinesEngine::new())),

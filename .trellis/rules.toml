@@ -87,6 +87,13 @@ order = 2
 paths = ["crates/combined/src/adapters/fs.rs", "crates/combined/src/adapters/fs/**"]
 external = [{ language = "rust", package = "notify", stdlib = false }]
 
+# Runs the `combine` installed beside the daemon for one plugin request. The only adapter that
+# starts Combine's own CLI; it interprets no trust or settings file.
+[layers.adapter-plugin-host]
+app = "combined"
+order = 2
+paths = ["crates/combined/src/adapters/plugin_host.rs", "crates/combined/src/adapters/plugin_host/**"]
+
 # Spaces, panels, layout, trust, scheduling, cache, generations. Talks to the world only
 # through ports.
 [layers.daemon-core]

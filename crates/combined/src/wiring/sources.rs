@@ -25,6 +25,8 @@ pub(super) struct ManagedSourceWiring {
     pub streams: Arc<dyn StreamRunner>,
     pub mcp: Arc<dyn McpRunner>,
     pub mcp_sources: Arc<dyn McpSources>,
+    /// Reads settings.json again now, without waiting for the watch.
+    pub reread_settings: Box<dyn Fn() + Send + Sync>,
 }
 
 /// Starts the settings watch, if configured, and builds the CLI broker and stream runner.
@@ -36,7 +38,7 @@ pub fn build(
     home: Option<PathBuf>,
     wall: Arc<dyn WallClock>,
 ) -> SourceWiring {
-    let settings = watch_settings(settings);
+    let (settings, _) = watch_settings(settings);
     let streams = Arc::new(StreamCliRunner::new(home.clone(), Arc::new(FsProjectDirs)));
     let sources = build_broker(&settings, home, wall, Arc::new(DisabledMcpRunner));
     SourceWiring {
@@ -53,7 +55,7 @@ pub(super) fn build_with_mcp(
     mcp_spawner: Arc<dyn McpProcessSpawner>,
     #[cfg(feature = "test-support")] https_fixture: Option<crate::adapters::sources::HttpsFixture>,
 ) -> ManagedSourceWiring {
-    let settings = watch_settings(settings);
+    let (settings, reread_settings) = watch_settings(settings);
     let streams = Arc::new(StreamCliRunner::new(home.clone(), Arc::new(FsProjectDirs)));
     let mcp = ManagedMcpRunner::new(home.clone(), mcp_spawner);
     #[cfg(feature = "test-support")]
@@ -69,17 +71,28 @@ pub(super) fn build_with_mcp(
         settings,
         streams,
         mcp,
+        reread_settings,
     }
 }
 
-fn watch_settings(path: Option<PathBuf>) -> Arc<dyn SettingsWatch> {
+type Reread = Box<dyn Fn() + Send + Sync>;
+
+pub(super) fn rereader(watch: Arc<FsSettingsWatch>) -> Reread {
+    Box::new(move || watch.reread())
+}
+
+fn watch_settings(path: Option<PathBuf>) -> (Arc<dyn SettingsWatch>, Reread) {
     match path {
-        Some(path) => Arc::new(FsSettingsWatch::start(path)),
+        Some(path) => {
+            let watch = Arc::new(FsSettingsWatch::start(path));
+            let reread = rereader(Arc::clone(&watch));
+            (watch, reread)
+        }
         None => {
             eprintln!(
                 "combined: HOME is not set and no --config was given, so there is no settings.json: no CLI source runs"
             );
-            Arc::new(NoSettings)
+            (Arc::new(NoSettings), Box::new(|| {}))
         }
     }
 }

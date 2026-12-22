@@ -286,7 +286,13 @@ fn write_side(
                     results_unwritten.fetch_sub(results, Ordering::SeqCst);
                     let receipts = messages
                         .iter()
-                        .filter(|msg| matches!(msg, DaemonMessage::SpaceManagementResult(_)))
+                        .filter(|msg| {
+                            matches!(
+                                msg,
+                                DaemonMessage::SpaceManagementResult(_)
+                                    | DaemonMessage::PluginManagementResult(_)
+                            )
+                        })
                         .count();
                     management.replies.fetch_sub(receipts, Ordering::SeqCst);
                     batches_unwritten.fetch_sub(1, Ordering::SeqCst);
