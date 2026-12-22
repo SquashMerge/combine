@@ -93,7 +93,7 @@ fn ask(shown: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> io::Result<
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
-const SETTINGS_LOCK: &str = ".settings.json.lock";
+pub(crate) const SETTINGS_LOCK: &str = ".settings.json.lock";
 
 /// The lock file beside `settings` that `combine approvals` holds while it compares and
 /// replaces settings.json, so two of its writers never both replace the same file.

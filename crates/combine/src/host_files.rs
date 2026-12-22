@@ -3,7 +3,7 @@
 //! writer holds the lock, writes and syncs the new file beside the old, then re-reads the old,
 //! compares it with what it was shown, and only then renames the new one over it.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,22 @@ pub fn lock_beside(path: &Path, lock_name: &str) -> io::Result<File> {
         .open(lock_path(path, lock_name))?;
     lock.lock()?;
     Ok(lock)
+}
+
+/// [`lock_beside`] without the wait: `None` when another writer holds the lock.
+pub fn try_lock_beside(path: &Path, lock_name: &str) -> io::Result<Option<File>> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path(path, lock_name))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
 }
 
 /// Stages a replacement under the writer lock, then compares the observed bytes (or
@@ -170,7 +186,8 @@ fn write_temp(temp: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Stricter path, snapshot and staging operations used by the two-document setup writer.
 pub(crate) mod setup {
     use super::{open_for_read, parent_dir};
-    use std::fs::{self, File, Metadata, OpenOptions};
+    use std::fmt;
+    use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
     use std::io::{self, Read, Seek, Write};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
@@ -198,6 +215,23 @@ pub(crate) mod setup {
 
     pub(crate) fn changed() -> io::Error {
         io::Error::new(io::ErrorKind::WouldBlock, "path or contents changed")
+    }
+
+    /// Another writer holds the lock. It reads as any other wait that would be needed, and
+    /// [`is_held`] tells it apart from a changed path.
+    #[derive(Debug)]
+    struct Held;
+
+    impl fmt::Display for Held {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            io::Error::from(io::ErrorKind::WouldBlock).fmt(f)
+        }
+    }
+
+    impl std::error::Error for Held {}
+
+    pub(crate) fn is_held(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Held>())
     }
 
     pub(crate) fn regular(path: &Path) -> io::Result<Option<Identity>> {
@@ -383,7 +417,10 @@ pub(crate) mod setup {
                 _file: file,
             };
             lock.check()?;
-            lock._file.try_lock().map_err(io::Error::from)?;
+            lock._file.try_lock().map_err(|e| match e {
+                TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, Held),
+                TryLockError::Error(e) => e,
+            })?;
             lock.check()?;
             Ok(lock)
         }

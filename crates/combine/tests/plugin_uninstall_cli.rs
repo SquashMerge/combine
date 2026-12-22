@@ -7,6 +7,8 @@ use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use combine_cli::approvals::{Confirm, ConfirmError};
 use combine_cli::plugins;
@@ -229,7 +231,7 @@ fn an_uninstall_removes_the_record_and_its_copy_and_keeps_approvals_and_sources(
   removes the install record, and the installed copy unless another install uses it
   panels already placed stay where they are and show \"Plugin missing\"
   used by, and may stop working: acme
-  still set up and approved: jira-search, linear
+  still set up and approved: cli jira-search, mcp linear
   if you install the same files again, panels you approved before run without asking
 "
     );
@@ -574,5 +576,111 @@ fn a_copy_that_cannot_be_deleted_is_reported() {
             folder.display()
         )
     );
+    assert!(scene.installs().is_empty());
+}
+
+#[test]
+fn plugins_that_refresh_on_its_events_are_named() {
+    let scene = Scene::new();
+    let mut emits = jira("1.0.0");
+    emits["events"] = json!({ "created": {
+        "description": "An issue was made", "emitters": ["loader"], "schema": { "type": "object" }
+    } });
+    scene.install(&emits, None);
+    let mut listens = consumer("listens");
+    listens["panels"]["mine"] = json!({
+        "title": "Listens", "produces": "combine/issue@1", "loader": "l.js",
+        "refresh": { "on_event": [{ "topic": "plugin/jira/created" }] }
+    });
+    scene.install(&listens, None);
+
+    let mut confirm = Scripted::answering(false);
+    scene.uninstall("jira", None, &mut confirm);
+    assert!(
+        confirm.shown[0].contains("  refreshes on its events: listens\n"),
+        "{}",
+        confirm.shown[0]
+    );
+    assert!(
+        !confirm.shown[0].contains("may stop working"),
+        "{}",
+        confirm.shown[0]
+    );
+}
+
+#[test]
+fn a_project_with_its_own_copy_is_not_a_dependent_of_the_host_copy() {
+    let scene = Scene::new();
+    let own = scene.project("own");
+    let uses = scene.project("uses");
+    jira_with_a_kind(&scene, None);
+    jira_with_a_kind(&scene, Some(&own));
+    scene.install(&consumer("acme"), Some(&own));
+    scene.install(&consumer("beta"), Some(&uses));
+    let mut confirm = Scripted::answering(false);
+    scene.uninstall("jira", None, &mut confirm);
+    assert!(
+        confirm.shown[0].contains("  used by, and may stop working: beta\n"),
+        "{}",
+        confirm.shown[0]
+    );
+}
+
+#[test]
+fn an_unreadable_host_copy_is_not_promised_as_the_fallback() {
+    let scene = Scene::new();
+    let project = scene.project("proj");
+    let host = scene.install(&jira("1.1.0"), None);
+    scene.install(&jira("1.2.0"), Some(&project));
+    fs::remove_dir_all(scene.cfg().join("plugins").join(host)).unwrap();
+    let shown = scene.removed("jira", Some(&project));
+    assert!(!shown.contains("instead"), "{shown}");
+    assert!(shown.contains("Plugin missing"), "{shown}");
+}
+
+#[test]
+fn one_label_used_by_both_kinds_is_kept_twice() {
+    let scene = Scene::new();
+    let mut both = jira("1.0.0");
+    both["capabilities"] = json!({ "cli": ["linear"], "mcp": ["linear/list_issues"] });
+    scene.install(&both, None);
+    let settings = approved_settings().replace("jira-search", "linear");
+    let mut value: Value = serde_json::from_str(&settings).unwrap();
+    let parsed = combine_cli::settings::parse(&settings).unwrap();
+    value["approvals"]["linear"] = json!(parsed.entries()[0].definition_hash);
+    fs::write(scene.cfg().join("settings.json"), value.to_string()).unwrap();
+    let shown = scene.removed("jira", None);
+    assert!(
+        shown.contains("  still set up and approved: cli linear, mcp linear\n"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn uninstall_waits_while_another_command_holds_the_trust_lock() {
+    let scene = Scene::new();
+    scene.install(&jira("1.2.0"), None);
+    let before = scene.trust();
+    let lock = fs::File::options()
+        .write(true)
+        .open(scene.cfg().join(".trust.json.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let cfg = scene.cfg();
+    let waiting = thread::spawn(move || {
+        plugins::uninstall::run(
+            "jira",
+            None,
+            &cfg,
+            &mut Scripted::answering(true),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+    });
+    thread::sleep(Duration::from_millis(500));
+    assert!(!waiting.is_finished(), "it didn't wait for the lock");
+    assert_eq!(scene.trust(), before);
+    drop(lock);
+    assert_eq!(waiting.join().unwrap(), 0);
     assert!(scene.installs().is_empty());
 }

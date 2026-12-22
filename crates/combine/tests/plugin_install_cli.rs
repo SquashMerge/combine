@@ -1581,16 +1581,17 @@ fn the_default_prompt_is_a_summary() {
             "install jira 1.2.0 for this host
   panels: Issues
   sources: {sources}
-  files: 2 (add --show-files to list them)
+  files: 2 (add --show-files to see every file, panel type, kind and event, any skipped files and what changed)
   plugin hash: {}
 Installing approves no source. Use combine approvals for those marked not approved.
 ",
             scene.hash()
         )
     };
+    let not_set_up = "Those marked not set up aren't in settings.json; add them there first.\n";
     assert_eq!(
         confirm.shown,
-        [summary("cli jira-search (not approved: not set up)")]
+        [summary("cli jira-search (not set up)") + not_set_up]
     );
 
     let mut detailed = Scripted::answering(false);
@@ -1635,14 +1636,146 @@ fn an_update_summary_names_what_changes() {
         "reinstall jira for this host: 1.2.0 -> 2.0.0
   panels: Issues, New
   panels added: New
-  sources: cli jq (not approved: not set up)
-  files: 4 (add --show-files to list them)
+  sources: cli jq (not set up)
+  sources and tools changed: + cli jq; - cli jira-search
+  files: 4 (add --show-files to see every file, panel type, kind and event, any skipped files and what changed)
   plugin hash: {}
   note: new major version: panels made with jira@1 show \"Plugin missing\" until you add them again
   note: projects that pin jira 1.2.0 in .workspace/plugins.lock.json stop running it until the pin is changed
 Installing approves no source. Use combine approvals for those marked not approved.
+Those marked not set up aren't in settings.json; add them there first.
 ",
         scene.hash()
     );
     assert_eq!(confirm.shown, [expected]);
+}
+
+/// A manifest of `jira` with these panel types and capabilities.
+fn declaring(release: &str, panels: &[&str], capabilities: Value) -> String {
+    let panels: serde_json::Map<String, Value> = panels
+        .iter()
+        .map(|name| {
+            let panel = json!({
+                "title": name, "produces": "combine/issue@1",
+                "loader": "panels/issue-list/loader.js"
+            });
+            ((*name).to_owned(), panel)
+        })
+        .collect();
+    json!({
+        "version": 1, "name": "jira", "release": release,
+        "capabilities": capabilities, "panels": panels
+    })
+    .to_string()
+}
+
+fn summary_of(scene: &Scene) -> String {
+    let mut confirm = Scripted::answering(false);
+    scene.run(None, false, &mut confirm);
+    confirm.shown.remove(0)
+}
+
+#[test]
+fn an_mcp_source_names_its_tools_in_every_state() {
+    let scene = Scene::new();
+    let tools = json!({ "mcp": ["linear/list_issues", "linear/save_issue"] });
+    scene.write("plugin.json", &declaring("1.2.0", &["issues"], tools));
+    let server = r#"{"label":"linear","transport":"http","url":"https://example.invalid/mcp"}"#;
+    let hash = combine_cli::settings::McpServer::parse(server)
+        .unwrap()
+        .definition_hash;
+    let stale = "0".repeat(64);
+    fs::create_dir_all(scene.cfg()).unwrap();
+    for (approval, state) in [
+        (None, "not approved"),
+        (
+            Some((&hash, json!(["list_issues", "save_issue"]))),
+            "approved",
+        ),
+        (
+            Some((&hash, json!(["list_issues"]))),
+            "not approved: tool save_issue",
+        ),
+        (
+            Some((&stale, json!(["list_issues"]))),
+            "not approved: changed since approval",
+        ),
+    ] {
+        let mut settings = format!(r#"{{"version":1,"mcp":{{"servers":[{server}]}}}}"#);
+        if let Some((hash, tools)) = approval {
+            let mut value: Value = serde_json::from_str(&settings).unwrap();
+            value["mcp"]["approvals"] = json!({ "linear": { "hash": hash, "tools": tools } });
+            settings = value.to_string();
+        }
+        fs::write(scene.cfg().join("settings.json"), settings).unwrap();
+        let shown = summary_of(&scene);
+        let line = format!("  sources: mcp linear: list_issues, save_issue ({state})\n");
+        assert!(shown.contains(&line), "{shown}");
+        assert!(!shown.contains("not set up"), "{shown}");
+    }
+    fs::remove_file(scene.cfg().join("settings.json")).unwrap();
+    let shown = summary_of(&scene);
+    assert!(
+        shown.contains("  sources: mcp linear: list_issues, save_issue (not set up)\n"),
+        "{shown}"
+    );
+    assert!(shown.ends_with("add them there first.\n"), "{shown}");
+}
+
+#[test]
+fn an_update_summary_names_dropped_sources_tools_and_panels() {
+    let scene = Scene::new();
+    let before = json!({ "cli": ["jira-search"], "mcp": ["linear/list_issues"] });
+    scene.write(
+        "plugin.json",
+        &declaring("2.0.0", &["issues", "board"], before),
+    );
+    assert_eq!(scene.install(None, &mut Scripted::answering(true)).code, 0);
+    let after = json!({ "mcp": ["linear/save_issue"] });
+    scene.write("plugin.json", &declaring("1.0.0", &["issues"], after));
+    let shown = summary_of(&scene);
+    for line in [
+        "  panels removed: board\n",
+        "  sources and tools changed: - cli jira-search; + mcp linear/save_issue; - mcp linear/list_issues\n",
+        "  note: older major version: panels made with jira@2 show \"Plugin missing\" until you add them again\n",
+    ] {
+        assert!(shown.contains(line), "{line:?} in {shown}");
+    }
+    assert!(!shown.contains("new major"), "{shown}");
+
+    let hash = fs::read_dir(scene.cfg().join("plugins"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::remove_file(hash.join("plugin.json")).unwrap();
+    let shown = summary_of(&scene);
+    assert!(
+        shown.contains("  the installed files can't be read, so what changes isn't known\n"),
+        "{shown}"
+    );
+    assert!(!shown.contains("sources and tools changed"), "{shown}");
+}
+
+#[test]
+fn an_update_summary_notes_changed_kind_contracts() {
+    let list = setting("selected_issue", r#"{"type":"object"}"#);
+    let scene = kinds_scene(
+        &acme(r#"["list","own"]"#, ""),
+        &[("list", &list), ("own", OWN)],
+    );
+    assert_eq!(scene.install(None, &mut Scripted::answering(true)).code, 0);
+    scene.write("kinds/own.json", &OWN.replace("append", "snapshot"));
+    scene.write(
+        "plugin.json",
+        &acme(r#"["list","own"]"#, "").replace("1.0.0", "1.1.0"),
+    );
+    let shown = summary_of(&scene);
+    assert!(
+        shown.contains(
+            "  note: kind contracts changed (acme/own); panels already placed may ask for approval again\n"
+        ),
+        "{shown}"
+    );
 }

@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use combine_protocol::{KeptSources, PluginReview, SourceState};
+use combine_protocol::{KeptSources, PluginReview, SourceKind, SourceState};
 
 use super::{
     clean_store, exit_code, failed, find_install, lock_trust, read_installed, read_trust, refused,
@@ -21,13 +21,17 @@ use super::{
 };
 use crate::approvals::{quote_word, Confirm, ConfirmError};
 use crate::kinds::Kind;
+use crate::plugin_manifest::RefreshPolicy;
 use crate::plugin_store::{self, PLUGINS_DIR};
+use crate::settings::Settings;
 use crate::trust_file::{PluginInstall, Scope, TrustFile};
 
 /// An uninstall as it was reviewed.
 pub(super) struct Planned {
     pub(super) review: PluginReview,
     pub(super) shown: Shown,
+    /// The plugins with a panel type that refreshes on an event of the removed one.
+    refreshes: Vec<String>,
 }
 
 /// What [`remove`] left behind once the record was gone.
@@ -55,18 +59,24 @@ fn not_installed(file: &TrustFile, scope: &Scope, name: &str) -> Stop {
     Stop::Refused(message)
 }
 
-/// The sources the removed copy declares that stay approved.
-fn kept_sources(trust_dir: &Path, copy: Option<&Installed>) -> KeptSources {
+/// The sources the removed copy declares that stay approved, each named with its kind.
+fn kept_sources(settings: Option<&Settings>, copy: Option<&Installed>) -> KeptSources {
     let Some(copy) = copy else {
         return KeptSources::CopyUnusable {};
     };
-    let Some(settings) = review::read_settings(trust_dir) else {
+    let Some(settings) = settings else {
         return KeptSources::SettingsUnusable {};
     };
-    let labels: BTreeSet<String> = review::declared_sources(&copy.manifest, Some(&settings))
+    let labels: BTreeSet<String> = review::declared_sources(&copy.manifest, Some(settings))
         .into_iter()
         .filter(|source| matches!(source.state, SourceState::Approved | SourceState::AddTools))
-        .map(|source| source.label)
+        .map(|source| {
+            let kind = match source.kind {
+                SourceKind::Cli => "cli",
+                SourceKind::Mcp => "mcp",
+            };
+            format!("{kind} {}", source.label)
+        })
         .collect();
     KeptSources::Known {
         labels: labels.into_iter().collect(),
@@ -93,46 +103,82 @@ fn depends_on(
     })
 }
 
+/// Whether `copy` has a panel type that refreshes on an event of `removed` which the copy used
+/// instead doesn't declare.
+fn refreshes_on(copy: &Installed, removed: &str, remaining: Option<&Installed>) -> bool {
+    let prefix = format!("plugin/{removed}/");
+    copy.manifest.panels.values().any(|panel| {
+        let RefreshPolicy::OnEvent { triggers } = &panel.refresh else {
+            return false;
+        };
+        triggers.iter().any(|trigger| {
+            trigger.topic.starts_with(&prefix)
+                && !remaining.is_some_and(|used| used.manifest.events.contains_key(&trigger.topic))
+        })
+    })
+}
+
 /// Reads what uninstalling `name` from `scope` would do. It writes nothing.
 pub(super) fn plan(trust_dir: &Path, scope: &Scope, name: &str) -> Step<Planned> {
     let (_, current) = read_trust(&trust_dir.join(TRUST_FILE))?;
-    let Some(install) = find_install(&current, scope, name) else {
-        return Err(not_installed(&current, scope, name));
+    let settings = review::read_settings(trust_dir);
+    plan_from(trust_dir, &current, settings.as_ref(), scope, name)
+}
+
+/// [`plan`] against the trust.json and settings.json the caller has read, with no `settings`
+/// when that file can't be used.
+pub(super) fn plan_from(
+    trust_dir: &Path,
+    current: &TrustFile,
+    settings: Option<&Settings>,
+    scope: &Scope,
+    name: &str,
+) -> Step<Planned> {
+    let Some(install) = find_install(current, scope, name) else {
+        return Err(not_installed(current, scope, name));
     };
     let copy = read_installed(trust_dir, install);
+    let same_major = |other: &PluginInstall| other.release.major == install.release.major;
     let host = match scope {
         Scope::Host => None,
-        Scope::Project(_) => find_install(&current, &Scope::Host, name)
-            .filter(|host| host.release.major == install.release.major),
+        Scope::Project(_) => find_install(current, &Scope::Host, name)
+            .filter(|host| same_major(host))
+            .and_then(|host| Some((host, read_installed(trust_dir, host)?))),
     };
-    let remaining = host
-        .and_then(|host| read_installed(trust_dir, host))
-        .map(|host| host.kinds);
+    let remaining = host.as_ref().map(|(_, copy)| copy);
     let mut dependents = BTreeSet::new();
+    let mut refreshes = BTreeSet::new();
     let mut unchecked = BTreeSet::new();
     // A project's install is seen only by that project's panels, so only the plugins of the
-    // host and of the same project can use it.
+    // host and of the same project can use it. The host copy is unseen in a project that has
+    // its own copy at the same major.
     let others = current.plugins().iter().filter(|other| {
         other.name != name
-            && (*scope == Scope::Host || other.scope == Scope::Host || other.scope == *scope)
+            && match scope {
+                Scope::Host => !find_install(current, &other.scope, name)
+                    .is_some_and(|own| other.scope != Scope::Host && same_major(own)),
+                Scope::Project(_) => other.scope == Scope::Host || other.scope == *scope,
+            }
     });
     for other in others {
-        match read_installed(trust_dir, other) {
-            None => {
-                unchecked.insert(other.name.clone());
-            }
-            Some(used_by) if depends_on(&used_by, install, remaining.as_ref()) => {
-                dependents.insert(other.name.clone());
-            }
-            Some(_) => {}
+        let Some(used_by) = read_installed(trust_dir, other) else {
+            unchecked.insert(other.name.clone());
+            continue;
+        };
+        if depends_on(&used_by, install, remaining.map(|copy| &copy.kinds)) {
+            dependents.insert(other.name.clone());
+        }
+        if refreshes_on(&used_by, name, remaining) {
+            refreshes.insert(other.name.clone());
         }
     }
     Ok(Planned {
+        refreshes: refreshes.into_iter().collect(),
         review: PluginReview::Uninstall {
             target: review::target(name, scope),
             release: install.release.to_string(),
-            kept_sources: kept_sources(trust_dir, copy.as_ref()),
-            falls_back: host.map(|host| host.release.to_string()),
+            kept_sources: kept_sources(settings, copy.as_ref()),
+            falls_back: host.map(|(host, _)| host.release.to_string()),
             dependents: dependents.into_iter().collect(),
             unchecked: unchecked.into_iter().collect(),
         },
@@ -146,8 +192,20 @@ pub(super) fn plan(trust_dir: &Path, scope: &Scope, name: &str) -> Step<Planned>
 /// Under the trust lock, removes the record that was `shown` and then the store folders no
 /// install names. A refusal means the record changed and nothing was written.
 pub(super) fn remove(trust_dir: &Path, scope: &Scope, name: &str, shown: &Shown) -> Step<Removed> {
+    let lock = lock_trust(trust_dir, &trust_dir.join(TRUST_FILE))?;
+    let removed = remove_locked(trust_dir, scope, name, shown)?;
+    drop(lock);
+    Ok(removed)
+}
+
+/// [`remove`] for a caller that holds the trust lock.
+pub(super) fn remove_locked(
+    trust_dir: &Path,
+    scope: &Scope,
+    name: &str,
+    shown: &Shown,
+) -> Step<Removed> {
     let path = trust_dir.join(TRUST_FILE);
-    let lock = lock_trust(trust_dir, &path)?;
     let (first, current) = read_trust(&path)?;
     let install = find_install(&current, scope, name)
         .filter(|install| shown_of(Some(install)).as_ref() == Some(shown));
@@ -173,7 +231,6 @@ pub(super) fn remove(trust_dir: &Path, scope: &Scope, name: &str, shown: &Shown)
             clean_store(&store, &next);
         }
     }
-    drop(lock);
     let folder = store.join(hash);
     let named = next.plugins().iter().any(|install| install.hash == hash);
     let gone = matches!(
@@ -240,7 +297,13 @@ fn uninstall(
         None => Scope::Host,
     };
     let planned = plan(trust_dir, &scope, name)?;
-    match confirm.confirm(&review::summary(&planned.review, true)) {
+    let refreshes = (!planned.refreshes.is_empty())
+        .then(|| format!("refreshes on its events: {}", planned.refreshes.join(", ")));
+    match confirm.confirm(&review::summary(
+        &planned.review,
+        true,
+        refreshes.as_deref(),
+    )) {
         Ok(true) => {}
         Ok(false) => return refused("not uninstalled; nothing changed"),
         Err(ConfirmError::NoTerminal) => {
@@ -280,4 +343,39 @@ pub fn run(
 ) -> u8 {
     let outcome = uninstall(name, project, trust_dir, confirm, out);
     exit_code(outcome, err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_files;
+    use combined::testing::ShortTempDir;
+
+    #[test]
+    fn an_edit_while_the_uninstall_is_staged_is_not_overwritten() {
+        let dir = ShortTempDir::new();
+        let path = dir.path().join(TRUST_FILE);
+        let install = PluginInstall {
+            scope: Scope::Host,
+            name: "jira".to_owned(),
+            release: crate::plugin_manifest::Release::parse("1.0.0").unwrap(),
+            hash: "a".repeat(64),
+            at_ms: 1,
+        };
+        let file = TrustFile::empty().with_install(install.clone()).unwrap();
+        fs::write(&path, file.encode()).unwrap();
+        let outside = path.clone();
+        host_files::staging::during(move || fs::write(&outside, "edited").unwrap());
+        let outcome = remove(
+            dir.path(),
+            &Scope::Host,
+            "jira",
+            &shown_of(Some(&install)).unwrap(),
+        );
+        assert!(matches!(
+            outcome,
+            Err(Stop::Refused(message)) if message == "trust.json changed; run uninstall again"
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+    }
 }
