@@ -6,7 +6,7 @@ Combine has three parts:
 - **`combine`**, the CLI on the same machines. It holds `combine mcp` (the agents' MCP shim), `combine approvals`, `combine plugin setup`, `combine plugin install` and `combine trust`.
 - **Combine**, the desktop app. It runs where you sit (a *client*) and reaches each agent host's daemon over SSH, or over a Unix socket on the same machine.
 
-One machine can be both an agent host and a client. Install herdr-core, `combined`, `combine` and the daemon service on each agent host, then install the desktop app on your client and list your hosts in `hosts.json`.
+One machine can be both an agent host and a client. To go from nothing to a working panel, follow steps 1 through 7 in order: install herdr-core, `combined`, `combine`, any starter plugins you want, and the daemon service on each agent host; then install the desktop app on your client, add your hosts to `hosts.json`, and place your first panel.
 
 `SPEC.md` is the design; [daemon.md](daemon.md) covers running the daemon from source on macOS; [guide.md](guide.md) covers everyday use once Combine is running.
 
@@ -46,6 +46,8 @@ Set `HC_VERSION=0.1.23` to pick a specific version, and run `herdr-core update` 
 ~/.local/bin/herdr-core server status
 ```
 
+When it worked, `herdr-core server status` exits 0 and reports that the core is running.
+
 On Linux, herdr-core runs the core as a systemd user service and turns on lingering, so it keeps running after you log out.
 
 ## 2. Install `combined` and `combine`
@@ -75,6 +77,8 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 Keep the subshell on its own: if you place it to the left of `&&` or `||`, or inside an `if`, the shell ignores `set -e` and runs later steps even after a failure.
 
+When it worked, `install-cli` prints `Installed combine, combined and starter plugins in <path>`, and the last two lines print `combined 0.1.0 (protocol 23)` and `combine 0.1.0 (protocol 23)`.
+
 Put `$HOME/.local/bin` on your `PATH`, or invoke `$HOME/.local/bin/combine` directly. The helper allows only one install at a time in that directory. If an interrupted installer left an empty `.combine-install.lock` there, remove it with `rmdir` only after checking that no installer is running. The helper stages the copies before replacing the installed artifacts, but the two binaries and starter tree do not change as one transaction. If the helper reports an incomplete install, check the error and rerun `sh ./install-cli` from a freshly unpacked, verified archive. A CLI with missing or mismatched starter resources refuses setup.
 
 On macOS, files downloaded with a browser are quarantined (`curl` does not set the flag). If macOS refuses to run a binary, clear the flag: `xattr -d com.apple.quarantine ~/.local/bin/combined ~/.local/bin/combine`.
@@ -95,7 +99,9 @@ combine plugin setup linear
 - **Jira:** installs the Jira issue list and detail panels; review the `acli` definitions for Jira and the `gh` definition for looking up a selected GitHub pull request.
 - **Linear:** installs the Linear issue list and detail panels; review the HTTPS MCP server and its exact `list_issues`, `get_issue` and `list_comments` tool grants.
 
-Each command shows the bundled release, panels, sources and pending grants, then asks once before installing or updating anything. Add `--show-files` to review individual files. Setup doesn't sign in to providers, place panels, or approve their execution manifests or space settings. See [the provider walkthroughs](guide.md#starter-plugins) for prerequisites and first use.
+Each command shows the bundled release, panels, sources and pending grants, then asks once before installing or updating anything. Add `--show-files` to review individual files. When it worked, setup prints `Plugin installed/updated; source settings updated: <name> <release> (plugin hash <hash>)` (or `Up to date: <name> <release> (plugin hash <hash>)` if already current). Setup doesn't sign in to providers, place panels, or approve their execution manifests or space settings. See [the provider walkthroughs](guide.md#starter-plugins) for prerequisites (including signing in to `gh` or `acli`, or setting the Linear API key on the daemon) and first use.
+
+**Manual install (alternative):** `combine plugin setup` is only for the three shipped starters at host scope. To install a third-party plugin, install a plugin for one project only (`--project <path>`), or manage host allowlist entries by hand, install the plugin folder with `combine plugin install <dir>` and approve sources with `combine approvals` or `combine approvals mcp`. See [plugins.md](plugins.md) and each starter's `README.md` under `plugins/`.
 
 **After upgrading Combine**, use the same archive installer and rerun setup for the starters you use. An intact, identical install with unchanged source definitions reports **Up to date** without a prompt or writes. Setup doesn't restore an unchanged revoked grant; follow its manual approval instructions if you want the grant back. If setup reports that it installed the plugin but couldn't update the source settings, fix the reported error and rerun to review the remaining changes. If the installed plugin store is damaged, follow the command's repair instructions rather than treating it as up to date.
 
@@ -103,7 +109,7 @@ Setup changes the host install only. A project install of the matching major win
 
 ## 3. Configure the daemon (optional)
 
-`combined` reads `~/.config/combine/daemon.json` if it exists. With no file, every default applies, and the defaults fit a normal install. Every field is optional and every path must be absolute:
+`combined` reads `~/.config/combine/daemon.json` if it exists. With no file, every default applies and fits a normal install — skip this step if you don't need custom paths. Every field is optional and every path must be absolute:
 
 ```json
 {
@@ -147,6 +153,8 @@ launchctl print "gui/$(id -u)/com.squashmerge.combined" | head -20
 tail ~/Library/Logs/combined.log
 ```
 
+When it worked, `launchctl print` shows `state = running`, `~/Library/Logs/combined.log` has no exit 2 or exit 3 errors, and `~/Library/Application Support/com.squashmerge.combined/combined.sock` exists.
+
 launchd starts the daemon with a minimal environment, so it uses the default herdr-core socket unless `daemon.json` names another one.
 
 - **Restart after an upgrade:** `launchctl kickstart -k gui/$(id -u)/com.squashmerge.combined`
@@ -164,6 +172,8 @@ systemctl --user enable --now combined.service
 systemctl --user status combined.service
 journalctl --user -u combined.service -n 20
 ```
+
+When it worked, `systemctl --user status` shows `active (running)`, the journal has no exit 2 or exit 3 errors, and `~/Library/Application Support/com.squashmerge.combined/combined.sock` exists.
 
 A systemd user service receives `XDG_RUNTIME_DIR`, so it finds the default core's socket the same way herdr-core does. For the daemon to keep running after you log out (as herdr-core does), lingering must be on; herdr-core enables it automatically, and you can check with `loginctl show-user "$USER" -p Linger`.
 
@@ -247,6 +257,8 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 The Debian package and the AppImage carry `LICENSE` and `THIRD-PARTY-NOTICES.txt` in the app's folder under `/usr/lib/`.
 
+When the app install worked, opening Combine shows its window with `No hosts yet. Add them to <path>/hosts.json.` in the left rail until you complete step 6.
+
 ## 6. Add hosts
 
 The app reads its hosts from `hosts.json` in its data directory when it starts:
@@ -286,28 +298,35 @@ Create the file by hand, then restart the app. The order of `hosts` is the order
 
 On first contact, the app records each host's ID in `hosts.json` and refuses that entry if the host later reports a different ID.
 
+When it worked, restarting Combine lists each configured host in the rail with `Connected` under its name. If a host can't be reached, the rail shows the reason under its name along with a **Retry** button.
+
 ## 7. First-run check
 
 On each agent host:
 
 ```sh
-~/.local/bin/herdr-core server status         # herdr-core is running
-~/.local/bin/combined --version               # combined 0.1.0 ...
+~/.local/bin/herdr-core server status         # core is running
+~/.local/bin/combined --version               # combined 0.1.0 (protocol 23)
 ls -l "$HOME/Library/Application Support/com.squashmerge.combined/combined.sock"
 ```
 
-The socket exists once the daemon has started. If it doesn't, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach herdr-core, exit 2 a configuration problem.
+When it worked, `combined.sock` is a Unix socket with permissions `srw-------`. If it is missing, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach herdr-core, exit 2 a configuration or lock problem.
 
-From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply, which holds `welcome` with the same `protocol_version` and the host's ID. The v0.1.0 release installed above speaks protocol 23:
+From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply. The v0.1.0 release installed above speaks protocol 23:
 
 ```sh
 printf '\000\000\000\047\001{"type":"hello","protocol_version":23}' \
   | ssh -T -o BatchMode=yes homebox /home/me/.local/bin/combined connect | xxd | head
 ```
 
-A `hello` for any other version gets `version_mismatch` before the daemon closes.
+When it worked, the reply contains `"type":"welcome"`, `"protocol_version":23` and `"host_id"`. A `hello` for any other version gets `version_mismatch` before the daemon closes.
 
-Then start some agents in herdr-core on the host (for example `~/.local/bin/herdr-core run --bg claude`) and open Combine. The host's spaces and terminals appear in the rail. If a host can't be reached, the rail shows why under its name along with a **Retry** button.
+### Open your first panel
+
+1. In Combine, pick a space in the rail. If your host has no spaces yet, click **New space…** in the rail to create one in an existing project folder (or start an agent on the host with `~/.local/bin/herdr-core run --bg claude`).
+2. Click `+` on a tile (or split the tile first), choose **Plugin**, and pick a panel from a starter you set up in [step 2](#starter-plugins) (for example **Issues** under `github`), or **Built-in → Events** if you skipped starters.
+3. If the panel needs space settings (such as Jira's site and project, or Linear's workspace and team), fill them in and save them for the space when prompted.
+4. When it worked: if the panel reads space settings you haven't approved yet, it shows **Untrusted** with a **Review and approve** button; once approved, it loads and shows **Current** with your data.
 
 ### Register the MCP server (per project)
 
@@ -316,11 +335,11 @@ To let agents build panels, register the `combine mcp` shim per project, never u
 - In the project's `.mcp.json`, add an entry with `"command": "combine"` (or its absolute path if `~/.local/bin` isn't on the agents' `PATH`) and `"args": ["mcp"]`; or
 - For Claude Code, run `claude mcp add --scope project combine -- combine mcp`.
 
-See [guide.md](guide.md) for everyday use, [plugins.md](plugins.md) for writing plugins, and `SPEC.md`, "Agent integration", for the full MCP specification.
+When it worked, an agent started in that project sees Combine's MCP tools (such as `show_diagram` and `create_panel`). See [guide.md](guide.md) for everyday use, [plugins.md](plugins.md) for writing plugins, and `SPEC.md`, "Agent integration", for the full MCP specification.
 
 ## Upgrading
 
-Replace `combined` and `combine` with the new release's binaries, replace `LICENSE` and `THIRD-PARTY-NOTICES.txt` in `~/.local/share/doc/combined/`, and restart the service (see [Run the daemon as a service](#4-run-the-daemon-as-a-service)).
+Rerun the tarball install from [step 2](#2-install-combined-and-combine) (which updates `combined`, `combine`, `combine-starters`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`), restart the service (see [Run the daemon as a service](#4-run-the-daemon-as-a-service)), and rerun `combine plugin setup <provider>` for any starter plugins you use.
 
 The app and every daemon it connects to must speak the same protocol version. Until Combine promises cross-version compatibility, upgrade the app and all daemons together; a mismatch shows `protocol version mismatch: client <c>, daemon <d>` under the host.
 
