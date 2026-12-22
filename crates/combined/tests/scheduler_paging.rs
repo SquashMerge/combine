@@ -2417,9 +2417,14 @@ fn followed_targets_restore_their_own_depths() {
 fn an_evicted_page_counts_toward_the_restored_depth() {
     let rig = Rig::with_limits(DependentCacheLimits {
         max_bytes: 16 * 1024,
-        max_entries: 2,
+        max_entries: 3,
     });
     let mut rig = Rig::loaded_in(rig, "ticking", 3);
+    rig.panels(&[("ticking", "jira@2/ticking"), ("heard", "jira@2/heard")]);
+    rig.approve_all();
+    let other = rig.take("heard");
+    rig.finish_with(&other, &page_text(&["1"], Some("c1"), false));
+    rig.load("heard", Audience::Shared, "1", 1);
     assert_eq!(rig.cache("ticking").len(), 2, "one page was evicted");
     let first = rig.background("ticking");
     rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
@@ -2716,4 +2721,251 @@ impl Rig {
             }),
         );
     }
+}
+
+/// A page of `records` issues of about 2 KiB each, offering `next`.
+fn sized_page(id: &str, next: &str, records: usize) -> String {
+    let records: Vec<_> = (0..records)
+        .map(|n| {
+            let mut record = issue(&format!("{id}-{n}"));
+            record["labels"] = json!(["x".repeat(1_800)]);
+            record
+        })
+        .collect();
+    json!({
+        "type": "combine/issue@1",
+        "records": records,
+        "page": {"next_cursor": next, "truncated": false}
+    })
+    .to_string()
+}
+
+/// Everything a client can see of a list, and the event history.
+#[derive(Debug, PartialEq)]
+struct Shown {
+    result: u64,
+    later: Vec<u64>,
+    kept: Vec<(String, u64)>,
+    offer: Option<String>,
+    head: Option<u64>,
+}
+
+impl Rig {
+    /// Lists with their first page and `pages` small later pages, in caches of these limits.
+    fn lists(panels: &[&str], pages: usize, max_bytes: usize, max_entries: usize) -> Rig {
+        let mut rig = Rig::placed_in(
+            Rig::with_limits(DependentCacheLimits {
+                max_bytes,
+                max_entries,
+            }),
+            panels,
+        );
+        for panel in panels {
+            let first = rig.take(panel);
+            rig.finish_with(&first, &page_text(&["1", "2"], Some("c1"), false));
+        }
+        rig.pull();
+        for panel in panels {
+            rig.load(panel, Audience::Shared, "1", pages);
+        }
+        rig
+    }
+
+    fn staged(&self) -> usize {
+        self.sched.staged_page_bytes()
+    }
+
+    fn shown(&self, panel: &str) -> Shown {
+        let result = self.announced(panel).result.unwrap();
+        Shown {
+            result: result.result_id,
+            later: result.later_pages,
+            kept: self.kept(panel, Audience::Shared),
+            offer: self.offer(panel).map(str::to_owned),
+            head: self.bus.head(&self.space).map(|head| head.seq),
+        }
+    }
+
+    fn all_readable(&self, panel: &str) -> bool {
+        self.sched
+            .kept_pages(&self.space, panel, Audience::Shared)
+            .iter()
+            .all(|page| page.result.is_some())
+    }
+
+    /// The refresh published nothing and left no mark on the old list.
+    fn assert_refused(&self, panel: &str, before: &Shown) {
+        assert_eq!(&self.shown(panel), before, "{panel}");
+        assert_eq!(
+            self.last_code(panel).as_deref(),
+            Some("later_page_failed"),
+            "{panel}"
+        );
+        let result = self.announced(panel).result.unwrap();
+        assert!(!result.failed && !result.stale, "{panel}");
+    }
+}
+
+#[test]
+fn a_replacement_the_page_cache_cannot_hold_leaves_the_old_list() {
+    // By size: two pages of `records` each in a 24 KiB cache.
+    for (records, fits) in [(1, true), (4, true), (7, false), (20, false)] {
+        let mut rig = Rig::lists(&["ticking"], 2, 24 * 1024, 256);
+        let first = rig.background("ticking");
+        let before = rig.shown("ticking");
+        rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+        let mut next = 1;
+        while !rig.runs.is_empty() {
+            let run = rig.take("ticking");
+            next += 1;
+            let text = sized_page(&format!("q{next}"), &format!("d{next}"), records);
+            rig.finish_with(&run, &text);
+        }
+        assert_eq!(rig.staged(), 0, "{records}");
+        assert!(rig.all_readable("ticking"), "{records}");
+        if fits {
+            assert_eq!(rig.cursors("ticking"), ["d1", "d2"], "{records}");
+            continue;
+        }
+        rig.assert_refused("ticking", &before);
+        // The next refresh tries again.
+        let first = rig.background("ticking");
+        rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+        assert_eq!(rig.catch_up("ticking"), ["d1", "d2"]);
+        assert_eq!(rig.cursors("ticking"), ["d1", "d2"]);
+        assert_eq!(rig.last_code("ticking"), None);
+    }
+
+    // By count: three pages can't all be kept in two entries.
+    let mut rig = Rig::lists(&["ticking"], 3, 24 * 1024, 2);
+    let first = rig.background("ticking");
+    let before = rig.shown("ticking");
+    rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    assert_eq!(rig.catch_up("ticking"), ["d1", "d2", "d3"]);
+    rig.assert_refused("ticking", &before);
+}
+
+#[test]
+fn staged_results_of_every_target_share_one_limit() {
+    const LIMIT: usize = 24 * 1024;
+    const LISTS: [&str; 4] = ["ticking", "ticking-snap", "heard", "heard-snap"];
+    let mut rig = Rig::lists(&LISTS, 2, LIMIT, 256);
+    rig.panels(&[
+        ("ticking", "jira@2/ticking"),
+        ("ticking-snap", "jira@2/ticking-snap"),
+        ("heard", "jira@2/heard"),
+        ("heard-snap", "jira@2/heard-snap"),
+        ("appends", "jira@2/appends"),
+    ]);
+    rig.approve_all();
+    let other = rig.take("appends");
+    rig.finish_with(&other, &page_text(&["1"], None, false));
+
+    rig.now += 30_000;
+    rig.tick(rig.now);
+    rig.finished();
+    rig.pull();
+    let before: Vec<_> = LISTS.iter().map(|panel| rig.shown(panel)).collect();
+    // Every first page is about 8 KiB, so no more than two are held at once.
+    for panel in LISTS {
+        let first = rig.take(panel);
+        rig.finish_with(&first, &sized_page("1", "d1", 4));
+        assert!(rig.staged() <= LIMIT, "{panel}: {}", rig.staged());
+    }
+    assert!(rig.staged() > 0);
+    let refused: Vec<_> = LISTS
+        .iter()
+        .zip(&before)
+        .filter(|(panel, _)| rig.last_code(panel).as_deref() == Some("later_page_failed"))
+        .collect();
+    assert_eq!(refused.len(), 2);
+    for (panel, before) in &refused {
+        // An event of the other lists' own moves the head.
+        let after = rig.shown(panel);
+        assert_eq!(after.result, before.result, "{panel}");
+        assert_eq!(after.later, before.later, "{panel}");
+    }
+
+    // A first page with no later pages to load is never held, so a full limit doesn't stop it.
+    let shown = rig.good("appends");
+    rig.refresh("appends");
+    let other = rig.take("appends");
+    rig.finish_with(&other, &sized_page("p", "c1", 4));
+    assert_ne!(rig.good("appends"), shown);
+
+    while !rig.runs.is_empty() {
+        let run = rig.runs.remove(0);
+        rig.finish_with(&run, &page_text(&["3"], None, false));
+        assert!(rig.staged() <= LIMIT);
+    }
+    assert_eq!(rig.staged(), 0);
+}
+
+#[test]
+fn every_end_of_a_catch_up_frees_what_it_staged() {
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Published,
+        Failed,
+        Superseded,
+        NewInput,
+        Revoked,
+        Removed,
+        Disconnected,
+        Unused,
+    }
+    for end in [
+        End::Published,
+        End::Failed,
+        End::Superseded,
+        End::NewInput,
+        End::Revoked,
+        End::Removed,
+        End::Disconnected,
+        End::Unused,
+    ] {
+        let panel = "follows-ticking";
+        let mut rig = Rig::loaded(panel, 2);
+        let one = rig.catching_up(panel);
+        rig.finish_with(&one, &page_text(&["3"], Some("d2"), false));
+        let two = rig.take(panel);
+        assert!(rig.staged() > 0, "{end:?}");
+        match end {
+            End::Published => rig.finish_with(&two, &page_text(&["4"], None, false)),
+            End::Failed => rig.fail(&two),
+            End::Superseded => {
+                rig.sched
+                    .refresh_for_connection(&rig.space, panel, APP, rig.at())
+                    .unwrap();
+                rig.step();
+            }
+            End::NewInput => {
+                rig.gesture = Some(json!({"id":"2"}));
+                rig.sched.invalidate_selection(&rig.space);
+                rig.step();
+            }
+            End::Revoked => rig.revoke(),
+            End::Removed => rig.panels(&[]),
+            End::Disconnected => rig.disconnect(APP),
+            End::Unused => rig.unused(),
+        }
+        assert_eq!(rig.staged(), 0, "{end:?}");
+    }
+}
+
+#[test]
+fn a_failed_first_page_then_a_failed_catch_up_reads_current_again() {
+    let mut rig = Rig::loaded("ticking", 2);
+    let first = rig.background("ticking");
+    rig.fail(&first);
+    assert!(rig.announced("ticking").result.unwrap().failed);
+    let run = rig.catching_up("ticking");
+    rig.fail(&run);
+    let result = rig.announced("ticking").result.unwrap();
+    assert!(!result.failed && !result.stale);
+    assert_eq!(
+        rig.last_code("ticking").as_deref(),
+        Some("later_page_failed")
+    );
+    assert_eq!(rig.cursors("ticking"), ["c1", "c2"]);
 }

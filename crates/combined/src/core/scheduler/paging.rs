@@ -7,11 +7,11 @@
 use std::sync::Arc;
 
 use super::{
-    checked_id, effective_input, failed_completion, last_good, Audience, Cause, LastGood, LastRun,
-    LaunchKind, Millis, PagingMode, Priority, PublicationContext, RefreshRefusal, Refreshed,
-    ResultPage, RetainedOutcome, RetainedResult, RunOutcome, RunSlot, ScheduledResult, Scheduler,
-    SelectionReadRefusal, SpaceId, TargetKey, TargetState, TriggerEvent,
-    ValidatedScheduledCompletion,
+    checked_id, effective_input, failed_completion, last_good, Audience, Cause, DependentCache,
+    LastGood, LastRun, LaunchKind, Millis, PagingMode, Priority, PublicationContext,
+    RefreshRefusal, Refreshed, ResultPage, RetainedOutcome, RetainedResult, RunOutcome, RunSlot,
+    ScheduledResult, Scheduler, SelectionReadRefusal, SpaceId, TargetKey, TargetState,
+    TriggerEvent, ValidatedScheduledCompletion,
 };
 use crate::core::records::paging_of;
 
@@ -43,10 +43,31 @@ pub(super) struct KeptEntry {
     pub(super) generation: u64,
 }
 
+/// The message of a refresh whose pages can't be held until it publishes.
+const NO_ROOM: &str = "there is no room to keep the refreshed pages";
+
 /// A run of a background refresh, held until the whole refresh publishes.
 struct StagedRun {
     slot: RunSlot,
     completion: ValidatedScheduledCompletion,
+    /// What the result would be charged in the page cache.
+    bytes: usize,
+}
+
+impl StagedRun {
+    fn new(slot: RunSlot, completion: ValidatedScheduledCompletion) -> StagedRun {
+        let mut good = last_good(&slot.ran(), &completion.result, Millis(0));
+        good.row_refs.clone_from(&completion.row_refs);
+        let (space, panel) = &slot.key.panel;
+        let input = slot.effective_input.as_deref().unwrap_or_default();
+        let bytes = DependentCache::<LastGood>::charge(space, panel, input, good.retained_bytes())
+            .unwrap_or(usize::MAX);
+        StagedRun {
+            slot,
+            completion,
+            bytes,
+        }
+    }
 }
 
 /// A background refresh catching up: its first page and the later pages loaded so far.
@@ -59,6 +80,14 @@ struct Restore {
     taken: usize,
     /// Whether the run out is a snapshot's one jump to the cursor of its kept page.
     jump: bool,
+}
+
+impl Restore {
+    fn bytes(&self) -> usize {
+        self.pages
+            .iter()
+            .fold(self.first.bytes, |sum, run| sum.saturating_add(run.bytes))
+    }
 }
 
 /// What a target holds beyond its first page. The results live in the scheduler's page cache.
@@ -135,6 +164,10 @@ impl TargetPages {
     pub(super) fn cancel_pending(&mut self) -> bool {
         self.restore = None;
         self.pending.take().is_some()
+    }
+
+    fn staged_bytes(&self) -> usize {
+        self.restore.as_ref().map_or(0, |restore| restore.bytes())
     }
 
     /// Whether the pending page is a background refresh's.
@@ -409,8 +442,15 @@ impl Scheduler {
         let want = pages.depth.min(RESTORE_PAGES_MAX);
         let is_jump = jump.is_some();
         let cursor = jump.unwrap_or_else(|| Arc::clone(offer));
+        let first = StagedRun::new(slot, completion);
+        if !self.has_staging_room(first.bytes) {
+            let mut result = first.completion.result;
+            result.message = Some(NO_ROOM.to_owned());
+            self.fail_restore(&first.slot, result, replied_at);
+            return None;
+        }
         let restore = Box::new(Restore {
-            first: StagedRun { slot, completion },
+            first,
             pages: Vec::new(),
             want,
             taken: 0,
@@ -465,11 +505,44 @@ impl Scheduler {
         if paging_of(&slot.descriptor).is_some_and(|paging| paging.mode == PagingMode::Snapshot) {
             restore.pages.clear();
         }
-        restore.pages.push(StagedRun { slot, completion });
+        let run = StagedRun::new(slot, completion);
+        if restore.pages.len() >= self.selection.pages.limits().max_entries
+            || !self.has_staging_room(restore.bytes().saturating_add(run.bytes))
+        {
+            let mut result = run.completion.result;
+            result.message = Some(NO_ROOM.to_owned());
+            self.fail_restore(&restore.first.slot, result, replied_at);
+            return;
+        }
+        restore.pages.push(run);
         match next {
             Some(cursor) => self.continue_restore(restore, cursor, replied_at),
             None => self.publish_restore(*restore, now, publication),
         }
+    }
+
+    /// What every target's catch-up holds. It is read off the targets, so whatever drops a
+    /// catch-up frees its share.
+    fn staged_bytes(&self) -> usize {
+        self.spaces
+            .values()
+            .flat_map(|space| space.panels.values())
+            .flat_map(|panel| {
+                std::iter::once(&panel.shared)
+                    .chain(panel.clients.values())
+                    .chain(&panel.explicit)
+            })
+            .fold(0, |sum, target| {
+                sum.saturating_add(target.pages.staged_bytes())
+            })
+    }
+
+    /// Whether `bytes` more fit beside the other targets' staged results, within the page
+    /// cache's byte limit. So what one refresh stages also fits in that cache whole.
+    fn has_staging_room(&self, bytes: usize) -> bool {
+        self.staged_bytes()
+            .checked_add(bytes)
+            .is_some_and(|total| total <= self.selection.pages.limits().max_bytes)
     }
 
     /// Queues the catch-up run at `cursor`, at the first page's priority and as automatic work.
@@ -540,7 +613,9 @@ impl Scheduler {
         // A jump stands for every page loaded before it.
         let depth = if jump { target.pages.depth } else { taken };
         target.pages.cancel_pending();
-        let StagedRun { slot, completion } = first;
+        let StagedRun {
+            slot, completion, ..
+        } = first;
         let headroom = self
             .next_result_id
             .checked_add(1 + pages.len() as u64)
@@ -559,16 +634,15 @@ impl Scheduler {
             self.finish_validated_reply(&slot, result, now);
             return;
         }
+        // Staging held no more than the page cache keeps at once, so it takes every page and
+        // none of them evicts another.
         for page in pages {
-            // A refused page leaves a shorter list with its own offer.
-            if !self.publish_staged(
+            self.publish_staged(
                 &page.slot,
                 &page.completion,
                 now,
                 publication.as_deref_mut(),
-            ) {
-                break;
-            }
+            );
         }
         if let Some(target) = self.target_mut(&key) {
             target.pages.depth = depth;
@@ -846,6 +920,11 @@ impl Scheduler {
     #[cfg(feature = "test-support")]
     pub fn run_input(&self, ticket: super::RunTicket) -> Option<Arc<str>> {
         self.running.get(&ticket)?.effective_input.clone()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn staged_page_bytes(&self) -> usize {
+        self.staged_bytes()
     }
 
     #[cfg(feature = "test-support")]
