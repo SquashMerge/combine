@@ -4208,7 +4208,14 @@ fn a_refused_watch_keeps_the_existing_watch_offered_its_dependent_results() {
         Outcome::Applied { .. }
     ));
     assert!(world.engine.wait_for_runs(3));
-    assert_eq!(world.quiet_panels(), None);
+    // The watcher can report the setup's own writes late, which pushes the panels once more.
+    let settled = Instant::now() + ANSWER_WAIT;
+    while world.quiet_panels().is_some() {
+        assert!(
+            Instant::now() < settled,
+            "the settled panels kept being pushed"
+        );
+    }
     refused_watch(&mut world.client, 851);
     world.finish(2, &log_result(1));
     // A positive wait: validation, completion and the push all follow the loader's reply, so
