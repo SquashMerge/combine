@@ -241,6 +241,9 @@ function replacement(
   const { fetching, rendering, failed } = state.plugin;
   const same = drawn.resultId === resultId && drawn.session === session;
   if (failed !== null && matchesResultOffer(failed, announcement, session)) {
+    if (failed.stage === 'pages') {
+      return { lines: [{ text: `Couldn't load more: ${shownError(failed.message)}`, alert: true }], pending: false };
+    }
     const what = failed.stage === 'draw' ? 'draw' : 'load';
     const result = same ? 'the result' : 'the newer result';
     return { lines: [{ text: `Couldn't ${what} ${result}: ${shownError(failed.message)}`, alert: true }], pending: false };
@@ -297,7 +300,10 @@ function pluginView(
       reviewable: true,
     });
   }
-  if (summary.state === 'failed') {
+  // A background refresh that couldn't load the later pages again published nothing, so the drawn
+  // result is as current as it was (#434).
+  const catchUpFailed = summary.error?.code === 'later_page_failed' && announcement !== null;
+  if (summary.state === 'failed' && !catchUpFailed) {
     const code = summary.error?.code ?? '';
     if (MISSING_PLUGIN_CODES.includes(code)) {
       const lines: DataLine[] = [
@@ -374,13 +380,19 @@ function pluginView(
   const kindRefresh =
     drawn.kind !== null || plugin.kind != null || state.plugin.fetching?.content != null ||
     state.plugin.rendering?.drawn.kind != null || state.plugin.failed?.kindResult === true;
+  // A replacement whose later pages can't be pulled leaves the drawn list as good as it was.
+  const missedPages = state.plugin.failed?.stage === 'pages' && newer.lines.length > 0;
+  // One "Couldn't load more" line at a time: a replacement's missing page, else the last Load
+  // more's own problem, else the failed catch-up.
+  const more: DataLine[] = missedPages ? [] : problem.length > 0 || !catchUpFailed ? problem
+    : [{ text: `Couldn't load more: ${message ?? 'the last run failed'}`, alert: true }];
   const common = {
     content: true,
-    greyed: described.mark === 'failed' || (kindRefresh && newer.lines.length > 0),
+    greyed: described.mark === 'failed' || (kindRefresh && !missedPages && newer.lines.length > 0),
     ...noticesOf(drawn.meta, described, drawn.hasTable, pages),
     ...newer,
   };
-  const withProblem = { ...common, lines: [...common.lines, ...problem] };
+  const withProblem = { ...common, lines: [...common.lines, ...more] };
   const ago = `· ${updatedAgo(described.asOfMs, nowMs)}`;
   if (stale) return base('stale', { glyph: 'dashed-ring', word: 'Stale', detail: ago, ...withProblem });
   return base('current', { glyph: 'check', word: 'Current', detail: ago, ...withProblem });

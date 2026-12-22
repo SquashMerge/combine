@@ -157,6 +157,11 @@ describe('laterPagesOf', () => {
     expect(view({}, { first })).toMatchObject({ truncated: true, offer: null, control: null });
   });
 
+  it('gives each drawn record the identity of its row, in the same order', () => {
+    const later = held('11', issue(3), issue(1, 'again'), { title: 'keyless' });
+    expect(view({ announced: ['11' as DecimalU64], held: [later] })!.keys).toEqual(['1', '2', '3', null]);
+  });
+
   it('is loading while a request or a published page is awaited', () => {
     expect(view({ request: {
       token: 1, cursor: 'c2', base: '10' as DecimalU64, tail: '10' as DecimalU64, session: 1, announcement: pagedAnnouncement('10'),

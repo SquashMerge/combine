@@ -307,8 +307,11 @@ export const STALE_GRACE_MIN_MS = 30_000;
 /**
  * A failed last run, or an interval panel whose result is overdue: now is at least the interval,
  * plus a grace of half the interval and at least {@link STALE_GRACE_MIN_MS}, after `finishedMs`,
- * the end of the run that made it. The daemon starts the next run an interval after that end, so
- * the grace covers that run, its pull and its draw, and a refresh on time never reads stale.
+ * the end of the run that made it. On success the daemon starts the next run an interval after the
+ * last one published, which for most runs is that end, so the grace covers that run, its pull and
+ * its draw. A failed attempt arms the interval again, from when it failed.
+ * A background refresh that loads later pages publishes after that end, so a slow one can make the
+ * list read stale for a while although its refreshes run on time.
  */
 export function isStale(
   mark: 'current' | 'failed',

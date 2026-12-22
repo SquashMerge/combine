@@ -77,7 +77,7 @@ Records tables and kind View tables support:
 - **Sorting:** click a sortable column header (or press `Enter` on it) to toggle ascending, descending and original order. In a View table, only columns whose kind defines a `sort` are sortable.
 - **Filtering:** type in the free-text filter box, or open a column's funnel button for per-column text and value filters. Records tables put a funnel on every column; a View table only on columns its kind marks `filter: true` (the starter issue and pull request kinds don't). Filters and sorting apply to loaded rows only.
 - **Columns:** open **Columns** in the toolbar to show, hide, reorder or rename columns, and drag column separators (or use `←`/`→` on a focused separator) to resize. Double-click or press `Enter` on a separator to fit width.
-- **Paging:** paged kind Views show **Load more** below the View when more records are available (infinite-paging Views also fetch the next page when you scroll to the end). Direct records tables show only their first page, with no **Load more**. See [Known limits](#known-limits) on refresh and loaded pages.
+- **Paging:** paged kind Views show **Load more** below the View when more records are available (infinite-paging Views also fetch the next page when you scroll to the end). Direct records tables show only their first page, with no **Load more**. While an app is connected, an interval or event refresh with unchanged inputs reloads the first page and up to 16 of the later pages you loaded, then swaps them in at once. A refresh you ask for, or a changed input, goes back to the first page. If no app is connected when the first page finishes, the refresh publishes just that page. Private detail views also refresh only the first page.
 - **Copy:** press `Cmd+C` / `Ctrl+C` on a focused row to copy its visible columns, tab-separated.
 
 ### Retrying a failed panel
@@ -331,7 +331,6 @@ Combine never writes a `.gitignore` file for `.workspace/`.
 
 ## Known limits
 
-- **Refreshing a list drops extra loaded pages:** when a paged list refreshes (on its interval, on an event, or on manual refresh), it reloads its first page and discards any later pages you loaded with **Load more**. Your selection stays held by key and highlights again if you load that page back.
 - **Closing a space and last-moment terminals:** **Close space…** previews the terminals currently in the space and their dependents, then closes only after you confirm. If another terminal is started from a session in that space at the last moment, closing the space can end that terminal too.
 - **Direct records tables don't page in the app:** only kind panels with a View show **Load more**; direct `produces` tables show only their first page.
 - **Linux differences:** no dock badge, no terminal image paste (`Ctrl+V` sends `^V`), and a Linux daemon cannot launch stdio MCP servers for plugin loaders (HTTPS MCP servers work).

@@ -5,14 +5,15 @@
 
 use std::collections::BTreeMap;
 
-use combine_protocol::{HostId, TermId};
+use combine_protocol::{HostId, PanelState, TermId};
 use combined::core::{
     canonical_json, AppendTime, Audience, BuiltIn, BuiltInNote, ConnectionId, DependentCacheLimits,
-    EventBus, EventLimits, IdSource, NonNullSelectionValue, PageRefusal, PageRunState, PanelFolder,
-    PanelRead, PanelStore, PanelTiming, RecordTypeRegistry, RefreshRefusal, RunOrder, RunOutcome,
-    RunTicket, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming,
-    SelectionOperation, SelectionReadRefusal, SelectionStore, PAGES_MAX, PANEL_FILE, QUEUE_MAX,
-    RESULTS_MAX_BYTES,
+    EventBus, EventLimits, IdSource, LastGoodMark, LastRun, NonNullSelectionValue, PageRefusal,
+    PageRunState, PanelAnnouncement, PanelFolder, PanelRead, PanelStore, PanelTiming,
+    PluginPanelStatus, RecordTypeRegistry, RefreshRefusal, RunOrder, RunOutcome, RunTicket,
+    Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming,
+    SelectionContext, SelectionOperation, SelectionReadRefusal, SelectionStore, StatusSelector,
+    PAGES_MAX, PANEL_FILE, QUEUE_MAX, RESTORE_PAGES_MAX, RESULTS_MAX_BYTES,
 };
 use combined::model::{ContentHash, Millis, Provenance, Scope, SpaceFile, SpaceId};
 use combined::ports::{
@@ -30,16 +31,21 @@ const WALL: u64 = 5_000_000;
 const LIST: &str = r#"{"version":1,"title":"List","record":"combine/issue@1","paging":{"mode":"append","key":"/ref"},"view":{}}"#;
 const SNAP: &str = r#"{"version":1,"title":"List","record":"combine/issue@1","paging":{"mode":"snapshot","key":"/ref"},"view":{}}"#;
 const PDETAIL: &str = r#"{"version":1,"title":"P","record":"combine/issue@1","selection":{"reads":"selected_issue"},"paging":{"mode":"append","key":"/ref"},"view":{}}"#;
+const PSNAP: &str = r#"{"version":1,"title":"P","record":"combine/issue@1","selection":{"reads":"selected_issue"},"paging":{"mode":"snapshot","key":"/ref"},"view":{}}"#;
 const SEED: &str = r#"{"version":1,"title":"Fixture setter","record":"combine/log@1","selection":{"sets":"selected_issue","value":"/message","schema":{"type":"object"}},"view":{}}"#;
 
 const ACME: &str = r#"{"version":1,"name":"acme","release":"1.0.0","kinds":["list","snap"],
 "panels":{}}"#;
 
-const JIRA: &str = r#"{"version":1,"name":"jira","release":"2.0.0","kinds":["pdetail","seed"],
+const JIRA: &str = r#"{"version":1,"name":"jira","release":"2.0.0","kinds":["pdetail","psnap","seed"],
 "panels":{
   "appends":{"title":"Appends","kind":"acme@1/list","loader":"l.js"},
   "snapshots":{"title":"Snapshots","kind":"acme@1/snap","loader":"l.js"},
   "plain":{"title":"Plain","produces":"combine/issue@1","loader":"l.js"},
+  "heard-snap":{"title":"Heard snapshot","kind":"acme@1/snap","loader":"l.js","refresh":{"on_event":[{"topic":"terminal.*"}]}},
+  "ticking-snap":{"title":"Ticking snapshot","kind":"acme@1/snap","loader":"l.js","refresh":{"interval_secs":30}},
+  "follows-snap":{"title":"Follows snapshot","kind":"jira@2/psnap","reads":["jira@2/seed"],"loader":"l.js","refresh":{"interval_secs":30}},
+  "follows-ticking":{"title":"Follows ticking","kind":"jira@2/pdetail","reads":["jira@2/seed"],"loader":"l.js","refresh":{"interval_secs":30}},
   "heard":{"title":"Heard","kind":"acme@1/list","loader":"l.js","refresh":{"on_event":[{"topic":"terminal.*"}]}},
   "ticking":{"title":"Ticking","kind":"acme@1/list","loader":"l.js","refresh":{"interval_secs":30}},
   "fixture-setter":{"title":"Fixture setter","kind":"jira@2/seed","loader":"l.js"},
@@ -78,6 +84,7 @@ fn install(trust: &FixedHostTrust) {
             ("plugin.json", JIRA),
             ("l.js", LOADER),
             ("kinds/pdetail.json", PDETAIL),
+            ("kinds/psnap.json", PSNAP),
             ("kinds/seed.json", SEED),
         ],
     );
@@ -114,6 +121,8 @@ struct Rig {
     selections: SelectionStore,
     ids: Ids,
     seed: Option<Value>,
+    /// The selection a second app starts with, in its next turn.
+    second_seed: Option<Value>,
     /// A selection the connection changes to in the next turn.
     gesture: Option<Value>,
     now: u64,
@@ -155,6 +164,7 @@ impl Rig {
             selections: SelectionStore::new().unwrap(),
             ids: Ids(100),
             seed: None,
+            second_seed: None,
             gesture: None,
             now: T0,
         };
@@ -221,6 +231,17 @@ impl Rig {
                         self.seed = None;
                     }
                 }
+                if let Some(value) = self.second_seed.clone() {
+                    let operation = SelectionOperation::Restore(
+                        NonNullSelectionValue::from_json(value).unwrap(),
+                    );
+                    if turn
+                        .apply(ConnectionId(2), "selected_issue", operation)
+                        .is_some()
+                    {
+                        self.second_seed = None;
+                    }
+                }
                 if let Some(value) = self.gesture.take() {
                     let operation = SelectionOperation::Gesture(Some(
                         NonNullSelectionValue::from_json(value).unwrap(),
@@ -268,7 +289,7 @@ impl Rig {
         let mut members = list.to_vec();
         if list
             .iter()
-            .any(|(_, reference)| *reference == "jira@2/follows")
+            .any(|(_, reference)| reference.starts_with("jira@2/follows"))
         {
             members.push(("fixture-setter", "jira@2/fixture-setter"));
             self.seed = Some(json!({"id":"1"}));
@@ -1042,7 +1063,7 @@ fn an_event_during_a_page_run_supersedes_it() {
 
     rig.finish_with(&two, &page_text(&["3"], None, false));
     assert_eq!(rig.cursors("heard"), ["c1"]);
-    rig.finish_with(&event, &page_text(&["1"], Some("e1"), false));
+    rig.finish_with(&event, &page_text(&["1"], None, false));
     assert!(rig.kept("heard", Audience::Shared).is_empty());
     assert!(rig.cache("heard").is_empty());
     assert_eq!(
@@ -1095,11 +1116,14 @@ fn a_page_run_leaves_the_interval_due_on_schedule() {
     assert_eq!(interval.page, Some(PageContext { cursor: None }));
     let t1 = T0 + 30_000;
     rig.finish_with(&interval, &page_text(&["1"], Some("d1"), false));
-    assert!(rig.kept("ticking", Audience::Shared).is_empty());
+    let catch_up = rig.take("ticking");
+    assert_eq!(cursor_of(&catch_up), Some("d1"));
+    rig.finish_with(&catch_up, &page_text(&["2"], Some("d2"), false));
+    assert_eq!(rig.cursors("ticking"), ["d1"]);
     assert_eq!(rig.sched.next_deadline(), Some(Millis(t1 + 30_000)));
 
     rig.now = t1 + 20_000;
-    let two = rig.page("ticking", "d1");
+    let two = rig.page("ticking", "d2");
     rig.tick(t1 + 30_000);
     assert!(rig.runs.is_empty());
     rig.now = t1 + 40_000;
@@ -1644,4 +1668,1304 @@ fn a_page_run_leaves_the_last_good_result_current() {
 #[test]
 fn the_later_page_limits_agree() {
     assert_eq!(PAGES_MAX, combine_protocol::LATER_PAGES_MAX);
+}
+
+// Restoring (#434): a background refresh loads the pages the user had loaded again.
+
+const APP: ConnectionId = ConnectionId(1);
+const OTHER_APP: ConnectionId = ConnectionId(2);
+const CLIENT: Audience = Audience::Client(APP);
+const OTHER_CLIENT: Audience = Audience::Client(OTHER_APP);
+
+fn cursor_of(order: &RunOrder) -> Option<&str> {
+    order.page.as_ref().unwrap().cursor.as_deref()
+}
+
+/// The followed issue of a dependent target's run.
+fn followed(order: &RunOrder) -> String {
+    let selection = order.s2.selection.as_ref().unwrap();
+    selection.state["selected_issue"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+impl Rig {
+    fn audience_of(panel: &str) -> Audience {
+        if panel.starts_with("follows") {
+            CLIENT
+        } else {
+            Audience::Shared
+        }
+    }
+
+    /// Loads `pages` later pages of the target after its first page offered `c1`: page `n`
+    /// asks for `c<n>` and offers the next.
+    fn load(&mut self, panel: &str, audience: Audience, issue: &str, pages: usize) {
+        for n in 1..=pages {
+            self.request(panel, audience, &format!("c{n}")).unwrap();
+            let run = if panel.starts_with("follows") {
+                self.take_following(panel, issue)
+            } else {
+                self.take(panel)
+            };
+            let (id, next) = (format!("p{n}"), format!("c{}", n + 1));
+            self.finish_with(&run, &page_text(&[&id], Some(&next), false));
+        }
+    }
+
+    /// One panel with its first page and `pages` later pages loaded.
+    fn loaded(panel: &str, pages: usize) -> Rig {
+        Rig::loaded_in(Rig::new(), panel, pages)
+    }
+
+    fn loaded_in(rig: Rig, panel: &str, pages: usize) -> Rig {
+        let mut rig = Rig::placed_in(rig, &[panel]);
+        let first = rig.take(panel);
+        rig.finish_with(&first, &page_text(&["1", "2"], Some("c1"), false));
+        rig.pull();
+        rig.load(panel, Rig::audience_of(panel), "1", pages);
+        rig
+    }
+
+    fn take_following(&mut self, panel: &str, issue: &str) -> RunOrder {
+        let at = self
+            .runs
+            .iter()
+            .position(|order| order.panel == panel && followed(order) == issue)
+            .unwrap_or_else(|| panic!("no run of {panel} for {issue} is waiting"));
+        self.runs.remove(at)
+    }
+
+    /// A second app, following issue 2.
+    fn second_app(&mut self) {
+        assert!(self.sched.connect_selection(OTHER_APP));
+        self.second_seed = Some(json!({"id":"2"}));
+        self.sched.invalidate_selection(&self.space);
+        self.step();
+    }
+
+    fn disconnect(&mut self, connection: ConnectionId) {
+        self.selections
+            .disconnect_scheduling(&mut self.sched, connection);
+        self.step();
+    }
+
+    fn matching_event(&mut self) {
+        self.now += 5_000;
+        self.finished();
+        self.pull();
+    }
+
+    fn until_due(&mut self) {
+        let due = self.sched.next_deadline().expect("an interval is armed");
+        self.tick(due.0);
+    }
+
+    /// Has the panel's background refresh trigger fire: its interval or a matching event.
+    fn trigger(&mut self, panel: &str) {
+        if panel.starts_with("heard") {
+            self.matching_event();
+        } else {
+            self.until_due();
+        }
+    }
+
+    /// The first run of a background refresh.
+    fn background(&mut self, panel: &str) -> RunOrder {
+        self.trigger(panel);
+        let first = self.take(panel);
+        assert_eq!(cursor_of(&first), None);
+        first
+    }
+
+    /// A background refresh whose first page offers `d1`, and the catch-up run it then makes.
+    fn catching_up(&mut self, panel: &str) -> RunOrder {
+        let first = self.background(panel);
+        self.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+        self.take(panel)
+    }
+
+    fn fail(&mut self, order: &RunOrder) {
+        self.finish_with(order, "[]");
+    }
+
+    /// Finishes catch-up runs, starting at `d1`, until the refresh stops asking. Returns the
+    /// cursors asked for.
+    fn catch_up(&mut self, panel: &str) -> Vec<String> {
+        let mut asked = Vec::new();
+        while !self.runs.is_empty() {
+            let run = self.take(panel);
+            asked.push(cursor_of(&run).unwrap().to_owned());
+            let n = asked.len();
+            let (id, next) = (format!("q{n}"), format!("d{}", n + 1));
+            self.finish_with(&run, &page_text(&[&id], Some(&next), false));
+        }
+        asked
+    }
+
+    fn announced(&self, panel: &str) -> PanelAnnouncement {
+        self.sched.announcements(&self.space)[panel].clone()
+    }
+
+    fn client_announced(&self, panel: &str, connection: ConnectionId) -> PanelAnnouncement {
+        self.sched
+            .client_announcements(&self.space, connection, self.at())[panel]
+            .clone()
+    }
+
+    fn status(&self, panel: &str) -> PluginPanelStatus {
+        self.sched
+            .statuses(&self.space, self.at())
+            .into_iter()
+            .find(|status| status.panel == panel)
+            .unwrap()
+    }
+
+    fn last(&self, panel: &str) -> LastRun {
+        self.status(panel).run.unwrap().last.unwrap()
+    }
+
+    fn last_code(&self, panel: &str) -> Option<String> {
+        self.last(panel).code
+    }
+
+    /// The app is sent the space's list and then leaves it, as a watch and an unwatch do.
+    fn leave_space(&mut self) {
+        let listed = self.sched.announcements(&self.space).clone();
+        self.sched.note_offered(APP, &self.space, &listed);
+        self.sched.forget_offered(APP);
+        self.step();
+    }
+
+    fn unused(&mut self) {
+        self.sched.set_active(&Default::default());
+        self.step();
+    }
+
+    fn used(&mut self) {
+        self.sched.set_active(&[self.space.clone()].into());
+        self.step();
+    }
+}
+
+#[test]
+fn a_background_refresh_restores_append_depth_in_one_announcement() {
+    for panel in ["ticking", "heard"] {
+        let mut rig = Rig::loaded(panel, 2);
+        let before = rig.announced(panel);
+        let kept = rig.kept(panel, Audience::Shared);
+
+        let first = rig.background(panel);
+        // Admitting the refresh moves the announced target generation, as any refresh does.
+        let _ = rig.sched.take_wire_changes();
+        rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+        let one = rig.take(panel);
+        assert_eq!(cursor_of(&one), Some("d1"));
+        rig.finish_with(&one, &page_text(&["3"], Some("d2"), false));
+        let two = rig.take(panel);
+        assert_eq!(cursor_of(&two), Some("d2"));
+        assert!(rig.sched.take_wire_changes().is_empty());
+        let (during, old) = (
+            rig.announced(panel).result.unwrap(),
+            before.result.clone().unwrap(),
+        );
+        assert_eq!(during.result_id, old.result_id);
+        assert_eq!(during.later_pages, old.later_pages);
+        assert_eq!(rig.kept(panel, Audience::Shared), kept);
+        assert_eq!(rig.offer(panel), Some("c3"));
+
+        rig.now += 7_000;
+        rig.finish_with(&two, &page_text(&["4"], Some("d3"), false));
+        assert!(rig.runs.is_empty());
+        assert!(rig.sched.take_wire_changes().contains(&rig.space));
+        let after = rig.announced(panel).result.unwrap();
+        assert_ne!(after.result_id, before.result.unwrap().result_id);
+        assert_eq!(rig.cursors(panel), ["d1", "d2"]);
+        assert_eq!(after.later_pages, rig.cache(panel));
+        assert!(after.later_pages.iter().all(|id| *id > after.result_id));
+        assert_eq!(rig.offer(panel), Some("d3"));
+        assert_eq!(rig.last(panel).outcome, RunOutcome::Ok);
+
+        if panel == "ticking" {
+            let due = Millis(rig.now + 30_000);
+            assert_eq!(rig.sched.next_deadline(), Some(due));
+            let revision = rig.panels.get(&rig.space, panel).unwrap().0.revision;
+            let offer = (revision, after.target_generation.unwrap(), after.result_id);
+            rig.now = due.0 + 1;
+            let admitted = rig
+                .sched
+                .refresh_from_view(
+                    &rig.space,
+                    panel,
+                    APP,
+                    (after.result_id, None, Provenance::Automatic),
+                    Some(offer),
+                    rig.at(),
+                )
+                .unwrap();
+            assert!(admitted.is_some(), "no page is left pending");
+        }
+    }
+}
+
+#[test]
+fn a_background_refresh_restores_a_snapshot_with_one_jump_run() {
+    for panel in ["ticking-snap", "heard-snap"] {
+        let mut rig = Rig::loaded(panel, 2);
+        let before = rig.good(panel);
+        assert_eq!(rig.cursors(panel), ["c2"]);
+
+        let jump = rig.catching_up(panel);
+        assert_eq!(cursor_of(&jump), Some("c2"));
+        assert_eq!(rig.good(panel), before);
+        rig.finish_with(&jump, &page_text(&["1", "3"], Some("d9"), false));
+        assert!(rig.runs.is_empty());
+        assert_ne!(rig.good(panel), before);
+        assert_eq!(rig.cursors(panel), ["c2"]);
+        assert_eq!(rig.cache(panel).len(), 1);
+        assert_eq!(rig.offer(panel), Some("d9"));
+
+        // The jump stood for both pages, so a refused one chains through two.
+        let jump = rig.catching_up(panel);
+        rig.fail(&jump);
+        assert_eq!(rig.catch_up(panel), ["d1", "d2"]);
+    }
+}
+
+#[test]
+fn a_refused_jump_run_falls_back_to_the_fresh_chain() {
+    let mut rig = Rig::loaded("ticking-snap", 3);
+    let jump = rig.catching_up("ticking-snap");
+    assert_eq!(cursor_of(&jump), Some("c3"));
+    rig.fail(&jump);
+    assert_eq!(rig.catch_up("ticking-snap"), ["d1", "d2", "d3"]);
+    assert_eq!(rig.cursors("ticking-snap"), ["d3"]);
+    assert_eq!(rig.cache("ticking-snap").len(), 1);
+    assert_eq!(rig.offer("ticking-snap"), Some("d4"));
+    assert_eq!(rig.last_code("ticking-snap"), None);
+
+    // A failure in the chain fails the catch-up.
+    let jump = rig.catching_up("ticking-snap");
+    rig.fail(&jump);
+    let chain = rig.take("ticking-snap");
+    rig.fail(&chain);
+    assert!(rig.runs.is_empty());
+    assert_eq!(
+        rig.last_code("ticking-snap").as_deref(),
+        Some("later_page_failed")
+    );
+    assert_eq!(rig.cursors("ticking-snap"), ["d3"]);
+
+    // A chain that would start at the refused cursor isn't run.
+    let mut rig = Rig::loaded("ticking-snap", 1);
+    let first = rig.background("ticking-snap");
+    rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    let jump = rig.take("ticking-snap");
+    rig.fail(&jump);
+    assert!(rig.runs.is_empty());
+    assert_eq!(
+        rig.last_code("ticking-snap").as_deref(),
+        Some("later_page_failed")
+    );
+}
+
+#[test]
+fn a_catch_up_stops_at_the_sources_end() {
+    for (next, truncated) in [(None, false), (Some("d2"), true)] {
+        let mut rig = Rig::loaded("ticking", 3);
+        let before = rig.good("ticking");
+        let one = rig.catching_up("ticking");
+        rig.finish_with(&one, &page_text(&["3"], next, truncated));
+        assert!(rig.runs.is_empty());
+        assert_ne!(rig.good("ticking"), before);
+        assert_eq!(rig.cursors("ticking"), ["d1"]);
+        assert_eq!(rig.offer("ticking"), None);
+        assert_eq!(rig.last_code("ticking"), None);
+    }
+}
+
+#[test]
+fn a_catch_up_stops_at_the_cap_and_keeps_an_offer() {
+    let mut rig = Rig::loaded("ticking", RESTORE_PAGES_MAX + 1);
+    let first = rig.background("ticking");
+    rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    assert_eq!(rig.catch_up("ticking").len(), RESTORE_PAGES_MAX);
+    assert_eq!(rig.cursors("ticking").len(), 16);
+    assert_eq!(rig.offer("ticking"), Some("d17"));
+}
+
+#[test]
+fn a_failed_catch_up_page_keeps_the_old_assembly_and_offer() {
+    for (panel, cursor) in [("ticking", "c3"), ("ticking-snap", "c3")] {
+        let mut rig = Rig::loaded(panel, 2);
+        let before = rig.announced(panel);
+        let kept = rig.kept(panel, Audience::Shared);
+        let mut run = rig.catching_up(panel);
+        rig.now += 2_000;
+        rig.fail(&run);
+        // A snapshot's refused jump still has the chain to try.
+        if panel == "ticking-snap" {
+            run = rig.take(panel);
+            rig.fail(&run);
+        }
+        assert!(rig.runs.is_empty());
+
+        let after = rig.announced(panel);
+        assert_eq!(after.state, PanelState::Failed);
+        assert_eq!(after.error.as_ref().unwrap().0, "later_page_failed");
+        let (result, old) = (after.result.unwrap(), before.result.unwrap());
+        assert!(!result.failed && !result.stale);
+        assert_eq!(result.result_id, old.result_id);
+        assert_eq!(result.later_pages, old.later_pages);
+        assert_eq!(rig.kept(panel, Audience::Shared), kept);
+        let last = rig.last(panel);
+        assert_eq!(last.outcome, RunOutcome::Failed);
+        assert!(!last.message.unwrap().is_empty());
+        let mark = rig.status(panel).run.unwrap().last_good.unwrap().mark;
+        assert_eq!(mark, LastGoodMark::Stale);
+        assert_eq!(rig.sched.next_deadline(), Some(Millis(rig.now + 30_000)));
+        assert_eq!(rig.offer(panel), Some(cursor));
+        rig.request(panel, Audience::Shared, cursor).unwrap();
+    }
+
+    for panel in ["follows-ticking", "follows-snap"] {
+        let mut rig = Rig::loaded(panel, 2);
+        let old = rig.client_announced(panel, APP).result.unwrap();
+        let mut run = rig.catching_up(panel);
+        rig.fail(&run);
+        if panel == "follows-snap" {
+            run = rig.take(panel);
+            rig.fail(&run);
+        }
+        assert!(rig.runs.is_empty());
+        let after = rig.client_announced(panel, APP);
+        assert_eq!(after.state, PanelState::Failed);
+        assert_eq!(after.error.unwrap().0, "later_page_failed");
+        let result = after.result.unwrap();
+        assert!(!result.failed && !result.stale);
+        assert_eq!(result.result_id, old.result_id);
+        assert_eq!(result.later_pages, old.later_pages);
+        let input = SelectionContext {
+            state: explicit_state("1"),
+            last: None,
+        };
+        let status = rig
+            .sched
+            .selected_status(&rig.space, panel, StatusSelector::Input(input), rig.at())
+            .unwrap()
+            .unwrap()
+            .run
+            .unwrap();
+        assert_eq!(
+            status.last.unwrap().code.as_deref(),
+            Some("later_page_failed")
+        );
+        assert_ne!(status.last_good.unwrap().mark, LastGoodMark::Failed);
+        assert!(rig.sched.next_deadline().is_some());
+        rig.request(panel, CLIENT, "c3").unwrap();
+    }
+}
+
+#[test]
+fn an_explicit_refresh_supersedes_a_catch_up() {
+    for panel in ["ticking", "ticking-snap"] {
+        for gesture in [false, true] {
+            let mut rig = Rig::loaded(panel, 2);
+            let shown = rig.announced(panel).result.unwrap();
+            let head = rig.bus.head(&rig.space);
+            let late = rig.catching_up(panel);
+            if gesture {
+                let revision = rig.panels.get(&rig.space, panel).unwrap().0.revision;
+                let offer = (revision, shown.target_generation.unwrap(), shown.result_id);
+                rig.sched
+                    .refresh_from_view(
+                        &rig.space,
+                        panel,
+                        APP,
+                        (shown.result_id, None, Provenance::Gesture),
+                        Some(offer),
+                        rig.at(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                rig.step();
+            } else {
+                rig.refresh(panel);
+            }
+            assert!(rig.cancels().contains(&late.ticket));
+            let rerun = rig.take(panel);
+            assert_eq!(cursor_of(&rerun), None);
+            rig.finish_with(&late, &page_text(&["3"], Some("d2"), false));
+            assert_eq!(rig.good(panel), shown.result_id);
+            assert_eq!(rig.bus.head(&rig.space), head);
+            rig.finish_with(&rerun, &page_text(&["1"], Some("e1"), false));
+            assert!(rig.runs.is_empty());
+            assert!(rig.cursors(panel).is_empty());
+            assert!(rig.cache(panel).is_empty());
+            assert_eq!(rig.offer(panel), Some("e1"));
+        }
+    }
+}
+
+#[test]
+fn a_request_joining_a_background_run_starts_from_the_first_page() {
+    let mut rig = Rig::loaded("ticking", 2);
+    let shown = rig.announced("ticking").result.unwrap();
+    let interval = rig.background("ticking");
+    rig.sched.apply_engine_busy(interval.ticket, rig.at());
+    rig.step();
+    let revision = rig.panels.get(&rig.space, "ticking").unwrap().0.revision;
+    let generation = rig.sched.panel_generation(&rig.space, "ticking").unwrap();
+    rig.sched
+        .refresh_from_view(
+            &rig.space,
+            "ticking",
+            APP,
+            (shown.result_id, None, Provenance::Gesture),
+            Some((revision, generation, shown.result_id)),
+            rig.at(),
+        )
+        .unwrap()
+        .unwrap();
+    rig.step();
+    assert!(rig.runs.is_empty(), "the engine is still busy");
+    rig.tick(rig.now + 1_000);
+    let joined = rig.take("ticking");
+    rig.finish_with(&joined, &page_text(&["1"], Some("d1"), false));
+    assert!(rig.runs.is_empty());
+    assert!(rig.cursors("ticking").is_empty());
+}
+
+#[test]
+fn a_matching_event_over_a_queued_load_more_keeps_the_depth() {
+    let mut rig = Rig::loaded("heard", 2);
+    let before = rig.announced("heard").result.unwrap();
+    let generation = rig.request("heard", Audience::Shared, "c3").unwrap();
+    let pushed_back = rig.take("heard");
+    rig.sched.apply_engine_busy(pushed_back.ticket, rig.at());
+    rig.step();
+    assert!(rig.runs.is_empty(), "the Load more waits");
+
+    rig.matching_event();
+    assert_eq!(
+        rig.page_run("heard", Audience::Shared, generation),
+        PageRunState::Superseded
+    );
+    let first = rig.take("heard");
+    assert_eq!(cursor_of(&first), None);
+    assert!(rig.runs.is_empty());
+    rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    let one = rig.take("heard");
+    assert_eq!(cursor_of(&one), Some("d1"));
+    rig.finish_with(&one, &page_text(&["3"], Some("d2"), false));
+    let during = rig.announced("heard").result.unwrap();
+    assert_eq!(during.result_id, before.result_id);
+    assert_eq!(during.later_pages, before.later_pages);
+    assert_eq!(rig.catch_up("heard"), ["d2"]);
+    assert_eq!(rig.cursors("heard"), ["d1", "d2"]);
+    assert_ne!(rig.good("heard"), before.result_id);
+}
+
+#[test]
+fn a_refresh_without_result_id_headroom_publishes_nothing() {
+    let mut rig = Rig::loaded("ticking", 2);
+    let before = rig.announced("ticking").result.unwrap();
+    let kept = rig.kept("ticking", Audience::Shared);
+    let one = rig.catching_up("ticking");
+    rig.finish_with(&one, &page_text(&["3"], Some("d2"), false));
+    let two = rig.take("ticking");
+    // Room for the first page's ID and one page's, not for all three.
+    rig.sched.seed_run_counters(0, 0, 0, u64::MAX - 2);
+    rig.finish_with(&two, &page_text(&["4"], Some("d3"), false));
+    assert!(rig.runs.is_empty());
+    let after = rig.announced("ticking").result.unwrap();
+    assert_eq!(after.result_id, before.result_id);
+    assert_eq!(after.later_pages, before.later_pages);
+    assert_eq!(rig.kept("ticking", Audience::Shared), kept);
+    assert_eq!(rig.offer("ticking"), Some("c3"));
+    assert_eq!(
+        rig.last_code("ticking").as_deref(),
+        Some("result_unavailable")
+    );
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(rig.now + 30_000)));
+}
+
+#[test]
+fn a_first_page_finishing_in_an_unused_space_starts_over() {
+    let mut rig = Rig::loaded("ticking", 2);
+    let shown = rig.good("ticking");
+    let going = rig.background("ticking");
+    rig.unused();
+    rig.finish_with(&going, &page_text(&["1"], Some("d1"), false));
+    assert!(rig.runs.is_empty(), "the catch-up is held");
+    // The server marks the spaces in use again on each turn of its loop.
+    rig.unused();
+    rig.used();
+    rig.tick(rig.now);
+    let first = rig.take("ticking");
+    assert_eq!(cursor_of(&first), None);
+    assert_eq!(rig.good("ticking"), shown);
+    rig.finish_with(&first, &page_text(&["1"], Some("e1"), false));
+    let run = rig.take("ticking");
+    assert_eq!(cursor_of(&run), Some("e1"));
+}
+
+#[test]
+fn an_input_change_or_revoke_drops_a_catch_up() {
+    for revoke in [false, true] {
+        let mut rig = Rig::loaded("follows-ticking", 2);
+        let panel = "follows-ticking";
+        let late = rig.catching_up(panel);
+        if revoke {
+            rig.revoke();
+        } else {
+            rig.gesture = Some(json!({"id":"2"}));
+            rig.sched.invalidate_selection(&rig.space);
+            rig.step();
+        }
+        assert!(rig.cancels().contains(&late.ticket));
+        assert!(rig.kept(panel, CLIENT).is_empty());
+        rig.finish_with(&late, &page_text(&["3"], Some("d2"), false));
+        assert!(rig.kept(panel, CLIENT).is_empty());
+        assert!(rig.cache(panel).is_empty());
+        if revoke {
+            assert!(rig.runs.is_empty());
+        } else {
+            let fresh = rig.take(panel);
+            assert_eq!(followed(&fresh), "2");
+            rig.finish_with(&fresh, &page_text(&["1"], Some("e1"), false));
+            assert!(rig.runs.is_empty());
+        }
+    }
+
+    // A rewritten panel.json is a new input of a shared target.
+    let mut rig = Rig::loaded("ticking", 2);
+    let late = rig.catching_up("ticking");
+    rig.rewrite("ticking", r#""title":"Renamed""#);
+    assert!(rig.cancels().contains(&late.ticket));
+    let fresh = rig.take("ticking");
+    assert_eq!(cursor_of(&fresh), None);
+    rig.finish_with(&late, &page_text(&["3"], Some("d2"), false));
+    assert!(rig.kept("ticking", Audience::Shared).is_empty());
+    rig.finish_with(&fresh, &page_text(&["1"], Some("e1"), false));
+    assert!(rig.runs.is_empty());
+}
+
+impl Rig {
+    /// Writes a shared panel's `panel.json` again with one more field.
+    fn rewrite(&mut self, panel: &str, field: &str) {
+        let text = format!(r#"{{"version":1,"plugin":"jira@2/{panel}",{field}}}"#);
+        self.sched.invalidate_selection(&self.space);
+        self.panels.apply_read(
+            &PanelFolder::Workspace {
+                space: self.space.clone(),
+                panel: panel.to_owned(),
+            },
+            PANEL_FILE,
+            PanelRead::Found {
+                hash: ContentHash(Sha256::digest(text.as_bytes()).into()),
+                bytes: text.into_bytes(),
+            },
+            self.at(),
+            &mut self.ids,
+        );
+        let entries = self.panels.plugin_panels(&self.space);
+        self.sched.set_panels(&self.space, entries, self.at(), WALL);
+        self.step();
+    }
+}
+
+#[test]
+fn automatic_triggers_during_a_catch_up_start_nothing() {
+    let mut rig = Rig::loaded("heard", 2);
+    let run = rig.catching_up("heard");
+    let dropped = |rig: &Rig| rig.status("heard").run.unwrap().dropped;
+    let before = dropped(&rig);
+    rig.matching_event();
+    assert!(rig.runs.is_empty());
+    assert!(rig.cancels().is_empty());
+    assert_eq!(dropped(&rig), before + 1);
+    assert_eq!(rig.status("heard").state, PanelState::Fetching);
+    let mark = rig.status("heard").run.unwrap().last_good.unwrap().mark;
+    assert_eq!(mark, LastGoodMark::Stale);
+    rig.finish_with(&run, &page_text(&["3"], None, false));
+    assert_eq!(rig.cursors("heard"), ["d1"]);
+
+    let mut rig = Rig::loaded("ticking", 2);
+    let shown = rig.announced("ticking").result.unwrap();
+    let run = rig.catching_up("ticking");
+    assert_eq!(rig.sched.next_deadline(), None);
+    rig.tick(rig.now + 60_000);
+    let revision = rig.panels.get(&rig.space, "ticking").unwrap().0.revision;
+    let generation = rig.sched.panel_generation(&rig.space, "ticking").unwrap();
+    assert_eq!(
+        rig.sched.refresh_from_view(
+            &rig.space,
+            "ticking",
+            APP,
+            (shown.result_id, None, Provenance::Automatic),
+            Some((revision, generation, shown.result_id)),
+            rig.at(),
+        ),
+        Ok(None)
+    );
+    rig.step();
+    assert!(rig.runs.is_empty());
+    assert!(rig.cancels().is_empty());
+    rig.finish_with(&run, &page_text(&["3"], None, false));
+    assert_eq!(rig.cursors("ticking"), ["d1"]);
+}
+
+#[test]
+fn a_load_more_during_a_catch_up_is_busy() {
+    let mut rig = Rig::loaded("heard", 2);
+    let late = rig.page("heard", "c3");
+    rig.matching_event();
+    assert!(rig.cancels().contains(&late.ticket));
+    let first = rig.take("heard");
+    assert_eq!(
+        rig.request("heard", Audience::Shared, "c3"),
+        Err(PageRefusal::Busy)
+    );
+    rig.finish_with(&late, &page_text(&["9"], None, false));
+    rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    for cursor in ["c3", "d1"] {
+        assert_eq!(
+            rig.request("heard", Audience::Shared, cursor),
+            Err(PageRefusal::Busy)
+        );
+    }
+    assert_eq!(rig.catch_up("heard"), ["d1", "d2"]);
+    assert_eq!(rig.cursors("heard"), ["d1", "d2"]);
+}
+
+#[test]
+fn a_background_refresh_keeps_the_depth_in_a_space_the_app_left() {
+    for panel in ["ticking", "heard", "follows-ticking"] {
+        for during in [false, true] {
+            let mut rig = Rig::loaded(panel, 2);
+            if !during {
+                rig.leave_space();
+            }
+            let first = rig.background(panel);
+            rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+            if during {
+                rig.leave_space();
+            }
+            assert_eq!(rig.catch_up(panel), ["d1", "d2"], "{panel}");
+            let kept = rig.kept(panel, Rig::audience_of(panel));
+            assert_eq!(kept.len(), 2, "{panel}");
+        }
+    }
+}
+
+#[test]
+fn a_catch_up_in_an_unused_space_starts_over() {
+    for panel in ["heard", "ticking"] {
+        let mut rig = Rig::loaded(panel, 2);
+        let late = rig.catching_up(panel);
+        rig.unused();
+        assert!(rig.cancels().contains(&late.ticket), "{panel}");
+        rig.finish_with(&late, &page_text(&["3"], Some("d2"), false));
+        assert!(rig.runs.is_empty(), "{panel}");
+        assert_eq!(rig.cursors(panel), ["c1", "c2"]);
+        rig.used();
+        rig.tick(rig.now);
+        let first = rig.take(panel);
+        assert_eq!(cursor_of(&first), None);
+        if panel == "heard" {
+            assert_eq!(first.trigger.as_ref().unwrap().topic, "terminal.finished");
+        }
+        rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+        assert_eq!(rig.catch_up(panel), ["d1", "d2"]);
+        assert_eq!(rig.cursors(panel), ["d1", "d2"]);
+    }
+}
+
+#[test]
+fn followed_targets_restore_their_own_depths() {
+    let mut rig = Rig::loaded("follows-ticking", 1);
+    let panel = "follows-ticking";
+    rig.second_app();
+    let first = rig.take_following(panel, "2");
+    rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    rig.load(panel, OTHER_CLIENT, "2", 2);
+
+    rig.tick(rig.now + 30_000);
+    for issue in ["1", "2"] {
+        let first = rig.take_following(panel, issue);
+        rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    }
+    let mut asked = BTreeMap::new();
+    while !rig.runs.is_empty() {
+        let run = rig.take(panel);
+        *asked.entry(followed(&run)).or_insert(0) += 1;
+        let cursor = cursor_of(&run).unwrap().to_owned();
+        let next = if cursor == "d1" { "d2" } else { "d3" };
+        rig.finish_with(&run, &page_text(&["3"], Some(next), false));
+    }
+    assert_eq!(
+        asked,
+        BTreeMap::from([("1".to_owned(), 1), ("2".to_owned(), 2)])
+    );
+    assert_eq!(rig.kept(panel, CLIENT).len(), 1);
+    assert_eq!(rig.kept(panel, OTHER_CLIENT).len(), 2);
+}
+
+#[test]
+fn an_evicted_page_counts_toward_the_restored_depth() {
+    let rig = Rig::with_limits(DependentCacheLimits {
+        max_bytes: 16 * 1024,
+        max_entries: 3,
+    });
+    let mut rig = Rig::loaded_in(rig, "ticking", 3);
+    rig.panels(&[("ticking", "jira@2/ticking"), ("heard", "jira@2/heard")]);
+    rig.approve_all();
+    let other = rig.take("heard");
+    rig.finish_with(&other, &page_text(&["1"], Some("c1"), false));
+    rig.load("heard", Audience::Shared, "1", 1);
+    assert_eq!(rig.cache("ticking").len(), 2, "one page was evicted");
+    let first = rig.background("ticking");
+    rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    assert_eq!(rig.catch_up("ticking"), ["d1", "d2", "d3"]);
+    assert_eq!(rig.cursors("ticking"), ["d1", "d2", "d3"]);
+}
+
+#[test]
+fn a_partial_catch_up_page_counts() {
+    let mut rig = Rig::loaded("ticking", 2);
+    let one = rig.catching_up("ticking");
+    let mut partial: Value = serde_json::from_str(&page_text(&["3"], Some("d2"), false)).unwrap();
+    partial["errors"] =
+        json!([{"source":"example","code":"source_failed","message":"unavailable"}]);
+    rig.finish_with(&one, &partial.to_string());
+    let two = rig.take("ticking");
+    assert_eq!(cursor_of(&two), Some("d2"));
+    rig.finish_with(&two, &page_text(&["4"], Some("d3"), false));
+    assert!(rig.runs.is_empty());
+    assert_eq!(rig.cursors("ticking"), ["d1", "d2"]);
+}
+
+#[test]
+fn a_restored_refresh_publishes_one_refreshed_event() {
+    let mut rig = Rig::loaded("ticking", 2);
+    let before = rig.bus.head(&rig.space).unwrap().seq;
+    let first = rig.background("ticking");
+    rig.finish_with(&first, &page_text(&["1", "2", "3"], Some("d1"), false));
+    assert_eq!(rig.bus.head(&rig.space).unwrap().seq, before);
+    assert_eq!(rig.catch_up("ticking"), ["d1", "d2"]);
+    let events: Vec<_> = rig.bus.events_after(&rig.space, before).collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].topic, "issue.refreshed");
+    let payload: Value = serde_json::from_str(&events[0].payload).unwrap();
+    assert_eq!(payload["count"], 3);
+}
+
+#[test]
+fn a_busy_engine_puts_a_catch_up_run_back() {
+    let mut rig = Rig::loaded("heard", 2);
+    let one = rig.catching_up("heard");
+    rig.sched.apply_engine_busy(one.ticket, rig.at());
+    rig.step();
+    assert!(rig.runs.is_empty());
+    rig.tick(rig.now + 1_000);
+    assert_eq!(rig.catch_up("heard"), ["d1", "d2"]);
+    assert_eq!(rig.cursors("heard"), ["d1", "d2"]);
+    assert!(rig.last("heard").event.is_some());
+}
+
+#[test]
+fn a_space_used_again_restores_its_depth() {
+    let mut rig = Rig::loaded("ticking", 2);
+    rig.leave_space();
+    rig.unused();
+    rig.tick(rig.now + 90_000);
+    assert!(rig.runs.is_empty());
+    rig.used();
+    rig.tick(rig.now);
+    let first = rig.take("ticking");
+    rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    assert_eq!(rig.catch_up("ticking"), ["d1", "d2"]);
+    assert_eq!(rig.cursors("ticking"), ["d1", "d2"]);
+}
+
+#[test]
+fn the_depth_ends_with_the_last_app_connection() {
+    for panel in ["ticking", "heard"] {
+        let mut rig = Rig::loaded(panel, 2);
+        // A transport that never watched a layout isn't an app.
+        assert!(rig.sched.observe_selection_transport(ConnectionId(5)));
+        rig.disconnect(APP);
+        let first = rig.background(panel);
+        rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+        assert!(rig.runs.is_empty(), "{panel}");
+        assert!(rig.cursors(panel).is_empty(), "{panel}");
+        assert_eq!(rig.offer(panel), Some("d1"));
+    }
+}
+
+#[test]
+fn a_catch_up_outlives_the_last_app_only_for_a_shared_target() {
+    let mut rig = Rig::loaded("ticking", 2);
+    rig.panels(&[
+        ("ticking", "jira@2/ticking"),
+        ("follows-ticking", "jira@2/follows-ticking"),
+    ]);
+    rig.approve_all();
+    let first = rig.take("follows-ticking");
+    rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+    rig.load("follows-ticking", CLIENT, "1", 1);
+    rig.tick(rig.now + 30_000);
+    for panel in ["ticking", "follows-ticking"] {
+        let first = rig.take(panel);
+        rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    }
+    let shared = rig.take("ticking");
+    let own = rig.take("follows-ticking");
+
+    rig.disconnect(APP);
+    assert!(rig.cancels().contains(&own.ticket));
+    rig.finish_with(&own, &page_text(&["3"], None, false));
+    assert!(rig.cache("follows-ticking").is_empty());
+    rig.finish_with(&shared, &page_text(&["3"], Some("d2"), false));
+    assert_eq!(rig.catch_up("ticking"), ["d2"]);
+    assert_eq!(rig.cursors("ticking"), ["d1", "d2"]);
+}
+
+#[test]
+fn the_depth_stays_while_another_app_is_connected() {
+    for (leaving, staying, issue) in [(APP, OTHER_APP, "2"), (OTHER_APP, APP, "1")] {
+        let mut rig = Rig::loaded("ticking", 2);
+        rig.panels(&[
+            ("ticking", "jira@2/ticking"),
+            ("follows-ticking", "jira@2/follows-ticking"),
+        ]);
+        rig.approve_all();
+        rig.second_app();
+        for (audience, issue) in [(CLIENT, "1"), (OTHER_CLIENT, "2")] {
+            let first = rig.take_following("follows-ticking", issue);
+            rig.finish_with(&first, &page_text(&["1"], Some("c1"), false));
+            rig.load("follows-ticking", audience, issue, 1);
+        }
+        rig.disconnect(leaving);
+        rig.tick(rig.now + 30_000);
+        let shared = rig.take("ticking");
+        rig.finish_with(&shared, &page_text(&["1"], Some("d1"), false));
+        let own = rig.take_following("follows-ticking", issue);
+        rig.finish_with(&own, &page_text(&["1"], Some("d1"), false));
+        assert_eq!(rig.runs.len(), 2, "both catch up");
+        while !rig.runs.is_empty() {
+            let run = rig.runs.remove(0);
+            rig.finish_with(&run, &page_text(&["3"], None, false));
+        }
+        assert_eq!(rig.cursors("ticking"), ["d1"]);
+        let kept = rig.kept("follows-ticking", Audience::Client(staying));
+        assert_eq!(kept.len(), 1);
+    }
+}
+
+#[test]
+fn a_quick_reconnect_keeps_a_shared_lists_depth() {
+    let mut rig = Rig::loaded("ticking", 2);
+    rig.disconnect(APP);
+    assert!(rig.sched.connect_selection(ConnectionId(3)));
+    rig.step();
+    let first = rig.background("ticking");
+    rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    assert_eq!(rig.catch_up("ticking"), ["d1", "d2"]);
+}
+
+#[test]
+fn a_load_more_after_a_failed_catch_up_clears_its_note() {
+    for panel in ["ticking", "follows-ticking"] {
+        let mut rig = Rig::loaded(panel, 2);
+        let audience = Rig::audience_of(panel);
+        let listed = |rig: &Rig| match audience {
+            Audience::Shared => rig.announced(panel),
+            _ => rig.client_announced(panel, APP),
+        };
+        let run = rig.catching_up(panel);
+        rig.fail(&run);
+
+        rig.request(panel, audience, "c3").unwrap();
+        let more = rig.take(panel);
+        rig.fail(&more);
+        assert_eq!(
+            listed(&rig).error.unwrap().0,
+            "later_page_failed",
+            "{panel}"
+        );
+
+        rig.request(panel, audience, "c3").unwrap();
+        let more = rig.take(panel);
+        rig.finish_with(&more, &page_text(&["9"], Some("c4"), false));
+        let after = listed(&rig);
+        assert_eq!(after.state, PanelState::Validated, "{panel}");
+        assert_eq!(after.error, None, "{panel}");
+        assert_eq!(after.result.unwrap().later_pages.len(), 3, "{panel}");
+    }
+}
+
+#[test]
+fn a_settings_reread_puts_a_catch_up_run_back() {
+    let mut rig = Rig::loaded("heard", 2);
+    let one = rig.catching_up("heard");
+    rig.sched
+        .space_file_changed(&rig.space, SpaceFile::Settings);
+    rig.step();
+    assert!(rig.cancels().contains(&one.ticket));
+    rig.sched.apply_skipped(one.ticket, rig.at());
+    rig.step();
+    assert!(rig.runs.is_empty());
+    rig.sched.apply_space_file(
+        &rig.space,
+        SpaceFile::Settings,
+        stored(None),
+        rig.at(),
+        WALL,
+    );
+    rig.step();
+    assert_eq!(rig.catch_up("heard"), ["d1", "d2"]);
+    assert_eq!(rig.cursors("heard"), ["d1", "d2"]);
+    assert!(rig.last("heard").event.is_some());
+
+    // A read that changes the evaluation drops the catch-up.
+    let mut rig = Rig::loaded("ticking", 2);
+    let one = rig.catching_up("ticking");
+    rig.sched.space_file_changed(&rig.space, SpaceFile::Lock);
+    rig.step();
+    rig.sched.apply_skipped(one.ticket, rig.at());
+    rig.sched.apply_space_file(
+        &rig.space,
+        SpaceFile::Lock,
+        stored(Some("not a lock")),
+        rig.at(),
+        WALL,
+    );
+    rig.step();
+    assert!(rig.runs.is_empty());
+    assert!(rig.kept("ticking", Audience::Shared).is_empty());
+    assert!(rig.cache("ticking").is_empty());
+}
+
+#[test]
+fn a_held_catch_up_reply_continues_or_is_dropped() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        SameInput,
+        NewInput,
+        Revoked,
+    }
+    for meanwhile in [
+        Meanwhile::SameInput,
+        Meanwhile::NewInput,
+        Meanwhile::Revoked,
+    ] {
+        let mut rig = Rig::loaded("follows-ticking", 2);
+        let panel = "follows-ticking";
+        let shown = rig.client_announced(panel, APP).result.unwrap();
+        let run = rig.catching_up(panel);
+
+        rig.sched.invalidate_selection(&rig.space);
+        rig.hold(&run, &page_text(&["3"], Some("d2"), false));
+        match meanwhile {
+            Meanwhile::SameInput => rig.step(),
+            Meanwhile::NewInput => {
+                rig.gesture = Some(json!({"id":"2"}));
+                rig.step();
+            }
+            Meanwhile::Revoked => rig.revoke(),
+        }
+        match meanwhile {
+            Meanwhile::SameInput => {
+                assert_eq!(rig.catch_up(panel).len(), 1);
+                assert_eq!(rig.kept(panel, CLIENT).len(), 2);
+                let after = rig.client_announced(panel, APP).result.unwrap();
+                assert_ne!(after.result_id, shown.result_id);
+            }
+            Meanwhile::NewInput => {
+                let fresh = rig.take(panel);
+                assert_eq!(cursor_of(&fresh), None);
+                assert_eq!(followed(&fresh), "2");
+                assert!(rig.runs.is_empty());
+                assert!(rig.cache(panel).is_empty());
+            }
+            Meanwhile::Revoked => {
+                assert!(rig.runs.is_empty());
+                assert!(rig.cache(panel).is_empty());
+            }
+        }
+    }
+}
+
+impl Rig {
+    /// Applies a run's reply without taking the selection turn that is due.
+    fn hold(&mut self, order: &RunOrder, text: &str) {
+        let completion = order.s2.validation.validate(
+            RecordTypeRegistry::shipped().unwrap(),
+            &LoaderRun {
+                output: LoaderOutput::Returned(text.to_owned()),
+                trace: Trace::default(),
+                finished_ms: WALL,
+                stream: None,
+            },
+        );
+        self.sched.apply_run_with_events(
+            order.ticket,
+            completion,
+            self.at(),
+            Scheduler::publication_context(&mut self.bus, WALL, &mut || {
+                self.epoch += 1;
+                Some(self.epoch)
+            }),
+        );
+    }
+}
+
+/// A page of `records` issues of about 2 KiB each, offering `next`.
+fn sized_page(id: &str, next: &str, records: usize) -> String {
+    let records: Vec<_> = (0..records)
+        .map(|n| {
+            let mut record = issue(&format!("{id}-{n}"));
+            record["labels"] = json!(["x".repeat(1_800)]);
+            record
+        })
+        .collect();
+    json!({
+        "type": "combine/issue@1",
+        "records": records,
+        "page": {"next_cursor": next, "truncated": false}
+    })
+    .to_string()
+}
+
+/// Everything a client can see of a list, and the event history.
+#[derive(Debug, PartialEq)]
+struct Shown {
+    result: u64,
+    later: Vec<u64>,
+    kept: Vec<(String, u64)>,
+    offer: Option<String>,
+    head: Option<u64>,
+}
+
+impl Rig {
+    /// Lists with their first page and `pages` small later pages, in caches of these limits.
+    fn lists(panels: &[&str], pages: usize, max_bytes: usize, max_entries: usize) -> Rig {
+        let mut rig = Rig::placed_in(
+            Rig::with_limits(DependentCacheLimits {
+                max_bytes,
+                max_entries,
+            }),
+            panels,
+        );
+        for panel in panels {
+            let first = rig.take(panel);
+            rig.finish_with(&first, &page_text(&["1", "2"], Some("c1"), false));
+        }
+        rig.pull();
+        for panel in panels {
+            rig.load(panel, Audience::Shared, "1", pages);
+        }
+        rig
+    }
+
+    fn staged(&self) -> usize {
+        self.sched.staged_page_bytes()
+    }
+
+    fn shown(&self, panel: &str) -> Shown {
+        let result = self.announced(panel).result.unwrap();
+        Shown {
+            result: result.result_id,
+            later: result.later_pages,
+            kept: self.kept(panel, Audience::Shared),
+            offer: self.offer(panel).map(str::to_owned),
+            head: self.bus.head(&self.space).map(|head| head.seq),
+        }
+    }
+
+    fn all_readable(&self, panel: &str) -> bool {
+        self.sched
+            .kept_pages(&self.space, panel, Audience::Shared)
+            .iter()
+            .all(|page| page.result.is_some())
+    }
+
+    /// The refresh published nothing and left no mark on the old list.
+    fn assert_refused(&self, panel: &str, before: &Shown) {
+        assert_eq!(&self.shown(panel), before, "{panel}");
+        assert_eq!(
+            self.last_code(panel).as_deref(),
+            Some("later_page_failed"),
+            "{panel}"
+        );
+        let result = self.announced(panel).result.unwrap();
+        assert!(!result.failed && !result.stale, "{panel}");
+    }
+}
+
+#[test]
+fn a_replacement_the_page_cache_cannot_hold_leaves_the_old_list() {
+    // By size: two pages of `records` each in a 24 KiB cache.
+    for (records, fits) in [(1, true), (4, true), (7, false), (20, false)] {
+        let mut rig = Rig::lists(&["ticking"], 2, 24 * 1024, 256);
+        let first = rig.background("ticking");
+        let before = rig.shown("ticking");
+        rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+        let mut next = 1;
+        while !rig.runs.is_empty() {
+            let run = rig.take("ticking");
+            next += 1;
+            let text = sized_page(&format!("q{next}"), &format!("d{next}"), records);
+            rig.finish_with(&run, &text);
+        }
+        assert_eq!(rig.staged(), 0, "{records}");
+        assert!(rig.all_readable("ticking"), "{records}");
+        if fits {
+            assert_eq!(rig.cursors("ticking"), ["d1", "d2"], "{records}");
+            continue;
+        }
+        rig.assert_refused("ticking", &before);
+        // The next refresh tries again.
+        let first = rig.background("ticking");
+        rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+        assert_eq!(rig.catch_up("ticking"), ["d1", "d2"]);
+        assert_eq!(rig.cursors("ticking"), ["d1", "d2"]);
+        assert_eq!(rig.last_code("ticking"), None);
+    }
+
+    // By count: three pages can't all be kept in two entries.
+    let mut rig = Rig::lists(&["ticking"], 3, 24 * 1024, 2);
+    let first = rig.background("ticking");
+    let before = rig.shown("ticking");
+    rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    assert_eq!(rig.catch_up("ticking"), ["d1", "d2", "d3"]);
+    rig.assert_refused("ticking", &before);
+}
+
+#[test]
+fn staged_results_of_every_target_share_one_limit() {
+    const LIMIT: usize = 24 * 1024;
+    const LISTS: [&str; 4] = ["ticking", "ticking-snap", "heard", "heard-snap"];
+    let mut rig = Rig::lists(&LISTS, 2, LIMIT, 256);
+    rig.panels(&[
+        ("ticking", "jira@2/ticking"),
+        ("ticking-snap", "jira@2/ticking-snap"),
+        ("heard", "jira@2/heard"),
+        ("heard-snap", "jira@2/heard-snap"),
+        ("appends", "jira@2/appends"),
+    ]);
+    rig.approve_all();
+    let other = rig.take("appends");
+    rig.finish_with(&other, &page_text(&["1"], None, false));
+
+    rig.now += 30_000;
+    rig.tick(rig.now);
+    rig.finished();
+    rig.pull();
+    let before: Vec<_> = LISTS.iter().map(|panel| rig.shown(panel)).collect();
+    // Every first page is about 8 KiB, so no more than two are held at once.
+    for panel in LISTS {
+        let first = rig.take(panel);
+        rig.finish_with(&first, &sized_page("1", "d1", 4));
+        assert!(rig.staged() <= LIMIT, "{panel}: {}", rig.staged());
+    }
+    assert!(rig.staged() > 0);
+    let refused: Vec<_> = LISTS
+        .iter()
+        .zip(&before)
+        .filter(|(panel, _)| rig.last_code(panel).as_deref() == Some("later_page_failed"))
+        .collect();
+    assert_eq!(refused.len(), 2);
+    for (panel, before) in &refused {
+        // An event of the other lists' own moves the head.
+        let after = rig.shown(panel);
+        assert_eq!(after.result, before.result, "{panel}");
+        assert_eq!(after.later, before.later, "{panel}");
+    }
+
+    // A first page with no later pages to load is never held, so a full limit doesn't stop it.
+    let shown = rig.good("appends");
+    rig.refresh("appends");
+    let other = rig.take("appends");
+    rig.finish_with(&other, &sized_page("p", "c1", 4));
+    assert_ne!(rig.good("appends"), shown);
+
+    while !rig.runs.is_empty() {
+        let run = rig.runs.remove(0);
+        rig.finish_with(&run, &page_text(&["3"], None, false));
+        assert!(rig.staged() <= LIMIT);
+    }
+    assert_eq!(rig.staged(), 0);
+}
+
+#[test]
+fn every_end_of_a_catch_up_frees_what_it_staged() {
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Published,
+        Failed,
+        Superseded,
+        NewInput,
+        Revoked,
+        Removed,
+        Disconnected,
+        Unused,
+    }
+    for end in [
+        End::Published,
+        End::Failed,
+        End::Superseded,
+        End::NewInput,
+        End::Revoked,
+        End::Removed,
+        End::Disconnected,
+        End::Unused,
+    ] {
+        let panel = "follows-ticking";
+        let mut rig = Rig::loaded(panel, 2);
+        let one = rig.catching_up(panel);
+        rig.finish_with(&one, &page_text(&["3"], Some("d2"), false));
+        let two = rig.take(panel);
+        assert!(rig.staged() > 0, "{end:?}");
+        match end {
+            End::Published => rig.finish_with(&two, &page_text(&["4"], None, false)),
+            End::Failed => rig.fail(&two),
+            End::Superseded => {
+                rig.sched
+                    .refresh_for_connection(&rig.space, panel, APP, rig.at())
+                    .unwrap();
+                rig.step();
+            }
+            End::NewInput => {
+                rig.gesture = Some(json!({"id":"2"}));
+                rig.sched.invalidate_selection(&rig.space);
+                rig.step();
+            }
+            End::Revoked => rig.revoke(),
+            End::Removed => rig.panels(&[]),
+            End::Disconnected => rig.disconnect(APP),
+            End::Unused => rig.unused(),
+        }
+        assert_eq!(rig.staged(), 0, "{end:?}");
+    }
+}
+
+#[test]
+fn a_failed_first_page_then_a_failed_catch_up_reads_current_again() {
+    let mut rig = Rig::loaded("ticking", 2);
+    let first = rig.background("ticking");
+    rig.fail(&first);
+    assert!(rig.announced("ticking").result.unwrap().failed);
+    let run = rig.catching_up("ticking");
+    rig.fail(&run);
+    let result = rig.announced("ticking").result.unwrap();
+    assert!(!result.failed && !result.stale);
+    assert_eq!(
+        rig.last_code("ticking").as_deref(),
+        Some("later_page_failed")
+    );
+    assert_eq!(rig.cursors("ticking"), ["c1", "c2"]);
 }

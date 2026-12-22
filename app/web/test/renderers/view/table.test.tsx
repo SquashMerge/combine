@@ -10,6 +10,9 @@ import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
 import type { RecordsTableFactory } from '../../../src/renderers/lazy';
 import type { Column, TableNode } from '../../../src/renderers/view/schema';
 import { View } from '../../../src/renderers/view/View';
+import type { RowAnchor, RowAnchorAccess } from '../../../src/renderers/view/rowAnchors';
+import type { ViewTableMemory } from '../../../src/model/tableSession';
+import { geometry } from '../../support/viewGeometry';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 
 vi.mock(import('../../../src/renderers/lazy'), { spy: true });
@@ -1910,4 +1913,97 @@ it('ignores a retired table-load rejection, including while a new table load is 
   expect(screen.getByRole('status').textContent).toBe('Loading table…');
   await act(() => finishSecond(factory));
   expect(rowLabels()).toEqual(['Current']);
+});
+
+/** A table that each new draw replaces, keeping what a panel keeps: its memory and reading position. */
+function replaceable(first: readonly number[], held: number) {
+  geometry({ height: 112 });
+  let kept: RowAnchor | undefined;
+  let memory: ViewTableMemory | undefined;
+  const tables = { memory: () => ({ read: () => memory, write: (next: ViewTableMemory) => { memory = next; } }) };
+  const interaction = gestures({ pointer: '/n', held, canClear: () => true });
+  let draws = 0;
+  const drawn = (numbers: readonly number[]) => {
+    const records = numbers.map((n) => ({ n, name: `Item ${n}` }));
+    const rowAnchor: RowAnchorAccess = {
+      keyAt: (at) => records[Number(at.slice(1))]?.name ?? null,
+      read: () => kept,
+      write: (anchor) => { kept = anchor; },
+    };
+    return (
+      <>
+        <button type="button">Elsewhere</button>
+        <View key={draws} view={table([text('Name', '/name', { sort: '/n' })])} records={records} nowMs={0} zone={0}
+          interaction={interaction} tables={tables} rowAnchor={rowAnchor} />
+      </>
+    );
+  };
+  const view = render(drawn(first));
+  return {
+    async replace(numbers: readonly number[]) {
+      draws += 1;
+      view.rerender(drawn(numbers));
+      await screen.findByRole('grid');
+    },
+  };
+}
+
+const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+/** How far below the header the named row starts. */
+const offsetOf = (name: string) => {
+  const row = rows().find((candidate) => candidate.textContent === name);
+  return row === undefined ? undefined : parseFloat(row.style.top) - scroller().scrollTop;
+};
+/** Scrolls so that the named row starts 10 px above the header's lower edge. */
+function readFrom(position: number, name: string) {
+  scroll(position * 28 + 10);
+  expect(offsetOf(name)).toBe(-10);
+}
+
+it.each([
+  { order: 'unsorted', clicks: 0, position: 40 },
+  { order: 'sorted', clicks: 2, position: 59 },
+])('keeps the reading position across a replacement ($order)', async ({ clicks, position }) => {
+  const site = replaceable(range(0, 100), 2);
+  await screen.findByRole('grid');
+  for (let i = 0; i < clicks; i += 1) fireEvent.click(headers()[0]!);
+  readFrom(position, 'Item 40');
+  const elsewhere = screen.getByRole('button', { name: 'Elsewhere' });
+  elsewhere.focus();
+
+  await site.replace([...range(0, 100), ...range(200, 230)].reverse());
+
+  expect(offsetOf('Item 40')).toBe(-10);
+  expect(offsetOf('Item 2')).toBeUndefined();
+  expect(document.activeElement).toBe(elsewhere);
+});
+
+it.each([
+  { order: 'unsorted', clicks: 0, position: 40, below: 'Item 41' },
+  { order: 'sorted', clicks: 2, position: 59, below: 'Item 39' },
+])('keeps the reading position across two replacements with no user action ($order)', async (
+  { clicks, position, below },
+) => {
+  const site = replaceable(range(0, 100), 2);
+  await screen.findByRole('grid');
+  for (let i = 0; i < clicks; i += 1) fireEvent.click(headers()[0]!);
+  readFrom(position, 'Item 40');
+
+  await site.replace(range(0, 100).filter((n) => n !== 40));
+  expect(offsetOf(below)).toBe(-10);
+
+  // The row that left comes back far from where it was.
+  await site.replace([...range(200, 210), ...range(0, 100).filter((n) => n !== 40), 40]);
+  expect(offsetOf(below)).toBe(-10);
+});
+
+it('keeps a selected row that was in view at its offset', async () => {
+  const site = replaceable(range(0, 100), 41);
+  await screen.findByRole('grid');
+  scroll(40 * 28);
+  expect(offsetOf('Item 41')).toBe(28);
+
+  await site.replace([...range(0, 41), ...range(200, 205), ...range(41, 100)]);
+
+  expect(offsetOf('Item 41')).toBe(28);
 });

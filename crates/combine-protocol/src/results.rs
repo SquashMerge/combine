@@ -52,7 +52,9 @@ pub struct ResultDescriptor {
     pub x_axis: Option<XAxis>,
 }
 
-/// Whether a retained result is current, behind a failed run, or stale.
+/// Whether a retained result is current, behind a failed run, or stale. A background refresh
+/// that fails on a later page (`later_page_failed`) doesn't make the result `Failed`, and it
+/// replaces an earlier run's failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultMark {

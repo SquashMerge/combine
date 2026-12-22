@@ -56,14 +56,14 @@ export function mergePages(paging: KindPaging, pages: readonly RecordsResult[]):
 
 function mergeRows(paging: KindPaging, pages: readonly RecordsResult[]) {
   const drawn = paging.mode === 'snapshot' ? pages.slice(-1) : pages;
-  const merged: { record: JsonObject; pageIndex: number; rowIndex: number }[] = [];
+  const merged: { record: JsonObject; key: string | null; pageIndex: number; rowIndex: number }[] = [];
   const positions = new Map<string, number>();
   drawn.forEach((page, index) => {
     const pageIndex = paging.mode === 'snapshot' ? pages.length - 1 : index;
     page.records.forEach((record, rowIndex) => {
       const key = keyOf(record, paging.key);
       const at = key === null ? undefined : positions.get(key);
-      const row = { record, pageIndex, rowIndex };
+      const row = { record, key, pageIndex, rowIndex };
       if (at !== undefined) {
         merged[at] = row;
       } else {
@@ -130,7 +130,8 @@ export interface LaterPages {
   held: HeldPage[];
   /** Listed pages the daemon no longer holds. */
   gone: DecimalU64[];
-  pulling: { token: number; resultId: DecimalU64 } | null;
+  /** `targetGeneration` is set for a staged replacement: the one announced when the pull was sent. */
+  pulling: { token: number; resultId: DecimalU64; targetGeneration?: DecimalU64 } | null;
   /** The `request_page` awaiting its answer and the accepted first-page announcement it used. */
   request: (PageOffer & { token: number; session: number; announcement: ResultAnnouncement }) | null;
   /** A page the daemon published that its announcement doesn't list yet. */
@@ -151,6 +152,8 @@ export function pagesOf(plugin: { pages?: LaterPages }): LaterPages {
 export interface LaterPagesView {
   /** The assembled records. */
   records: JsonObject[];
+  /** Each record's identity, `null` where its key resolves to nothing. */
+  keys: readonly (string | null)[];
   origins: readonly DetailRowOrigin[];
   loaded: number;
   /** The cursor of the next page, when the drawn pages end with an offer. */
@@ -216,6 +219,7 @@ export function laterPagesOf(input: {
   }
   return {
     records,
+    keys: rows.map(({ key }) => key),
     origins: rows.map(({ pageIndex, rowIndex }) => ({
       firstResultId: drawn.resultId, rowResultId: resultIds[pageIndex]!, rowIndex,
     })),
