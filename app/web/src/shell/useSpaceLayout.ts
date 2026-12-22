@@ -3,7 +3,7 @@ import type { LayoutPort, PanelPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
 import type { LayoutEvent, LayoutSnapshot, SplitDirection } from '../model/layout';
-import { type IntentOutcome, LayoutQueue, STALE_NOTICE } from '../model/layoutQueue';
+import { type IntentOutcome, LayoutQueue, type Replan, STALE_NOTICE } from '../model/layoutQueue';
 import {
   type PanelList,
   type PanelsEvent,
@@ -594,10 +594,18 @@ export function useSpaceLayout(
         outcome.onRefused?.();
         return 'none';
       }
-      const plan = planMove(root, source, target, current.nextTileId());
+      const newTile = current.nextTileId();
+      const plan = planMove(root, source, target, newTile);
       if (plan.kind === 'move') {
         const { shows } = plan;
-        current.enqueue(plan.ops, plan.requires, outcome.onRefused, () => outcome.onApplied?.(shows));
+        // Changes queued ahead of this one can empty the source or lengthen the destination, so
+        // the ops are planned again against the layout they are sent with.
+        const replan: Replan = (sentAgainst) => {
+          const again = planMove(sentAgainst, source, target, newTile);
+          if (again.kind === 'move') return again.ops;
+          return again.kind === 'none' ? 'none' : 'stale';
+        };
+        current.enqueue(plan.ops, plan.requires, outcome.onRefused, () => outcome.onApplied?.(shows), replan);
       } else if (plan.kind === 'stale') {
         setNotice(STALE_NOTICE);
       } else if (plan.kind === 'too-large') {

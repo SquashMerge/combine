@@ -6,9 +6,11 @@ import type { LayoutNode, LayoutOp, LayoutSnapshot } from '../../src/model/layou
 import { STALE_NOTICE } from '../../src/model/layoutQueue';
 import { MOVE_TOO_LARGE_NOTICE } from '../../src/model/tileDrop';
 import { App } from '../../src/shell/App';
+import { applyLayoutOps } from '../support/applyLayoutOps';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
 
@@ -78,7 +80,7 @@ function stored(): ClientState {
   };
 }
 
-async function mountApp(root: LayoutNode = TWO) {
+async function mountApp(root: LayoutNode = TWO, panelPort?: MemoryPanelPort) {
   const hosts = snapshot([host('mac', HOST_A, { kind: 'connected' }, [space(HOST_A, PATH), space(HOST_A, OTHER)])]);
   const layoutPort = new MemoryLayoutPort();
   const clientStatePort = new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, stored()]]));
@@ -88,6 +90,7 @@ async function mountApp(root: LayoutNode = TWO) {
       clientStatePort={clientStatePort}
       layoutPort={layoutPort}
       terminalPort={new MemoryTerminalPort()}
+      {...(panelPort === undefined ? {} : { panelPort })}
       newTileId={() => 't-new'}
       now={() => 9}
     />,
@@ -387,6 +390,91 @@ describe('App drag and drop', () => {
     await reply(layoutPort, split(tile('S', ['a']), tile('T', ['x', 'b'])));
     expect(mutations(layoutPort)).toHaveLength(1);
     expect(notices()).toEqual([STALE_NOTICE]);
+  });
+
+  it.each<[string, Point, LayoutOp[], LayoutNode]>([
+    [
+      'into the same tile',
+      center(1),
+      [
+        { op: 'move_panel', panel: 'b', toTile: 'T', index: 2 },
+        { op: 'close_tile', tile: 'S' },
+      ],
+      tile('T', ['x', 'a', 'b'], 'b'),
+    ],
+    // Alone in its tile by the time it is sent, so its own edge no longer changes anything.
+    ["on the source's own edge", bottomEdge(0), [], split(tile('S', ['b']), tile('T', ['x', 'a'], 'a'))],
+  ])('a second quick drop %s leaves no empty source tile', async (_name, to, second, result) => {
+    const { layoutPort } = await mountApp();
+    await dragTab('a', 0, 0, center(1));
+    await dragTab('b', 0, 1, to);
+    expect(mutations(layoutPort)).toHaveLength(1);
+    const after = applyLayoutOps(TWO, sentOps(layoutPort)[0] ?? []);
+    await reply(layoutPort, after);
+    expect(sentOps(layoutPort).slice(1)).toEqual(second.length === 0 ? [] : [second]);
+    expect(applyLayoutOps(after, second)).toEqual(result);
+    expect(notices()).toEqual([]);
+  });
+
+  it('a stale retry closes a source tile that lost its other tab', async () => {
+    const { layoutPort } = await mountApp();
+    await dragTab('b', 0, 1, center(1));
+    await refuse(layoutPort, 'stale_layout', 'stale');
+    const changed = split(tile('S', ['b']), tile('T', ['x']));
+    act(() => layoutPort.push(HOST_A, layoutOf(changed, '2')));
+    await act(async () => {});
+    const retry = sentOps(layoutPort)[1] ?? [];
+    expect(retry).toEqual([
+      { op: 'move_panel', panel: 'b', toTile: 'T', index: 1 },
+      { op: 'close_tile', tile: 'S' },
+    ]);
+    expect(applyLayoutOps(changed, retry)).toEqual(tile('T', ['x', 'b'], 'b'));
+    expect(notices()).toEqual([]);
+  });
+
+  it.each(['drop', 'Escape'])('a drag survives a records modal opening by itself (%s)', async (end) => {
+    const panelPort = new MemoryPanelPort();
+    const { layoutPort } = await mountApp(TWO, panelPort);
+    press(tabOf('b'), [120, 20], center(1));
+    const focused = document.activeElement;
+    act(() =>
+      panelPort.emit({
+        kind: 'list',
+        nativeSession: panelPort.nativeSession,
+        hostId: HOST_A,
+        request: panelPort.watchRequest,
+        list: {
+          space: PATH,
+          panels: [
+            {
+              id: 'found',
+              title: 'Findings',
+              renderer: 'records',
+              revision: '1' as DecimalU64,
+              state: 'validated',
+              error: null,
+              createdBy: { type: 'agent', slot: null },
+              lifetime: 'scratch',
+              plugin: null,
+            },
+          ],
+          closedPanels: [],
+          skipped: [],
+          error: null,
+        },
+      }),
+    );
+    await waitFor(() => expect(document.querySelector('.records-modal')).not.toBeNull());
+    expect(document.activeElement).toBe(focused);
+    expect(document.querySelector('.tile-drop-preview')).not.toBeNull();
+    const modal = document.querySelector('.records-modal') as HTMLElement;
+    if (end === 'Escape') fireEvent.keyDown(document.body, { key: 'Escape' });
+    release(modal, center(1));
+    await act(async () => {});
+    expect(document.querySelector('.tile-drop-preview')).toBeNull();
+    expect(sentOps(layoutPort)).toEqual(
+      end === 'Escape' ? [] : [[{ op: 'move_panel', panel: 'b', toTile: 'T', index: 1 }]],
+    );
   });
 
   it('disconnect gives up', async () => {

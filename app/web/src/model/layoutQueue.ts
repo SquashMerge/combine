@@ -1,5 +1,6 @@
 import { type DecimalU64, compareDecimalU64 } from './ids';
 import {
+  type LayoutNode,
   type LayoutOp,
   type LayoutSnapshot,
   SPLIT_RATIO,
@@ -33,11 +34,22 @@ export interface LayoutRequirement {
   exactly?: readonly string[];
 }
 
+/**
+ * The ops for an intent, worked out from the layout it is about to be sent against. `none` when
+ * that layout leaves nothing to change, `stale` when it no longer takes the change.
+ */
+export type Replan = (root: LayoutNode) => LayoutOp[] | 'none' | 'stale';
+
 interface Intent {
   ops: LayoutOp[];
+  /** Replaces `ops` before the first send and before a stale retry, once `requires` holds. */
+  replan?: Replan;
   requires: LayoutRequirement[];
   stale: boolean;
-  /** Called when the intent is given up on instead of applied, after its notice if it has one. */
+  /**
+   * Called when the intent is given up on instead of applied, after its notice if it has one, or
+   * when `replan` leaves nothing to send.
+   */
   onRefused?: () => void;
   /** Called when the daemon has applied the intent: its reply arrived with the layout holding it. */
   onApplied?: () => void;
@@ -87,14 +99,21 @@ export class LayoutQueue {
     this.newTileId = newTileId;
   }
 
-  /** The ID the next tile this queue creates will have. */
+  /** A fresh ID, a different one on each call, for a tile a caller's own batch creates. */
   nextTileId(): string {
     return this.newTileId();
   }
 
-  enqueue(ops: LayoutOp[], requires: LayoutRequirement[] = [], onRefused?: () => void, onApplied?: () => void): void {
+  enqueue(
+    ops: LayoutOp[],
+    requires: LayoutRequirement[] = [],
+    onRefused?: () => void,
+    onApplied?: () => void,
+    replan?: Replan,
+  ): void {
     this.intents.push({
       ops,
+      ...(replan === undefined ? {} : { replan }),
       requires,
       stale: false,
       ...(onRefused === undefined ? {} : { onRefused }),
@@ -269,14 +288,23 @@ export class LayoutQueue {
           (found.panels.length === exactly.length && found.panels.every((p, i) => p === exactly[i])))
       );
     };
-    if (!opsTilesHeld(intent.ops, tiles) || !intent.requires.every(holds)) {
+    if (!intent.requires.every(holds)) {
+      this.refuse(intent, STALE_NOTICE);
+      return;
+    }
+    const ops = intent.replan === undefined ? intent.ops : intent.replan(held.root);
+    if (ops === 'none') {
+      intent.onRefused?.();
+      return;
+    }
+    if (ops === 'stale' || !opsTilesHeld(ops, tiles)) {
       this.refuse(intent, STALE_NOTICE);
       return;
     }
     const flight: InFlight = { intent, base: held.layoutRevision, request: null };
     this.flight = flight;
     const generation = this.generation;
-    this.send(flight.base, intent.ops).then(
+    this.send(flight.base, ops).then(
       (request) => {
         if (generation !== this.generation) return;
         flight.request = request;
