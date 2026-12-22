@@ -284,11 +284,15 @@ The starter format is strict v1 JSON (up to 64 KiB and 32 nesting levels). Both 
 - A CLI entry requires `label`, logical `program` (`gh` or `acli`) and ordered string `args`. It may also declare typed `slots`, empty `env`, `mode: "run"`, `output` (`text` or `json`), `timeout_ms`, `ttl_ms`, and `not_found`. A `not_found` check must refer to a distinct slot-free run entry in the same sidecar, with no `not_found` of its own.
 - An MCP entry has a `server` with exactly the six fields shown and a nonempty list of exact `tools`. Only `transport: "http"` with an HTTPS URL is supported here. `bearer_env` names a variable in the daemon's environment; never put a key, authorization header or other credential in the sidecar.
 
-`combine plugin install` hashes and stores the sidecar as an ordinary file; it doesn't interpret it or grant access. `combine plugin setup` reads source declarations only for the three shipped starters, not for an arbitrary plugin. For third-party plugins, document how operators add definitions to the host's `settings.json` (using absolute executable paths for CLI entries), configure any service credentials, and [approve sources and panels manually](#3-approve-sources-and-panels). The manual host configuration can use supported sources outside the starter format.
+`combine plugin install` hashes and stores the sidecar as an ordinary file; it doesn't interpret it or grant access. `combine plugin setup` reads source declarations only for the three shipped starters, not for an arbitrary plugin, and the same is true of the app's Plugins screen. For third-party plugins, document how operators add definitions to the host's `settings.json` (using absolute executable paths for CLI entries), configure any service credentials, and [approve sources and panels manually](#3-approve-sources-and-panels). The manual host configuration can use supported sources outside the starter format.
 
 ## Installing, the lockfile and approvals
 
 ### 1. Install the plugin
+
+In the app, click **Plugins…**, choose the host, enter the folder's full path under **Install from a folder**, click **Review**, then **Install**. This installs for the whole host and approves no source. If the plugin needs sources, click **Review sources** afterwards.
+
+Or use the command line on the host, which you need for a new install for one project:
 
 ```sh
 # Host-wide install:
@@ -298,7 +302,9 @@ combine plugin install ./my-plugin
 combine plugin install ./my-plugin --project ~/projects/your-repo
 ```
 
-`combine plugin install` checks the manifest, files and kind schemas. A first install prints every file's SHA-256, panel types, kinds, event declarations, declared capabilities and the overall **plugin hash**; a reinstall with changes prints what changed in files and declarations from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again. Approved bytes are copied into `~/.config/combine/plugins/<plugin hash>/` and recorded in `~/.config/combine/trust.json`.
+`combine plugin install` checks the manifest, files and kind schemas, then prints a summary: the panels, the sources and whether each is approved, the number of files and the overall **plugin hash**. Add `--show-files` to also see, on a first install, every file's SHA-256, panel types, kinds, event declarations and declared capabilities, or on a reinstall with changes, what changed in files and declarations from the installed copy. It asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again. Approved bytes are copied into `~/.config/combine/plugins/<plugin hash>/` and recorded in `~/.config/combine/trust.json`.
+
+To remove a plugin, click **Uninstall** on the Plugins screen, or run `combine plugin uninstall <name> [--project <dir>]`. Both show what stays first: sources, approvals and placed panels are kept.
 
 ### 2. Pin the plugin in `.workspace/plugins.lock.json` (optional)
 
@@ -322,7 +328,7 @@ If an installed plugin does not match the pin, its own panels stop with `lockfil
 
 Remember that approvals are separate:
 
-1. **CLI entries / MCP servers & tools:** add definitions to `~/.config/combine/settings.json` and approve them in your terminal (`combine approvals approve <label>`, or `combine approvals mcp approve <label>` + `combine approvals mcp approve-tool <label> <tool>`).
+1. **CLI entries / MCP servers & tools:** add definitions to `~/.config/combine/settings.json` and approve them with **Review sources** in the app, or in your terminal (`combine approvals approve <label>`, or `combine approvals mcp approve <label>` + `combine approvals mcp approve-tool <label> <tool>`).
 2. **Panel execution manifest and space-setting values:** after placing a panel, if it shows `untrusted`, approve it with **Review and approve** in the panel header or `combine trust list` / `combine trust approve <manifest hash>`. A manifest approval covers the space-setting values it reads. Saving a setting in the picker approves that value; the picker auto-approves a new manifest only if the values it reads are already approved.
 
 What requires re-approval:

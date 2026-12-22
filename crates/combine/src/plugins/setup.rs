@@ -2680,7 +2680,12 @@ mod tests {
                 false,
                 "but its sources weren't approved.",
             ),
-            (Phase::SettingsSync, true, true, "may already be approved"),
+            (
+                Phase::SettingsSync,
+                true,
+                true,
+                "linear 1.0.1 was installed. The sources were saved and may already be approved",
+            ),
         ] {
             let scene = Scene::new(Starter::Linear);
             let preview = helper_outcome(&scene.config, json!({ "type": "preview", "of": of }));
@@ -2706,5 +2711,30 @@ mod tests {
                 assert_eq!(outcome["code"], "refused", "{at:?}");
             }
         }
+    }
+
+    /// With the plugin installed already, only the sources are written.
+    #[test]
+    fn helper_claims_no_install_when_only_the_sources_were_written() {
+        let of = json!({ "type": "starter", "target": { "name": "linear", "scope": { "type": "host" } } });
+        let scene = Scene::new(Starter::Linear);
+        let commit = || {
+            let preview = helper_outcome(&scene.config, json!({ "type": "preview", "of": of }));
+            let digest = preview["digest"].clone();
+            let commit = json!({ "type": "commit", "of": of, "digest": digest });
+            helper_outcome(&scene.config, commit)["outcome"].clone()
+        };
+        assert_eq!(commit()["type"], "done");
+        fs::remove_file(scene.config.join(SETTINGS_FILE)).unwrap();
+        let _fault = fault(Phase::SettingsSync);
+        let outcome = commit();
+        assert_eq!(outcome["plugin_changed"], false, "{outcome}");
+        assert!(
+            outcome["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("The sources were saved"),
+            "{outcome}"
+        );
     }
 }

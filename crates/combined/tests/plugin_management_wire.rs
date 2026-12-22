@@ -176,6 +176,7 @@ fn install(sources: Vec<SourceReview>) -> PluginReview {
         old_copy_unusable: false,
         panels: Vec::new(),
         removed_panels: Vec::new(),
+        removed_sources: Vec::new(),
         sources,
         unchecked: Vec::new(),
         files: Vec::new(),
@@ -192,6 +193,7 @@ fn uninstall(target: PluginTarget) -> PluginReview {
         kept_sources: KeptSources::CopyUnusable {},
         falls_back: None,
         dependents: Vec::new(),
+        refreshes: Vec::new(),
         unchecked: Vec::new(),
     }
 }
@@ -210,6 +212,7 @@ fn source(kind: SourceKind, label: &str, state: SourceState) -> SourceReview {
         tools: Vec::new(),
         dropped_tools: Vec::new(),
         used_by: Vec::new(),
+        added: false,
     }
 }
 
@@ -217,6 +220,7 @@ fn tool(name: &str, approved: bool) -> ToolReview {
     ToolReview {
         name: name.into(),
         approved,
+        added: false,
     }
 }
 

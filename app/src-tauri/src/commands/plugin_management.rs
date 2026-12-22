@@ -79,10 +79,10 @@ pub(super) fn manage_plugins(
 ) -> Result<DecimalU64, IpcFailure> {
     let op = plugin_op(op).map_err(|error| {
         let error = SendError::Unencodable(error.to_string());
-        IpcFailure::not_sent(ManagementSendError::Transport(error), "plugin")
+        IpcFailure::not_sent(ManagementSendError::Transport(error))
     })?;
     service
         .manage_plugins(&host_id, &expected, op)
         .map(Into::into)
-        .map_err(|error| IpcFailure::not_sent(error, "plugin"))
+        .map_err(IpcFailure::not_sent)
 }

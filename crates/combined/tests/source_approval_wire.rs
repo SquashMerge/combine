@@ -10,13 +10,16 @@ mod panel_support;
 
 use std::fs;
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ApprovePanel, ClientMessage, DaemonMessage, DetailModalState, DetailModalView,
-    GetExecutionManifest, HostId, PanelState, PanelSummary, PluginHelperAction, PluginHelperReply,
-    PluginHelperRequest, PluginHome, PluginManagement, PluginOp, PluginOutcome, PluginPreview,
-    PluginReview, PluginTarget, RequestId, SelectDetailRow, SelectionJson, PROTOCOL_VERSION,
+    GetExecutionManifest, HostId, PanelRefreshProvenance, PanelState, PanelSummary,
+    PluginHelperAction, PluginHelperReply, PluginHelperRequest, PluginHome, PluginManagement,
+    PluginOp, PluginOutcome, PluginPreview, PluginReview, PluginTarget, RequestId,
+    RequestPanelRefresh, ResultMark, SelectDetailRow, SelectionJson, SelectionReason, SetSelection,
+    PROTOCOL_VERSION,
 };
 use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::fs::settings::FsSettingsWatch;
@@ -30,7 +33,8 @@ use combined::ports::{
     SettingsWatch, SourceRunner,
 };
 use combined::testing::{
-    FixedHostTrust, PanelServer, PanelServerConfig, ShortTempDir, WireClient, ANSWER_WAIT,
+    wait_until, FixedHostTrust, PanelServer, PanelServerConfig, ShortTempDir, WireClient,
+    ANSWER_WAIT,
 };
 use combined::wiring::clock::{MonotonicClock, SystemWallClock};
 use mcp_era::Era;
@@ -393,6 +397,56 @@ fn a_caught_refusal_still_names_its_plugin() {
     assert_eq!(link_of(&panel), host_jira());
 }
 
+/// "Last run failed": the earlier result stays on show, and the link with it.
+#[test]
+fn a_failed_panel_with_an_old_result_names_its_plugin() {
+    let approved = settings(&[("list", OK, Grant::Approved)], &[]);
+    let mut rig = Rig::with_plugin(
+        &approved,
+        json!({"cli": ["list"]}),
+        &format!("await ctx.cli.run('list'); return [{LINE}];"),
+    );
+    rig.create("log", "jira@1/log");
+    let good = rig.pushed("log", |panel| panel.state == PanelState::Validated);
+    assert_eq!(link_of(&good), None);
+    let drawn = good.plugin.unwrap().announcement.unwrap();
+
+    rig.settings
+        .write(&settings(&[("list", OK, Grant::Pending)], &[]));
+    rig.client
+        .send(&ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+            request: RequestId(20),
+            space: rig.server.space.0.clone(),
+            panel: "log".to_owned(),
+            result_id: Some(drawn.result_id),
+            revision: None,
+            target_generation: drawn.target_generation,
+            provenance: PanelRefreshProvenance::Gesture,
+        }));
+    let failed = rig.failed("log");
+    let shown = failed.plugin.as_ref().unwrap().announcement.as_ref();
+    assert_eq!(shown.map(|result| result.mark), Some(ResultMark::Failed));
+    assert_eq!(link_of(&failed), host_jira());
+}
+
+/// The link reads the settings, not the error: another source's failure shows it too.
+#[test]
+fn another_cause_with_an_unapproved_source_names_its_plugin() {
+    let mut rig = Rig::with_plugin(
+        &settings(
+            &[
+                ("list", FAILS, Grant::Approved),
+                ("other", OK, Grant::Pending),
+            ],
+            &[],
+        ),
+        json!({"cli": ["list", "other"]}),
+        "await ctx.cli.run('list'); return [];",
+    );
+    let panel = rig.fail();
+    assert_eq!(link_of(&panel), host_jira(), "{:?}", panel.error);
+}
+
 #[test]
 fn a_partial_result_has_no_link() {
     let mut rig = Rig::with_plugin(
@@ -728,6 +782,45 @@ fn view_of(client: &WireClient, until: impl Fn(&DetailModalView) -> bool) -> Det
     }
 }
 
+/// Waits for the server to stop flushing: something it owes and can't send would keep it at it.
+fn settle(server: &PanelServer) {
+    let stats = server.server.stats();
+    let quiet = Duration::from_millis(500);
+    let settled = wait_until(ANSWER_WAIT, || {
+        let before = stats.flushes();
+        thread::sleep(quiet);
+        stats.flushes() == before
+    });
+    assert!(settled, "the server never stopped flushing");
+}
+
+/// A tile that follows the selection is given its state for each client, apart from the rest.
+#[test]
+fn a_tile_that_follows_the_selection_names_its_plugin() {
+    let trust = Arc::new(FixedHostTrust::new());
+    detail_plugin(&trust);
+    let mut rig = Rig::start(SettingsFile::new(&nothing_set_up()), trust, None);
+    rig.create("list", "jira@1/list");
+    rig.create("detail", "jira@1/detail");
+    let waiting = rig.pushed("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.selection_empty)
+    });
+    assert_eq!(link_of(&waiting), None);
+    rig.client.send(&ClientMessage::SetSelection(SetSelection {
+        request: RequestId(20),
+        space: rig.server.space.0.clone(),
+        key: "selected_issue".to_owned(),
+        value: SelectionJson::new(issue_ref().to_string()).unwrap(),
+        reason: SelectionReason::Gesture,
+        expected: None,
+    }));
+    let panel = rig.failed("detail");
+    assert_eq!(link_of(&panel), host_jira(), "{:?}", panel.error);
+}
+
 #[test]
 fn a_detail_view_names_its_plugin() {
     let trust = Arc::new(FixedHostTrust::new());
@@ -766,6 +859,8 @@ fn a_detail_view_names_its_plugin() {
     }));
     let failed = view_of(&rig.client, |view| view.state == PanelState::Failed);
     assert_eq!(failed.plugin.source_approval, host_jira());
+    // Once the view with its link is sent, the server owes nothing more.
+    settle(&rig.server);
 
     // Approved in a terminal: the open view follows the settings.
     rig.settings

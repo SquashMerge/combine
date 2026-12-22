@@ -48,7 +48,7 @@ describe('parsePluginOutcome', () => {
     has('copy', ['good', 'differs', 'unusable']);
     has('fix', ['repair', 'update', 'reinstall']);
     has('change', ['same', 'added', 'changed', 'removed']);
-    has('notes', []);
+    has('added', [true, false]);
     expect(new Set([...seen(all, 'kept_sources')])).toEqual(new Set(['known', 'copy_unusable', 'settings_unusable']));
     has('kind', ['cli', 'mcp']);
     has('state', ['approved', 'approve', 'approve_changed', 'add_tools', 'add', 'replace', 'missing']);
@@ -99,6 +99,16 @@ describe('parsePluginOutcome', () => {
     ['an unknown source state', altered('review', (r) => { r.review.sources[0].state = 'granted'; })],
     ['an absent command', altered('review', (r) => { delete r.review.sources[0].command; })],
     ['a repeated source', altered('review', (r) => { r.review.sources.push(r.review.sources[0]); })],
+    ['a source without added', altered('review', (r) => { delete r.review.sources[0].added; })],
+    ['added as text', altered('review', (r) => { r.review.sources[0].added = 'false'; })],
+    ['a tool without added', altered('review', (r) => { delete r.review.sources[6].tools[0].added; })],
+    ['absent removed sources', altered('review', (r) => { delete r.review.removed_sources; })],
+    ['a removed source of an unknown kind', altered('review', (r) => { r.review.removed_sources[0].kind = 'http'; })],
+    ['a removed source without its label', altered('review', (r) => { delete r.review.removed_sources[0].label; })],
+    ['a removed source without tools', altered('review', (r) => { delete r.review.removed_sources[0].tools; })],
+    ['a repeated removed source', altered('review', (r) => { r.review.removed_sources.push(r.review.removed_sources[0]); })],
+    ['absent refreshes', altered('review', (r) => { delete r.review.refreshes; }, 'uninstall')],
+    ['a refreshing plugin that is no name', altered('review', (r) => { r.review.refreshes = [1]; }, 'uninstall')],
     ['a repeated file', altered('review', (r) => { r.review.files.push(r.review.files[0]); })],
     ['a note without its version', altered('review', (r) => { delete r.review.notes[0].to; })],
     ['an absent release', altered('done', (r) => { delete r.release; })],

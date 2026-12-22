@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use combine_protocol::{
-    FileChange, InstallAction, KeptSources, PluginHome, PluginReview, PluginTarget, ReviewFile,
-    ReviewNote, ReviewPanel, SourceKind, SourceReview, SourceState, ToolReview,
+    FileChange, InstallAction, KeptSources, PluginHome, PluginReview, PluginTarget, RemovedSource,
+    ReviewFile, ReviewNote, ReviewPanel, SourceKind, SourceReview, SourceState, ToolReview,
 };
 
 use super::{Checked, Installed, Tree};
@@ -59,6 +59,7 @@ pub(super) fn cli_source(entry: &Entry, state: SourceState) -> SourceReview {
         tools: Vec::new(),
         dropped_tools: Vec::new(),
         used_by: Vec::new(),
+        added: false,
     }
 }
 
@@ -102,6 +103,7 @@ pub(super) fn mcp_source(
         tools,
         dropped_tools,
         used_by: Vec::new(),
+        added: false,
     }
 }
 
@@ -124,6 +126,7 @@ pub(super) fn missing_source(
         tools,
         dropped_tools: Vec::new(),
         used_by: Vec::new(),
+        added: false,
     }
 }
 
@@ -144,6 +147,7 @@ pub(super) fn stored_server(settings: &Settings, label: &str, declared: &[&str])
         .map(|tool| ToolReview {
             name: quote_word(tool),
             approved: effective.iter().any(|approved| approved == tool),
+            added: false,
         })
         .collect();
     let Some(server) = server else {
@@ -202,6 +206,52 @@ pub(super) fn declared_tools(manifest: &PluginManifest) -> BTreeMap<&str, Vec<&s
     servers
 }
 
+/// Marks what `before` didn't declare of `sources`, and returns what only it declared.
+fn compare_sources(
+    sources: &mut [SourceReview],
+    before: &PluginManifest,
+    now: &PluginManifest,
+) -> Vec<RemovedSource> {
+    let had = declared_tools(before);
+    for source in sources {
+        match source.kind {
+            SourceKind::Cli => source.added = !before.capabilities.contains(&source.label),
+            SourceKind::Mcp => {
+                let tools = had.get(source.label.as_str());
+                source.added = tools.is_none();
+                for tool in &mut source.tools {
+                    tool.added = !tools
+                        .is_some_and(|had| had.iter().any(|had| quote_word(had) == tool.name));
+                }
+            }
+        }
+    }
+    let kept = declared_tools(now);
+    let cli = before
+        .capabilities
+        .iter()
+        .filter(|label| !now.capabilities.contains(label))
+        .map(|label| RemovedSource {
+            kind: SourceKind::Cli,
+            label: label.clone(),
+            tools: Vec::new(),
+        });
+    let mcp = had.iter().filter_map(|(label, tools)| {
+        let still = kept.get(label);
+        let tools: Vec<String> = tools
+            .iter()
+            .filter(|tool| !still.is_some_and(|still| still.contains(tool)))
+            .map(|tool| quote_word(tool))
+            .collect();
+        (!tools.is_empty()).then(|| RemovedSource {
+            kind: SourceKind::Mcp,
+            label: (*label).to_owned(),
+            tools,
+        })
+    });
+    cli.chain(mcp).collect()
+}
+
 /// The review of installing the checked `tree` as `record` over `previous`, which comes with
 /// its store copy when that can be used.
 pub(super) fn install_review(
@@ -209,7 +259,7 @@ pub(super) fn install_review(
     checked: &Checked,
     tree: &Tree,
     previous: Option<(&PluginInstall, Option<&Installed>)>,
-    sources: Vec<SourceReview>,
+    mut sources: Vec<SourceReview>,
 ) -> PluginReview {
     let same =
         previous.is_some_and(|(old, _)| old.hash == record.hash && old.release == record.release);
@@ -241,6 +291,9 @@ pub(super) fn install_review(
         .filter(|(name, _)| !checked.manifest.panels.contains_key(*name))
         .map(|(_, panel)| panel.title.clone())
         .collect();
+    let removed_sources = before.map_or_else(Vec::new, |before| {
+        compare_sources(&mut sources, &before.manifest, &checked.manifest)
+    });
     let mut notes = Vec::new();
     if let Some((old, _)) = previous.filter(|_| !same) {
         if old.release.major != record.release.major {
@@ -266,6 +319,7 @@ pub(super) fn install_review(
         old_copy_unusable: previous.is_some() && before.is_none() && !same,
         panels,
         removed_panels,
+        removed_sources,
         sources,
         unchecked: Vec::new(),
         files: review_files(tree, before, same),
@@ -363,6 +417,49 @@ fn source_summary(source: &SourceReview, settings_usable: bool) -> String {
     format!("{name} ({state})")
 }
 
+/// What an update's sources and tools add and drop, when they do.
+fn source_changes(sources: &[SourceReview], removed: &[RemovedSource]) -> Option<String> {
+    let mut changes = Vec::new();
+    for (kind, word) in [(SourceKind::Cli, "cli"), (SourceKind::Mcp, "mcp")] {
+        let added: BTreeSet<String> = sources
+            .iter()
+            .filter(|source| source.kind == kind)
+            .flat_map(|source| match kind {
+                SourceKind::Cli => source
+                    .added
+                    .then(|| source.label.clone())
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                SourceKind::Mcp => source
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.added)
+                    .map(|tool| format!("{}/{}", source.label, tool.name))
+                    .collect(),
+            })
+            .collect();
+        let dropped: BTreeSet<String> = removed
+            .iter()
+            .filter(|source| source.kind == kind)
+            .flat_map(|source| match kind {
+                SourceKind::Cli => vec![source.label.clone()],
+                SourceKind::Mcp => source
+                    .tools
+                    .iter()
+                    .map(|tool| format!("{}/{tool}", source.label))
+                    .collect(),
+            })
+            .collect();
+        for (sign, names) in [("+", added), ("-", dropped)] {
+            if !names.is_empty() {
+                let names: Vec<String> = names.into_iter().collect();
+                changes.push(format!("{sign} {word} {}", names.join(", ")));
+            }
+        }
+    }
+    (!changes.is_empty()).then(|| changes.join("; "))
+}
+
 fn note_line(note: &ReviewNote, name: &str) -> String {
     match note {
         ReviewNote::NewMajor { from, to } => {
@@ -383,9 +480,7 @@ fn note_line(note: &ReviewNote, name: &str) -> String {
 
 /// What the terminal shows of an install or uninstall review. A source review has no terminal
 /// form. `settings_usable` is false when settings.json couldn't say which sources are approved.
-/// `more` is a line about what the wire's review has no field for: what an update adds and drops,
-/// or who refreshes on a removed plugin's events.
-pub(super) fn summary(review: &PluginReview, settings_usable: bool, more: Option<&str>) -> String {
+pub(super) fn summary(review: &PluginReview, settings_usable: bool) -> String {
     let mut text = String::new();
     match review {
         PluginReview::Install {
@@ -395,6 +490,7 @@ pub(super) fn summary(review: &PluginReview, settings_usable: bool, more: Option
             old_copy_unusable,
             panels,
             removed_panels,
+            removed_sources,
             sources,
             files,
             plugin_hash,
@@ -431,6 +527,7 @@ pub(super) fn summary(review: &PluginReview, settings_usable: bool, more: Option
                 && sources
                     .iter()
                     .any(|source| source.state == SourceState::Missing);
+            let changes = source_changes(sources, removed_sources);
             let sources: Vec<String> = sources
                 .iter()
                 .map(|source| source_summary(source, settings_usable))
@@ -441,8 +538,11 @@ pub(super) fn summary(review: &PluginReview, settings_usable: bool, more: Option
                 sources.join(", ")
             };
             let _ = writeln!(text, "  sources: {sources}");
-            if let Some(more) = more {
-                let _ = writeln!(text, "  {more}");
+            if let Some(changes) = changes {
+                let _ = writeln!(text, "  sources and tools changed: {changes}");
+            }
+            if !removed_sources.is_empty() {
+                text.push_str("  what it no longer uses keeps its approval, if it has one\n");
             }
             let count = files
                 .iter()
@@ -471,6 +571,7 @@ pub(super) fn summary(review: &PluginReview, settings_usable: bool, more: Option
             kept_sources,
             falls_back,
             dependents,
+            refreshes,
             unchecked,
         } => {
             let (name, home) = (&target.name, home_text(&target.scope));
@@ -496,8 +597,8 @@ pub(super) fn summary(review: &PluginReview, settings_usable: bool, more: Option
                     dependents.join(", ")
                 );
             }
-            if let Some(more) = more {
-                let _ = writeln!(text, "  {more}");
+            if !refreshes.is_empty() {
+                let _ = writeln!(text, "  refreshes on its events: {}", refreshes.join(", "));
             }
             if !unchecked.is_empty() {
                 let _ = writeln!(

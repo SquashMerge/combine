@@ -1285,15 +1285,7 @@ fn prepare_from(dir: &Path, scope: Scope, trust_dir: &Path, current: &TrustFile)
 fn terminal_review(prepared: &Prepared, trust_dir: &Path, show_files: bool) -> String {
     let settings = review::read_settings(trust_dir);
     let sources = review::declared_sources(&prepared.checked.manifest, settings.as_ref());
-    let changed = prepared.before.as_ref().and_then(|before| {
-        let changes = capabilities_diff(Some(&before.manifest), &prepared.checked.manifest);
-        (changes != "unchanged").then(|| format!("sources and tools changed: {changes}"))
-    });
-    let mut text = review::summary(
-        &prepared.review(sources),
-        settings.is_some(),
-        changed.as_deref(),
-    );
+    let mut text = review::summary(&prepared.review(sources), settings.is_some());
     if show_files {
         text.push('\n');
         text.push_str(&prepared.detail());

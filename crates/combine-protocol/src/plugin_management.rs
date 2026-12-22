@@ -40,6 +40,9 @@ const DETAILS: usize = 16;
 const ENV_NAMES: usize = 256;
 const NOTES: usize = 8;
 const KINDS: usize = 32;
+/// The sources a new copy no longer declares, and the plugins that refresh on an event.
+const REMOVED_SOURCES: usize = 64;
+const REFRESHES: usize = 64;
 
 object_record! {
     pub struct PluginTarget {
@@ -272,6 +275,8 @@ tagged_object! {
             panels: Vec<ReviewPanel>,
             #[serde(deserialize_with = "names::<_, PANELS>")]
             removed_panels: Vec<String>,
+            #[serde(deserialize_with = "list::<_, _, REMOVED_SOURCES>")]
+            removed_sources: Vec<RemovedSource>,
             #[serde(deserialize_with = "list::<_, _, SOURCES>")]
             sources: Vec<SourceReview>,
             #[serde(deserialize_with = "names::<_, PLUGINS>")]
@@ -301,6 +306,9 @@ tagged_object! {
             falls_back: Option<String>,
             #[serde(deserialize_with = "names::<_, PLUGINS>")]
             dependents: Vec<String>,
+            /// The plugins with a panel type that refreshes on an event of the removed one.
+            #[serde(deserialize_with = "names::<_, REFRESHES>")]
+            refreshes: Vec<String>,
             #[serde(deserialize_with = "names::<_, PLUGINS>")]
             unchecked: Vec<String>,
         },
@@ -404,6 +412,23 @@ object_record! {
         pub dropped_tools: Vec<String>,
         #[serde(deserialize_with = "names::<_, PLUGINS>")]
         pub used_by: Vec<String>,
+        /// The installed copy didn't declare this source. That isn't [`SourceState::Add`],
+        /// which says settings.json doesn't store it. False for a first install, in a source
+        /// review and when the installed copy can't be read.
+        pub added: bool,
+    }
+}
+
+object_record! {
+    /// A source the installed copy declares and the new one doesn't, or some of its tools when
+    /// its kind and label are still declared. `tools` is empty for a CLI source. When its kind
+    /// and label are both gone, its approval stays.
+    pub struct RemovedSource {
+        pub kind: SourceKind,
+        #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
+        pub label: String,
+        #[serde(deserialize_with = "names::<_, SOURCES>")]
+        pub tools: Vec<String>,
     }
 }
 
@@ -419,6 +444,8 @@ object_record! {
         #[serde(deserialize_with = "text::<_, NAME_BYTES>")]
         pub name: String,
         pub approved: bool,
+        /// As [`SourceReview::added`], for this tool.
+        pub added: bool,
     }
 }
 

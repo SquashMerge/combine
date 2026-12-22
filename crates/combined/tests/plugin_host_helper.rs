@@ -298,6 +298,7 @@ fn a_silent_commit_is_unknown() {
             kept_sources: KeptSources::CopyUnusable {},
             falls_back: None,
             dependents: Vec::new(),
+            refreshes: Vec::new(),
             unchecked: Vec::new(),
         }),
     };

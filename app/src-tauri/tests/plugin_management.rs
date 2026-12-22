@@ -14,16 +14,20 @@ use combine_app::hosts::link::{
     ticking_reader, ConnectError, Connector, ExitInfo, ExitReport, FailureText, Link,
 };
 use combine_app::hosts::model::{DecimalU64, ExpectedSession, HostsSnapshot};
-use combine_app::hosts::outbound::{ManagementFailure, ManagementSendError, PluginReply};
-use combine_app::hosts::service::{HostsService, PluginManagementSink, ServiceDeps, SnapshotSink};
+use combine_app::hosts::outbound::{
+    ManagementFailure, ManagementReply, ManagementSendError, PluginReply,
+};
+use combine_app::hosts::service::{
+    HostsService, PluginManagementSink, ServiceDeps, SnapshotSink, SpaceManagementSink,
+};
 use combine_app::hosts::session::LayoutSink;
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_protocol::{
     daemon_handshake, read_message, write_message, BackendInfo, ClientMessage, DaemonMessage,
     ErrorCode, ErrorMessage, HostId, KeptSources, LayoutSnapshot, PluginHome, PluginManagement,
     PluginManagementResult, PluginOp, PluginOutcome, PluginPreview, PluginRefusalCode,
-    PluginReview, PluginTarget, RequestId, SpaceManagementOutcome, SpaceManagementResult,
-    Terminals,
+    PluginReview, PluginTarget, RequestId, SpaceManagement, SpaceManagementOp,
+    SpaceManagementOutcome, SpaceManagementResult, Terminals,
 };
 use combined::testing::ShortTempDir;
 
@@ -33,6 +37,7 @@ const WAIT: Duration = Duration::from_secs(5);
 struct Sink {
     snapshots: mpsc::Sender<HostsSnapshot>,
     plugins: mpsc::Sender<PluginReply>,
+    spaces: mpsc::Sender<ManagementReply>,
 }
 
 impl SnapshotSink for Sink {
@@ -44,6 +49,12 @@ impl SnapshotSink for Sink {
 impl PluginManagementSink for Sink {
     fn plugin_reply(&self, reply: PluginReply) {
         self.plugins.send(reply).unwrap();
+    }
+}
+
+impl SpaceManagementSink for Sink {
+    fn management_reply(&self, reply: ManagementReply) {
+        self.spaces.send(reply).unwrap();
     }
 }
 
@@ -108,6 +119,7 @@ struct Rig {
     service: HostsService,
     snapshots: mpsc::Receiver<HostsSnapshot>,
     replies: mpsc::Receiver<PluginReply>,
+    space_replies: mpsc::Receiver<ManagementReply>,
     host: HostId,
     peer: UnixStream,
     reconnected: UnixStream,
@@ -126,15 +138,26 @@ fn rig() -> Rig {
     let links = Arc::new(PeerLinks(Mutex::new([first, second].into())));
     let (snapshots, snapshot_rx) = mpsc::channel();
     let (plugins, replies) = mpsc::channel();
-    let sink = Arc::new(Sink { snapshots, plugins });
+    let (spaces, space_replies) = mpsc::channel();
+    let sink = Arc::new(Sink {
+        snapshots,
+        plugins,
+        spaces,
+    });
     let mut deps = ServiceDeps::system(sink.clone(), sink.clone(), sink.clone());
     deps.connector_for = Box::new(move |_| links.clone());
-    let service =
-        HostsService::start_with_management(data.path(), deps, sink.clone(), None, Some(sink));
+    let service = HostsService::start_with_management(
+        data.path(),
+        deps,
+        sink.clone(),
+        Some(sink.clone()),
+        Some(sink),
+    );
     Rig {
         service,
         snapshots: snapshot_rx,
         replies,
+        space_replies,
         host: HostId(HOST.into()),
         peer,
         reconnected,
@@ -144,6 +167,17 @@ fn rig() -> Rig {
 
 /// Handshakes, then reports a backend that has no instance and isn't herdr-core.
 fn connect(peer: &mut UnixStream, host: &HostId) {
+    connect_to(
+        peer,
+        host,
+        BackendInfo {
+            id: "fake".into(),
+            instance: None,
+        },
+    );
+}
+
+fn connect_to(peer: &mut UnixStream, host: &HostId, backend: BackendInfo) {
     daemon_handshake(&mut peer.try_clone().unwrap(), peer, host).unwrap();
     let ClientMessage::WatchTerminals(watch) = recv(peer) else {
         panic!("expected terminal watch");
@@ -154,10 +188,7 @@ fn connect(peer: &mut UnixStream, host: &HostId) {
             request: Some(watch.request),
             spaces: vec![],
             terminals: vec![],
-            backend: BackendInfo {
-                id: "fake".into(),
-                instance: None,
-            },
+            backend,
         }),
     );
 }
@@ -269,6 +300,7 @@ fn uninstall_review(name: &str) -> PluginOutcome {
             kept_sources: KeptSources::CopyUnusable {},
             falls_back: None,
             dependents: vec![],
+            refreshes: vec![],
             unchecked: vec![],
         }),
     }
@@ -420,5 +452,73 @@ fn a_reply_must_answer_its_request() {
     let request = rig.enqueue(&expected, PluginOp::List {});
     answer(&mut rig.peer, request, listed());
     rig.expect_reply(&expected, request, Ok(listed()));
+    rig.service.stop();
+}
+
+#[test]
+fn a_malformed_reply_settles_only_a_request_of_its_kind() {
+    let mut rig = rig();
+    let host = rig.host.clone();
+    connect_to(
+        &mut rig.peer,
+        &host,
+        BackendInfo {
+            id: "herdr-core".into(),
+            instance: Some("core".into()),
+        },
+    );
+    let expected = ExpectedSession {
+        instance: Some("core".into()),
+        ..rig.session(1)
+    };
+    let malformed = |kind: &str, request: RequestId| {
+        format!(
+            r#"{{"type":"{kind}_management_result","request":{},"result":null}}"#,
+            request.0
+        )
+    };
+
+    let plugin = rig.enqueue(&expected, PluginOp::List {});
+    let space = rig
+        .service
+        .manage_spaces(&host, &expected, SpaceManagementOp::Inventory {})
+        .unwrap();
+    assert!(matches!(
+        recv(&mut rig.peer),
+        ClientMessage::SpaceManagement(SpaceManagement { request, .. }) if request == space
+    ));
+    // Each names the other kind's request.
+    raw_control(&mut rig.peer, &malformed("space", plugin));
+    raw_control(&mut rig.peer, &malformed("plugin", space));
+
+    answer(&mut rig.peer, plugin, listed());
+    rig.expect_reply(&expected, plugin, Ok(listed()));
+    send(
+        &mut rig.peer,
+        DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+            request: space,
+            result: SpaceManagementOutcome::Inventory { spaces: vec![] },
+        }),
+    );
+    assert_eq!(
+        rig.space_replies.recv_timeout(WAIT).unwrap(),
+        ManagementReply {
+            host_id: host.clone(),
+            connection_number: expected.connection_number,
+            request: space,
+            outcome: Ok(SpaceManagementOutcome::Inventory { spaces: vec![] }),
+        }
+    );
+
+    // Its own kind does settle it.
+    let space = rig
+        .service
+        .manage_spaces(&host, &expected, SpaceManagementOp::Inventory {})
+        .unwrap();
+    recv(&mut rig.peer);
+    raw_control(&mut rig.peer, &malformed("space", space));
+    let reply = rig.space_replies.recv_timeout(WAIT).unwrap();
+    assert_eq!(reply.request, space);
+    assert_eq!(reply.outcome, Err(ManagementFailure::MalformedReply));
     rig.service.stop();
 }

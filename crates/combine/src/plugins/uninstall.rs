@@ -30,8 +30,6 @@ use crate::trust_file::{PluginInstall, Scope, TrustFile};
 pub(super) struct Planned {
     pub(super) review: PluginReview,
     pub(super) shown: Shown,
-    /// The plugins with a panel type that refreshes on an event of the removed one.
-    refreshes: Vec<String>,
 }
 
 /// What [`remove`] left behind once the record was gone.
@@ -173,13 +171,13 @@ pub(super) fn plan_from(
         }
     }
     Ok(Planned {
-        refreshes: refreshes.into_iter().collect(),
         review: PluginReview::Uninstall {
             target: review::target(name, scope),
             release: install.release.to_string(),
             kept_sources: kept_sources(settings, copy.as_ref()),
             falls_back: host.map(|(host, _)| host.release.to_string()),
             dependents: dependents.into_iter().collect(),
+            refreshes: refreshes.into_iter().collect(),
             unchecked: unchecked.into_iter().collect(),
         },
         shown: Shown {
@@ -297,13 +295,7 @@ fn uninstall(
         None => Scope::Host,
     };
     let planned = plan(trust_dir, &scope, name)?;
-    let refreshes = (!planned.refreshes.is_empty())
-        .then(|| format!("refreshes on its events: {}", planned.refreshes.join(", ")));
-    match confirm.confirm(&review::summary(
-        &planned.review,
-        true,
-        refreshes.as_deref(),
-    )) {
+    match confirm.confirm(&review::summary(&planned.review, true)) {
         Ok(true) => {}
         Ok(false) => return refused("not uninstalled; nothing changed"),
         Err(ConfirmError::NoTerminal) => {
