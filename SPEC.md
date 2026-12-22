@@ -1,10 +1,16 @@
-# Combine — Spec (rev 148)
+# Combine — Spec (rev 149)
 
 Updated 2026-12-21
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 148 (#409: manifest reads across a settings reread):**
+
+- **A manifest read waits for the reread.** `get_execution_manifest` no longer fails at once while a known settings or plugin lockfile change is being read. With a manifest already evaluated for that panel and watch, it waits up to five seconds from daemon intake, then answers or gives the earlier refusal (Version 14 messages, `get_execution_manifest`).
+- **A changed manifest refuses the request.** If the manifest changes or goes away during the wait, the request is refused, even if the original comes back. Private Views follow the same rule (Private Views across rereads).
+- **Wire.** No change; protocol 23.
 
 **Changes from rev 147 (adopted tabs in space management, #441 image placeholders):**
 
