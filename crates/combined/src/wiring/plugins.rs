@@ -5,7 +5,38 @@ use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc};
 
 use crate::adapters::fs::host_trust::{check_event_schema, FsHostTrust};
-use crate::ports::{HostTrust, NoHostTrust, ViewCheck};
+use crate::adapters::plugin_host::{HelperPluginHost, PLUGIN_HELPER_LIMIT};
+use crate::ports::{HostTrust, NoHostTrust, NoPluginHost, PluginHost, ViewCheck};
+
+/// The plugin helper: the `combine` beside this executable, on the `daemon.json` whose
+/// directory holds the files it changes. Both files are read again after a commit, so a grant
+/// is in force before the client hears of it.
+pub(super) fn helper(
+    config_dir: Option<PathBuf>,
+    home: Option<PathBuf>,
+    trust: Option<Arc<FsHostTrust>>,
+    reread_settings: Box<dyn Fn() + Send + Sync>,
+) -> Arc<dyn PluginHost> {
+    let config = config_dir.and_then(|dir| std::path::absolute(dir.join("daemon.json")).ok());
+    let daemon = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .ok();
+    let (Some(config), Some(daemon)) = (config, daemon) else {
+        return Arc::new(NoPluginHost);
+    };
+    Arc::new(HelperPluginHost::new(
+        daemon.with_file_name("combine"),
+        config,
+        home,
+        PLUGIN_HELPER_LIMIT,
+        Box::new(move || {
+            reread_settings();
+            if let Some(trust) = &trust {
+                trust.reread();
+            }
+        }),
+    ))
+}
 
 /// Reads the initial snapshot without starting a watcher.
 pub(super) fn prepare(

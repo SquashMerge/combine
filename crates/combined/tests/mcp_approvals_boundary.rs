@@ -138,6 +138,10 @@ fn assert_no_approval_routes(wire: &mut McpWire, approvals: &Approvals<'_>) {
         "approve_mcp_tool",
         "revoke_mcp_server",
         "revoke_mcp_tool",
+        "install_plugin",
+        "update_plugin",
+        "uninstall_plugin",
+        "approve_source",
     ] {
         let refused = wire.call("tools/call", json!({"name": name, "arguments": args}));
         assert_eq!(refused["error"]["code"], -32602, "{refused}");

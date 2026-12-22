@@ -18,8 +18,8 @@ use crate::core::{
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
-    CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine, ProjectDirs,
-    ScratchStore, WallClock,
+    CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine, PluginHost,
+    ProjectDirs, ScratchStore, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -31,6 +31,7 @@ mod layout_lane;
 mod mcp_channel;
 mod panel_calls;
 mod panel_lane;
+mod plugin_management;
 mod server;
 pub mod socket;
 
@@ -96,6 +97,9 @@ pub struct ServeOptions {
     /// Test builds only: exercise expiry without waiting a full minute.
     #[cfg(feature = "test-support")]
     pub management_offer_ttl: Duration,
+    /// Test builds only: exercise a plugin offer's expiry without waiting five minutes.
+    #[cfg(feature = "test-support")]
+    pub plugin_offer_ttl: Duration,
 }
 
 impl Default for ServeOptions {
@@ -121,6 +125,8 @@ impl Default for ServeOptions {
             event_stream_handoffs: Arc::default(),
             #[cfg(feature = "test-support")]
             management_offer_ttl: server::MANAGEMENT_OFFER_TTL,
+            #[cfg(feature = "test-support")]
+            plugin_offer_ttl: plugin_management::PLUGIN_OFFER_TTL,
         }
     }
 }
@@ -161,6 +167,8 @@ pub struct ServerParts {
     pub scheduler: SchedulerSettings,
     /// What the server runs streaming loaders with. `None`: no stream starts.
     pub streams: Option<StreamParts>,
+    /// Runs the `combine` beside the daemon for the app's plugin requests.
+    pub plugin_host: Arc<dyn PluginHost>,
 }
 
 /// Counters the server keeps for whoever started it.

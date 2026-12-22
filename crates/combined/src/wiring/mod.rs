@@ -25,7 +25,7 @@ use crate::core::{
 };
 use crate::mcp_server::StderrAudit;
 use crate::ports::{
-    FileStore, McpProcessSpawner, NoHostTrust, TerminalBackend, ViewCheck, WallClock,
+    FileStore, McpProcessSpawner, NoHostTrust, NoPluginHost, TerminalBackend, ViewCheck, WallClock,
 };
 use crate::rpc::socket::{self, BindError};
 use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats, StreamParts};
@@ -260,6 +260,7 @@ pub fn server_parts_with_panels(
         host_trust: Arc::new(NoHostTrust),
         scheduler: SchedulerSettings::production(),
         streams: None,
+        plugin_host: Arc::new(NoPluginHost),
     })
 }
 
@@ -525,6 +526,7 @@ impl Startup {
             #[cfg(feature = "test-support")]
             mcp_https_fixture,
         } = self;
+        let helper_config = config_dir.clone();
         let Some(host_trust) = prepare_trust(config_dir, inputs.checker, shutdown.as_mut()).await?
         else {
             return Ok(Served::Cancelled);
@@ -534,13 +536,19 @@ impl Startup {
         let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
         let wiring = sources::build_with_mcp(
             settings,
-            home,
+            home.clone(),
             Arc::clone(&wall),
             mcp_spawner,
             #[cfg(feature = "test-support")]
             mcp_https_fixture,
         );
         let mcp = Arc::clone(&wiring.mcp);
+        let plugin_host = plugins::helper(
+            helper_config,
+            home,
+            host_trust.0.clone(),
+            wiring.reread_settings,
+        );
         let served = async {
             let Some(backend) = rpc::until_shutdown(shutdown.as_mut(), inputs.backend).await else {
                 return Ok(Served::Cancelled);
@@ -569,6 +577,7 @@ impl Startup {
                 },
             )?;
             parts.caller_identity = backend::caller_identity(&resolved.backend);
+            parts.plugin_host = plugin_host;
             parts.streams = Some(StreamParts {
                 runner: wiring.streams,
                 lane: loader::build_lane(wall),

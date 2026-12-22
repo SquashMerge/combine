@@ -14,9 +14,9 @@ use combined::model::{
 use combined::ports::{
     AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck, FileMark,
     FileStore, GitEntry, GitProbe, HostDirectories, HostTrust, LoaderEngine, Monotonic,
-    NoCliSources, RunningCommand, ScratchStore, SettingsState, SettingsWatch, SourceCatalog,
-    SourceRunner, StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink, TerminalBackend,
-    ViewCheck, WallClock,
+    NoCliSources, PluginHost, RunningCommand, ScratchStore, SettingsState, SettingsWatch,
+    SourceCatalog, SourceRunner, StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink,
+    TerminalBackend, ViewCheck, WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -357,6 +357,7 @@ fn traits_are_object_safe() {
     fn _settings(_: &dyn SettingsWatch) {}
     fn _trust(_: &dyn HostTrust) {}
     fn _monotonic(_: &dyn Monotonic) {}
+    fn _plugin_host(_: &dyn PluginHost) {}
 }
 
 fn read_of(bytes: &[u8], read_only: bool) -> Result<Option<StoredFile>, StoreError> {
