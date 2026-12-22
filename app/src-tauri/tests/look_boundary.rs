@@ -1,5 +1,6 @@
 //! The look stays on the client: only the look layer names herdr's folder, it reaches no daemon,
-//! and the wire is as it was. Textual checks over the sources, as `csp_probe_gate` does.
+//! and the wire display facts are unchanged. Textual checks over the sources, as
+//! `csp_probe_gate` does.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,7 +99,7 @@ fn the_look_reaches_no_daemon() {
 }
 
 #[test]
-fn the_wire_is_unchanged() {
+fn the_wire_display_facts_are_unchanged() {
     assert_eq!(combine_protocol::PROTOCOL_VERSION, 23);
     let web_shape = json!({
         "foreground": "#d2d4d9",

@@ -601,3 +601,68 @@ fn stored(bytes: Vec<u8>, revision: StoreRevision, read_only: bool) -> StoredFil
         read_only,
     }
 }
+
+/// Enumerates host directory metadata without opening any child for reading.
+pub struct FsHostDirectories;
+
+impl crate::ports::HostDirectories for FsHostDirectories {
+    fn read(
+        &self,
+        path: String,
+        mode: crate::ports::DirectoryRead,
+    ) -> Result<crate::ports::HostDirectory, combine_protocol::SpaceManagementRefusalCode> {
+        use crate::ports::{DirectoryRead, HostDirectory};
+        use combine_protocol::{SpaceDirectoryEntry, SpaceManagementRefusalCode::InvalidDirectory};
+
+        const PATH_LIMIT: usize = 4 * 1024;
+        const SCAN_LIMIT: usize = 1024;
+        const ENTRY_LIMIT: usize = 200;
+
+        let folder = std::path::Path::new(&path);
+        if path.len() > PATH_LIMIT || path.contains('\0') || !folder.is_absolute() {
+            return Err(InvalidDirectory);
+        }
+        // Opening the directory (not just statting it) also checks readability. The caller's
+        // spelling is retained even if this explicit path traverses a symlink.
+        let listing = std::fs::read_dir(folder).map_err(|_| InvalidDirectory)?;
+        let parent = folder
+            .parent()
+            .and_then(std::path::Path::to_str)
+            .map(str::to_owned);
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        if matches!(mode, DirectoryRead::Browse) {
+            for (i, entry) in listing.take(SCAN_LIMIT + 1).enumerate() {
+                let entry = entry.map_err(|_| InvalidDirectory)?;
+                if i == SCAN_LIMIT {
+                    truncated = true;
+                    break;
+                }
+                if !entry.file_type().map_err(|_| InvalidDirectory)?.is_dir() {
+                    continue;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let child = folder.join(&name);
+                let Some(child) = child.to_str().filter(|child| child.len() <= PATH_LIMIT) else {
+                    truncated = true;
+                    continue;
+                };
+                entries.push(SpaceDirectoryEntry {
+                    name,
+                    path: child.to_owned(),
+                });
+            }
+            entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            truncated |= entries.len() > ENTRY_LIMIT;
+            entries.truncate(ENTRY_LIMIT);
+        }
+        Ok(HostDirectory {
+            path,
+            parent,
+            entries,
+            truncated,
+        })
+    }
+}

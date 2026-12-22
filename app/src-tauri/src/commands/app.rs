@@ -6,7 +6,10 @@ use tauri::webview::PageLoadEvent;
 use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
-use super::{clipboard, hosts, layout, look, open_url, panels, spawn, state, terminal_actions};
+use super::{
+    clipboard, hosts, layout, look, open_url, panels, space_management, spawn, state,
+    terminal_actions,
+};
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
 use crate::state::service::ClientStates;
@@ -23,6 +26,7 @@ macro_rules! with_commands {
             layout::mutate_layout,
             spawn::list_templates,
             spawn::spawn_terminal,
+            space_management::manage_herdr_spaces,
             state::client_state,
             state::set_client_space_state,
             state::set_last_space,
@@ -109,7 +113,7 @@ pub fn run() {
             #[cfg(feature = "csp-probe")]
             let data_dir = super::csp_probe::data_dir()?;
             let terminal_sink = Arc::new(TauriTerminalSink::default());
-            let service = HostsService::start(
+            let service = HostsService::start_with_space_management(
                 &data_dir,
                 ServiceDeps::system(
                     layout::layout_sink(app.handle().clone()),
@@ -117,6 +121,7 @@ pub fn run() {
                     terminal_sink.clone(),
                 ),
                 hosts::sink(app.handle().clone()),
+                Some(space_management::sink(app.handle().clone())),
             );
             app.manage(service);
             app.manage(terminal_sink);
@@ -204,9 +209,11 @@ mod tests {
     #[test]
     fn registered_commands_are_the_ipc_contract_commands() {
         let fixture = ipc_contract();
-        let named: Vec<&str> = fixture["commands"]
-            .as_object()
-            .expect("commands")
+        let commands = fixture["commands"].as_object().expect("commands");
+        if let Some(name) = commands.get("manageHerdrSpaces") {
+            assert_eq!(name, "manage_herdr_spaces");
+        }
+        let named: Vec<&str> = commands
             .values()
             .map(|name| name.as_str().expect("command name"))
             .collect();
@@ -215,13 +222,19 @@ mod tests {
             .iter()
             .map(|path| path.rsplit("::").next().expect("a segment").trim())
             .collect();
-        let named_set: BTreeSet<&str> = named.iter().copied().collect();
+        let mut named_set: BTreeSet<&str> = named.iter().copied().collect();
         let registered_set: BTreeSet<&str> = registered.iter().copied().collect();
         assert_eq!(
             named_set.len(),
             named.len(),
             "the fixture repeats a command"
         );
+        if !commands.contains_key("manageHerdrSpaces") {
+            assert!(
+                named_set.insert("manage_herdr_spaces"),
+                "only manageHerdrSpaces may name manage_herdr_spaces"
+            );
+        }
         assert_eq!(
             registered_set.len(),
             registered.len(),
@@ -257,6 +270,279 @@ mod tests {
 
     impl SnapshotSink for Ignore {
         fn publish(&self, _: &HostsSnapshot) {}
+    }
+
+    #[test]
+    fn space_management_invoke_and_event_match_ipc_contract() {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Mutex;
+
+        use combine_protocol::{
+            daemon_handshake, read_message, write_message, BackendInfo, CloseRemainingTerminal,
+            CloseTerminalOutcome, DaemonMessage, ErrorMessage, ManagedSpace, SpaceManagement,
+            SpaceManagementOp, SpaceManagementOutcome, SpaceManagementResult, TermId, Terminals,
+        };
+        use tauri::Listener;
+
+        use crate::hosts::link::{
+            ticking_reader, ConnectError, Connector, ExitInfo, ExitReport, FailureText, Link,
+        };
+
+        struct PeerLink(Mutex<Option<Link>>);
+        impl Connector for PeerLink {
+            fn connect(&self) -> Result<Link, ConnectError> {
+                self.0.lock().unwrap().take().ok_or_else(|| {
+                    ConnectError::Permanent(FailureText {
+                        text: "no more peer links".into(),
+                        detail: None,
+                    })
+                })
+            }
+        }
+
+        struct NoExit;
+        impl ExitReport for NoExit {
+            fn finish(self: Box<Self>) -> Option<ExitInfo> {
+                None
+            }
+        }
+
+        struct Ready(mpsc::Sender<()>);
+        impl SnapshotSink for Ready {
+            fn publish(&self, snapshot: &HostsSnapshot) {
+                if snapshot.hosts[0].spaces_live {
+                    let _ = self.0.send(());
+                }
+            }
+        }
+
+        const HOST_A: &str = "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c";
+        const WAIT: Duration = Duration::from_secs(5);
+        let args = json!({
+            "hostId": HOST_A, "expected": {"connectionNumber":"1","instance":"core-a"},
+            "op": {"type":"close","space":"sp1","offer":"18446744073709551615"},
+        });
+        let ack = json!("2");
+        let receipt = json!({
+            "hostId":HOST_A,"connectionNumber":"1","request":"2",
+            "result": {
+                "type":"close_incomplete","space":{"id":"sp1","name":"Build","folder":"/work"},
+                "ended_count":1,
+                "remaining":[{"id":"hc:t2","created_ms":"9007199254740993","name":"Shell","outcome":"unknown"}],
+                "message":"One session may remain",
+            },
+        });
+        let failure = json!({
+            "hostId":HOST_A,"connectionNumber":"1","request":"2",
+            "failure":{"code":"internal","effect":"unknown","message":"The daemon could not reply"},
+        });
+        let fixture = ipc_contract();
+        let samples = [
+            ("spaceManagementEvent", json!("herdr-space-management")),
+            ("spaceManagementInvoke", json!({"args":args,"ack":ack})),
+            ("spaceManagementReceipt", receipt.clone()),
+            ("spaceManagementFailure", failure.clone()),
+        ];
+        if fixture["commands"].get("manageHerdrSpaces").is_some()
+            || samples.iter().any(|(key, _)| fixture.get(key).is_some())
+        {
+            assert_eq!(
+                fixture["commands"]["manageHerdrSpaces"],
+                "manage_herdr_spaces"
+            );
+            for (key, sample) in samples {
+                assert_eq!(fixture.get(key), Some(&sample), "{key}");
+            }
+        }
+
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let (events, received) = mpsc::channel();
+        app.listen("herdr-space-management", move |event| {
+            events
+                .send(serde_json::from_str::<Value>(event.payload()).unwrap())
+                .unwrap();
+        });
+        let invoke = |args| {
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: "manage_herdr_spaces".into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.into(),
+                },
+            )
+            .map(|response| response.deserialize::<Value>().unwrap())
+        };
+        let host = HostId(HOST_A.into());
+        let data = ShortTempDir::new();
+        std::fs::write(
+            data.path().join("hosts.json"),
+            r#"{"version":1,"hosts":[{"name":"mac","socket":"/unused/combined.sock"}]}"#,
+        )
+        .unwrap();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(WAIT)).unwrap();
+        peer.set_write_timeout(Some(WAIT)).unwrap();
+        let reader = ticking_reader(client.try_clone().unwrap()).unwrap();
+        let close = client.try_clone().unwrap();
+        let end = client.try_clone().unwrap();
+        let link = Link::new(
+            reader,
+            Box::new(client),
+            Arc::new(move || {
+                let _ = close.shutdown(Shutdown::Both);
+            }),
+            Box::new(NoExit),
+        )
+        .with_end_writes(Arc::new(move || {
+            let _ = end.shutdown(Shutdown::Write);
+        }));
+        let connector = Arc::new(PeerLink(Mutex::new(Some(link))));
+        let mut deps = ServiceDeps::system(
+            Arc::new(Ignore),
+            Arc::new(Ignore),
+            Arc::new(TauriTerminalSink::default()),
+        );
+        deps.connector_for = Box::new(move |_| connector.clone());
+        let (ready, live) = mpsc::channel();
+        let service = HostsService::start_with_space_management(
+            data.path(),
+            deps,
+            Arc::new(Ready(ready)),
+            Some(space_management::sink(app.handle().clone())),
+        );
+        app.manage(service);
+        daemon_handshake(&mut peer.try_clone().unwrap(), &mut peer, &host).unwrap();
+        let next = |peer: &mut UnixStream| read_message::<ClientMessage, _>(peer).unwrap().unwrap();
+        let ClientMessage::WatchTerminals(watch) = next(&mut peer) else {
+            panic!("expected a terminal watch");
+        };
+        let mut writer = peer.try_clone().unwrap();
+        let mut send = |message| write_message(&mut writer, &message).unwrap();
+        send(DaemonMessage::Terminals(Terminals {
+            request: Some(watch.request),
+            spaces: vec![],
+            terminals: vec![],
+            backend: BackendInfo {
+                id: "herdr-core".into(),
+                instance: Some("core-a".into()),
+            },
+        }));
+        live.recv_timeout(WAIT).unwrap();
+
+        let mut stale = args.clone();
+        stale["expected"]["connectionNumber"] = json!("2");
+        assert_eq!(
+            invoke(stale).unwrap_err(),
+            json!({
+                "code":"host_changed","effect":"not_sent",
+                "message":"the selected host's connection or backend instance changed",
+            })
+        );
+        for invalid in [json!(u64::MAX), json!("01"), json!("18446744073709551616")] {
+            let mut bad = args.clone();
+            bad["op"]["offer"] = invalid;
+            assert!(
+                invoke(bad).is_err(),
+                "the IPC must require a canonical decimal u64"
+            );
+        }
+        assert_eq!(invoke(args.clone()).unwrap(), ack);
+        assert_eq!(
+            next(&mut peer),
+            ClientMessage::SpaceManagement(SpaceManagement {
+                request: RequestId(2),
+                host_id: host.clone(),
+                instance: "core-a".into(),
+                op: SpaceManagementOp::Close {
+                    space: "sp1".into(),
+                    offer: u64::MAX
+                },
+            })
+        );
+        send(DaemonMessage::SpaceManagementResult(
+            SpaceManagementResult {
+                request: RequestId(2),
+                result: SpaceManagementOutcome::CloseIncomplete {
+                    space: ManagedSpace {
+                        id: "sp1".into(),
+                        name: "Build".into(),
+                        folder: "/work".into(),
+                    },
+                    ended_count: 1,
+                    remaining: vec![CloseRemainingTerminal {
+                        id: TermId("hc:t2".into()),
+                        created_ms: 9_007_199_254_740_993,
+                        name: "Shell".into(),
+                        outcome: CloseTerminalOutcome::Unknown,
+                    }],
+                    message: "One session may remain".into(),
+                },
+            },
+        ));
+        assert_eq!(received.recv_timeout(WAIT).unwrap(), receipt);
+
+        let request = RequestId(3);
+        assert_eq!(invoke(args).unwrap(), "3");
+        assert!(
+            matches!(next(&mut peer), ClientMessage::SpaceManagement(msg) if msg.request == request)
+        );
+        send(DaemonMessage::Error(ErrorMessage {
+            code: ErrorCode::Internal,
+            message: "The daemon could not reply".into(),
+            request: Some(request),
+            attachment: None,
+        }));
+        let mut expected_failure = failure;
+        expected_failure["request"] = json!("3");
+        assert_eq!(received.recv_timeout(WAIT).unwrap(), expected_failure);
+
+        assert_eq!(invoke(json!({
+            "hostId":HOST_A,"expected":{"connectionNumber":"1","instance":"core-a"},
+            "op":{"type":"check_end_recovery","terminal":"hc:t2","created_ms":"9007199254740993"},
+        })).unwrap(), "4");
+        let request = RequestId(4);
+        assert_eq!(
+            next(&mut peer),
+            ClientMessage::SpaceManagement(SpaceManagement {
+                request,
+                host_id: host,
+                instance: "core-a".into(),
+                op: SpaceManagementOp::CheckEndRecovery {
+                    terminal: TermId("hc:t2".into()),
+                    created_ms: 9_007_199_254_740_993,
+                },
+            })
+        );
+        send(DaemonMessage::SpaceManagementResult(
+            SpaceManagementResult {
+                request,
+                result: SpaceManagementOutcome::EndRecovery {
+                    terminal: TermId("hc:t2".into()),
+                    created_ms: 9_007_199_254_740_993,
+                    current: true,
+                },
+            },
+        ));
+        assert_eq!(
+            received.recv_timeout(WAIT).unwrap(),
+            json!({
+                "hostId":HOST_A,"connectionNumber":"1","request":"4",
+                "result":{"type":"end_recovery","terminal":"hc:t2","created_ms":"9007199254740993","current":true},
+            })
+        );
+        app.state::<HostsService>().stop();
     }
 
     #[test]

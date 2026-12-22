@@ -18,6 +18,14 @@ Combine puts all of your machines in one window. The left column is the **rail**
 - **Collapse a host:** click the disclosure arrow beside a host name. A collapsed host still shows its connection status and a combined attention summary, so blocked or errored agents stay visible.
 - **Attention badges and notices:** each space shows counts for agents that are `blocked`, in `error`, or `done`. Viewing a terminal clears only its `done` count; the `blocked` and `error` counts follow the agent's status. When an agent becomes `blocked` or `error`, Combine shows an in-app notice at the top of the rail, unless that terminal is in the focused tile while the window has focus; when a host first connects, agents already `blocked` or in `error` get a notice too. Notices take up to 3 slots; past 3, the newest 2 appear with a `+N more` button. `done` raises no notice. On macOS, the dock icon shows the total number of `blocked` agents across connected hosts.
 
+### Adding and closing spaces
+
+These two actions in the rail work on the spaces that herdr-core keeps on a host. The host must be connected.
+
+- **New space…** picks a host, browses to an existing folder on it (or takes a typed absolute path) and asks for a name. **Create** adds the space and then tries to start one shell in that folder. If the shell doesn't start, Combine says so and the space stays.
+- **Manage spaces…** lists every space on the host, including empty ones. **Close space…** first shows which terminal sessions will end, including those started from a terminal in the space, and closes only after you confirm. Your project files are not touched.
+- If herdr-core can't confirm what happened, Combine says so and doesn't try again by itself. Open **Manage spaces…** and use **Refresh** to see the current list.
+
 ## Agent terminals
 
 [herdr-core](https://github.com/herdrdev/herdr-core) owns every terminal's PTY, scrollback and lifetime underneath Combine. Combine streams output live without polling.

@@ -170,6 +170,16 @@ class ScriptedBridge:
         return self.messages.pop(0)
 
 
+class Handshake(unittest.TestCase):
+    def test_older_welcome_is_refused(self):
+        args, _ = el.parse_args(["--terminal", "hc:t1", "--", "mock"])
+        bridge = ScriptedBridge([{"type": "welcome", "protocol_version": 22, "host_id": "h"}])
+        session = el.Session(bridge, args, lambda _: None)
+        with self.assertRaisesRegex(el.HarnessError, "harness 23, daemon 22"):
+            session.handshake()
+        self.assertEqual(bridge.sent, [el.encode_control({"type": "hello", "protocol_version": 23})])
+
+
 def cursor(epoch, seq, attachment=7):
     return {"attachment": attachment, "epoch": epoch, "seq": seq}
 

@@ -1,6 +1,7 @@
 #![cfg(feature = "test-support")]
-//! The daemon starts a terminal only in answer to `spawn_terminal`: nothing else it does, from
-//! starting up to restarting the backend, calls the backend's spawn.
+//! Only explicit `spawn_terminal`, space Create and Start shell gestures can launch a terminal.
+//! Management's pinned lifecycle is exercised in `space_management`; all restore, watch,
+//! file-update and restart paths still launch nothing.
 
 mod daemon_support;
 mod layout_support;
@@ -9,7 +10,10 @@ mod spawn_support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use combine_protocol::{ClientMessage, DaemonMessage, RequestId, WatchLayout};
+use combine_protocol::{
+    ClientMessage, DaemonMessage, RequestId, SpaceManagement, SpaceManagementOp as Op,
+    SpaceManagementOutcome, SpaceManagementRefusalCode, WatchLayout,
+};
 use combined::core::LAYOUT_FILE;
 use combined::ports::FileStore;
 use combined::testing::{MemoryFileStore, ANSWER_WAIT};
@@ -235,4 +239,48 @@ fn exactly_one_spawn_per_spawn_terminal() {
     }
     std::thread::sleep(QUIET);
     assert_eq!(spawn_attempts(&rig.control), 3);
+}
+
+#[test]
+fn unsupported_space_management_never_falls_back_to_spawn() {
+    let (rig, _) = Rig::in_memory();
+    let socket = DaemonPaths::in_scratch(&rig.scratch, "d").socket;
+    let (mut client, welcome) = WireClient::open(&socket);
+    for (index, op) in [
+        Op::Inventory {},
+        Op::Browse { path: rig.name() },
+        Op::PreviewClose {
+            space: "test".into(),
+        },
+        Op::InspectSpace {
+            space: "test".into(),
+        },
+        Op::Create {
+            folder: rig.name(),
+            name: "test".into(),
+        },
+        Op::StartShell {
+            space: "test".into(),
+            offer: 1,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = RequestId(index as u64);
+        client.send(&ClientMessage::SpaceManagement(SpaceManagement {
+            request,
+            host_id: welcome.host_id.clone(),
+            instance: "fake-core".into(),
+            op,
+        }));
+        assert!(matches!(
+            client.recv(),
+            DaemonMessage::SpaceManagementResult(receipt) if receipt.request == request &&
+                matches!(receipt.result, SpaceManagementOutcome::Refused {
+                    code: SpaceManagementRefusalCode::UnsupportedHost, ..
+                }),
+        ));
+    }
+    assert_eq!(spawn_attempts(&rig.control), 1);
 }

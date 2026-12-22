@@ -178,6 +178,8 @@ pub trait HostEvents: Send + Sync {
     fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
     /// Records a streaming loader appended to a panel's result, pushed with no request.
     fn panel_result_append(&self, _host_id: &HostId, _append: &PanelResultAppend) {}
+    /// A management receipt or transport failure for one enqueued operation.
+    fn management_reply(&self, _reply: super::outbound::ManagementReply) {}
 }
 
 pub struct SessionIo<'a> {

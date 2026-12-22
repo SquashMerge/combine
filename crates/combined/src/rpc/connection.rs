@@ -4,7 +4,7 @@
 use std::io::{self, BufWriter, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -62,6 +62,22 @@ pub(super) struct Spawn {
     /// Batches accepted by the writer but not yet flushed to the socket, including any batch
     /// it has taken off the queue and is still writing.
     pub batches_unwritten: Arc<AtomicUsize>,
+    pub management: Arc<ManagementWire>,
+}
+
+/// Reservations remain debited until the writer has flushed the actual receipts.
+pub(super) struct ManagementWire {
+    pub open: AtomicBool,
+    pub replies: AtomicUsize,
+}
+
+impl Default for ManagementWire {
+    fn default() -> Self {
+        Self {
+            open: AtomicBool::new(true),
+            replies: AtomicUsize::new(0),
+        }
+    }
 }
 
 pub(super) fn spawn(parts: Spawn) -> std::io::Result<()> {
@@ -117,6 +133,7 @@ fn read_side(parts: Spawn) {
         admitted,
         results_unwritten,
         batches_unwritten,
+        management,
     } = parts;
     let Ok(mut write_half) = stream.try_clone() else {
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -154,6 +171,7 @@ fn read_side(parts: Spawn) {
         return;
     }
     let writer_inbox = inbox.clone();
+    let writer_management = Arc::clone(&management);
     let spawned = thread::Builder::new()
         .name(format!("combined-write-{}", conn.0))
         .spawn(move || {
@@ -164,6 +182,7 @@ fn read_side(parts: Spawn) {
                 writer_inbox,
                 &results_unwritten,
                 &batches_unwritten,
+                &writer_management,
             );
         });
     if spawned.is_err() {
@@ -175,10 +194,12 @@ fn read_side(parts: Spawn) {
         let event = match read_message::<ClientMessage, _>(&mut stream) {
             Ok(Some(message)) => ConnEvent::Message(conn, message),
             Ok(None) | Err(ReadError::Io(_)) => {
+                management.open.store(false, Ordering::SeqCst);
                 let _ = inbox.blocking_send(ConnEvent::Closed(conn));
                 return;
             }
             Err(ReadError::Decode(error)) => {
+                management.open.store(false, Ordering::SeqCst);
                 let _ = inbox.blocking_send(ConnEvent::Malformed(conn, error.to_string()));
                 return;
             }
@@ -197,7 +218,9 @@ fn malformed(error: &DecodeError) -> DaemonMessage {
 /// names its kind and carries the request it answers, if any.
 fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), WriteError> {
     match write_message(out, message) {
-        Err(WriteError::Encode(EncodeError::FrameTooLarge { .. })) => {
+        Err(WriteError::Encode(EncodeError::FrameTooLarge { .. }))
+            if !matches!(message, DaemonMessage::SpaceManagementResult(_)) =>
+        {
             let (what, request) = match message {
                 DaemonMessage::Terminals(terminals) => {
                     ("the terminal list".to_string(), terminals.request)
@@ -245,6 +268,7 @@ fn write_side(
     inbox: mpsc::Sender<ConnEvent>,
     results_unwritten: &AtomicUsize,
     batches_unwritten: &AtomicUsize,
+    management: &ManagementWire,
 ) {
     let Ok(socket) = stream.try_clone() else {
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -260,6 +284,11 @@ fn write_side(
                 .map(|()| {
                     // Only now are the batch's result frames on the socket, answered.
                     results_unwritten.fetch_sub(results, Ordering::SeqCst);
+                    let receipts = messages
+                        .iter()
+                        .filter(|msg| matches!(msg, DaemonMessage::SpaceManagementResult(_)))
+                        .count();
+                    management.replies.fetch_sub(receipts, Ordering::SeqCst);
                     batches_unwritten.fetch_sub(1, Ordering::SeqCst);
                 }),
             Some(WriterCmd::Close(message)) => {
@@ -278,6 +307,7 @@ fn write_side(
             }
         };
         if result.is_err() {
+            management.open.store(false, Ordering::SeqCst);
             let _ = socket.shutdown(Shutdown::Both);
             let _ = inbox.blocking_send(ConnEvent::Closed(conn));
             return;
@@ -301,6 +331,29 @@ mod tests {
         read_message::<DaemonMessage, _>(&mut out.as_slice())
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn oversized_management_receipt_is_not_replaced_with_a_no_effect_reply() {
+        use combine_protocol::{ManagedSpace, SpaceManagementOutcome, SpaceManagementResult};
+
+        let receipt = DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+            request: RequestId(1),
+            result: SpaceManagementOutcome::CommitUnknown {
+                space: ManagedSpace {
+                    id: "candidate".into(),
+                    name: "x".repeat(MAX_FRAME_LEN as usize),
+                    folder: "/work".into(),
+                },
+                message: "The layout write could not be confirmed.".into(),
+            },
+        });
+        let mut wire = Vec::new();
+        assert!(matches!(
+            write_one(&mut wire, &receipt),
+            Err(WriteError::Encode(EncodeError::FrameTooLarge { .. })),
+        ));
+        assert!(wire.is_empty());
     }
 
     fn expect_internal(message: DaemonMessage, what: &str, request: RequestId) {
@@ -334,6 +387,7 @@ mod tests {
             admitted: Instant::now(),
             results_unwritten: Arc::new(AtomicUsize::new(0)),
             batches_unwritten: Arc::new(AtomicUsize::new(0)),
+            management: Arc::default(),
         })
         .unwrap();
         client_handshake(&mut reader, &mut client).unwrap();
