@@ -4841,6 +4841,8 @@ impl Scheduler {
             return false;
         };
         let waiting = target.waiting();
+        // A waiting later page is no refresh, so it doesn't make this one a request.
+        let refresh_waiting = waiting.is_some() && !target.pages.has_pending();
         let was_deferred = target.deferred.is_some();
         let old = target.stamp;
         let level = waiting.map_or(priority, |at| at.max(priority));
@@ -4867,7 +4869,7 @@ impl Scheduler {
         target.fresh_result = None;
         target.due = None;
         let automatic = cause == Cause::Automatic;
-        target.automatic = if waiting.is_some() {
+        target.automatic = if refresh_waiting {
             target.automatic && automatic
         } else {
             automatic

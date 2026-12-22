@@ -2073,6 +2073,7 @@ fn an_explicit_refresh_supersedes_a_catch_up() {
         for gesture in [false, true] {
             let mut rig = Rig::loaded(panel, 2);
             let shown = rig.announced(panel).result.unwrap();
+            let head = rig.bus.head(&rig.space);
             let late = rig.catching_up(panel);
             if gesture {
                 let revision = rig.panels.get(&rig.space, panel).unwrap().0.revision;
@@ -2097,6 +2098,7 @@ fn an_explicit_refresh_supersedes_a_catch_up() {
             assert_eq!(cursor_of(&rerun), None);
             rig.finish_with(&late, &page_text(&["3"], Some("d2"), false));
             assert_eq!(rig.good(panel), shown.result_id);
+            assert_eq!(rig.bus.head(&rig.space), head);
             rig.finish_with(&rerun, &page_text(&["1"], Some("e1"), false));
             assert!(rig.runs.is_empty());
             assert!(rig.cursors(panel).is_empty());
@@ -2133,6 +2135,80 @@ fn a_request_joining_a_background_run_starts_from_the_first_page() {
     rig.finish_with(&joined, &page_text(&["1"], Some("d1"), false));
     assert!(rig.runs.is_empty());
     assert!(rig.cursors("ticking").is_empty());
+}
+
+#[test]
+fn a_matching_event_over_a_queued_load_more_keeps_the_depth() {
+    let mut rig = Rig::loaded("heard", 2);
+    let before = rig.announced("heard").result.unwrap();
+    let generation = rig.request("heard", Audience::Shared, "c3").unwrap();
+    let pushed_back = rig.take("heard");
+    rig.sched.apply_engine_busy(pushed_back.ticket, rig.at());
+    rig.step();
+    assert!(rig.runs.is_empty(), "the Load more waits");
+
+    rig.matching_event();
+    assert_eq!(
+        rig.page_run("heard", Audience::Shared, generation),
+        PageRunState::Superseded
+    );
+    let first = rig.take("heard");
+    assert_eq!(cursor_of(&first), None);
+    assert!(rig.runs.is_empty());
+    rig.finish_with(&first, &page_text(&["1"], Some("d1"), false));
+    let one = rig.take("heard");
+    assert_eq!(cursor_of(&one), Some("d1"));
+    rig.finish_with(&one, &page_text(&["3"], Some("d2"), false));
+    let during = rig.announced("heard").result.unwrap();
+    assert_eq!(during.result_id, before.result_id);
+    assert_eq!(during.later_pages, before.later_pages);
+    assert_eq!(rig.catch_up("heard"), ["d2"]);
+    assert_eq!(rig.cursors("heard"), ["d1", "d2"]);
+    assert_ne!(rig.good("heard"), before.result_id);
+}
+
+#[test]
+fn a_refresh_without_result_id_headroom_publishes_nothing() {
+    let mut rig = Rig::loaded("ticking", 2);
+    let before = rig.announced("ticking").result.unwrap();
+    let kept = rig.kept("ticking", Audience::Shared);
+    let one = rig.catching_up("ticking");
+    rig.finish_with(&one, &page_text(&["3"], Some("d2"), false));
+    let two = rig.take("ticking");
+    // Room for the first page's ID and one page's, not for all three.
+    rig.sched.seed_run_counters(0, 0, 0, u64::MAX - 2);
+    rig.finish_with(&two, &page_text(&["4"], Some("d3"), false));
+    assert!(rig.runs.is_empty());
+    let after = rig.announced("ticking").result.unwrap();
+    assert_eq!(after.result_id, before.result_id);
+    assert_eq!(after.later_pages, before.later_pages);
+    assert_eq!(rig.kept("ticking", Audience::Shared), kept);
+    assert_eq!(rig.offer("ticking"), Some("c3"));
+    assert_eq!(
+        rig.last_code("ticking").as_deref(),
+        Some("result_unavailable")
+    );
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(rig.now + 30_000)));
+}
+
+#[test]
+fn a_first_page_finishing_in_an_unused_space_starts_over() {
+    let mut rig = Rig::loaded("ticking", 2);
+    let shown = rig.good("ticking");
+    let going = rig.background("ticking");
+    rig.unused();
+    rig.finish_with(&going, &page_text(&["1"], Some("d1"), false));
+    assert!(rig.runs.is_empty(), "the catch-up is held");
+    // The server marks the spaces in use again on each turn of its loop.
+    rig.unused();
+    rig.used();
+    rig.tick(rig.now);
+    let first = rig.take("ticking");
+    assert_eq!(cursor_of(&first), None);
+    assert_eq!(rig.good("ticking"), shown);
+    rig.finish_with(&first, &page_text(&["1"], Some("e1"), false));
+    let run = rig.take("ticking");
+    assert_eq!(cursor_of(&run), Some("e1"));
 }
 
 #[test]
