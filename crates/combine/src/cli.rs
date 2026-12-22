@@ -8,7 +8,7 @@ use combine_protocol::PROTOCOL_VERSION;
 
 use crate::approvals::{self, mcp_discovery::Family, ApprovalsAction, McpAction, TtyConfirm};
 use crate::trust::{self, TrustAction};
-use crate::{plugins, relay, settings, socket};
+use crate::{host_files, plugins, relay, settings, socket};
 
 pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine approvals list [--config <path>]
@@ -53,6 +53,10 @@ pub enum Invocation {
         starter: plugins::setup::Starter,
         config: Option<PathBuf>,
         show_files: bool,
+    },
+    /// The daemon's private command, left out of [`USAGE`].
+    PluginHelper {
+        config: PathBuf,
     },
     Trust {
         action: TrustAction,
@@ -284,6 +288,7 @@ fn parse_plugin(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, 
     };
     let install = match action.to_str() {
         Some("setup") => return parse_plugin_setup(args),
+        Some("helper") => return parse_plugin_helper(args),
         Some("install") => true,
         Some("uninstall") => false,
         _ => {
@@ -336,6 +341,18 @@ fn parse_plugin(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, 
         }),
         None if install => Err("plugin needs install <dir>".to_string()),
         None => Err("plugin needs uninstall <name>".to_string()),
+    }
+}
+
+fn parse_plugin_helper(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    match (args.next(), args.next()) {
+        (Some(flag), Some(config)) if flag == "--config" => no_more(
+            args,
+            Invocation::PluginHelper {
+                config: PathBuf::from(config),
+            },
+        ),
+        _ => Err("plugin helper needs --config <path>".to_string()),
     }
 }
 
@@ -524,6 +541,16 @@ pub fn main() -> ExitCode {
                 &mut TtyConfirm,
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
+            ))
+        }
+        Invocation::PluginHelper { config } => {
+            // A panic's message could quote a file; the daemon reads no reply as no answer.
+            std::panic::set_hook(Box::new(|_| {}));
+            let trust_dir = host_files::parent_dir(&config);
+            ExitCode::from(plugins::helper::run(
+                trust_dir,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout().lock(),
             ))
         }
         Invocation::Trust {
@@ -787,6 +814,20 @@ mod tests {
             (
                 vec!["plugin", "uninstall", "jira"],
                 plugin_uninstall("jira", None, None),
+            ),
+            (
+                vec!["plugin", "helper", "--config", "/c/daemon.json"],
+                Ok(Invocation::PluginHelper {
+                    config: PathBuf::from("/c/daemon.json"),
+                }),
+            ),
+            (
+                vec!["plugin", "helper"],
+                Err("plugin helper needs --config <path>".into()),
+            ),
+            (
+                vec!["plugin", "helper", "--config", "/c", "x"],
+                Err("unexpected argument x".into()),
             ),
             (
                 vec![

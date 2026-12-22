@@ -4,8 +4,8 @@
 //! commit point: a store folder no install names is garbage, and is removed under the lock.
 //! A store folder is reused, and a plugin reported as already installed, only when the daemon
 //! would run it (`plugin_store`); otherwise it is written again from the bytes just read.
-//! What the user is shown is computed first (`review`) and printed separately, and
-//! `plugin uninstall` is in `uninstall`.
+//! What the user is shown is computed first (`review`) and printed separately,
+//! `plugin uninstall` is in `uninstall`, and the app's requests are answered by `helper`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -32,6 +32,7 @@ use crate::plugin_manifest::{
 use crate::plugin_store::{self, PLUGINS_DIR};
 use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
 
+pub mod helper;
 mod review;
 pub mod setup;
 mod starter_sources;
@@ -1104,8 +1105,20 @@ fn commit(
     tree: &Tree,
     shown: Option<Shown>,
 ) -> Step<TrustFile> {
+    let lock = lock_trust(trust_dir, &trust_dir.join(TRUST_FILE))?;
+    let next = commit_locked(trust_dir, install, tree, shown)?;
+    drop(lock);
+    Ok(next)
+}
+
+/// [`commit`] for a caller that holds the trust lock.
+fn commit_locked(
+    trust_dir: &Path,
+    install: PluginInstall,
+    tree: &Tree,
+    shown: Option<Shown>,
+) -> Step<TrustFile> {
     let path = trust_dir.join(TRUST_FILE);
-    let lock = lock_trust(trust_dir, &path)?;
     let (first, current) = read_trust(&path)?;
     if shown_of(find_install(&current, &install.scope, &install.name)) != shown {
         return refused(format!(
@@ -1122,7 +1135,6 @@ fn commit(
     }
     let next = outcome?;
     clean_store(&store, &next);
-    drop(lock);
     Ok(next)
 }
 
@@ -1132,9 +1144,15 @@ fn commit(
 /// it read doesn't name may be one a newer trust.json does. `write_store` removes its own temp
 /// and moved-aside folders.
 fn repair(trust_dir: &Path, install: &PluginInstall, tree: &Tree) -> Step<()> {
-    let path = trust_dir.join(TRUST_FILE);
-    let lock = lock_trust(trust_dir, &path)?;
-    let (_, current) = read_trust(&path)?;
+    let lock = lock_trust(trust_dir, &trust_dir.join(TRUST_FILE))?;
+    repair_locked(trust_dir, install, tree)?;
+    drop(lock);
+    Ok(())
+}
+
+/// [`repair`] for a caller that holds the trust lock.
+fn repair_locked(trust_dir: &Path, install: &PluginInstall, tree: &Tree) -> Step<()> {
+    let (_, current) = read_trust(&trust_dir.join(TRUST_FILE))?;
     if shown_of(find_install(&current, &install.scope, &install.name)) != shown_of(Some(install)) {
         return refused(format!(
             "the installed {} changed while this ran; run install again",
@@ -1143,7 +1161,6 @@ fn repair(trust_dir: &Path, install: &PluginInstall, tree: &Tree) -> Step<()> {
     }
     let store = Store::open(trust_dir)?;
     write_store(&store, install, tree)?;
-    drop(lock);
     Ok(())
 }
 
@@ -1223,6 +1240,12 @@ impl Prepared {
 
 /// Reads and checks the folder `dir` for `scope`. It writes nothing.
 fn prepare(dir: &Path, scope: Scope, trust_dir: &Path) -> Step<Prepared> {
+    let (_, current) = read_trust(&trust_dir.join(TRUST_FILE))?;
+    prepare_from(dir, scope, trust_dir, &current)
+}
+
+/// [`prepare`] against the trust.json the caller has read.
+fn prepare_from(dir: &Path, scope: Scope, trust_dir: &Path, current: &TrustFile) -> Step<Prepared> {
     let tree = walk(dir).map_err(|stop| match stop {
         Stop::Refused(detail) => {
             Stop::Refused(format!("{} can't be installed: {detail}", dir.display()))
@@ -1230,9 +1253,8 @@ fn prepare(dir: &Path, scope: Scope, trust_dir: &Path) -> Step<Prepared> {
         other => other,
     })?;
     let checked = check_tree(dir, &tree)?;
-    let (_, current) = read_trust(&trust_dir.join(TRUST_FILE))?;
     check_store_root(trust_dir)?;
-    let previous = find_install(&current, &scope, &checked.manifest.name).cloned();
+    let previous = find_install(current, &scope, &checked.manifest.name).cloned();
     let record = PluginInstall {
         scope,
         name: checked.manifest.name.clone(),
@@ -1263,7 +1285,15 @@ fn prepare(dir: &Path, scope: Scope, trust_dir: &Path) -> Step<Prepared> {
 fn terminal_review(prepared: &Prepared, trust_dir: &Path, show_files: bool) -> String {
     let settings = review::read_settings(trust_dir);
     let sources = review::declared_sources(&prepared.checked.manifest, settings.as_ref());
-    let mut text = review::summary(&prepared.review(sources), settings.is_some());
+    let changed = prepared.before.as_ref().and_then(|before| {
+        let changes = capabilities_diff(Some(&before.manifest), &prepared.checked.manifest);
+        (changes != "unchanged").then(|| format!("sources and tools changed: {changes}"))
+    });
+    let mut text = review::summary(
+        &prepared.review(sources),
+        settings.is_some(),
+        changed.as_deref(),
+    );
     if show_files {
         text.push('\n');
         text.push_str(&prepared.detail());

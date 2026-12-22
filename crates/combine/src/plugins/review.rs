@@ -106,7 +106,11 @@ pub(super) fn mcp_source(
 }
 
 /// A declared source that isn't stored.
-fn missing_source(kind: SourceKind, label: &str, tools: Vec<ToolReview>) -> SourceReview {
+pub(super) fn missing_source(
+    kind: SourceKind,
+    label: &str,
+    tools: Vec<ToolReview>,
+) -> SourceReview {
     SourceReview {
         kind,
         label: label.to_owned(),
@@ -123,7 +127,7 @@ fn missing_source(kind: SourceKind, label: &str, tools: Vec<ToolReview>) -> Sour
     }
 }
 
-fn stored_state(state: EntryState) -> SourceState {
+pub(super) fn stored_state(state: EntryState) -> SourceState {
     match state {
         EntryState::Approved => SourceState::Approved,
         EntryState::Pending => SourceState::Approve,
@@ -131,7 +135,8 @@ fn stored_state(state: EntryState) -> SourceState {
     }
 }
 
-fn stored_server(settings: &Settings, label: &str, declared: &[&str]) -> SourceReview {
+/// The MCP server `label` as `settings` stores it, with the tools `declared` of it.
+pub(super) fn stored_server(settings: &Settings, label: &str, declared: &[&str]) -> SourceReview {
     let server = settings.mcp().server(label);
     let effective = server.map_or(&[][..], |server| settings.mcp().effective_tools(server));
     let tools: Vec<ToolReview> = declared
@@ -176,6 +181,16 @@ pub(super) fn declared_sources(
             None => missing_source(SourceKind::Cli, label, Vec::new()),
         })
         .collect();
+    sources.extend(
+        declared_tools(manifest)
+            .iter()
+            .map(|(label, tools)| stored_server(settings, label, tools)),
+    );
+    sources
+}
+
+/// The tools `manifest` declares of each MCP server.
+pub(super) fn declared_tools(manifest: &PluginManifest) -> BTreeMap<&str, Vec<&str>> {
     let mut servers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (label, tool) in manifest
         .mcp_capabilities
@@ -184,12 +199,7 @@ pub(super) fn declared_sources(
     {
         servers.entry(label).or_default().push(tool);
     }
-    sources.extend(
-        servers
-            .iter()
-            .map(|(label, tools)| stored_server(settings, label, tools)),
-    );
-    sources
+    servers
 }
 
 /// The review of installing the checked `tree` as `record` over `previous`, which comes with
@@ -343,16 +353,24 @@ fn source_summary(source: &SourceReview, settings_usable: bool) -> String {
                 .collect();
             format!("not approved: tool {}", pending.join(", "))
         }
-        SourceState::Missing => "not approved: not set up".to_owned(),
+        SourceState::Missing => "not set up".to_owned(),
     };
-    format!("{kind} {} ({state})", source.label)
+    let mut name = format!("{kind} {}", source.label);
+    if source.kind == SourceKind::Mcp {
+        let tools: Vec<&str> = source.tools.iter().map(|tool| tool.name.as_str()).collect();
+        let _ = write!(name, ": {}", tools.join(", "));
+    }
+    format!("{name} ({state})")
 }
 
 fn note_line(note: &ReviewNote, name: &str) -> String {
     match note {
-        ReviewNote::NewMajor { from, .. } => format!(
-            "new major version: panels made with {name}@{from} show \"Plugin missing\" until you add them again"
-        ),
+        ReviewNote::NewMajor { from, to } => {
+            let age = if to > from { "new" } else { "older" };
+            format!(
+                "{age} major version: panels made with {name}@{from} show \"Plugin missing\" until you add them again"
+            )
+        }
         ReviewNote::PinsMayBreak { from } => format!(
             "projects that pin {name} {from} in .workspace/plugins.lock.json stop running it until the pin is changed"
         ),
@@ -365,7 +383,9 @@ fn note_line(note: &ReviewNote, name: &str) -> String {
 
 /// What the terminal shows of an install or uninstall review. A source review has no terminal
 /// form. `settings_usable` is false when settings.json couldn't say which sources are approved.
-pub(super) fn summary(review: &PluginReview, settings_usable: bool) -> String {
+/// `more` is a line about what the wire's review has no field for: what an update adds and drops,
+/// or who refreshes on a removed plugin's events.
+pub(super) fn summary(review: &PluginReview, settings_usable: bool, more: Option<&str>) -> String {
     let mut text = String::new();
     match review {
         PluginReview::Install {
@@ -407,6 +427,10 @@ pub(super) fn summary(review: &PluginReview, settings_usable: bool) -> String {
                 let removed: Vec<&str> = removed_panels.iter().map(String::as_str).collect();
                 let _ = writeln!(text, "  panels removed: {}", quoted_list(&removed));
             }
+            let not_set_up = settings_usable
+                && sources
+                    .iter()
+                    .any(|source| source.state == SourceState::Missing);
             let sources: Vec<String> = sources
                 .iter()
                 .map(|source| source_summary(source, settings_usable))
@@ -417,11 +441,17 @@ pub(super) fn summary(review: &PluginReview, settings_usable: bool) -> String {
                 sources.join(", ")
             };
             let _ = writeln!(text, "  sources: {sources}");
+            if let Some(more) = more {
+                let _ = writeln!(text, "  {more}");
+            }
             let count = files
                 .iter()
                 .filter(|file| file.change != FileChange::Removed)
                 .count();
-            let _ = writeln!(text, "  files: {count} (add --show-files to list them)");
+            let _ = writeln!(
+                text,
+                "  files: {count} (add --show-files to see every file, panel type, kind and event, any skipped files and what changed)"
+            );
             let _ = writeln!(text, "  plugin hash: {plugin_hash}");
             for note in notes {
                 let _ = writeln!(text, "  note: {}", note_line(note, name));
@@ -429,6 +459,11 @@ pub(super) fn summary(review: &PluginReview, settings_usable: bool) -> String {
             text.push_str(
                 "Installing approves no source. Use combine approvals for those marked not approved.\n",
             );
+            if not_set_up {
+                text.push_str(
+                    "Those marked not set up aren't in settings.json; add them there first.\n",
+                );
+            }
         }
         PluginReview::Uninstall {
             target,
@@ -460,6 +495,9 @@ pub(super) fn summary(review: &PluginReview, settings_usable: bool) -> String {
                     "  used by, and may stop working: {}",
                     dependents.join(", ")
                 );
+            }
+            if let Some(more) = more {
+                let _ = writeln!(text, "  {more}");
             }
             if !unchecked.is_empty() {
                 let _ = writeln!(
