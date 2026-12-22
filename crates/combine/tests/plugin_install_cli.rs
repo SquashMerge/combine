@@ -69,12 +69,18 @@ impl Scene {
         }
     }
 
+    /// Installs with `--show-files`, so the prompt holds the summary and then the details.
     fn install(&self, project: Option<&Path>, confirm: &mut Scripted) -> Outcome {
+        self.run(project, true, confirm)
+    }
+
+    fn run(&self, project: Option<&Path>, show_files: bool, confirm: &mut Scripted) -> Outcome {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run(
             &self.plugin(),
             project,
             &self.cfg(),
+            show_files,
             confirm,
             &mut out,
             &mut err,
@@ -199,6 +205,7 @@ fn terminal_install(scene: &Scene, answer: &[u8]) -> (String, std::process::Outp
         .arg(scene.plugin())
         .arg("--config")
         .arg(scene.cfg().join("daemon.json"))
+        .arg("--show-files")
         .stdin(Stdio::from(slave))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -235,6 +242,14 @@ fn terminal_install(scene: &Scene, answer: &[u8]) -> (String, std::process::Outp
     let shown = String::from_utf8(shown).unwrap().replace("\r\n", "\n");
     assert!(finished && answered, "{shown}\n{output:?}");
     (shown, output)
+}
+
+/// The details after the summary and its blank line.
+fn details(shown: &str) -> &str {
+    shown
+        .split_once("\n\n")
+        .expect("no details after the summary")
+        .1
 }
 
 fn mode(path: &Path) -> u32 {
@@ -560,7 +575,8 @@ fn install_shows_files_capabilities_and_the_plugin_hash_then_records() {
         manifest = sha256_hex(manifest("1.2.0").as_bytes()),
         hash = scene.hash(),
     );
-    assert_eq!(confirm.shown, [expected]);
+    assert_eq!(confirm.shown.len(), 1);
+    assert_eq!(details(&confirm.shown[0]), expected);
     assert!(scene.trust().is_some());
 }
 
@@ -665,7 +681,8 @@ fn reinstall_shows_the_change() {
         new_manifest = sha256_hex(changed_manifest().as_bytes()),
         after = scene.hash(),
     );
-    assert_eq!(confirm.shown, [expected]);
+    assert_eq!(confirm.shown.len(), 1);
+    assert_eq!(details(&confirm.shown[0]), expected);
     let file = parse_trust_file(&scene.trust().unwrap()).unwrap();
     assert_eq!(install_of(&file, "jira").hash, scene.hash());
 }
@@ -809,6 +826,7 @@ fn a_symlink_in_the_plugin_is_refused() {
         &root,
         None,
         &scene.cfg(),
+        false,
         &mut Scripted::answering(true),
         &mut out,
         &mut err,
@@ -1260,6 +1278,7 @@ fn an_install_waits_for_the_lock_and_keeps_a_record_written_meanwhile() {
                 &plugin,
                 None,
                 &cfg,
+                false,
                 &mut Scripted::answering(true),
                 &mut out,
                 &mut err,
@@ -1304,7 +1323,7 @@ fn a_trust_file_that_is_a_fifo_fails_without_blocking() {
     thread::spawn(move || {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut confirm = Scripted::answering(true);
-        let code = run(&plugin, None, &cfg, &mut confirm, &mut out, &mut err);
+        let code = run(&plugin, None, &cfg, false, &mut confirm, &mut out, &mut err);
         let _ = tx.send((code, String::from_utf8(err).unwrap()));
     });
     let answer = rx.recv_timeout(Duration::from_secs(5));
@@ -1540,4 +1559,90 @@ fn a_reinstall_marks_every_kind_whose_contract_changed() {
         "{}",
         confirm.shown[0]
     );
+}
+
+fn approved_jira_search() -> String {
+    let entry = r#"{"label":"jira-search","program":"/usr/local/bin/acli","args":["jira"]}"#;
+    let settings = format!(r#"{{"version":1,"cli":[{entry}]}}"#);
+    let parsed = combine_cli::settings::parse(&settings).unwrap();
+    format!(
+        r#"{{"version":1,"cli":[{entry}],"approvals":{{"jira-search":"{}"}}}}"#,
+        parsed.entries()[0].definition_hash
+    )
+}
+
+#[test]
+fn the_default_prompt_is_a_summary() {
+    let scene = Scene::new();
+    let mut confirm = Scripted::answering(false);
+    scene.run(None, false, &mut confirm);
+    let summary = |sources: &str| {
+        format!(
+            "install jira 1.2.0 for this host
+  panels: Issues
+  sources: {sources}
+  files: 2 (add --show-files to list them)
+  plugin hash: {}
+Installing approves no source. Use combine approvals for those marked not approved.
+",
+            scene.hash()
+        )
+    };
+    assert_eq!(
+        confirm.shown,
+        [summary("cli jira-search (not approved: not set up)")]
+    );
+
+    let mut detailed = Scripted::answering(false);
+    scene.run(None, true, &mut detailed);
+    assert!(
+        detailed.shown[0].starts_with(&format!(
+            "{}\ninstall jira 1.2.0 for this host\n  files:\n",
+            confirm.shown[0]
+        )),
+        "{}",
+        detailed.shown[0]
+    );
+
+    fs::create_dir_all(scene.cfg()).unwrap();
+    for (settings, sources) in [
+        (approved_jira_search(), "cli jira-search (approved)"),
+        (
+            "{".to_string(),
+            "cli jira-search (can't read settings.json)",
+        ),
+    ] {
+        fs::write(scene.cfg().join("settings.json"), &settings).unwrap();
+        let mut confirm = Scripted::answering(false);
+        scene.run(None, false, &mut confirm);
+        assert_eq!(confirm.shown, [summary(sources)]);
+        assert_eq!(
+            fs::read_to_string(scene.cfg().join("settings.json")).unwrap(),
+            settings
+        );
+    }
+}
+
+#[test]
+fn an_update_summary_names_what_changes() {
+    let scene = reinstall_scene();
+    change_the_plugin(&scene);
+    let next = changed_manifest().replace("1.3.0", "2.0.0");
+    scene.write("plugin.json", &next);
+    let mut confirm = Scripted::answering(false);
+    scene.run(None, false, &mut confirm);
+    let expected = format!(
+        "reinstall jira for this host: 1.2.0 -> 2.0.0
+  panels: Issues, New
+  panels added: New
+  sources: cli jq (not approved: not set up)
+  files: 4 (add --show-files to list them)
+  plugin hash: {}
+  note: new major version: panels made with jira@1 show \"Plugin missing\" until you add them again
+  note: projects that pin jira 1.2.0 in .workspace/plugins.lock.json stop running it until the pin is changed
+Installing approves no source. Use combine approvals for those marked not approved.
+",
+        scene.hash()
+    );
+    assert_eq!(confirm.shown, [expected]);
 }

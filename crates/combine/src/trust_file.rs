@@ -223,6 +223,18 @@ impl TrustFile {
         Ok(next.sorted())
     }
 
+    /// The file without the install of `scope` and `name`, or `None` when there is none.
+    /// Approvals stay.
+    pub fn without_install(&self, scope: &Scope, name: &str) -> Option<TrustFile> {
+        let at = self
+            .plugins
+            .iter()
+            .position(|install| install.scope == *scope && install.name == name)?;
+        let mut next = self.clone();
+        next.plugins.remove(at);
+        Some(next)
+    }
+
     /// The file with `approval` in it. A hash already there leaves the file as it is. Past
     /// [`APPROVALS_PER_ORIGIN_MAX`] records of the origin, the oldest of that origin goes; past
     /// [`TRUST_MAX_BYTES`] of encoding, the oldest agent approval goes, then the oldest value
