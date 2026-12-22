@@ -1,5 +1,5 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import type { SpaceManagementPort } from '../../src/ipc/port';
 import { type ClientState, defaultClientState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
@@ -46,6 +46,7 @@ function stored(): ClientState {
 
 async function mountApp(root: LayoutNode = TWO, spaceManagementPort?: SpaceManagementPort) {
   const hosts = snapshot([host('mac', HOST_A, { kind: 'connected' }, [space(HOST_A, PATH), space(HOST_A, OTHER)])]);
+  const hostsPort = new MemoryHostsPort(hosts);
   const layoutPort = new MemoryLayoutPort();
   const panelPort = new MemoryPanelPort();
   panelPort.autoAnswer((panel) => ({
@@ -59,7 +60,7 @@ async function mountApp(root: LayoutNode = TWO, spaceManagementPort?: SpaceManag
   }));
   render(
     <App
-      port={new MemoryHostsPort(hosts)}
+      port={hostsPort}
       clientStatePort={new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, stored()]]))}
       layoutPort={layoutPort}
       panelPort={panelPort}
@@ -72,7 +73,7 @@ async function mountApp(root: LayoutNode = TWO, spaceManagementPort?: SpaceManag
   act(() => layoutPort.push(HOST_A, layoutOf(root)));
   act(() => panelPort.emit(listEvent));
   await act(async () => {});
-  return { layoutPort, panelPort };
+  return { layoutPort, panelPort, hostsPort };
 }
 
 const sentOps = (port: MemoryLayoutPort): LayoutOp[][] =>
@@ -108,6 +109,30 @@ async function openPicker(entry: 'Move panel to…' | 'Move tile to…') {
 
 async function pick(tileId: string, label: string) {
   fireEvent.click(option(tileId, label));
+  await act(async () => {});
+}
+
+/** Tiles side by side, 400 px apart: a 40 px bar with 80 px tabs over a 300 px body. */
+function geometry(this: Element): DOMRect {
+  const found = this.closest('.tile');
+  let [left, top, width, height] = [0, 0, 0, 0];
+  if (found !== null) {
+    left = [...document.querySelectorAll('.tile')].indexOf(found) * 400;
+    [width, height] = [400, 340];
+    if (this.matches('.tile-bar')) height = 40;
+    if (this.matches('.tile-body')) [top, height] = [40, 300];
+    if (this.matches('.tab-wrap')) {
+      left += [...(this.parentElement?.children ?? [])].indexOf(this) * 80;
+      [width, height] = [80, 40];
+    }
+  }
+  return { left, top, width, height } as DOMRect;
+}
+
+async function dragTo(element: Element, [fromX, fromY]: [number, number], [x, y]: [number, number]) {
+  fireEvent.pointerDown(element, { pointerId: 1, button: 0, buttons: 1, clientX: fromX, clientY: fromY });
+  fireEvent.pointerMove(element, { pointerId: 1, buttons: 1, clientX: x, clientY: y });
+  fireEvent.pointerUp(element, { pointerId: 1, button: 0, buttons: 0, clientX: x, clientY: y });
   await act(async () => {});
 }
 
@@ -176,6 +201,37 @@ describe('App move picker', () => {
     expect(sentOps(layoutPort)).toEqual([MOVE_A]);
     expect([...document.querySelectorAll('.layout-notice')].map((n) => n.textContent)).toEqual([STALE_NOTICE]);
     expect(document.activeElement).toBe(opener);
+  });
+
+  it.each<['tab' | 'tile', string, string, [number, number]]>([
+    ['tab', 'T', 'New tile on the left', [420, 190]],
+    ['tab', 'T', 'New tile on the right', [780, 190]],
+    ['tab', 'T', 'New tile above', [600, 60]],
+    ['tab', 'T', 'New tile below', [600, 320]],
+    ['tab', 'T', 'Into this tile', [600, 190]],
+    ['tab', 'S', 'New tile on the left', [20, 190]],
+    ['tab', 'S', 'New tile below', [200, 320]],
+    ['tab', 'S', 'One place right', [170, 20]],
+    ['tile', 'T', 'New tile on the left', [420, 190]],
+    ['tile', 'T', 'Into this tile', [600, 190]],
+  ])('a %s picked onto %s "%s" sends the batch a drag there sends', async (kind, target, label, point) => {
+    const picked = await mountApp();
+    await openPicker(kind === 'tab' ? 'Move panel to…' : 'Move tile to…');
+    await pick(target, label);
+    const byPicker = sentOps(picked.layoutPort);
+    cleanup();
+
+    const dragged = await mountApp();
+    const rects = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(geometry);
+    const source =
+      kind === 'tab'
+        ? (document.querySelector('[role="tab"][data-panel-id="a"]') as HTMLElement)
+        : (tileOf('S').querySelector('.tile-bar') as HTMLElement);
+    await dragTo(source, kind === 'tab' ? [40, 20] : [390, 20], point);
+    rects.mockRestore();
+
+    expect(byPicker).toHaveLength(1);
+    expect(sentOps(dragged.layoutPort)).toEqual(byPicker);
   });
 
   it('offers neither entry for the only tab of the only tile', async () => {
@@ -260,6 +316,24 @@ describe('App move picker', () => {
     act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
     await act(async () => {});
     expect(picker()).toBeNull();
+  });
+
+  it('dropped as cancel when the host goes offline, and stays dropped once it is back', async () => {
+    const { layoutPort, hostsPort } = await mountApp();
+    await openPicker('Move panel to…');
+    const listed = [space(HOST_A, PATH), space(HOST_A, OTHER)];
+    const hostsIn = (kind: 'connected' | 'connecting', revision: string) =>
+      snapshot([host('mac', HOST_A, { kind }, listed)], revision);
+    act(() => hostsPort.push(hostsIn('connecting', '2')));
+    await act(async () => {});
+    expect(picker()).toBeNull();
+    act(() => hostsPort.push(hostsIn('connected', '3')));
+    await act(async () => {});
+    // The reconnected host's layout is drawn again, and still holds the source.
+    await push(layoutPort, TWO, '1');
+    expect(tileOf('S')).not.toBeNull();
+    expect(picker()).toBeNull();
+    expect(sentOps(layoutPort)).toEqual([]);
   });
 
   it('dropped as cancel when the source tab leaves its tile', async () => {

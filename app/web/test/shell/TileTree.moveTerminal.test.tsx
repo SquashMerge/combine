@@ -210,6 +210,23 @@ describe('a terminal tab moved between tiles', () => {
     expect(attaches(port.streams[0])).toEqual([['term-1', INSTANCE]]);
   });
 
+  it.each<[string, LayoutNode]>([
+    ['reordered in its own tile', split(tile('t1', ['p1', PIN], PIN), tile('t2', ['p2']))],
+    ['left in place while its neighbour tab moves away', split(tile('t1', [PIN]), tile('t2', ['p2', 'p1']))],
+  ])('a terminal %s keeps its attachment, and is not resized', async (_name, after) => {
+    const { port, fake, moved } = await mount(BEFORE, 't1');
+    const first = port.streams[0] as MemoryTerminalStream;
+    await goLive(first, 7, 7);
+    const sent = first.sent.length;
+
+    await moved(after, 't1');
+
+    expect(port.streams).toHaveLength(1);
+    expect(fake.instances).toHaveLength(1);
+    expect(fake.instances[0]?.disposed).toBe(false);
+    expect(first.sent.slice(sent).filter(({ op }) => op === 'detach' || op === 'attach' || op === 'resize')).toEqual([]);
+  });
+
   it('no focus moves', async () => {
     vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function geometry(this: Element) {
       const found = this.closest('.tile');
