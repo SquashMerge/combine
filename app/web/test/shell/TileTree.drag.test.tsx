@@ -219,7 +219,7 @@ describe('the preview', () => {
     move(tabOf('b'), slotAt(1, 1));
     expect(previewBox()).toEqual({ zone: 'tab', left: '479px', top: '0px', width: '2px', height: '40px' });
     lift(tabOf('b'), slotAt(1, 1));
-    expect(onMove).toHaveBeenCalledWith({ kind: 'tab', tile: 'S', panel: 'b' }, { tile: 'T', zone: 'tab', index: 1 });
+    expect(onMove).toHaveBeenCalledWith({ kind: 'tab', tile: 'S', panel: 'b' }, { tile: 'T', zone: 'tab', index: 1, order: ['x'] });
   });
 
   it('draws a slot of a wrapped strip in the row under the pointer, and drops there', () => {
@@ -241,7 +241,7 @@ describe('the preview', () => {
     move(tab, [490, 60]);
     expect(previewBox()).toEqual({ zone: 'tab', left: '479px', top: '40px', width: '2px', height: '40px' });
     lift(tab, [490, 60]);
-    expect(onMove).toHaveBeenCalledWith({ kind: 'tab', tile: 'S', panel: 'b' }, { tile: 'T', zone: 'tab', index: 3 });
+    expect(onMove).toHaveBeenCalledWith({ kind: 'tab', tile: 'S', panel: 'b' }, { tile: 'T', zone: 'tab', index: 3, order: ['x', 'y', 'z'] });
   });
 
   it('follows a layout that changes under a still pointer, and the drop lands where it shows', () => {
@@ -254,7 +254,7 @@ describe('the preview', () => {
     rerender({ layout: withTabs(['x', 'y', 'z']) });
     expect(previewBox()?.left).toBe('639px');
     lift(tab, slotAt(1, 3));
-    expect(onMove).toHaveBeenCalledWith({ kind: 'tab', tile: 'S', panel: 'b' }, { tile: 'T', zone: 'tab', index: 3 });
+    expect(onMove).toHaveBeenCalledWith({ kind: 'tab', tile: 'S', panel: 'b' }, { tile: 'T', zone: 'tab', index: 3, order: ['x', 'y', 'z'] });
   });
 
   it('drops the preview when the changed layout leaves no move under the pointer', () => {
@@ -537,5 +537,47 @@ describe('the end of a gesture', () => {
     expect(shield()).not.toBeNull();
     lift(tab, center(1));
     expect(onMove).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a second mouse button', () => {
+  // As a browser reports a chord: a button change while another stays down is a pointermove.
+  const chordMove = (element: Element, [clientX, clientY]: Point, button: number, buttons: number) =>
+    fireEvent.pointerMove(element, { pointerId: 1, button, buttons, clientX, clientY });
+  const secondaryUp = (element: Element, [clientX, clientY]: Point) =>
+    fireEvent.pointerUp(element, { pointerId: 1, button: 2, buttons: 0, clientX, clientY });
+  const toT = [
+    { kind: 'tab', tile: 'S', panel: 'b' },
+    { tile: 'T', zone: 'center' },
+  ];
+
+  it.each([
+    ['', false],
+    [' after the capture is lost', true],
+  ])('releasing the primary button first drops where it was released%s', (_name, lost) => {
+    const { onMove } = mount();
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), center(1));
+    chordMove(tab, center(1), 2, 3);
+    if (lost) fireEvent.lostPointerCapture(tab, { pointerId: 1 });
+    chordMove(document.body, center(1), 0, 2);
+    expect(shield()).toBeNull();
+    chordMove(document.body, leftEdge(0), -1, 2);
+    secondaryUp(document.body, leftEdge(0));
+    expect(onMove.mock.calls).toEqual([toT]);
+  });
+
+  it.each<[string, (tab: Element) => void]>([
+    ['a move shows the primary button already up', (tab) => chordMove(tab, rightEdge(1), -1, 2)],
+    ['only the secondary release arrives', (tab) => secondaryUp(tab, rightEdge(1))],
+  ])('drops nothing when %s', (_name, end) => {
+    const { onMove } = mount();
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), center(1));
+    fireEvent.lostPointerCapture(tab, { pointerId: 1 });
+    end(tab);
+    expect(shield()).toBeNull();
+    secondaryUp(document.body, center(1));
+    expect(onMove).not.toHaveBeenCalled();
   });
 });

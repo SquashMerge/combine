@@ -477,6 +477,56 @@ describe('App drag and drop', () => {
     );
   });
 
+  const readOnly = (root: LayoutNode): LayoutSnapshot => ({ ...layoutOf(root, '2'), readOnly: true });
+
+  it('a release before a read-only layout is painted sends nothing and says so', async () => {
+    const { layoutPort } = await mountApp();
+    const tab = tabOf('b');
+    press(tab, [120, 20], center(1));
+    act(() => {
+      layoutPort.push(HOST_A, readOnly(TWO));
+      release(tab, center(1));
+    });
+    await act(async () => {});
+    expect(mutations(layoutPort)).toEqual([]);
+    expect(notices()).toEqual([STALE_NOTICE]);
+  });
+
+  it('a queued move is not sent into a read-only layout', async () => {
+    const { layoutPort } = await mountApp(split(tile('S', ['a', 'b', 'c']), tile('T', ['x'])));
+    await dragTab('a', 0, 0, center(1));
+    await dragTab('b', 0, 1, center(1));
+    act(() =>
+      layoutPort.push(HOST_A, readOnly(split(tile('S', ['b', 'c']), tile('T', ['x', 'a']))), '2' as DecimalU64),
+    );
+    await act(async () => {});
+    expect(mutations(layoutPort)).toHaveLength(1);
+    expect(notices()).toEqual([STALE_NOTICE]);
+  });
+
+  it('a stale move is not sent again into a read-only layout', async () => {
+    const { layoutPort } = await mountApp();
+    await dragTab('b', 0, 1, center(1));
+    await refuse(layoutPort, 'stale_layout', 'stale');
+    act(() => layoutPort.push(HOST_A, readOnly(TWO)));
+    await act(async () => {});
+    expect(mutations(layoutPort)).toHaveLength(1);
+    expect(notices()).toEqual([STALE_NOTICE]);
+  });
+
+  it('a slot read from a strip that was reordered before the release is not used', async () => {
+    const { layoutPort } = await mountApp(split(tile('S', ['a', 'b']), tile('T', ['x', 'y'])));
+    const tab = tabOf('a');
+    press(tab, [40, 20], slotAt(1, 1));
+    act(() => {
+      layoutPort.push(HOST_A, layoutOf(split(tile('S', ['a', 'b']), tile('T', ['y', 'x'])), '2'));
+      release(tab, slotAt(1, 1));
+    });
+    await act(async () => {});
+    expect(mutations(layoutPort)).toEqual([]);
+    expect(notices()).toEqual([STALE_NOTICE]);
+  });
+
   it('disconnect gives up', async () => {
     const { layoutPort, clientStatePort } = await mountApp();
     await dragTab('b', 0, 1, center(1));

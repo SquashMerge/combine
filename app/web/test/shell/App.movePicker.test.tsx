@@ -191,6 +191,34 @@ describe('App move picker', () => {
     expect(document.activeElement).toBe(opener);
   });
 
+  const strip = (panels: string[]): LayoutNode =>
+    split({ type: 'tile', id: 'S', panels, active: 'b' }, tile('T', ['x']));
+
+  it('keeps the picker open when a reorder received before the pick leaves no place to the left', async () => {
+    const { layoutPort } = await mountApp(strip(['a', 'c', 'd', 'b']));
+    await openPicker('Move panel to…');
+    const left = option('S', 'One place left');
+    act(() => {
+      layoutPort.push(HOST_A, layoutOf(strip(['b', 'a', 'c', 'd']), '2'));
+      fireEvent.click(left);
+    });
+    await act(async () => {});
+    expect(sentOps(layoutPort)).toEqual([]);
+    expect(picker()).not.toBeNull();
+  });
+
+  it('moves one place left in the order received, not the one drawn', async () => {
+    const { layoutPort } = await mountApp(strip(['a', 'c', 'd', 'b']));
+    await openPicker('Move panel to…');
+    const left = option('S', 'One place left');
+    act(() => {
+      layoutPort.push(HOST_A, layoutOf(strip(['a', 'b', 'c', 'd']), '2'));
+      fireEvent.click(left);
+    });
+    await act(async () => {});
+    expect(sentOps(layoutPort)).toEqual([[{ op: 'move_panel', panel: 'b', toTile: 'S', index: 0 }]]);
+  });
+
   it('a queued pick that no longer holds says so and returns the focus', async () => {
     const { layoutPort } = await mountApp();
     await openPicker('Move panel to…');

@@ -387,6 +387,20 @@ describe('useSpaceLayout move', () => {
     expect(mutations(port)).toEqual([]);
   });
 
+  it('gives a queued move up through onRefused when the layout turns read-only', async () => {
+    const { port, view } = await watching(two('1', ['a', 'b', 'c']));
+    const onRefused = vi.fn();
+    act(() => {
+      view.result.current.move({ kind: 'tab', tile: 'S', panel: 'a' }, { tile: 'T', zone: 'center' });
+      view.result.current.move(...toT, { onRefused });
+    });
+    await settle();
+    act(() => port.push(HOST_A, { ...two('2', ['b', 'c']), readOnly: true }, '2' as DecimalU64));
+    expect(mutations(port)).toHaveLength(1);
+    expect(onRefused).toHaveBeenCalledOnce();
+    expect(view.result.current.notice).toBe(STALE_NOTICE);
+  });
+
   it('says why a move too large to send is not sent', async () => {
     const many = Array.from({ length: 33 }, (_, i) => `p${String(i)}`);
     const { port, view } = await watching(two('1', many));

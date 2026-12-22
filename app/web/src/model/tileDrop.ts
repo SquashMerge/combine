@@ -34,7 +34,10 @@ export type DropZone = 'left' | 'right' | 'top' | 'bottom' | 'center';
 
 export type DropTarget =
   | { tile: string; zone: DropZone }
-  | { tile: string; zone: 'tab'; index: number };
+  /** A slot of a tab strip. `order` is the strip the slot was read from; a different one refuses it. */
+  | { tile: string; zone: 'tab'; index: number; order?: readonly string[] }
+  /** One place left or right of where the tab is, in its own tile. */
+  | { tile: string; zone: 'shift'; by: -1 | 1 };
 
 export type DragSource =
   | { kind: 'tab'; tile: string; panel: string }
@@ -214,13 +217,20 @@ function planTab(
   source: Extract<DragSource, { kind: 'tab' }>,
   from: TileInfo,
   to: TileInfo,
-  target: DropTarget,
+  aimed: DropTarget,
   newTile: string,
 ): MoveOutcome {
   const { tile: s, panel } = source;
-  const t = target.tile;
+  const t = aimed.tile;
   const at = from.panels.indexOf(panel);
   if (at < 0) return STALE;
+  let target = aimed;
+  if (target.zone === 'shift') {
+    const to = at + target.by;
+    if (t !== s || to < 0 || to >= from.panels.length) return NONE;
+    // A slot counts the moved tab itself, so the one past its right neighbour is two along.
+    target = { tile: t, zone: 'tab', index: target.by < 0 ? to : to + 1 };
+  }
   const sole = from.panels.length === 1;
   const closes = t !== s && sole;
   const sourceRequirement: LayoutRequirement = closes
@@ -290,7 +300,7 @@ function planTile(
 ): MoveOutcome {
   const { tile: s, shown } = source;
   const t = target.tile;
-  if (t === s || from.panels.length === 0) return NONE;
+  if (t === s || from.panels.length === 0 || target.zone === 'shift') return NONE;
   if (!from.panels.includes(shown)) return STALE;
   const last = from.panels[from.panels.length - 1];
   const isEdge = target.zone !== 'tab' && target.zone !== 'center';
@@ -317,6 +327,10 @@ function planTile(
   return checked({ kind: 'move', ops, requires, shows: { tile: destination, panel: shown } });
 }
 
+function sameOrder(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((panel, i) => panel === b[i]);
+}
+
 /**
  * What dropping the source on the target does to `root`: one batch of ops with what the layout
  * must still show for it to be sent, or why nothing is sent. `newTile` names the tile a split
@@ -332,6 +346,7 @@ export function planMove(
   const from = tiles.get(source.tile);
   const to = tiles.get(target.tile);
   if (from === undefined || to === undefined) return STALE;
+  if (target.zone === 'tab' && target.order !== undefined && !sameOrder(target.order, to.panels)) return STALE;
   return source.kind === 'tab'
     ? planTab(source, from, to, target, newTile)
     : planTile(source, from, to, target, newTile);
@@ -389,13 +404,10 @@ export function moveTargets(
       [OPTION_CENTER, { tile: id, zone: 'center' }],
     ];
     if (source.kind === 'tab' && source.tile === id) {
-      const at = info.panels.indexOf(source.panel);
-      if (at >= 0) {
-        candidates.push(
-          [OPTION_PLACE_LEFT, { tile: id, zone: 'tab', index: at - 1 }],
-          [OPTION_PLACE_RIGHT, { tile: id, zone: 'tab', index: at + 2 }],
-        );
-      }
+      candidates.push(
+        [OPTION_PLACE_LEFT, { tile: id, zone: 'shift', by: -1 }],
+        [OPTION_PLACE_RIGHT, { tile: id, zone: 'shift', by: 1 }],
+      );
     }
     const options: MoveOption[] = [];
     for (const [label, target] of candidates) {

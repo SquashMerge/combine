@@ -447,10 +447,10 @@ describe('moveTargets', () => {
   it("adds one place left and right to the source tile's group, omitted at the ends", () => {
     const root = split(tile('S', ['a', 'b', 'c']), tile('T', ['x']));
     const label = (panel: string) =>
-      moveTargets(root, tab('S', panel))[0]?.options.filter((o) => o.target.zone === 'tab');
+      moveTargets(root, tab('S', panel))[0]?.options.filter((o) => o.target.zone === 'shift');
     expect(label('b')?.map((o) => [o.label, o.target])).toEqual([
-      ['One place left', slot('S', 0)],
-      ['One place right', slot('S', 3)],
+      ['One place left', { tile: 'S', zone: 'shift', by: -1 }],
+      ['One place right', { tile: 'S', zone: 'shift', by: 1 }],
     ]);
     expect(label('a')?.map((o) => o.label)).toEqual(['One place right']);
     expect(label('c')?.map((o) => o.label)).toEqual(['One place left']);

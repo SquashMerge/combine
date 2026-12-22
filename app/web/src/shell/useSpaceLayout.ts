@@ -599,9 +599,11 @@ export function useSpaceLayout(
       if (plan.kind === 'move') {
         const { shows } = plan;
         // Changes queued ahead of this one can empty the source or lengthen the destination, so
-        // the ops are planned again against the layout they are sent with.
+        // the ops are planned again against the layout they are sent with. The daemon takes a
+        // change to a read-only layout, so a move checks that here.
         const replan: Replan = (sentAgainst) => {
-          const again = planMove(sentAgainst, source, target, newTile);
+          if (sentAgainst.readOnly) return 'stale';
+          const again = planMove(sentAgainst.root, source, target, newTile);
           if (again.kind === 'move') return again.ops;
           return again.kind === 'none' ? 'none' : 'stale';
         };

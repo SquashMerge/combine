@@ -25,6 +25,10 @@ const MODIFIER_KEYS: ReadonlySet<string> = new Set(['Shift', 'Control', 'Alt', '
 /** The controls of a tile bar: a press on one is theirs, never the start of a tile drag. */
 const BAR_CONTROLS = 'button,select,input,textarea';
 
+/** The primary button, as `button` names it and as its bit in `buttons`. */
+const PRIMARY_BUTTON = 0;
+const PRIMARY_HELD = 1;
+
 /** One press on a tab or a tile bar, from its pointer down until its pointer goes up or is cancelled. */
 interface Gesture {
   source: DragSource;
@@ -99,9 +103,11 @@ function hitAt(layout: HTMLElement, x: number, y: number): Hit | null {
     if (bar === null || body === null) continue;
     const barRect = rectOf(bar);
     if (within(barRect, x, y)) {
-      const tabs = [...bar.querySelectorAll('.tab-wrap')].map(rectOf);
+      const wraps = [...bar.querySelectorAll('.tab-wrap')];
+      const tabs = wraps.map(rectOf);
       const index = tabSlotAt(tabs, x, y);
-      return { target: { tile, zone: 'tab', index }, preview: slotPreview(barRect, tabs, index, y) };
+      const order = wraps.map((wrap) => wrap.querySelector<HTMLElement>('[data-panel-id]')?.dataset['panelId'] ?? '');
+      return { target: { tile, zone: 'tab', index, order }, preview: slotPreview(barRect, tabs, index, y) };
     }
     const bodyRect = rectOf(body);
     const zone = zoneAt(bodyRect, x, y);
@@ -223,11 +229,20 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
       captured: false,
       detach: () => undefined,
     };
+    /** The primary button was released here: drops if a drag is showing. */
+    const release = (x: number, y: number): void => {
+      const drop = current.moved && !current.cancelled ? dropAt(current.source, x, y) : null;
+      finish(current);
+      // A stale drop draws no preview but is still handed on: the user is told the layout changed.
+      if (drop !== null && drop.kind !== 'none') latest.current.onDrop(current.source, drop.target);
+    };
     const onMove = (move: globalThis.PointerEvent): void => {
       if (move.pointerId !== current.pointer) return;
-      // No button is held: the release happened where it wasn't seen.
-      if (move.buttons === 0) {
-        finish(current);
+      if ((move.buttons & PRIMARY_HELD) === 0) {
+        // With another button still down, the primary's release is a move that names it. Any other
+        // move without it means the release happened where it wasn't seen.
+        if (move.button === PRIMARY_BUTTON && move.buttons !== 0) release(move.clientX, move.clientY);
+        else finish(current);
         return;
       }
       if (current.cancelled) return;
@@ -253,11 +268,9 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
     };
     const onUp = (up: globalThis.PointerEvent): void => {
       if (up.pointerId !== current.pointer) return;
-      const drop =
-        current.moved && !current.cancelled ? dropAt(current.source, up.clientX, up.clientY) : null;
-      finish(current);
-      // A stale drop draws no preview but is still handed on: the user is told the layout changed.
-      if (drop !== null && drop.kind !== 'none') latest.current.onDrop(current.source, drop.target);
+      // Another button's release: the primary's happened earlier, unseen.
+      if (up.button === PRIMARY_BUTTON) release(up.clientX, up.clientY);
+      else finish(current);
     };
     const onCancel = (cancelled: globalThis.PointerEvent): void => {
       if (cancelled.pointerId === current.pointer) finish(current);

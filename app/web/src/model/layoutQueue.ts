@@ -1,6 +1,5 @@
 import { type DecimalU64, compareDecimalU64 } from './ids';
 import {
-  type LayoutNode,
   type LayoutOp,
   type LayoutSnapshot,
   SPLIT_RATIO,
@@ -35,10 +34,10 @@ export interface LayoutRequirement {
 }
 
 /**
- * The ops for an intent, worked out from the layout it is about to be sent against. `none` when
+ * The ops for an intent, worked out from the snapshot it is about to be sent against. `none` when
  * that layout leaves nothing to change, `stale` when it no longer takes the change.
  */
-export type Replan = (root: LayoutNode) => LayoutOp[] | 'none' | 'stale';
+export type Replan = (snapshot: LayoutSnapshot) => LayoutOp[] | 'none' | 'stale';
 
 interface Intent {
   ops: LayoutOp[];
@@ -292,7 +291,7 @@ export class LayoutQueue {
       this.refuse(intent, STALE_NOTICE);
       return;
     }
-    const ops = intent.replan === undefined ? intent.ops : intent.replan(held.root);
+    const ops = intent.replan === undefined ? intent.ops : intent.replan(held);
     if (ops === 'none') {
       intent.onRefused?.();
       return;
