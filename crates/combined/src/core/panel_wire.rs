@@ -72,6 +72,7 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
                     announcement: None,
                     selection_empty: false,
                     failed_generation: None,
+                    source_approval: None,
                 }),
             ),
         },
@@ -111,6 +112,7 @@ fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
         announcement: announced.result.as_ref().map(result_announcement),
         selection_empty: announced.selection_empty,
         failed_generation: announced.failed_generation,
+        source_approval: None,
     }
 }
 

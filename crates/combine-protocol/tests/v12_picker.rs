@@ -149,7 +149,13 @@ fn the_client_has_three_new_requests() {
         .map(|(_, message, _)| message.type_name())
         .filter(|name| {
             !v11_requests.contains(name)
-                && !["input", "automatic_reply", "space_management"].contains(name)
+                && ![
+                    "input",
+                    "automatic_reply",
+                    "space_management",
+                    "plugin_management",
+                ]
+                .contains(name)
         })
         .collect();
     assert_eq!(

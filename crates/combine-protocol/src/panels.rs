@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::codec::is_false;
+use crate::plugin_management::PluginTarget;
 use crate::results::ResultAnnouncement;
 
 /// How a panel's source is drawn. `records` is a panel of typed records: a plugin panel's
@@ -170,6 +171,14 @@ pub struct PluginPanel {
         deserialize_with = "crate::codec::deserialize_present"
     )]
     pub failed_generation: Option<u64>,
+    /// The installed plugin whose sources to review, when the failed panel's plugin declares one
+    /// that isn't approved. Omitted otherwise.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::codec::deserialize_present"
+    )]
+    pub source_approval: Option<PluginTarget>,
 }
 
 pub const DETAIL_HANDLE_PREFIX: &str = "@detail/";

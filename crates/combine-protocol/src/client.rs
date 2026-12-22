@@ -13,6 +13,7 @@ use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, Te
 use crate::layout::LayoutOp;
 use crate::mcp::{Mcp, McpCaller};
 use crate::panels::{PanelError, RenderStatus};
+use crate::plugin_management::PluginManagement;
 use crate::plugins::{CreateParams, ScalarValue};
 use crate::space_management::SpaceManagement;
 use crate::spawn::SpawnSource;
@@ -1041,6 +1042,7 @@ pub enum ClientMessage {
     ListTemplates(ListTemplates),
     SpawnTerminal(SpawnTerminal),
     SpaceManagement(SpaceManagement),
+    PluginManagement(PluginManagement),
     GetPanel(GetPanel),
     GetPanelResult(GetPanelResult),
     GetKind(GetKind),
@@ -1097,6 +1099,7 @@ impl ClientMessage {
             Self::ListTemplates(_) => "list_templates",
             Self::SpawnTerminal(_) => "spawn_terminal",
             Self::SpaceManagement(_) => "space_management",
+            Self::PluginManagement(_) => "plugin_management",
             Self::GetPanel(_) => "get_panel",
             Self::GetPanelResult(_) => "get_panel_result",
             Self::GetKind(_) => "get_kind",
