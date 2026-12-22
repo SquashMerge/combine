@@ -71,6 +71,7 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
                     manifest_hash: None,
                     announcement: None,
                     selection_empty: false,
+                    failed_generation: None,
                 }),
             ),
         },
@@ -109,6 +110,7 @@ fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
         manifest_hash: announced.manifest_hash.clone(),
         announcement: announced.result.as_ref().map(result_announcement),
         selection_empty: announced.selection_empty,
+        failed_generation: announced.failed_generation,
     }
 }
 

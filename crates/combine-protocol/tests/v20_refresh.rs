@@ -29,7 +29,8 @@ fn refresh_request_round_trips_both_provenances_and_optional_generation() {
             request: RequestId(u64::MAX),
             space: "/work".into(),
             panel: "issues".into(),
-            result_id: 9_007_199_254_740_993,
+            result_id: Some(9_007_199_254_740_993),
+            revision: None,
             target_generation,
             provenance,
         });

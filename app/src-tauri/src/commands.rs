@@ -7,6 +7,7 @@ mod layout;
 mod look;
 mod open_url;
 mod panels;
+mod space_management;
 mod spawn;
 mod state;
 mod terminal_actions;

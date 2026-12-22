@@ -1,7 +1,7 @@
 #!/bin/sh
 # The herdr-core contract suite against an isolated core of its own.
 #
-#   sh tools/verify-herdr-core              the whole lane, with the 56-line audit
+#   sh tools/verify-herdr-core              the whole lane, with the 57-line audit
 #   sh tools/verify-herdr-core FILTER       only the tests whose names contain FILTER (the live
 #                                           plugin-kind test too, when its name contains FILTER)
 #   sh tools/verify-herdr-core --capture    refresh crates/combined/src/adapters/herdr_core/fixtures
@@ -35,7 +35,7 @@
 # 4 to 5 minutes in all. The shared run takes about 4 minutes, most of it two slow-client cases
 # that print `contract progress` lines as they go: many_small_frames_to_a_paused_client_never_gap
 # (about 140 s) and client_reading_without_acks_is_held_back_not_gapped (about 50 s). No case is
-# silent for longer than about 15 s. The eight runs on a core of their own take about 30 s
+# silent for longer than about 15 s. The nine runs on a core of their own take about 35 s
 # together, and the plugin-kind segment about 5 s once built. A run well past 10 minutes is
 # worth a look; each run of the contract binary stops at its 22-minute deadline (see
 # run_binary), and each wait in the plugin-kind test gives up after 60 s.
@@ -89,7 +89,7 @@ done
 set +f
 
 # Tests that restart or crash the core, or need an unwritten herdr-app document.
-isolated_tests="backend_crash_starts_one_new_inexact_epoch backend_restart_starts_one_new_exact_epoch inexact_terminal_stays_inexact program_exit_is_final stale_replies_are_dropped_silently two_panels_recover_across_a_herdr_core_restart watch_reports_real_core_changes spawn_terminal_names_adopted_tabs_on_herdr_core"
+isolated_tests="backend_crash_starts_one_new_inexact_epoch backend_restart_starts_one_new_exact_epoch inexact_terminal_stays_inexact program_exit_is_final stale_replies_are_dropped_silently two_panels_recover_across_a_herdr_core_restart watch_reports_real_core_changes spawn_terminal_names_adopted_tabs_on_herdr_core space_management_roundtrip"
 
 # The live plugin-kind test's launcher, which runs it on a core of its own.
 m4_launcher="$root/crates/combined/tests/m4_plugin_kind/run-with-core.sh"
@@ -376,8 +376,8 @@ CAPABILITY_SKIPS = {
 }
 lines = [l for l in open(sys.argv[1]).read().splitlines() if re.search(r"target=herdr-core-[0-9]", l)]
 problems = []
-if len(lines) != 56:
-    problems.append("expected 56 result lines, found %d" % len(lines))
+if len(lines) != 57:
+    problems.append("expected 57 result lines, found %d" % len(lines))
 seen = set()
 for line in lines:
     case = re.search(r"case=(\S+)", line).group(1)
@@ -396,7 +396,7 @@ for line in lines:
     if case not in SKIPS and result != "pass":
         problems.append("%s is %s, not pass" % (case, result))
 # Cases that must appear by name, besides the skips: two that run in segments of their own.
-SEGMENTS = {"spawn_terminal_names_adopted_tabs_on_herdr_core", "live_install_appends_and_selects"}
+SEGMENTS = {"spawn_terminal_names_adopted_tabs_on_herdr_core", "space_management_roundtrip", "live_install_appends_and_selects"}
 for case in (SKIPS | set(CAPABILITY_SKIPS) | SEGMENTS) - seen:
     problems.append("%s never ran" % case)
 for line in lines:
@@ -407,7 +407,7 @@ if problems:
         print("  " + problem)
     sys.exit(1)
 skipped = sum(1 for l in lines if re.search(r"result=skip", l))
-print("audit ok: 56 lines, %d recorded skips, the rest pass" % skipped)
+print("audit ok: 57 lines, %d recorded skips, the rest pass" % skipped)
 PY
 rm -f "$audit_log"
 if [ "$audit" -ne 0 ]; then

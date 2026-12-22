@@ -670,6 +670,9 @@ pub struct PanelAnnouncement {
     pub kind: Option<PanelKind>,
     pub result: Option<AnnouncedResult>,
     pub selection_empty: bool,
+    /// The target generation of the failed run shown, while there is no result to announce
+    /// (#425): what a Retry names to rerun exactly that failure.
+    pub failed_generation: Option<u64>,
 }
 
 /// Why a result can't be handed out.
@@ -3154,6 +3157,68 @@ impl Scheduler {
         )
     }
 
+    /// Retries a panel the connection was offered no result for, such as one whose first run
+    /// failed (#425): a gesture through the connection's ordinary explicit refresh, after the
+    /// same evaluation, readiness and input checks as a View refresh. The caller checks the
+    /// watch, the shown revision and that no first page is offered. It is bound to the failure
+    /// shown, `failed_generation` being the target generation of the failed run the connection
+    /// was announced: the connection's target must be idle, with its last run failed at exactly
+    /// that generation. A duplicate behind an admitted retry, a retry behind a newer admission
+    /// such as a selection change, or one for a failure since replaced by another finds work
+    /// waiting or running or another failed run, and `Ok(None)` ignores it without pumping.
+    pub fn retry_failed(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        connection: ConnectionId,
+        failed_generation: u64,
+        now: Millis,
+    ) -> Result<Option<Refreshed>, SelectionRefreshRefusal> {
+        use SelectionRefreshRefusal::{Evaluation, Exhausted, Input};
+
+        let key = (space.clone(), panel.to_owned());
+        let entry = self.refreshable(&key).map_err(Evaluation)?;
+        if !self.selection_ready(space) {
+            return Err(Input(SelectionReadRefusal::NotReady));
+        }
+        if !self.selection_connected(connection) {
+            return Err(Input(SelectionReadRefusal::Gone));
+        }
+        let eval = entry
+            .eval
+            .as_ref()
+            .filter(|eval| eval.runnable())
+            .ok_or(Input(SelectionReadRefusal::NotReady))?;
+        if !matches!(
+            eval.launch.as_ref().map(|launch| &launch.kind),
+            Some(LaunchKind::Loader { .. })
+        ) {
+            return Err(Input(SelectionReadRefusal::InvalidInput));
+        }
+        let target = if entry.dependent {
+            let target = self
+                .current_client_target(space, panel, connection)
+                .map_err(Input)?;
+            if !target.eligible || target.effective_input.is_none() {
+                return Err(Input(SelectionReadRefusal::NotReady));
+            }
+            target
+        } else {
+            &entry.shared
+        };
+        let failed = target.last.as_ref().is_some_and(|last| {
+            last.outcome == RunOutcome::Failed && last.generation == failed_generation
+        });
+        if !target.idle() || !failed {
+            return Ok(None);
+        }
+        if !self.can_admit_view(target, Priority::Jump) {
+            return Err(Exhausted);
+        }
+        self.refresh_for_connection(space, panel, connection, now)
+            .map(Some)
+    }
+
     /// Requests a first page from a shown `(result_id, target_generation, provenance)`.
     /// `offer` is that connection's current first-page `(revision, generation, result_id)`.
     /// The caller checks the watch and store; the scheduler checks the evaluated input and
@@ -4087,6 +4152,8 @@ impl Scheduler {
                 continue;
             };
             announced.result = None;
+            announced.failed_generation = None;
+            let mut failed_generation = None;
             match self.client_view(space, id, connection, now) {
                 ClientView::Empty { .. } => {
                     announced.selection_empty = announced.error.is_none();
@@ -4099,6 +4166,7 @@ impl Scheduler {
                                     last.code.clone().unwrap_or_else(|| "failed".to_owned()),
                                     last.message.clone().unwrap_or_default(),
                                 ));
+                                failed_generation = Some(last.generation);
                                 PanelState::Failed
                             }
                             Some(_) => PanelState::Validated,
@@ -4135,6 +4203,9 @@ impl Scheduler {
                     }
                 }
                 _ => {}
+            }
+            if announced.result.is_none() {
+                announced.failed_generation = failed_generation;
             }
         }
         announcements
@@ -6139,7 +6210,6 @@ fn announcement_of(id: &str, panel: &PanelSched, fill: Option<&Kind>) -> PanelAn
     PanelAnnouncement {
         panel: id.to_owned(),
         state,
-        error,
         reference: eval.map_or_else(
             || panel.file.reference.to_string(),
             |eval| eval.facts.reference.clone(),
@@ -6152,6 +6222,11 @@ fn announcement_of(id: &str, panel: &PanelSched, fill: Option<&Kind>) -> PanelAn
             id: kind.id().to_string(),
             hash: kind.kind_hash().to_owned(),
         }),
+        failed_generation: failed_last
+            .filter(|_| result.is_none() && error.is_some() && state == PanelState::Failed)
+            .filter(|_| eval.and_then(|eval| eval.problem.as_ref()).is_none())
+            .map(|last| last.generation),
+        error,
         result,
         selection_empty: false,
     }

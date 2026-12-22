@@ -352,7 +352,7 @@ impl Draw {
         value: Value,
         pr: bool,
     ) -> Self {
-        Self::with_rows(trust, source, panel_params, settings, &[value], pr)
+        Self::with_rows(trust, source, panel_params, settings, &[value], pr, None)
     }
 
     fn with_rows(
@@ -362,6 +362,7 @@ impl Draw {
         settings: Value,
         values: &[Value],
         pr: bool,
+        placed_source: Option<&str>,
     ) -> Self {
         let engine = HeldLoaderEngine::new();
         let server = PanelServer::start(PanelServerConfig {
@@ -376,8 +377,25 @@ impl Draw {
                 .to_string()
                 .into_bytes(),
         );
-        server.store.write_outside(&server.space, "layout.json",
-            json!({"version":1,"root":{"type":"tile","id":"main","panels":["list"],"active":"list"}}).to_string().into_bytes());
+        let (panels, active): (&[&str], &str) = if let Some(plugin) = placed_source {
+            server.store.write_outside(
+                &server.space,
+                "panels/source/panel.json",
+                json!({"version":1,"plugin":plugin,"params":{}})
+                    .to_string()
+                    .into_bytes(),
+            );
+            (&["list", "source"], "source")
+        } else {
+            (&["list"], "list")
+        };
+        server.store.write_outside(
+            &server.space,
+            "layout.json",
+            json!({"version":1,"root":{"type":"tile","id":"main","panels":panels,"active":active}})
+                .to_string()
+                .into_bytes(),
+        );
         if settings != json!({}) {
             server.store.write_outside(
                 &server.space,
@@ -513,7 +531,8 @@ impl RelatedSource {
                 request: RequestId(request),
                 space: draw.server.space.0.clone(),
                 panel: self.panel.clone(),
-                result_id: self.offer.result_id,
+                result_id: Some(self.offer.result_id),
+                revision: None,
                 target_generation: self.offer.target_generation,
                 provenance: PanelRefreshProvenance::Gesture,
             }));
@@ -700,14 +719,22 @@ fn placed_offer(client: &WireClient, panel: &str, previous: Option<u64>) -> Resu
     })
 }
 
-fn publish_placed_source(draw: &mut Draw, result: Value, pr: bool) -> RelatedSource {
-    let space = draw.server.space.0.clone();
-    let plugin = if pr {
+fn github_detail_plugin(pr: bool) -> &'static str {
+    if pr {
         "github@2/pr-detail"
     } else {
         "github@2/issue-detail"
-    };
+    }
+}
+
+fn publish_placed_source(draw: &mut Draw, result: Value, pr: bool) -> RelatedSource {
+    let plugin = github_detail_plugin(pr);
     place_detail(draw, "source", plugin, json!({}), "source", 3);
+    publish_existing_placed_source(draw, result)
+}
+
+fn publish_existing_placed_source(draw: &mut Draw, result: Value) -> RelatedSource {
+    let space = draw.server.space.0.clone();
     let shown = manifest(&mut draw.owner, &space, "source", 4);
     approve(&mut draw.owner, &space, "source", shown.manifest_hash, 5);
     let slot = draw.engine.runs();
@@ -719,6 +746,22 @@ fn publish_placed_source(draw: &mut Draw, result: Value, pr: bool) -> RelatedSou
         activation: None,
         offer: placed_offer(&draw.owner, "source", None),
     }
+}
+
+fn related_draw(panel_type: &str, pr: bool, placed: bool) -> Draw {
+    let trust = Arc::new(FixedHostTrust::new());
+    install(&trust, "github");
+    // Seed the placed source before watching. A live placement's write echo can make
+    // the layout temporarily non-authoritative while the test is exercising draw replacement.
+    Draw::with_rows(
+        trust,
+        panel_type,
+        json!({}),
+        json!({}),
+        &[github_ref(7)],
+        pr,
+        placed.then(|| github_detail_plugin(pr)),
+    )
 }
 
 #[track_caller]
@@ -763,14 +806,7 @@ fn related_ref_current_entry() {
                 (RelatedDetailList::Detail, 82),
                 (RelatedDetailList::Record, 92),
             ] {
-                let mut draw = Draw::open(
-                    "github",
-                    panel_type,
-                    json!({}),
-                    json!({}),
-                    github_ref(7),
-                    pr,
-                );
+                let mut draw = related_draw(panel_type, pr, !private);
                 let mut noncanonical = github_ref(7);
                 noncanonical["id"] = json!("07");
                 let mut mixed_case = github_ref(7);
@@ -792,7 +828,7 @@ fn related_ref_current_entry() {
                 let mut source = if private {
                     publish_private_source(&mut draw, result.clone())
                 } else {
-                    publish_placed_source(&mut draw, result.clone(), pr)
+                    publish_existing_placed_source(&mut draw, result.clone())
                 };
                 let space = draw.server.space.0.clone();
                 let (mut foreign, _) = WireClient::open(&draw.server.socket);
@@ -871,21 +907,14 @@ fn related_ref_current_entry() {
         }
     }
 
-    let mut draw = Draw::open(
-        "github",
-        "github@2/issues",
-        json!({}),
-        json!({}),
-        github_ref(7),
-        false,
-    );
+    let mut draw = related_draw("github@2/issues", false, true);
     let body = linked_record(
         &draw.value,
         false,
         json!([link("issue", github_ref(9))]),
         json!([]),
     );
-    let mut source = publish_placed_source(&mut draw, body, false);
+    let mut source = publish_existing_placed_source(&mut draw, body);
     let space = draw.server.space.0.clone();
     draw.owner
         .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
@@ -1388,6 +1417,7 @@ fn private_diff_page_lifetime(switch_space: bool) {
         json!({}),
         &[selected, next.clone()],
         true,
+        None,
     );
     let space = draw.server.space.0.clone();
     draw.row(3, 2);
@@ -1445,7 +1475,8 @@ fn private_diff_page_lifetime(switch_space: bool) {
                 request: RequestId(id + 4),
                 space: space.clone(),
                 panel: handle.clone(),
-                result_id: result,
+                result_id: Some(result),
+                revision: None,
                 target_generation: generation,
                 provenance: PanelRefreshProvenance::Gesture,
             }),
@@ -2522,7 +2553,8 @@ esac
         request: RequestId(20),
         space: space.clone(),
         panel: original.panel.clone(),
-        result_id: offered.result_id,
+        result_id: Some(offered.result_id),
+        revision: None,
         target_generation: offered.target_generation,
         provenance: PanelRefreshProvenance::Gesture,
     }));
@@ -2574,12 +2606,46 @@ esac
     });
     assert!(state.views[0].plugin.announcement.is_none());
 
+    // #425: a private View whose first run failed is retried with a refresh that names no
+    // result. Only the owning watch may ask; it is admitted like any explicit refresh.
+    let failed_generation = state.views[0].plugin.failed_generation;
+    assert!(failed_generation.is_some());
+    let retry = |request: u64| RequestPanelRefresh {
+        request: RequestId(request),
+        space: space.clone(),
+        panel: state.views[0].panel.clone(),
+        result_id: None,
+        revision: None,
+        target_generation: failed_generation,
+        provenance: PanelRefreshProvenance::Gesture,
+    };
+    let (mut stranger, _) = WireClient::open(&server.socket);
+    watch(&mut stranger, space, 60);
+    stranger.send(&ClientMessage::RequestPanelRefresh(retry(61)));
+    receive(&stranger, ANSWER_WAIT, |message| match message {
+        DaemonMessage::Error(error) if error.request == Some(RequestId(61)) => Some(()),
+        DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(61) => {
+            panic!("another watch retried a private View: {reply:?}")
+        }
+        _ => None,
+    });
+    client.send(&ClientMessage::RequestPanelRefresh(retry(62)));
+    receive(&client, ANSWER_WAIT, |message| match message {
+        DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(62) => {
+            assert_eq!(reply.outcome, PanelRefreshRequestedOutcome::Admitted);
+            Some(())
+        }
+        DaemonMessage::Error(error) if error.request == Some(RequestId(62)) => panic!("{error:?}"),
+        _ => None,
+    });
+
     std::fs::write(scratch.path().join("foreign-list"), []).unwrap();
     client.send(&ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
         request: RequestId(23),
         space: space.clone(),
         panel: "list".to_owned(),
-        result_id: first.result_id,
+        result_id: Some(first.result_id),
+        revision: None,
         target_generation: first.target_generation,
         provenance: PanelRefreshProvenance::Gesture,
     }));
@@ -2911,6 +2977,7 @@ fn jira_detail_counts_as_an_inactive_pin_for_both_read_keys() {
             json!({}),
             &[selected, next.clone()],
             pr,
+            None,
         );
         draw.server.store.write_outside(
             &draw.server.space, "panels/jira/panel.json",
@@ -4943,4 +5010,129 @@ fn d2_mounted_pr_fixtures_pass_daemon_validation() {
             "{name}"
         );
     }
+}
+
+/// #425: a private View whose first run failed is retried once per failure shown: a duplicate
+/// behind the held retry is ignored, a retry of the first failure can't rerun a second one, and
+/// once a result is offered a retry naming none is ignored too.
+#[test]
+fn a_private_retry_is_single_use_while_its_run_is_held() {
+    let mut draw = Draw::open(
+        "github",
+        "github@2/issues",
+        json!({}),
+        json!({}),
+        github_ref(7),
+        false,
+    );
+    let space = draw.server.space.0.clone();
+    draw.row(3, 0);
+    assert_eq!(outcome(&draw.owner, 3), DetailOutcome::Opened);
+    let opened = snapshot(&draw.owner, 3, |state| !state.views.is_empty());
+    let panel = opened.views[0].panel.clone();
+    let shown = manifest(&mut draw.owner, &space, &panel, 4);
+    let slot = draw.engine.runs();
+    approve(&mut draw.owner, &space, &panel, shown.manifest_hash, 5);
+    assert!(draw.engine.wait_for_runs(slot + 1));
+    let fail = |draw: &Draw, run: usize, summary: &str| {
+        draw.engine.finish(
+            run,
+            Ok(LoaderRun {
+                output: LoaderOutput::Failed(combined::ports::LoaderFailure {
+                    code: combined::ports::RunErrorCode::LoaderError,
+                    summary: summary.to_owned(),
+                    loader_message: None,
+                }),
+                trace: combined::ports::Trace::new(),
+                finished_ms: 1_800_000_000_000,
+                stream: None,
+            }),
+        );
+        let failed = snapshot(&draw.owner, 3, |state| {
+            state.views.first().is_some_and(|view| {
+                view.state == PanelState::Failed
+                    && view.plugin.announcement.is_none()
+                    && view
+                        .error
+                        .as_ref()
+                        .is_some_and(|error| error.message.contains(summary))
+            })
+        });
+        failed.views[0]
+            .plugin
+            .failed_generation
+            .expect("a failed private View names its failed run")
+    };
+    let first = fail(&draw, slot, "gh timed out");
+
+    let ask = |draw: &mut Draw, request: u64, failed_generation: u64| {
+        draw.owner
+            .send(&ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                request: RequestId(request),
+                space: space.clone(),
+                panel: panel.clone(),
+                result_id: None,
+                revision: None,
+                target_generation: Some(failed_generation),
+                provenance: PanelRefreshProvenance::Gesture,
+            }));
+        receive(&draw.owner, ANSWER_WAIT, |message| match message {
+            DaemonMessage::PanelRefreshRequested(reply) if reply.request == RequestId(request) => {
+                Some(reply.outcome)
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                panic!("{error:?}")
+            }
+            _ => None,
+        })
+    };
+    assert_eq!(
+        ask(&mut draw, 9, first + 1),
+        PanelRefreshRequestedOutcome::Ignored
+    );
+    assert_eq!(
+        ask(&mut draw, 10, first),
+        PanelRefreshRequestedOutcome::Admitted
+    );
+    assert!(draw.engine.wait_for_runs(slot + 2));
+    assert_eq!(
+        ask(&mut draw, 11, first),
+        PanelRefreshRequestedOutcome::Ignored
+    );
+    assert_eq!(
+        draw.engine.runs(),
+        slot + 2,
+        "the duplicate started nothing"
+    );
+
+    let second = fail(&draw, slot + 1, "gh timed out again");
+    assert_ne!(second, first);
+    assert_eq!(
+        ask(&mut draw, 12, first),
+        PanelRefreshRequestedOutcome::Ignored,
+        "a retry of the first failure can't rerun the second"
+    );
+    assert_eq!(draw.engine.runs(), slot + 2);
+    assert_eq!(
+        ask(&mut draw, 13, second),
+        PanelRefreshRequestedOutcome::Admitted
+    );
+    assert!(draw.engine.wait_for_runs(slot + 3));
+
+    held_result(
+        &draw.engine,
+        slot + 2,
+        linked_record(&draw.value, false, json!([]), json!([])),
+    );
+    snapshot(&draw.owner, 3, |state| {
+        state
+            .views
+            .first()
+            .is_some_and(|view| view.plugin.announcement.is_some())
+    });
+    assert_eq!(
+        ask(&mut draw, 14, second),
+        PanelRefreshRequestedOutcome::Ignored
+    );
+    assert_eq!(draw.engine.runs(), slot + 3);
 }

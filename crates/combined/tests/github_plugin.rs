@@ -510,7 +510,7 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
     let installed = &fixture.store.plugins[0];
     let manifest = &installed.approved.as_ref().unwrap().manifest;
     assert_eq!(manifest.name, "github");
-    assert_eq!(manifest.release.to_string(), "2.2.0");
+    assert_eq!(manifest.release.to_string(), "2.2.1");
     assert!(manifest.kinds.is_empty());
     assert_eq!(
         manifest
@@ -676,8 +676,9 @@ fn the_daemon_accepts_and_resolves_the_shipped_plugin() {
         for (release, hash, matches) in [
             ("1.1.0", installed.install.hash.as_str(), false),
             ("2.1.0", installed.install.hash.as_str(), false),
-            ("2.2.0", &"0".repeat(64), false),
-            ("2.2.0", installed.install.hash.as_str(), true),
+            ("2.2.0", installed.install.hash.as_str(), false),
+            ("2.2.1", &"0".repeat(64), false),
+            ("2.2.1", installed.install.hash.as_str(), true),
         ] {
             let pin =
                 json!({"version": 1, "plugins": {"github": {"release": release, "hash": hash}}});
@@ -2328,7 +2329,7 @@ async fn github_minor_upgrade_preserves_refs_but_changes_pins_and_execution_mani
     let old_install = &old.plugins[0].install;
     let new_install = &fixture.store.plugins[0].install;
     assert_eq!(old_install.release.to_string(), "2.0.0");
-    assert_eq!(new_install.release.to_string(), "2.2.0");
+    assert_eq!(new_install.release.to_string(), "2.2.1");
     assert_ne!(old_install.hash, new_install.hash);
 
     let pin = |install: &PluginInstall| {

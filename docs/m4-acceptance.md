@@ -385,8 +385,9 @@ agents, or run D1 concurrently with D3: both runs deliberately use the dedicated
 
 ### Prepare the dedicated build and check GitHub access
 
-Follow D3 §1 with one checkout at the revision under test. Use the matched **protocol 22**
-app, `combined` and `combine` CLI from that build, with default features. Verify the bundle ID,
+Follow D3 §1 with one checkout at the revision under test. Use the matched app, `combined` and
+`combine` CLI from that build, with default features. These runs were done on a protocol 22
+build before v0.1.0; v0.1.0 speaks protocol 23, and the three must still match. Verify the bundle ID,
 signature and executables as in §1. Work in the dedicated shell, outside herdr-core.
 
 Follow the first block of D3 §2 only up to (but not including) `private_hc lane_hc server start`.
@@ -523,7 +524,8 @@ the fixed `com.squashmerge.combine.m4d3` WebKit and related data as in §6.
 
 ## M4-D2 — Cross-provider issue selection
 
-The owner runs this by hand on the matched **protocol 22** build. Use only authorized
+The owner runs this by hand on one matched build: protocol 22 for the pre-release build these runs
+were done on, protocol 23 for v0.1.0. Use only authorized
 read access to Jira, Linear and GitHub.com. Do not run concurrently with D1 or D3: all three
 use the dedicated D3 bundle ID so the fixed-ID WebKit cleanup applies. Never use the
 installed app, daemon, core, agents or credentials. Stop at the first failed check.
@@ -532,7 +534,8 @@ installed app, daemon, core, agents or credentials. Stop at the first failed che
 
 1. Follow D3 §1 from one checkout at the revision under test. Verify the bundle identifier,
    signature and executable, and require both `"$release/combine" --version` and
-   `"$release/combined" --version` to report protocol 22. The app must be from that same build
+   `"$release/combined" --version` to report the same protocol (23 on v0.1.0; 22 only on the pre-release
+   build these runs were first done on). The app must be from that same build
    with default features. Work in the dedicated shell outside herdr-core.
 2. Follow the first block of D3 §2 up to, but not including, `private_hc lane_hc server start`.
    Save the fresh scratch root's identity before putting credentials in it:
@@ -613,11 +616,11 @@ installed app, daemon, core, agents or credentials. Stop at the first failed che
    by label, using the verified absolute programs and keeping the arguments, slots and other
    fields. Keep `jira-issue-detail` and `jira-auth-status` paired: the former includes
    `"not_found": {"status":1,"check":"jira-auth-status"}`. For Linear, add the shipped
-   [Linear definition](../plugins/linear/README.md#install-and-approve-access) as an entry in
+   [Linear definition](../plugins/linear/README.md#manual-install-and-source-reference) as an entry in
    `mcp.servers`:
 
    ```json
-   {"label":"linear","transport":"http","url":"https://mcp.linear.app/mcp","bearer_env":"LINEAR_API_KEY","timeout_ms":2250,"ttl_ms":0}
+   {"label":"linear","transport":"http","url":"https://mcp.linear.app/mcp","bearer_env":"LINEAR_API_KEY","timeout_ms":8000,"ttl_ms":0}
    ```
 
 2. In `"$space_dir/.workspace/settings.json"` set version 1 and the following settings,
