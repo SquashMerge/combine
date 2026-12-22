@@ -1,0 +1,21 @@
+{
+  "name": "valid-related-links",
+  "view": {
+    "node": "stack",
+    "children": [
+      { "node": "link", "label": "Primary URL", "url": "/url" },
+      {
+        "node": "list",
+        "items": "/issue/links",
+        "item": {
+          "node": "row",
+          "children": [
+            { "node": "link", "label": "Open {/label} in browser", "url": "/url", "optional": true },
+            { "node": "link", "label": "Open {/label} detail", "related_ref": true }
+          ]
+        }
+      }
+    ]
+  },
+  "errors": []
+}

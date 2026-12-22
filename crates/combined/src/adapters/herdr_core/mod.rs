@@ -5,6 +5,7 @@
 //! A `TermId` is `hc:<address>`. Each attachment is a pair of viewers (see `pair.rs`), and the
 //! adapter keeps the pair alive across a dropped half or a restarted core.
 
+mod adopted_tab;
 mod attachment;
 mod caller;
 mod connection;
@@ -17,6 +18,7 @@ mod jsonrpc;
 mod pair;
 mod put;
 mod send;
+mod space_management;
 mod status;
 mod watch;
 
@@ -29,6 +31,8 @@ use async_trait::async_trait;
 use combine_protocol::TermId;
 use futures::stream::BoxStream;
 use serde_json::{json, Value};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use self::attachment::Fidelities;
 use self::connection::{CallError, Connection, Opened};
@@ -37,7 +41,7 @@ use self::pair::{OpenError, OpenParams};
 use crate::model::{SpawnSpec, TermEvent, TermInfo};
 use crate::ports::{
     AttachOptions, Attachment, BackendError, BackendResult, Capabilities, PromptOutcome, PutResult,
-    TerminalBackend,
+    ReadHostDirectory, SpaceManagementAnswer, SpaceManagementWork, TerminalBackend,
 };
 
 pub use self::caller::HerdrCoreCallerIdentity;
@@ -162,6 +166,7 @@ impl Env {
 pub struct HerdrCoreBackend {
     env: Arc<Env>,
     version: String,
+    naming: Mutex<JoinSet<()>>,
 }
 
 impl HerdrCoreBackend {
@@ -198,6 +203,7 @@ impl HerdrCoreBackend {
                 control: Arc::new(control::Shared::default()),
             }),
             version: hello.version,
+            naming: Mutex::new(JoinSet::new()),
         }
     }
 
@@ -298,6 +304,18 @@ impl TerminalBackend for HerdrCoreBackend {
         self.env.core_id.clone()
     }
 
+    fn supports_space_management(&self) -> bool {
+        true
+    }
+
+    async fn manage_spaces(
+        &self,
+        work: SpaceManagementWork,
+        directories: &ReadHostDirectory,
+    ) -> SpaceManagementAnswer {
+        space_management::manage(&self.env, work, directories).await
+    }
+
     fn capabilities(&self) -> Capabilities {
         capabilities(&self.env)
     }
@@ -320,11 +338,27 @@ impl TerminalBackend for HerdrCoreBackend {
                 "a terminal needs at least one column and one row".to_string(),
             ));
         }
+        let params = jsonrpc::run_params(&spec);
+        let space = jsonrpc::naming_space(&params).map(str::to_owned);
         let result = self
-            .call("terminal.run", jsonrpc::run_params(&spec))
+            .call("terminal.run", params)
             .await
             .map_err(|error| error.to_failure())?;
-        Ok(term_id(&jsonrpc::run_result(&result)?))
+        let started = Instant::now();
+        let address = jsonrpc::run_result(&result)?;
+        if let Some(space) = space {
+            if let Some(job) =
+                adopted_tab::Job::after_spawn(&self.env, &result, &address, space, started)
+            {
+                let mut naming = self
+                    .naming
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while naming.try_join_next().is_some() {}
+                naming.spawn(job.run());
+            }
+        }
+        Ok(term_id(&address))
     }
 
     async fn attach(&self, id: &TermId, opts: AttachOptions) -> BackendResult<Box<dyn Attachment>> {

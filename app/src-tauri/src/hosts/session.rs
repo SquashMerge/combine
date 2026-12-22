@@ -1,19 +1,25 @@
 //! The live session phase: subscribes to the host's terminals, publishes them as spaces, and
 //! runs the writer that the outbound channel feeds.
 
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 
 use combine_protocol::{
-    read_message, write_message, ClientMessage, DaemonMessage, ErrorCode, HostId, LayoutSnapshot,
-    PanelResultAppend, Panels, ReadError, RequestId, SpacePlugins, WatchTerminals,
+    read_message, write_message, ClientMessage, DaemonMessage, DecodeError,
+    DetailRowSelectedOutcome, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels,
+    ReadError, RequestId, SelectionSetOutcome, SpacePlugins, WatchTerminals,
 };
+use serde::Deserialize;
 
 use super::attachments::Attachments;
-use super::outbound::{Outbound, Outgoing, Registration, RequestKind, SendError};
-use super::panels::{EmitOutcome, PanelReply, RefreshOutcome, SelectionOutcome, SessionPanels};
+use super::outbound::{
+    is_private_request, ManagementFailure, Outbound, Outgoing, Registration, RequestKind, SendError,
+};
+use super::panels::{
+    EmitOutcome, PanelReply, PanelTraffic, RefreshOutcome, SelectionOutcome, SessionPanels,
+};
 use super::spawn::SpawnReply;
 use super::supervisor::{SessionEnd, SessionIo, SessionPhase};
 use super::terminal_actions::TerminalActionReply;
@@ -28,7 +34,10 @@ pub trait LayoutSink: Send + Sync {
             SessionPanels::List(list) => self.panels(host_id, list),
             SessionPanels::Reply(reply) => self.panel_reply(host_id, reply),
             SessionPanels::Append(append) => self.panel_result_append(host_id, &append),
-            SessionPanels::SelectionReply { .. } | SessionPanels::SelectionCleared(_) => {}
+            SessionPanels::SelectionReply { .. }
+            | SessionPanels::SelectionCleared(_)
+            | SessionPanels::DetailSelection { .. }
+            | SessionPanels::Detail(_) => {}
         }
     }
     fn layout(&self, host_id: &HostId, request: Option<RequestId>, snapshot: LayoutSnapshot);
@@ -83,9 +92,78 @@ impl LivePhase {
     }
 }
 
+/// Keep the JSON payload of a control frame until the wire decoder has accepted it. A rejected
+/// management body can still have an unambiguous request header. The normal codec owns frame
+/// lengths, allocation bounds and decoding for both control and terminal traffic.
+struct ControlCapture<'a> {
+    reader: &'a mut (dyn Read + Send),
+    length_left: usize,
+    kind: Option<u8>,
+    payload: Vec<u8>,
+}
+
+impl<'a> ControlCapture<'a> {
+    fn new(reader: &'a mut (dyn Read + Send)) -> Self {
+        Self {
+            reader,
+            length_left: 4,
+            kind: None,
+            payload: Vec::new(),
+        }
+    }
+
+    /// `None` means this is not recognizably a management receipt. `Some(None)` is a
+    /// management receipt with no usable correlation (including a duplicate request field).
+    fn malformed_management(&self) -> Option<Option<RequestId>> {
+        #[derive(Deserialize)]
+        struct Tag {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        #[derive(Deserialize)]
+        struct Header {
+            request: RequestId,
+        }
+        if self
+            .payload
+            .iter()
+            .find(|byte| !byte.is_ascii_whitespace())
+            .is_none_or(|byte| *byte != b'{')
+        {
+            return None;
+        }
+        let tag: Tag = serde_json::from_slice(&self.payload).ok()?;
+        (tag.kind == "space_management_result").then(|| {
+            serde_json::from_slice::<Header>(&self.payload)
+                .ok()
+                .map(|h| h.request)
+        })
+    }
+}
+
+impl Read for ControlCapture<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        let skip = n.min(self.length_left);
+        self.length_left -= skip;
+        let mut bytes = &buf[skip..n];
+        if self.kind.is_none() {
+            if let Some((&kind, body)) = bytes.split_first() {
+                self.kind = Some(kind);
+                bytes = body;
+            }
+        }
+        if self.kind == Some(1) {
+            self.payload.extend_from_slice(bytes);
+        }
+        Ok(n)
+    }
+}
+
 /// Writes queued messages until `Stop` or a write error. A batch's messages go out back to back,
 /// and the batch, with any image budget it holds, is dropped once they are written and flushed.
-/// A failed write can leave the reader alive, so discard unsent draw owners here.
+/// A failed write can leave the reader alive. Discard unsent draw owners, and close the
+/// link if any of the discarded work was required to retire a detail modal.
 fn writer_loop(
     writer: &mut (dyn Write + Send),
     rx: Receiver<Outgoing>,
@@ -101,7 +179,9 @@ fn writer_loop(
             Outgoing::Stop => return,
         };
         if !written || writer.flush().is_err() {
-            registration.discard_failed_writes(outgoing, rx);
+            if registration.discard_failed_writes(outgoing, rx) {
+                registration.close_link();
+            }
             return;
         }
     }
@@ -117,6 +197,7 @@ impl SessionPhase for LivePhase {
             host_id,
             reader,
             writer,
+            close_link,
             end_writes,
             events,
         } = io;
@@ -129,16 +210,40 @@ impl SessionPhase for LivePhase {
             Some(opened) => opened,
             None => self.open(host_id),
         };
+        registration.bind_closer(close_link);
         // Panel streams stay disconnected until the first `terminals` reply names the daemon's
         // backend instance: a pinned panel must not attach or resume before it knows the
         // session's instance, whatever the registry still shows from the last session.
         let mut session: Option<u64> = None;
         let native_session = registration.generation();
+        let management_reply = |reply| events.management_reply(reply);
         let panel_reply = |reply| {
             registration.notify(|| {
                 events.session_panels(host_id, native_session, SessionPanels::Reply(reply));
             })
         };
+        let notify_detail = |delivery| {
+            if let Some(delivery) = delivery {
+                events.session_panels(host_id, native_session, SessionPanels::Detail(delivery));
+            }
+        };
+        let selection_reply =
+            |request, identity: Option<(&str, &str, bool)>, outcome, detail_outcome| {
+                if let Some((pending, admission)) =
+                    registration.take_selection_reply(request, identity, detail_outcome)
+                {
+                    let event = if pending.detail {
+                        SessionPanels::DetailSelection {
+                            pending,
+                            outcome,
+                            admission,
+                        }
+                    } else {
+                        SessionPanels::SelectionReply { pending, outcome }
+                    };
+                    events.session_panels(host_id, native_session, event);
+                }
+            };
         thread::scope(|scope| {
             let writer_registration = &registration;
             let writer_thread = scope.spawn(move || writer_loop(writer, rx, writer_registration));
@@ -146,18 +251,65 @@ impl SessionPhase for LivePhase {
                 SessionEnd::Io("the writer stopped".to_string())
             } else {
                 loop {
-                    let message = match read_message::<DaemonMessage, _>(&mut *reader) {
+                    let mut frame = ControlCapture::new(reader);
+                    let message = match read_message::<DaemonMessage, _>(&mut frame) {
                         Ok(None) => break SessionEnd::Closed,
                         Ok(Some(message)) => message,
                         Err(ReadError::Io(e)) => break SessionEnd::Io(e.to_string()),
+                        Err(ReadError::Decode(e @ DecodeError::BadJson { .. })) => {
+                            let Some(request) = frame.malformed_management() else {
+                                break SessionEnd::Protocol(e.to_string());
+                            };
+                            if let Some(request) = request {
+                                registration.management_reply(
+                                    request,
+                                    || Err(ManagementFailure::MalformedReply),
+                                    management_reply,
+                                );
+                            }
+                            continue;
+                        }
                         Err(ReadError::Decode(e)) => break SessionEnd::Protocol(e.to_string()),
                     };
+                    let message = match PanelTraffic::classify(message) {
+                        PanelTraffic::Detail(reply) => {
+                            notify_detail(registration.detail_reply(reply));
+                            continue;
+                        }
+                        PanelTraffic::Ordinary(message) => message,
+                    };
+                    if let DaemonMessage::Error(error) = &message {
+                        if error.request.is_some_and(|request| {
+                            error.attachment.is_none()
+                                && registration.management_reply(
+                                    request,
+                                    || {
+                                        Err(ManagementFailure::Daemon {
+                                            code: error.code,
+                                            message: display_text(error.trimmed_message()),
+                                        })
+                                    },
+                                    management_reply,
+                                )
+                        }) {
+                            continue;
+                        }
+                        if let Some(request) = error.request.filter(|id| is_private_request(*id)) {
+                            notify_detail(registration.detail_error(
+                                request,
+                                error.code,
+                                display_text(error.trimmed_message()),
+                            ));
+                            continue;
+                        }
+                    }
                     let Some(message) = self.attachments.route(&self.outbound, host_id, message)
                     else {
                         continue;
                     };
                     match message {
                         DaemonMessage::Terminals(list) => {
+                            notify_detail(registration.watch_spaces(&list.spaces));
                             let instance = list.backend.instance.clone();
                             match (session, instance) {
                                 (None, instance) => {
@@ -179,6 +331,11 @@ impl SessionPhase for LivePhase {
                             );
                         }
                         DaemonMessage::Layout(reply) => {
+                            if let Some(request) = reply.request {
+                                notify_detail(
+                                    registration.watch_answer(request, &reply.layout.space),
+                                );
+                            }
                             events.layout(host_id, reply.request, reply.layout);
                         }
                         DaemonMessage::Panels(panels) => {
@@ -192,6 +349,13 @@ impl SessionPhase for LivePhase {
                         }
                         DaemonMessage::SpacePlugins(plugins) => {
                             registration.notify(|| events.space_plugins(host_id, plugins));
+                        }
+                        DaemonMessage::SpaceManagementResult(receipt) => {
+                            registration.management_reply(
+                                receipt.request,
+                                || Ok(receipt.result),
+                                management_reply,
+                            );
                         }
                         DaemonMessage::Panel(panel) => {
                             panel_reply(PanelReply::Panel(panel));
@@ -243,20 +407,36 @@ impl SessionPhase for LivePhase {
                             });
                         }
                         DaemonMessage::SelectionSet(reply) => {
-                            registration.selection_reply(
+                            selection_reply(
                                 reply.request,
-                                Some((&reply.space, &reply.key)),
-                                |pending| {
-                                    events.session_panels(
-                                        host_id,
-                                        native_session,
-                                        SessionPanels::SelectionReply {
-                                            pending,
-                                            outcome: SelectionOutcome::Semantic(reply.outcome),
-                                        },
-                                    );
-                                },
+                                Some((&reply.space, &reply.key, false)),
+                                SelectionOutcome::Semantic(reply.outcome),
+                                None,
                             );
+                        }
+                        DaemonMessage::DetailRowSelected(reply) => {
+                            let (outcome, detail) = match reply.outcome {
+                                DetailRowSelectedOutcome::Applied {
+                                    value,
+                                    detail_outcome,
+                                } => (SelectionSetOutcome::Applied { value }, Some(detail_outcome)),
+                                DetailRowSelectedOutcome::Ignored {
+                                    value,
+                                    detail_outcome,
+                                } => (SelectionSetOutcome::Ignored { value }, Some(detail_outcome)),
+                                DetailRowSelectedOutcome::Refused { code, message } => {
+                                    (SelectionSetOutcome::Refused { code, message }, None)
+                                }
+                            };
+                            selection_reply(
+                                reply.request,
+                                Some((&reply.space, &reply.key, true)),
+                                SelectionOutcome::Semantic(outcome),
+                                detail,
+                            );
+                        }
+                        DaemonMessage::DetailModalState(snapshot) => {
+                            notify_detail(registration.detail_state(snapshot));
                         }
                         DaemonMessage::SelectionCleared(clear) => {
                             registration.notify(|| {
@@ -354,19 +534,24 @@ impl SessionPhase for LivePhase {
                                 }) {
                                     continue;
                                 }
-                                registration.selection_reply(request, None, |pending| {
-                                    events.session_panels(
+                                selection_reply(
+                                    request,
+                                    None,
+                                    SelectionOutcome::Unavailable {
+                                        code: error.code,
+                                        message: display_text(error.trimmed_message()),
+                                    },
+                                    None,
+                                );
+                                if registration.watch_refused(request) {
+                                    events.layout_error(
                                         host_id,
-                                        native_session,
-                                        SessionPanels::SelectionReply {
-                                            pending,
-                                            outcome: SelectionOutcome::Unavailable {
-                                                code: error.code,
-                                                message: display_text(error.trimmed_message()),
-                                            },
-                                        },
+                                        request,
+                                        error.code,
+                                        display_text(error.trimmed_message()),
                                     );
-                                });
+                                    continue;
+                                }
                                 match self.outbound.kind_of(host_id, request) {
                                     Some(RequestKind::Layout) => events.layout_error(
                                         host_id,
@@ -421,14 +606,17 @@ impl SessionPhase for LivePhase {
             if let Some(session) = session {
                 self.attachments.session_ended_by(host_id, session);
             }
-            registration.retire(|| {
-                events.layout_disconnected(host_id);
-                events.session_panels(
-                    host_id,
-                    native_session,
-                    SessionPanels::Reply(PanelReply::Disconnected),
-                );
-            });
+            registration.retire(
+                || {
+                    events.layout_disconnected(host_id);
+                    events.session_panels(
+                        host_id,
+                        native_session,
+                        SessionPanels::Reply(PanelReply::Disconnected),
+                    );
+                },
+                management_reply,
+            );
             events.spawn_reply(host_id, SpawnReply::Disconnected);
             events.terminal_action_reply(host_id, TerminalActionReply::Disconnected);
             // The reads are over, so nothing the writer still holds will be answered. End the
@@ -546,16 +734,23 @@ mod tests {
             // shutdown on macOS and sleep on (#82, #142).
             let mut reader = client.try_clone().and_then(ticking_reader).expect("clone");
             let write_half = client.try_clone().expect("clone");
+            let both = client.try_clone().expect("clone");
             let mut writer = wrap_writer(client);
             let end = phase.run(SessionIo {
                 host_id: &id,
                 reader: &mut reader,
                 writer: &mut writer,
+                close_link: Arc::new(move || {
+                    let _ = both.shutdown(Shutdown::Both);
+                }),
                 end_writes: &move || {
                     let _ = write_half.shutdown(Shutdown::Write);
                 },
                 events: &*events,
             });
+            // On macOS, shutdown can yield EOF at the peer before peer writes fail.
+            drop(reader);
+            drop(writer);
             let _ = done.send(end);
         });
         Rig {
@@ -581,6 +776,19 @@ mod tests {
                 id: "herdr-core".to_string(),
                 instance: None,
             },
+        }
+    }
+
+    /// Waits for every descriptor of the session's end of the socket to close. On macOS a
+    /// shutdown gives the peer EOF, but its writes keep succeeding until the last descriptor
+    /// of the other end is closed, and a descriptor can briefly outlive the session: std sets
+    /// close-on-exec only after `socketpair`, so a fake ssh another test spawns in that window
+    /// keeps a copy until it exits. A descriptor that stays open still fails the test.
+    fn assert_peer_closed(daemon: &mut UnixStream, what: &str) {
+        let deadline = Instant::now() + WAIT;
+        while daemon.write_all(b"x").is_ok() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -947,7 +1155,8 @@ mod tests {
                         request,
                         space: "/work".to_owned(),
                         panel: "issues".to_owned(),
-                        result_id: 17,
+                        result_id: Some(17),
+                        revision: None,
                         target_generation: None,
                         provenance: PanelRefreshProvenance::Gesture,
                     },
@@ -1101,6 +1310,7 @@ mod tests {
         socket: UnixStream,
         fault: WriteFault,
         flushed: usize,
+        fail_after: usize,
         entered: Sender<()>,
         release: Receiver<()>,
     }
@@ -1115,14 +1325,14 @@ mod tests {
 
     impl Write for FaultedWriter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.flushed == 2 && matches!(self.fault, WriteFault::Write) {
+            if self.flushed == self.fail_after && matches!(self.fault, WriteFault::Write) {
                 return Err(self.fail());
             }
             self.socket.write(bytes)
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
-            if self.flushed == 2 && matches!(self.fault, WriteFault::Flush) {
+            if self.flushed == self.fail_after && matches!(self.fault, WriteFault::Flush) {
                 return Err(self.fail());
             }
             self.socket.flush()?;
@@ -1137,6 +1347,14 @@ mod tests {
         events: Arc<dyn HostEvents>,
         fault: WriteFault,
     ) -> (Rig, Receiver<()>, Sender<()>) {
+        start_faulted_after(events, fault, 2)
+    }
+
+    fn start_faulted_after(
+        events: Arc<dyn HostEvents>,
+        fault: WriteFault,
+        fail_after: usize,
+    ) -> (Rig, Receiver<()>, Sender<()>) {
         let (entered, attempted) = mpsc::channel();
         let (fail, release) = mpsc::channel();
         let terminals = RecordingTerminalSink::new();
@@ -1150,11 +1368,661 @@ mod tests {
                 socket,
                 fault,
                 flushed: 0,
+                fail_after,
                 entered,
                 release,
             },
         );
         (rig, attempted, fail)
+    }
+
+    fn watch_detail_space(
+        rig: &mut Rig,
+        received: &Receiver<(HostId, u64, SessionPanels)>,
+    ) -> RequestId {
+        let host = host_id(HOST_A);
+        let watch = rig
+            .outbound
+            .send(&host, RequestKind::Layout, |request| {
+                ClientMessage::WatchLayout(WatchLayout {
+                    request,
+                    space: "/work".into(),
+                })
+            })
+            .unwrap();
+        assert!(
+            matches!(read_client(&mut rig.daemon), ClientMessage::WatchLayout(m) if m.request == watch)
+        );
+        write_daemon(
+            rig,
+            DaemonMessage::Layout(Layout {
+                request: Some(watch),
+                layout: snapshot(1),
+            }),
+        );
+        panel_barrier(rig, received);
+        watch
+    }
+
+    fn panel_barrier(rig: &mut Rig, received: &Receiver<(HostId, u64, SessionPanels)>) {
+        write_daemon(
+            rig,
+            DaemonMessage::Panels(Panels {
+                request: None,
+                space: "/work".into(),
+                panels: vec![],
+                closed: vec![],
+                skipped: vec![],
+                error: None,
+            }),
+        );
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(1)).unwrap().2,
+            SessionPanels::List(_)
+        ));
+    }
+
+    fn enqueue_detail(rig: &mut Rig, native_session: u64, token: &str) -> RequestId {
+        let request = rig
+            .outbound
+            .send_detail_selection(
+                &host_id(HOST_A),
+                native_session,
+                "detail-gesture".into(),
+                token.into(),
+                |request| {
+                    combine_protocol::SelectDetailRow::new(
+                        request,
+                        "/work".into(),
+                        "selected_issue".into(),
+                        combine_protocol::SelectionJson::new(r#"{"id":1}"#.into()).unwrap(),
+                        "issues".into(),
+                        11,
+                        12,
+                        2,
+                        Some(3),
+                    )
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(read_client(&mut rig.daemon), ClientMessage::SelectDetailRow(m) if m.request == request)
+        );
+        request
+    }
+
+    #[test]
+    fn detail_retire_write_failure_stops_the_original_link_not_its_replacement() {
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let (tx, rx) = mpsc::channel();
+        let events: Arc<dyn HostEvents> = Arc::new(ScopedEvents(tx));
+        let (mut old, attempted, fail) =
+            start_faulted_after(Arc::clone(&events), WriteFault::Write, 3);
+        read_client(&mut old.daemon);
+        watch_detail_space(&mut old, &rx);
+        enqueue_detail(&mut old, 1, TOKEN);
+        // Registering the successor sends retirement to the original writer, not the
+        // successor. Hold that write until the successor has demonstrably started.
+        let mut current = start_on(
+            events,
+            old.outbound.clone(),
+            old.attachments.clone(),
+            old.terminals.clone(),
+        );
+        read_client(&mut current.daemon);
+        attempted
+            .recv_timeout(Duration::from_secs(1))
+            .expect("old writer reached retirement");
+        fail.send(()).unwrap();
+        assert_eq!(
+            old.ended.recv_timeout(Duration::from_secs(1)).unwrap(),
+            SessionEnd::Closed
+        );
+        assert_eq!(
+            read_message::<ClientMessage, _>(&mut old.daemon).unwrap(),
+            None
+        );
+        assert_peer_closed(&mut old.daemon, "old socket no longer reads");
+        watch_detail_space(&mut current, &rx);
+        enqueue_detail(&mut current, 2, TOKEN);
+        assert_eq!(end_session(current), SessionEnd::Closed);
+    }
+
+    #[test]
+    fn detail_unwatch_failure_closes_the_original_link_even_when_drained() {
+        use combine_protocol::UnwatchLayout;
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let progress = Duration::from_secs(1);
+        for (fault, drained) in [
+            (WriteFault::Write, false),
+            (WriteFault::Flush, false),
+            (WriteFault::Write, true),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let events: Arc<dyn HostEvents> = Arc::new(ScopedEvents(tx));
+            let (mut old, attempted, fail) = start_faulted_after(events.clone(), fault, 3);
+            read_client(&mut old.daemon);
+            watch_detail_space(&mut old, &rx);
+            enqueue_detail(&mut old, 1, TOKEN);
+            let unwatch = ClientMessage::UnwatchLayout(UnwatchLayout {});
+            let host = host_id(HOST_A);
+            if drained {
+                // Hold an unrelated write before enqueuing unwatch behind it.
+                old.outbound
+                    .send(&host, RequestKind::Terminals, |request| {
+                        ClientMessage::WatchTerminals(WatchTerminals { request })
+                    })
+                    .unwrap();
+                attempted.recv_timeout(progress).unwrap();
+            }
+            old.outbound.send_untracked(&host, unwatch.clone()).unwrap();
+            if !drained {
+                attempted.recv_timeout(progress).unwrap();
+                if matches!(fault, WriteFault::Flush) {
+                    assert_eq!(read_client(&mut old.daemon), unwatch);
+                }
+            }
+
+            // Other than the queued unwatch, the old slot no longer holds modal authority.
+            // There must be no fallback to shutting down whichever link now owns the host.
+            let mut current = start_on(
+                events,
+                old.outbound.clone(),
+                old.attachments.clone(),
+                old.terminals.clone(),
+            );
+            read_client(&mut current.daemon);
+            fail.send(()).unwrap();
+            assert_eq!(
+                old.ended
+                    .recv_timeout(progress)
+                    .expect("original reader stopped"),
+                SessionEnd::Closed
+            );
+            assert_eq!(
+                read_message::<ClientMessage, _>(&mut old.daemon).unwrap(),
+                None
+            );
+            assert_peer_closed(&mut old.daemon, "original socket no longer reads");
+            watch_detail_space(&mut current, &rx);
+            enqueue_detail(&mut current, 2, TOKEN);
+            assert_eq!(end_session(current), SessionEnd::Closed);
+        }
+    }
+
+    fn detail_snapshot(activation: RequestId, serial: u32) -> DaemonMessage {
+        DaemonMessage::DetailModalState(combine_protocol::DetailModalState {
+            space: "/work".into(),
+            activation,
+            views: vec![combine_protocol::DetailModalView {
+                panel: format!("@detail/{serial}/0"),
+                title: "Issue detail".into(),
+                state: PanelState::Validated,
+                error: None,
+                plugin: combine_protocol::PluginPanel {
+                    reference: "gh@2/issue-detail".into(),
+                    manifest_hash: Some("cd".repeat(32)),
+                    kind: Some(combine_protocol::PanelKind {
+                        id: "gh/issue-detail".into(),
+                        hash: "ef".repeat(32),
+                    }),
+                    refresh: None,
+                    announcement: None,
+                    selection_empty: false,
+                    failed_generation: None,
+                },
+            }],
+        })
+    }
+
+    fn opened_detail(activation: RequestId, key: &str) -> DaemonMessage {
+        DaemonMessage::DetailRowSelected(combine_protocol::DetailRowSelected {
+            request: activation,
+            space: "/work".into(),
+            key: key.into(),
+            outcome: DetailRowSelectedOutcome::Applied {
+                value: combine_protocol::SelectionJson::new(r#"{"id":1}"#.into()).unwrap(),
+                detail_outcome: combine_protocol::DetailOutcome::Opened,
+            },
+        })
+    }
+
+    #[test]
+    fn detail_session_fences_reordered_state_cancelled_receipt_and_old_private_replies() {
+        use crate::hosts::{
+            outbound::DetailCall,
+            panels::{DetailEvent, DetailReply},
+        };
+        const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const THIRD: &str = "cccccccccccccccccccccccccccccccc";
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(ScopedEvents(tx)));
+        read_client(&mut rig.daemon);
+        watch_detail_space(&mut rig, &rx);
+        let outbound = rig.outbound.clone();
+        let host = host_id(HOST_A);
+        let call =
+            |token: &str, call| outbound.detail_call(&host, 1, "/work".into(), token.into(), call);
+        let kind = || DetailCall::GetKind {
+            call_id: 1,
+            hash: "ef".repeat(32),
+        };
+        let next = || rx.recv_timeout(Duration::from_secs(1)).unwrap().2;
+
+        // An early abort is not a tombstone; retiring after enqueue still keeps selection.
+        assert_eq!(call(FIRST, DetailCall::Retire {}).unwrap(), None);
+        let cancelled = enqueue_detail(&mut rig, 1, FIRST);
+        assert_eq!(call(FIRST, DetailCall::Retire {}).unwrap(), None);
+        assert!(matches!(read_client(&mut rig.daemon),
+            ClientMessage::RetireDetailModal(m) if m.activation == cancelled));
+        write_daemon(&mut rig, detail_snapshot(cancelled, 1));
+        write_daemon(&mut rig, opened_detail(cancelled, "selected_issue"));
+        assert!(
+            matches!(next(), SessionPanels::DetailSelection { pending, admission: None, .. }
+            if pending.mutation == "detail-gesture" && pending.key == "selected_issue")
+        );
+
+        let open = |rig: &mut Rig, token, serial| {
+            let activation = enqueue_detail(rig, 1, token);
+            write_daemon(rig, detail_snapshot(activation, serial));
+            assert!(matches!(next(), SessionPanels::Detail(m) if m.activation == activation));
+            assert!(
+                call(token, kind()).is_err(),
+                "an early snapshot cannot authorize a private call"
+            );
+            write_daemon(rig, opened_detail(activation, "wrong_key"));
+            write_daemon(rig, opened_detail(activation, "selected_issue"));
+            let SessionPanels::DetailSelection {
+                admission: Some(admission),
+                ..
+            } = next()
+            else {
+                panic!("matching receipt followed by admission");
+            };
+            assert!(admission.receipt_sent());
+            assert_eq!(call(token, DetailCall::Adopt {}).unwrap(), None);
+            activation
+        };
+        let previous = open(&mut rig, SECOND, 2);
+        let old_kind = call(SECOND, kind()).unwrap().unwrap();
+        assert!(matches!(read_client(&mut rig.daemon),
+            ClientMessage::GetKind(m) if m.request == old_kind && is_private_request(m.request)));
+        assert_eq!(call(SECOND, DetailCall::Retire {}).unwrap(), None);
+        assert!(matches!(read_client(&mut rig.daemon),
+            ClientMessage::RetireDetailModal(m) if m.activation == previous));
+
+        open(&mut rig, THIRD, 3);
+        let current_kind = call(THIRD, kind()).unwrap().unwrap();
+        assert!(matches!(read_client(&mut rig.daemon),
+            ClientMessage::GetKind(m) if m.request == current_kind));
+        let reply = |request, hash: String| {
+            DaemonMessage::Kind(Kind {
+                request,
+                hash,
+                definition: KindDefinition::new("{}".into()).unwrap(),
+            })
+        };
+        write_daemon(&mut rig, reply(old_kind, "ef".repeat(32)));
+        write_daemon(&mut rig, reply(current_kind, "wrong".into()));
+        write_daemon(&mut rig, reply(current_kind, "ef".repeat(32)));
+        assert!(
+            matches!(next(), SessionPanels::Detail(m) if m.token == THIRD
+            && matches!(&m.event, DetailEvent::Reply { call_id: 1, reply: DetailReply::Kind(reply) } if reply.request == current_kind))
+        );
+
+        let approve = call(
+            THIRD,
+            DetailCall::ApprovePanel {
+                call_id: 2,
+                panel: "@detail/3/0".into(),
+                manifest_hash: "cd".repeat(32),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(read_client(&mut rig.daemon), ClientMessage::ApprovePanel(m) if m.request == approve)
+        );
+        write_daemon(
+            &mut rig,
+            error_for(approve, ErrorCode::ManifestChanged, " changed setting "),
+        );
+        assert!(
+            matches!(next(), SessionPanels::Detail(m) if matches!(&m.event, DetailEvent::Error {
+            call_id: 2, operation: crate::hosts::panels::DetailOperation::ApprovePanel,
+            code: ErrorCode::ManifestChanged, message,
+        } if message == "changed setting"))
+        );
+
+        let watch = |space: &str| {
+            outbound
+                .send(&host, RequestKind::Layout, |request| {
+                    ClientMessage::WatchLayout(WatchLayout {
+                        request,
+                        space: space.into(),
+                    })
+                })
+                .unwrap()
+        };
+        let refused = watch("/unknown");
+        read_client(&mut rig.daemon);
+        write_daemon(
+            &mut rig,
+            error_for(refused, ErrorCode::UnknownSpace, "no such space"),
+        );
+        panel_barrier(&mut rig, &rx);
+        let page = || DetailCall::RequestPage {
+            call_id: 3,
+            panel: "@detail/3/0".into(),
+            cursor: "next".into(),
+        };
+        let pending_page = call(THIRD, page()).unwrap().unwrap();
+        assert!(
+            matches!(read_client(&mut rig.daemon), ClientMessage::RequestPage(m) if m.request == pending_page)
+        );
+
+        // Even a same-space renewal replaces the authority. The daemon may still owe
+        // superseded for the old page; it is no longer a private or a public web reply.
+        let renewal = watch("/work");
+        read_client(&mut rig.daemon);
+        write_daemon(
+            &mut rig,
+            DaemonMessage::Layout(Layout {
+                request: Some(renewal),
+                layout: snapshot(2),
+            }),
+        );
+        assert!(
+            matches!(next(), SessionPanels::Detail(m) if m.token == THIRD
+            && matches!(&m.event, DetailEvent::State(views) if views.is_empty()))
+        );
+        write_daemon(
+            &mut rig,
+            DaemonMessage::PageRequested(combine_protocol::PageRequested {
+                request: pending_page,
+                space: "/work".into(),
+                panel: "@detail/3/0".into(),
+                outcome: combine_protocol::PageRequestedOutcome::Superseded,
+            }),
+        );
+        panel_barrier(&mut rig, &rx);
+        assert!(call(THIRD, page()).is_err());
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    #[test]
+    fn detail_session_routes_all_six_exact_replies_without_public_fallthrough() {
+        use crate::hosts::{
+            outbound::DetailCall,
+            panels::{DetailEvent, DetailReply},
+        };
+        use combine_protocol::{
+            PageRequested, PageRequestedOutcome, PanelRefreshProvenance, PanelRefreshRequested,
+            PanelRefreshRequestedOutcome, ResultAnnouncement, ResultMark,
+        };
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(ScopedEvents(tx)));
+        read_client(&mut rig.daemon);
+        watch_detail_space(&mut rig, &rx);
+        let activation = enqueue_detail(&mut rig, 1, TOKEN);
+        let host = host_id(HOST_A);
+        let outbound = rig.outbound.clone();
+        let call = |call| outbound.detail_call(&host, 1, "/work".into(), TOKEN.into(), call);
+        let next = || rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let DaemonMessage::DetailModalState(mut snapshot) = detail_snapshot(activation, 7) else {
+            unreachable!();
+        };
+        let panel = snapshot.views[0].panel.clone();
+        let descriptor_hash = "ab".repeat(32);
+        snapshot.views[0].plugin.announcement = Some(ResultAnnouncement {
+            result_id: 17,
+            generation: 3,
+            target_generation: Some(3),
+            descriptor_hash: descriptor_hash.clone(),
+            record_type: "combine/row@1".into(),
+            bytes: 2,
+            records: 0,
+            errors: 0,
+            records_capped: false,
+            as_of_ms: 0,
+            finished_ms: 0,
+            mark: ResultMark::Current,
+            fresh_publication: false,
+            later_pages: vec![],
+        });
+        write_daemon(&mut rig, opened_detail(activation, "selected_issue"));
+        let (
+            _,
+            _,
+            SessionPanels::DetailSelection {
+                pending,
+                admission: Some(admission),
+                ..
+            },
+        ) = next()
+        else {
+            panic!("own selection receipt");
+        };
+        assert_eq!(pending.mutation, "detail-gesture");
+        assert!(admission.receipt_sent());
+        write_daemon(&mut rig, DaemonMessage::DetailModalState(snapshot));
+        assert!(matches!(next().2, SessionPanels::Detail(m) if m.activation == activation));
+        assert_eq!(call(DetailCall::Adopt {}).unwrap(), None);
+
+        let kind_hash = "ef".repeat(32);
+        let manifest_hash = "cd".repeat(32);
+        let calls = [
+            DetailCall::GetPanelResult {
+                call_id: 1,
+                panel: panel.clone(),
+                result_id: DecimalU64(17),
+            },
+            DetailCall::GetKind {
+                call_id: 2,
+                hash: kind_hash.clone(),
+            },
+            DetailCall::GetExecutionManifest {
+                call_id: 3,
+                panel: panel.clone(),
+            },
+            DetailCall::ApprovePanel {
+                call_id: 4,
+                panel: panel.clone(),
+                manifest_hash: manifest_hash.clone(),
+            },
+            DetailCall::RequestPanelRefresh {
+                call_id: 5,
+                panel: panel.clone(),
+                result_id: Some(DecimalU64(17)),
+                target_generation: Some(DecimalU64(3)),
+                provenance: PanelRefreshProvenance::Gesture,
+            },
+            DetailCall::RequestPage {
+                call_id: 6,
+                panel: panel.clone(),
+                cursor: "next".into(),
+            },
+        ];
+        let mut answered = Vec::new();
+        for (i, invoke) in calls.into_iter().enumerate() {
+            let request = call(invoke).unwrap().unwrap();
+            assert!(is_private_request(request));
+            let kind = || Kind {
+                request,
+                hash: kind_hash.clone(),
+                definition: KindDefinition::new("{}".into()).unwrap(),
+            };
+            let page = || PageRequested {
+                request,
+                space: "/work".into(),
+                panel: panel.clone(),
+                outcome: PageRequestedOutcome::Published { result_id: 18 },
+            };
+            let mut mismatches = Vec::new();
+            let answer = match (i, read_client(&mut rig.daemon)) {
+                (0, ClientMessage::GetPanelResult(m)) if m.request == request => {
+                    let result = PanelResult {
+                        request,
+                        space: "/work".into(),
+                        panel: panel.clone(),
+                        result_id: 17,
+                        descriptor_hash: descriptor_hash.clone(),
+                        kind_hash: Some(kind_hash.clone().into_boxed_str()),
+                        descriptor: ResultDescriptor {
+                            record_type: "combine/row@1".into(),
+                            columns: None,
+                            x_axis: None,
+                        },
+                        result: ResultJson::new("[]".into()).unwrap(),
+                        appended: 0,
+                        lines_dropped: 0,
+                    };
+                    mismatches.push(DaemonMessage::PanelResult(PanelResult {
+                        result_id: 18,
+                        ..result.clone()
+                    }));
+                    DaemonMessage::PanelResult(result)
+                }
+                (1, ClientMessage::GetKind(m)) if m.request == request => {
+                    mismatches.push(DaemonMessage::Kind(Kind {
+                        hash: "01".repeat(32),
+                        ..kind()
+                    }));
+                    DaemonMessage::Kind(kind())
+                }
+                (2, ClientMessage::GetExecutionManifest(m)) if m.request == request => {
+                    DaemonMessage::ExecutionManifest(ExecutionManifest {
+                        request,
+                        panel: panel.clone(),
+                        space: "/work".into(),
+                        manifest_hash: manifest_hash.clone(),
+                        approved: false,
+                        manifest: "{}".into(),
+                        params: vec![],
+                        unapproved_settings: vec![],
+                        also: vec![],
+                    })
+                }
+                (3, ClientMessage::ApprovePanel(m)) if m.request == request => {
+                    let approved = PanelApproved {
+                        request,
+                        panel: panel.clone(),
+                        space: "/work".into(),
+                        manifest_hash: manifest_hash.clone(),
+                    };
+                    mismatches.push(DaemonMessage::PanelApproved(PanelApproved {
+                        manifest_hash: "01".repeat(32),
+                        ..approved.clone()
+                    }));
+                    DaemonMessage::PanelApproved(approved)
+                }
+                (4, ClientMessage::RequestPanelRefresh(m)) if m.request == request => {
+                    DaemonMessage::PanelRefreshRequested(PanelRefreshRequested {
+                        request,
+                        panel: panel.clone(),
+                        space: "/work".into(),
+                        outcome: PanelRefreshRequestedOutcome::Admitted,
+                    })
+                }
+                (5, ClientMessage::RequestPage(m)) if m.request == request => {
+                    DaemonMessage::PageRequested(page())
+                }
+                other => panic!("the queued private request: {other:?}"),
+            };
+            mismatches.push(if matches!(answer, DaemonMessage::Kind(_)) {
+                DaemonMessage::PageRequested(page())
+            } else {
+                DaemonMessage::Kind(kind())
+            });
+            // Every panel-bearing operation must reject both a foreign panel and space.
+            let mut foreign_panel = answer.clone();
+            let mut foreign_space = answer.clone();
+            fn reply_address(message: &mut DaemonMessage) -> Option<(&mut String, &mut String)> {
+                match message {
+                    DaemonMessage::PanelResult(m) => Some((&mut m.space, &mut m.panel)),
+                    DaemonMessage::ExecutionManifest(m) => Some((&mut m.space, &mut m.panel)),
+                    DaemonMessage::PanelApproved(m) => Some((&mut m.space, &mut m.panel)),
+                    DaemonMessage::PanelRefreshRequested(m) => Some((&mut m.space, &mut m.panel)),
+                    DaemonMessage::PageRequested(m) => Some((&mut m.space, &mut m.panel)),
+                    _ => None,
+                }
+            }
+            if let Some((_, panel)) = reply_address(&mut foreign_panel) {
+                *panel = "@detail/8/0".into();
+                *reply_address(&mut foreign_space).unwrap().0 = "/other".into();
+                mismatches.extend([foreign_panel, foreign_space]);
+            }
+            for mismatch in mismatches {
+                write_daemon(&mut rig, mismatch);
+            }
+            panel_barrier(&mut rig, &rx);
+            write_daemon(&mut rig, answer.clone());
+            let (received_host, generation, SessionPanels::Detail(delivery)) = next() else {
+                panic!("matched reply was not routed privately: {answer:?}");
+            };
+            assert_eq!(received_host, host);
+            assert_eq!(generation, 1);
+            assert_eq!(delivery.space, "/work");
+            assert_eq!(delivery.token, TOKEN);
+            assert_eq!(delivery.activation, activation);
+            let DetailEvent::Reply { call_id, reply } = delivery.event else {
+                panic!("private semantic reply");
+            };
+            assert_eq!(call_id, (i + 1) as u32);
+            assert_eq!(reply.request(), request);
+            let same = match (&answer, reply) {
+                (DaemonMessage::PanelResult(want), DetailReply::Result(got)) => *want == got,
+                (DaemonMessage::Kind(want), DetailReply::Kind(got)) => *want == got,
+                (DaemonMessage::ExecutionManifest(want), DetailReply::Manifest(got)) => {
+                    *want == got
+                }
+                (DaemonMessage::PanelApproved(want), DetailReply::Approved(got)) => *want == got,
+                (DaemonMessage::PanelRefreshRequested(want), DetailReply::Refresh(got)) => {
+                    *want == got
+                }
+                (DaemonMessage::PageRequested(want), DetailReply::Page(got)) => *want == got,
+                _ => false,
+            };
+            assert!(same, "private payload did not preserve {answer:?}");
+            answered.push((request, answer));
+        }
+        assert_eq!(call(DetailCall::Retire {}).unwrap(), None);
+        assert!(matches!(read_client(&mut rig.daemon),
+            ClientMessage::RetireDetailModal(m) if m.activation == activation));
+        for (request, late) in answered {
+            write_daemon(&mut rig, late);
+            write_daemon(
+                &mut rig,
+                error_for(request, ErrorCode::InvalidRequest, "stale private reply"),
+            );
+        }
+        panel_barrier(&mut rig, &rx);
+        let public = outbound
+            .send(&host, RequestKind::Panel, |request| {
+                ClientMessage::GetKind(GetKind {
+                    request,
+                    hash: kind_hash.clone(),
+                })
+            })
+            .unwrap();
+        assert!(!is_private_request(public));
+        assert!(
+            matches!(read_client(&mut rig.daemon), ClientMessage::GetKind(m) if m.request == public)
+        );
+        write_daemon(
+            &mut rig,
+            DaemonMessage::Kind(Kind {
+                request: public,
+                hash: kind_hash,
+                definition: KindDefinition::new("{}".into()).unwrap(),
+            }),
+        );
+        assert!(
+            matches!(next().2, SessionPanels::Reply(PanelReply::Kind(reply)) if reply.request == public)
+        );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
     }
 
     fn queue_owned_refresh(
@@ -1176,7 +2044,8 @@ mod tests {
                         request,
                         space: "/work".to_owned(),
                         panel: "issues".to_owned(),
-                        result_id: 17,
+                        result_id: Some(17),
+                        revision: None,
                         target_generation: None,
                         provenance: combine_protocol::PanelRefreshProvenance::Gesture,
                     }
@@ -1411,11 +2280,15 @@ mod tests {
         thread::spawn(move || {
             let mut reader = client.try_clone().and_then(ticking_reader).expect("clone");
             let write_half = client.try_clone().expect("clone");
+            let both = client.try_clone().expect("clone");
             let mut writer = client;
             let end = phase.run(SessionIo {
                 host_id: &host,
                 reader: &mut reader,
                 writer: &mut writer,
+                close_link: Arc::new(move || {
+                    let _ = both.shutdown(Shutdown::Both);
+                }),
                 end_writes: &move || {
                     let _ = write_half.shutdown(Shutdown::Write);
                 },
@@ -1634,6 +2507,7 @@ mod tests {
             let mut link = link;
             let (events, _published) = RecordingEvents::new();
             let end_writes = link.end_writes();
+            let close_link = link.closer();
             let end = phase.run(SessionIo {
                 host_id: &host,
                 reader: &mut *link.reader,
@@ -1642,6 +2516,7 @@ mod tests {
                     gate: gated,
                 },
                 end_writes: &*end_writes,
+                close_link,
                 events: &*events,
             });
             let _ = done.send(end);
@@ -2237,6 +3112,12 @@ mod tests {
 
     #[test]
     fn panels_and_panel_replies_route_to_the_events() {
+        use crate::hosts::{
+            outbound::DetailCall,
+            panels::{DetailEvent, DetailReply},
+        };
+        use combine_protocol::{SpaceManagementOutcome, SpaceManagementResult};
+
         let (mut rig, received) = layout_rig();
         let host = host_id(HOST_A);
         let list = Panels {
@@ -2301,6 +3182,78 @@ mod tests {
                 }
             )
         );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(ScopedEvents(tx)));
+        read_client(&mut rig.daemon);
+        watch_detail_space(&mut rig, &rx);
+        let activation = enqueue_detail(&mut rig, 1, TOKEN);
+        let next = || rx.recv_timeout(WAIT).unwrap().2;
+        write_daemon(&mut rig, opened_detail(activation, "selected_issue"));
+        let SessionPanels::DetailSelection {
+            admission: Some(admission),
+            ..
+        } = next()
+        else {
+            panic!("expected an admitted detail selection");
+        };
+        assert!(admission.receipt_sent());
+        write_daemon(&mut rig, detail_snapshot(activation, 7));
+        assert!(matches!(next(), SessionPanels::Detail(m) if m.activation == activation));
+        let call = |op| {
+            rig.outbound
+                .detail_call(&host_id(HOST_A), 1, "/work".into(), TOKEN.into(), op)
+        };
+        assert_eq!(call(DetailCall::Adopt {}).unwrap(), None);
+        let hash = "ef".repeat(32);
+        let request = call(DetailCall::GetKind {
+            call_id: 1,
+            hash: hash.clone(),
+        })
+        .unwrap()
+        .unwrap();
+        assert!(is_private_request(request));
+        assert!(matches!(
+            read_client(&mut rig.daemon),
+            ClientMessage::GetKind(m) if m.request == request
+        ));
+
+        let management = DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+            request,
+            result: SpaceManagementOutcome::Inventory { spaces: vec![] },
+        });
+        assert!(matches!(
+            PanelTraffic::classify(management.clone()),
+            PanelTraffic::Ordinary(message) if message == management
+        ));
+        write_daemon(&mut rig, management);
+        panel_barrier(&mut rig, &rx);
+
+        let kind = Kind {
+            request,
+            hash,
+            definition: KindDefinition::new("{}".into()).unwrap(),
+        };
+        write_daemon(&mut rig, DaemonMessage::Kind(kind.clone()));
+        write_daemon(
+            &mut rig,
+            DaemonMessage::Panels(Panels {
+                request: None,
+                space: "/work".into(),
+                panels: vec![],
+                closed: vec![],
+                skipped: vec![],
+                error: None,
+            }),
+        );
+        assert!(matches!(next(), SessionPanels::Detail(m)
+            if m.activation == activation && matches!(&m.event,
+                DetailEvent::Reply { call_id: 1, reply: DetailReply::Kind(reply) } if reply == &kind
+            )
+        ));
+        assert!(matches!(next(), SessionPanels::List(_)));
         assert_eq!(end_session(rig), SessionEnd::Closed);
     }
 

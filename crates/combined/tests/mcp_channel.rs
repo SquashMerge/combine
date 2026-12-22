@@ -23,7 +23,7 @@ use combined::rpc::ServeOptions;
 use combined::testing::{FixedHostTrust, ANSWER_WAIT};
 use daemon_support::{wait_until, WireClient, BEFORE_HANDSHAKE_TIMEOUT};
 use mcp_era::Era;
-use mcp_support::{cwd_caller, tool_result, wire_options, McpWire, RawMcp};
+use mcp_support::{cwd_caller, tool_result, wire_options, HeldBytes, McpWire};
 use panel_support::{PanelServer, PanelServerConfig};
 use serde_json::json;
 use std::os::unix::net::UnixStream;
@@ -90,8 +90,8 @@ fn blocked_writer_catalogue(survives: bool) {
     panel_support::settled_read_count(&server.store, &server.space, "plugins.lock.json", 2);
     witness.call("tools/list", json!({}));
 
-    let buffers = RawMcp::connect(&server.socket).buffer_bytes();
     let mut socket = daemon_support::connect_and_never_read(&server.socket);
+    let held = HeldBytes::cap(&socket);
     socket.set_read_timeout(Some(ANSWER_WAIT)).unwrap();
     combine_protocol::write_message(
         &mut socket,
@@ -116,7 +116,10 @@ fn blocked_writer_catalogue(survives: bool) {
     let mut header = [0; 4];
     socket.read_exact(&mut header).unwrap();
     let length = u32::from_be_bytes(header) as usize;
-    assert!(length > buffers + header.len(), "the list frame ({length}) must still be in progress after the header is read ({buffers} socket buffer bytes)");
+    assert!(
+        length > held.total() + header.len(),
+        "the list frame ({length}) must still be in progress after the header is read ({held})"
+    );
 
     // The witness proves each change was accepted while the first reply was still blocking
     // the slow channel's writer. The slow channel sends no requests.

@@ -166,6 +166,8 @@ impl IpcTerminalEvent {
             | DaemonMessage::PanelCreated(_)
             | DaemonMessage::SettingSaved(_)
             | DaemonMessage::SelectionSet(_)
+            | DaemonMessage::DetailRowSelected(_)
+            | DaemonMessage::DetailModalState(_)
             | DaemonMessage::SelectionCleared(_)
             | DaemonMessage::PageRequested(_)
             | DaemonMessage::PanelRefreshRequested(_)
@@ -181,6 +183,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::SubscriptionEnded(_)
             | DaemonMessage::McpOpened(_)
             | DaemonMessage::Mcp(_)
+            | DaemonMessage::SpaceManagementResult(_)
             | DaemonMessage::Data(_) => return None,
         })
     }

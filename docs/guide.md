@@ -1,0 +1,372 @@
+# Combine user guide
+
+This guide covers everyday use of Combine 0.1 once it is running. To install Combine from scratch, start with [install.md](install.md). To write your own plugin, see [plugins.md](plugins.md).
+
+## Spaces and hosts
+
+Combine puts all of your machines in one window. The left column is the **rail**, grouped by host in the order of your `hosts.json` file (for example `my-mac` and `build-box`).
+
+- Each host runs its own `combined` daemon over a local Unix socket. The desktop app connects locally over that socket and remotely over OpenSSH (`ssh -T -o BatchMode=yes <host> <combined_path> connect`). The daemon opens no network port.
+- Under each host, Combine lists **spaces**, one per project folder:
+  - Terminals managed by the herdr app carry a `herdr.space` label and stay grouped together as one space (whose folder is the git root or directory most of its foreground tabs are in).
+  - Terminals started outside the herdr app join the git root of their starting directory (or that directory itself outside git). A git worktree has its own root, so it gets its own space.
+- Picking a space swaps the whole window to that space's tiles, tabs and active terminal, restored as you left it on this machine. Switching spaces never stops a terminal; the app only detaches while you are away.
+
+### Organizing the rail
+
+- **Reorder spaces:** drag a space row up or down within its host, or focus it and press `Alt+↑` / `Alt+↓`. Order is saved per client and host.
+- **Collapse a host:** click the disclosure arrow beside a host name. A collapsed host still shows its connection status and a combined attention summary, so blocked or errored agents stay visible.
+- **Attention badges and notices:** each space shows counts for agents that are `blocked`, in `error`, or `done`. Viewing a terminal clears only its `done` count; `blocked` and `error` follow the agent's status. When an agent becomes `blocked` or `error` outside the focused tile, or while the Combine window isn't focused (or is already in that state when a host connects), Combine shows an in-app notice at the top of the rail (up to 3 slots; past 3, the newest 2 appear with a `+N more` button). `done` raises no notice. On macOS, the dock icon shows the total number of `blocked` agents across connected hosts.
+
+### Adding and closing spaces
+
+Two actions in the rail manage the herdr spaces that herdr-core keeps on a connected host:
+
+- **New space…** picks a connected host, lets you browse to an existing folder on it (or type an absolute path) and asks for a name. **Create** adds the space and tries to start one shell in that folder. If the shell doesn't start, Combine tells you and leaves the space in place; inspect it from **Manage spaces…** to start a shell later.
+- **Manage spaces…** lists every herdr space on the host, including empty ones. **Close space…** previews every terminal session that will end — both sessions in that space and dependent sessions started from a terminal in it (with their own space names) — and closes only after you confirm. Your project files on disk are not touched.
+- If herdr-core can't confirm whether a create, start or close succeeded, Combine reports the outcome as unknown and never retries automatically. Open **Manage spaces…** and click **Refresh** to check the current list.
+
+## Agent terminals
+
+[herdr-core](https://github.com/herdrdev/herdr-core) owns every terminal's PTY, scrollback and lifetime underneath Combine. Combine streams output live without polling.
+
+### Terminal tabs
+
+A tile can hold two kinds of terminal tab:
+
+- **Follow-active (`.active-terminal`):** the default tab in a fresh space. It follows whichever terminal you pick in the rail or command palette. A layout holds at most one follow-active tab.
+- **Pinned terminal (`.terminal/<instance>/<id>`):** stays fixed to one specific terminal. Click a tile's `+` button (or split a tile) and pick **Herdr terminal** to pin an existing terminal or start a new one in that tile.
+
+### Input ownership
+
+Several windows or `hc attach` sessions can watch the same terminal, but only one viewer owns keyboard input and sets the PTY size at a time. Other viewers see the terminal letterboxed at the owner's size. Typing in a terminal panel, picking it from a space click, tab dropdown or tile chooser, or clicking **Take input** claims ownership.
+
+### Starting, ending and pasting
+
+- **Add a terminal to the space:** click `+` on the selected space in the rail (or run **Add terminal** from the command palette) to start a plain shell or a project terminal template from `.workspace/panels/<id>/panel.json`. The menu shows the exact `env`, `argv` and `cwd`; picking an entry approves and runs that exact definition.
+- **Ask an agent from a tile:** click a tile's `+` (or split) and pick **Describe…** to send a panel request directly to the last-focused running agent in that space.
+- **End or remove terminals:** open the command palette (`Cmd+K` on macOS, `Ctrl+K` on Linux) to run **End terminal…** on a running terminal, **Remove terminal** on an exited one, or **Stop events** on a terminal subscribed to space events.
+- **Image paste (macOS):** pasting an image with no plain text (`Cmd+V`, or `Ctrl+V` when the clipboard holds only an image) uploads it to that terminal's host folder and types the path into the terminal. On Linux there is no image paste and `Ctrl+V` always sends `^V`.
+- **Modified keys:** while a TUI enables kitty keyboard protocol flag 1, modified `Enter` (`Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`), modified `Tab`/`Backspace`, and `Escape` are sent in disambiguated form so agent TUIs can tell them apart from plain keys.
+
+## Panels
+
+Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar to split right, split down, close a tile, or add a panel. Drag split dividers to resize (double-click resets to 50/50).
+
+### Panel lifetimes
+
+- **Persistent panels** live in `<project>/.workspace/panels/<id>/` and survive restarts. Closing one removes its tab from the layout without deleting its files; reopen it from the command palette.
+- **Scratch panels** live in the daemon's own data directory and are deleted when closed, or 7 days after their last change. Pin a scratch panel to move it into `.workspace/panels/<id>/` and keep it.
+
+### What panels can show
+
+| Type | How it's created | What it draws |
+| --- | --- | --- |
+| **Mermaid diagram** | Agent (`show_diagram` or `create_panel`) or `.workspace/panels/` | Mermaid 12.1.0 diagrams rendered with Pele, checked headless by the daemon before display |
+| **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with syntax-highlighted fenced code blocks |
+| **Static records** | Agent (`create_panel` with `renderer: "records"`) | Always scratch; opens in a popup over the app until you close or pin it. Draws tables (`row`, `issue`, `pull_request`, `check`), logs (`log`) or charts (`series`) |
+| **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts) |
+| **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of matching space events; runs no loader and needs no approval |
+
+### Working with tables
+
+Records tables and kind View tables support:
+
+- **Sorting:** click a sortable column header (or press `Enter` on it) to toggle ascending, descending and original order. In a View table, only columns whose kind defines a `sort` are sortable.
+- **Filtering:** type in the free-text filter box, or open a column's funnel button for per-column text and value filters. Records tables put a funnel on every column; a View table only on columns its kind marks `filter: true` (the starter issue and pull request kinds don't). Filters and sorting apply to loaded rows only.
+- **Columns:** open **Columns** in the toolbar to show, hide, reorder or rename columns, and drag column separators (or use `←`/`→` on a focused separator) to resize. Double-click or press `Enter` on a separator to fit width.
+- **Paging:** paged kind Views show **Load more** below the View when more records are available (infinite-paging Views also fetch the next page when you scroll to the end). Direct records tables show only their first page, with no **Load more**. See [Known limits](#known-limits) on refresh and loaded pages.
+- **Copy:** press `Cmd+C` / `Ctrl+C` on a focused row to copy its visible columns, tab-separated.
+
+### Retrying a failed panel
+
+When a plugin panel (placed or in a detail popup) shows **Failed** or **Last run failed**, fix the cause named in the error line. If **Retry** is offered below it, click it to run the loader again; you don't need to remove and re-add the panel. A configuration problem (such as a lockfile mismatch, or a missing or invalid parameter or setting) offers no **Retry** when the panel has no result, because no loader ran. Fix the file or setting instead.
+
+While a retry is running, the status line shows `· retrying…` until a new result or failure arrives, or for about 15 seconds (an app estimate, because the wire doesn't report in-progress runs). On a **Failed** panel with no result yet, a repeat failure ends `· retrying…` immediately even if the message is the same. On **Last run failed**, a repeat failure with the same message waits out the 15 seconds before offering **Retry** again.
+
+## Plugins and kinds
+
+A **kind** is a shared data contract and declarative View — for example, an issue list or a pull request diff. Several plugins can fill the same kind, so GitHub, Jira and Linear issues look and behave the same way.
+
+Combine ships six built-in starter kinds:
+
+| Kind | What it shows | Selection |
+| --- | --- | --- |
+| `combine@1/issue-list` | Issue table (ID, Title, State, Assignees, Labels, Updated) | Sets `selected_issue` |
+| `combine@1/issue-detail` | Issue fields, Markdown body, comments with coverage, links | Reads `selected_issue` |
+| `combine@1/pr-list` | Pull request table (ID, Title, State, Author, Assignees, Checks, Review, Updated) | Sets `selected_pr` |
+| `combine@1/pr-detail` | Pull request fields, Markdown body, comments, links | Reads `selected_pr` |
+| `combine@1/checks` | Check runs table (Name, State, Subject, Finished) | Reads `selected_pr` |
+| `combine@1/diff` | Per-file unified diff with collapsible unchanged runs and local paging | Reads `selected_pr` |
+
+### Starter plugins
+
+The [daemon/CLI archive](install.md#2-install-combined-and-combine) bundles starter plugins for GitHub, Jira and Linear. Run `combine plugin setup <provider>` on each agent host as the user who runs `combined`, not on a separate desktop client. Setup shows the plugin and its pending source grants, then asks once before changing anything. It doesn't sign in, place panels or approve panel execution or space settings.
+
+For `gh` and `acli`, setup checks a fixed directory rather than your shell's `PATH`: on macOS arm64 it uses `/opt/homebrew/bin`; on macOS x86_64 (including under Rosetta) it uses `/opt/homebrew/bin` if that directory exists and otherwise `/usr/local/bin`; on Linux it checks `/usr/bin` then `/usr/local/bin`.
+
+#### GitHub
+
+1. Install the [GitHub CLI](https://cli.github.com/) and run `gh auth login` for GitHub.com. The detail, checks and diff panels are verified with `gh 2.106.1`.
+2. Run `combine plugin setup github` and review its `gh` definitions.
+3. Place **Issues**, **Pull requests** or **Action runs** from the GitHub plugin in the panel picker. They use the space's GitHub checkout unless you set `github.repo` to `owner/name` in `.workspace/settings.json`. Issues and Pull requests can also filter with `github.assignee`. Select a row to open details, or place **Issue detail**, **Pull request detail**, **Checks** and **Diff** where you want them.
+
+#### Jira
+
+1. [Install Atlassian CLI (`acli`)](https://developer.atlassian.com/cloud/acli/guides/install-acli/) and `gh`. Run `acli jira auth login` to sign in to Jira Cloud, then `acli jira auth status` to verify the site. Run `gh auth login` for GitHub.com if you haven't already; the Jira detail panel uses `gh` for pull request lookup.
+2. Run `combine plugin setup jira` and review the definitions for both programs.
+3. From an issue URL like `https://acme.atlassian.net/browse/ENG-123`, use `acme.atlassian.net` (the `*.atlassian.net` host, without `https://` or a path) for `jira.site`, and `ENG` (the project key before `-123`) for `jira.project`. Set both in the panel picker or add them to `<project>/.workspace/settings.json`:
+
+   ```json
+   {"version":1,"settings":{"jira.site":"acme.atlassian.net","jira.project":"ENG"}}
+   ```
+
+4. Place **Open issues** and **Issue detail** from the Jira plugin in the panel picker. When you select a GitHub.com pull request in this space, the placed Jira detail panel shows the issue for the first matching project key in the PR's title, branch, then body. Separately, a GitHub issue whose title contains a matching key gets a typed Jira `relates` link in the Issues panel when `jira.site` and `jira.project` are valid. That link doesn't require fetching the Jira issue.
+
+#### Linear
+
+1. In your Linear account's **Security & access** settings, create a personal API key. Prefer a read-only key restricted to the team you want to use. Put the key in the [daemon's service environment](#linear-api-key-on-the-daemon) and restart the service.
+2. Run `combine plugin setup linear` and review the official Linear MCP server and its three tool grants. Setup does not read or store the API key.
+3. From an issue URL like `https://linear.app/acme/issue/ENG-123/example`, use `acme` (the workspace slug) for `linear.workspace`, and `ENG` (the team key from `ENG-123`) for `linear.team`. Set both in the picker or in `<project>/.workspace/settings.json`:
+
+   ```json
+   {"version":1,"settings":{"linear.workspace":"acme","linear.team":"ENG"}}
+   ```
+
+4. Place **Linear issues** from the Linear plugin in the panel picker and select a row to open its details. Place **Linear issue detail** too if you want to keep it open beside the list.
+
+#### Placing and approving starter panels
+
+Open a tile's `+` → **Plugin** to place a starter panel. Saving a space setting in the picker approves that value; editing `.workspace/settings.json` directly does not (keep existing keys under `settings` when editing by hand). The picker auto-approves a new execution manifest only when every setting value it reads is already approved. Otherwise, click **Review and approve** in the panel (or detail popup) to approve the manifest and its setting values.
+
+#### Linear API key on the daemon
+
+The host's `settings.json` holds `bearer_env: "LINEAR_API_KEY"`, the name only. Don't put the key itself in either the host's `settings.json` or the space's `.workspace/settings.json`. Set it on the `combined` service, not just in the shell that runs setup. Enter the key in a private file only after the permission step succeeds. Use an editor that preserves mode `0600` while writing and doesn't leave backup, swap or history copies of the key. Don't paste the key into a shell command or commit the file.
+
+**macOS (launchd).** Restrict the installed plist before editing it:
+
+```sh
+plist="$HOME/Library/LaunchAgents/com.squashmerge.combined.plist"
+chmod 0600 "$plist"
+```
+
+Once `chmod` succeeds, edit that plist. Add this inside the outer `<dict>` (or add the key to the existing `EnvironmentVariables` dictionary), replacing the placeholder with your key:
+
+```xml
+<key>EnvironmentVariables</key>
+<dict>
+    <key>LINEAR_API_KEY</key>
+    <string>REPLACE_WITH_LINEAR_API_KEY</string>
+</dict>
+```
+
+Reload the installed agent; use `bootout` only if it's already loaded:
+
+```sh
+launchctl bootout "gui/$(id -u)" "$plist"
+launchctl bootstrap "gui/$(id -u)" "$plist"
+```
+
+**Linux (systemd user service).** Prepare a private environment file before editing it. This keeps any existing file contents:
+
+```sh
+(
+  set -eu
+  umask 077
+  file="$HOME/.config/combine/linear.env"
+  mkdir -p "$HOME/.config/combine"
+  test ! -L "$file"
+  if [ ! -e "$file" ]; then
+    (set -C; : >"$file")
+  fi
+  test -f "$file"
+  chmod 0600 "$file"
+)
+```
+
+Once preparation succeeds, edit `~/.config/combine/linear.env` and add `LINEAR_API_KEY=REPLACE_WITH_LINEAR_API_KEY`, replacing the placeholder with your key. Run `systemctl --user edit combined.service` and create a drop-in that holds only the path, not the key:
+
+```ini
+[Service]
+EnvironmentFile=%h/.config/combine/linear.env
+```
+
+After saving, reload and restart:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart combined.service
+```
+
+## Selection and the detail popup
+
+Panels in a space coordinate through **selection keys** such as `selected_issue` and `selected_pr`, held per client connection and space.
+
+- **With a detail panel placed:** clicking or pressing `Enter` on a row in an issue or pull request list updates every placed detail panel in the space that follows that key, regardless of tile or plugin. For example, clicking a GitHub PR updates placed GitHub **Pull request detail**, **Checks** and **Diff** panels, and updates a placed Jira **Issue detail** panel if it finds a matching Jira key.
+- **Without a detail panel placed (detail popup):** if no placed tab in the layout follows that selection (inactive tabs count as placed), clicking or pressing `Enter` on a list row opens a **detail popup** with the matching View:
+  - GitHub, Jira and Linear issue lists open that plugin's issue detail.
+  - GitHub pull requests open a three-tab popup: **Detail**, **Checks** and **Diff**.
+  - Dismiss with **Close**, `Escape`, or a click on the backdrop. Dismissing keeps the row selected and writes no project files or tiles.
+  - If the popup's execution manifest isn't approved yet, click **Review and approve** right inside the popup.
+- Press `Escape` on a focused list row to clear the selection, where the list's View supports clearing it.
+
+## Clickable related links
+
+Issue and pull request details include **Detail links** and **Record links** sections (for example, Jira issue keys extracted from a GitHub issue's title when `jira.project` and `jira.site` are configured).
+
+Each link entry can offer up to two separate controls:
+
+- **Open in browser:** opens an `http://` or `https://` URL in your system browser (Combine's webview never navigates).
+- **Open detail:** follows a related issue or pull request reference inside Combine. Offered from the built-in issue and pull request detail Views, it reaches GitHub issues and pull requests on `github.com`, Jira issues on the space's resolved Jira site, and Linear issues in its resolved workspace and team through the starter plugins. If a matching detail panel is placed in the space, that panel updates without switching tabs; otherwise the detail popup opens or updates with the related item. Works from both placed detail panels and inside the detail popup.
+
+## Approvals and trust
+
+Repository files, agent-built panels, CLI output and MCP tool responses are **untrusted data**. Nothing checked into a repository runs on its own. Static Mermaid diagrams, Markdown notes and static records run no code, so they render sanitized without approval.
+
+When a panel runs code or reaches an external tool on your host, Combine enforces four separate gates. Approving one never grants another:
+
+1. **CLI allowlist (`combine approvals`):** `~/.config/combine/settings.json` defines each allowed executable (absolute path), fixed argument template and typed argument slots. Loaders can call only labels approved in your terminal:
+   ```sh
+   combine approvals list
+   combine approvals approve <label>
+   combine approvals revoke <label>
+   ```
+   Editing an entry changes its hash and suspends it (`changed`) until you approve it again.
+2. **MCP sources (`combine approvals mcp`):** scheduled plugin loaders can call MCP tools only on servers and exact tool names you approved on the host. You can inspect proposals from Claude Code or OpenCode configs, approve a proposal or stored definition, and approve each tool separately:
+   ```sh
+   combine approvals mcp list --project ~/projects/your-repo
+   combine approvals mcp approve <name> --proposal --project ~/projects/your-repo
+   combine approvals mcp approve-tool <label> <tool>
+   ```
+   For HTTPS servers, `settings.json` stores only `bearer_env` (the variable name), never the secret. Stdio MCP servers are supported on macOS; HTTPS works on both macOS and Linux.
+3. **Plugin installs (`combine plugin install <dir>`):** shows every file and its SHA-256 hash on first install (or the diff when a reinstall changes something; reinstalling an unchanged plugin skips the prompt) along with panel types, kinds, event declarations and capabilities, then asks `Approve? [y/N]` on `/dev/tty`. For the three shipped starters only, `combine plugin setup` combines host install review with review of new or changed source definitions and grants.
+4. **Panel execution manifests (`combine trust` or the app):** every plugin panel has a hashed execution manifest covering the space folder, plugin hash, panel type, declared capabilities, resolved parameters, space settings read, and kind contract/selection reads. Until approved, the panel shows **Untrusted** and runs nothing. Approve with **Review and approve** in the panel, or on the host:
+   ```sh
+   combine trust list
+   combine trust approve <manifest hash>
+   ```
+   Approving a panel also approves the space-setting values it reads. Placing a panel from the picker — or an agent creating one with `create_panel` — auto-approves its initial manifest only when every setting value it reads is already user-approved; otherwise it waits as **Untrusted**.
+
+## The agents' MCP server
+
+Register `combine mcp` per project (never user-global) as shown in [install.md](install.md#register-the-mcp-server-per-project). When an agent connects, `combined` matches it to its space using `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` (set by herdr-core), or falls back to the nearest listed space containing its working directory.
+
+### Available MCP tools
+
+| Group | Tools | What agents can do |
+| --- | --- | --- |
+| **Panels** | `show_diagram`, `create_panel`, `update_panel`, `panel_status`, `list_panels`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, pop up scratch records tables/logs/charts, place or refresh plugin panels, and remove panels |
+| **Loaders & sources** | `run_loader`, `list_sources` | Test a loader in the sandbox against approved CLI sources and inspect which CLI and MCP sources exist on the host |
+| **Kinds** | `list_kinds`, `get_kind` | Discover built-in and installed kinds available in the space and read their definitions |
+| **Space events** | `emit_event`, `list_event_topics`, `subscribe_events`, `unsubscribe_events` | Coordinate across agents and panels on `agent/<name>` or plugin topics, and opt in to receiving matching events as terminal prompts |
+
+Modern MCP clients (protocol `2026-07-28`) also receive:
+
+- **Built-in skills:** `skill://combine/panels/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/space-events/SKILL.md` and `skill://combine/plugins/SKILL.md` (with `references/view-language.md` and the record JSON schemas).
+- **Events extension:** `events/list`, `events/poll` and `events/stream` for polling or streaming space events without typing prompts into the terminal.
+
+No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo panels, or space settings.
+
+## Keyboard basics
+
+| Context | Shortcut | Action |
+| --- | --- | --- |
+| **App** | `Cmd+K` (macOS) / `Ctrl+K` (Linux) | Open or close the command palette (spaces, terminals, panels, actions, retry hosts, settings) |
+| **App** | `Cmd+,` (macOS) / `Ctrl+,` (Linux) | Open **Settings** (theme, Follow herdr, fonts) |
+| **Rail** | `Alt+↑` / `Alt+↓` | Move the focused space up or down within its host |
+| **Split divider** | `←`/`→` or `↑`/`↓` (`Shift` for 10%, `Home`/`End` to limits) | Resize a focused split divider |
+| **Tables & lists** | `↑` / `↓` / `Home` / `End` / `PageUp` / `PageDown` | Move focus across rows (in kind View tables, type-ahead also matches the first visible text column; in View lists, the first text in each item) |
+| **Tables & lists** | `Enter` | Records table: open the row's URL. View table or list: run the row's click actions (in the starter lists, select the row) |
+| **View tables & lists** | `Escape` | Clear the selection, where the View supports clearing it |
+| **Tables** | `Cmd+C` / `Ctrl+C` | Copy the focused row's visible columns (tab-separated) |
+| **Detail popup** | `←` / `→` / `Home` / `End`, then `Enter` or `Space` | Switch tabs (**Detail**, **Checks**, **Diff**) |
+| **Dialogs & popups** | `Escape` | Close the active dialog, picker, palette or detail popup |
+| **Terminals (macOS)** | `Cmd+V` or `Ctrl+V` | Paste an image from the clipboard into the host terminal folder when no plain text is on the clipboard |
+
+On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it deletes to the end of the line), so open the palette from outside the terminal.
+
+## Where settings and files live
+
+### Client machine (desktop app)
+
+- **macOS:** `~/Library/Application Support/com.squashmerge.combine/`
+- **Linux:** `~/.local/share/com.squashmerge.combine/` by default, or `$XDG_DATA_HOME/com.squashmerge.combine/` when `XDG_DATA_HOME` is set to an absolute path
+
+| File | Purpose |
+| --- | --- |
+| `hosts.json` | Configured hosts, SSH destinations or local socket path, rail order, and recorded `host_id`s |
+| `settings.json` | App-wide theme and font settings, including **Follow herdr** (enabled by default; reads `$HERDR_APP_HOME` or `~/.config/herdr-app/`) |
+| `hosts/<host-id>.json` | Per-client UI state: last space, space order, collapsed state, active tabs, active terminal, selection state and table view state |
+
+### Agent host (daemon and CLI)
+
+- **Daemon config:** `~/.config/combine/` (or the directory of `--config <daemon.json>`)
+- **Daemon data:** `~/Library/Application Support/com.squashmerge.combined/` (mode `0700`, same default on macOS and Linux; override `data_dir` in `daemon.json`)
+
+| File | Purpose |
+| --- | --- |
+| `<daemon config>/daemon.json` | Optional startup config (`herdr_core_socket`, `data_dir`, `socket`) |
+| `<daemon config>/settings.json` | CLI allowlist, stored MCP servers, and their approvals |
+| `<daemon config>/trust.json` | Installed plugins, panel execution manifest approvals, and space-setting value approvals |
+| `<daemon config>/plugins/<hash>/` | Installed plugin files, stored by content hash |
+| `<daemon data>/host.json` | Stable host UUID (written once on first start) |
+| `<daemon data>/combined.sock` | The daemon's Unix socket |
+| `<daemon data>/scratch/` | Scratch panels (expired 7 days after last change) |
+| `<daemon data>/spaces/<sha256>/layout.json` | Fallback layout used when a project's `.workspace/` isn't writable |
+
+### Project folder (on the agent host)
+
+`<project>/.workspace/`:
+
+| File | Commit to git? | Purpose |
+| --- | --- | --- |
+| `layout.json` | No (host-specific) | Split tree and tile tabs for this space |
+| `panels/<id>/` | Optional | Persistent panel files (`panel.json`, `diagram.mmd`, `content.md`, `records.json`) |
+| `settings.json` | Yes | Space settings (for example `github.repo`, `jira.site`, `linear.team`) |
+| `plugins.lock.json` | Yes | Pinned plugin `release` and `hash` expected by this project |
+
+Combine never writes a `.gitignore` file for `.workspace/`.
+
+## Known limits
+
+- **Refreshing a list drops extra loaded pages:** when a paged list refreshes (on its interval, on an event, or on manual refresh), it reloads its first page and discards any later pages you loaded with **Load more**. Your selection stays held by key and highlights again if you load that page back.
+- **Closing a space and last-moment terminals:** **Close space…** previews the terminals currently in the space and their dependents, then closes only after you confirm. If another terminal is started from a session in that space at the last moment, closing the space can end that terminal too.
+- **Direct records tables don't page in the app:** only kind panels with a View show **Load more**; direct `produces` tables show only their first page.
+- **Linux differences:** no dock badge, no terminal image paste (`Ctrl+V` sends `^V`), and a Linux daemon cannot launch stdio MCP servers for plugin loaders (HTTPS MCP servers work).
+
+## Troubleshooting
+
+Start from what you see on screen.
+
+### On a panel
+
+- **Untrusted** (`This panel's loader isn't approved on this host.`)
+  - **What it means:** the panel's execution manifest hasn't been approved yet, or its plugin, parameters, capabilities or read space settings changed since it was approved.
+  - **What to do:** click **Review and approve** in the panel (or detail popup) to inspect and approve it, or run `combine trust list` and `combine trust approve <manifest hash>` on the host.
+- **CLI source not approved** (under **Failed** or **Last run failed**, with `"the loader called a CLI source that isn't approved on this host and didn't catch the refusal"` or `"the CLI source isn't on this host's allowlist or isn't approved…"`; for MCP, `"MCP tool is not approved"`)
+  - **What it means:** the loader tried to call a CLI entry or MCP server/tool that isn't allowlisted on the host, hasn't been approved, was revoked, or changed definition since approval.
+  - **What to do:** on the host, run `combine approvals list` (or `combine approvals mcp list`) to see which entry is `pending`, `changed`, or missing, approve it with `combine approvals approve <label>` (or `combine approvals mcp approve <label>` and `combine approvals mcp approve-tool <label> <tool>`), and press **Retry** on the panel if it's offered. For a shipped starter, you can also rerun `combine plugin setup <provider>` (note that setup won't re-approve an unchanged revoked grant — approve that manually).
+- **Failed** or **Last run failed** (other error messages)
+  - **What it means:** the loader run failed or the panel configuration has a problem. On **Last run failed**, Combine keeps the previous result greyed out while showing the new error. Common causes in the error text:
+    - `auth_required` or `MCP server authentication is required`: the CLI isn't signed in on the host, or an HTTPS MCP server's `bearer_env` variable is unset or rejected. Sign in on the host (`gh auth login`, `acli jira auth login`) or set the variable in the daemon's service environment and restart `combined`.
+    - `rate_limited` or `MCP source is backing off`: the source failed or timed out recently and is in exponential backoff (10 s up to 10 min). Fix the cause and wait for backoff to clear.
+    - `lockfile_mismatch`: the installed plugin doesn't match `.workspace/plugins.lock.json`. Install the pinned release or update the pin to the installed release and hash.
+    - `invalid_params` or `settings_unusable`: a required parameter is missing or invalid, or `.workspace/settings.json` isn't valid JSON. Fix the setting and approve if prompted.
+  - **What to do:** fix the cause shown in the message, then press **Retry** if it's offered (see [Retrying a failed panel](#retrying-a-failed-panel)). Configuration problems such as `lockfile_mismatch`, `invalid_params` and `settings_unusable` may offer no **Retry**; correct the file or setting.
+- **Plugin missing** (`This panel needs <reference>, which isn't installed on this host.`)
+  - **What it means:** the plugin isn't installed on this host, the installed plugin is a different major version (`plugin_wrong_major`), or it no longer defines that panel type.
+  - **What to do:** install the plugin with `combine plugin setup <provider>` or `combine plugin install <dir>`. After a major-version upgrade (such as `@1` → `@2`), place the new panel type from the picker instead of editing saved panel files.
+- **Kind missing**
+  - **What it means:** a kind the panel fills or follows can't be resolved (the kind's plugin isn't installed at that major, failed its lockfile or View check, or lacks the kind).
+  - **What to do:** read the reason on the panel, then check the named plugin's install and `.workspace/plugins.lock.json` pin.
+
+### Hosts, daemon and spaces
+
+- **Host won't connect (SSH error under the host name):** Combine runs `ssh -T -o BatchMode=yes <host> <combined_path> connect`, so it can't answer prompts. Run `ssh <host>` in a terminal to accept the host key, load your key with `ssh-add`, and verify `combined_path` in `hosts.json` is an absolute path. Then click **Retry** under the host name if the host shows as failed. A dropped connection shows a countdown and reconnects by itself.
+- **`protocol version mismatch: client <c>, daemon <d>`:** the app and every daemon must run the same protocol version (23 in 0.1.0). Upgrade both the app and `combined` on each host, then restart the daemon service.
+- **Host ID mismatch:** if you deleted `host.json` or pointed an existing `hosts.json` entry at a different machine, the app refuses it. Remove the stale `host_id` from `hosts.json` only after confirming you are reaching the intended machine.
+- **Daemon won't start or keeps restarting:** check the log (`~/Library/Logs/combined.log` on macOS, `journalctl --user -u combined.service -n 50` on Linux).
+  - **Exit 3:** `combined` couldn't reach `herdr-core`. Check `~/.local/bin/herdr-core server status` and verify `herdr_core_socket` in `daemon.json` if you use a non-default session.
+  - **Exit 2:** bad `daemon.json`, unreadable `host.json` / `ids.json`, or another `combined` already holding the socket or data directory lock.
+- **Agent MCP calls fail with `unknown_caller`:** `combine mcp` must run from a herdr-core terminal or with its working directory inside a space listed by the host's daemon.
+- **Space marked `read-only` in the rail:** `.workspace/` couldn't be written, so Combine saved the layout under `<daemon data>/spaces/<sha256>/layout.json`. Once that fallback file exists it takes priority; delete it to return to `<project>/.workspace/layout.json`.

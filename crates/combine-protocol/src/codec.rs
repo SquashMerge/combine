@@ -29,6 +29,7 @@ use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, Se
 use crate::mcp::Mcp;
 use crate::plugins::SpacePlugins;
 use crate::results::LATER_PAGES_MAX;
+use crate::space_management::{SpaceManagement, SpaceManagementResult};
 
 pub(crate) mod sealed {
     pub trait Sealed: Sized {
@@ -236,6 +237,7 @@ impl sealed::Sealed for ClientMessage {
                     "mutate_layout" => Self::MutateLayout(parse::<MutateLayout>(text)?),
                     "list_templates" => Self::ListTemplates(parse::<ListTemplates>(text)?),
                     "spawn_terminal" => Self::SpawnTerminal(parse::<SpawnTerminal>(text)?),
+                    "space_management" => Self::SpaceManagement(SpaceManagement::decode(text)?),
                     "get_panel" => Self::GetPanel(parse::<GetPanel>(text)?),
                     "get_panel_result" => Self::GetPanelResult(parse::<GetPanelResult>(text)?),
                     "get_kind" => Self::GetKind(parse::<GetKind>(text)?),
@@ -246,6 +248,19 @@ impl sealed::Sealed for ClientMessage {
                     "create_and_place" => Self::CreateAndPlace(parse::<CreateAndPlace>(text)?),
                     "save_setting" => Self::SaveSetting(parse::<SaveSetting>(text)?),
                     "set_selection" => Self::SetSelection(SetSelection::decode(text)?),
+                    "select_detail_row" => {
+                        if let Ok(row) = parse::<crate::SelectDetailRow>(text) {
+                            row.validate().map_err(|why| bad_json(&why))?;
+                            Self::SelectDetailRow(row)
+                        } else {
+                            let related: crate::SelectRelatedDetail = parse(text)?;
+                            related.validate().map_err(|why| bad_json(&why))?;
+                            Self::SelectRelatedDetail(related)
+                        }
+                    }
+                    "retire_detail_modal" => {
+                        Self::RetireDetailModal(crate::RetireDetailModal::decode(text)?)
+                    }
                     "request_page" => Self::RequestPage(RequestPage::decode(text)?),
                     "request_panel_refresh" => {
                         Self::RequestPanelRefresh(RequestPanelRefresh::decode(text)?)
@@ -305,6 +320,18 @@ impl sealed::Sealed for ClientMessage {
                 m.validate().map_err(invalid_shape)?;
                 to_json(self)
             }
+            Self::SelectDetailRow(m) => {
+                m.validate().map_err(invalid_shape)?;
+                to_json(self)
+            }
+            Self::SelectRelatedDetail(m) => {
+                m.validate().map_err(invalid_shape)?;
+                to_json(self)
+            }
+            Self::RequestPanelRefresh(m) => {
+                m.validate().map_err(invalid_shape)?;
+                to_json(self)
+            }
             _ => to_json(self),
         }
     }
@@ -344,12 +371,21 @@ impl sealed::Sealed for DaemonMessage {
                     "panel_created" => Self::PanelCreated(parse::<PanelCreated>(text)?),
                     "setting_saved" => Self::SettingSaved(parse::<SettingSaved>(text)?),
                     "selection_set" => Self::SelectionSet(SelectionSet::decode(text)?),
+                    "detail_row_selected" => {
+                        Self::DetailRowSelected(crate::DetailRowSelected::decode(text)?)
+                    }
+                    "detail_modal_state" => {
+                        Self::DetailModalState(crate::DetailModalState::decode(text)?)
+                    }
                     "selection_cleared" => Self::SelectionCleared(SelectionCleared::decode(text)?),
                     "page_requested" => Self::PageRequested(PageRequested::decode(text)?),
                     "panel_refresh_requested" => {
                         Self::PanelRefreshRequested(PanelRefreshRequested::decode(text)?)
                     }
                     "event_emitted" => Self::EventEmitted(EventEmitted::decode(text)?),
+                    "space_management_result" => {
+                        Self::SpaceManagementResult(SpaceManagementResult::decode(text)?)
+                    }
                     "space_plugins" => Self::SpacePlugins(parse::<SpacePlugins>(text)?),
                     "panel_closed" => Self::PanelClosed(parse::<PanelClosed>(text)?),
                     "panel_pinned" => Self::PanelPinned(parse::<PanelPinned>(text)?),
@@ -401,6 +437,8 @@ impl sealed::Sealed for DaemonMessage {
                 check_later_pages(m).map_err(invalid_shape)?;
             }
             Self::SelectionSet(m) => validate_selection_key(&m.key).map_err(invalid_shape)?,
+            Self::DetailRowSelected(m) => validate_selection_key(&m.key).map_err(invalid_shape)?,
+            Self::DetailModalState(m) => m.validate().map_err(invalid_shape)?,
             Self::SelectionCleared(m) => validate_selection_key(&m.key).map_err(invalid_shape)?,
             Self::PageRequested(m) => m.validate().map_err(invalid_shape)?,
             _ => {}

@@ -167,6 +167,17 @@ async fn https_status_uses_headers_without_replay() {
                     })
                     .count();
                 assert_eq!(refused, 1, "{method} {status}");
+                if method == "GET" {
+                    let get = ledger.iter().find(|r| r.method == "GET").unwrap();
+                    assert_eq!(
+                        get.headers.get("mcp-protocol-version").map(String::as_str),
+                        Some("2025-11-25")
+                    );
+                    assert_eq!(
+                        get.headers.get("mcp-session-id").map(String::as_str),
+                        Some("combine-fixture")
+                    );
+                }
                 assert!(tool_posts(&ledger) <= 1);
                 assert!(!ledger.iter().any(|r| r.method == "DELETE"));
             }
@@ -175,11 +186,10 @@ async fn https_status_uses_headers_without_replay() {
 }
 
 fn initialize(request: &Request, session: bool) -> Reply {
-    let result = Reply::json(request.initialize());
     if session {
-        result.session()
+        request.initialize_session()
     } else {
-        result
+        Reply::json(request.initialize())
     }
 }
 
@@ -1428,10 +1438,20 @@ async fn stdio_reaps_healthy_session_at_ten_seconds_idle() {
     .unwrap();
     assert!(idle_from.elapsed() >= Duration::from_millis(9_900));
     assert_eq!(pipes.starts.load(Ordering::SeqCst), 1);
-    let (_cancel, call) = execution(approved, json!({}), WAIT);
-    assert_eq!(
-        runner.execute(call).await.unwrap().value["structuredContent"]["identity"],
-        1
-    );
+    // The group counts as reaped just before the runner frees its slot, and a call in between
+    // is refused.
+    let next = tokio::time::timeout(WAIT, async {
+        loop {
+            let (_cancel, call) = execution(approved.clone(), json!({}), WAIT);
+            match runner.execute(call).await {
+                Err(McpFailure::Failed) => tokio::time::sleep(Duration::from_millis(5)).await,
+                answer => break answer.unwrap(),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(next.value["structuredContent"]["identity"], 1);
+    assert_eq!(pipes.starts.load(Ordering::SeqCst), 2);
     runner.shutdown().await;
 }

@@ -153,7 +153,9 @@ it('cold-loads the original records wrapper and styles and corrects the detached
   render(show(view, records));
   const host = screen.getByTestId('view-table');
   expect(within(host).getByRole('status').textContent).toBe('Loading table…');
-  await within(host).findByRole('grid');
+  // A cold dynamic import of the records wrapper can take longer than the default 1 s under a
+  // loaded full-suite run; the assertion is that it loads, not how fast.
+  await within(host).findByRole('grid', {}, { timeout: 10_000 });
   expect(loadRecordsTable).toHaveBeenCalledTimes(1);
   expect([...observers.keys()]).toEqual([host]);
   expect(wrapper().firstElementChild?.className).toBe('records-table');

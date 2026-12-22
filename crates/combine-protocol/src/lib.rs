@@ -30,6 +30,7 @@ mod mcp;
 mod panels;
 mod plugins;
 mod results;
+mod space_management;
 mod spawn;
 mod stream;
 mod terminals;
@@ -44,6 +45,10 @@ pub use client::{
     SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
     MAX_EVENT_PAYLOAD_BYTES, MAX_IMAGE_PASTE_BYTES,
 };
+pub use client::{
+    RelatedDetailList, RelatedDetailLocator, RetireDetailModal, SelectDetailRow,
+    SelectRelatedDetail,
+};
 pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, EventCursor,
@@ -55,6 +60,7 @@ pub use daemon::{
     SelectionRefusalCode, SelectionSet, SelectionSetOutcome, SettingSaved, Spawned, Started,
     SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
+pub use daemon::{DetailModalState, DetailOutcome, DetailRowSelected, DetailRowSelectedOutcome};
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
 pub use frame::{
@@ -71,6 +77,7 @@ pub use ids::{
 };
 pub use layout::{DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, Ratio, SplitDirection};
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
+pub use panels::{detail_handle_parts, DetailModalView, DETAIL_HANDLE_PREFIX, DETAIL_TITLE_MAX};
 pub use panels::{
     ClosedPanel, CreatedBy, PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelState,
     PanelSummary, PluginPanel, RefreshKind, RenderStatus, Renderer,
@@ -83,6 +90,11 @@ pub use plugins::{
 pub use results::{
     ColumnKind, ManifestParam, ParamSource, RecordsJson, ResultAnnouncement, ResultColumn,
     ResultDescriptor, ResultJson, ResultMark, XAxis, LATER_PAGES_MAX,
+};
+pub use space_management::{
+    ClosePreviewTerminal, CloseRemainingTerminal, CloseTerminalOutcome, DependentTerminal,
+    ManagedSpace, ShellOutcome, SpaceDirectoryEntry, SpaceManagement, SpaceManagementOp,
+    SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult, TerminalAttention,
 };
 pub use spawn::{SkippedPanel, SpawnSource, TemplateInfo};
 pub use stream::{read_message, write_message};

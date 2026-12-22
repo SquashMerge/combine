@@ -143,7 +143,10 @@ pub trait HostEvents: Send + Sync {
             SessionPanels::List(list) => self.panels(host_id, list),
             SessionPanels::Reply(reply) => self.panel_reply(host_id, reply),
             SessionPanels::Append(append) => self.panel_result_append(host_id, &append),
-            SessionPanels::SelectionReply { .. } | SessionPanels::SelectionCleared(_) => {}
+            SessionPanels::SelectionReply { .. }
+            | SessionPanels::SelectionCleared(_)
+            | SessionPanels::DetailSelection { .. }
+            | SessionPanels::Detail(_) => {}
         }
     }
     fn connection(&self, name: &str, state: ConnectionState);
@@ -175,12 +178,16 @@ pub trait HostEvents: Send + Sync {
     fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
     /// Records a streaming loader appended to a panel's result, pushed with no request.
     fn panel_result_append(&self, _host_id: &HostId, _append: &PanelResultAppend) {}
+    /// A management receipt or transport failure for one enqueued operation.
+    fn management_reply(&self, _reply: super::outbound::ManagementReply) {}
 }
 
 pub struct SessionIo<'a> {
     pub host_id: &'a HostId,
     pub reader: &'a mut (dyn Read + Send),
     pub writer: &'a mut (dyn Write + Send),
+    /// Shuts down both halves of this exact link, even if another link now owns the host.
+    pub close_link: Closer,
     /// Ends the link's writes. A phase that writes from another thread calls it once its reads
     /// have ended, before it waits for that thread: a write the peer will never drain then fails
     /// instead of blocking the session's end (#142).
@@ -454,10 +461,12 @@ impl Supervisor {
             .events
             .connection(&self.name, ConnectionState::Connected);
         let end_writes = link.end_writes();
+        let close_link = link.closer();
         let end = phase.run(SessionIo {
             host_id: id,
             reader: &mut *link.reader,
             writer: &mut *link.writer,
+            close_link,
             end_writes: &*end_writes,
             events: &*self.deps.events,
         });

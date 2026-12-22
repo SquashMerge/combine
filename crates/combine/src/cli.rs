@@ -21,6 +21,7 @@ pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine approvals mcp approve-tool <label> <tool> [--config <path>]
        combine approvals mcp revoke-tool <label> <tool> [--config <path>]
        combine plugin install <dir> [--project <path>] [--config <path>]
+       combine plugin setup <github|jira|linear> [--config <daemon.json>] [--show-files]
        combine trust list [--project <path>] [--socket <path>] [--config <path>]
        combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
        combine --version";
@@ -40,6 +41,11 @@ pub enum Invocation {
         dir: PathBuf,
         project: Option<PathBuf>,
         config: Option<PathBuf>,
+    },
+    PluginSetup {
+        starter: plugins::setup::Starter,
+        config: Option<PathBuf>,
+        show_files: bool,
     },
     Trust {
         action: TrustAction,
@@ -264,8 +270,11 @@ fn parse_mcp_approvals(mut args: impl Iterator<Item = OsString>) -> Result<Invoc
 
 fn parse_plugin(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
     let Some(action) = args.next() else {
-        return Err("plugin needs install <dir>".to_string());
+        return Err("plugin needs install <dir> or setup <github|jira|linear>".to_string());
     };
+    if action == "setup" {
+        return parse_plugin_setup(args);
+    }
     if action.to_str() != Some("install") {
         return Err(format!(
             "unknown plugin action {}",
@@ -303,6 +312,43 @@ fn parse_plugin(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, 
         }),
         None => Err("plugin needs install <dir>".to_string()),
     }
+}
+
+fn parse_plugin_setup(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    let mut starter = None;
+    let mut config = None;
+    let mut show_files = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--config") if config.is_none() => {
+                let value = args
+                    .next()
+                    .filter(|value| !value.to_string_lossy().starts_with("--"))
+                    .ok_or("--config needs a value")?;
+                config = Some(PathBuf::from(value));
+            }
+            Some("--show-files") if !show_files => show_files = true,
+            Some("--config") => return Err("--config was given twice".into()),
+            Some("--show-files") => return Err("--show-files was given twice".into()),
+            Some(name) if starter.is_none() && !name.starts_with('-') => {
+                starter = Some(
+                    plugins::setup::Starter::named(name)
+                        .ok_or("plugin setup needs github, jira or linear")?,
+                );
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected setup argument {}",
+                    arg.to_string_lossy()
+                ))
+            }
+        }
+    }
+    Ok(Invocation::PluginSetup {
+        starter: starter.ok_or("plugin setup needs github, jira or linear")?,
+        config,
+        show_files,
+    })
 }
 
 fn parse_trust(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
@@ -412,6 +458,24 @@ pub fn main() -> ExitCode {
                 &dir,
                 project.as_deref(),
                 &trust_dir,
+                &mut TtyConfirm,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            ))
+        }
+        Invocation::PluginSetup {
+            starter,
+            config,
+            show_files,
+        } => {
+            let trust_dir = match plugins::trust_dir_path(config, home().as_deref()) {
+                Ok(path) => path,
+                Err(reason) => return usage_error(&reason),
+            };
+            ExitCode::from(plugins::setup::run(
+                starter,
+                &trust_dir,
+                show_files,
                 &mut TtyConfirm,
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
@@ -619,7 +683,10 @@ mod tests {
                 vec!["approvals", "list", "--config"],
                 Err("--config needs a value".into()),
             ),
-            (vec!["plugin"], Err("plugin needs install <dir>".into())),
+            (
+                vec!["plugin"],
+                Err("plugin needs install <dir> or setup <github|jira|linear>".into()),
+            ),
             (
                 vec!["plugin", "install"],
                 Err("plugin needs install <dir>".into()),
@@ -748,12 +815,54 @@ mod tests {
             "combine approvals approve <label> [--config <path>]",
             "combine approvals revoke <label> [--config <path>]",
             "combine plugin install <dir> [--project <path>] [--config <path>]",
+            "combine plugin setup <github|jira|linear> [--config <daemon.json>] [--show-files]",
             "combine trust list [--project <path>] [--socket <path>] [--config <path>]",
             "combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]",
             "combine --version",
         ] {
             assert!(USAGE.contains(form), "{form}");
         }
-        assert_eq!(USAGE.lines().count(), 14);
+        assert_eq!(USAGE.lines().count(), 15);
+    }
+
+    #[test]
+    fn plugin_setup_parses_only_starters_and_its_two_flags() {
+        use plugins::setup::Starter;
+        for (name, starter) in [
+            ("github", Starter::Github),
+            ("jira", Starter::Jira),
+            ("linear", Starter::Linear),
+        ] {
+            assert_eq!(
+                parse(args(&[
+                    "plugin",
+                    "setup",
+                    name,
+                    "--config",
+                    "/c/daemon.json",
+                    "--show-files"
+                ])),
+                Ok(Invocation::PluginSetup {
+                    starter,
+                    config: Some("/c/daemon.json".into()),
+                    show_files: true,
+                }),
+            );
+        }
+        for tail in [
+            vec![],
+            vec!["Linear"],
+            vec!["./linear"],
+            vec!["linear", "jira"],
+            vec!["linear", "--project", "/p"],
+            vec!["linear", "--yes"],
+            vec!["linear", "--show-files", "--show-files"],
+            vec!["linear", "--config", "--show-files"],
+            vec!["linear", "--config", "/p", "--config", "/q"],
+        ] {
+            let mut command = vec!["plugin", "setup"];
+            command.extend(tail);
+            assert!(parse(args(&command)).is_err(), "{command:?}");
+        }
     }
 }

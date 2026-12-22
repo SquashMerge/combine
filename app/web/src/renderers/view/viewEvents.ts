@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef } from 'react';
 import type { BoundOn } from './binder';
 import { normalizeViewKey } from './viewInteraction';
-import type { ViewGesture, ViewInteraction } from './viewInteraction';
+import type { SelectionValue, ViewGesture, ViewInteraction, ViewRowGesture } from './viewInteraction';
 import type { ViewVisibility, VisibilitySite } from './viewVisibility';
 
 export const ViewInteractionContext = createContext<ViewInteraction | undefined>(undefined);
@@ -14,6 +14,38 @@ export type ViewKeyIntent = 'activate' | 'clear' | 'authored';
 const boundaries = new WeakSet<Element>();
 const links = new WeakSet<Element>();
 const events = ['click', 'dblclick', 'contextmenu', 'keydown'] as const;
+type RestoreRow = (value: SelectionValue, current: () => boolean, fallback: () => void) => boolean;
+interface CollectionSite {
+  key: string;
+  restore: RestoreRow;
+  focusControl?(): boolean;
+}
+const collections = new WeakMap<HTMLElement, CollectionSite>();
+
+export function registerViewRows(element: HTMLElement, site: CollectionSite): () => void {
+  collections.set(element, site);
+  return () => { collections.delete(element); };
+}
+
+export function viewRowSite(row: HTMLElement): string | undefined {
+  const collection = row.closest<HTMLElement>('[data-view-rows]');
+  return collection === null ? undefined : collections.get(collection)?.key;
+}
+
+export function findViewRows(draw: HTMLElement, key: string): HTMLElement | null {
+  for (const element of draw.querySelectorAll<HTMLElement>('[data-view-rows]')) {
+    if (collections.get(element)?.key === key && viewElementIsLive(element)) return element;
+  }
+  return null;
+}
+
+export function restoreViewRow(collection: HTMLElement, value: SelectionValue, current: () => boolean, fallback: () => void): boolean {
+  return viewElementIsLive(collection) && collections.get(collection)?.restore(value, current, fallback) === true;
+}
+
+export function focusViewRowsControl(collection: HTMLElement): boolean {
+  return viewElementIsLive(collection) && collections.get(collection)?.focusControl?.() === true;
+}
 
 export function registerViewBoundary(element: Element): () => void {
   boundaries.add(element);
@@ -92,6 +124,10 @@ export function plainViewKey(event: KeyboardEvent): boolean {
   return !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && !event.isComposing;
 }
 
+export function isTrustedViewInput(event: ViewEvent): boolean {
+  return event.isTrusted;
+}
+
 export function viewPointerTrigger(event: MouseEvent): ViewGesture | null {
   if (event.type === 'contextmenu') return { kind: 'context_menu' };
   if (event.button !== 0) return null;
@@ -105,14 +141,21 @@ export function claimViewEvent(event: ViewEvent, preserveDefault = false): void 
   event.stopPropagation();
 }
 
+/** Only a top-level row's own, unambiguous setter can describe the row for detail admission. */
+export function offersRowDetail(interaction: ViewInteraction | undefined, on: BoundOn | undefined, at: string): boolean {
+  if (interaction?.detailRows !== true || interaction.selection === undefined || !/^\/(?:0|[1-9]\d*)$/.test(at)) return false;
+  const setters = on?.click?.filter((action) => action.type === 'select') ?? [];
+  return setters.length === 1 && setters[0]!.value === `${at}${interaction.selection.pointer}`;
+}
+
 /** Resolve actions from the current bound site, after native event ownership has been checked. */
 export function dispatchViewEvent(
   interaction: ViewInteraction | undefined, on: BoundOn | undefined, event: ViewEvent,
-  intent: ViewKeyIntent = 'authored',
+  intent: ViewKeyIntent = 'authored', row?: Omit<ViewRowGesture, 'via'>,
 ): boolean {
   if (interaction?.enabled() !== true) return false;
   // Collection Enter uses the original keydown even when it runs the item's click actions.
-  const trustedInput = event.isTrusted;
+  const trustedInput = isTrustedViewInput(event);
   let trigger: ViewGesture | null;
   if (event instanceof KeyboardEvent) {
     const key = normalizeViewKey(event);
@@ -137,7 +180,11 @@ export function dispatchViewEvent(
     && event.target.closest('summary') !== null;
   claimViewEvent(event, summaryClick);
   if (actions !== undefined) {
-    interaction.send({ kind: 'actions', trigger, actions, ...(trustedInput ? { trustedInput: true } : {}) });
+    const via = row !== undefined && offersRowDetail(interaction, on, row.at) && document.activeElement === row.element
+      ? (trigger.kind === 'click' ? 'click' : intent === 'activate' ? 'enter' : undefined) : undefined;
+    interaction.send({ kind: 'actions', trigger, actions,
+      ...(trustedInput ? { trustedInput: true } : {}),
+      ...(row !== undefined && via !== undefined ? { row: { ...row, via } } : {}) });
   }
   return true;
 }

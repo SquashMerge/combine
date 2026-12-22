@@ -4208,7 +4208,14 @@ fn a_refused_watch_keeps_the_existing_watch_offered_its_dependent_results() {
         Outcome::Applied { .. }
     ));
     assert!(world.engine.wait_for_runs(3));
-    assert_eq!(world.quiet_panels(), None);
+    // The watcher can report the setup's own writes late, which pushes the panels once more.
+    let settled = Instant::now() + ANSWER_WAIT;
+    while world.quiet_panels().is_some() {
+        assert!(
+            Instant::now() < settled,
+            "the settled panels kept being pushed"
+        );
+    }
     refused_watch(&mut world.client, 851);
     world.finish(2, &log_result(1));
     // A positive wait: validation, completion and the push all follow the loader's reply, so
@@ -6236,6 +6243,7 @@ fn the_largest_result_reply_fits_one_frame() {
         records: Some(0),
         errors: Some(0),
         bytes: text.len(),
+        row_refs: None,
         text: Arc::from(text.as_str()),
         descriptor_hash: descriptor_hash(&descriptor),
         descriptor: Arc::new(RunDescriptor::Registry(descriptor)),
@@ -6557,6 +6565,8 @@ fn get_execution_manifest_shows_what_the_cli_shows() {
     world.panel("c", "jira@1/log");
     world.watch();
 
+    // `also` lists only the panels that already have a manifest, so wait for `b` first.
+    world.wait_manifest("b");
     let manifest = world.wait_manifest("a");
     let status = world.mcp.tool("panel_status", json!({"panel": "a"}));
     assert!(!status.is_error, "{:?}", status.body);

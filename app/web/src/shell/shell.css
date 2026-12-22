@@ -930,6 +930,12 @@ li[data-dimmed="true"] > .terminal-entry .name {
   margin: 0 0 16px;
 }
 
+.confirm-details {
+  max-height: 45vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .confirm-actions {
   display: flex;
   justify-content: flex-end;
@@ -957,6 +963,99 @@ li[data-dimmed="true"] > .terminal-entry .name {
 
 .records-modal-backdrop {
   padding-top: 8vh;
+}
+
+.detail-modal-backdrop,
+.detail-approval-backdrop {
+  box-sizing: border-box;
+  align-items: center;
+  padding: 12px;
+}
+
+.detail-modal {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(960px, 100%);
+  max-height: 100%;
+  min-width: 0;
+  padding: 16px;
+  gap: 8px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 12px;
+}
+
+.detail-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.detail-modal-header h2 {
+  min-width: 0;
+  max-height: 24vh;
+  margin: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 18px;
+  line-height: 26px;
+}
+
+.detail-modal-header button {
+  flex: none;
+}
+
+.detail-modal-tabs {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  padding: 2px;
+  overflow-x: auto;
+}
+
+.detail-modal-tabs button {
+  flex: none;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+}
+
+.detail-modal-tabs button[aria-selected="true"] {
+  background: var(--raised);
+  color: var(--text);
+}
+
+.detail-modal-body {
+  min-height: 0;
+  min-width: 0;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+.detail-modal-body > .data-panel {
+  height: auto;
+  overflow: visible;
+}
+
+.detail-modal-body .combine-view__diff-body {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.detail-modal-body .combine-view__diff-code {
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.detail-approval-backdrop .approve-sheet {
+  box-sizing: border-box;
+  max-height: 100%;
+  overflow: auto;
 }
 
 .records-modal h2 {

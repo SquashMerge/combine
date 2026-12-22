@@ -10,6 +10,8 @@
     "active": true,
     "targets": ["app"],
     "icon": ["icons/icon.png", "icons/icon.icns"],
-    "macOS": { "signingIdentity": "-" }
+    "resources": { "../../LICENSE": "LICENSE", "../../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt" },
+    "macOS": { "signingIdentity": "-" },
+    "linux": { "deb": { "depends": ["xdg-utils"] } }
   }
 }

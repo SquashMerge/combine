@@ -14,6 +14,7 @@ use crate::layout::LayoutOp;
 use crate::mcp::{Mcp, McpCaller};
 use crate::panels::{PanelError, RenderStatus};
 use crate::plugins::{CreateParams, ScalarValue};
+use crate::space_management::SpaceManagement;
 use crate::spawn::SpawnSource;
 
 /// The client's first frame. See the handshake in [`crate::client_handshake`].
@@ -439,12 +440,21 @@ impl<'de> Deserialize<'de> for PanelRefreshProvenance {
 /// `target_generation` when announced. The daemon chooses the target: a client target
 /// requires its exact current generation, while a shared target also accepts omission.
 /// The daemon answers at admission, not when the loader finishes.
+///
+/// With no `result_id` (protocol 23), it asks to retry a panel the client holds no result
+/// for, such as one whose first run failed: only a `gesture`, whose `target_generation` is the
+/// `failed_generation` the panel was shown with. A placed panel's retry also names the
+/// `revision` it was shown failing; a private handle, which names one target for its life,
+/// names none. A named draw carries no `revision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestPanelRefresh {
     pub request: RequestId,
     pub space: String,
     pub panel: String,
-    pub result_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_generation: Option<u64>,
     pub provenance: PanelRefreshProvenance,
@@ -460,21 +470,45 @@ impl RequestPanelRefresh {
             request: RequestId,
             space: String,
             panel: String,
-            result_id: u64,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            result_id: Option<u64>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            revision: Option<u64>,
             #[serde(default, deserialize_with = "deserialize_present")]
             target_generation: Option<u64>,
             provenance: PanelRefreshProvenance,
         }
 
         let frame: Frame = parse(text)?;
-        Ok(Self {
+        let message = Self {
             request: frame.request,
             space: frame.space,
             panel: frame.panel,
             result_id: frame.result_id,
+            revision: frame.revision,
             target_generation: frame.target_generation,
             provenance: frame.provenance,
-        })
+        };
+        message.validate().map_err(|detail| bad_json(&detail))?;
+        Ok(message)
+    }
+
+    /// A refresh that names no drawn result is a retry: a gesture naming the failed run's
+    /// target generation. Only a retry names a revision.
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.result_id.is_some() {
+            if self.revision.is_some() {
+                return Err("a refresh with result_id can't carry revision");
+            }
+            return Ok(());
+        }
+        if self.target_generation.is_none() {
+            return Err("a refresh without result_id must name the failed target_generation");
+        }
+        if self.provenance != PanelRefreshProvenance::Gesture {
+            return Err("a refresh without result_id must be a gesture");
+        }
+        Ok(())
     }
 }
 
@@ -651,6 +685,177 @@ impl SetSelection {
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// A gesture with the original, unmerged row position in the connection's offered draw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectDetailRow {
+    #[serde(rename = "type", skip_serializing)]
+    tag: DetailRowTag,
+    pub request: RequestId,
+    pub space: String,
+    pub key: String,
+    pub value: SelectionJson,
+    pub source_panel: String,
+    pub first_result_id: u64,
+    pub row_result_id: u64,
+    pub row_index: u16,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DetailRowTag {
+    SelectDetailRow,
+}
+
+impl SelectDetailRow {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        request: RequestId,
+        space: String,
+        key: String,
+        value: SelectionJson,
+        source_panel: String,
+        first_result_id: u64,
+        row_result_id: u64,
+        row_index: u16,
+        target_generation: Option<u64>,
+    ) -> Self {
+        Self {
+            tag: DetailRowTag::SelectDetailRow,
+            request,
+            space,
+            key,
+            value,
+            source_panel,
+            first_result_id,
+            row_result_id,
+            row_index,
+            target_generation,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        validate_selection_key(&self.key)?;
+        if self.value.is_null() {
+            return Err("a detail gesture needs a non-null value");
+        }
+        if self.row_index >= 1000 {
+            return Err("row_index must be less than 1000");
+        }
+        Ok(())
+    }
+}
+
+/// A locator in the unmerged first result of a starter detail View, not a selection value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectRelatedDetail {
+    #[serde(rename = "type", skip_serializing)]
+    tag: DetailRowTag,
+    pub request: RequestId,
+    pub space: String,
+    pub source_panel: String,
+    pub first_result_id: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_generation: Option<u64>,
+    #[serde(deserialize_with = "related_locator")]
+    pub related: RelatedDetailLocator,
+}
+
+fn related_locator<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RelatedDetailLocator, D::Error> {
+    let raw = <&RawValue>::deserialize(deserializer)?;
+    if !raw.get().starts_with('{') {
+        return Err(serde::de::Error::custom(
+            "related locator must be an object",
+        ));
+    }
+    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelatedDetailLocator {
+    pub list: RelatedDetailList,
+    pub index: u8,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_activation: Option<RequestId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelatedDetailList {
+    Detail,
+    Record,
+}
+
+impl SelectRelatedDetail {
+    pub fn new(
+        request: RequestId,
+        space: String,
+        source_panel: String,
+        first_result_id: u64,
+        target_generation: Option<u64>,
+        related: RelatedDetailLocator,
+    ) -> Self {
+        Self {
+            tag: DetailRowTag::SelectDetailRow,
+            request,
+            space,
+            source_panel,
+            first_result_id,
+            target_generation,
+            related,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.related.index >= 32 {
+            return Err("related index must be less than 32");
+        }
+        Ok(())
+    }
+}
+
+/// Withdraws a modal on the connection that owns it. There is no reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RetireDetailModal {
+    pub space: String,
+    pub activation: RequestId,
+}
+
+impl RetireDetailModal {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            space: String,
+            activation: RequestId,
+        }
+        let Frame {
+            space, activation, ..
+        } = parse(text)?;
+        Ok(Self { space, activation })
     }
 }
 
@@ -835,6 +1040,7 @@ pub enum ClientMessage {
     MutateLayout(MutateLayout),
     ListTemplates(ListTemplates),
     SpawnTerminal(SpawnTerminal),
+    SpaceManagement(SpaceManagement),
     GetPanel(GetPanel),
     GetPanelResult(GetPanelResult),
     GetKind(GetKind),
@@ -843,6 +1049,10 @@ pub enum ClientMessage {
     CreateAndPlace(CreateAndPlace),
     SaveSetting(SaveSetting),
     SetSelection(SetSelection),
+    SelectDetailRow(SelectDetailRow),
+    #[serde(rename = "select_detail_row")]
+    SelectRelatedDetail(SelectRelatedDetail),
+    RetireDetailModal(RetireDetailModal),
     RequestPage(RequestPage),
     RequestPanelRefresh(RequestPanelRefresh),
     EmitEvent(EmitEvent),
@@ -886,6 +1096,7 @@ impl ClientMessage {
             Self::MutateLayout(_) => "mutate_layout",
             Self::ListTemplates(_) => "list_templates",
             Self::SpawnTerminal(_) => "spawn_terminal",
+            Self::SpaceManagement(_) => "space_management",
             Self::GetPanel(_) => "get_panel",
             Self::GetPanelResult(_) => "get_panel_result",
             Self::GetKind(_) => "get_kind",
@@ -894,6 +1105,8 @@ impl ClientMessage {
             Self::CreateAndPlace(_) => "create_and_place",
             Self::SaveSetting(_) => "save_setting",
             Self::SetSelection(_) => "set_selection",
+            Self::SelectDetailRow(_) | Self::SelectRelatedDetail(_) => "select_detail_row",
+            Self::RetireDetailModal(_) => "retire_detail_modal",
             Self::RequestPage(_) => "request_page",
             Self::RequestPanelRefresh(_) => "request_panel_refresh",
             Self::EmitEvent(_) => "emit_event",

@@ -385,6 +385,7 @@ struct Writing {
 #[derive(Debug)]
 struct SpaceState {
     loaded: bool,
+    pending_reads: usize,
     disk: SpaceLayout,
     current: SpaceLayout,
     origins: Origins,
@@ -426,6 +427,7 @@ impl SpaceState {
         let layout = default_layout();
         SpaceState {
             loaded: false,
+            pending_reads: 1,
             origins: identity_origins(&layout),
             disk: layout.clone(),
             current: layout,
@@ -1009,7 +1011,8 @@ impl Layouts {
 
     /// A change event arrived for `space`: read it again.
     pub fn apply_change(&mut self, space: &SpaceId) {
-        if self.spaces.contains_key(space) {
+        if let Some(state) = self.spaces.get_mut(space) {
+            state.pending_reads += 1;
             self.effects.push(LayoutEffect::Read {
                 space: space.clone(),
             });
@@ -1017,6 +1020,13 @@ impl Layouts {
     }
 
     pub fn apply_read(&mut self, space: &SpaceId, read: LayoutRead, now: Millis) {
+        if let Some(state) = self.spaces.get_mut(space) {
+            state.pending_reads = state.pending_reads.saturating_sub(1);
+        }
+        self.accept_read(space, read, now);
+    }
+
+    fn accept_read(&mut self, space: &SpaceId, read: LayoutRead, now: Millis) {
         let Some(state) = self.spaces.get_mut(space) else {
             return;
         };
@@ -1059,7 +1069,7 @@ impl Layouts {
         if state.pending.is_some() {
             state.arm_deadline(now, timing);
         }
-        self.apply_read(space, read, now);
+        self.accept_read(space, read, now);
     }
 
     /// Applies `ops` for `conn`, which must be watching `space` at revision `base`.
@@ -1145,6 +1155,7 @@ impl Layouts {
             let reread = self.spaces.get_mut(&space).is_some_and(|state| {
                 if state.unread {
                     state.deadline = None;
+                    state.pending_reads += 1;
                 }
                 state.unread
             });
@@ -1317,5 +1328,15 @@ impl Layouts {
             .get(space)
             .filter(|state| state.loaded)
             .map(SpaceState::status)
+    }
+
+    /// The current tree only when it is backed by a usable read. A write error alone
+    /// doesn't invalidate a known tree.
+    pub fn authoritative(&self, space: &SpaceId) -> Option<&SpaceLayout> {
+        let state = self
+            .spaces
+            .get(space)
+            .filter(|state| state.usable() && state.pending_reads == 0)?;
+        Some(&state.current)
     }
 }

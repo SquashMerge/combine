@@ -173,7 +173,8 @@ fn a_direct_automatic_refresh_neither_matches_an_event_nor_counts_a_drop() {
             request,
             space: world.space.0.clone(),
             panel: id.clone(),
-            result_id,
+            result_id: Some(result_id),
+            revision: None,
             target_generation: None,
             provenance: PanelRefreshProvenance::Automatic,
         }));

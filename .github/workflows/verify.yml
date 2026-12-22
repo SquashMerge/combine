@@ -238,6 +238,13 @@ jobs:
           npm ci --prefix app/web --ignore-scripts
           npm run --prefix app/web check
 
+      # `verify` checks this on macOS; the release builds check it on Linux too, so a file that only
+      # a Mac can reproduce must fail here and not at a release.
+      - name: "tools: third-party notices are the same on Linux"
+        run: |
+          cargo fetch --locked
+          python3 -I -B tools/notices/build_notices.py --check
+
       - name: Save the cargo registry
         if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

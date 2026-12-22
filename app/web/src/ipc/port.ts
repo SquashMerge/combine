@@ -5,6 +5,10 @@ import type { HostsSnapshot } from '../model/hosts';
 import type { DecimalU64, HostId, TermId } from '../model/ids';
 import type { LayoutEvent, LayoutOp } from '../model/layout';
 import type {
+  DetailScope,
+  DetailOutcome,
+  DetailSource,
+  DetailView,
   ExecutionManifest,
   PageOutcome,
   PanelEmitOutcome,
@@ -17,9 +21,13 @@ import type {
   RenderReport,
   ScalarValue,
   SelectionMutation,
+  RelatedDetailSource,
+  RelatedSelectionMutation,
+  SelectionReply,
 } from '../model/panels';
 import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
+import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
 import type { ActionSession, PromptOutcome } from '../model/terminalActions';
 
 export type Unsubscribe = () => void;
@@ -59,6 +67,16 @@ export interface LayoutPort {
 export interface SpawnPort {
   listTemplates(hostId: HostId, space: string): Promise<TemplateList>;
   spawnTerminal(hostId: HostId, space: string, source: SpawnSource): Promise<SpawnedTerminal>;
+}
+
+export interface SpaceManagementPort {
+  /** Cancel a read or fence a gesture before enqueue; a sent mutation continues to its receipt. */
+  request(
+    target: ManagementTarget,
+    op: ManagementOp,
+    options?: { signal?: AbortSignal; isCurrent?: () => boolean },
+  ): Promise<ManagementResult>;
+  hostsChanged(snapshot: HostsSnapshot): void;
 }
 
 export interface TerminalActionPort {
@@ -130,6 +148,11 @@ export interface OpenUrlPort {
 }
 
 export interface PanelPort {
+  /** A gesture-only stream, bound to the captured native registration before enqueue. */
+  beginDetail?(
+    scope: DetailScope, source: DetailSource | RelatedDetailSource,
+    onState: (views: readonly DetailView[]) => void, onOutcome?: (outcome: DetailOutcome) => void,
+  ): DetailActivation;
   /** Resolves once queued, not applied. Outcomes arrive on onPanelsEvent. */
   setSelection(mutation: SelectionMutation): Promise<DecimalU64>;
   onPanelsEvent(listener: (event: PanelsEvent) => void): Promise<Unsubscribe>;
@@ -189,4 +212,25 @@ export interface PanelPort {
   ): Promise<{ approved: boolean }>;
   /** Resolves true when the command was accepted, false otherwise; never rejects. */
   reportRender(hostId: HostId, report: RenderReport): Promise<boolean>;
+}
+
+export interface DetailPanelPort extends Pick<PanelPort, 'fetchExecutionManifest' | 'approvePanel' | 'requestPanelRefresh'> {
+  fetchResult(...args: [...Parameters<PanelPort['fetchResult']>, signal?: AbortSignal]): Promise<PanelResultContent>;
+  fetchKind(...args: [...Parameters<PanelPort['fetchKind']>, signal?: AbortSignal]): Promise<JsonObject>;
+  requestPage(...args: [...Parameters<PanelPort['requestPage']>, signal?: AbortSignal]): Promise<PageOutcome>;
+}
+
+export interface DetailActivation {
+  readonly port: DetailPanelPort;
+  readonly activation: DecimalU64 | undefined;
+  /** Ordinary rows may fall back to selection alone. A disarmed related proof never sends. */
+  enqueue(mutation: SelectionMutation | RelatedSelectionMutation, admit: () => boolean): Promise<DecimalU64>;
+  /** Called by the ordinary selection intake after accepting and reducing the receipt. */
+  receipt(reply: SelectionReply): void;
+  /** Resolves only with an adopted, still current snapshot. */
+  adopt(isCurrent: () => boolean): Promise<readonly DetailView[]>;
+  /** Consumes the UI focus claim before the original activation deadline, using the latest state. */
+  claim(): readonly DetailView[] | null;
+  isLive(): boolean;
+  retire(): void;
 }

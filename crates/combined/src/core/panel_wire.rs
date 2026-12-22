@@ -71,6 +71,7 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
                     manifest_hash: None,
                     announcement: None,
                     selection_empty: false,
+                    failed_generation: None,
                 }),
             ),
         },
@@ -109,6 +110,26 @@ fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
         manifest_hash: announced.manifest_hash.clone(),
         announcement: announced.result.as_ref().map(result_announcement),
         selection_empty: announced.selection_empty,
+        failed_generation: announced.failed_generation,
+    }
+}
+
+impl PanelAnnouncement {
+    pub(crate) fn detail_view(&self, title: &str) -> combine_protocol::DetailModalView {
+        use crate::core::panel_file::clip_text;
+        combine_protocol::DetailModalView {
+            panel: self.panel.clone(),
+            title: clip_text(title, combine_protocol::DETAIL_TITLE_MAX).to_owned(),
+            state: self.state,
+            error: self.error.as_ref().map(|(code, message)| PanelError {
+                code: code.clone(),
+                message: clip_text(message, combine_protocol::MAX_ERROR_DETAIL).to_owned(),
+                line: None,
+                column: None,
+                snippet: None,
+            }),
+            plugin: plugin_panel(self),
+        }
     }
 }
 

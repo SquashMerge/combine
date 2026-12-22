@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { KeyboardEvent } from 'react';
 import type { PanelPort } from '../ipc/port';
 import type { HostId } from '../model/ids';
 import { sheetLines } from '../model/approval';
 import { type ExecutionManifest, PanelRequestError } from '../model/panels';
+import { viewElementIsLive } from '../renderers/view/viewEvents';
 
 interface ApproveSheetProps {
   hostId: HostId;
   space: string;
   panel: string;
-  port: PanelPort;
+  port: Pick<PanelPort, 'fetchExecutionManifest' | 'approvePanel'>;
+  /** Detail owns focus restoration and can withdraw the sheet without restoring focus. */
+  detail?: boolean;
   /** The sheet is done: cancelled, or approved. */
   onClose: () => void;
 }
@@ -31,9 +35,11 @@ function errorText(cause: unknown): string {
  * What approving a plugin panel would approve, as `combine trust approve` shows it. Approve sends
  * the hash of the manifest shown here, so a manifest that moved on is refused, not approved.
  */
-export function ApproveSheet({ hostId, space, panel, port, onClose }: ApproveSheetProps) {
+export function ApproveSheet({ hostId, space, panel, port, onClose, detail }: ApproveSheetProps) {
   const [step, setStep] = useState<Step>({ kind: 'reading' });
   const cancel = useRef<HTMLButtonElement>(null);
+  const dialog = useRef<HTMLDivElement>(null);
+  const backdrop = useRef<{ pointer: number; released: boolean } | null>(null);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -47,9 +53,21 @@ export function ApproveSheet({ hostId, space, panel, port, onClose }: ApproveShe
     const previous = document.activeElement;
     cancel.current?.focus();
     return () => {
-      if (previous instanceof HTMLElement) previous.focus();
+      if (!detail && previous instanceof HTMLElement) previous.focus();
     };
-  }, []);
+  }, [detail]);
+  useEffect(() => {
+    if (!detail) return;
+    function onKey(event: globalThis.KeyboardEvent) {
+      if (event.defaultPrevented || (event.target instanceof Node && dialog.current?.contains(event.target))) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      } else trapDialogTab(event, dialog.current, cancel.current);
+    }
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [detail, onClose]);
 
   const read = useCallback(() => {
     setStep({ kind: 'reading' });
@@ -89,18 +107,36 @@ export function ApproveSheet({ hostId, space, panel, port, onClose }: ApproveShe
   const canApprove = (step.kind === 'ready' || step.kind === 'failed') && step.lines !== null;
   return (
     <div
-      className="confirm-backdrop"
+      className={detail ? 'confirm-backdrop detail-approval-backdrop' : 'confirm-backdrop'}
       onKeyDown={(event) => {
+        if (event.defaultPrevented) return;
         if (event.key === 'Escape') {
           event.preventDefault();
+          if (detail) event.stopPropagation();
           onClose();
-        }
+        } else if (detail) trapDialogTab(event, dialog.current, cancel.current);
       }}
+      onPointerDown={detail ? (event) => {
+        backdrop.current = event.button === 0 && event.target === event.currentTarget
+          ? { pointer: event.pointerId, released: false } : null;
+      } : undefined}
+      onPointerUp={detail ? (event) => {
+        const attempt = backdrop.current;
+        if (attempt !== null) attempt.released = attempt.pointer === event.pointerId && event.target === event.currentTarget;
+      } : undefined}
+      onPointerCancel={detail ? () => { backdrop.current = null; } : undefined}
       onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target !== event.currentTarget) return;
+        if (!detail) { onClose(); return; }
+        event.preventDefault();
+        event.stopPropagation();
+        const close = backdrop.current?.released === true;
+        backdrop.current = null;
+        if (close) onClose();
       }}
     >
       <div
+        ref={dialog}
         className="confirm-close approve-sheet"
         role="dialog"
         aria-modal="true"
@@ -144,4 +180,24 @@ export function ApproveSheet({ hostId, space, panel, port, onClose }: ApproveShe
       </div>
     </div>
   );
+}
+
+/** Only the top dialog receives Tab; negative tab stops can still be focused explicitly. */
+export function trapDialogTab(
+  event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'defaultPrevented' | 'preventDefault'>,
+  dialog: HTMLElement | null,
+  fallback: HTMLElement | null,
+): void {
+  if (event.key !== 'Tab' || event.defaultPrevented || dialog === null) return;
+  const candidates = [...dialog.querySelectorAll<HTMLElement>(
+    'button, a[href], input, select, textarea, summary, [tabindex], [contenteditable="true"]',
+  )].filter((item) => item.tabIndex >= 0 && !item.matches(':disabled') && viewElementIsLive(item));
+  const first = candidates[0];
+  const last = candidates.at(-1);
+  const active = document.activeElement;
+  if (first === undefined || !candidates.some((item) => item === active)
+    || (event.shiftKey ? active === first : active === last)) {
+    event.preventDefault();
+    (event.shiftKey ? last ?? fallback : first ?? fallback)?.focus();
+  }
 }

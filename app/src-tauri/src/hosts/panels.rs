@@ -1,11 +1,13 @@
 //! Where a host's panel replies go, including refusals and the end of a session.
 
-use super::outbound::{PendingDraw, PendingSelection};
+use super::outbound::{DetailDelivery, PendingDraw, PendingSelection};
 use combine_protocol::{
-    ErrorCode, EventCursor, ExecutionManifest, Kind, PageRequested, Panel, PanelApproved,
-    PanelClosed, PanelCreated, PanelPinned, PanelRefreshRequestedOutcome, PanelReopened,
-    PanelResult, RequestId, SelectionCleared, SelectionSetOutcome, SettingSaved,
+    DaemonMessage, DetailModalView, DetailOutcome, ErrorCode, EventCursor, ExecutionManifest, Kind,
+    PageRequested, Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
+    PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened, PanelResult, RequestId,
+    SelectionCleared, SelectionSetOutcome, SettingSaved,
 };
+use serde::Serialize;
 
 /// Ordered, registration-scoped panel traffic, independent of the currently watched space.
 #[derive(Debug, Clone)]
@@ -18,6 +20,101 @@ pub enum SessionPanels {
         outcome: SelectionOutcome,
     },
     SelectionCleared(SelectionCleared),
+    DetailSelection {
+        pending: PendingSelection,
+        outcome: SelectionOutcome,
+        admission: Option<DetailDelivery>,
+    },
+    Detail(DetailDelivery),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailOperation {
+    GetPanelResult,
+    GetKind,
+    GetExecutionManifest,
+    ApprovePanel,
+    RequestPanelRefresh,
+    RequestPage,
+}
+
+#[derive(Debug, Clone)]
+pub enum DetailEvent {
+    Admission {
+        mutation: String,
+        request: RequestId,
+        detail_outcome: Option<DetailOutcome>,
+    },
+    State(Vec<DetailModalView>),
+    Reply {
+        call_id: u32,
+        reply: DetailReply,
+    },
+    Error {
+        call_id: u32,
+        operation: DetailOperation,
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum DetailReply {
+    Result(PanelResult),
+    Kind(Kind),
+    Manifest(ExecutionManifest),
+    Approved(PanelApproved),
+    Refresh(PanelRefreshRequested),
+    Page(PageRequested),
+}
+
+pub(super) enum PanelTraffic {
+    Detail(DetailReply),
+    Ordinary(DaemonMessage),
+}
+
+impl PanelTraffic {
+    /// Panel replies in the reserved native request range must never reach a public consumer,
+    /// even when the registration no longer has an owner for them. Other protocols, including
+    /// space management, do not use the panel's request range to choose a recipient.
+    pub(super) fn classify(message: DaemonMessage) -> Self {
+        use super::outbound::is_private_request;
+        Self::Detail(match message {
+            DaemonMessage::PanelResult(reply) if is_private_request(reply.request) => {
+                DetailReply::Result(reply)
+            }
+            DaemonMessage::Kind(reply) if is_private_request(reply.request) => {
+                DetailReply::Kind(reply)
+            }
+            DaemonMessage::ExecutionManifest(reply) if is_private_request(reply.request) => {
+                DetailReply::Manifest(reply)
+            }
+            DaemonMessage::PanelApproved(reply) if is_private_request(reply.request) => {
+                DetailReply::Approved(reply)
+            }
+            DaemonMessage::PanelRefreshRequested(reply) if is_private_request(reply.request) => {
+                DetailReply::Refresh(reply)
+            }
+            DaemonMessage::PageRequested(reply) if is_private_request(reply.request) => {
+                DetailReply::Page(reply)
+            }
+            ordinary => return Self::Ordinary(ordinary),
+        })
+    }
+}
+
+impl DetailReply {
+    pub(super) fn request(&self) -> RequestId {
+        match self {
+            Self::Result(reply) => reply.request,
+            Self::Kind(reply) => reply.request,
+            Self::Manifest(reply) => reply.request,
+            Self::Approved(reply) => reply.request,
+            Self::Refresh(reply) => reply.request,
+            Self::Page(reply) => reply.request,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

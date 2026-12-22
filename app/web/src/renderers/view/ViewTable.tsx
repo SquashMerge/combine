@@ -11,7 +11,7 @@ import { drawPiece, isPiece, pieceKey, pieceText, syncPieceInteraction } from '.
 import type { PieceInteraction, PieceNode } from './pieces';
 import { refreshViewTooltip, useViewTooltipOn } from './tooltip';
 import {
-  dispatchViewEvent, updateViewVisibility, viewElementIsLive, ViewInteractionContext, ViewVisibilityContext,
+  dispatchViewEvent, offersRowDetail, registerViewRows, updateViewVisibility, viewElementIsLive, ViewInteractionContext, ViewVisibilityContext,
 } from './viewEvents';
 import type { ViewVisibility, VisibilitySite } from './viewVisibility';
 
@@ -304,10 +304,17 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       collection: hooked ? {
         enabled: () => !disposed && !waitingForLayout && hasGeometry() && viewElementIsLive(host)
           && committed?.interaction?.enabled() === true,
-        pointer: ({ rowId }, event) =>
-          dispatchViewEvent(committed?.interaction, committed?.projection.rows.get(rowId)?.on, event),
-        key: ({ rowId }, event, intent) =>
-          dispatchViewEvent(committed?.interaction, committed?.projection.rows.get(rowId)?.on, event, intent),
+        focusBeforeDetail: ({ rowId }) => {
+          const snapshot = committed;
+          if (!offersRowDetail(snapshot?.interaction, snapshot?.projection.rows.get(rowId)?.on, rowId)) return undefined;
+          return () => committed?.records === snapshot?.records;
+        },
+        pointer: ({ rowId }, event, element) =>
+          dispatchViewEvent(committed?.interaction, committed?.projection.rows.get(rowId)?.on, event, 'authored',
+            element === undefined ? undefined : { at: rowId, element, record: resolvePointer(committed?.records, rowId) }),
+        key: ({ rowId }, event, intent, element) =>
+          dispatchViewEvent(committed?.interaction, committed?.projection.rows.get(rowId)?.on, event, intent,
+            element === undefined ? undefined : { at: rowId, element, record: resolvePointer(committed?.records, rowId) }),
         textColumn: (shown) => shown.find(({ id }) => displayed?.textColumns.has(id))?.id,
         matchesSelection: ({ rowId }) => committed !== null &&
           matchesViewSelection(committed.records, committed.interaction?.selection, rowId),
@@ -387,7 +394,20 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
     disclosures.forEach((details) => details.addEventListener('toggle', onSizeOrToggle));
     sync.current = update;
     update(false);
+    const unregister = registerViewRows(host, {
+      key: `table:${path}`,
+      restore(held, current) {
+        if (!current()) return false;
+        update(true);
+        const selection = committed?.interaction?.selection;
+        if (selection === undefined || !current()) return false;
+        return table?.live.focusCollectionRow((rowId) => committed !== null && /^\/\d+$/.test(rowId)
+          && matchesViewSelection(committed.records, { ...selection, held }, rowId)) ?? false;
+      },
+      focusControl: () => table?.live.focusCollectionControl() === true,
+    });
     return () => {
+      unregister();
       disposed = true;
       observer.disconnect();
       visibilityObserver?.disconnect();
@@ -403,10 +423,10 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       setScroller(null);
       retireDropped(true);
     };
-  }, [factory, hooked]);
+  }, [factory, hooked, path]);
 
   return (
-    <div className="combine-view__table" data-testid="view-table" ref={hostRef}>
+    <div className="combine-view__table" data-testid="view-table" data-view-rows="" ref={hostRef}>
       {factory === null && <p role="status">Loading table…</p>}
       {pageEnd != null && scroller !== null && createPortal(pageEnd, scroller)}
     </div>

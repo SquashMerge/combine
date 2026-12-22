@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use combine_protocol::{Display, Fidelity, TermId};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
 use super::PREFIX;
@@ -77,6 +78,106 @@ pub(super) fn parse_response(message: &[u8]) -> Option<(u64, Result<Value, RpcEr
         return Some((id, Err(parse_error(error))));
     }
     Some((id, Ok(value.get("result").cloned().unwrap_or(Value::Null))))
+}
+
+/// On the dedicated connections, route by id without materializing the result. An ambiguous
+/// or unreadable id doesn't address a pending call.
+pub(super) fn raw_response_id(message: &[u8]) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Id {
+        id: u64,
+    }
+    let raw = serde_json::from_slice::<&RawValue>(message).ok()?;
+    Some(raw_object::<Id>(raw)?.id)
+}
+
+/// Decode selected fields while leaving the rest (including the original number tokens) alone.
+pub(super) fn raw_object<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
+    let text = raw.get();
+    if !text.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
+/// With `default`, distinguish a missing member from a present JSON null and reject duplicates.
+pub(super) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct RawResponse<'a> {
+    jsonrpc: String,
+    id: u64,
+    #[serde(borrow, default, deserialize_with = "present")]
+    result: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    error: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct RawError<'a> {
+    code: i64,
+    message: String,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ErrorKind {
+    #[serde(default, deserialize_with = "present")]
+    kind: Option<String>,
+}
+
+pub(super) fn raw_response(message: &[u8], id: u64) -> Option<Result<&RawValue, RpcError>> {
+    let response: RawResponse<'_> = raw_object(serde_json::from_slice(message).ok()?)?;
+    if response.jsonrpc != "2.0" || response.id != id {
+        return None;
+    }
+    match (response.result, response.error) {
+        (Some(result), None) => Some(Ok(result)),
+        (None, Some(error)) => {
+            let RawError {
+                code,
+                message,
+                data,
+            } = raw_object(error)?;
+            let kind = match data.filter(|data| data.get().starts_with('{')) {
+                Some(data) => raw_object::<ErrorKind>(data)?.kind,
+                None => None,
+            };
+            Some(Err(RpcError {
+                code,
+                message,
+                kind,
+            }))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn raw_request(
+    id: u64,
+    method: &str,
+    params: impl Serialize,
+) -> serde_json::Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Request<'a, T> {
+        jsonrpc: &'static str,
+        id: u64,
+        method: &'a str,
+        params: T,
+    }
+    serde_json::to_vec(&Request {
+        jsonrpc: "2.0",
+        id,
+        method,
+        params,
+    })
 }
 
 fn parse_error(error: &Value) -> RpcError {
@@ -393,6 +494,14 @@ pub(super) fn run_result(result: &Value) -> Result<String, BackendError> {
         )));
     }
     Ok(address.to_string())
+}
+
+pub(super) fn naming_space(params: &Value) -> Option<&str> {
+    params
+        .get("labels")?
+        .get(HERDR_SPACE_LABEL)?
+        .as_str()
+        .filter(|key| TermGroup::usable_key(key))
 }
 
 fn is_color(value: &str) -> bool {

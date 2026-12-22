@@ -6,7 +6,10 @@ use tauri::webview::PageLoadEvent;
 use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
-use super::{clipboard, hosts, layout, look, open_url, panels, spawn, state, terminal_actions};
+use super::{
+    clipboard, hosts, layout, look, open_url, panels, space_management, spawn, state,
+    terminal_actions,
+};
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
 use crate::state::service::ClientStates;
@@ -23,6 +26,7 @@ macro_rules! with_commands {
             layout::mutate_layout,
             spawn::list_templates,
             spawn::spawn_terminal,
+            space_management::manage_herdr_spaces,
             state::client_state,
             state::set_client_space_state,
             state::set_last_space,
@@ -58,6 +62,7 @@ macro_rules! with_commands {
             panels::create_and_place,
             panels::save_setting,
             panels::set_selection,
+            panels::detail_modal_call,
             panels::request_page,
             panels::request_panel_refresh,
             panels::emit_panel_event,
@@ -75,7 +80,11 @@ macro_rules! with_commands {
 /// release their channels.
 fn close_streams(app: &AppHandle) {
     let closed = match app.try_state::<HostsService>() {
-        Some(service) => service.attachments().close_all_streams(&service.outbound()),
+        Some(service) => {
+            let outbound = service.outbound();
+            outbound.retire_details();
+            service.attachments().close_all_streams(&outbound)
+        }
         None => Vec::new(),
     };
     if let Some(sink) = app.try_state::<Arc<TauriTerminalSink>>() {
@@ -104,7 +113,7 @@ pub fn run() {
             #[cfg(feature = "csp-probe")]
             let data_dir = super::csp_probe::data_dir()?;
             let terminal_sink = Arc::new(TauriTerminalSink::default());
-            let service = HostsService::start(
+            let service = HostsService::start_with_space_management(
                 &data_dir,
                 ServiceDeps::system(
                     layout::layout_sink(app.handle().clone()),
@@ -112,6 +121,7 @@ pub fn run() {
                     terminal_sink.clone(),
                 ),
                 hosts::sink(app.handle().clone()),
+                Some(space_management::sink(app.handle().clone())),
             );
             app.manage(service);
             app.manage(terminal_sink);
@@ -199,9 +209,11 @@ mod tests {
     #[test]
     fn registered_commands_are_the_ipc_contract_commands() {
         let fixture = ipc_contract();
-        let named: Vec<&str> = fixture["commands"]
-            .as_object()
-            .expect("commands")
+        let commands = fixture["commands"].as_object().expect("commands");
+        if let Some(name) = commands.get("manageHerdrSpaces") {
+            assert_eq!(name, "manage_herdr_spaces");
+        }
+        let named: Vec<&str> = commands
             .values()
             .map(|name| name.as_str().expect("command name"))
             .collect();
@@ -210,13 +222,19 @@ mod tests {
             .iter()
             .map(|path| path.rsplit("::").next().expect("a segment").trim())
             .collect();
-        let named_set: BTreeSet<&str> = named.iter().copied().collect();
+        let mut named_set: BTreeSet<&str> = named.iter().copied().collect();
         let registered_set: BTreeSet<&str> = registered.iter().copied().collect();
         assert_eq!(
             named_set.len(),
             named.len(),
             "the fixture repeats a command"
         );
+        if !commands.contains_key("manageHerdrSpaces") {
+            assert!(
+                named_set.insert("manage_herdr_spaces"),
+                "only manageHerdrSpaces may name manage_herdr_spaces"
+            );
+        }
         assert_eq!(
             registered_set.len(),
             registered.len(),
@@ -252,6 +270,613 @@ mod tests {
 
     impl SnapshotSink for Ignore {
         fn publish(&self, _: &HostsSnapshot) {}
+    }
+
+    #[test]
+    fn space_management_invoke_and_event_match_ipc_contract() {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Mutex;
+
+        use combine_protocol::{
+            daemon_handshake, read_message, write_message, BackendInfo, CloseRemainingTerminal,
+            CloseTerminalOutcome, DaemonMessage, ErrorMessage, ManagedSpace, SpaceManagement,
+            SpaceManagementOp, SpaceManagementOutcome, SpaceManagementResult, TermId, Terminals,
+        };
+        use tauri::Listener;
+
+        use crate::hosts::link::{
+            ticking_reader, ConnectError, Connector, ExitInfo, ExitReport, FailureText, Link,
+        };
+
+        struct PeerLink(Mutex<Option<Link>>);
+        impl Connector for PeerLink {
+            fn connect(&self) -> Result<Link, ConnectError> {
+                self.0.lock().unwrap().take().ok_or_else(|| {
+                    ConnectError::Permanent(FailureText {
+                        text: "no more peer links".into(),
+                        detail: None,
+                    })
+                })
+            }
+        }
+
+        struct NoExit;
+        impl ExitReport for NoExit {
+            fn finish(self: Box<Self>) -> Option<ExitInfo> {
+                None
+            }
+        }
+
+        struct Ready(mpsc::Sender<()>);
+        impl SnapshotSink for Ready {
+            fn publish(&self, snapshot: &HostsSnapshot) {
+                if snapshot.hosts[0].spaces_live {
+                    let _ = self.0.send(());
+                }
+            }
+        }
+
+        const HOST_A: &str = "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c";
+        const WAIT: Duration = Duration::from_secs(5);
+        let args = json!({
+            "hostId": HOST_A, "expected": {"connectionNumber":"1","instance":"core-a"},
+            "op": {"type":"close","space":"sp1","offer":"18446744073709551615"},
+        });
+        let ack = json!("2");
+        let receipt = json!({
+            "hostId":HOST_A,"connectionNumber":"1","request":"2",
+            "result": {
+                "type":"close_incomplete","space":{"id":"sp1","name":"Build","folder":"/work"},
+                "ended_count":1,
+                "remaining":[{"id":"hc:t2","created_ms":"9007199254740993","name":"Shell","outcome":"unknown"}],
+                "message":"One session may remain",
+            },
+        });
+        let failure = json!({
+            "hostId":HOST_A,"connectionNumber":"1","request":"2",
+            "failure":{"code":"internal","effect":"unknown","message":"The daemon could not reply"},
+        });
+        let fixture = ipc_contract();
+        let samples = [
+            ("spaceManagementEvent", json!("herdr-space-management")),
+            ("spaceManagementInvoke", json!({"args":args,"ack":ack})),
+            ("spaceManagementReceipt", receipt.clone()),
+            ("spaceManagementFailure", failure.clone()),
+        ];
+        if fixture["commands"].get("manageHerdrSpaces").is_some()
+            || samples.iter().any(|(key, _)| fixture.get(key).is_some())
+        {
+            assert_eq!(
+                fixture["commands"]["manageHerdrSpaces"],
+                "manage_herdr_spaces"
+            );
+            for (key, sample) in samples {
+                assert_eq!(fixture.get(key), Some(&sample), "{key}");
+            }
+        }
+
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let (events, received) = mpsc::channel();
+        app.listen("herdr-space-management", move |event| {
+            events
+                .send(serde_json::from_str::<Value>(event.payload()).unwrap())
+                .unwrap();
+        });
+        let invoke = |args| {
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: "manage_herdr_spaces".into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.into(),
+                },
+            )
+            .map(|response| response.deserialize::<Value>().unwrap())
+        };
+        let host = HostId(HOST_A.into());
+        let data = ShortTempDir::new();
+        std::fs::write(
+            data.path().join("hosts.json"),
+            r#"{"version":1,"hosts":[{"name":"mac","socket":"/unused/combined.sock"}]}"#,
+        )
+        .unwrap();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(WAIT)).unwrap();
+        peer.set_write_timeout(Some(WAIT)).unwrap();
+        let reader = ticking_reader(client.try_clone().unwrap()).unwrap();
+        let close = client.try_clone().unwrap();
+        let end = client.try_clone().unwrap();
+        let link = Link::new(
+            reader,
+            Box::new(client),
+            Arc::new(move || {
+                let _ = close.shutdown(Shutdown::Both);
+            }),
+            Box::new(NoExit),
+        )
+        .with_end_writes(Arc::new(move || {
+            let _ = end.shutdown(Shutdown::Write);
+        }));
+        let connector = Arc::new(PeerLink(Mutex::new(Some(link))));
+        let mut deps = ServiceDeps::system(
+            Arc::new(Ignore),
+            Arc::new(Ignore),
+            Arc::new(TauriTerminalSink::default()),
+        );
+        deps.connector_for = Box::new(move |_| connector.clone());
+        let (ready, live) = mpsc::channel();
+        let service = HostsService::start_with_space_management(
+            data.path(),
+            deps,
+            Arc::new(Ready(ready)),
+            Some(space_management::sink(app.handle().clone())),
+        );
+        app.manage(service);
+        daemon_handshake(&mut peer.try_clone().unwrap(), &mut peer, &host).unwrap();
+        let next = |peer: &mut UnixStream| read_message::<ClientMessage, _>(peer).unwrap().unwrap();
+        let ClientMessage::WatchTerminals(watch) = next(&mut peer) else {
+            panic!("expected a terminal watch");
+        };
+        let mut writer = peer.try_clone().unwrap();
+        let mut send = |message| write_message(&mut writer, &message).unwrap();
+        send(DaemonMessage::Terminals(Terminals {
+            request: Some(watch.request),
+            spaces: vec![],
+            terminals: vec![],
+            backend: BackendInfo {
+                id: "herdr-core".into(),
+                instance: Some("core-a".into()),
+            },
+        }));
+        live.recv_timeout(WAIT).unwrap();
+
+        let mut stale = args.clone();
+        stale["expected"]["connectionNumber"] = json!("2");
+        assert_eq!(
+            invoke(stale).unwrap_err(),
+            json!({
+                "code":"host_changed","effect":"not_sent",
+                "message":"the selected host's connection or backend instance changed",
+            })
+        );
+        for invalid in [json!(u64::MAX), json!("01"), json!("18446744073709551616")] {
+            let mut bad = args.clone();
+            bad["op"]["offer"] = invalid;
+            assert!(
+                invoke(bad).is_err(),
+                "the IPC must require a canonical decimal u64"
+            );
+        }
+        assert_eq!(invoke(args.clone()).unwrap(), ack);
+        assert_eq!(
+            next(&mut peer),
+            ClientMessage::SpaceManagement(SpaceManagement {
+                request: RequestId(2),
+                host_id: host.clone(),
+                instance: "core-a".into(),
+                op: SpaceManagementOp::Close {
+                    space: "sp1".into(),
+                    offer: u64::MAX
+                },
+            })
+        );
+        send(DaemonMessage::SpaceManagementResult(
+            SpaceManagementResult {
+                request: RequestId(2),
+                result: SpaceManagementOutcome::CloseIncomplete {
+                    space: ManagedSpace {
+                        id: "sp1".into(),
+                        name: "Build".into(),
+                        folder: "/work".into(),
+                    },
+                    ended_count: 1,
+                    remaining: vec![CloseRemainingTerminal {
+                        id: TermId("hc:t2".into()),
+                        created_ms: 9_007_199_254_740_993,
+                        name: "Shell".into(),
+                        outcome: CloseTerminalOutcome::Unknown,
+                    }],
+                    message: "One session may remain".into(),
+                },
+            },
+        ));
+        assert_eq!(received.recv_timeout(WAIT).unwrap(), receipt);
+
+        let request = RequestId(3);
+        assert_eq!(invoke(args).unwrap(), "3");
+        assert!(
+            matches!(next(&mut peer), ClientMessage::SpaceManagement(msg) if msg.request == request)
+        );
+        send(DaemonMessage::Error(ErrorMessage {
+            code: ErrorCode::Internal,
+            message: "The daemon could not reply".into(),
+            request: Some(request),
+            attachment: None,
+        }));
+        let mut expected_failure = failure;
+        expected_failure["request"] = json!("3");
+        assert_eq!(received.recv_timeout(WAIT).unwrap(), expected_failure);
+
+        assert_eq!(invoke(json!({
+            "hostId":HOST_A,"expected":{"connectionNumber":"1","instance":"core-a"},
+            "op":{"type":"check_end_recovery","terminal":"hc:t2","created_ms":"9007199254740993"},
+        })).unwrap(), "4");
+        let request = RequestId(4);
+        assert_eq!(
+            next(&mut peer),
+            ClientMessage::SpaceManagement(SpaceManagement {
+                request,
+                host_id: host,
+                instance: "core-a".into(),
+                op: SpaceManagementOp::CheckEndRecovery {
+                    terminal: TermId("hc:t2".into()),
+                    created_ms: 9_007_199_254_740_993,
+                },
+            })
+        );
+        send(DaemonMessage::SpaceManagementResult(
+            SpaceManagementResult {
+                request,
+                result: SpaceManagementOutcome::EndRecovery {
+                    terminal: TermId("hc:t2".into()),
+                    created_ms: 9_007_199_254_740_993,
+                    current: true,
+                },
+            },
+        ));
+        assert_eq!(
+            received.recv_timeout(WAIT).unwrap(),
+            json!({
+                "hostId":HOST_A,"connectionNumber":"1","request":"4",
+                "result":{"type":"end_recovery","terminal":"hc:t2","created_ms":"9007199254740993","current":true},
+            })
+        );
+        app.state::<HostsService>().stop();
+    }
+
+    #[test]
+    fn detail_invokes_use_the_registered_commands_and_exact_acknowledgements() {
+        use crate::hosts::panels::{SelectionOutcome, SessionPanels};
+        use combine_protocol::{
+            DetailModalState, DetailModalView, DetailOutcome, PanelKind, PanelState, PluginPanel,
+            SelectionSetOutcome, WireMessage,
+        };
+
+        let contract = ipc_contract();
+        let host = HostId("host-1".into());
+        let data = ShortTempDir::new();
+        let deps = ServiceDeps::system(
+            Arc::new(Ignore),
+            Arc::new(Ignore),
+            Arc::new(TauriTerminalSink::default()),
+        );
+        let service = HostsService::start(data.path(), deps, Arc::new(Ignore));
+        let outbound = service.outbound();
+        let (tx, rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        app.manage(service);
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |cmd: &str, args| {
+            get_ipc_response(
+                &window,
+                InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().unwrap(),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.into(),
+                },
+            )
+            .map(|response| response.deserialize::<Value>().unwrap())
+        };
+        let queued = || {
+            let Outgoing::Message(message) = rx.recv_timeout(Duration::from_secs(1)).unwrap()
+            else {
+                panic!("expected a single message");
+            };
+            message
+        };
+        let token = "0123456789abcdef0123456789abcdef";
+        let handle = "@detail/7/0";
+        let hash = "ef".repeat(32);
+        let manifest = "cd".repeat(32);
+        let result = "9007199254740993";
+        let generation = "18446744073709551614";
+        let mut selection = contract["setSelectionInvoke"]["args"].clone();
+        selection["detail"] = json!({
+            "token": token, "sourcePanel":"issues", "firstResultId":"18446744073709551615",
+            "rowResultId":result, "rowIndex":999, "targetGeneration":generation
+        });
+        assert!(
+            invoke("set_selection", selection.clone()).is_err(),
+            "no answered watch"
+        );
+        assert_eq!(
+            invoke("watch_layout", json!({"hostId":host.0,"space":"/work"})).unwrap(),
+            "1"
+        );
+        let ClientMessage::WatchLayout(watch) = queued() else {
+            panic!("watch")
+        };
+        registration.watch_answer(watch.request, &watch.space);
+        for (field, bad) in [
+            ("firstResultId", json!(1)),
+            ("rowResultId", json!("01")),
+            ("firstResultId", json!("18446744073709551616")),
+            ("targetGeneration", Value::Null),
+            ("rowIndex", json!(1000)),
+            ("token", json!("0123456789ABCDEF0123456789ABCDEF")),
+        ] {
+            let mut invalid = selection.clone();
+            invalid["detail"][field] = bad;
+            assert!(invoke("set_selection", invalid).is_err(), "{field}");
+        }
+        assert!(rx.try_recv().is_err());
+        let ack = invoke("set_selection", selection.clone()).unwrap();
+        assert_eq!(ack, "2");
+        let ClientMessage::SelectDetailRow(row) = queued() else {
+            panic!("row gesture")
+        };
+        assert_eq!(row.request, RequestId(2));
+        assert_eq!(row.source_panel, "issues");
+        assert_eq!(row.first_result_id, u64::MAX);
+        assert_eq!(row.row_result_id, 9_007_199_254_740_993);
+        assert_eq!(row.row_index, 999);
+        assert_eq!(row.target_generation, Some(u64::MAX - 1));
+        assert_eq!(row.value.as_str(), r#"{"id":18446744073709551615}"#);
+
+        let call_args = |call| {
+            json!({
+                "hostId":host.0,"nativeSession":"1","space":"/work","token":token,"call":call
+            })
+        };
+        let call = |body| invoke("detail_modal_call", call_args(body));
+        let sink = layout::TauriLayoutSink(app.handle().clone());
+        let state = registration
+            .detail_state(DetailModalState {
+                space: watch.space,
+                activation: row.request,
+                views: vec![DetailModalView {
+                    panel: handle.into(),
+                    title: "Issue detail".into(),
+                    state: PanelState::Validated,
+                    error: None,
+                    plugin: PluginPanel {
+                        reference: "gh@2/issue-detail".into(),
+                        manifest_hash: Some(manifest.clone()),
+                        kind: Some(PanelKind {
+                            id: "gh/issue-detail".into(),
+                            hash: hash.clone(),
+                        }),
+                        refresh: None,
+                        announcement: None,
+                        selection_empty: false,
+                        failed_generation: None,
+                    },
+                }],
+            })
+            .unwrap();
+        sink.session_panels(&host, 1, SessionPanels::Detail(state));
+        assert!(call(json!({"type":"get_kind","callId":1,"hash":hash})).is_err());
+        let (pending, admission) = registration
+            .take_selection_reply(
+                row.request,
+                Some(("/work", "selected_issue", true)),
+                Some(DetailOutcome::Opened),
+            )
+            .unwrap();
+        sink.session_panels(
+            &host,
+            1,
+            SessionPanels::DetailSelection {
+                pending,
+                admission,
+                outcome: SelectionOutcome::Semantic(SelectionSetOutcome::Applied {
+                    value: row.value,
+                }),
+            },
+        );
+
+        assert!(call(json!({"type":"adopt","callId":1})).is_err());
+        let mut stale = call_args(json!({"type":"adopt"}));
+        stale["nativeSession"] = json!("2");
+        assert!(invoke("detail_modal_call", stale).is_err());
+        let adopt = json!({"type":"adopt"});
+        assert_eq!(call(adopt.clone()).unwrap(), Value::Null);
+        assert!(
+            invoke(
+                "get_panel_result",
+                json!({
+                    "hostId":host.0, "space":"/work", "panel":handle, "resultId":result,
+                })
+            )
+            .is_err(),
+            "the ordinary port cannot read a private panel by handle"
+        );
+        let mut invokes = serde_json::Map::new();
+        invokes.insert("adopt".into(), json!({"args":call_args(adopt),"ack":null}));
+        assert!(call(json!({"type":"get_kind","callId":0,"hash":hash})).is_err());
+        assert!(call(json!({"type":"get_kind","callId":1,"hash":"not offered"})).is_err());
+        assert!(call(
+            json!({"type":"get_panel_result","callId":1,"panel":"issues","resultId":result})
+        )
+        .is_err());
+        assert!(
+            call(json!({"type":"get_panel_result","callId":1,"panel":handle,"resultId":1}))
+                .is_err()
+        );
+        assert!(call(
+            json!({"type":"request_panel_refresh","callId":1,"panel":handle,
+            "resultId":result,"targetGeneration":"+1","provenance":"gesture"})
+        )
+        .is_err());
+        let calls = [
+            (
+                "get_panel_result",
+                json!({"panel":handle,"resultId":result}),
+                json!({"panel":handle,"result_id":9_007_199_254_740_993_u64}),
+            ),
+            ("get_kind", json!({"hash":hash}), json!({"hash":hash})),
+            (
+                "get_execution_manifest",
+                json!({"panel":handle}),
+                json!({"panel":handle}),
+            ),
+            (
+                "approve_panel",
+                json!({"panel":handle,"manifestHash":manifest}),
+                json!({"panel":handle,"manifest_hash":manifest}),
+            ),
+            (
+                "request_panel_refresh",
+                json!({"panel":handle,"resultId":result,"targetGeneration":generation,"provenance":"gesture"}),
+                json!({"panel":handle,"result_id":9_007_199_254_740_993_u64,"target_generation":u64::MAX-1,"provenance":"gesture"}),
+            ),
+            (
+                "request_page",
+                json!({"panel":handle,"cursor":"next"}),
+                json!({"panel":handle,"cursor":"next"}),
+            ),
+        ];
+        for (index, (op, mut body, mut frame)) in calls.into_iter().enumerate() {
+            body["type"] = json!(op);
+            body["callId"] = json!(index + 1);
+            let ack = call(body.clone()).unwrap();
+            let request = (1u64 << 63) + 3 + index as u64;
+            assert_eq!(ack, request.to_string());
+            frame["type"] = json!(op);
+            frame["request"] = json!(request);
+            if op != "get_kind" {
+                frame["space"] = json!("/work");
+            }
+            let bytes = queued().encode().unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes[5..]).unwrap(), frame);
+            assert!(call(body.clone()).is_err(), "callId is single use");
+            invokes.insert(op.into(), json!({"args":call_args(body),"ack":ack}));
+        }
+        // A Retry of a private View with no result (#425) names no result: only a gesture,
+        // with no target generation, and no present null.
+        for invalid in [
+            json!({"type":"request_panel_refresh","callId":20,"panel":handle,
+                "targetGeneration":generation,"provenance":"automatic"}),
+            // A retry names the failed run's generation.
+            json!({"type":"request_panel_refresh","callId":21,"panel":handle,"provenance":"gesture"}),
+            json!({"type":"request_panel_refresh","callId":22,"panel":handle,
+                "resultId":null,"targetGeneration":generation,"provenance":"gesture"}),
+            // A private handle names one target for its life: its retry names no revision.
+            json!({"type":"request_panel_refresh","callId":22,"panel":handle,
+                "revision":"1","targetGeneration":generation,"provenance":"gesture"}),
+        ] {
+            assert!(call(invalid.clone()).is_err(), "{invalid}");
+        }
+        assert!(rx.try_recv().is_err(), "a refused retry never enqueues");
+        let retry = (1u64 << 63) + 3 + 6;
+        let ack = call(
+            json!({"type":"request_panel_refresh","callId":23,"panel":handle,
+            "targetGeneration":generation,"provenance":"gesture"}),
+        )
+        .unwrap();
+        assert_eq!(ack, retry.to_string());
+        let bytes = queued().encode().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes[5..]).unwrap(),
+            json!({"type":"request_panel_refresh","request":retry,"space":"/work","panel":handle,
+                "target_generation":u64::MAX-1,"provenance":"gesture"})
+        );
+        let retire = json!({"type":"retire"});
+        assert_eq!(call(retire.clone()).unwrap(), Value::Null);
+        assert!(
+            matches!(queued(), ClientMessage::RetireDetailModal(m) if m.space == "/work" && m.activation == row.request)
+        );
+        assert_eq!(call(retire.clone()).unwrap(), Value::Null);
+        assert!(rx.try_recv().is_err());
+        invokes.insert(
+            "retire".into(),
+            json!({"args":call_args(retire),"ack":null}),
+        );
+
+        let related = json!({
+            "hostId":host.0,"nativeSession":"1","space":"/work","mutation":"related","reason":"gesture",
+            "detail":{
+                "token":token,"sourcePanel":handle,"firstResultId":result,"targetGeneration":generation,
+                "related":{"list":"record","index":31,"sourceActivation":"2"}
+            }
+        });
+        for (field, invalid) in [
+            ("key", json!("selected_issue")),
+            ("key", Value::Null),
+            ("valueJson", json!("{}")),
+            ("expectedJson", json!("{}")),
+            ("destination", json!({})),
+            ("reason", json!("restore")),
+        ] {
+            let mut args = related.clone();
+            args[field] = invalid;
+            assert!(invoke("set_selection", args).is_err(), "{field}");
+        }
+        for (field, invalid) in [
+            ("list", json!("other")),
+            ("index", json!(32)),
+            ("index", json!(-1)),
+            ("sourceActivation", json!(2)),
+            ("sourceActivation", Value::Null),
+            ("sourceActivation", json!("02")),
+            ("ref", json!({})),
+        ] {
+            let mut args = related.clone();
+            args["detail"]["related"][field] = invalid;
+            assert!(invoke("set_selection", args).is_err(), "{field}");
+        }
+        let mut mixed = related.clone();
+        mixed["detail"]["rowResultId"] = json!(result);
+        mixed["detail"]["rowIndex"] = json!(0);
+        assert!(invoke("set_selection", mixed).is_err());
+        let mut tuple = related.clone();
+        tuple["detail"]["related"] = json!(["record", 31, "2"]);
+        assert!(invoke("set_selection", tuple).is_err());
+        assert!(
+            rx.try_recv().is_err(),
+            "refused related shapes never enqueue"
+        );
+        // Request 9 went to the private Retry above.
+        let ack = invoke("set_selection", related).unwrap();
+        assert_eq!(ack, "10");
+        let frame = queued().encode().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame[5..]).unwrap(),
+            json!({
+                "type":"select_detail_row","request":10,"space":"/work","source_panel":handle,
+                "first_result_id":9_007_199_254_740_993_u64,"target_generation":u64::MAX-1,
+                "related":{"list":"record","index":31,"source_activation":2}
+            })
+        );
+        app.state::<HostsService>().stop();
+
+        assert_eq!(contract["commands"]["detailModalCall"], "detail_modal_call");
+        assert_eq!(
+            contract["detailSelectionInvoke"],
+            json!({"args":selection,"ack":"2"})
+        );
+        assert_eq!(contract["detailModalCallInvokes"], Value::Object(invokes));
     }
 
     #[test]
@@ -498,7 +1123,8 @@ mod tests {
                 request: RequestId(1),
                 space: "/work".to_owned(),
                 panel: "issues".to_owned(),
-                result_id: 9_007_199_254_740_993,
+                result_id: Some(9_007_199_254_740_993),
+                revision: None,
                 target_generation: Some(9_007_199_254_740_995),
                 provenance: PanelRefreshProvenance::Automatic,
             })
@@ -529,6 +1155,46 @@ mod tests {
                 ..
             }))
         ));
+
+        // A Retry of a panel with no result (#425): no `resultId`, a gesture, no generation.
+        let retry = &contract["requestPanelRefreshRetryInvoke"];
+        let mut retry_args = retry["args"].clone();
+        retry_args["nativeSession"] = json!(current.generation().to_string());
+        // As for `targetGeneration`, a null `resultId` argument is an absent one; the checks
+        // still refuse an automatic Retry or one that names no failed run.
+        for (key, invalid) in [
+            ("provenance", json!("automatic")),
+            ("targetGeneration", Value::Null),
+            // Only a retry names a revision.
+            ("resultId", json!("9007199254740993")),
+            ("revision", json!("01")),
+        ] {
+            let mut bad = retry_args.clone();
+            bad[key] = invalid;
+            assert!(invoke(bad).is_err(), "retry {key}");
+            assert!(new_rx.try_recv().is_err(), "retry {key} enqueued a frame");
+        }
+        let queued = invoke(retry_args).unwrap().deserialize::<Value>().unwrap();
+        assert_eq!(queued, retry["ack"]);
+        let Outgoing::Message(message) = new_rx.try_recv().unwrap() else {
+            panic!("expected a retry frame");
+        };
+        assert_eq!(
+            message,
+            ClientMessage::RequestPanelRefresh(RequestPanelRefresh {
+                request: RequestId(3),
+                space: "/work".to_owned(),
+                panel: "issues".to_owned(),
+                result_id: None,
+                revision: Some(9_007_199_254_740_997),
+                target_generation: Some(9_007_199_254_740_995),
+                provenance: PanelRefreshProvenance::Gesture,
+            })
+        );
+        assert_eq!(
+            &message.encode().unwrap()[5..],
+            br#"{"type":"request_panel_refresh","request":3,"space":"/work","panel":"issues","revision":9007199254740997,"target_generation":9007199254740995,"provenance":"gesture"}"#
+        );
         app.state::<HostsService>().stop();
     }
 

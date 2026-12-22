@@ -77,7 +77,8 @@
               "fields": [
                 { "label": "Label", "value": { "node": "text", "value": "/label" } },
                 { "label": "Relation", "value": { "node": "text", "value": "/rel" } },
-                { "label": "URL", "value": { "node": "text", "value": "/url" } },
+                { "label": "URL", "value": { "node": "link", "label": "Open {/label} in browser", "url": "/url", "optional": true } },
+                { "label": "Related record", "value": { "node": "link", "label": "Open {/label} detail", "related_ref": true } },
                 { "label": "Type", "value": { "node": "text", "value": "/type" } },
                 { "label": "Backend", "value": { "node": "text", "value": "/ref/backend" } },
                 { "label": "Site", "value": { "node": "text", "value": "/ref/site" } },
@@ -103,7 +104,8 @@
               "fields": [
                 { "label": "Label", "value": { "node": "text", "value": "/label" } },
                 { "label": "Relation", "value": { "node": "text", "value": "/rel" } },
-                { "label": "URL", "value": { "node": "text", "value": "/url" } },
+                { "label": "URL", "value": { "node": "link", "label": "Open {/label} in browser", "url": "/url", "optional": true } },
+                { "label": "Related record", "value": { "node": "link", "label": "Open {/label} detail", "related_ref": true } },
                 { "label": "Type", "value": { "node": "text", "value": "/type" } },
                 { "label": "Backend", "value": { "node": "text", "value": "/ref/backend" } },
                 { "label": "Site", "value": { "node": "text", "value": "/ref/site" } },

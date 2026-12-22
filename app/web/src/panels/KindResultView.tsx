@@ -16,10 +16,12 @@ export interface KindViewActions {
   isShown(): boolean;
   readSession(): Pick<ViewActionContext, 'selection' | 'setState' | 'refresh' | 'pluginEmit'> | null;
   selection?: ViewInteraction['selection'];
+  relatedRef?: ViewInteraction['relatedRef'];
+  detailRows?: boolean;
 }
 
 export function KindResultView({
-  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, tables,
+  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, tables, privateView,
 }: {
   draw: KindDraw;
   preparing: boolean;
@@ -33,6 +35,7 @@ export function KindResultView({
   paging?: ViewPaging;
   /** What the panel keeps for the View's tables across its draws. */
   tables?: ViewTables;
+  privateView?: boolean;
 }) {
   const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -47,6 +50,16 @@ export function KindResultView({
     if (preparing || !visible || element === null) return;
     return attachRenderedLinks(element, openUrlPort);
   }, [openUrlPort, preparing, visible]);
+
+  useLayoutEffect(() => {
+    if (privateView && visible) {
+      for (const patch of content.current?.querySelectorAll<HTMLElement>('.combine-view__diff-body') ?? []) {
+        patch.tabIndex = 0;
+        patch.setAttribute('role', 'region');
+        patch.setAttribute('aria-label', 'Patch');
+      }
+    }
+  }, [privateView, visible, records, draw]);
 
   const committed = useRef({ draw, preparing, visible, openUrlPort, actions, records });
   useLayoutEffect(() => {
@@ -82,12 +95,15 @@ export function KindResultView({
   const interaction = useMemo((): ViewInteraction => ({
     enabled,
     selection: actions?.selection,
+    detailRows: actions?.detailRows,
+    relatedRef: actions?.relatedRef,
     visibility: activeVisibility,
     send(request) {
-      if (request.kind === 'actions') dispatcher.dispatch(request.trigger, request.actions, request.trustedInput);
-      else dispatcher.clearSelection(request.trigger);
+      if (request.kind === 'actions') {
+        dispatcher.dispatch(request.trigger, request.actions, request.trustedInput, request.row);
+      } else dispatcher.clearSelection(request.trigger);
     },
-  }), [enabled, dispatcher, actions?.selection, activeVisibility]);
+  }), [enabled, dispatcher, actions?.selection, actions?.detailRows, actions?.relatedRef, activeVisibility]);
 
   const ready = useCallback((readiness: ViewReadiness) => {
     if (readiness.status === 'pending') return;
@@ -106,6 +122,7 @@ export function KindResultView({
       className={preparing ? undefined : 'data-panel-content'}
       data-testid="kind-result-view"
       data-view-phase={preparing ? 'preparing' : 'drawn'}
+      data-kind-hash={draw.kind.hash}
       data-greyed={greyed ? 'true' : undefined}
       hidden={!visible}
       inert={preparing}

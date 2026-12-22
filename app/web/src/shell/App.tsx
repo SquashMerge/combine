@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   type ClientSpaceState,
   type ClientState,
@@ -23,11 +23,13 @@ import { type DecimalU64, type HostId, type TermId, decimalU64FromBigInt } from 
 import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
 import type {
   ClientStatePort,
+  DetailActivation,
   HostsPort,
   LayoutPort,
   OpenUrlPort,
   PanelPort,
   PromptPort,
+  SpaceManagementPort,
   SpawnPort,
   TerminalActionPort,
 } from '../ipc/port';
@@ -36,6 +38,8 @@ import { DEFAULT_LOOK } from '../model/look';
 import type { JsonObject } from '../model/records';
 import { TABLE_VIEW_KEY } from '../model/tableView';
 import { FocusRequest } from '../panels/focusRequest';
+import type { RelatedRefChange, ViewSelectionChange } from '../panels/DataPanel';
+import { fenceTerminalRefocus } from '../panels/terminalController';
 import { TerminalLookContext } from '../panels/terminalLookContext';
 import { keepViewTables } from '../panels/viewTableMemory';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
@@ -52,10 +56,13 @@ import {
   tileHolding,
 } from '../model/layout';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
-import { closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
+import { type DetailScope, type DetailView, closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
+import { findViewRows, focusViewRowsControl, restoreViewRow, viewElementIsLive, viewRowSite } from '../renderers/view/viewEvents';
+import type { SelectionValue } from '../renderers/view/viewInteraction';
 import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, existingTerminalRows, pinTarget } from '../model/tileChooser';
 import { type ActionSession, type TerminalActionKind, actionSessionOf, sameSession } from '../model/terminalActions';
+import { managementTarget, managementTargetIsCurrent } from '../model/spaceManagement';
 import {
   ACTIVE_TERMINAL_TAB,
   type TerminalTabsContext,
@@ -72,11 +79,13 @@ import { type CloseOpener, type CloseQuestion, questionStillMatches } from './cl
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
 import { ConfirmEndTerminal } from './ConfirmEndTerminal';
+import { DetailModal } from './DetailModal';
 import {
   type ActionableTerminal,
   type EndQuestion,
   endQuestionStillMatches,
   listedTerminal,
+  recoveryEndQuestion,
 } from './endQuestion';
 import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
@@ -88,10 +97,14 @@ import { RecordsModal } from './RecordsModal';
 import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
+import {
+  type ManagementMode, type RecoveryEnd, type RecoveryPreview, type SpaceNotice,
+  DependentEndList, SpaceManagement, SpaceManagementNotice, useShellRecovery,
+} from './SpaceManagement';
 import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
-import { useSpaceSelection } from './useSpaceSelection';
+import { type ArmedDetail, type ArmedRelatedDetail, useSpaceSelection } from './useSpaceSelection';
 import { useGlobalShortcut } from './useGlobalShortcut';
 import { type LookController, staticLookController } from './lookController';
 import { useAgentStatus } from './useAgentStatus';
@@ -105,6 +118,7 @@ interface AppProps {
   clientStatePort: ClientStatePort;
   layoutPort: LayoutPort;
   spawnPort?: SpawnPort;
+  spaceManagementPort?: SpaceManagementPort;
   panelPort?: PanelPort;
   terminalActionPort?: TerminalActionPort;
   promptPort?: PromptPort;
@@ -143,7 +157,17 @@ function hostConnectionNumber(snapshot: HostsSnapshot | null, hostId: HostId): D
 type ConfirmClose = CloseQuestion & { keyHeld: boolean };
 
 /** An end question, with the same hold on the key that asked for it. */
-type ConfirmEnd = EndQuestion & { keyHeld: boolean };
+type ConfirmEnd = EndQuestion & {
+  keyHeld: boolean;
+  recovery?: RecoveryEnd & { preview: RecoveryPreview; watchSession: number; selection: number };
+};
+
+interface ManagementView {
+  id: number;
+  mode: ManagementMode;
+  host: HostId | null;
+  opener: HTMLElement | null;
+}
 
 interface PendingSelection {
   space: SpaceKey;
@@ -168,6 +192,26 @@ interface FocusIntent {
   /** The layout session and the host's connection number it was made in: a new one of either ends it. */
   layoutSession: number;
   connection: DecimalU64 | null;
+}
+
+type DetailOrigin = {
+  space: SpaceKey;
+  watch(): boolean;
+  panel: string;
+} & ({
+  kind: 'row';
+  kindHash: string;
+  collection: string;
+  value: SelectionValue;
+} | { kind: 'related'; element: HTMLElement });
+
+interface DetailShowing {
+  route: number;
+  owner: DetailActivation;
+  scope: DetailScope;
+  origin: DetailOrigin;
+  views: readonly DetailView[];
+  claimed: boolean;
 }
 
 /** What a focus intent is checked against, as `focusStateOf` builds it. */
@@ -314,6 +358,7 @@ export function App({
   clientStatePort,
   layoutPort,
   spawnPort,
+  spaceManagementPort,
   panelPort,
   terminalActionPort,
   promptPort,
@@ -325,8 +370,38 @@ export function App({
   lookController = DEFAULT_LOOK_CONTROLLER,
 }: AppProps) {
   const { snapshot, error, currentSnapshot: currentHosts } = useHostsSnapshot(port);
+  const [managementView, setManagementView] = useState<ManagementView | null>(null);
+  const managementViewRef = useRef<ManagementView | null>(null);
+  const managementTrigger = useRef<HTMLButtonElement>(null);
+  const returnManagementFocus = useRef<HTMLElement | null>(null);
+  const nextManagementId = useRef(0);
+  const [spaceNotices, setSpaceNotices] = useState<{ id: number; notice: SpaceNotice }[]>([]);
+  const shellRecovery = useShellRecovery();
+  const checkingRecovery = useRef<ConfirmEnd | null>(null);
+  useLayoutEffect(() => {
+    if (snapshot !== null) spaceManagementPort?.hostsChanged(snapshot);
+  }, [snapshot, spaceManagementPort]);
+  useLayoutEffect(() => {
+    if (managementView !== null) return;
+    const opener = returnManagementFocus.current;
+    returnManagementFocus.current = null;
+    if (opener !== null) (opener.isConnected ? opener : managementTrigger.current)?.focus();
+  }, [managementView]);
   const look = useSyncExternalStore(lookController.subscribe, lookController.getLook);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const shell = useRef<HTMLDivElement>(null);
+  const [detail, setDetail] = useState<DetailShowing | null>(null);
+  const [relatedNotice, setRelatedNotice] = useState<{ message: string; current(): boolean } | null>(null);
+  const pendingDetail = useRef<ArmedDetail | null>(null);
+  const activeDetail = useRef<DetailActivation | null>(null);
+  const relatedSources = useRef(new WeakSet<DetailActivation>());
+  const overlaysBlockDetail = useRef(false);
+  const detailSerial = useRef(0);
+  const nextDetailRoute = useRef(0);
+  const enterFence = useRef(false);
+  const canvasAtPointer = useRef(false);
+  const canvasAtGesture = useRef(false);
+  const returnDetail = useRef<{ origin: DetailOrigin; serial: number } | null>(null);
   const [selected, setSelected] = useState<SpaceKey | null>(null);
   const [allSpaces, setAllSpaces] = useState(false);
   const [states, setStates] = useState<ClientStates>(new Map());
@@ -412,34 +487,71 @@ export function App({
   // was opened by that Enter, which may still be held.
   const enterDown = useRef(false);
 
+  const competeWithDetail = useCallback(() => {
+    detailSerial.current++;
+    pendingDetail.current?.cancel();
+    setRelatedNotice(null);
+  }, []);
+
   snapshotRef.current = snapshot;
   lastAgentsRef.current = lastAgents;
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === 'Enter') enterDown.current = true;
+      if (event.key === 'Enter' && event.repeat && (enterFence.current || activeDetail.current !== null)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (event.key === 'Enter' && !event.repeat) enterFence.current = activeDetail.current !== null;
+      canvasAtGesture.current = focusIntentRef.current?.request.pending === true;
+      competeWithDetail();
     }
     function onKeyUp(event: KeyboardEvent) {
-      if (event.key === 'Enter') enterDown.current = false;
+      if (event.key === 'Enter') {
+        enterDown.current = false;
+        enterFence.current = false;
+      } else competeWithDetail();
     }
     function onBlur() {
       enterDown.current = false;
+      enterFence.current = false;
+      competeWithDetail();
+    }
+    function onPointerDown() {
+      canvasAtPointer.current = focusIntentRef.current?.request.pending === true;
+      competeWithDetail();
+    }
+    function onClick() {
+      canvasAtGesture.current = canvasAtPointer.current || focusIntentRef.current?.request.pending === true;
+      canvasAtPointer.current = false;
     }
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('keyup', onKeyUp, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('click', onClick, true);
+    document.addEventListener('focusin', competeWithDetail, true);
+    document.addEventListener('wheel', competeWithDetail, { capture: true, passive: true });
     window.addEventListener('blur', onBlur);
     return () => {
       document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('keyup', onKeyUp, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('click', onClick, true);
+      document.removeEventListener('focusin', competeWithDetail, true);
+      document.removeEventListener('wheel', competeWithDetail, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, []);
+  }, [competeWithDetail]);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
       focusIntentRef.current?.request.cancel();
+      pendingDetail.current?.cancel();
+      activeDetail.current?.retire();
     };
   }, []);
 
@@ -456,6 +568,8 @@ export function App({
   // count fences it: any later selection, a newer request in any tile or a space or terminal chosen
   // another way (`endChoices`), ends every earlier choice.
   const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null, awaitingRepin = false) => {
+    if (activeDetail.current !== null) return;
+    competeWithDetail();
     focusIntentRef.current?.request.cancel();
     selectionCount.current += 1;
     const made = selectionCount.current;
@@ -464,7 +578,7 @@ export function App({
     const stands = (): boolean => {
       const intent = focusIntentRef.current;
       const state = latestFocusState.current();
-      return intent?.request === request && state !== null && focusIntentStands(intent, state);
+      return activeDetail.current === null && intent?.request === request && state !== null && focusIntentStands(intent, state);
     };
     const request: FocusRequest = new FocusRequest(() => {
       if (focusIntentRef.current?.request === request) focusIntentRef.current = null;
@@ -480,7 +594,7 @@ export function App({
     };
     focusIntentRef.current = intent;
     setFocusIntent(intent);
-  }, [currentHosts]);
+  }, [competeWithDetail, currentHosts]);
 
   /** Changes the intent of `request`, if it is still the current one, at once and in the state. */
   const updateFocusIntent = useCallback((request: FocusRequest, change: (intent: FocusIntent) => FocusIntent) => {
@@ -969,13 +1083,14 @@ export function App({
   const selectTab = useCallback(
     (tile: string, panel: string) => {
       if (selected === null) return;
+      competeWithDetail();
       changeSpaceState(selected, (state) =>
         dictGet(state.activeTabs, tile) === panel
           ? state
           : { ...state, activeTabs: dictWith(state.activeTabs, tile, panel) },
       );
     },
-    [changeSpaceState, selected],
+    [changeSpaceState, competeWithDetail, selected],
   );
 
   const hostConnected =
@@ -1012,6 +1127,8 @@ export function App({
   // The same builder, from what the event handlers last wrote: the selected space, the hosts
   // snapshot, the client state, the space's live layout and its session.
   const { currentSnapshot: currentLayout, currentLayoutSession } = layout;
+  const layoutErrorRef = useRef(layout.error);
+  layoutErrorRef.current = layout.error;
   latestFocusState.current = () => {
     const space = selectedRef.current;
     const live = space === null ? null : currentLayout(space);
@@ -1113,7 +1230,7 @@ export function App({
       setChooser((current) => (current !== null && current.awaitingSplit ? { ...current, awaitingSplit: false } : current));
     }
   }, [chooserTileAcknowledged]);
-  dialogShown.current = shownChooser !== null || shownPicker !== null;
+  dialogShown.current = shownChooser !== null || shownPicker !== null || managementView !== null;
 
   const shownQuestion =
     confirmClose !== null && layoutEditable && questionStillMatches(panelList, confirmClose)
@@ -1684,6 +1801,89 @@ export function App({
     [actionableTerminal],
   );
 
+  function openManagement(mode: ManagementMode, host: HostId | null, opener: HTMLElement | null) {
+    if (settingsOpen || detail?.claimed === true || confirmEnd !== null || shownQuestion !== null
+        || approveTarget !== null || shownChooser !== null || shownPicker !== null) return;
+    competeWithDetail();
+    endChoices();
+    const view = { id: ++nextManagementId.current, mode, host, opener: managementViewRef.current?.opener ?? opener };
+    managementViewRef.current = view;
+    setManagementView(view);
+  }
+
+  function dismissManagement() {
+    returnManagementFocus.current = managementViewRef.current?.opener ?? managementTrigger.current;
+    managementViewRef.current = null;
+    setManagementView(null);
+  }
+
+  function reportSpaceNotice(notice: SpaceNotice) {
+    if (!mounted.current) return;
+    const id = ++nextManagementId.current;
+    setSpaceNotices((current) => [{ id, notice }, ...current.filter((entry) => !(
+      notice.list && entry.notice.list && entry.notice.target.hostId === notice.target.hostId))]);
+  }
+
+  function watchedForRecovery(question: EndQuestion): boolean {
+    return layoutErrorRef.current === null && selectedRef.current !== null && sameSpace(selectedRef.current, question.space)
+      && currentLayout(question.space) !== null;
+  }
+
+  function currentRecovery(recovery: RecoveryEnd): EndQuestion | null {
+    const current = currentHosts();
+    if (current?.revision !== recovery.revision) return null;
+    const question = recoveryEndQuestion(current, recovery.target, recovery.remaining);
+    return question !== null && sameSpace(question.space, recovery.question.space) ? question : null;
+  }
+
+  function askRecoveryEnd(recovery: RecoveryEnd, preview: RecoveryPreview, key: boolean): boolean {
+    if (terminalActionPort === undefined || checkingRecovery.current !== null || !watchedForRecovery(recovery.question)
+        || confirmEnd !== null || settingsOpen || detail?.claimed === true || shownQuestion !== null
+        || approveTarget !== null || shownPicker !== null || shownChooser !== null || modalPanel !== null
+        || busyTerminalsRef.current.has(terminalKey(recovery.target.hostId, recovery.remaining.id))) return false;
+    const question = currentRecovery(recovery);
+    if (question === null) return false;
+    if (managementViewRef.current !== null) dismissManagement();
+    setConfirmEnd({
+      ...question,
+      keyHeld: key && enterDown.current,
+      recovery: { ...recovery, preview, watchSession: currentLayoutSession(), selection: selectionCount.current },
+    });
+    return true;
+  }
+
+  function recoveryStillMatches(question: ConfirmEnd): boolean {
+    const recovery = question.recovery;
+    return recovery === undefined || (currentRecovery(recovery) !== null && watchedForRecovery(question)
+      && currentLayoutSession() === recovery.watchSession && selectionCount.current === recovery.selection);
+  }
+
+  async function confirmRecoveryEnd(question: ConfirmEnd, recovery: NonNullable<ConfirmEnd['recovery']>) {
+    if (spaceManagementPort === undefined || checkingRecovery.current !== null
+        || !recoveryStillMatches(question)) return;
+    checkingRecovery.current = question;
+    const isCurrent = () => mounted.current && checkingRecovery.current === question && recoveryStillMatches(question);
+    const hostName = findHostName(currentHosts(), recovery.target.hostId);
+    const report = (reason: string) => reportSpaceNotice({
+      target: recovery.target, hostName, error: true,
+      message: `${question.name} (${question.terminal}): ${reason} Check sessions again before attempting End.`,
+    });
+    try {
+      const reply = await spaceManagementPort.request(recovery.target, {
+        type: 'confirm_end_recovery', terminal: question.terminal, folder: question.space.path, offer: recovery.preview.offer,
+      }, { isCurrent });
+      if (reply.type === 'refused') {
+        report(reply.message);
+      } else if (reply.type !== 'end_recovery_result' || !reply.ended) {
+        report('End outcome unknown.');
+      }
+    } catch (cause) {
+      report(`End could not be confirmed. ${errorText(cause)}`);
+    } finally {
+      checkingRecovery.current = null;
+    }
+  }
+
   const removeTerminal = useCallback(
     (space: SpaceKey, id: TermId, origin: ActionSession) => {
       const listed = actionableTerminal(space, id, 'exited', origin);
@@ -1731,12 +1931,12 @@ export function App({
   // new connection, even one never rendered offline, or a new backend instance). The render checks
   // the same thing, so a stale question is never drawn while the effect is pending.
   const shownEndQuestion =
-    confirmEnd !== null && endQuestionStillMatches(snapshot, confirmEnd) ? confirmEnd : null;
+    confirmEnd !== null && endQuestionStillMatches(snapshot, confirmEnd) && recoveryStillMatches(confirmEnd) ? confirmEnd : null;
   useEffect(() => {
     setConfirmEnd((question) =>
-      question !== null && !endQuestionStillMatches(snapshot, question) ? null : question,
+      question !== null && (!endQuestionStillMatches(snapshot, question) || !recoveryStillMatches(question)) ? null : question,
     );
-  }, [snapshot]);
+  }, [snapshot, selected, layout.layoutSession, layout.snapshot, layout.error]);
 
   const palettePanels = useMemo<PalettePanels | null>(() => {
     if (selected === null || shownLayout === null || !hostConnected) return null;
@@ -1797,21 +1997,205 @@ export function App({
   // The modal is drawn only over a live layout of a connected host: offline, its scrim would cover
   // the rail with Pin and Close both dead. It comes back from the list once the host reconnects.
   const modalLive = hostConnected && layout.snapshot !== null && layout.panels?.connected === true;
-  const modalPanel =
-    panelPort !== undefined && selected !== null && modalLive ? (modalQueue[0] ?? null) : null;
+  const recordsCandidate = panelPort !== undefined && selected !== null && modalLive
+    && managementView === null && shownEndQuestion?.recovery === undefined ? (modalQueue[0] ?? null) : null;
+  const modalPanel = detail?.claimed === true ? null : recordsCandidate;
 
   const modalOpen =
-    shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null;
+    detail !== null || shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null
+    || modalPanel !== null || shownPicker !== null || shownChooser !== null || managementView !== null;
+  overlaysBlockDetail.current = settingsOpen || shownQuestion !== null || shownEndQuestion !== null
+    || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null || managementView !== null;
   const modalOpenRef = useRef(modalOpen);
   modalOpenRef.current = modalOpen;
-  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const openSettings = useCallback(() => {
+    if (activeDetail.current === null && managementViewRef.current === null) setSettingsOpen(true);
+  }, []);
   // Cmd+, opens Settings; while it or another dialog is open, it does nothing.
   const settingsShortcut = useCallback(() => {
     if (!modalOpenRef.current) setSettingsOpen(true);
   }, []);
   useGlobalShortcut(',', settingsShortcut);
 
+  function armDetail(
+    scope: DetailScope, request: Extract<ViewSelectionChange, { reason: 'gesture' }> | RelatedRefChange,
+  ): ArmedRelatedDetail | undefined {
+    const gesture = request.detail;
+    const related = request.reason === 'related';
+    const sourceOwner = activeDetail.current;
+    const sourceActivation = related ? request.detail.source.related.sourceActivation : undefined;
+    const sourceIsActive = () => sourceActivation === undefined ? activeDetail.current === null
+      : sourceOwner !== null && activeDetail.current === sourceOwner && sourceOwner.activation === sourceActivation
+        && sourceOwner.isLive();
+    if (gesture === undefined || (request.reason === 'gesture' && request.value === null)
+      || panelPort?.beginDetail === undefined || !sourceIsActive() || overlaysBlockDetail.current || canvasAtGesture.current
+      || focusIntentRef.current?.request.pending === true || document.querySelector('.palette-backdrop') !== null
+      || !document.hasFocus() || document.activeElement !== gesture.element || !gesture.current()) return;
+    const space = { hostId: scope.hostId, path: scope.space };
+    const watching = layout.capturePanelWatch(space, scope.nativeSession);
+    if (watching === null) return;
+    const host = () => currentHosts()?.hosts.find((candidate) => candidate.hostId === scope.hostId);
+    const connection = host()?.connectionNumber;
+    const watch = () => {
+      const latest = host();
+      return selectedRef.current !== null && sameSpace(selectedRef.current, space) && watching()
+        && latest !== undefined && isConnected(latest) && latest.connectionNumber === connection;
+    };
+    let origin: DetailOrigin;
+    if (request.reason === 'related') {
+      origin = sourceOwner !== null && detail?.owner === sourceOwner ? detail.origin
+        : { kind: 'related', watch, space, panel: request.panelId, element: gesture.element };
+    } else {
+      const collection = viewRowSite(gesture.element);
+      if (collection === undefined || request.value === null) return;
+      origin = { kind: 'row', watch, space, panel: request.panelId, kindHash: request.kindHash, value: request.value, collection };
+    }
+    const serial = detailSerial.current;
+    const route = ++nextDetailRoute.current;
+    const intentIsCurrent = () => detailSerial.current === serial && watch() && document.hasFocus()
+      && !overlaysBlockDetail.current && focusIntentRef.current?.request.pending !== true
+      && document.querySelector('.palette-backdrop') === null;
+    const controlIsCurrent = () => sourceIsActive() && gesture.current() && document.activeElement === gesture.element;
+    if (gesture.via === 'enter') enterFence.current = true;
+    let sent = false;
+    let latest: readonly DetailView[] | undefined;
+    const owner = panelPort.beginDetail(scope, gesture.source, (views) => {
+      latest = views;
+      if (views.length === 0 && activeDetail.current === owner && relatedSources.current.has(owner)) {
+        // The daemon retired the old handle, not the related intent waiting on its own receipt.
+        activeDetail.current = null;
+        setDetail((shown) => shown?.owner === owner ? null : shown);
+        return;
+      }
+      setDetail((shown) => shown?.owner === owner ? { ...shown, views } : shown);
+    }, related ? (outcome) => {
+      if (!armed.current()) return;
+      const message = outcome === 'unavailable' ? 'No detail is available for this related record.'
+        : outcome === 'busy' ? 'The host is too busy to open this related record.'
+          : outcome === 'not_ready' ? 'The related detail is not ready to open.' : null;
+      if (message !== null) setRelatedNotice({ message, current: intentIsCurrent });
+      else if (outcome === 'stale_source') armed.refuse('This link is no longer available.');
+    } : undefined);
+    const armed: ArmedRelatedDetail = {
+      owner,
+      watch: watching,
+      current: () => pendingDetail.current === armed && intentIsCurrent() && (sent || controlIsCurrent()),
+      admit() {
+        if (!armed.current() || !controlIsCurrent()) return false;
+        sent = true;
+        if (sourceOwner !== null) relatedSources.current.add(sourceOwner);
+        return true;
+      },
+      refuse(message) {
+        if (request.reason === 'related' && intentIsCurrent()) request.refuse(message);
+      },
+      cancel() {
+        if (pendingDetail.current !== armed) return;
+        pendingDetail.current = null;
+        owner.retire();
+        setDetail((shown) => shown?.owner === owner && !shown.claimed ? null : shown);
+      },
+    };
+    pendingDetail.current = armed;
+    void owner.adopt(armed.current).then((views) => {
+      if (!armed.current() || latest?.length === 0) return armed.cancel();
+      setDetail({ route, owner, scope, origin, views: latest ?? views, claimed: false });
+    }, () => armed.cancel());
+    return armed;
+  }
+
+  function claimDetail(shown: DetailShowing): boolean {
+    const pending = pendingDetail.current;
+    const views = pending?.owner === shown.owner && pending.current() ? shown.owner.claim() : null;
+    if (views === null) {
+      if (pending?.owner === shown.owner) pending.cancel();
+      else if (activeDetail.current !== shown.owner) setDetail((current) => current?.owner === shown.owner ? null : current);
+      return false;
+    }
+    pendingDetail.current = null;
+    activeDetail.current = shown.owner;
+    endChoices();
+    fenceTerminalRefocus(document);
+    setDetail((current) => current?.owner === shown.owner ? { ...current, views, claimed: true } : current);
+    return true;
+  }
+
+  function closeDetail(shown: DetailShowing): void {
+    if (activeDetail.current !== shown.owner) return;
+    competeWithDetail();
+    activeDetail.current = null;
+    shown.owner.retire();
+    if (selectedRef.current !== null && sameSpace(selectedRef.current, shown.origin.space)) {
+      returnDetail.current = { origin: shown.origin, serial: detailSerial.current };
+    }
+    setDetail(null);
+  }
+
+  useLayoutEffect(() => {
+    if (pendingDetail.current?.current() === false) pendingDetail.current.cancel();
+    if (relatedNotice !== null && !relatedNotice.current()) setRelatedNotice(null);
+    if (detail === null || !detail.claimed) return;
+    if (error !== null || snapshot === null || selectedRef.current === null || !sameSpace(selectedRef.current, detail.origin.space)) {
+      activeDetail.current = null;
+      detail.owner.retire();
+      setDetail(null);
+    } else if (!detail.origin.watch()) detail.owner.retire();
+  });
+
+  useLayoutEffect(() => {
+    const queued = returnDetail.current;
+    const canvas = shell.current;
+    if (detail !== null || queued === null || canvas === null) return;
+    returnDetail.current = null;
+    const { origin, serial } = queued;
+    const currentSpace = () => detailSerial.current === serial && selectedRef.current !== null
+      && sameSpace(selectedRef.current, origin.space) && document.hasFocus()
+      && activeDetail.current === null && focusIntentRef.current?.request.pending !== true
+      && shell.current === canvas && canvas.isConnected;
+    if (!currentSpace()) return;
+    if (!origin.watch()) {
+      canvas.focus({ preventScroll: true });
+      return;
+    }
+    const current = () => currentSpace() && origin.watch();
+    if (origin.kind === 'related') {
+      const panel = [...canvas.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]')].find((node) =>
+        node.dataset.panelId === origin.panel && viewElementIsLive(node));
+      // The link can stay visible but be disabled in place (no tabindex), so try each target and
+      // keep the first that actually takes focus: the link, then its panel, then the canvas.
+      const link = canvas.contains(origin.element) && viewElementIsLive(origin.element) ? origin.element : undefined;
+      for (const target of [link, panel, canvas]) {
+        if (target === undefined) continue;
+        target.focus({ preventScroll: true });
+        if (document.activeElement === target) return;
+      }
+      return;
+    }
+    const findOrigin = () => {
+      // Panel IDs are unique in this space's layout, even when a panel moves between tiles.
+      const panel = [...canvas.querySelectorAll<HTMLElement>('.data-panel[data-panel-id]')].find((node) =>
+        node.dataset.panelId === origin.panel && viewElementIsLive(node));
+      const draw = [...(panel?.querySelectorAll<HTMLElement>('[data-view-phase="drawn"]') ?? [])].find((node) =>
+        node.dataset.kindHash === origin.kindHash && viewElementIsLive(node));
+      return { panel, collection: draw === undefined ? null : findViewRows(draw, origin.collection) };
+    };
+    const fallback = () => {
+      if (!current()) return;
+      const { panel, collection } = findOrigin();
+      if (collection !== null && focusViewRowsControl(collection)) return;
+      (panel ?? canvas).focus({ preventScroll: true });
+    };
+    const { collection } = findOrigin();
+    if (collection === null || !restoreViewRow(collection, origin.value, current, fallback)) fallback();
+  }, [detail]);
+
   const retry = useCallback((name: string) => void port.retryHost(name), [port]);
+  const shownDetail = detail !== null && (detail.claimed
+    || (pendingDetail.current?.owner === detail.owner && pendingDetail.current.current())) ? detail : null;
+  const relatedMessage = relatedNotice?.current() === true ? relatedNotice.message : null;
+  const relatedDetail = selected !== null && panelPort?.beginDetail !== undefined ? {
+    request: (request: RelatedRefChange) => selections.related(selected, request, armDetail),
+  } : undefined;
 
   if (error !== null) return <p role="alert">Cannot reach the Combine backend: {error}</p>;
   if (snapshot === null) return null;
@@ -1821,10 +2205,37 @@ export function App({
     return message === null ? [] : [`Client state for ${host.name}: ${message}`];
   });
   stateErrors.push(...writeErrors.values());
+  const renderManagementNotices = (messageOnly = false) => spaceManagementPort === undefined ? null : spaceNotices.map(({ id, notice }) => (
+    <SpaceManagementNotice
+      key={id}
+      notice={notice}
+      snapshot={snapshot}
+      currentHosts={currentHosts}
+      port={spaceManagementPort}
+      messageOnly={messageOnly}
+      onDismiss={() => setSpaceNotices((current) => current.filter((entry) => entry.id !== id))}
+      onManage={() => {
+        const host = currentHosts()?.hosts.find((candidate) => candidate.hostId === notice.target.hostId);
+        if (managementTarget(host)?.expected.instance !== notice.target.expected.instance) return;
+        openManagement('manage', notice.target.hostId, document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      }}
+      canEnd={terminalActionPort !== undefined}
+      isWatched={watchedForRecovery}
+      onNavigate={(recovery) => {
+        const question = currentRecovery(recovery);
+        if (question !== null) openAndView(question.space, question.terminal);
+      }}
+      onEnd={askRecoveryEnd}
+    />
+  ));
+  const defaultManagementHost = () => {
+    const host = currentHosts()?.hosts.find((candidate) => candidate.hostId === selectedRef.current?.hostId);
+    return host !== undefined && isConnected(host) ? host.hostId : null;
+  };
 
   return (
     <TerminalLookContext.Provider value={look.terminal}>
-    <div className="shell">
+    <div className="shell" ref={shell} inert={detail?.claimed === true || managementView !== null} tabIndex={-1}>
       <SpaceRail
         snapshot={snapshot}
         selected={selected}
@@ -1843,11 +2254,22 @@ export function App({
         onMoveSpaces={moveSpaces}
         onToggleHost={toggleHost}
         notices={
-          <Notices
-            notices={agent.notices}
-            onOpen={(notice) => openAndView(notice.space, notice.terminalId)}
-            onDismiss={agent.dismiss}
-          />
+          <>
+            {spaceManagementPort !== undefined && (
+              <div className="space-management__triggers">
+                <button type="button" data-testid="space-new" onClick={(event) =>
+                  openManagement('new', defaultManagementHost(), event.currentTarget)}>New space…</button>
+                <button ref={managementTrigger} type="button" data-testid="space-manage" onClick={(event) =>
+                  openManagement('manage', defaultManagementHost(), event.currentTarget)}>Manage spaces…</button>
+              </div>
+            )}
+            {managementView === null && renderManagementNotices()}
+            <Notices
+              notices={agent.notices}
+              onOpen={(notice) => openAndView(notice.space, notice.terminalId)}
+              onDismiss={agent.dismiss}
+            />
+          </>
         }
         addTerminal={
           spawnPort === undefined ? undefined : (
@@ -1870,6 +2292,7 @@ export function App({
         <TileTree
           layout={shownLayout}
           notice={selections.notice ?? layout.notice}
+          relatedNotice={detail?.claimed === true ? null : relatedMessage}
           error={layout.error}
           focusedTile={restoredTiles.focusedTile}
           activeTabs={restoredTiles.activeTabs}
@@ -1897,7 +2320,8 @@ export function App({
           onReviewApprove={(panel) => selected !== null && setApproveTarget({ space: selected, panel })}
           storedTable={storedTable}
           onTableView={saveTableView}
-          {...(selected === null ? {} : { viewSelection: selections.view(selected, layout.panels?.session ?? 0) })}
+          {...(selected === null ? {} : { viewSelection: selections.view(selected, layout.panels?.session ?? 0, armDetail) })}
+          {...(relatedDetail === undefined ? {} : { relatedDetail })}
           {...(panelPort === undefined ? {} : { panelPort })}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
           {...(createAdapter === undefined ? {} : { createAdapter })}
@@ -1935,10 +2359,21 @@ export function App({
             // space and the terminal may have changed since the question opened.
             const { space, terminal, name, session } = shownEndQuestion;
             if (selectedIdRef.current !== spaceKeyId(space)) return;
+            if (shownEndQuestion.recovery !== undefined) {
+              void confirmRecoveryEnd(shownEndQuestion, shownEndQuestion.recovery);
+              return;
+            }
             if (!endQuestionStillMatches(snapshotRef.current, shownEndQuestion)) return;
             sendTerminalAction('end', space, terminal, name, session);
           }}
-        />
+        >
+          {shownEndQuestion.recovery !== undefined && (
+            <>
+              <p>{shownEndQuestion.name}</p>
+              <DependentEndList dependents={shownEndQuestion.recovery.preview.dependents} label="Also ends, started from this terminal" />
+            </>
+          )}
+        </ConfirmEndTerminal>
       )}
       {shownQuestion !== null && (
         <ConfirmClosePanel
@@ -2074,6 +2509,32 @@ export function App({
         </div>
       )}
     </div>
+    {managementView !== null && spaceManagementPort !== undefined && (
+      <SpaceManagement
+        key={managementView.id}
+        initialMode={managementView.mode}
+        initialHost={managementView.host}
+        snapshot={snapshot}
+        currentHosts={currentHosts}
+        port={spaceManagementPort}
+        isOpen={() => managementViewRef.current === managementView}
+        enterHeld={() => enterDown.current}
+        renderNotices={renderManagementNotices}
+        shellRecovery={shellRecovery}
+        onNotice={reportSpaceNotice}
+        onDismiss={dismissManagement}
+      />
+    )}
+    {shownDetail !== null && (
+      <DetailModal key={shownDetail.route} scope={shownDetail.scope} views={shownDetail.views} port={shownDetail.owner.port}
+        claim={() => claimDetail(shownDetail)} onClose={() => closeDetail(shownDetail)}
+        ownerIsLive={() => shownDetail.owner.isLive() && shownDetail.origin.watch()}
+        relatedNotice={shownDetail.claimed ? relatedMessage : null}
+        {...(relatedDetail !== undefined && shownDetail.owner.activation !== undefined
+          ? { relatedDetail: { ...relatedDetail, sourceActivation: shownDetail.owner.activation } } : {})}
+        {...(openUrlPort === undefined ? {} : { openUrlPort })}
+      />
+    )}
     </TerminalLookContext.Provider>
   );
 }

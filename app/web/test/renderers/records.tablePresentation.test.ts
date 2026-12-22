@@ -4,6 +4,7 @@ import { parseDescriptor, parseResult } from '../../src/model/records';
 import type { Cell, Column, TableRow } from '../../src/model/records';
 import { TableSession, type TableDraw } from '../../src/model/tableSession';
 import { loadRecordsTable, renderRecords, type RecordsTableFactory } from '../../src/renderers/lazy';
+import { createTypeAhead } from '../../src/renderers/view/collectionKeys';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 
@@ -131,7 +132,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
     </div>
     <div class="records-cell records-cell-time" role="gridcell" title="2026-12-01T11:59:30Z">just now</div>
     </div>
-    <div class="records-row" role="row" aria-rowindex="3" data-position="1" style="top: 28px;">
+    <div class="records-row" role="row" aria-rowindex="3" data-position="1" tabindex="-1" style="top: 28px;">
     <div class="records-cell records-cell-text" role="gridcell">Alpha</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Done">
@@ -161,7 +162,7 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
       true,
       "3",
       "<div class="records-body" style="height: 56px;">
-    <div class="records-row" role="row" aria-rowindex="2" data-position="0" style="top: 0px;" tabindex="0">
+    <div class="records-row" role="row" aria-rowindex="2" data-position="0" tabindex="0" style="top: 0px;">
     <div class="records-cell records-cell-text" role="gridcell">Alpha</div>
     <div class="records-cell records-cell-state" role="gridcell">
     <span class="records-state records-tone-neutral" data-state="Done">
@@ -555,6 +556,40 @@ it('keeps native row keyboard and direct copy on the text projection', async () 
   expect(second?.textContent).toBe('[Second]');
   fireEvent.keyDown(second!, { key: 'c', metaKey: true });
   expect(writeText).toHaveBeenCalledExactlyOnceWith('Second');
+  live.dispose();
+});
+
+it('focuses an inactive detail row before dispatching its click and moves the roving tab stop', async () => {
+  const projection = projected([NAME], [row(plain('First')), row(plain('Second'))]);
+  let focusedAtDispatch: Element | null = null;
+  const pointer = vi.fn(() => {
+    focusedAtDispatch = document.activeElement;
+    return true;
+  });
+  const { root, live } = await mountPresented(projection, {
+    cell: () => undefined,
+    column: () => ({ filterable: false }),
+    collection: {
+      enabled: () => true,
+      focusBeforeDetail: () => () => true,
+      pointer,
+      key: () => false,
+      textColumn: () => NAME.id,
+      matchesSelection: () => false,
+      typeAhead: createTypeAhead(),
+    },
+  });
+  const [first, second] = paintedRows(root);
+  const tabOrder = () => paintedRows(root).map((row) => row.getAttribute('tabindex'));
+  expect(tabOrder()).toEqual(['0', '-1']);
+  first!.focus();
+  fireEvent.click(second!);
+  expect(pointer).toHaveBeenCalledExactlyOnceWith(
+    { row: projection.rows[1], rowId: '/1', position: 1 }, expect.any(MouseEvent), second,
+  );
+  expect(focusedAtDispatch).toBe(second);
+  expect(document.activeElement).toBe(second);
+  expect(tabOrder()).toEqual(['-1', '0']);
   live.dispose();
 });
 

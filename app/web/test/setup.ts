@@ -1,5 +1,6 @@
 import { cleanup } from '@testing-library/react';
-import { afterEach } from 'vitest';
+import { afterEach, beforeEach } from 'vitest';
+import { MAC_PLATFORM, setPlatform } from './support/platform';
 
 // jsdom has no canvas: its getContext logs "not implemented" and returns null. Answer null
 // without the log, as the app sees it in jsdom either way. Tests that need more stub it. A
@@ -15,5 +16,9 @@ if (typeof Element !== 'undefined') {
   Element.prototype.setPointerCapture = () => {};
   Element.prototype.releasePointerCapture = () => {};
 }
+
+// The shell picks its shortcut modifier from `navigator.platform`, which jsdom leaves empty.
+// Suites run as macOS, the app's main platform; a test for another platform sets its own.
+if (typeof window !== 'undefined') beforeEach(() => setPlatform(MAC_PLATFORM));
 
 afterEach(() => cleanup());

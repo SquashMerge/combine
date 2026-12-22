@@ -39,6 +39,8 @@ export interface SpaceLayoutView {
   layoutSession: number;
   /** `layoutSession` as the newest event left it, even one React hasn't rendered yet. */
   currentLayoutSession: () => number;
+  /** A capability for the exact answered watch, not just a space with the same name. */
+  capturePanelWatch: (space: SpaceKey, nativeSession: DecimalU64) => (() => boolean) | null;
   /**
    * Splits the tile and returns the new tile's ID, or null when there is no watch to send it on.
    * `onRefused` runs if the split is given up on.
@@ -207,6 +209,18 @@ export function useSpaceLayout(
     setLayoutSession(layoutSessionRef.current);
   }, []);
   const currentLayoutSession = useCallback(() => layoutSessionRef.current, []);
+  const capturePanelWatch = useCallback((space: SpaceKey, nativeSession: DecimalU64) => {
+    const slot = panelWatch.current;
+    const session = panelsSessionRef.current;
+    const current = () => {
+      const target = watched.current;
+      return target?.hostId === space.hostId && target.path === space.path && panelWatch.current === slot
+        && slot.request !== null && slot.nativeSession === nativeSession && panelsSessionRef.current === session
+        && nativeSessions.current.get(space.hostId) === nativeSession
+        && panelsHeldRef.current?.connected === true;
+    };
+    return current() ? current : null;
+  }, []);
 
   const ready = listening === port && (panelPort === undefined || panelsListening === panelPort);
   const watchHost =
@@ -630,6 +644,7 @@ export function useSpaceLayout(
       readOnlySpaces: readOnly,
       layoutSession,
       currentLayoutSession,
+      capturePanelWatch,
       split,
       close,
       addPanel,
@@ -653,6 +668,7 @@ export function useSpaceLayout(
       readOnly,
       layoutSession,
       currentLayoutSession,
+      capturePanelWatch,
       split,
       close,
       addPanel,

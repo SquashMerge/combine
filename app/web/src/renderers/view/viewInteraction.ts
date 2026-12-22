@@ -1,7 +1,21 @@
-import type { BoundAction } from './binder';
+import type { BoundAction, RelatedRefLocator } from './binder';
 import { GESTURE_TRIGGERS, KEY_NAME, KEY_TRIGGER, VISIBILITY_TRIGGERS } from './schema';
 
 export type SelectionValue = NonNullable<unknown>;
+
+/** A committed collection row, not a cell, nested action or displayed position. */
+export interface ViewRowGesture {
+  at: string;
+  element: HTMLElement;
+  record: unknown;
+  via: 'click' | 'enter';
+}
+
+export interface ViewRelatedRefGesture {
+  locator: RelatedRefLocator;
+  element: HTMLElement;
+  via: 'click' | 'enter';
+}
 
 export type ViewGesture =
   | { kind: 'click' | 'double_click' | 'context_menu' }
@@ -14,7 +28,10 @@ export type ViewAutomatic = {
 export type ViewTrigger = ViewGesture | ViewAutomatic;
 
 export type ViewGestureRequest =
-  | { kind: 'actions'; trigger: ViewGesture; actions: readonly BoundAction[]; trustedInput?: true }
+  | {
+    kind: 'actions'; trigger: ViewGesture; actions: readonly BoundAction[];
+    trustedInput?: true; row?: ViewRowGesture;
+  }
   | { kind: 'clear_selection'; trigger: { kind: 'key'; key: 'Escape' } };
 
 export interface ViewVisibilityActions {
@@ -27,6 +44,10 @@ export interface ViewInteraction {
   send(request: ViewGestureRequest): void;
   visibility?: ViewVisibilityActions;
   selection?: { pointer: string; held?: SelectionValue; canClear(): boolean };
+  /** This intake can use exact row provenance to propose a private detail View. */
+  detailRows?: boolean;
+  /** Only eligible detail draws provide this intake; it is not an authored action. */
+  relatedRef?: (gesture: ViewRelatedRefGesture) => void;
 }
 
 export function isViewTrigger(value: unknown): value is ViewTrigger {

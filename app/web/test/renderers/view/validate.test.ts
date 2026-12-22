@@ -103,6 +103,8 @@ describe('view-check fixtures', () => {
       'diff-valid',
       'diff-invalid-members',
       'diff-invalid-placement',
+      'valid-related-links',
+      'invalid-related-links',
     ]) {
       expect(stems).toContain(stem);
     }
@@ -449,6 +451,16 @@ describe('emit definition', () => {
 });
 
 describe('data only', () => {
+  it('does not admit a related link through generic click or key actions', () => {
+    expect(validateView({ ...LEAF, on: {
+      click: [{ type: 'related_ref' }],
+      key: { Enter: [{ type: 'related_ref' }] },
+    } })).toEqual([
+      err('/on/click/0/type', 'names no action the view language has'),
+      err('/on/key/Enter/0/type', 'names no action the view language has'),
+    ]);
+  });
+
   it('validates select with any pointer and no kind, and set_state', () => {
     const view = {
       ...LEAF,

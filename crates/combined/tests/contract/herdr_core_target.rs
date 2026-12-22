@@ -25,7 +25,8 @@ use combined::adapters::herdr_core::{
 use combined::model::SpawnSpec;
 use combined::ports::{Half, TerminalBackend};
 use combined::testing::{LATE_DATA, LATE_RESIZED};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, value::RawValue, Value};
 
 use crate::contract::generator::Payload;
 use crate::contract::target::{Fault, Target, Unsupported};
@@ -92,6 +93,25 @@ pub struct CoreProbe {
 
 impl CoreProbe {
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let result = self.exchange(None, method, params)?;
+        serde_json::from_str(result.get()).map_err(|error| error.to_string())
+    }
+
+    /// The lane pin and the operation are on the same socket connection. Keep the result
+    /// raw so the document oracle can compare number tokens as well as decoded strings.
+    fn exchange(
+        &self,
+        pin: Option<&str>,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<Box<RawValue>, String> {
+        #[derive(Deserialize)]
+        struct Reply {
+            id: Option<u64>,
+            result: Option<Box<RawValue>>,
+            error: Option<Value>,
+        }
+
         let stream = UnixStream::connect(&self.socket)
             .map_err(|error| format!("connecting to the lane core: {error}"))?;
         let timeout = Some(Duration::from_secs(5));
@@ -103,30 +123,51 @@ impl CoreProbe {
             .map_err(|e| e.to_string())?;
         let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(stream);
-        let mut send = |id: u64, method: &str, params: Value| -> Result<(), String> {
-            let mut line =
-                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
-            line.push('\n');
-            writer.write_all(line.as_bytes()).map_err(|e| e.to_string())
+        let mut send = |id: u64, method: &str, params: &RawValue| -> Result<(), String> {
+            let method = serde_json::to_string(method).map_err(|e| e.to_string())?;
+            writeln!(
+                writer,
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":{method},\"params\":{}}}",
+                params.get()
+            )
+            .map_err(|e| e.to_string())
         };
-        let mut read = |id: u64| -> Result<Value, String> {
+        let mut read = |id: u64| -> Result<Box<RawValue>, String> {
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
                     return Err("the lane core closed the connection".to_string());
                 }
-                let value: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-                if value.get("id").and_then(Value::as_u64) == Some(id) {
-                    if let Some(error) = value.get("error") {
+                let reply: Reply = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                if reply.id == Some(id) {
+                    if let Some(error) = reply.error {
                         return Err(format!("{method}: {error}"));
                     }
-                    return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+                    return Ok(reply.result.unwrap_or_default());
                 }
             }
         };
-        send(0, "hello", json!({"generation": 1}))?;
-        read(0)?;
-        send(1, method, params)?;
+        send(
+            0,
+            "hello",
+            serde_json::from_str(r#"{"generation":1}"#).expect("hello params"),
+        )?;
+        let hello = read(0)?;
+        if let Some(pin) = pin {
+            let hello: Value = serde_json::from_str(hello.get()).map_err(|e| e.to_string())?;
+            safety::check_core_id(
+                hello
+                    .pointer("/core/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                pin,
+            )?;
+        }
+        send(
+            1,
+            method,
+            &serde_json::value::to_raw_value(&params).map_err(|e| e.to_string())?,
+        )?;
         read(1)
     }
 
@@ -271,6 +312,45 @@ impl HerdrCoreTarget {
 
     pub fn probe(&self) -> &CoreProbe {
         &self.probe
+    }
+
+    pub fn pinned_probe(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<Box<RawValue>, String> {
+        self.probe
+            .exchange(Some(self.pinned_core_id()), method, params)
+    }
+
+    pub fn seed_grouped_terminal(&mut self, cwd: &str, group: &str) -> Result<String, String> {
+        self.seed_grouped_child(cwd, group, None, false)
+    }
+
+    pub fn seed_grouped_child(
+        &mut self,
+        cwd: &str,
+        group: &str,
+        parent: Option<&str>,
+        outlive_parent: bool,
+    ) -> Result<String, String> {
+        let mut spec = self.spawn_spec(cwd, 80, 24);
+        spec.labels.insert("herdr.space".into(), group.into());
+        let result = self.pinned_probe(
+            "terminal.run",
+            json!({
+                "argv": spec.argv, "cwd": spec.cwd, "env": spec.env, "labels": spec.labels,
+                "size": {"cols": spec.cols, "rows": spec.rows},
+                "parent": parent, "no_parent": parent.is_none(), "outlive_parent": outlive_parent,
+            }),
+        )?;
+        let result: Value =
+            serde_json::from_str(result.get()).map_err(|error| error.to_string())?;
+        result["address"]
+            .as_str()
+            .filter(|address| !address.is_empty() && !address.contains('/'))
+            .map(str::to_owned)
+            .ok_or_else(|| "seed has no local address".to_string())
     }
 
     pub fn version(&self) -> &str {

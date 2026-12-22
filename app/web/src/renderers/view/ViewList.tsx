@@ -1,14 +1,15 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 import { resolvePointer } from './binder';
 import type { BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { isPiece, pieceKey } from './pieces';
 import { useViewTooltipOn } from './tooltip';
 import {
-  claimViewEvent, dispatchViewEvent, plainViewKey, updateViewVisibility, useViewBoundary, useViewEvents,
+  claimViewEvent, dispatchViewEvent, offersRowDetail, plainViewKey, registerViewRows, updateViewVisibility, useViewBoundary, useViewEvents,
   useVisibilitySite, viewElementIsLive, viewPointerTrigger, ViewBindingContext, ViewInteractionContext,
 } from './viewEvents';
+import type { SelectionValue } from './viewInteraction';
 
 const ESTIMATE = 28;
 const OVERSCAN = 10;
@@ -182,7 +183,8 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
   items: readonly BoundItem[];
   records: readonly unknown[];
   tooltip?: string | undefined;
-  drawItem(item: BoundNode, index: number): ReactNode;
+  /** The View's DrawNode for an item, carrying its authored path through the bound tree. */
+  drawItem(item: BoundNode, index: number): ReactElement<{ path: string }>;
   pageEnd?: ReactNode;
 }) {
   const interaction = useContext(ViewInteractionContext);
@@ -216,11 +218,23 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
     mounted.push(activeIndex);
     mounted.sort((a, b) => a - b);
   }
+  const drawnItems = mounted.map((index) => ({ index, child: drawItem(items[index]!.item, index) }));
+  // DrawNode already names a child by the View path, not by its position in the DOM.
+  // Remove the variable item segment to recover the same collection site in later draws.
+  const firstItem = drawnItems[0];
+  const itemSuffix = firstItem === undefined ? undefined : `/items/${firstItem.index}/item`;
+  const itemPath = firstItem?.child.props.path;
+  const siteKey = itemSuffix !== undefined && typeof itemPath === 'string' && itemPath.endsWith(itemSuffix)
+    ? `list:${itemPath.slice(0, -itemSuffix.length)}` : undefined;
 
   const typeAhead = useMemo(createTypeAhead, [records, items[0]?.at, items.length]);
   const lastFocus = useRef<Element | null>(null);
   const focusPending = useRef(false);
   const keyboardReveal = useRef<{ at: string; top: number } | null>(null);
+  const restore = useRef<{
+    held: SelectionValue; current: () => boolean; fallback: () => void; frame: number | null;
+  } | null>(null);
+  const finishRestore = useRef(() => {});
   const heldReveals = useRef(0);
   const previous = useRef<{
     offsets: number[]; items: readonly BoundItem[]; height: number;
@@ -236,7 +250,18 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
     const row = viewport.current?.querySelector<HTMLLIElement>(`:scope > ul > li[data-view-index="${index}"]`);
     if (row == null || !viewElementIsLive(row)) return false;
     row.focus(NO_SCROLL);
-    return true;
+    return document.activeElement === row;
+  }
+
+  function matchingRef(held: SelectionValue): number {
+    return selection === undefined ? -1 : items.findIndex(({ at }) => /^\/\d+$/.test(at)
+      && matchesViewSelection(records, { ...selection, held }, at));
+  }
+
+  function revealRow(host: HTMLElement, index: number): void {
+    adopt(index);
+    host.scrollTop = reveal(offsets, index, host.scrollTop, host.clientHeight);
+    readViewport();
   }
 
   function move(index: number, origin: 'keyboard' | 'pointer'): void {
@@ -264,13 +289,21 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
       const trigger = viewPointerTrigger(event);
       if (trigger === null) return;
       const before = heldReveals.current;
-      // Use the active slot for the clicked row before intake can move the window.
+      const focusFirst = trigger.kind === 'click' && offersRowDetail(interaction, item.on, item.at);
       if (trigger.kind === 'click') adopt(index);
-      dispatchViewEvent(interaction, item.on, event);
+      if (focusFirst) row.focus(NO_SCROLL);
+      dispatchViewEvent(interaction, item.on, event, 'authored',
+        focusFirst ? { at: item.at, element: row, record: resolvePointer(records, item.at) } : undefined);
       if (trigger.kind === 'click' && row.parentElement === list && row.dataset.viewIndex === String(index)
         && row.dataset.viewAt === item.at && viewElementIsLive(row)) {
         typeAhead.reset();
-        if (heldReveals.current === before) move(index, 'pointer');
+        if (focusFirst) {
+          if (heldReveals.current === before && viewport.current !== null) {
+            const host = viewport.current;
+            host.scrollTop = reveal(offsets, index, host.scrollTop, host.clientHeight);
+            readViewport();
+          }
+        } else if (heldReveals.current === before) move(index, 'pointer');
         else {
           // Intake revealed a new held match during dispatch. Focus the clicked row without undoing it.
           focusPending.current = false;
@@ -300,7 +333,8 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
         case 'Escape':
           if (onRow && !event.repeat) {
             typeAhead.reset();
-            dispatchViewEvent(interaction, item.on, event, event.key === 'Enter' ? 'activate' : 'clear');
+            dispatchViewEvent(interaction, item.on, event, event.key === 'Enter' ? 'activate' : 'clear',
+              { at: item.at, element: row, record: resolvePointer(records, item.at) });
           }
           return;
       }
@@ -377,11 +411,55 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
       }
     }
     if (focusPending.current && focusRow(activeIndex)) focusPending.current = false;
+    finishRestore.current = () => {
+      if (restore.current === null || restore.current.frame !== null) return;
+      const { held, current, fallback } = restore.current;
+      const index = matchingRef(held);
+      if (!current() || (index !== -1 && focusRow(index))) restore.current = null;
+      else if (index === -1 || index === activeIndex) {
+        restore.current = null;
+        fallback();
+      } else {
+        revealRow(host, index);
+      }
+    };
+    finishRestore.current();
     measureAttached();
   });
 
+  useLayoutEffect(() => {
+    const host = viewport.current;
+    if (host === null || selection === undefined || siteKey === undefined) return;
+    return registerViewRows(host, {
+      key: siteKey,
+      restore(held, current, fallback) {
+        const index = matchingRef(held);
+        if (index === -1 || !current()) return false;
+        revealRow(host, index);
+        if (!focusRow(index)) {
+          // Let the newly revealed virtual row commit. Resolve its Ref again before focusing.
+          const frame = requestAnimationFrame(() => {
+            if (restore.current?.frame !== frame) return;
+            restore.current.frame = null;
+            finishRestore.current();
+          });
+          restore.current = { held, current, fallback, frame };
+        }
+        return true;
+      },
+    });
+  });
+  useLayoutEffect(() => () => {
+    const request = restore.current;
+    restore.current = null;
+    if (request !== null) {
+      if (request.frame !== null) cancelAnimationFrame(request.frame);
+      queueMicrotask(request.fallback);
+    }
+  }, []);
+
   return (
-    <div className="combine-view__list-scroll" data-testid="view-list" ref={viewport} onScroll={(event) => {
+    <div className="combine-view__list-scroll" data-testid="view-list" data-view-rows="" ref={viewport} onScroll={(event) => {
       if (event.target !== event.currentTarget) return;
       if (keyboardReveal.current?.top !== event.currentTarget.scrollTop) keyboardReveal.current = null;
       readViewport();
@@ -407,7 +485,7 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
           }
         }}
       >
-        {mounted.map((index) => {
+        {drawnItems.map(({ index, child }) => {
           const item = items[index]!;
           return (
             <ListRow
@@ -420,7 +498,7 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd }: {
               active={index === activeIndex}
               top={offsets[index]!}
             >
-              {drawItem(item.item, index)}
+              {child}
             </ListRow>
           );
         })}

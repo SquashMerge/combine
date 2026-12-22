@@ -588,6 +588,15 @@ fn an_interval_reader_failing_the_same_way_again_marks_no_wire_change() {
         "the first failure is announced"
     );
 
+    let shown = |s: &SelectionRig| {
+        let announced = &s
+            .rig
+            .sched
+            .client_announcements(&space, A, Millis(s.rig.now))["detail"];
+        (announced.error.clone(), announced.failed_generation)
+    };
+    let (error, mut generation) = shown(&s);
+    assert!(generation.is_some(), "a failure names its run (#425)");
     for _ in 0..3 {
         let at = s.rig.now + 10_000;
         s.rig.tick(at);
@@ -597,10 +606,18 @@ fn an_interval_reader_failing_the_same_way_again_marks_no_wire_change() {
             "an admitted retry is not shown"
         );
         s.fail(&run, "the source is down");
-        assert!(
-            s.pushes(&space).is_empty(),
-            "the same failure again is not a change"
+        // The same failure on a later run is announced once more: only its run's generation
+        // changes, and a Retry binds to the failed run shown (#425). The admitted retry
+        // above is still not a change (#332).
+        assert_eq!(
+            s.pushes(&space),
+            std::slice::from_ref(&space),
+            "the same failure on a later run re-announces its generation"
         );
+        let (again, later) = shown(&s);
+        assert_eq!(again, error, "the failure shown is unchanged");
+        assert!(later > generation, "the later failed run is named");
+        generation = later;
     }
 
     let at = s.rig.now + 10_000;
@@ -2142,6 +2159,228 @@ fn s2_late_pr_cannot_replace_current_client_result() {
             .explicit_status(&space, "detail", pr_state(123), pr_last())
             .unwrap(),
         combined::core::ExplicitStatus::NoMatch
+    );
+    assert!(s.rig.take_runs().is_empty());
+}
+
+#[test]
+fn d2_retired_linear_success_cannot_replace_current_jira_selection() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let plugins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    for provider in ["github", "jira", "linear"] {
+        let files: Vec<_> = std::fs::read_dir(plugins.join(provider))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                matches!(
+                    path.extension().and_then(|ext| ext.to_str()),
+                    Some("json" | "js")
+                )
+            })
+            .map(|path| {
+                (
+                    path.file_name().unwrap().to_str().unwrap().to_owned(),
+                    std::fs::read_to_string(path).unwrap(),
+                )
+            })
+            .collect();
+        let borrowed: Vec<_> = files
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect();
+        s.rig.trust.install(Scope::Host, &borrowed);
+    }
+    s.rig.sync_trust();
+    let space = s.rig.open("/work/d2");
+    s.panels.add_space(&space, Millis(s.rig.now));
+    s.listing(
+        &space,
+        &["selector", "github", "jira", "linear"].map(|id| (id, EntryKind::Directory)),
+    );
+    for (id, reference, params) in [
+        ("selector", "github@2/issues", json!({})),
+        ("github", "github@2/issue-detail", json!({})),
+        (
+            "jira",
+            "jira@2/issue-detail",
+            json!({"site":"acme.atlassian.net","project":"PROJ"}),
+        ),
+        (
+            "linear",
+            "linear@1/issue-detail",
+            json!({"workspace":"acme","team":"ENG"}),
+        ),
+    ] {
+        s.read_file(
+            &space,
+            id,
+            &json!({"version":1,"plugin":reference,"params":params}).to_string(),
+        );
+    }
+    s.rig.sched.set_panels(
+        &space,
+        s.panels.plugin_panels(&space),
+        Millis(s.rig.now),
+        s.rig.wall,
+    );
+    s.rig.approve_all();
+    s.panels.take_effects();
+    let setter = s.only_run();
+    assert_eq!(setter.panel, "selector");
+    s.finish(&setter, EMPTY_ISSUES);
+    assert!(s.rig.sched.connect_selection(A));
+
+    let fixtures: Value = serde_json::from_str(include_str!("fixtures/d2-pr-jira.json")).unwrap();
+    let jira = &fixtures["jira_detail"];
+    let empty = fixtures["jira_empty"].to_string();
+    let jira_ref = &jira["records"][0]["issue"]["ref"];
+    let linear_ref =
+        json!({"backend":"linear","site":"linear.app","scope":"acme/ENG","id":"ENG-1"});
+    let linear_body = "The earlier Linear detail must not become current.";
+    let linear = json!({"type":"combine/issue_detail@1","records":[{
+        "issue":issue_record(linear_ref.clone()),"body_markdown":linear_body,"comments":[]
+    }]});
+
+    s.turn(
+        &space,
+        vec![(A, "selected_issue", gesture(linear_ref.clone()))],
+    );
+    let mut d2_earlier = BTreeMap::new();
+    let mut d2_held = None;
+    for order in s.rig.take_runs() {
+        assert_eq!(order.space, space);
+        assert_eq!(
+            run_state(&order),
+            (
+                &BTreeMap::from([("selected_issue".to_owned(), linear_ref.clone())]),
+                Some("selected_issue"),
+            )
+        );
+        assert!(d2_earlier
+            .insert(order.panel.clone(), order.generation)
+            .is_none());
+        if order.panel == "linear" {
+            d2_held = Some(order);
+        } else {
+            s.finish(&order, &empty);
+        }
+    }
+    assert_eq!(d2_earlier.len(), 3);
+    let old = d2_held.expect("the earlier Linear detail was dispatched");
+    assert!(s.rig.sched.has_run_ticket(old.ticket));
+    assert_eq!(s.result_id(&space, "linear", A), None);
+
+    let run = LoaderRun {
+        output: LoaderOutput::Returned(linear.to_string()),
+        trace: Trace::default(),
+        finished_ms: s.rig.wall,
+        stream: None,
+    };
+    let ScheduledPreparation::Admitted(d2_checked) = old.s2.validation.prepare(s.registry, &run)
+    else {
+        panic!("the retired Linear reply must be a validated nonempty success");
+    };
+    assert_eq!(d2_checked.shape(), ResultShape::EnvelopeRecords);
+
+    s.turn(
+        &space,
+        vec![(A, "selected_issue", gesture(jira_ref.clone()))],
+    );
+    assert_eq!(s.rig.cancels(), vec![old.ticket]);
+    assert!(
+        s.rig.sched.has_run_ticket(old.ticket),
+        "cancellation is not a terminal reply"
+    );
+    let mut d2_later = BTreeMap::new();
+    let mut orders = s.rig.take_runs();
+    while !orders.is_empty() {
+        for order in orders {
+            assert_eq!(order.space, space);
+            assert_ne!(order.ticket, old.ticket);
+            assert_eq!(
+                run_state(&order),
+                (
+                    &BTreeMap::from([("selected_issue".to_owned(), jira_ref.clone())]),
+                    Some("selected_issue"),
+                )
+            );
+            assert!(order.generation > d2_earlier[&order.panel]);
+            assert!(d2_later
+                .insert(order.panel.clone(), order.generation)
+                .is_none());
+            if order.panel == "jira" {
+                s.finish(&order, &jira.to_string());
+            } else {
+                s.finish(&order, &empty);
+            }
+        }
+        orders = s.rig.take_runs();
+    }
+    assert_eq!(d2_later.len(), 3);
+    assert_eq!(s.pushes(&space), vec![space.clone()]);
+    let d2_public_draws = |s: &SelectionRig| {
+        let shown = s
+            .rig
+            .sched
+            .client_announcements(&space, A, Millis(s.rig.now));
+        ["github", "jira", "linear"].map(|panel| {
+            let announced = &shown[panel];
+            assert_eq!(announced.state, PanelState::Validated);
+            assert_eq!(announced.error, None);
+            assert!(!announced.selection_empty);
+            let offer = announced.result.as_ref().unwrap();
+            assert!(
+                offer.fresh_publication && !offer.stale && !offer.failed,
+                "{offer:?}"
+            );
+            assert_eq!(offer.errors, 0);
+            assert_eq!(offer.generation, d2_later[panel]);
+            assert_eq!(offer.target_generation, Some(offer.generation));
+            assert_eq!(s.result_id(&space, panel, A), Some(offer.result_id));
+            let payload = s
+                .rig
+                .sched
+                .current_client_result(&space, panel, A, offer.result_id)
+                .unwrap();
+            let payload = serde_json::from_str::<Value>(&payload.text).unwrap();
+            if panel == "jira" {
+                assert_eq!(offer.records, 1);
+                assert_eq!(&payload, jira);
+            } else {
+                assert_eq!(offer.records, 0);
+                assert_eq!(payload, fixtures["jira_empty"]);
+            }
+            (offer.clone(), payload)
+        })
+    };
+    let current = d2_public_draws(&s);
+    let [github_id, jira_id, linear_id] = current.each_ref().map(|(offer, _)| offer.result_id);
+    assert!(github_id != jira_id && github_id != linear_id && jira_id != linear_id);
+    assert!(
+        s.rig.sched.has_run_ticket(old.ticket),
+        "the obsolete success still has a live slot to retire"
+    );
+
+    let ids = s.rig.ids.0;
+    let head = s.rig.bus.head(&space);
+    s.rig.apply_completion(&old, d2_checked.seal());
+    assert!(
+        !s.rig.sched.has_run_ticket(old.ticket),
+        "the actual scheduler consumed the reply"
+    );
+    assert_eq!(
+        d2_public_draws(&s),
+        current,
+        "the retired success must not change the public draws"
+    );
+    assert_eq!(
+        s.rig.ids.0, ids,
+        "the retired success must not allocate a result ID"
+    );
+    assert_eq!(s.rig.bus.head(&space), head);
+    assert!(
+        s.pushes(&space).is_empty(),
+        "no public update from the retired ticket"
     );
     assert!(s.rig.take_runs().is_empty());
 }

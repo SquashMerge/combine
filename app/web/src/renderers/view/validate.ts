@@ -80,8 +80,10 @@ function checkMembers(
   },
 ): void {
   const names = Object.keys(obj).filter((key) => key !== options.skip);
+  const related = specs.has('related_ref') && hasOwn(obj, 'related_ref');
   for (const [name, spec] of specs) {
-    const needed = spec.required === true || (spec.required === 'in_item' && options.inItem);
+    const needed = spec.required === true || (spec.required === 'in_item' && options.inItem)
+      || (spec.required === 'unless_related_ref' && !related);
     if (needed && !hasOwn(obj, name)) names.push(name);
   }
   names.sort();
@@ -101,6 +103,10 @@ function checkMembers(
     const spec = specs.get(name);
     if (spec === undefined) {
       fail(out, here, `isn't a member of ${options.phrase}`);
+      continue;
+    }
+    if (related && (name === 'url' || name === 'optional')) {
+      fail(out, here, "isn't allowed with related_ref");
       continue;
     }
     checkValue(out, spec, value, here, options.inItem || options.template === name);
@@ -133,6 +139,9 @@ function checkValue(
       return;
     case 'boolean':
       if (typeof value !== 'boolean') fail(out, path, 'must be a boolean');
+      return;
+    case 'true':
+      if (value !== true) fail(out, path, 'must be true');
       return;
     case 'state_key':
       if (typeof value !== 'string') fail(out, path, 'must be a string');

@@ -17,7 +17,7 @@ The daemon's socket is `<daemon data>/combined.sock`, mode 0600. A `hosts.json` 
 
 ## `daemon.json`
 
-Optional. With no file at `~/.config/combine/daemon.json`, every default applies. Every field is optional, paths must be absolute, and an unknown field, another `version`, bad JSON or a relative path stops the start with exit 2.
+Optional. With no file at `~/.config/combine/daemon.json`, every default applies. In a file, `version` is required and every other field is optional. Paths must be absolute, and an unknown field, a missing or different `version`, bad JSON or a relative path stops the start with exit 2.
 
 ```json
 {
@@ -51,6 +51,8 @@ From the repository root:
 ```sh
 cargo build --release -p combined
 install -m 0755 target/release/combined /opt/homebrew/bin/combined
+mkdir -p /opt/homebrew/share/doc/combined
+install -m 0644 LICENSE THIRD-PARTY-NOTICES.txt /opt/homebrew/share/doc/combined/
 mkdir -p ~/Library/Logs
 sed "s#__HOME__#$HOME#g" crates/combined/launchd/com.squashmerge.combined.plist \
   > ~/Library/LaunchAgents/com.squashmerge.combined.plist
@@ -59,6 +61,8 @@ launchctl print gui/$(id -u)/com.squashmerge.combined
 ```
 
 The plist runs `/opt/homebrew/bin/combined serve` at load and keeps it running (`RunAtLoad`, `KeepAlive`, `ThrottleInterval` 10). Change the path in the installed copy if you put the binary elsewhere.
+
+`combined` has third-party code compiled in (Pele, under its MIT notice and Lucide's ISC notice), so keep `LICENSE` and `THIRD-PARTY-NOTICES.txt` with it. If the binary goes elsewhere, put both files in that prefix's `share/doc/combined/`.
 
 ## Uninstall
 
@@ -95,14 +99,14 @@ SIGTERM and SIGINT stop the daemon cleanly. It writes every pending layout chang
 
 ## Check the bridge over ssh
 
-This is a manual check. It is not part of the automated pass criteria: no automated test runs ssh or reads `~/.ssh`. `sh tools/verify-herdr-core` runs `combined connect` as a subprocess with piped stdio, which is what `ssh -T` runs on the far side. The general form is `ssh -T -o BatchMode=yes localhost <path>/combined connect`. Keep the daemon's `daemon.json` at `~/.config/combine/daemon.json`, or pass `--socket <path>` to `combined connect`. With Remote Login on, this sends a `hello` for protocol version 22 through `combined connect` and prints the reply:
+This is a manual check. It is not part of the automated pass criteria: no automated test runs ssh or reads `~/.ssh`. `sh tools/verify-herdr-core` runs `combined connect` as a subprocess with piped stdio, which is what `ssh -T` runs on the far side. The general form is `ssh -T -o BatchMode=yes localhost <path>/combined connect`. Keep the daemon's `daemon.json` at `~/.config/combine/daemon.json`, or pass `--socket <path>` to `combined connect`. With Remote Login on, this sends a `hello` for protocol version 23 through `combined connect` and prints the reply:
 
 ```sh
-printf '\000\000\000\047\001{"type":"hello","protocol_version":22}' \
+printf '\000\000\000\047\001{"type":"hello","protocol_version":23}' \
   | ssh -T -o BatchMode=yes localhost /opt/homebrew/bin/combined connect | xxd | head
 ```
 
-Use the absolute path of `combined` on that machine in place of `<path>`. The frame is a 4-byte big-endian length (39), the kind byte (1, control) and a 38-byte JSON payload `{"type":"hello","protocol_version":22}`. The reply is a control frame holding `{"type":"welcome","protocol_version":22,"host_id":"..."}`, and the `host_id` is this host's ID, the one in `host.json`.
+Use the absolute path of `combined` on that machine in place of `<path>`. The frame is a 4-byte big-endian length (39), the kind byte (1, control) and a 38-byte JSON payload `{"type":"hello","protocol_version":23}`. The reply is a control frame holding `{"type":"welcome","protocol_version":23,"host_id":"..."}`, and the `host_id` is this host's ID, the one in `host.json`. Use matching builds of the app, daemons and latency client: `combined connect` forwards frames unchanged, and the handshake rejects a different version.
 
 ## Which ssh to use for the bridge
 

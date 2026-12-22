@@ -78,8 +78,9 @@ export interface TablePresentation {
   };
   collection?: {
     enabled(): boolean;
-    pointer(site: CollectionSite, event: MouseEvent): boolean;
-    key(site: CollectionSite, event: KeyboardEvent, intent: ViewKeyIntent): boolean;
+    focusBeforeDetail?(site: CollectionSite): (() => boolean) | undefined;
+    pointer(site: CollectionSite, event: MouseEvent, row?: HTMLElement): boolean;
+    key(site: CollectionSite, event: KeyboardEvent, intent: ViewKeyIntent, row?: HTMLElement): boolean;
     textColumn(shown: readonly Column[]): string | undefined;
     matchesSelection(site: CollectionSite): boolean;
     typeAhead: ReturnType<typeof createTypeAhead>;
@@ -140,6 +141,8 @@ export interface LiveTable extends TableHandle {
   setView(view?: TableViewState): void;
   /** Update the hooked collection's held selection and retained cell interactions. */
   syncSelection(reveal?: boolean): void;
+  focusCollectionRow(matches: (rowId: string) => boolean): boolean;
+  focusCollectionControl(): boolean;
   /**
    * Scrolls to where the table's memory says the last draw was scrolled, clamped to this draw's
    * content. Call it once, when the drawn table first has its geometry, before `setView`.
@@ -238,7 +241,6 @@ export function drawTable(
   const inactive = () => presentation !== undefined && disposed;
   const controlsInactive = () => inactive() || collection?.enabled() === false;
   let selected: CollectionSite | undefined;
-  let selectionReveals = 0;
   let viewportHeight = 0;
   let orderedKeys: string[] = [];
   let searchColumn: string | undefined;
@@ -246,6 +248,7 @@ export function drawTable(
   /** The rows last painted, by row identity, each with what its cells show. */
   let rowNodes = new Map<string, { node: HTMLElement; shows: string }>();
   let pendingClick: (CollectionSite & { node: HTMLElement }) | undefined;
+  let selectionReveals = 0;
 
   const currentColumn = (id: string) => draw.columns.find((column) => column.id === id);
   const canFilter = (column: Column) => presentation?.column(column).filterable ?? true;
@@ -806,8 +809,9 @@ export function drawTable(
     const rowIndex = String(position + 2);
     if (node.getAttribute('aria-rowindex') !== rowIndex) node.setAttribute('aria-rowindex', rowIndex);
     if (node.dataset.position !== String(position)) node.dataset.position = String(position);
-    const tabIndex = position === active ? 0 : -1;
-    if (node.tabIndex !== tabIndex) node.tabIndex = tabIndex;
+    // A fresh row's tabIndex already reads -1, but it needs the attribute to take focus.
+    const tabIndex = position === active ? '0' : '-1';
+    if (node.getAttribute('tabindex') !== tabIndex) node.setAttribute('tabindex', tabIndex);
     const top = `${position * ROW_HEIGHT}px`;
     if (node.style.top !== top) node.style.top = top;
     return node;
@@ -1087,8 +1091,14 @@ export function drawTable(
     // Intake can move the paint window before we know whether the clicked row can take focus.
     const previousClick = pendingClick;
     pendingClick = { ...site, node };
+    const detailCurrent = collection.focusBeforeDetail?.(site);
+    const focusFirst = detailCurrent !== undefined;
     try {
-      collection.pointer(site, event);
+      if (focusFirst) node.focus(NO_SCROLL);
+      const committed = currentSite(node);
+      if (committed?.row === site.row && committed.rowId === site.rowId && detailCurrent?.() !== false) {
+        collection.pointer(committed, event, focusFirst ? node : undefined);
+      }
     } finally {
       pendingClick = previousClick;
     }
@@ -1100,8 +1110,8 @@ export function drawTable(
       return;
     }
     collection.typeAhead.reset();
-    // If intake published held selection during dispatch, keep its reveal but focus the clicked row.
-    setActive(current.position, true, selectionReveals === before ? 'pointer' : 'focus');
+    // A detail gesture already took its focus; an ordinary row follows the existing reveal path.
+    setActive(current.position, !focusFirst, selectionReveals === before ? 'pointer' : 'focus');
   }
 
   function movement(key: string, position: number): number | undefined {
@@ -1151,7 +1161,7 @@ export function drawTable(
       if (event.key === 'Enter' || event.key === 'Escape') {
         if (onRow && !event.repeat) {
           collection.typeAhead.reset();
-          collection.key(site, event, event.key === 'Enter' ? 'activate' : 'clear');
+          collection.key(site, event, event.key === 'Enter' ? 'activate' : 'clear', node);
         }
         return;
       }
@@ -1264,6 +1274,19 @@ export function drawTable(
       const changed = syncHeld();
       if (selected !== undefined && (reveal || changed)) revealHeld(selected.position);
       paint(true);
+    },
+    focusCollectionRow(matches) {
+      if (inactive() || collection?.enabled() !== true) return false;
+      const index = orderedKeys.findIndex(matches);
+      if (index === -1) return false;
+      setActive(index, true, 'key');
+      return body.contains(document.activeElement);
+    },
+    focusCollectionControl() {
+      // This filter belongs to the collection, unlike a control in a bound row.
+      if (controlsInactive() || filter.disabled || !viewElementIsLive(filter)) return false;
+      filter.focus(NO_SCROLL);
+      return document.activeElement === filter;
     },
     dispose() {
       detachStatus?.();

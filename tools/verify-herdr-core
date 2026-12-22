@@ -1,16 +1,19 @@
 #!/bin/sh
 # The herdr-core contract suite against an isolated core of its own.
 #
-#   sh tools/verify-herdr-core              the whole lane, with the 53-line audit
-#   sh tools/verify-herdr-core FILTER       only the tests whose names contain FILTER
+#   sh tools/verify-herdr-core              the whole lane, with the 57-line audit
+#   sh tools/verify-herdr-core FILTER       only the tests whose names contain FILTER (the live
+#                                           plugin-kind test too, when its name contains FILTER)
 #   sh tools/verify-herdr-core --capture    refresh crates/combined/src/adapters/herdr_core/fixtures
 #
 # It starts a core under /tmp/chc.XXXXXX with its own HC_SESSION and XDG paths, pins that
 # core's id, and runs the test binary against it. herdr-core slows each restart of a core that
 # was restarted a moment before (the delays grow: about 4 s, 6 s, 12 s, 24 s, then minutes),
-# and the adapter gives up after 10 s, so the tests that restart or crash the core each get a
-# core of their own, in their own root and session; every other test shares one. Nothing here
-# ever touches the default core:
+# and the adapter gives up after 10 s. The restart/crash tests and the adopted-tab test each
+# get a core of their own; the rest share one. Last, the live plugin-kind test (M4-D3,
+# tests/m4_plugin_kind_live.rs) runs through its launcher, run-with-core.sh, which starts, pins
+# and stops a core of its own by the same rules: ten segments. Nothing here ever touches the
+# default core:
 # - Every `hc` call goes through lane_hc (one `env -i` allowlist), against the lane only. The
 #   lane refuses a core with the hard-coded default id or any id in COMBINE_DEFAULT_CORE_IDS
 #   (lane_check_not_default); it never asks a live `hc` for the default id, since asked while no
@@ -20,8 +23,9 @@
 #   socket in the test's scratch directory, which only the test and its `combined connect`
 #   bridges connect to.
 # - There are exactly three signal sites: the test binary's crash of the lane core (see
-#   lane_safety.rs), teardown's stop of the lane's own test binary (lane_check_own_child), and
-#   the daemon tests' /bin/kill -TERM of their own `combined serve` child. Besides those, the
+#   lane_safety.rs), teardown's stop of the script's own child (lane_check_own_child): here the
+#   test binary or the plugin-kind launcher, and in the launcher its own test binary; and the
+#   daemon tests' /bin/kill -TERM of their own `combined serve` child. Besides those, the
 #   daemon tests send SIGKILL, through Child::kill, only to their own unreaped child (the
 #   daemon or a `combined connect` bridge): when wait_exit times out, and when a failed test
 #   drops it.
@@ -31,9 +35,10 @@
 # 4 to 5 minutes in all. The shared run takes about 4 minutes, most of it two slow-client cases
 # that print `contract progress` lines as they go: many_small_frames_to_a_paused_client_never_gap
 # (about 140 s) and client_reading_without_acks_is_held_back_not_gapped (about 50 s). No case is
-# silent for longer than about 15 s. The seven runs on a core of their own take about 30 s
-# together. A run well past 10 minutes is worth a look; each run of the binary stops at its
-# 22-minute deadline (see run_binary).
+# silent for longer than about 15 s. The nine runs on a core of their own take about 35 s
+# together, and the plugin-kind segment about 5 s once built. A run well past 10 minutes is
+# worth a look; each run of the contract binary stops at its 22-minute deadline (see
+# run_binary), and each wait in the plugin-kind test gives up after 60 s.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -83,16 +88,24 @@ for id in $default_extra; do
 done
 set +f
 
-# Tests that restart or crash the core. Each runs alone against a core of its own.
-restart_tests="backend_crash_starts_one_new_inexact_epoch backend_restart_starts_one_new_exact_epoch inexact_terminal_stays_inexact program_exit_is_final stale_replies_are_dropped_silently two_panels_recover_across_a_herdr_core_restart watch_reports_real_core_changes"
+# Tests that restart or crash the core, or need an unwritten herdr-app document.
+isolated_tests="backend_crash_starts_one_new_inexact_epoch backend_restart_starts_one_new_exact_epoch inexact_terminal_stays_inexact program_exit_is_final stale_replies_are_dropped_silently two_panels_recover_across_a_herdr_core_restart watch_reports_real_core_changes spawn_terminal_names_adopted_tabs_on_herdr_core space_management_roundtrip"
+
+# The live plugin-kind test's launcher, which runs it on a core of its own.
+m4_launcher="$root/crates/combined/tests/m4_plugin_kind/run-with-core.sh"
+m4_case=live_install_appends_and_selects
 
 LANE_ROOT=
 LANE_SESSION=
 LANE_SOCKET=
 started=0
 pinned=
-bin_pid=
 bin_exe=
+# The child teardown may stop: its pid, its executable, and how long (tenths of a second) it
+# gets to exit after TERM before KILL.
+child_pid=
+child_exe=
+child_grace=100
 status=0
 
 core_id() {
@@ -138,30 +151,47 @@ lane_down() {
   pinned=
 }
 
-# Stops the lane's own test binary (only while this script still owns it), then the lane.
+# True while the child runs: listed, and not a zombie waiting to be reaped.
+child_running() {
+  state=$(ps -o stat= -p "$child_pid" 2>/dev/null | tr -d ' ' || true)
+  case $state in
+    '' | Z*) return 1 ;;
+  esac
+  return 0
+}
+
+child_is_own() {
+  obs=$(ps -o ppid=,comm= -p "$child_pid" 2>/dev/null | sed 's/^ *//' || true)
+  lane_check_own_child "$child_pid" "$child_exe" "${obs%% *}" "${obs#* }" "$$"
+}
+
+# Stops the lane's own child (only while this script still owns it), then the lane. The
+# plugin-kind launcher gets a longer grace, to stop its own test binary and core.
 teardown() {
   rc=$?
   if [ "$rc" -ne 0 ] && [ "$status" -eq 0 ]; then status=$rc; fi
-  trap - EXIT INT TERM
-  if [ -n "$bin_pid" ]; then
-    obs=$(ps -o ppid=,comm= -p "$bin_pid" 2>/dev/null | sed 's/^ *//' || true)
-    if lane_check_own_child "$bin_pid" "$bin_exe" "${obs%% *}" "${obs#* }" "$$"; then
-      kill -TERM -- "$bin_pid"
+  # Cleanup runs to the end: a second INT or TERM doesn't cut it short.
+  trap - EXIT
+  trap '' INT TERM
+  if [ -n "$child_pid" ] && child_running; then
+    if child_is_own; then
+      kill -TERM -- "$child_pid"
       waited=0
-      while [ "$waited" -lt 100 ] && [ -n "$(ps -o pid= -p "$bin_pid" 2>/dev/null)" ]; do
+      while [ "$waited" -lt "$child_grace" ] && child_running; do
         sleep 0.1
         waited=$((waited + 1))
       done
-      if [ -n "$(ps -o pid= -p "$bin_pid" 2>/dev/null)" ]; then
-        obs=$(ps -o ppid=,comm= -p "$bin_pid" 2>/dev/null | sed 's/^ *//' || true)
-        if lane_check_own_child "$bin_pid" "$bin_exe" "${obs%% *}" "${obs#* }" "$$"; then
-          kill -KILL -- "$bin_pid"
-        else
-          status=1
+      if child_running; then
+        if child_is_own; then
+          kill -KILL -- "$child_pid"
+          if [ "$child_exe" = /bin/sh ]; then
+            echo "verify-herdr-core: the plugin-kind launcher did not finish its cleanup; its /tmp/chc.* root and core may remain (see its lane line)" >&2
+          fi
         fi
+        status=1
       fi
     else
-      echo "verify-herdr-core: refusing to signal $bin_pid: not this script's own test binary" >&2
+      echo "verify-herdr-core: refusing to signal $child_pid: not this script's own child" >&2
       status=1
     fi
   fi
@@ -235,6 +265,19 @@ elif [ -n "${1:-}" ]; then
   filter=$1
 fi
 
+# The plugin-kind segment runs in the whole lane, and in a filtered run when its name holds the
+# filter. Its build comes first, so a broken build fails before any core starts.
+m4=
+if [ -z "$filter" ]; then
+  m4=1
+elif [ -z "$capture" ]; then
+  case $m4_case in *"$filter"*) m4=1 ;; esac
+fi
+if [ -n "$m4" ]; then
+  step "lane: build the live plugin-kind test and the combine CLI"
+  /bin/sh "$m4_launcher" --build
+fi
+
 # Runs the test binary, in the background and from crates/combined, under its own `env -i`
 # allowlist, against the current lane. Arguments are the binary's. Sets `tests`.
 run_binary() {
@@ -246,10 +289,12 @@ run_binary() {
     COMBINE_HC_SESSION="$LANE_SESSION" COMBINE_HC_CORE_ID="$pinned" COMBINE_HC_BIN="$LANE_HC" \
     COMBINE_HC_PYTHON="$python" ${capture:+"COMBINE_HC_CAPTURE=1"} \
     "$bin_exe" --test-threads=1 --nocapture "$@" &
-  bin_pid=$!
-  wait "$bin_pid"
+  child_pid=$!
+  child_exe=$bin_exe
+  child_grace=100
+  wait "$child_pid"
   tests=$?
-  bin_pid=
+  child_pid=
   set -e
   cd "$root"
   if [ "$tests" -eq 124 ]; then
@@ -265,6 +310,24 @@ segment() {
   if [ "$tests" -ne 0 ] && [ "$status" -eq 0 ]; then status=$tests; fi
 }
 
+# The live plugin-kind test, through its launcher, in the background so a signal reaches
+# teardown at once. The launcher makes, pins and stops its own lane, by the same rules as
+# lane_up and lane_down, and the test appends its result line to contract-results.log.
+m4_segment() {
+  set +e
+  COMBINE_HC_BIN="$LANE_HC" /bin/sh "$m4_launcher" &
+  child_pid=$!
+  child_exe=/bin/sh
+  # Its cleanup is bounded at about 60 s: 15 s for its test binary, 10 s for the installer
+  # helper, and 35 s for the core, every `hc` call under a deadline.
+  child_grace=900
+  wait "$child_pid"
+  tests=$?
+  child_pid=
+  set -e
+  if [ "$tests" -ne 0 ] && [ "$status" -eq 0 ]; then status=$tests; fi
+}
+
 if [ -n "$filter" ]; then
   step "lane: run $filter"
   # shellcheck disable=SC2086
@@ -272,13 +335,17 @@ if [ -n "$filter" ]; then
 else
   step "lane: run the contract suite against the lane core (about 4 minutes)"
   skips=
-  for name in $restart_tests; do skips="$skips --skip $name"; done
+  for name in $isolated_tests; do skips="$skips --skip $name"; done
   # shellcheck disable=SC2086
   segment $skips
-  for name in $restart_tests; do
+  for name in $isolated_tests; do
     step "lane: $name, on a core of its own"
     segment --exact "$name"
   done
+fi
+if [ -n "$m4" ]; then
+  step "lane: $m4_case (the live plugin-kind test), on a core of its own"
+  m4_segment
 fi
 
 if [ "$status" -ne 0 ]; then
@@ -309,8 +376,8 @@ CAPABILITY_SKIPS = {
 }
 lines = [l for l in open(sys.argv[1]).read().splitlines() if re.search(r"target=herdr-core-[0-9]", l)]
 problems = []
-if len(lines) != 53:
-    problems.append("expected 53 result lines, found %d" % len(lines))
+if len(lines) != 57:
+    problems.append("expected 57 result lines, found %d" % len(lines))
 seen = set()
 for line in lines:
     case = re.search(r"case=(\S+)", line).group(1)
@@ -328,7 +395,9 @@ for line in lines:
         continue
     if case not in SKIPS and result != "pass":
         problems.append("%s is %s, not pass" % (case, result))
-for case in (SKIPS | set(CAPABILITY_SKIPS)) - seen:
+# Cases that must appear by name, besides the skips: two that run in segments of their own.
+SEGMENTS = {"spawn_terminal_names_adopted_tabs_on_herdr_core", "space_management_roundtrip", "live_install_appends_and_selects"}
+for case in (SKIPS | set(CAPABILITY_SKIPS) | SEGMENTS) - seen:
     problems.append("%s never ran" % case)
 for line in lines:
     print(line)
@@ -338,7 +407,7 @@ if problems:
         print("  " + problem)
     sys.exit(1)
 skipped = sum(1 for l in lines if re.search(r"result=skip", l))
-print("audit ok: 53 lines, %d recorded skips, the rest pass" % skipped)
+print("audit ok: 57 lines, %d recorded skips, the rest pass" % skipped)
 PY
 rm -f "$audit_log"
 if [ "$audit" -ne 0 ]; then

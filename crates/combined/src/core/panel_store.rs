@@ -248,6 +248,12 @@ pub struct PluginPanelEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SelectionIncarnation(u64);
 
+impl SelectionIncarnation {
+    pub(crate) fn number(self) -> u64 {
+        self.0
+    }
+}
+
 pub(crate) struct SelectionMember<'a> {
     pub(crate) id: &'a str,
     pub(crate) incarnation: SelectionIncarnation,
@@ -448,6 +454,7 @@ impl ReopenRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FolderState {
     Reading,
+    Unreadable,
     Panel,
     Empty,
     Symlink,
@@ -456,6 +463,12 @@ enum FolderState {
     Shadowed {
         symlink: bool,
     },
+}
+
+pub(crate) enum DetailMembership {
+    Pending,
+    Excluded,
+    Member(SelectionIncarnation, u64),
 }
 
 /// What `scratch.json` of a folder said when it was last written or read.
@@ -996,7 +1009,7 @@ impl SpaceState {
             .folders
             .iter()
             .filter(|(id, state)| match state {
-                FolderState::Panel | FolderState::Symlink => true,
+                FolderState::Panel | FolderState::Unreadable | FolderState::Symlink => true,
                 FolderState::Reading => reads,
                 FolderState::Empty => reads && self.reads_out.contains_key(id.as_str()),
                 FolderState::NotRead | FolderState::Shadowed { .. } => false,
@@ -1029,6 +1042,7 @@ impl SpaceState {
             self.folders.get(id),
             Some(
                 FolderState::Panel
+                    | FolderState::Unreadable
                     | FolderState::Symlink
                     | FolderState::Reading
                     | FolderState::NotRead
@@ -1723,7 +1737,9 @@ impl SpaceState {
         }
         match self.folders.get(id).copied() {
             Some(FolderState::Symlink | FolderState::Reading | FolderState::Shadowed { .. }) => {}
-            Some(FolderState::Panel) => self.emit_read(out, id, PANEL_FILE),
+            Some(FolderState::Panel | FolderState::Unreadable) => {
+                self.emit_read(out, id, PANEL_FILE)
+            }
             Some(FolderState::Empty) if self.count() < MAX_PANELS => {
                 self.emit_read(out, id, PANEL_FILE);
             }
@@ -2106,7 +2122,7 @@ impl SpaceState {
             None => {
                 self.skipped
                     .insert(id.to_owned(), PanelSkip::ReadFailed(detail).reason());
-                self.folders.insert(id.to_owned(), FolderState::Panel);
+                self.folders.insert(id.to_owned(), FolderState::Unreadable);
             }
         }
     }
@@ -2307,7 +2323,10 @@ impl SpaceState {
                 .filter(|(_, state)| {
                     matches!(
                         state,
-                        FolderState::Reading | FolderState::Panel | FolderState::Empty
+                        FolderState::Reading
+                            | FolderState::Unreadable
+                            | FolderState::Panel
+                            | FolderState::Empty
                     )
                 })
                 .map(|(id, _)| id.clone())
@@ -3038,6 +3057,54 @@ impl PanelStore {
         }))
     }
 
+    /// The live selection membership used to join a placed tab to accepted facts.
+    pub(crate) fn placed_detail_member(
+        &self,
+        space: &SpaceId,
+        id: &str,
+    ) -> Option<(SelectionIncarnation, u64)> {
+        match self.detail_membership(space, id) {
+            DetailMembership::Member(incarnation, revision) => Some((incarnation, revision)),
+            DetailMembership::Pending | DetailMembership::Excluded => None,
+        }
+    }
+
+    /// Whether an authoritative tab can be joined to the accepted selection inventory.
+    pub(crate) fn detail_membership(&self, space: &SpaceId, id: &str) -> DetailMembership {
+        use DetailMembership::{Excluded, Member, Pending};
+        let Some(state) = self.spaces.get(space) else {
+            return Pending;
+        };
+        if state.selection_symlinks.contains(id) {
+            return Excluded;
+        }
+        if let Some(rec) = state.records.get(id) {
+            return if !rec.live()
+                || rec.closed
+                || rec.selection_omitted
+                || rec.selection_reference().is_none()
+            {
+                Excluded
+            } else {
+                rec.selection_member
+                    .map_or(Pending, |member| Member(member, rec.revision))
+            };
+        }
+        match state.folders.get(id) {
+            Some(FolderState::Reading | FolderState::Unreadable) => Pending,
+            Some(FolderState::Empty)
+                if state
+                    .reads_out
+                    .get(id)
+                    .is_some_and(WorkspaceReads::has_eligible_json) =>
+            {
+                Pending
+            }
+            None if !state.listed || state.listing_failed.is_some() => Pending,
+            _ => Excluded,
+        }
+    }
+
     /// How the create that made `id` at `revision` stands: its first write still to land, landed
     /// (the panel is the create's, at that revision), or lost (it gave way to a `panel.json`
     /// found in the folder, or the panel changed or went since).
@@ -3070,6 +3137,33 @@ impl PanelStore {
     }
 
     /// A file under `.workspace/` of the space changed; `path` is relative to it.
+    /// What the space's panel folder holds is known: the space is loaded, no outside change is
+    /// debounced, no listing is due, retried or about to start, and no read is queued, in
+    /// flight, half done, deferred behind a write or waiting to be retried after it failed (a
+    /// failed read leaves the last good panel shown but its file unknown), and no folder's
+    /// first read failed (an unreadable folder may hold any panel). The panel lane's own
+    /// idleness is the caller's to check.
+    pub fn input_settled(&self, space: &SpaceId) -> bool {
+        let Some(state) = self.spaces.get(space) else {
+            return false;
+        };
+        state.loaded
+            && state.debounce.is_empty()
+            && state.relist_debounce.is_none()
+            && state.relist_at.is_none()
+            && state.reread_at.is_empty()
+            && !state
+                .folders
+                .values()
+                .any(|folder| matches!(folder, FolderState::Unreadable))
+            && state.reads_out.is_empty()
+            && state.reading.is_empty()
+            && state.deferred.is_empty()
+            && !self.out.effects.iter().any(|effect| {
+                matches!(effect, PanelEffect::ListWorkspace { space: listed } if listed == space)
+            })
+    }
+
     pub fn apply_change(&mut self, space: &SpaceId, path: &str, now: Millis) {
         if let Some(state) = self.spaces.get_mut(space) {
             state.on_change(path, now);

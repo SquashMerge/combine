@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::canonical::canonical_json;
 use super::effects::ConnectionId;
 use super::kinds::{resolve_selection_kinds, Kind, KindRecord, SelectionKinds};
-use super::panel_store::{PanelApiError, PanelStore, SelectionIncarnation};
+use super::panel_store::{DetailMembership, PanelApiError, PanelStore, SelectionIncarnation};
 use super::records::{RecordType, RecordTypeRegistry, Schema, SchemaError, Violation};
 use super::scheduler::{Scheduler, SelectionContext, TurnToken};
 use super::trust::ManifestRead;
@@ -144,6 +144,13 @@ pub enum RefKey {
 }
 
 impl RefKey {
+    pub(crate) fn selection_key(self) -> &'static str {
+        match self {
+            Self::Issue => "selected_issue",
+            Self::PullRequest => "selected_pr",
+        }
+    }
+
     fn of_setter(kind: &Kind) -> Option<Self> {
         if kind.selection()?.value() != Some("/ref") {
             return None;
@@ -457,6 +464,134 @@ pub struct SelectionStore {
 }
 
 impl SelectionStore {
+    pub(crate) fn agrees_on_starter_ref(&self, space: &SpaceId, kind: RefKey) -> bool {
+        self.spaces
+            .get(space)
+            .and_then(|state| state.connections.agreed.get(kind.selection_key()))
+            .is_some_and(|agreed| agreed.ref_key == Some(kind))
+    }
+
+    pub(crate) fn canonical_ref_setter(
+        &self,
+        space: &SpaceId,
+        id: &str,
+        revision: u64,
+        kind: &Kind,
+        key: &str,
+    ) -> bool {
+        let Some(state) = self.spaces.get(space) else {
+            return false;
+        };
+        let Some(fact) = state.panels.get(id) else {
+            return false;
+        };
+        fact.visible
+            && fact.revision == revision
+            && fact
+                .kinds
+                .filled()
+                .is_some_and(|fill| fill.kind_hash() == kind.kind_hash())
+            && state
+                .connections
+                .agreed
+                .get(key)
+                .is_some_and(|agreed| agreed.canonical_schema == self.ref_schema)
+            && kind.selection().is_some_and(|setter| {
+                setter.sets() == Some(key)
+                    && setter.value() == Some("/ref")
+                    && setter
+                        .schema()
+                        .is_some_and(|schema| canonical_json(schema.json()) == self.ref_schema)
+            })
+    }
+
+    pub(crate) fn detail_context(
+        &self,
+        space: &SpaceId,
+        conn: ConnectionId,
+        reads: &[String],
+    ) -> SelectionContext {
+        let Some(client) = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.connections.clients.get(&conn))
+        else {
+            return SelectionContext::default();
+        };
+        let values = reads
+            .iter()
+            .filter_map(|key| Some((key, client.values.get(key)?)));
+        let last = values
+            .clone()
+            .filter_map(|(key, held)| Some((held.rank?, key)))
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, key)| key.clone());
+        let state = values
+            .map(|(key, held)| (key.clone(), held.value.json().clone()))
+            .collect();
+        SelectionContext { state, last }
+    }
+
+    /// Fold every tab in the authoritative tree, preferring a definite match over
+    /// an indeterminate member irrespective of layout order.
+    pub(crate) fn detail_pin(
+        &self,
+        space: &SpaceId,
+        key: &str,
+        root: &crate::model::SplitNode,
+        panels: &PanelStore,
+        compatible: impl Fn(&str) -> Option<bool>,
+    ) -> Option<bool> {
+        use crate::model::SplitNode;
+        let state = self.spaces.get(space)?;
+        let mut unknown = false;
+        let mut nodes = vec![root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                SplitNode::Split(split) => nodes.extend([split.a.as_ref(), split.b.as_ref()]),
+                SplitNode::Tile(tile) => {
+                    for panel in &tile.panels {
+                        let (incarnation, revision) =
+                            match panels.detail_membership(space, panel.as_str()) {
+                                DetailMembership::Member(incarnation, revision) => {
+                                    (incarnation, revision)
+                                }
+                                DetailMembership::Pending => {
+                                    unknown = true;
+                                    continue;
+                                }
+                                DetailMembership::Excluded => continue,
+                            };
+                        match state
+                            .panels
+                            .get(panel.as_str())
+                            .filter(|fact| {
+                                fact.visible
+                                    && fact.incarnation == incarnation
+                                    && fact.revision == revision
+                            })
+                            .and_then(|fact| {
+                                let follows = fact.kinds.follows_as_detail(key);
+                                if follows == Some(false) {
+                                    return follows;
+                                }
+                                match compatible(panel.as_str()) {
+                                    Some(false) => Some(false),
+                                    Some(true) => follows,
+                                    None => None,
+                                }
+                            }) {
+                            Some(true) => return Some(true),
+                            Some(false) => {}
+                            None => unknown = true,
+                        }
+                    }
+                }
+            }
+        }
+        (!unknown).then_some(false)
+    }
+
     /// A new member has no last-good bindings of its own. Compare each resolved candidate
     /// slot against every accepted member slot, including hidden provisional removals.
     pub fn check_create(
@@ -681,9 +816,15 @@ impl ProjectedPanel {
 }
 
 #[derive(Clone)]
-pub(super) struct SelectionBindings(BTreeMap<String, Arc<Kind>>);
+pub(super) struct SelectionBindings(BTreeMap<String, (Arc<Kind>, Option<RefKey>)>);
 
 impl SelectionBindings {
+    pub(super) fn agrees_on_starter_ref(&self, kind: RefKey) -> bool {
+        self.0
+            .get(kind.selection_key())
+            .is_some_and(|(_, agreed)| *agreed == Some(kind))
+    }
+
     pub(super) fn validate(
         &self,
         follows: &[String],
@@ -697,7 +838,7 @@ impl SelectionBindings {
             if value.is_null() || !follows.contains(key) {
                 return None;
             }
-            let schema = self.0.get(key)?.selection()?.schema()?;
+            let schema = self.0.get(key)?.0.selection()?.schema()?;
             check_value(schema, value, canonical_json(value).len()).ok()?;
         }
         Some(SelectionContext { state, last })
@@ -808,9 +949,9 @@ impl SchedulingSelectionTurn<'_> {
                 turn.keys
                     .iter()
                     .filter_map(|(&key, facts)| match facts {
-                        KeyFacts::Agreed { setter, .. } => {
-                            Some((key.to_owned(), Arc::clone(setter)))
-                        }
+                        KeyFacts::Agreed {
+                            setter, agreement, ..
+                        } => Some((key.to_owned(), (Arc::clone(setter), agreement.ref_key))),
                         _ => None,
                     })
                     .collect(),

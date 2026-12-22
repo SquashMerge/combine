@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 
 use combine_protocol::{
     ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels, RequestId,
-    SpacePlugins,
+    SpaceManagementOp, SpacePlugins,
 };
 
 use super::attachments::{Attachments, TerminalSink};
@@ -19,7 +19,7 @@ use super::model::{
     BackendView, ConfigStatus, ConnectionState, DecimalU64, ExpectedSession, HostView,
     HostsSnapshot, SpaceView,
 };
-use super::outbound::{Outbound, RequestKind, SendError};
+use super::outbound::{ManagementReply, ManagementSendError, Outbound, RequestKind, SendError};
 use super::panels::PanelReply;
 use super::registry::HostRegistry;
 use super::session::{LayoutSink, LivePhase};
@@ -33,6 +33,10 @@ use super::terminal_actions::TerminalActionReply;
 
 pub trait SnapshotSink: Send + Sync {
     fn publish(&self, snapshot: &HostsSnapshot);
+}
+
+pub trait SpaceManagementSink: Send + Sync {
+    fn management_reply(&self, reply: ManagementReply);
 }
 
 pub type ConnectorFor = Box<dyn Fn(&HostConfig) -> Arc<dyn Connector> + Send + Sync>;
@@ -154,6 +158,7 @@ struct Inner {
     store: Arc<HostsStore>,
     hosts: Vec<HostConfig>,
     deps: ServiceDeps,
+    management_sink: Option<Arc<dyn SpaceManagementSink>>,
 }
 
 impl Inner {
@@ -231,6 +236,12 @@ impl HostEvents for Inner {
     fn panel_result_append(&self, host_id: &HostId, append: &PanelResultAppend) {
         self.deps.layout_sink.panel_result_append(host_id, append);
     }
+
+    fn management_reply(&self, reply: ManagementReply) {
+        if let Some(sink) = &self.management_sink {
+            sink.management_reply(reply);
+        }
+    }
 }
 
 struct Running {
@@ -248,6 +259,15 @@ impl HostsService {
     /// Loads `hosts.json` from `data_dir` and starts one supervisor per entry. An invalid file
     /// shows its error, adds no hosts and starts nothing.
     pub fn start(data_dir: &Path, deps: ServiceDeps, sink: Arc<dyn SnapshotSink>) -> HostsService {
+        Self::start_with_space_management(data_dir, deps, sink, None)
+    }
+
+    pub fn start_with_space_management(
+        data_dir: &Path,
+        deps: ServiceDeps,
+        sink: Arc<dyn SnapshotSink>,
+        management_sink: Option<Arc<dyn SpaceManagementSink>>,
+    ) -> HostsService {
         let path = data_dir.join("hosts.json");
         let (store, loaded) = HostsStore::load(path.clone());
         let (error, hosts) = match loaded {
@@ -276,6 +296,7 @@ impl HostsService {
             store: Arc::new(store),
             hosts,
             deps,
+            management_sink,
         });
         let service = HostsService {
             inner,
@@ -340,6 +361,34 @@ impl HostsService {
             expected,
             kind,
             build,
+        )
+    }
+
+    /// Checks the public host/session under the same guard as enqueue. As in `send_in_session`,
+    /// the registered writer belongs to that connection or is already gone.
+    pub fn manage_spaces(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+        op: SpaceManagementOp,
+    ) -> Result<RequestId, ManagementSendError> {
+        let registry = self.inner.registry();
+        let backend = registry
+            .current_backend(host_id, expected)
+            .ok_or(ManagementSendError::SessionChanged)?;
+        if backend.id != "herdr-core" {
+            return Err(ManagementSendError::UnsupportedHost);
+        }
+        let instance = backend
+            .instance
+            .as_deref()
+            .filter(|instance| !instance.trim().is_empty())
+            .ok_or(ManagementSendError::InstanceUnavailable)?;
+        self.inner.deps.outbound.send_management(
+            host_id,
+            expected.connection_number,
+            instance.to_owned(),
+            op,
         )
     }
 

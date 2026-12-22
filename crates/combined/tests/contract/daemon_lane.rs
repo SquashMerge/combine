@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     Attach, AttachmentId, BackendGeneration, ClientMessage, CloseReason, Cursor, DaemonMessage,
-    Detach, Epoch, ImageData, ImageFormat, Input, JsonRpcMessage, Mcp, McpCaller, McpOpen,
-    OwnershipGeneration, PasteImage, RequestId, RequestOwnership, Resume, TermId, WatchTerminals,
-    MAX_IMAGE_CHUNK,
+    Detach, Epoch, ImageData, ImageFormat, Input, JsonRpcMessage, ListTemplates, Mcp, McpCaller,
+    McpOpen, OwnershipGeneration, PasteImage, RequestId, RequestOwnership, Resume, SpaceManagement,
+    SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode, SpawnSource,
+    SpawnTerminal, TermId, Terminals, WatchLayout, WatchTerminals, MAX_IMAGE_CHUNK,
 };
 use combined::ports::{Blocked, PromptOutcome};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, value::RawValue, Value};
 
 use crate::common::request_options;
 use crate::contract::report::{record, Verdict};
@@ -228,6 +230,671 @@ fn emit(target: &mut HerdrCoreTarget, term: &TermId, bytes: &[u8]) -> Result<(),
 
 fn start_daemon(target: &HerdrCoreTarget, scratch: &ShortTempDir) -> DaemonProcess {
     start_daemon_with_app(target, scratch, None)
+}
+
+const HERDR_APP: &str = "herdr-app";
+
+#[derive(Deserialize)]
+struct LayoutRead {
+    value: Box<RawValue>,
+    version: u64,
+}
+
+fn read_layout(target: &HerdrCoreTarget) -> Result<LayoutRead, String> {
+    let reply = target.pinned_probe("doc.get", json!({"name": HERDR_APP}))?;
+    serde_json::from_str(reply.get()).map_err(|error| error.to_string())
+}
+
+fn publish_layout(target: &HerdrCoreTarget, value: &Value, version: u64) -> Result<u64, String> {
+    #[derive(Serialize)]
+    struct Set<'a> {
+        name: &'static str,
+        value: &'a Value,
+        version: u64,
+    }
+    let reply = target.pinned_probe(
+        "doc.set",
+        Set {
+            name: HERDR_APP,
+            value,
+            version,
+        },
+    )?;
+    let reply: Value = serde_json::from_str(reply.get()).map_err(|error| error.to_string())?;
+    reply["version"]
+        .as_u64()
+        .ok_or_else(|| "missing publication version".to_string())
+}
+
+#[derive(Debug, PartialEq)]
+enum LayoutTree {
+    Object(BTreeMap<String, LayoutTree>),
+    Array(Vec<LayoutTree>),
+    Number(String),
+    Scalar(Value),
+}
+
+impl LayoutTree {
+    fn read(raw: &RawValue) -> Self {
+        let token = raw.get();
+        match token.as_bytes()[0] {
+            b'{' => Self::Object(
+                serde_json::from_str::<BTreeMap<String, &RawValue>>(token)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(key, child)| (key, Self::read(child)))
+                    .collect(),
+            ),
+            b'[' => Self::Array(
+                serde_json::from_str::<Vec<&RawValue>>(token)
+                    .unwrap()
+                    .into_iter()
+                    .map(Self::read)
+                    .collect(),
+            ),
+            b'0'..=b'9' | b'-' => Self::Number(token.to_owned()),
+            _ => Self::Scalar(serde_json::from_str(token).unwrap()),
+        }
+    }
+
+    fn member(&mut self, key: &str) -> &mut Self {
+        match self {
+            Self::Object(fields) => fields.get_mut(key).expect("fixture field"),
+            _ => panic!("expected an object at {key}"),
+        }
+    }
+
+    fn items(&mut self) -> &mut Vec<Self> {
+        match self {
+            Self::Array(items) => items,
+            _ => panic!("expected an array"),
+        }
+    }
+}
+
+fn wait_daemon<T>(
+    bridge: &BridgeClient,
+    select: impl Fn(&DaemonMessage) -> Option<T>,
+) -> Result<T, String> {
+    let deadline = Instant::now() + MESSAGE_WAIT;
+    while let Some(message) = bridge.recv_within(deadline.saturating_duration_since(Instant::now()))
+    {
+        if let DaemonMessage::Error(error) = &message {
+            return Err(format!(
+                "daemon request {:?}: {:?}",
+                error.request, error.code
+            ));
+        }
+        if let Some(result) = select(&message) {
+            return Ok(result);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    Err("the bridge did not deliver the expected message".to_string())
+}
+
+fn watch_request(bridge: &mut BridgeClient, id: u64) {
+    bridge.send(&ClientMessage::WatchTerminals(WatchTerminals {
+        request: RequestId(id),
+    }));
+}
+
+fn check_pin(snapshot: &Terminals, target: &HerdrCoreTarget) {
+    assert_eq!(snapshot.backend.id, "herdr-core");
+    assert_eq!(
+        snapshot.backend.instance.as_deref(),
+        Some(target.pinned_core_id())
+    );
+}
+
+fn stand_in_tab(id: &str, address: &str) -> Value {
+    json!({
+        "id": id,
+        "root": {
+            "id": format!("node-{id}"), "type": "block",
+            "content": {"terminal": address},
+            "opaque": {"nested": [7, 0.5, {"decoded": "some \"text\""}]},
+        },
+        "header": {"terminal": "not membership"},
+    })
+}
+
+pub fn space_management(
+    target: &mut HerdrCoreTarget,
+    scratch: &ShortTempDir,
+) -> Result<(), String> {
+    use SpaceManagementOp as Op;
+    use SpaceManagementOutcome as Reply;
+
+    let initial = read_layout(target)?;
+    assert_eq!((initial.value.get(), initial.version), ("null", 0));
+    let folder = target.scratch_dir("managed");
+    let entry = |id: &str| json!({"id": id, "name": id, "folder": folder, "tabs": []});
+    let seed = json!({
+        "spaces": [entry("empty-start"), entry("empty-close"), entry("neighbor")],
+        "opaque": {"header": "kept"},
+    });
+    assert_eq!(publish_layout(target, &seed, 0)?, 1);
+
+    let mut daemon = start_daemon(target, scratch);
+    let (mut bridge, welcome) = BridgeClient::open(scratch, daemon.socket());
+    let pin = target.pinned_core_id().to_owned();
+    let mut request = 0;
+    let mut manage = |bridge: &mut BridgeClient, op| {
+        request += 1;
+        bridge.send(&ClientMessage::SpaceManagement(SpaceManagement {
+            request: RequestId(request),
+            host_id: welcome.host_id.clone(),
+            instance: pin.clone(),
+            op,
+        }));
+        wait_daemon(bridge, |message| match message {
+            DaemonMessage::SpaceManagementResult(receipt)
+                if receipt.request == RequestId(request) =>
+            {
+                Some(receipt.result.clone())
+            }
+            _ => None,
+        })
+    };
+    let Reply::Inventory { spaces } = manage(&mut bridge, Op::Inventory {})? else {
+        return Err("empty inventory entries were not available without a watch".into());
+    };
+    assert_eq!(
+        spaces
+            .iter()
+            .map(|space| space.id.as_str())
+            .collect::<Vec<_>>(),
+        ["empty-start", "empty-close", "neighbor"]
+    );
+    watch_request(&mut bridge, 100);
+    let before = wait_daemon(&bridge, |message| match message {
+        DaemonMessage::Terminals(list) if list.request == Some(RequestId(100)) => {
+            Some(list.clone())
+        }
+        _ => None,
+    })?;
+    check_pin(&before, target);
+    assert!(!before.spaces.iter().any(|space| space.id == folder));
+
+    let Reply::ClosePreview {
+        offer, terminals, ..
+    } = manage(
+        &mut bridge,
+        Op::PreviewClose {
+            space: "empty-close".into(),
+        },
+    )?
+    else {
+        return Err("expected a preview of an empty space".into());
+    };
+    assert!(terminals.is_empty());
+    assert!(matches!(
+        manage(
+            &mut bridge,
+            Op::Close {
+                space: "empty-close".into(),
+                offer
+            }
+        )?,
+        Reply::Closed { ended_count: 0, .. },
+    ));
+    let mut expected = seed;
+    expected["spaces"].as_array_mut().unwrap().remove(1);
+    let after_empty = read_layout(target)?;
+    assert_eq!(after_empty.version, 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(after_empty.value.get()).unwrap(),
+        expected
+    );
+
+    let Reply::SpaceInspection {
+        empty: true,
+        offer: Some(offer),
+        ..
+    } = manage(
+        &mut bridge,
+        Op::InspectSpace {
+            space: "empty-start".into(),
+        },
+    )?
+    else {
+        return Err("expected a fresh empty-space offer".into());
+    };
+    let Reply::ShellStarted { terminal, .. } = manage(
+        &mut bridge,
+        Op::StartShell {
+            space: "empty-start".into(),
+            offer,
+        },
+    )?
+    else {
+        return Err("the explicit Start gesture did not start a shell".into());
+    };
+    let after_start = read_layout(target)?;
+    assert_eq!(
+        (after_start.version, after_start.value.get()),
+        (2, after_empty.value.get())
+    );
+    let recovered_address = terminal.0.strip_prefix("hc:").unwrap();
+    let recovered = managed_shell(target, recovered_address, &folder, "empty-start")?;
+    let created_ms = recovered["created_ms"].as_u64().unwrap();
+    assert!(matches!(
+        manage(
+            &mut bridge,
+            Op::CheckEndRecovery {
+                terminal: terminal.clone(),
+                created_ms
+            }
+        )?,
+        Reply::EndRecovery { current: true, .. },
+    ));
+
+    let neighbor = target.seed_grouped_terminal(&folder, "neighbor")?;
+    let outlives = target.seed_grouped_child(&folder, "neighbor", Some(recovered_address), true)?;
+    let close_recovered = |offer| Op::Close {
+        space: "empty-start".into(),
+        offer,
+    };
+    let preview_recovered = || Op::PreviewClose {
+        space: "empty-start".into(),
+    };
+    let Reply::ClosePreview {
+        offer, dependents, ..
+    } = manage(&mut bridge, preview_recovered())?
+    else {
+        return Err("expected a preview before starting the dependent".into());
+    };
+    assert!(dependents.is_empty(), "outlive_parent must not be included");
+    let dependent =
+        target.seed_grouped_child(&folder, "neighbor", Some(recovered_address), false)?;
+    assert!(matches!(
+        manage(&mut bridge, close_recovered(offer))?,
+        Reply::Refused {
+            code: SpaceManagementRefusalCode::DependenciesChanged,
+            ..
+        },
+    ));
+    assert_eq!(
+        read_layout(target)?.version,
+        2,
+        "stale confirmation must not write the layout"
+    );
+    for address in [recovered_address, &dependent, &neighbor, &outlives] {
+        assert_eq!(terminal_record(target, address)?["state"], "live");
+    }
+    let Reply::ClosePreview {
+        offer,
+        terminals,
+        dependents,
+        ..
+    } = manage(&mut bridge, preview_recovered())?
+    else {
+        return Err("expected a preview of the recovered space".into());
+    };
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0].id, terminal);
+    assert_eq!(terminals[0].attention, None);
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(dependents[0].terminal.id.0, format!("hc:{dependent}"));
+    assert_eq!(dependents[0].space_name, "neighbor");
+    assert!(matches!(
+        manage(&mut bridge, close_recovered(offer))?,
+        Reply::Closed { ended_count: 2, .. },
+    ));
+    assert!(wait_until(MESSAGE_WAIT, || {
+        terminal_record(target, recovered_address).is_ok_and(|record| record["state"] == "finished")
+    }));
+    assert_eq!(terminal_record(target, &neighbor)?["state"], "live");
+    assert_eq!(terminal_record(target, &dependent)?["state"], "finished");
+    assert_eq!(terminal_record(target, &outlives)?["state"], "live");
+    expected["spaces"].as_array_mut().unwrap().remove(0);
+    let after_close = read_layout(target)?;
+    assert_eq!(after_close.version, 3);
+    assert_eq!(
+        serde_json::from_str::<Value>(after_close.value.get()).unwrap(),
+        expected
+    );
+    assert!(matches!(
+        manage(
+            &mut bridge,
+            Op::CheckEndRecovery {
+                terminal,
+                created_ms
+            }
+        )?,
+        Reply::EndRecovery { current: false, .. },
+    ));
+
+    let Reply::Created { space, terminal } = manage(
+        &mut bridge,
+        Op::Create {
+            folder: folder.clone(),
+            name: "Lane shell".into(),
+        },
+    )?
+    else {
+        return Err("the normal RPC did not create a space and its default shell".into());
+    };
+    assert_eq!(
+        (&space.name[..], &space.folder[..]),
+        ("Lane shell", folder.as_str())
+    );
+    let shell = managed_shell(
+        target,
+        terminal.0.strip_prefix("hc:").unwrap(),
+        &folder,
+        &space.id,
+    )?;
+    expected["spaces"].as_array_mut().unwrap().push(json!({
+        "id": space.id, "name": space.name, "folder": folder, "tabs": [],
+    }));
+    let after_create = read_layout(target)?;
+    assert_eq!(after_create.version, 4);
+    assert_eq!(
+        serde_json::from_str::<Value>(after_create.value.get()).unwrap(),
+        expected
+    );
+    let Reply::Inventory { spaces } = manage(&mut bridge, Op::Inventory {})? else {
+        return Err("expected the new space in inventory".into());
+    };
+    assert_eq!(spaces[1], space);
+    watch_request(&mut bridge, 101);
+    let listing = wait_daemon(&bridge, |message| match message {
+        DaemonMessage::Terminals(list) if list.terminals.iter().any(|row| row.id == terminal) => {
+            Some(list.clone())
+        }
+        _ => None,
+    })?;
+    check_pin(&listing, target);
+    assert!(listing
+        .spaces
+        .iter()
+        .any(|row| row.id == folder && row.terminals.contains(&terminal)));
+    let address = terminal.0.strip_prefix("hc:").unwrap();
+    let child = target.seed_grouped_child(&folder, "neighbor", Some(address), false)?;
+    let Reply::EndRecoveryPreview {
+        offer, dependents, ..
+    } = manage(
+        &mut bridge,
+        Op::PreviewEndRecovery {
+            terminal: terminal.clone(),
+            created_ms: shell["created_ms"].as_u64().unwrap(),
+        },
+    )?
+    else {
+        return Err("expected a recovery End preview".into());
+    };
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(dependents[0].terminal.id.0, format!("hc:{child}"));
+    let end = || Op::ConfirmEndRecovery {
+        terminal: terminal.clone(),
+        folder: folder.clone(),
+        offer,
+    };
+    assert!(matches!(
+        manage(&mut bridge, end())?,
+        Reply::Refused {
+            code: SpaceManagementRefusalCode::RecoveryNotWatched,
+            ..
+        },
+    ));
+    assert_eq!(terminal_record(target, address)?["state"], "live");
+    bridge.send(&ClientMessage::WatchLayout(WatchLayout {
+        request: RequestId(102),
+        space: folder.clone(),
+    }));
+    wait_daemon(&bridge, |message| match message {
+        DaemonMessage::Layout(layout) if layout.request == Some(RequestId(102)) => Some(()),
+        _ => None,
+    })?;
+    assert!(matches!(
+        manage(&mut bridge, end())?,
+        Reply::EndRecoveryResult { ended: true, .. }
+    ));
+    assert!(wait_until(MESSAGE_WAIT, || {
+        terminal_record(target, &child).is_ok_and(|row| row["state"] == "finished")
+    }));
+    assert_eq!(terminal_record(target, &neighbor)?["state"], "live");
+    assert_eq!(read_layout(target)?.version, 4);
+    drop(bridge);
+    daemon.terminate();
+    require_clean_exit("daemon", daemon.wait_exit())
+}
+
+fn terminal_record(target: &HerdrCoreTarget, address: &str) -> Result<Value, String> {
+    let record = target.pinned_probe("terminal.get", json!({"terminal": address}))?;
+    serde_json::from_str(record.get()).map_err(|error| error.to_string())
+}
+
+fn managed_shell(
+    target: &HerdrCoreTarget,
+    address: &str,
+    folder: &str,
+    space: &str,
+) -> Result<Value, String> {
+    let raw = target.pinned_probe("terminal.list", json!({"all": true}))?;
+    let list: Value = serde_json::from_str(raw.get()).map_err(|error| error.to_string())?;
+    let matching: Vec<_> = list["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["labels"]["herdr.space"] == space && row["state"] == "live")
+        .collect();
+    assert_eq!(matching.len(), 1);
+    let shell = matching[0];
+    assert_eq!(shell["address"], address);
+    assert_eq!(shell["cwd"], folder);
+    assert_eq!(shell["labels"], json!({"herdr.space": space}));
+    assert_eq!(shell["parent"], Value::Null);
+    assert_eq!(shell["status"], Value::Null);
+    assert!(
+        shell["argv"][0]
+            .as_str()
+            .is_some_and(|program| program.ends_with("zsh")),
+        "{shell}"
+    );
+    Ok(shell.clone())
+}
+
+pub fn name_adopted_tabs(
+    target: &mut HerdrCoreTarget,
+    scratch: &ShortTempDir,
+) -> Result<(), String> {
+    let missing = read_layout(target)?;
+    assert_eq!((missing.value.get(), missing.version), ("null", 0));
+    let project = target.scratch_dir("adoption");
+    let group = "combine-lane-adoption";
+    let seed = target.seed_grouped_terminal(&project, group)?;
+    let mut seed_tab = stand_in_tab("seed", &seed);
+    seed_tab["name"] = json!("Existing seed");
+    let seed_doc = json!({
+        "spaces": [{"id": group, "name": "Stand-in", "folder": project, "tabs": [seed_tab]}],
+        "opaque": {"keep": [false, null, {"some": "metadata"}]},
+    });
+    assert_eq!(publish_layout(target, &seed_doc, missing.version)?, 1);
+
+    for (panel, title, slot, command, labels) in [
+        (
+            "labeled",
+            "Labeled picker",
+            "label-slot",
+            "/bin/sh",
+            json!({"name":"Lane label","where":"Not the picker / Not the name"}),
+        ),
+        (
+            "unlabeled",
+            "Unlabeled picker",
+            "bare-slot",
+            "/bin/bash",
+            json!({}),
+        ),
+    ] {
+        let folder = std::path::Path::new(&project)
+            .join(".workspace/panels")
+            .join(panel);
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        let definition = json!({
+            "version": 1, "id": panel, "title": title,
+            "content": {"type": "terminal", "slot": slot,
+                "template": {"argv": [command, "-c", "exec /bin/sleep 60"], "labels": labels}},
+        });
+        std::fs::write(folder.join("panel.json"), definition.to_string())
+            .map_err(|error| error.to_string())?;
+    }
+
+    let mut daemon = start_daemon(target, scratch);
+    let (mut bridge, _) = BridgeClient::open(scratch, daemon.socket());
+    let seed_id = TermId(format!("hc:{seed}"));
+    watch_request(&mut bridge, 1);
+    let listing = wait_daemon(&bridge, |message| match message {
+        DaemonMessage::Terminals(list) if list.request == Some(RequestId(1)) => Some(list.clone()),
+        _ => None,
+    })?;
+    check_pin(&listing, target);
+    let space = listing
+        .spaces
+        .iter()
+        .find(|entry| entry.terminals.contains(&seed_id))
+        .ok_or("the grouped seed is not listed")?
+        .id
+        .clone();
+    assert_eq!(space, project);
+    bridge.send(&ClientMessage::ListTemplates(ListTemplates {
+        request: RequestId(2),
+        space: space.clone(),
+    }));
+    let templates = wait_daemon(&bridge, |message| match message {
+        DaemonMessage::Templates(list) if list.request == RequestId(2) => Some(list.clone()),
+        _ => None,
+    })?;
+    assert_eq!(templates.space, space);
+    assert!(
+        templates.error.is_none() && templates.skipped.is_empty(),
+        "{templates:?}"
+    );
+    bridge.close_stdin();
+    require_clean_exit("listing bridge", bridge.wait_exit())?;
+    drop(bridge);
+    let source = |panel: &str| {
+        let info = templates
+            .templates
+            .iter()
+            .find(|template| template.panel == panel)
+            .expect("listed template");
+        assert!(info.cwd.is_empty());
+        SpawnSource::Template {
+            panel: info.panel.clone(),
+            hash: info.hash.clone(),
+        }
+    };
+    for (index, (source, expected_name)) in [
+        (SpawnSource::Shell, "zsh"),
+        (source("labeled"), "Lane label"),
+        (source("unlabeled"), "bash"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut bridge, _) = BridgeClient::open(scratch, daemon.socket());
+        let prior = read_layout(target)?;
+        let request = RequestId(10 + index as u64 * 2);
+        bridge.send(&ClientMessage::SpawnTerminal(SpawnTerminal {
+            request,
+            space: space.clone(),
+            source,
+        }));
+        let spawned = wait_daemon(&bridge, |message| match message {
+            DaemonMessage::Spawned(reply) if reply.request == request => Some(reply.clone()),
+            _ => None,
+        })?;
+        assert_eq!(spawned.space, space);
+        assert_eq!(spawned.instance.as_deref(), Some(target.pinned_core_id()));
+        watch_request(&mut bridge, request.0 + 1);
+        let listing = wait_daemon(&bridge, |message| match message {
+            DaemonMessage::Terminals(list) if list.request == Some(RequestId(request.0 + 1)) => {
+                Some(list.clone())
+            }
+            _ => None,
+        })?;
+        check_pin(&listing, target);
+        let listed = listing
+            .terminals
+            .iter()
+            .find(|term| term.id == spawned.terminal)
+            .cloned()
+            .map(Ok)
+            .unwrap_or_else(|| {
+                wait_daemon(&bridge, |message| match message {
+                    DaemonMessage::Terminals(list) => list
+                        .terminals
+                        .iter()
+                        .find(|term| term.id == spawned.terminal)
+                        .cloned(),
+                    _ => None,
+                })
+            })?;
+        assert_eq!(listed.name, expected_name);
+        let address = spawned
+            .terminal
+            .0
+            .strip_prefix("hc:")
+            .ok_or("spawn did not return a core terminal")?;
+        let marker = format!(
+            "combined test: adopted_tab first_read_waiting terminal={address} version={}",
+            prior.version
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !daemon.log().lines().any(|line| line == marker) {
+            if Instant::now() >= deadline {
+                return Err(format!("{marker} not seen:\n{}", daemon.log()));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        bridge.close_stdin();
+        require_clean_exit("spawn bridge", bridge.wait_exit())?;
+        drop(bridge);
+
+        let mut next: Value =
+            serde_json::from_str(prior.value.get()).map_err(|error| error.to_string())?;
+        let mut tab = stand_in_tab(&format!("adopted-{index}"), address);
+        next["spaces"][0]["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .push(tab.clone());
+        let published = publish_layout(target, &next, prior.version)?;
+        assert_eq!(published, prior.version + 1);
+
+        tab["name"] = json!(listed.name);
+        let mut expected = LayoutTree::read(&prior.value);
+        expected.member("spaces").items()[0]
+            .member("tabs")
+            .items()
+            .push(LayoutTree::read(
+                &serde_json::value::to_raw_value(&tab).unwrap(),
+            ));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let seen = read_layout(target)?;
+            if seen.version != published {
+                assert_eq!(seen.version, published + 1);
+                assert_eq!(LayoutTree::read(&seen.value), expected);
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "the adopted tab for {address} was not named:\n{}",
+                    daemon.log()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    daemon.terminate();
+    require_clean_exit("daemon", daemon.wait_exit())
 }
 
 /// A daemon on the lane core; with `app`, one that also accepts that agent app for event

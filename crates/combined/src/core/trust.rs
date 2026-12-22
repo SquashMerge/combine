@@ -370,12 +370,13 @@ impl TrustView<'_> {
     /// every value that differs is one a user approved. It is a rule, not a record, and writes
     /// nothing. At most [`VALUE_DERIVE_CANDIDATES_MAX`] earlier approvals are tried: those of
     /// `panel` first, then the others, newest first in each group.
-    pub fn value_derived_approval(
+    pub fn value_derived_approval<'p>(
         &self,
         manifest: &ExecutionManifest,
-        panel: &str,
+        panel: impl Into<Option<&'p str>>,
         params: &[ResolvedParam],
     ) -> Option<Origin> {
+        let panel = panel.into();
         if manifest.settings.is_empty() {
             return None;
         }
@@ -386,7 +387,12 @@ impl TrustView<'_> {
                     && record.settings.keys().eq(manifest.settings.keys())
             })
             .collect();
-        candidates.sort_by_key(|record| (record.panel != panel, std::cmp::Reverse(record.at_ms)));
+        candidates.sort_by_key(|record| {
+            (
+                panel.is_some_and(|panel| record.panel != panel),
+                std::cmp::Reverse(record.at_ms),
+            )
+        });
         candidates.truncate(VALUE_DERIVE_CANDIDATES_MAX);
         candidates.into_iter().find_map(|record| {
             let differing: Vec<&String> = manifest

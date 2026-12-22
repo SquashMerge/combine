@@ -5,7 +5,7 @@ import { filesUnder, read, srcRoot, stripComments, webRoot } from './support/css
 
 const PACKAGES = [
   ['manrope', 'Manrope', '5.3.2'],
-  ['inter', 'Inter', '5.3.1'],
+  ['inter', 'Inter', '5.3.2'],
   ['jetbrains-mono', 'JetBrains-Mono', '5.3.1'],
 ] as const;
 
@@ -51,6 +51,28 @@ describe('bundled fonts', () => {
       expect(shipped.equals(original), name).toBe(true);
       expect(shipped.toString('utf8')).toContain('SIL OPEN FONT LICENSE');
     }
+  });
+
+  it('lists each OFL text in the third-party notices', () => {
+    const notices = readFileSync(join(webRoot, '../../THIRD-PARTY-NOTICES.txt'), 'utf8');
+    for (const [pkg] of PACKAGES) {
+      const original = readFileSync(join(webRoot, 'node_modules/@fontsource', pkg, 'LICENSE'), 'utf8');
+      expect(notices, pkg).toContain(original);
+    }
+  });
+
+  it('lists the vendored Pele notice in the third-party notices', () => {
+    const notices = readFileSync(join(webRoot, '../../THIRD-PARTY-NOTICES.txt'), 'utf8');
+    const vendored = readFileSync(
+      join(webRoot, '../../crates/combined/src/adapters/loader/vendor/LICENSE'),
+      'utf8',
+    );
+    expect(notices).toContain(vendored);
+  });
+
+  it('lists the installed Pele license in the third-party notices', () => {
+    const notices = readFileSync(join(webRoot, '../../THIRD-PARTY-NOTICES.txt'), 'utf8');
+    expect(notices).toContain(readFileSync(join(webRoot, 'node_modules/pele/LICENSE'), 'utf8'));
   });
 
   it('names no remote font host', () => {
