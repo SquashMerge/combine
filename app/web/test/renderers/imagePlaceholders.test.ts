@@ -35,3 +35,32 @@ it('keeps other output byte for byte', () => {
 it('drops at most three marks per placeholder', () => {
   expect(run(encode(`${CELL}\u0305\u0305\u0305\u0305`))).toBe(' \u0305');
 });
+
+it('leaves control strings alone, however they are split', () => {
+  const strings = [
+    `\x1b]8;;https://example.com/${CELL}\u0305\x07`,
+    `\x1b]8;;https://example.com/${CELL}\x1b\\`,
+    `\x1b]2;${CELL}\u009c`,
+    `\u009d2;${CELL}\x1b\\`,
+    `\x1bP1$r\x07${CELL}\x1b\\`,
+    `\x1b_G${CELL}\x07${CELL}\x1b\\`,
+    `\x1b\n]2;${CELL}\x07`,
+    `\x1b]2;${CELL}\x18`,
+  ];
+  for (const string of strings) {
+    const bytes = encode(`${CELL}\u0305${string}${CELL}\u0305|`);
+    const expected = ` ${string} |`;
+    expect(run(...Array.from(bytes, (byte) => Uint8Array.of(byte)))).toBe(expected);
+    for (let at = 0; at <= bytes.length; at += 1) {
+      expect(run(bytes.subarray(0, at), bytes.subarray(at))).toBe(expected);
+    }
+  }
+});
+
+it('blanks cells after ordinary escapes', () => {
+  expect(run(encode(`\x1b[1m${CELL}\x1b(B${CELL}\x1b7${CELL}\u0085${CELL}`))).toBe('\x1b[1m \x1b(B \x1b7 \u0085 ');
+});
+
+it('keeps a mark the protocol does not use', () => {
+  for (const mark of ['\u0903', '\ufe0f', '\u0301']) expect(run(encode(`${CELL}${mark}|`))).toBe(` ${mark}|`);
+});
