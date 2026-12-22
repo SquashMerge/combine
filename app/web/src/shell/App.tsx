@@ -386,6 +386,12 @@ export function App({
   const returnManagementFocus = useRef<HTMLElement | null>(null);
   const nextManagementId = useRef(0);
   const [spaceNotices, setSpaceNotices] = useState<{ id: number; notice: SpaceNotice }[]>([]);
+  /** The notices the open management view has drawn at the top, where they are in sight. */
+  const noticesInView = useRef<ReadonlySet<number>>(new Set());
+  useLayoutEffect(() => {
+    const top = spaceNotices[0];
+    if (managementView !== null && top !== undefined) noticesInView.current = new Set([...noticesInView.current, top.id]);
+  }, [managementView, spaceNotices]);
   const shellRecovery = useShellRecovery();
   const checkingRecovery = useRef<ConfirmEnd | null>(null);
   useLayoutEffect(() => {
@@ -1897,6 +1903,10 @@ export function App({
     returnManagementFocus.current = managementViewRef.current?.opener ?? managementTrigger.current;
     managementViewRef.current = null;
     setManagementView(null);
+    // Drop the plain successes the view has shown. Failures, and results that were never in sight, go to the rail.
+    const shown = noticesInView.current;
+    noticesInView.current = new Set();
+    setSpaceNotices((current) => current.filter(({ id, notice }) => notice.error || !shown.has(id)));
   }
 
   function reportSpaceNotice(notice: SpaceNotice) {
@@ -2629,6 +2639,7 @@ export function App({
         isOpen={() => managementViewRef.current === managementView}
         enterHeld={() => enterDown.current}
         renderNotices={renderManagementNotices}
+        newestNotice={spaceNotices[0]?.id}
         shellRecovery={shellRecovery}
         onNotice={reportSpaceNotice}
         onDismiss={dismissManagement}

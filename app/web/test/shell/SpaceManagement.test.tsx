@@ -171,7 +171,7 @@ it('selects_remote_host_and_browses', async () => {
   selectHost(HOST_B);
   expect((screen.getByTestId('space-folder') as HTMLInputElement).value).toBe('');
   await result(oldHost, directory('/'));
-  expect(button('Create').disabled).toBe(true);
+  expect(screen.queryByText(/Selected folder/)).toBeNull();
   click('Browse');
   const root = await call(2, { type: 'browse', path: '/' }, HOST_B);
   expect(root.expected).toEqual({ connectionNumber: remote.connectionNumber, instance: 'core-a' });
@@ -181,16 +181,217 @@ it('selects_remote_host_and_browses', async () => {
   const oldPath = await call(3, { type: 'browse', path: '/work' }, HOST_B);
   text('space-folder', '/explicit-link');
   await result(oldPath, directory());
-  expect(button('Create').disabled).toBe(true);
+  expect(screen.queryByText(/Selected folder/)).toBeNull();
   click('Browse');
   await result(await call(4, { type: 'browse', path: '/explicit-link' }, HOST_B), directory('/explicit-link', []));
-  expect(button('Create').disabled).toBe(false);
   text('space-name', 'Remote build');
   click('Create');
   await result(await call(5, { type: 'create', folder: '/explicit-link', name: 'Remote build' }, HOST_B),
     { type: 'refused', code: 'invalid_directory', message: 'Folder disappeared' });
   expect(screen.getByRole('alert').textContent).toContain('remote:');
   expect(calls.slice(1).every((request) => request.hostId === HOST_B)).toBe(true);
+});
+
+it('creates from a typed folder without Browse', async () => {
+  await mount();
+  click('New space…');
+  click('Create');
+  expect(screen.getByRole('alert').textContent).toContain('Enter a name');
+  text('space-name', 'Build');
+  click('Create');
+  expect(screen.getByRole('alert').textContent).toContain('Enter an absolute folder path');
+  expect(calls).toHaveLength(0);
+  text('space-folder', '/missing');
+  click('Create');
+  await result(await call(1, { type: 'browse', path: '/missing' }),
+    { type: 'refused', code: 'invalid_directory', message: 'Not a readable folder' });
+  expect(screen.getByRole('alert').textContent).toContain('Not a readable folder');
+  text('space-folder', '/work');
+  click('Create');
+  await result(await call(2, { type: 'browse', path: '/work' }), directory());
+  await result(await call(3, { type: 'create', name: 'Build', folder: '/work' }), {
+    type: 'created', space: managed, terminal: 'hc:new',
+  });
+  await result(await call(4, { type: 'inventory' }), inventory());
+  expect(row()).not.toBeNull();
+  expect(calls).toHaveLength(4);
+});
+
+it('sends no create when the form changes while its folder is checked', async () => {
+  await mount();
+  click('New space…');
+  text('space-name', 'Build');
+  text('space-folder', '/work');
+  click('Create');
+  const renamed = await call(1, { type: 'browse', path: '/work' });
+  text('space-name', 'Other');
+  await result(renamed, directory());
+  expect(calls).toHaveLength(1);
+  text('space-folder', '/other');
+  click('Create');
+  const moved = await call(2, { type: 'browse', path: '/other' });
+  text('space-folder', '/elsewhere');
+  await result(moved, directory('/other'));
+  expect(calls).toHaveLength(2);
+  expect(button('Create').disabled).toBe(false);
+});
+
+it('shows a success in the view, and in the rail only when it arrives later', async () => {
+  await mount();
+  await openNewThroughBrowse();
+  click('Create');
+  await result(await call(2, { type: 'create' }), { type: 'created', space: managed, terminal: 'hc:new' });
+  expect(screen.getByTestId('space-management-notice').textContent)
+    .toContain('mac: Created space <Build> in /work and started a shell.');
+  await result(await call(3, { type: 'inventory' }), inventory());
+  click('Done');
+  expect(screen.queryByTestId('space-management-notice')).toBeNull();
+  click('Manage spaces…');
+  await result(await call(4, { type: 'inventory' }), inventory());
+  click('Close space…', row());
+  await result(await call(5, { type: 'preview_close' }), preview());
+  click('Close space');
+  const late = await call(6, { type: 'close' });
+  click('Done');
+  await result(late, { type: 'closed', space: managed, ended_count: 0 });
+  const notice = screen.getByTestId('space-management-notice');
+  expect(notice.textContent).toContain('mac: Closed <Build> (/work).');
+  // The rail lays out its sections' status lines as rows, which squeezed the host's name.
+  expect(notice.matches('nav > section')).toBe(false);
+});
+
+it('keeps a success that arrives in the same update as the dismissal', async () => {
+  await mount();
+  await openNewThroughBrowse();
+  click('Create');
+  const create = await call(2, { type: 'create' });
+  await act(async () => {
+    emit(create, { result: { type: 'created', space: managed, terminal: 'hc:new' } });
+    await Promise.resolve();
+    button('Done').click();
+  });
+  expect(screen.queryByTestId('space-management')).toBeNull();
+  expect(screen.getByTestId('space-management-notice').textContent).toContain('Created space <Build>');
+});
+
+it('sends no create for a name edited in the same update as Create', async () => {
+  await mount();
+  click('New space…');
+  text('space-name', 'Build');
+  text('space-folder', '/work');
+  await act(async () => {
+    button('Create').click();
+    text('space-name', 'Other');
+  });
+  // The check may be cancelled before it is even sent.
+  if (calls[0] !== undefined) await result(calls[0], directory());
+  expect(calls.some((request) => request.op?.type === 'create')).toBe(false);
+  expect(button('Create').disabled).toBe(false);
+});
+
+it('sends no create for a name edited between the folder reply and the send', async () => {
+  await mount();
+  click('New space…');
+  text('space-name', 'Build');
+  text('space-folder', '/work');
+  click('Create');
+  const check = await call(1, { type: 'browse', path: '/work' });
+  await act(async () => {
+    emit(check, { result: directory() });
+    await Promise.resolve();
+    expect(calls).toHaveLength(1);
+    text('space-name', 'Other');
+  });
+  expect(calls).toHaveLength(1);
+});
+
+it('sends no create after a name edit that was undone', async () => {
+  await mount();
+  click('New space…');
+  text('space-name', 'Build');
+  text('space-folder', '/work');
+  click('Create');
+  const check = await call(1, { type: 'browse', path: '/work' });
+  text('space-name', 'Other');
+  text('space-name', 'Build');
+  await result(check, directory());
+  expect(calls).toHaveLength(1);
+  click('Create');
+  await call(2, { type: 'create', name: 'Build', folder: '/work' });
+});
+
+it('drops on dismissal only the successes that were at the top of the view', async () => {
+  await mount();
+  await openManage([managed, peer]);
+  const closeLate = async (space: typeof managed, n: number) => {
+    click('Close space…', row(space.id));
+    await result(await call(n, { type: 'preview_close', space: space.id }), preview(space));
+    click('Close space');
+    const late = await call(n + 1, { type: 'close', space: space.id });
+    click('Done');
+    await result(late, { type: 'closed', space: { ...space, name: space.id }, ended_count: 0 });
+  };
+  await closeLate(managed, 2);
+  // Opening the view draws the first result at the top, so it goes when the view does.
+  click('Manage spaces…');
+  await result(await call(4, { type: 'inventory' }), inventory([managed, peer]));
+  await closeLate(peer, 5);
+  const texts = () => screen.queryAllByTestId('space-management-notice').map((notice) => notice.textContent);
+  expect(texts()).toEqual([expect.stringContaining('Closed sp2')]);
+  click('Manage spaces…');
+  await result(await call(7, { type: 'inventory' }), { type: 'refused', code: 'layout_unreadable', message: 'Unreadable' });
+  click('Done');
+  expect(texts()).toEqual([expect.stringContaining('Unreadable')]);
+});
+
+it('scrolls the notices back to a new one', async () => {
+  await mount();
+  await openManage();
+  click('Close space…', row());
+  await result(await call(2, { type: 'preview_close' }), preview());
+  click('Close space');
+  const close = await call(3, { type: 'close' });
+  const pane = document.querySelector('.space-management__notices')!;
+  pane.scrollTop = 400;
+  await result(close, { type: 'closed', space: managed, ended_count: 0 });
+  expect(document.querySelector('.space-management__notices')).toBe(pane);
+  expect(pane.textContent).toContain('Closed <Build>');
+  expect(pane.scrollTop).toBe(0);
+});
+
+it('keeps a success that was below another when the view opened', async () => {
+  await mount();
+  await openNewThroughBrowse();
+  click('Create');
+  const first = await call(2, { type: 'create' });
+  click('Done');
+  click('Manage spaces…');
+  selectHost(HOST_B);
+  await result(await call(3, { type: 'inventory' }, HOST_B), inventory());
+  click('Close space…', row());
+  await result(await call(4, { type: 'preview_close' }, HOST_B), preview());
+  click('Close space');
+  const second = await call(5, { type: 'close' }, HOST_B);
+  click('Done');
+  await result(first, { type: 'created', space: managed, terminal: 'hc:new' });
+  await result(second, { type: 'closed', space: managed, ended_count: 0 });
+  click('Manage spaces…');
+  click('Done');
+  expect(screen.getAllByTestId('space-management-notice').map((notice) => notice.textContent))
+    .toEqual([expect.stringContaining('Created space <Build>')]);
+});
+
+it('labels a space that has no name or no folder', async () => {
+  await mount();
+  const unnamed = { id: 'sp3', name: '', folder: '/home/project' };
+  const bare = { id: 'sp4', name: '', folder: '' };
+  await openManage([unnamed, bare]);
+  expect(row('sp3').querySelector('b')?.textContent).toBe('project');
+  expect(row('sp4').querySelector('b')?.textContent).toBe('Unnamed space');
+  expect(row('sp4').querySelector('span')?.textContent).toBe('No folder');
+  click('Close space…', row('sp4'));
+  await result(await call(2, { type: 'preview_close', space: 'sp4' }), preview(bare));
+  expect(screen.getByRole('alertdialog', { name: 'Close Unnamed space?' }).textContent).toContain('mac · No folder');
 });
 
 it('defaults to the connected host of the selected folder', async () => {
@@ -202,8 +403,7 @@ it('defaults to the connected host of the selected folder', async () => {
 it('shows_exact_close_preview', async () => {
   await mount();
   await openManage([managed, peer]);
-  expect(row(managed.id).textContent).toContain('sp1');
-  expect(row(peer.id).textContent).toContain('sp2');
+  expect(screen.getByRole('dialog').textContent).not.toMatch(/sp[12]/);
   click('Close space…', row(peer.id));
   const request = await call(2, { type: 'preview_close', space: peer.id });
   expect(document.activeElement).toBe(button('Cancel'));
@@ -213,7 +413,8 @@ it('shows_exact_close_preview', async () => {
     { id: 'hc:three', name: 'Third', attention: null },
   ], [dependent]));
   const question = screen.getByRole('alertdialog', { name: 'Close <Build>?' });
-  expect(question.textContent).toContain('mac · /work · sp2');
+  expect(question.textContent).toContain('mac · /work');
+  expect(question.textContent).not.toContain('sp2');
   expect(question.textContent).toContain('Closing this space will end the listed terminal sessions.');
   expect(question.textContent).toContain('4 terminal sessions');
   const inSpace = within(question).getByRole('list', { name: 'In this space' });
@@ -393,7 +594,7 @@ it('announces a late origin error without interrupting another host’s Close qu
   const cancel = button('Cancel', question);
   expect(document.activeElement).toBe(cancel);
   await result(oldWrite, { type: 'refused', code: 'layout_conflict', message: 'Mac layout changed' });
-  expect(within(question).getByRole('alert').textContent).toContain('mac: Could not close <Build> (/work, sp1).');
+  expect(within(question).getByRole('alert').textContent).toContain('mac: Could not close <Build> (/work).');
   expect(screen.getByRole('alert').textContent).toContain('Mac layout changed');
   expect(document.activeElement).toBe(cancel);
   expect(fireEvent.keyDown(button('Close space', question), { key: 'Enter', repeat: true })).toBe(false);
@@ -414,7 +615,7 @@ it.each(['not_started', 'unknown'])('reports_uncertainty_without_replay for inco
   const create = await call(2, { type: 'create' });
   selectHost(HOST_B);
   await result(create, { type: 'create_incomplete', space: managed, shell, message: 'Start incomplete' });
-  expect(screen.getByRole('alert').textContent).toContain('mac: Created <Build> (/work, sp1).');
+  expect(screen.getByRole('alert').textContent).toContain('mac: Created <Build> (/work).');
   expect(screen.getByRole('alert').textContent).toContain(shell === 'not_started'
     ? 'The shell did not start.' : 'The shell may have started; its outcome is unknown.');
   expect(screen.getByRole('dialog', { name: 'New space' })).toBeTruthy();
@@ -448,7 +649,7 @@ it('keeps a mixed inventory and closes an exact entry with an unusable stored fo
   expect(screen.queryByTestId('space-start-shell')).toBeNull();
   click('Close space…', row(old.id));
   await result(await call(3, { type: 'preview_close', space: old.id }), preview(old));
-  expect(screen.getByRole('alertdialog').textContent).toContain('relative/old · sp1');
+  expect(screen.getByRole('alertdialog').textContent).toContain('relative/old');
   click('Close space');
   await result(await call(4, { type: 'close', space: old.id, offer: OFFER }), {
     type: 'closed', space: old, ended_count: 0,
@@ -456,7 +657,7 @@ it('keeps a mixed inventory and closes an exact entry with an unusable stored fo
   await result(await call(5, { type: 'inventory' }), inventory([peer]));
   expect(row(old.id)).toBeNull();
   expect(row(peer.id)).not.toBeNull();
-  expect(screen.getByText(/Closed <Build> \(relative\/old, sp1\)/)).toBeTruthy();
+  expect(screen.getByText(/Closed <Build> \(relative\/old\)/)).toBeTruthy();
 });
 
 it('start_shell_is_a_new_explicit_action', async () => {
