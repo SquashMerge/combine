@@ -844,7 +844,7 @@ impl Document {
             }
             for tab in tabs {
                 let tab: Tab<'_> = raw_object(tab).ok_or(invalid)?;
-                if !local_id(&tab.id) || !seen_tabs.insert(tab.id) {
+                if !tab_id(&tab.id) || !seen_tabs.insert(tab.id) {
                     return Err(invalid);
                 }
                 let mut unsafe_ownership = false;
@@ -1022,6 +1022,12 @@ fn local_id(id: &str) -> bool {
         && id.len() <= ID_LIMIT
         && !id.contains(['/', ':'])
         && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Tab IDs are only compared for uniqueness, never used as addresses. herdr-app names the tabs
+/// it adopts `adopt:tb:<terminal>`, so `local_id`'s ban on `:` doesn't apply to them.
+fn tab_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= ID_LIMIT && !id.chars().any(char::is_control)
 }
 
 fn address_valid(address: &str) -> bool {
