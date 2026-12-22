@@ -1,0 +1,130 @@
+#!/bin/sh
+# Run from the extracted daemon/CLI release. This does not install or restart a service.
+set -eu
+umask 077
+
+die() {
+  echo "install-cli: $*" >&2
+  exit 1
+}
+
+[ "$#" -eq 0 ] || die "usage: sh ./install-cli (from the extracted release)"
+case ${HOME:-} in
+  /*) ;;
+  *) die "HOME must be an absolute path" ;;
+esac
+source_dir=$(cd "$(dirname "$0")" && pwd -P)
+prefix="$HOME/.local/bin"
+resources=combine-starters
+
+for exe in combine combined; do
+  file="$source_dir/$exe"
+  [ ! -L "$file" ] && [ -f "$file" ] && [ -x "$file" ] ||
+    die "$file is not a regular executable; unpack a fresh release"
+done
+tree="$source_dir/$resources"
+[ ! -L "$tree" ] && [ -d "$tree" ] || die "$tree is not a release starter directory"
+for dir in "$tree"/* "$tree"/.[!.]* "$tree"/..?*; do
+  [ -e "$dir" ] || [ -L "$dir" ] || continue
+  case ${dir##*/} in
+    github|jira|linear) ;;
+    *) die "unexpected starter directory: $dir" ;;
+  esac
+done
+
+check_destination() {
+  if [ -L "$prefix" ] || { [ -e "$prefix" ] && [ ! -d "$prefix" ]; }; then
+    die "$prefix is not a real directory"
+  fi
+  for exe in combine combined; do
+    file="$prefix/$exe"
+    if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+      die "$file is not a regular file"
+    fi
+  done
+  dir="$prefix/$resources"
+  if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+    die "$dir is not a real directory"
+  fi
+}
+
+check_destination
+mkdir -p "$prefix"
+prefix=$(cd "$prefix" && pwd -P)
+[ "$prefix" != "$source_dir" ] || die "unpack the release outside $prefix"
+
+# A lock directory is acquired atomically on both platforms. Never break an
+# existing lock, including one left behind by an interrupted installer.
+lock="$prefix/.combine-install.lock"
+mkdir "$lock" || die "cannot acquire $lock; another install may be running"
+stage=
+finish() {
+  code=$?
+  trap - 0
+  trap '' HUP INT TERM
+  if ! rmdir "$lock"; then
+    echo "install-cli: could not release $lock" >&2
+    code=1
+  fi
+  if [ "$code" -eq 0 ]; then
+    printf 'Installed combine, combined and starter plugins in %s\n' "$prefix"
+  elif [ -n "$stage" ]; then
+    echo "install-cli: install incomplete; staging retained at $stage" >&2
+    echo "install-cli: check the error and rerun from a freshly unpacked matching archive" >&2
+  fi
+  exit "$code"
+}
+trap finish 0
+trap 'exit 1' HUP INT TERM
+
+check_destination
+stage=$(mktemp -d "$prefix/.combine-install.XXXXXX")
+install -m 0755 "$source_dir/combine" "$source_dir/combined" "$stage/"
+mkdir "$stage/$resources"
+for provider in github jira linear; do
+  from="$tree/$provider"
+  [ ! -L "$from" ] && [ -d "$from" ] || die "$from is not a real starter directory"
+  mkdir "$stage/$resources/$provider"
+  [ -f "$from/plugin.json" ] && [ -f "$from/sources.json" ] ||
+    die "$from is missing a starter manifest or source definitions"
+  for file in "$from"/* "$from"/.[!.]* "$from"/..?*; do
+    [ -e "$file" ] || [ -L "$file" ] || continue
+    name=${file##*/}
+    case $name in
+      .*|*[!A-Za-z0-9._-]*) die "unexpected starter path: $file" ;;
+    esac
+    [ ! -L "$file" ] && [ -f "$file" ] || die "$file is not a regular file"
+    install -m 0644 "$file" "$stage/$resources/$provider/$name"
+  done
+done
+
+# Give mv the parent and let the basename select the leaf. An occupied leaf
+# must not be interpreted as a second directory to move into.
+check_destination
+if [ -d "$prefix/$resources" ]; then
+  mkdir "$stage/previous"
+  mv "$prefix/$resources" "$stage/previous/"
+  [ ! -L "$stage/previous/$resources" ] && [ -d "$stage/previous/$resources" ] ||
+    die "the previous starter directory changed during installation"
+fi
+[ ! -e "$prefix/$resources" ] && [ ! -L "$prefix/$resources" ] ||
+  die "$prefix/$resources appeared during installation"
+mv "$stage/$resources" "$prefix/"
+for binary in combined combine; do
+  check_destination
+  mv -f "$stage/$binary" "$prefix/"
+done
+
+check_destination
+for exe in combine combined; do
+  [ -f "$prefix/$exe" ] && [ -x "$prefix/$exe" ] ||
+    die "$prefix/$exe was not installed as an executable file"
+done
+for provider in github jira linear; do
+  dir="$prefix/$resources/$provider"
+  [ ! -L "$dir" ] && [ -d "$dir" ] || die "$dir was not installed as a directory"
+done
+[ ! -e "$prefix/$resources/$resources" ] && [ ! -L "$prefix/$resources/$resources" ] ||
+  die "$prefix/$resources contains a nested starter tree"
+rm -rf "$stage"
+stage=

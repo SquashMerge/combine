@@ -151,6 +151,57 @@ fn spawn_requests_reaching_core_get_invalid_request_and_start_nothing() {
 }
 
 #[test]
+fn space_management_reaching_core_is_correlated_and_effect_free() {
+    let mut core = core();
+    let connection = core.connect();
+    for (i, op) in [
+        wire::SpaceManagementOp::Inventory {},
+        wire::SpaceManagementOp::Create {
+            folder: "/work/repo".into(),
+            name: "Project".into(),
+        },
+        wire::SpaceManagementOp::StartShell {
+            space: "sp1".into(),
+            offer: 1,
+        },
+        wire::SpaceManagementOp::Close {
+            space: "sp1".into(),
+            offer: 2,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = wire::RequestId(i as u64 + 1);
+        core.client_message(
+            connection,
+            wire::ClientMessage::SpaceManagement(wire::SpaceManagement {
+                request,
+                host_id: wire::HostId("host".into()),
+                instance: "core".into(),
+                op,
+            }),
+            Millis(0),
+        );
+        let replies = core.pull(connection, usize::MAX, Millis(0));
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [wire::DaemonMessage::SpaceManagementResult(wire::SpaceManagementResult {
+                    request: received,
+                    result: wire::SpaceManagementOutcome::Refused {
+                        code: wire::SpaceManagementRefusalCode::Unavailable,
+                        ..
+                    },
+                })] if *received == request
+            ),
+            "{replies:?}"
+        );
+        assert!(core.take_effects().is_empty());
+    }
+}
+
+#[test]
 fn core_leaves_the_mcp_channel_to_the_server() {
     let messages = [
         wire::ClientMessage::McpOpen(wire::McpOpen {
@@ -341,7 +392,8 @@ fn view_refresh_without_panel_wiring_gets_a_correlated_refusal() {
             request: wire::RequestId(42),
             space: "/work/repo".to_owned(),
             panel: "issues".to_owned(),
-            result_id: 7,
+            result_id: Some(7),
+            revision: None,
             target_generation: None,
             provenance: wire::PanelRefreshProvenance::Gesture,
         }),

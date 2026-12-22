@@ -24,7 +24,7 @@ Combine runs on macOS (Apple silicon and Intel) and Linux (x86_64 and arm64). Re
 
 ## Status
 
-Early: 0.1.0 is the first release. The app and every daemon it connects to must run the same wire protocol version (22 in 0.1.0), so upgrade them together. The full specification and milestones are in [SPEC.md](SPEC.md).
+Early: 0.1.0 is the first release. The app and every daemon it connects to must run the same wire protocol version (23 in 0.1.0), so upgrade them together. The full specification and milestones are in [SPEC.md](SPEC.md).
 
 ## Working on it
 

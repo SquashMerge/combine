@@ -1,0 +1,16 @@
+#!/bin/sh
+# Called by the slice plan under its medium lease: one native release, twenty terminal runs.
+set -eu
+cd "$(dirname "$0")/../.."
+
+target=$(rustc -vV | sed -n 's/^host: //p')
+case $target in
+  aarch64-apple-darwin|x86_64-apple-darwin|aarch64-unknown-linux-gnu|x86_64-unknown-linux-gnu) ;;
+  *) echo "test-starter-setup: unsupported native target: $target" >&2; exit 2 ;;
+esac
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/combine-release.XXXXXX")
+trap 'rm -rf "$scratch"' 0
+trap 'exit 1' HUP INT TERM
+COMBINE_RELEASE_TARGETS="$target" sh tools/release/build "$scratch/dist"
+python3 -B tools/release/test_starter_setup.py "$scratch/dist" "$target"

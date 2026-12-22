@@ -32,6 +32,94 @@ fn hello_round_trips() {
 }
 
 #[test]
+fn space_management_control_frames_round_trip() {
+    round_trip!(
+        client_goldens(),
+        "space_management",
+        "space_management",
+        ClientMessage
+    );
+    round_trip!(
+        daemon_goldens(),
+        "space_management_result",
+        "space_management_result",
+        DaemonMessage
+    );
+}
+
+#[test]
+fn space_management_operations_round_trip() {
+    for op in [
+        r#"{"type":"inventory"}"#,
+        r#"{"type":"browse","path":"/"}"#,
+        r#"{"type":"create","folder":"/work","name":"Project"}"#,
+        r#"{"type":"preview_close","space":"sp1"}"#,
+        r#"{"type":"close","space":"sp1","offer":18446744073709551615}"#,
+        r#"{"type":"inspect_space","space":"sp1"}"#,
+        r#"{"type":"start_shell","space":"sp1","offer":9007199254740993}"#,
+        r#"{"type":"check_end_recovery","terminal":"hc:t1","created_ms":18446744073709551615}"#,
+        r#"{"type":"preview_end_recovery","terminal":"hc:t1","created_ms":18446744073709551615}"#,
+        r#"{"type":"confirm_end_recovery","terminal":"hc:t1","folder":"/work","offer":9007199254740993}"#,
+    ] {
+        let json = format!(
+            r#"{{"type":"space_management","request":18446744073709551615,"host_id":"host","instance":"core","op":{op}}}"#
+        );
+        let wire = control_frame(&json);
+        let (message, consumed) = ClientMessage::decode(&wire).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert!(matches!(
+            message,
+            ClientMessage::SpaceManagement(SpaceManagement {
+                request: RequestId(u64::MAX),
+                ..
+            })
+        ));
+        assert_eq!(message.encode().unwrap(), wire, "{op}");
+    }
+}
+
+#[test]
+fn space_management_outcomes_round_trip() {
+    let space = r#"{"id":"sp1","name":"Project","folder":"/work"}"#;
+    let terminals = r#"[{"id":"hc:t1","name":"Edit","attention":"working"},{"id":"hc:t2","name":"Build","attention":"blocked"},{"id":"hc:t3","name":"Shell","attention":null}]"#;
+    let dependents = r#"[{"terminal":{"id":"hc:t4","name":"Worker","attention":"working"},"space_name":"Other"}]"#;
+    let remaining = r#"[{"id":"hc:t1","created_ms":9007199254740993,"name":"Edit","outcome":"failed"},{"id":"hc:t2","created_ms":9007199254740994,"name":"Build","outcome":"unknown"},{"id":"hc:t3","created_ms":9007199254740995,"name":"Shell","outcome":"not_attempted"}]"#;
+    for result in [
+        r#"{"type":"inventory","spaces":[]}"#.into(),
+        r#"{"type":"directory","path":"/","parent":null,"entries":[{"name":"work","path":"/work"}],"truncated":true}"#.into(),
+        format!(r#"{{"type":"created","space":{space},"terminal":"hc:t1"}}"#),
+        format!(r#"{{"type":"close_preview","offer":9007199254740993,"space":{space},"terminals":{terminals},"dependents":{dependents}}}"#),
+        format!(r#"{{"type":"closed","space":{space},"ended_count":0}}"#),
+        format!(r#"{{"type":"space_inspection","space":{space},"empty":true,"offer":9007199254740993}}"#),
+        format!(r#"{{"type":"space_inspection","space":{space},"empty":false,"offer":null}}"#),
+        format!(r#"{{"type":"shell_started","space":{space},"terminal":"hc:t1"}}"#),
+        r#"{"type":"end_recovery","terminal":"hc:t1","created_ms":9007199254740993,"current":false}"#.into(),
+        format!(r#"{{"type":"end_recovery_preview","terminal":"hc:t1","offer":9007199254740993,"dependents":{dependents}}}"#),
+        r#"{"type":"end_recovery_result","terminal":"hc:t1","ended":false}"#.into(),
+        r#"{"type":"refused","code":"stale_empty_check","message":"inspect again"}"#.into(),
+        format!(r#"{{"type":"commit_unknown","space":{space},"message":"acknowledgment lost"}}"#),
+        format!(r#"{{"type":"create_incomplete","space":{space},"shell":"not_started","message":"shell refused"}}"#),
+        format!(r#"{{"type":"start_shell_incomplete","space":{space},"shell":"unknown","message":"reply lost"}}"#),
+        format!(r#"{{"type":"close_incomplete","space":{space},"ended_count":1,"remaining":{remaining},"message":"check sessions"}}"#),
+    ] {
+        let json = format!(
+            r#"{{"type":"space_management_result","request":18446744073709551615,"result":{result}}}"#
+        );
+        let wire = control_frame(&json);
+        let (message, consumed) = DaemonMessage::decode(&wire).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert!(matches!(
+            message,
+            DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+                request: RequestId(u64::MAX), ..
+            })
+        ));
+        assert_eq!(message.stream_attachment(), None);
+        assert_eq!(message.encode().unwrap(), wire, "{result}");
+    }
+}
+
+#[test]
 fn attach_round_trips() {
     round_trip!(client_goldens(), "attach", "attach", ClientMessage);
 }

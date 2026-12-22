@@ -18,6 +18,14 @@ Combine puts all of your machines in one window. The left column is the **rail**
 - **Collapse a host:** click the disclosure arrow beside a host name. A collapsed host still shows its connection status and a combined attention summary, so blocked or errored agents stay visible.
 - **Attention badges and notices:** each space shows counts for agents that are `blocked`, in `error`, or `done`. Viewing a terminal clears only its `done` count; the `blocked` and `error` counts follow the agent's status. When an agent becomes `blocked` or `error`, Combine shows an in-app notice at the top of the rail, unless that terminal is in the focused tile while the window has focus; when a host first connects, agents already `blocked` or in `error` get a notice too. Notices take up to 3 slots; past 3, the newest 2 appear with a `+N more` button. `done` raises no notice. On macOS, the dock icon shows the total number of `blocked` agents across connected hosts.
 
+### Adding and closing spaces
+
+These two actions in the rail work on the spaces that herdr-core keeps on a host. The host must be connected.
+
+- **New space…** picks a host, browses to an existing folder on it (or takes a typed absolute path) and asks for a name. **Create** adds the space and then tries to start one shell in that folder. If the shell doesn't start, Combine says so and the space stays.
+- **Manage spaces…** lists every space on the host, including empty ones. **Close space…** first shows which terminal sessions will end, including those started from a terminal in the space, and closes only after you confirm. Your project files are not touched.
+- If herdr-core can't confirm what happened, Combine says so and doesn't try again by itself. Open **Manage spaces…** and use **Refresh** to see the current list.
+
 ## Agent terminals
 
 [herdr-core](https://github.com/herdrdev/herdr-core) owns every terminal's PTY, scrollback and lifetime underneath Combine. Combine streams output live without polling.
@@ -87,18 +95,102 @@ Combine ships six built-in starter kinds:
 
 ### Starter plugins
 
-Three first-party plugins live under `plugins/` in the Combine repository. Each plugin's README has the exact allowlist/MCP snippets and setup steps:
+The [daemon/CLI archive](install.md#2-install-combined-and-combine) includes all three starters. Run setup on the agent host as the user who runs `combined`, not on a separate desktop client. Setup shows the plugin and its pending source grants before asking once for confirmation. It doesn't sign in, place panels or approve their execution and inputs.
 
-- **GitHub** (`plugins/github/`, `github@2`): `issues`, `pull-requests`, `action-runs`, `issue-detail`, `pr-detail`, `checks`, `diff`. Runs `gh` on the host (use `gh 2.106.1` for the detail, checks and diff panels). Defaults to the space's GitHub checkout; override with `github.repo` or filter with `github.assignee` in `.workspace/settings.json`.
-- **Jira** (`plugins/jira/`, `jira@2`): `issue-list` (open work items) and `issue-detail` (follows both `selected_issue` and `selected_pr` — clicking a GitHub PR scans its title, branch and body for a Jira key). Runs `acli` (and `gh` for PR lookup). Requires `jira.site` and (for the list) `jira.project` in `.workspace/settings.json`.
-- **Linear** (`plugins/linear/`, `linear@1`): `issue-list` and `issue-detail`. Calls the official Streamable HTTP Linear MCP server (`https://mcp.linear.app/mcp`) using an API key from an environment variable on the daemon (`bearer_env`). Requires `linear.workspace` and `linear.team` in `.workspace/settings.json`.
+For `gh` and `acli`, setup uses `/opt/homebrew/bin` with a native arm64 Mac build. With an x86_64 Mac build (including under Rosetta), it uses `/opt/homebrew/bin` if that exact path is a directory, otherwise `/usr/local/bin`. It checks only the chosen directory on macOS, even if a tool is missing there. On Linux it checks `/usr/bin` then `/usr/local/bin`. It doesn't search your shell's `PATH`.
 
-To set up a starter plugin on a host:
+#### GitHub
 
-1. Add and approve its CLI entries (`combine approvals approve <label>`) or MCP server and tools (`combine approvals mcp approve ...`).
-2. Install the plugin from a checkout: `combine plugin install plugins/github` (or `plugins/jira`, `plugins/linear`). Add `--project ~/projects/your-repo` to scope it to one project instead of the whole host.
-3. Add any required space settings to `<project>/.workspace/settings.json` (or fill them in when prompted by the panel picker).
-4. In the app, click a tile's `+` → **Plugin** and place the panels you want.
+1. Install the [GitHub CLI](https://cli.github.com/) and run `gh auth login` for GitHub.com. The detail, checks and diff panels are verified with `gh 2.106.1`.
+2. Run `combine plugin setup github` and review its `gh` definitions.
+3. Place **Issues**, **Pull requests** or **Action runs** from the GitHub plugin in the panel picker. They use the space's GitHub checkout unless you set `github.repo` to `owner/name` in `.workspace/settings.json`. Issues and Pull requests can also filter with `github.assignee`. Select a row to open details, or place **Issue detail**, **Pull request detail**, **Checks** and **Diff** where you want them.
+
+#### Jira
+
+1. [Install Atlassian CLI (`acli`)](https://developer.atlassian.com/cloud/acli/guides/install-acli/) and `gh`. Run `acli jira auth login` to sign in to Jira Cloud, then `acli jira auth status` to verify the site. Run `gh auth login` for GitHub.com if you haven't already; the Jira detail panel uses `gh` for pull request lookup.
+2. Run `combine plugin setup jira` and review the definitions for both programs.
+3. From an issue URL like `https://acme.atlassian.net/browse/ENG-123`, use `acme.atlassian.net` (the `*.atlassian.net` host, without `https://` or a path) for `jira.site`, and `ENG` (the project key before `-123`) for `jira.project`. Set both in the panel picker or add them to `<project>/.workspace/settings.json`:
+
+   ```json
+   {"version":1,"settings":{"jira.site":"acme.atlassian.net","jira.project":"ENG"}}
+   ```
+
+4. Place **Open issues** and **Issue detail** from the Jira plugin in the panel picker. When you select a GitHub.com pull request in this space, the placed Jira detail panel shows the issue for the first matching project key in the PR's title, branch, then body. Separately, a GitHub issue whose title contains a matching key gets a typed Jira `relates` link in the Issues panel when `jira.site` and `jira.project` are valid. That link doesn't require fetching the Jira issue.
+
+#### Linear
+
+1. In your Linear account's **Security & access** settings, create a personal API key. Prefer a read-only key restricted to the team you want to use. Put the key in the [daemon's service environment](#linear-api-key-on-the-daemon) and restart the service.
+2. Run `combine plugin setup linear` and review the official Linear MCP server and its three tool grants. Setup does not read or store the API key.
+3. From an issue URL like `https://linear.app/acme/issue/ENG-123/example`, use `acme` (the workspace slug) for `linear.workspace`, and `ENG` (the team key from `ENG-123`) for `linear.team`. Set both in the picker or in `<project>/.workspace/settings.json`:
+
+   ```json
+   {"version":1,"settings":{"linear.workspace":"acme","linear.team":"ENG"}}
+   ```
+
+4. Place **Linear issues** from the Linear plugin in the panel picker and select a row to open its details. Place **Linear issue detail** too if you want to keep it open beside the list.
+
+#### Placing and approving starter panels
+
+Use the tile's `+` → **Plugin**. When the picker asks for a space setting, saving it there approves that value. If you edit `.workspace/settings.json` directly, keep the other keys under `settings`; the edit itself doesn't approve the new values. The picker only auto-approves a new execution manifest if every setting value it reads is already approved. Otherwise, use **Review and approve** in the panel (or detail popup) to review its execution manifest and the setting values it reads. These approvals are separate from the source grants in setup.
+
+#### Linear API key on the daemon
+
+The host's `settings.json` holds `bearer_env: "LINEAR_API_KEY"`, the name only. Don't put the key itself in either the host's `settings.json` or the space's `.workspace/settings.json`. Set it on the `combined` service, not just in the shell that runs setup. Enter the key in a private file only after the permission step succeeds. Use an editor that preserves mode `0600` while writing and doesn't leave backup, swap or history copies of the key. Don't paste the key into a shell command or commit the file.
+
+**macOS (launchd).** Restrict the installed plist before editing it:
+
+```sh
+plist="$HOME/Library/LaunchAgents/com.squashmerge.combined.plist"
+chmod 0600 "$plist"
+```
+
+Once `chmod` succeeds, edit that plist. Add this inside the outer `<dict>` (or add the key to the existing `EnvironmentVariables` dictionary), replacing the placeholder with your key:
+
+```xml
+<key>EnvironmentVariables</key>
+<dict>
+    <key>LINEAR_API_KEY</key>
+    <string>REPLACE_WITH_LINEAR_API_KEY</string>
+</dict>
+```
+
+Reload the installed agent; use `bootout` only if it's already loaded:
+
+```sh
+launchctl bootout "gui/$(id -u)" "$plist"
+launchctl bootstrap "gui/$(id -u)" "$plist"
+```
+
+**Linux (systemd user service).** Prepare a private environment file before editing it. This keeps any existing file contents:
+
+```sh
+(
+  set -eu
+  umask 077
+  file="$HOME/.config/combine/linear.env"
+  mkdir -p "$HOME/.config/combine"
+  test ! -L "$file"
+  if [ ! -e "$file" ]; then
+    (set -C; : >"$file")
+  fi
+  test -f "$file"
+  chmod 0600 "$file"
+)
+```
+
+Once preparation succeeds, edit `~/.config/combine/linear.env` and add `LINEAR_API_KEY=REPLACE_WITH_LINEAR_API_KEY`, replacing the placeholder with your key. Run `systemctl --user edit combined.service` and create a drop-in that holds only the path, not the key:
+
+```ini
+[Service]
+EnvironmentFile=%h/.config/combine/linear.env
+```
+
+After saving, reload and restart:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart combined.service
+```
 
 ## Selection and the detail popup
 
@@ -141,7 +233,7 @@ When a panel runs code or reaches an external tool on your host, Combine separat
    combine approvals mcp approve-tool <label> <tool>
    ```
    For HTTPS servers, `settings.json` stores only the environment variable name (`bearer_env`), never the secret; set that variable in the daemon's service environment (such as the launchd plist's `EnvironmentVariables`) and restart `combined`. Stdio MCP servers are supported on macOS; HTTPS works on both macOS and Linux.
-3. **Plugin installs (`combine plugin install <dir>`):** a first install shows every file and its SHA-256 hash, panel types, kinds, event declarations and declared capabilities; a reinstall with changes shows what changed from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again.
+3. **Plugin installs (`combine plugin install <dir>`):** a first install shows every file and its SHA-256 hash, panel types, kinds, event declarations and declared capabilities; a reinstall with changes shows what changed from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again. For the three shipped starters only, `combine plugin setup` combines install review with review of explicitly listed new or changed source definitions and grants.
 4. **Panel execution manifests (`combine trust` or the app):** every plugin panel has a hashed execution manifest covering the space folder, plugin hash, panel type, declared capabilities, resolved parameters, space settings read, and kind contract/selection reads. Until approved, the panel shows `untrusted` and runs nothing. Approve from the panel header's **Review and approve** button, or in a terminal on the host:
    ```sh
    combine trust list
@@ -254,12 +346,13 @@ Combine never writes a `.gitignore` file for `.workspace/`.
 
 - **SSH host won't connect:** Combine runs `ssh -T -o BatchMode=yes <host> <combined_path> connect`, so it cannot answer prompts. Test `ssh <host>` in a terminal to accept the host key, ensure your key is in `ssh-agent` (`ssh-add`), and check that `combined_path` in `hosts.json` is an absolute path (non-interactive SSH does not load your shell `PATH`).
 - **Host ID mismatch:** if you deleted `host.json` or pointed an existing `hosts.json` entry at a different machine, the app refuses it. Remove the stale `host_id` from `hosts.json` only after confirming you are reaching the intended machine.
-- **Protocol version mismatch (`protocol version mismatch: client <c>, daemon <d>`):** the app and every daemon must run the same protocol version (22 in 0.1.0). Upgrade both the app and `combined` on each host, then restart the daemon service.
+- **Protocol version mismatch (`protocol version mismatch: client <c>, daemon <d>`):** the app and every daemon must run the same protocol version (23 in 0.1.0). Upgrade both the app and `combined` on each host, then restart the daemon service.
 - **Daemon won't start or keeps restarting:** check the log (`~/Library/Logs/combined.log` on macOS, `journalctl --user -u combined.service -n 50` on Linux).
   - **Exit 3:** `combined` couldn't reach `herdr-core`. Check `~/.local/bin/herdr-core server status` and verify `herdr_core_socket` in `daemon.json` if you use a non-default session.
   - **Exit 2:** bad `daemon.json`, unreadable `host.json` / `ids.json`, or another `combined` already holding the socket or data directory lock.
 - **Panel shows `untrusted`:** approve the execution manifest with **Review and approve** in the panel header, or run `combine trust list` and `combine trust approve <manifest hash>` on the host.
-- **Panel shows `not_approved`:** the loader called a CLI entry or MCP server/tool that isn't approved on the host (or whose definition changed). Run `combine approvals list` or `combine approvals mcp list` and approve the required entry.
+- **Panel shows `not_approved`:** the loader called a CLI entry or MCP server/tool that isn't approved on the host (or whose definition changed). Run `combine approvals list` or `combine approvals mcp list` and approve the required entry, then press **Retry** on the panel.
+- **Panel shows Failed or Last run failed:** fix what the message names (an approval, a sign-in, a source that timed out), then press **Retry** below it. A new result replaces the failure, and a different failure replaces the message. The "retrying…" note is the app's estimate, not the loader's status: the host never reports a run in progress, so the note ends with the next result or failure, or after about 15 s, when **Retry** is offered again. On a **Failed** panel with no result yet, a run that fails again ends it at once, even with the same message. On **Last run failed**, a repeat failure with the same message can look unchanged, so the note waits out the 15 s. The run may still be queued or going then. On a **Failed** panel (no result yet), a Retry pressed while that run is waiting or running, or one for a failure that has since been replaced, is ignored. On **Last run failed**, Retry is the panel's ordinary refresh of the result shown, so pressing it again asks for another run.
 - **Source error `auth_required`:** this is a source error code, not a panel status. When a loader returns it as its first error with no records, the panel shows `empty_with_errors` with `auth_required` in its summary; a loader that doesn't catch it shows `loader_error`. Sign in to the underlying CLI on the host (`gh auth login`), or for an HTTPS MCP server verify the `bearer_env` variable is set in the daemon's service environment and restart `combined`.
 - **Source error `rate_limited`:** also a source error code, shown the same ways as `auth_required`. A source failed or timed out recently and is in exponential backoff (10 s up to 10 min). Fix the underlying failure and retry once backoff clears.
 - **Panel shows `lockfile_mismatch`:** the installed plugin doesn't match the release and hash pinned in `.workspace/plugins.lock.json`. Install the pinned release with `combine plugin install`, or update the pin to the installed release and hash.

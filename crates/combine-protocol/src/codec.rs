@@ -29,6 +29,7 @@ use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, Se
 use crate::mcp::Mcp;
 use crate::plugins::SpacePlugins;
 use crate::results::LATER_PAGES_MAX;
+use crate::space_management::{SpaceManagement, SpaceManagementResult};
 
 pub(crate) mod sealed {
     pub trait Sealed: Sized {
@@ -236,6 +237,7 @@ impl sealed::Sealed for ClientMessage {
                     "mutate_layout" => Self::MutateLayout(parse::<MutateLayout>(text)?),
                     "list_templates" => Self::ListTemplates(parse::<ListTemplates>(text)?),
                     "spawn_terminal" => Self::SpawnTerminal(parse::<SpawnTerminal>(text)?),
+                    "space_management" => Self::SpaceManagement(SpaceManagement::decode(text)?),
                     "get_panel" => Self::GetPanel(parse::<GetPanel>(text)?),
                     "get_panel_result" => Self::GetPanelResult(parse::<GetPanelResult>(text)?),
                     "get_kind" => Self::GetKind(parse::<GetKind>(text)?),
@@ -326,6 +328,10 @@ impl sealed::Sealed for ClientMessage {
                 m.validate().map_err(invalid_shape)?;
                 to_json(self)
             }
+            Self::RequestPanelRefresh(m) => {
+                m.validate().map_err(invalid_shape)?;
+                to_json(self)
+            }
             _ => to_json(self),
         }
     }
@@ -377,6 +383,9 @@ impl sealed::Sealed for DaemonMessage {
                         Self::PanelRefreshRequested(PanelRefreshRequested::decode(text)?)
                     }
                     "event_emitted" => Self::EventEmitted(EventEmitted::decode(text)?),
+                    "space_management_result" => {
+                        Self::SpaceManagementResult(SpaceManagementResult::decode(text)?)
+                    }
                     "space_plugins" => Self::SpacePlugins(parse::<SpacePlugins>(text)?),
                     "panel_closed" => Self::PanelClosed(parse::<PanelClosed>(text)?),
                     "panel_pinned" => Self::PanelPinned(parse::<PanelPinned>(text)?),

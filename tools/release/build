@@ -9,7 +9,7 @@
 # target (x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu). COMBINE_RELEASE_TARGETS, a
 # space-separated list, overrides that. For each target it writes:
 #
-#   combined-<version>-<target>.tar.gz         combined and combine, LICENSE, THIRD-PARTY-NOTICES.txt and the service sample
+#   combined-<version>-<target>.tar.gz         both binaries, install-cli, starters, notices and the service sample
 #   Combine-<version>-<target>.app.zip         macOS: Combine.app, signed ad hoc
 #   Combine-<version>-<target>.AppImage        Linux: the app as an AppImage
 #   Combine-<version>-<target>.deb             Linux: the app as a Debian package
@@ -19,9 +19,8 @@
 # (rustup target add ...), Node and npm, and on Linux Tauri's build packages (docs/install.md,
 # "Building from source").
 #
-# Each app carries LICENSE and THIRD-PARTY-NOTICES.txt as bundle resources; every tarball, macOS
-# app and .deb is checked for them with tools/notices/check_dist.py against the built commit's
-# copies, so run it from a git checkout with both committed.
+# The tarball, macOS app and .deb are checked against the built commit's license, notices and
+# starter plugins with tools/notices/check_dist.py. Run this from a clean git checkout.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -33,12 +32,12 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
 mkdir -p "$1"
-out=$(cd "$1" && pwd)
+out=$(cd "$1" && pwd -P)
 
 # The macOS app is signed ad hoc (tauri.conf.json's signingIdentity "-") and nothing is signed with
-# a key (SPEC.md, "Releases and supported platforms"). Clear anything that would make Tauri sign or
-# notarize with a key from the environment.
-unset APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD \
+# a key (SPEC.md, "Releases and supported platforms"). Use only the release config overlay below,
+# and clear anything that would make Tauri sign or notarize with a key from the environment.
+unset TAURI_CONFIG APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD \
   APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER \
   TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 
@@ -102,17 +101,23 @@ sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
 
-# The license and the notices are checked against the built commit's copies, so a working-tree
-# edit can't reach an artifact.
-git diff --quiet HEAD -- LICENSE THIRD-PARTY-NOTICES.txt ||
-  { echo "build: LICENSE or THIRD-PARTY-NOTICES.txt differs from HEAD; commit or restore it" >&2; exit 1; }
-ref="$out/.stage/ref"
-rm -rf "$ref"
-mkdir -p "$ref"
+# The license, notices and installer are staged from the built commit.
+git diff --quiet HEAD -- LICENSE THIRD-PARTY-NOTICES.txt tools/release/install-cli ||
+  { echo "build: LICENSE, notices or install-cli differs from HEAD; commit or restore it" >&2; exit 1; }
+scratch=$(mktemp -d "$out/.stage.XXXXXX")
+trap 'rm -rf "$scratch"' 0
+trap 'exit 1' HUP INT TERM
+ref="$scratch/ref"
+mkdir "$ref"
 git cat-file blob HEAD:LICENSE >"$ref/LICENSE"
 git cat-file blob HEAD:THIRD-PARTY-NOTICES.txt >"$ref/THIRD-PARTY-NOTICES.txt"
 git cat-file blob HEAD:crates/combined/src/adapters/loader/vendor/LICENSE >"$ref/pele-LICENSE"
 check_dist() { python3 -I -B tools/notices/check_dist.py --ref "$ref" "$@"; }
+
+starters="$scratch/combine-starters"
+overlay="$scratch/starter-bundle.json"
+python3 -I -B tools/release/starter_inventory.py --stage-head "$starters"
+python3 -I -B tools/release/starter_bundle_config.py "$starters" >"$overlay"
 
 # The frontend is the same for every target; the app bundles app/web/dist.
 npm ci --prefix app/web --ignore-scripts </dev/null
@@ -135,11 +140,13 @@ for target in $targets; do
   cargo build --release --locked --target "$target" --bin combined --bin combine </dev/null
   bin="$CARGO_TARGET_DIR/$target/release"
   name="combined-$version-$target"
-  stage="$out/.stage/$name"
-  rm -rf "$stage"
-  mkdir -p "$stage"
+  stage="$scratch/$name"
+  mkdir "$stage"
   install -m 0755 "$bin/combined" "$bin/combine" "$stage/"
-  install -m 0644 LICENSE THIRD-PARTY-NOTICES.txt "$service" "$stage/"
+  git cat-file blob HEAD:tools/release/install-cli >"$stage/install-cli"
+  chmod 0755 "$stage/install-cli"
+  install -m 0644 "$ref/LICENSE" "$ref/THIRD-PARTY-NOTICES.txt" "$service" "$stage/"
+  cp -R "$starters" "$stage/"
   # Run the daemon only where it can run; a cross-compiled one is checked by its architecture.
   if [ "$target" = "$host" ]; then
     "$stage/combined" --version
@@ -149,13 +156,13 @@ for target in $targets; do
       [ "$archs" = "$(darwin_arch "$target")" ] || { echo "build: $exe is $archs" >&2; exit 1; }
     done
   fi
-  tar -C "$out/.stage" -czf "$out/$name.tar.gz" "$name"
+  COPYFILE_DISABLE=1 tar --format ustar -C "$scratch" -czf "$out/$name.tar.gz" "$name"
   check_dist "$out/$name.tar.gz"
 
   # The app: Tauri builds the bundle from app/web/dist without the csp-probe feature.
   case $target in
     *-apple-darwin)
-      (cd app/src-tauri && ../web/node_modules/.bin/tauri build --target "$target" --bundles app </dev/null)
+      (cd app/src-tauri && ../web/node_modules/.bin/tauri build --target "$target" --config "$overlay" --bundles app </dev/null)
       app="$CARGO_TARGET_DIR/$target/release/bundle/macos/Combine.app"
       exe="$app/Contents/MacOS/$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
       want=$(darwin_arch "$target")
@@ -170,15 +177,14 @@ for target in $targets; do
       rm -f "$zip"
       /usr/bin/ditto -c -k --keepParent "$app" "$zip"
       # The signature must survive the zip: check the copy a user unpacks.
-      unpacked="$out/.stage/app-$target"
-      rm -rf "$unpacked"
-      mkdir -p "$unpacked"
+      unpacked="$scratch/app-$target"
+      mkdir "$unpacked"
       /usr/bin/ditto -x -k "$zip" "$unpacked"
       check_adhoc "$unpacked/Combine.app"
       check_dist "$unpacked/Combine.app"
       ;;
     *-linux-*)
-      (cd app/src-tauri && ../web/node_modules/.bin/tauri build --target "$target" --bundles deb,appimage </dev/null)
+      (cd app/src-tauri && ../web/node_modules/.bin/tauri build --target "$target" --config "$overlay" --bundles deb,appimage </dev/null)
       bundle="$CARGO_TARGET_DIR/$target/release/bundle"
       shipped="$CARGO_TARGET_DIR/$target/release/combine-app"
       set -- "$bundle"/deb/*_"$version"_*.deb
@@ -199,7 +205,7 @@ for target in $targets; do
   fi
 done
 
-rm -rf "$out/.stage"
+rm -rf "$scratch"
 (
   cd "$out"
   rm -f SHA256SUMS

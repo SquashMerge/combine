@@ -3,7 +3,7 @@
 Combine has three parts:
 
 - **`combined`**, the daemon. It runs on every machine where your agents run (an *agent host*), as you, next to herdr-core.
-- **`combine`**, the CLI on the same machines. It holds `combine mcp` (the agents' MCP shim), `combine approvals`, `combine plugin install` and `combine trust`.
+- **`combine`**, the CLI on the same machines. It holds `combine mcp` (the agents' MCP shim), `combine approvals`, `combine plugin setup`, `combine plugin install` and `combine trust`.
 - **Combine**, the desktop app. It runs where you sit (a *client*) and reaches each agent host's daemon over SSH, or over a Unix socket on the same machine.
 
 One machine can be both an agent host and a client. Install herdr-core, `combined`, `combine` and the daemon service on each agent host, then install the desktop app on your client and list your hosts in `hosts.json`.
@@ -50,7 +50,7 @@ On Linux, herdr-core runs the core as a systemd user service and turns on linger
 
 ## 2. Install `combined` and `combine`
 
-Pick the release version and your host's target, then download the tarball and `SHA256SUMS`. The script below verifies the checksum before unpacking and installing both binaries into `~/.local/bin`, beside herdr-core. Because the block runs in a subshell with `set -eu`, a failed download, missing checksum line or checksum mismatch stops immediately and installs nothing:
+Pick the release version and your host's target. In a fresh download directory, use the block below to verify the tarball against `SHA256SUMS`, unpack it, and run its `install-cli` helper. The helper puts both binaries and their matching `combine-starters` directory in `~/.local/bin`, beside herdr-core. It doesn't start the daemon or grant any approvals. The same steps replace a previous install; don't copy just the `combine` binary or merge the starter directories by hand. The app bundle alone doesn't install the host CLI.
 
 ```sh
 version=0.1.0
@@ -61,12 +61,12 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
   file=combined-$version-$target.tar.gz
   curl -fLO "$base/$file"
   curl -fLO "$base/SHA256SUMS"
-  awk -v f="$file" '$2 == f' SHA256SUMS >"$file.sha256"
-  test -s "$file.sha256"
+  awk -v f="$file" '$2 == f { print; n++ } END { exit (n != 1) }' SHA256SUMS >"$file.sha256"
   if command -v sha256sum >/dev/null; then sha256sum -c "$file.sha256"; else shasum -a 256 -c "$file.sha256"; fi
+  test ! -e "combined-$version-$target" && test ! -L "combined-$version-$target" || exit 1
   tar -xzf "$file"
+  (cd "combined-$version-$target" && sh ./install-cli)
   mkdir -p ~/.local/bin ~/.local/share/doc/combined
-  install -m 0755 "combined-$version-$target/combined" "combined-$version-$target/combine" ~/.local/bin/
   install -m 0644 "combined-$version-$target/LICENSE" "combined-$version-$target/THIRD-PARTY-NOTICES.txt" ~/.local/share/doc/combined/
   ~/.local/bin/combined --version
   ~/.local/bin/combine --version
@@ -75,9 +75,31 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 Keep the subshell on its own: if you place it to the left of `&&` or `||`, or inside an `if`, the shell ignores `set -e` and runs later steps even after a failure.
 
+Put `$HOME/.local/bin` on your `PATH`, or invoke `$HOME/.local/bin/combine` directly. The helper allows only one install at a time in that directory. If an interrupted installer left an empty `.combine-install.lock` there, remove it with `rmdir` only after checking that no installer is running. The helper stages the copies before replacing the installed artifacts, but the two binaries and starter tree do not change as one transaction. If the helper reports an incomplete install, check the error and rerun `sh ./install-cli` from a freshly unpacked, verified archive. A CLI with missing or mismatched starter resources refuses setup.
+
 On macOS, files downloaded with a browser are quarantined (`curl` does not set the flag). If macOS refuses to run a binary, clear the flag: `xattr -d com.apple.quarantine ~/.local/bin/combined ~/.local/bin/combine`.
 
 The tarball also includes `LICENSE` and `THIRD-PARTY-NOTICES.txt` (Combine's license and third-party notices), which the script above installs into `~/.local/share/doc/combined/`, and the platform's service file (`com.squashmerge.combined.plist` on macOS, `combined.service` on Linux), which you install in [step 4](#4-run-the-daemon-as-a-service).
+
+### Starter plugins
+
+On each host that will run the panels, run the commands you need in your own terminal:
+
+```sh
+combine plugin setup github
+combine plugin setup jira
+combine plugin setup linear
+```
+
+- **GitHub:** installs the GitHub issue, pull request and Actions panels; review the `gh` source definitions for lists and details.
+- **Jira:** installs the Jira issue list and detail panels; review the `acli` definitions for Jira and the `gh` definition for looking up a selected GitHub pull request.
+- **Linear:** installs the Linear issue list and detail panels; review the HTTPS MCP server and its exact `list_issues`, `get_issue` and `list_comments` tool grants.
+
+Each command shows the bundled release, panels, sources and pending grants, then asks once before installing or updating anything. Add `--show-files` to review individual files. Setup doesn't sign in to providers, place panels, or approve their execution manifests or space settings. See [the provider walkthroughs](guide.md#starter-plugins) for prerequisites and first use.
+
+**After upgrading Combine**, use the same archive installer and rerun setup for the starters you use. An intact, identical install with unchanged source definitions reports **Up to date** without a prompt or writes. Setup doesn't restore an unchanged revoked grant; follow its manual approval instructions if you want the grant back. If setup reports that it installed the plugin but couldn't update the source settings, fix the reported error and rerun to review the remaining changes. If the installed plugin store is damaged, follow the command's repair instructions rather than treating it as up to date.
+
+Setup changes the host install only. A project install of the matching major wins over it. A pin in `.workspace/plugins.lock.json` applies to the selected install's release **and** hash (`lockfile_mismatch`); if your space uses the updated host install, update its pin manually using the release and hash setup prints. Same-major panel references still work, but the changed execution manifest of a panel using the updated host install needs its normal approval. If no install matches a saved panel's major (`plugin_wrong_major`), install a matching release or place the panel again at the new major.
 
 ## 3. Configure the daemon (optional)
 
@@ -104,13 +126,22 @@ The daemon should run whenever you are logged in, and start again when it stops.
 
 ### macOS: launchd
 
-The plist runs `/opt/homebrew/bin/combined serve`. Point it at the binary you installed and at your log file while you install it:
+The plist runs `/opt/homebrew/bin/combined serve`. For a new service, point it at the binary you installed and at your log file. Create the plist privately and don't overwrite an existing one, which may already contain service credentials:
 
 ```sh
 mkdir -p ~/Library/LaunchAgents ~/Library/Logs
-sed -e "s#__HOME__#$HOME#g" -e "s#/opt/homebrew/bin/combined#$HOME/.local/bin/combined#" \
-  "combined-$version-$target/com.squashmerge.combined.plist" \
-  > ~/Library/LaunchAgents/com.squashmerge.combined.plist
+(
+  set -euC
+  umask 077
+  sed -e "s#__HOME__#$HOME#g" -e "s#/opt/homebrew/bin/combined#$HOME/.local/bin/combined#" \
+    "combined-$version-$target/com.squashmerge.combined.plist" \
+    > ~/Library/LaunchAgents/com.squashmerge.combined.plist
+)
+```
+
+After creating the plist, load the service:
+
+```sh
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.squashmerge.combined.plist
 launchctl print "gui/$(id -u)/com.squashmerge.combined" | head -20
 tail ~/Library/Logs/combined.log
@@ -267,12 +298,14 @@ ls -l "$HOME/Library/Application Support/com.squashmerge.combined/combined.sock"
 
 The socket exists once the daemon has started. If it doesn't, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach herdr-core, exit 2 a configuration problem.
 
-From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` for version 22 and prints the reply, which holds `welcome` with `protocol_version:22` and the host's ID:
+From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply, which holds `welcome` with the same `protocol_version` and the host's ID. The v0.1.0 release installed above speaks protocol 23:
 
 ```sh
-printf '\000\000\000\047\001{"type":"hello","protocol_version":22}' \
+printf '\000\000\000\047\001{"type":"hello","protocol_version":23}' \
   | ssh -T -o BatchMode=yes homebox /home/me/.local/bin/combined connect | xxd | head
 ```
+
+A `hello` for any other version gets `version_mismatch` before the daemon closes.
 
 Then start some agents in herdr-core on the host (for example `~/.local/bin/herdr-core run --bg claude`) and open Combine. The host's spaces and terminals appear in the rail. If a host can't be reached, the rail shows why under its name along with a **Retry** button.
 
@@ -300,4 +333,4 @@ sudo apt-get install build-essential file libayatana-appindicator3-dev librsvg2-
   libwebkit2gtk-4.1-dev libxdo-dev pkg-config
 ```
 
-The build checks each tarball, macOS app and Debian package for `LICENSE` and `THIRD-PARTY-NOTICES.txt` as committed, so run it from a git checkout. After a change to the frontend's runtime dependencies, regenerate the notices (`AGENTS.md`, "Third-party notices").
+The build checks each tarball, unpacked signed macOS app and Debian package for `LICENSE`, `THIRD-PARTY-NOTICES.txt` and the starter files as committed, so run it from a clean git checkout. The AppImage uses the same Tauri resource map as the Debian package; the build doesn't inspect the AppImage. After a change to runtime dependencies, regenerate the notices (`AGENTS.md`, "Third-party notices").

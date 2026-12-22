@@ -9,6 +9,7 @@ If you are an agent using Combine over MCP, the same rules are also served built
 ```
 my-plugin/
   plugin.json          # manifest (<= 64 KiB)
+  sources.json         # optional source definitions for the operator
   items.js             # loader ES module
   detail.js            # loader ES module
   kinds/
@@ -252,6 +253,39 @@ Nodes `tabs`, `chart`, `log`, `avatar`, `image` and node members `animate`, `tim
 
 For the complete node, binding and action grammar, see [crates/combined/src/mcp_server/skills/plugins/references/view-language.md](../crates/combined/src/mcp_server/skills/plugins/references/view-language.md).
 
+## Declaring sources in `sources.json`
+
+You can ship a `sources.json` beside `plugin.json` to give operators machine-readable source definitions. This example matches the `tracker-list` and `tracker/get_item` capabilities in the example manifest:
+
+```json
+{
+  "version": 1,
+  "cli": [
+    {"label": "tracker-list", "program": "gh", "args": ["issue", "list", "--json", "number,title"], "output": "json"}
+  ],
+  "mcp": [
+    {
+      "server": {
+        "label": "tracker",
+        "transport": "http",
+        "url": "https://tracker.example/mcp",
+        "bearer_env": "TRACKER_API_KEY",
+        "timeout_ms": 8000,
+        "ttl_ms": 0
+      },
+      "tools": ["get_item"]
+    }
+  ]
+}
+```
+
+The starter format is strict v1 JSON (up to 64 KiB and 32 nesting levels). Both arrays are required but can be empty. No unknown or duplicate keys, explicit `null`, repeated labels within a source type or repeated tools. CLI labels and MCP `server/tool` pairs must match the manifest's `capabilities` exactly.
+
+- A CLI entry requires `label`, logical `program` (`gh` or `acli`) and ordered string `args`. It may also declare typed `slots`, empty `env`, `mode: "run"`, `output` (`text` or `json`), `timeout_ms`, `ttl_ms`, and `not_found`. A `not_found` check must refer to a distinct slot-free run entry in the same sidecar, with no `not_found` of its own.
+- An MCP entry has a `server` with exactly the six fields shown and a nonempty list of exact `tools`. Only `transport: "http"` with an HTTPS URL is supported here. `bearer_env` names a variable in the daemon's environment; never put a key, authorization header or other credential in the sidecar.
+
+`combine plugin install` hashes and stores the sidecar as an ordinary file; it doesn't interpret it or grant access. `combine plugin setup` reads source declarations only for the three shipped starters, not for an arbitrary plugin. For third-party plugins, document how operators add definitions to the host's `settings.json` (using absolute executable paths for CLI entries), configure any service credentials, and [approve sources and panels manually](#3-approve-sources-and-panels). The manual host configuration can use supported sources outside the starter format.
+
 ## Installing, the lockfile and approvals
 
 ### 1. Install the plugin
@@ -289,7 +323,7 @@ If an installed plugin does not match the pin, its own panels stop with `lockfil
 Remember that approvals are separate:
 
 1. **CLI entries / MCP servers & tools:** add definitions to `~/.config/combine/settings.json` and approve them in your terminal (`combine approvals approve <label>`, or `combine approvals mcp approve <label>` + `combine approvals mcp approve-tool <label> <tool>`).
-2. **Panel execution manifest:** after placing a panel, if it shows `untrusted`, approve it with **Review and approve** in the panel header or `combine trust list` / `combine trust approve <manifest hash>`.
+2. **Panel execution manifest and space-setting values:** after placing a panel, if it shows `untrusted`, approve it with **Review and approve** in the panel header or `combine trust list` / `combine trust approve <manifest hash>`. A manifest approval covers the space-setting values it reads. Saving a setting in the picker approves that value; the picker auto-approves a new manifest only if the values it reads are already approved.
 
 What requires re-approval:
 

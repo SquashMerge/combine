@@ -64,6 +64,8 @@ test('canonical check requires installed tools at their locked versions', (t) =>
   fs.writeFileSync(path.join(rolldown, 'package.json'), JSON.stringify({ name: 'rolldown', version: '1.4.0' }));
   const mismatch = check(checkout);
   assert.equal(mismatch.status, 1, mismatch.error?.message ?? mismatch.stderr);
-  assert.match(mismatch.stderr, /expected rolldown 1\.5\.0/);
+  const lock = JSON.parse(fs.readFileSync(path.join(checkout, 'app/web/package-lock.json'), 'utf8'));
+  const version = lock.packages['node_modules/rolldown'].version;
+  assert.ok(mismatch.stderr.includes(`expected rolldown ${version} in both the lockfile`), mismatch.stderr);
   assert.match(mismatch.stderr, install);
 });

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "linear",
-  "release": "1.0.0",
+  "release": "1.0.1",
   "description": "Issues of a Linear team, through the approved Linear MCP server",
   "capabilities": { "mcp": ["linear/list_issues", "linear/get_issue", "linear/list_comments"] },
   "panels": {

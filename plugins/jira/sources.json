@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "cli": [
+    {
+      "label": "jira-issues",
+      "program": "acli",
+      "args": [
+        "jira",
+        "workitem",
+        "search",
+        "--jql",
+        "{jql}",
+        "--fields",
+        "key,issuetype,summary,status,priority,assignee,labels",
+        "--limit",
+        "{limit}",
+        "--json"
+      ],
+      "slots": {
+        "jql": {
+          "type": "string",
+          "pattern": "project = \"[A-Z][A-Z0-9_]{1,9}\" AND (assignee = currentUser\\(\\) AND |assignee is EMPTY AND |assignee = \"([A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\\.[A-Za-z0-9-]{1,63}){1,8}|[0-9a-f]{24}|[0-9]{1,10}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\" AND )?statusCategory != Done ORDER BY updated DESC"
+        },
+        "limit": {
+          "type": "integer",
+          "min": 1,
+          "max": 50
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000
+    },
+    {
+      "label": "jira-issue-detail",
+      "program": "acli",
+      "args": [
+        "jira",
+        "workitem",
+        "view",
+        "{key}",
+        "--fields",
+        "summary,status,assignee,priority,labels,description,comment,updated",
+        "--json"
+      ],
+      "slots": {
+        "key": {
+          "type": "string",
+          "pattern": "[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,15}"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000,
+      "ttl_ms": 0,
+      "not_found": {
+        "status": 1,
+        "check": "jira-auth-status"
+      }
+    },
+    {
+      "label": "jira-auth-status",
+      "program": "acli",
+      "args": [
+        "jira",
+        "auth",
+        "status"
+      ],
+      "output": "text",
+      "timeout_ms": 8000,
+      "ttl_ms": 0
+    },
+    {
+      "label": "jira-pr-view",
+      "program": "gh",
+      "args": [
+        "pr",
+        "view",
+        "{number}",
+        "--json",
+        "number,title,headRefName,body",
+        "--repo",
+        "{repo}"
+      ],
+      "slots": {
+        "number": {
+          "type": "integer",
+          "min": 1,
+          "max": 2147483647
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})"
+        }
+      },
+      "output": "json",
+      "timeout_ms": 8000,
+      "ttl_ms": 0
+    }
+  ],
+  "mcp": []
+}
