@@ -16,7 +16,7 @@ Combine puts all of your machines in one window. The left column is the **rail**
 
 - **Reorder spaces:** drag a space row up or down within its host, or focus it and press `Alt+↑` / `Alt+↓`. Order is saved per client and host.
 - **Collapse a host:** click the disclosure arrow beside a host name. A collapsed host still shows its connection status and a combined attention summary, so blocked or errored agents stay visible.
-- **Attention badges and notices:** each space shows counts for agents that are `blocked`, in `error`, or `done`. Viewing a terminal clears only its `done` count; `blocked` and `error` follow the agent's status. When an agent becomes `blocked` or `error` outside the focused tile (or is already in that state when a host connects), Combine shows an in-app notice at the top of the rail (up to 3 slots; past 3, the newest 2 appear with a `+N more` button). `done` raises no notice. On macOS, the dock icon shows the total number of `blocked` agents across connected hosts.
+- **Attention badges and notices:** each space shows counts for agents that are `blocked`, in `error`, or `done`. Viewing a terminal clears only its `done` count; `blocked` and `error` follow the agent's status. When an agent becomes `blocked` or `error` outside the focused tile, or while the Combine window isn't focused (or is already in that state when a host connects), Combine shows an in-app notice at the top of the rail (up to 3 slots; past 3, the newest 2 appear with a `+N more` button). `done` raises no notice. On macOS, the dock icon shows the total number of `blocked` agents across connected hosts.
 
 ### Adding and closing spaces
 
@@ -80,7 +80,7 @@ Records tables and kind View tables support:
 
 ### Retrying a failed panel
 
-When a plugin panel (placed or in a detail popup) shows **Failed** or **Last run failed**, fix the cause named in the error line and click **Retry** below it. You don't need to remove and re-add the panel.
+When a plugin panel (placed or in a detail popup) shows **Failed** or **Last run failed**, fix the cause named in the error line. If **Retry** is offered below it, click it to run the loader again; you don't need to remove and re-add the panel. A configuration problem (such as a lockfile mismatch, or a missing or invalid parameter or setting) offers no **Retry** when the panel has no result, because no loader ran. Fix the file or setting instead.
 
 While a retry is running, the status line shows `· retrying…` until a new result or failure arrives, or for about 15 seconds (an app estimate, because the wire doesn't report in-progress runs). On a **Failed** panel with no result yet, a repeat failure ends `· retrying…` immediately even if the message is the same. On **Last run failed**, a repeat failure with the same message waits out the 15 seconds before offering **Retry** again.
 
@@ -239,7 +239,7 @@ When a panel runs code or reaches an external tool on your host, Combine enforce
    combine approvals mcp approve-tool <label> <tool>
    ```
    For HTTPS servers, `settings.json` stores only `bearer_env` (the variable name), never the secret. Stdio MCP servers are supported on macOS; HTTPS works on both macOS and Linux.
-3. **Plugin installs (`combine plugin install <dir>`):** shows every file and its SHA-256 hash on first install (or the diff on reinstall) along with panel types, kinds, event declarations and capabilities, then asks `Approve? [y/N]` on `/dev/tty`. For the three shipped starters only, `combine plugin setup` combines host install review with review of new or changed source definitions and grants.
+3. **Plugin installs (`combine plugin install <dir>`):** shows every file and its SHA-256 hash on first install (or the diff when a reinstall changes something; reinstalling an unchanged plugin skips the prompt) along with panel types, kinds, event declarations and capabilities, then asks `Approve? [y/N]` on `/dev/tty`. For the three shipped starters only, `combine plugin setup` combines host install review with review of new or changed source definitions and grants.
 4. **Panel execution manifests (`combine trust` or the app):** every plugin panel has a hashed execution manifest covering the space folder, plugin hash, panel type, declared capabilities, resolved parameters, space settings read, and kind contract/selection reads. Until approved, the panel shows **Untrusted** and runs nothing. Approve with **Review and approve** in the panel, or on the host:
    ```sh
    combine trust list
@@ -345,14 +345,14 @@ Start from what you see on screen.
   - **What to do:** click **Review and approve** in the panel (or detail popup) to inspect and approve it, or run `combine trust list` and `combine trust approve <manifest hash>` on the host.
 - **CLI source not approved** (under **Failed** or **Last run failed**, with `"the loader called a CLI source that isn't approved on this host and didn't catch the refusal"` or `"the CLI source isn't on this host's allowlist or isn't approved…"`; for MCP, `"MCP tool is not approved"`)
   - **What it means:** the loader tried to call a CLI entry or MCP server/tool that isn't allowlisted on the host, hasn't been approved, was revoked, or changed definition since approval.
-  - **What to do:** on the host, run `combine approvals list` (or `combine approvals mcp list`) to see which entry is `pending`, `changed`, or missing, approve it with `combine approvals approve <label>` (or `combine approvals mcp approve <label>` and `combine approvals mcp approve-tool <label> <tool>`), and press **Retry** on the panel. For a shipped starter, you can also rerun `combine plugin setup <provider>` (note that setup won't re-approve an unchanged revoked grant — approve that manually).
+  - **What to do:** on the host, run `combine approvals list` (or `combine approvals mcp list`) to see which entry is `pending`, `changed`, or missing, approve it with `combine approvals approve <label>` (or `combine approvals mcp approve <label>` and `combine approvals mcp approve-tool <label> <tool>`), and press **Retry** on the panel if it's offered. For a shipped starter, you can also rerun `combine plugin setup <provider>` (note that setup won't re-approve an unchanged revoked grant — approve that manually).
 - **Failed** or **Last run failed** (other error messages)
   - **What it means:** the loader run failed or the panel configuration has a problem. On **Last run failed**, Combine keeps the previous result greyed out while showing the new error. Common causes in the error text:
     - `auth_required` or `MCP server authentication is required`: the CLI isn't signed in on the host, or an HTTPS MCP server's `bearer_env` variable is unset or rejected. Sign in on the host (`gh auth login`, `acli jira auth login`) or set the variable in the daemon's service environment and restart `combined`.
     - `rate_limited` or `MCP source is backing off`: the source failed or timed out recently and is in exponential backoff (10 s up to 10 min). Fix the cause and wait for backoff to clear.
     - `lockfile_mismatch`: the installed plugin doesn't match `.workspace/plugins.lock.json`. Install the pinned release or update the pin to the installed release and hash.
     - `invalid_params` or `settings_unusable`: a required parameter is missing or invalid, or `.workspace/settings.json` isn't valid JSON. Fix the setting and approve if prompted.
-  - **What to do:** fix the cause shown in the message, then press **Retry** below it (see [Retrying a failed panel](#retrying-a-failed-panel)).
+  - **What to do:** fix the cause shown in the message, then press **Retry** if it's offered (see [Retrying a failed panel](#retrying-a-failed-panel)). Configuration problems such as `lockfile_mismatch`, `invalid_params` and `settings_unusable` may offer no **Retry**; correct the file or setting.
 - **Plugin missing** (`This panel needs <reference>, which isn't installed on this host.`)
   - **What it means:** the plugin isn't installed on this host, the installed plugin is a different major version (`plugin_wrong_major`), or it no longer defines that panel type.
   - **What to do:** install the plugin with `combine plugin setup <provider>` or `combine plugin install <dir>`. After a major-version upgrade (such as `@1` → `@2`), place the new panel type from the picker instead of editing saved panel files.
@@ -362,7 +362,7 @@ Start from what you see on screen.
 
 ### Hosts, daemon and spaces
 
-- **Host won't connect (SSH error under the host name):** Combine runs `ssh -T -o BatchMode=yes <host> <combined_path> connect`, so it can't answer prompts. Run `ssh <host>` in a terminal to accept the host key, load your key with `ssh-add`, and verify `combined_path` in `hosts.json` is an absolute path. Then click **Retry** under the host name.
+- **Host won't connect (SSH error under the host name):** Combine runs `ssh -T -o BatchMode=yes <host> <combined_path> connect`, so it can't answer prompts. Run `ssh <host>` in a terminal to accept the host key, load your key with `ssh-add`, and verify `combined_path` in `hosts.json` is an absolute path. Then click **Retry** under the host name if the host shows as failed. A dropped connection shows a countdown and reconnects by itself.
 - **`protocol version mismatch: client <c>, daemon <d>`:** the app and every daemon must run the same protocol version (23 in 0.1.0). Upgrade both the app and `combined` on each host, then restart the daemon service.
 - **Host ID mismatch:** if you deleted `host.json` or pointed an existing `hosts.json` entry at a different machine, the app refuses it. Remove the stale `host_id` from `hosts.json` only after confirming you are reaching the intended machine.
 - **Daemon won't start or keeps restarting:** check the log (`~/Library/Logs/combined.log` on macOS, `journalctl --user -u combined.service -n 50` on Linux).

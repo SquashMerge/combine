@@ -99,7 +99,7 @@ combine plugin setup linear
 - **Jira:** installs the Jira issue list and detail panels; review the `acli` definitions for Jira and the `gh` definition for looking up a selected GitHub pull request.
 - **Linear:** installs the Linear issue list and detail panels; review the HTTPS MCP server and its exact `list_issues`, `get_issue` and `list_comments` tool grants.
 
-Each command shows the bundled release, panels, sources and pending grants, then asks once before installing or updating anything. Add `--show-files` to review individual files. When it worked, setup prints `Plugin installed/updated; source settings updated: <name> <release> (plugin hash <hash>)` (or `Up to date: <name> <release> (plugin hash <hash>)` if already current). Setup doesn't sign in to providers, place panels, or approve their execution manifests or space settings. See [the provider walkthroughs](guide.md#starter-plugins) for prerequisites (including signing in to `gh` or `acli`, or setting the Linear API key on the daemon) and first use.
+Each command shows the bundled release, panels, sources and pending grants, then asks once before installing or updating anything. Add `--show-files` to review individual files. When it worked, setup prints a summary such as `Plugin installed/updated; source settings updated: <name> <release> (plugin hash <hash>)` (or `Up to date: <name> <release> (plugin hash <hash>)` if already current). The first part says what changed, so it can also report only the plugin or only the source settings. Setup doesn't sign in to providers, place panels, or approve their execution manifests or space settings. See [the provider walkthroughs](guide.md#starter-plugins) for prerequisites (including signing in to `gh` or `acli`, or setting the Linear API key on the daemon) and first use.
 
 **Manual install (alternative):** `combine plugin setup` is only for the three shipped starters at host scope. To install a third-party plugin, install a plugin for one project only (`--project <path>`), or manage host allowlist entries by hand, install the plugin folder with `combine plugin install <dir>` and approve sources with `combine approvals` or `combine approvals mcp`. See [plugins.md](plugins.md) and each starter's `README.md` under `plugins/`.
 
@@ -153,7 +153,7 @@ launchctl print "gui/$(id -u)/com.squashmerge.combined" | head -20
 tail ~/Library/Logs/combined.log
 ```
 
-When it worked, `launchctl print` shows `state = running`, `~/Library/Logs/combined.log` has no exit 2 or exit 3 errors, and `~/Library/Application Support/com.squashmerge.combined/combined.sock` exists.
+When it worked, `launchctl print` shows `state = running`, `~/Library/Logs/combined.log` has no exit 2 or exit 3 errors, and the daemon's socket exists. The default is `~/Library/Application Support/com.squashmerge.combined/combined.sock`; if `daemon.json` sets `socket`, check that path, or `<data_dir>/combined.sock` if it sets only `data_dir`.
 
 launchd starts the daemon with a minimal environment, so it uses the default herdr-core socket unless `daemon.json` names another one.
 
@@ -173,7 +173,7 @@ systemctl --user status combined.service
 journalctl --user -u combined.service -n 20
 ```
 
-When it worked, `systemctl --user status` shows `active (running)`, the journal has no exit 2 or exit 3 errors, and `~/Library/Application Support/com.squashmerge.combined/combined.sock` exists.
+When it worked, `systemctl --user status` shows `active (running)`, the journal has no exit 2 or exit 3 errors, and the daemon's socket exists. The default is `~/Library/Application Support/com.squashmerge.combined/combined.sock`; if `daemon.json` sets `socket`, check that path, or `<data_dir>/combined.sock` if it sets only `data_dir`.
 
 A systemd user service receives `XDG_RUNTIME_DIR`, so it finds the default core's socket the same way herdr-core does. For the daemon to keep running after you log out (as herdr-core does), lingering must be on; herdr-core enables it automatically, and you can check with `loginctl show-user "$USER" -p Linger`.
 
@@ -298,7 +298,7 @@ Create the file by hand, then restart the app. The order of `hosts` is the order
 
 On first contact, the app records each host's ID in `hosts.json` and refuses that entry if the host later reports a different ID.
 
-When it worked, restarting Combine lists each configured host in the rail with `Connected` under its name. If a host can't be reached, the rail shows the reason under its name along with a **Retry** button.
+When it worked, restarting Combine lists each configured host in the rail with `Connected` under its name. If a host fails, the rail shows the reason under its name along with a **Retry** button. A dropped connection shows a countdown and reconnects by itself.
 
 ## 7. First-run check
 
@@ -310,7 +310,7 @@ On each agent host:
 ls -l "$HOME/Library/Application Support/com.squashmerge.combined/combined.sock"
 ```
 
-When it worked, `combined.sock` is a Unix socket with permissions `srw-------`. If it is missing, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach herdr-core, exit 2 a configuration or lock problem.
+That is the default socket path; use your own if `daemon.json` sets `socket` or `data_dir` (see step 3). When it worked, the file is a Unix socket with permissions `srw-------`. If it is missing, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach herdr-core, exit 2 a configuration or lock problem.
 
 From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply. The v0.1.0 release installed above speaks protocol 23:
 
