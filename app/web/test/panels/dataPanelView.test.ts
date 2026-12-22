@@ -13,6 +13,7 @@ import type {
   ResultAnnouncement,
 } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
+import { drawnFirstPage, drive, effectsOf, issue, pageContent, pagedEntry, pagedSummary } from '../fixtures/paging';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 
@@ -551,5 +552,57 @@ describe('dataView', () => {
     expect(text(dataView(initialState(), { kind: 'skipped', reason: 'bad json' }, 'p', NOW).lines)).toEqual([
       "Panel p isn't loaded: bad json",
     ]);
+  });
+});
+
+describe('a paged list whose later pages did not load', () => {
+  const failedCatchUp = (): PanelEntry => ({
+    kind: 'listed',
+    summary: {
+      ...pagedSummary('10'),
+      state: 'failed',
+      error: { code: 'later_page_failed', message: 'page 2 timed out', line: null, column: null, snippet: null },
+    },
+  });
+  const drawnList = () => drawnFirstPage('10', pageContent('10', [issue(1)], 'c2')).state;
+  const sync = (state: DataState, entry: PanelEntry) =>
+    drive(state, { kind: 'sync', entry, session: 1, connected: true, focused: false });
+
+  it('shows a failed catch-up as a load-more problem', () => {
+    const entry = failedCatchUp();
+    const v = dataView(sync(drawnList(), entry).state, entry, 'issues', 1_500);
+    expect([v.state, v.word, v.greyed, v.content, v.retryable]).toEqual(['current', 'Current', false, true, false]);
+    expect(v.lines).toEqual([{ text: "Couldn't load more: page 2 timed out", alert: true }]);
+  });
+
+  it('shows one load-more problem at a time', () => {
+    const entry = failedCatchUp();
+    const asked = drive(sync(drawnList(), entry).state, { kind: 'loadMore' });
+    const failed = drive(asked.state, {
+      kind: 'pageRequested', token: effectsOf(asked.effects, 'requestPage')[0]!.token,
+      outcome: { outcome: 'failed', code: 'loader_failed', message: 'exit 1' },
+    });
+    const v = dataView(failed.state, entry, 'issues', 1_500);
+    expect(text(v.lines)).toEqual(["Couldn't load more: exit 1"]);
+  });
+
+  it("says why a replacement wasn't drawn, without greying the list it keeps", () => {
+    const entry = pagedEntry('20', ['21']);
+    const synced = sync(drawnList(), entry);
+    const fetched = drive(synced.state, {
+      kind: 'fetched', token: effectsOf(synced.effects, 'fetchResult')[0]!.token,
+      content: pageContent('20', [issue(1)], 'd2'),
+    });
+    const prepared = drive(fetched.state, {
+      kind: 'prepared', token: fetched.state.plugin.rendering!.token, outcome: { kind: 'view', hasTable: false },
+    });
+    expect(dataView(prepared.state, entry, 'issues', 1_500).pending).toBe(true);
+    const failed = drive(prepared.state, {
+      kind: 'pageFetchFailed', token: effectsOf(prepared.effects, 'fetchPage')[0]!.token,
+      code: 'result_gone', message: 'gone',
+    });
+    const v = dataView(failed.state, entry, 'issues', 1_500);
+    expect([v.state, v.greyed, v.content, v.pending]).toEqual(['current', false, true, false]);
+    expect(text(v.lines)).toEqual(["Couldn't load more: some loaded pages are no longer kept"]);
   });
 });

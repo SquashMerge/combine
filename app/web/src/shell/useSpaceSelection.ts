@@ -22,6 +22,8 @@ interface ValueIntent {
   version: number;
   clearEpoch: number;
   panel?: string;
+  /** The list showed later pages when the gesture was made, so it owns no absence evidence. */
+  paged?: true;
   expectedJson?: string;
   applicable: () => boolean;
   afterAuthority?: number;
@@ -69,6 +71,8 @@ interface SpaceSession {
   versions: Map<string, number>;
   clears: Map<string, number>;
   owners: Map<string, { panel: string; version: number }>;
+  /** The panels whose newest list entry names later pages. A refresh of one is never a whole list. */
+  paged: Set<string>;
   consumed: Set<string>;
 }
 
@@ -129,7 +133,7 @@ class SpaceSelections implements SelectionLifecycle {
       state = {
         space, nativeSession, authority: null, revision: 0, restored: false,
         queue: [], flight: null, values: new Map(), versions: new Map(), clears: new Map(),
-        owners: new Map(), consumed: new Set(),
+        owners: new Map(), paged: new Set(), consumed: new Set(),
       };
       this.spaces.set(id, state);
     }
@@ -149,6 +153,15 @@ class SpaceSelections implements SelectionLifecycle {
     if (!this.live(space.hostId, nativeSession)) return;
     const state = this.get(space, nativeSession);
     state.authority = list === null ? null : ++state.revision;
+    if (list !== null) {
+      // Kept here, not read from the drawn pages, which are lost when the panel unmounts.
+      state.paged = new Set(list.panels
+        .filter((panel) => (panel.plugin?.announcement?.laterPages?.length ?? 0) > 0)
+        .map((panel) => panel.id));
+      for (const [key, owner] of state.owners) {
+        if (state.paged.has(owner.panel)) state.owners.delete(key);
+      }
+    }
     if (this.detail?.state === state
       && (!this.detail.armed.current() || (this.detail.row !== undefined && list === null))) this.cancelDetail();
     this.drain(state);
@@ -341,7 +354,8 @@ class SpaceSelections implements SelectionLifecycle {
       } else {
         state.values.set(intent.key, text);
         if (reply.outcome === 'applied' && intent.reason === 'gesture' && intent.panel !== undefined) {
-          state.owners.set(intent.key, { panel: intent.panel, version: intent.version });
+          if (intent.paged === true || state.paged.has(intent.panel)) state.owners.delete(intent.key);
+          else state.owners.set(intent.key, { panel: intent.panel, version: intent.version });
         }
       }
       this.ports().save(state.space, intent.key, text);
@@ -461,6 +475,7 @@ class SpaceSelections implements SelectionLifecycle {
     state.queue.push({
       key: request.key, valueJson,
       reason: 'gesture', version, panel: request.panelId,
+      ...(state.paged.has(request.panelId) ? { paged: true as const } : {}),
       clearEpoch: state.clears.get(request.key) ?? 0,
       applicable: detail !== undefined ? () => true : request.applicable ?? (() => true),
       ...(detail === undefined ? {} : { detail }),
