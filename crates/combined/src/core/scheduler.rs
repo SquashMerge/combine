@@ -64,8 +64,8 @@ mod paging;
 
 pub type RefDigest = [u8; 32];
 
-pub use paging::{KeptPage, PageRefusal, PageRunState, PAGES_MAX};
-use paging::{PendingPage, TargetPages};
+pub use paging::{KeptPage, PageRefusal, PageRunState, PAGES_MAX, RESTORE_PAGES_MAX};
+use paging::{PendingPage, TargetPages, LATER_PAGE_FAILED};
 
 /// How many loader runs SPEC.md lets a host run at once.
 pub const SPEC_HOST_RUNS: usize = 8;
@@ -1122,6 +1122,12 @@ impl TargetState {
     fn idle(&self) -> bool {
         self.waiting().is_none() && self.running.is_none()
     }
+
+    /// Whether a refresh is waiting or running. A later page a client asked for isn't one; a
+    /// background refresh's catch-up is.
+    fn refreshing(&self) -> bool {
+        !self.idle() && (self.live_page().is_none() || self.pages.restoring())
+    }
 }
 
 impl ClientView {
@@ -1895,6 +1901,11 @@ impl Scheduler {
         self.selection.connected.contains(&id)
     }
 
+    /// Whether any app is connected.
+    pub(super) fn app_connected(&self) -> bool {
+        !self.selection.connected.is_empty()
+    }
+
     pub(super) fn selection_connections(&self) -> impl Iterator<Item = ConnectionId> + '_ {
         self.selection.connected.iter().copied()
     }
@@ -2012,6 +2023,20 @@ impl Scheduler {
                 slot.withdrawn = true;
                 self.effects.push(SchedulerEffect::Cancel(*ticket));
             }
+        }
+        // A staged first page would be old by the time the space is used again.
+        let restoring: Vec<TargetKey> = self
+            .all_keys()
+            .into_iter()
+            .filter(|panel| self.inactive.contains(&panel.0))
+            .flat_map(|panel| self.target_keys(&panel).collect::<Vec<_>>())
+            .filter(|key| {
+                self.target(key)
+                    .is_some_and(|target| target.pages.restoring())
+            })
+            .collect();
+        for key in restoring {
+            self.restart_restore(&key);
         }
     }
 
@@ -2364,7 +2389,13 @@ impl Scheduler {
             space: space.clone(),
             panel: id.clone(),
             declaration: Arc::clone(declaration),
-            parent: slot.trigger.clone(),
+            // A catch-up run acts for the event that started its refresh.
+            parent: panel
+                .shared
+                .pages
+                .restore_trigger()
+                .or(slot.trigger.as_ref())
+                .cloned(),
         })
     }
 
@@ -2999,10 +3030,7 @@ impl Scheduler {
                 .filter(|last| last.generation == generation)
                 .cloned();
             let last_good = good.map(|hit| {
-                let mark = if last
-                    .as_ref()
-                    .is_some_and(|last| last.outcome == RunOutcome::Failed)
-                {
+                let mark = if last.as_ref().is_some_and(fails_the_draw) {
                     LastGoodMark::Failed
                 } else if target.fresh_result == Some(hit.result_id) {
                     LastGoodMark::Current
@@ -4071,8 +4099,7 @@ impl Scheduler {
                         {
                             continue;
                         }
-                        let pending = (!panel.shared.idle() && panel.shared.live_page().is_none())
-                            || panel.projection.busy();
+                        let pending = panel.shared.refreshing() || panel.projection.busy();
                         if panel.gate.offer(event.provenance, pending, now) == GateDecision::Admit {
                             panel.shared.trigger = Some(TriggerEvent::of(cursor.epoch, event));
                             admitted.push(id.clone());
@@ -4814,6 +4841,8 @@ impl Scheduler {
             return false;
         };
         let waiting = target.waiting();
+        // A waiting later page is no refresh, so it doesn't make this one a request.
+        let refresh_waiting = waiting.is_some() && !target.pages.has_pending();
         let was_deferred = target.deferred.is_some();
         let old = target.stamp;
         let level = waiting.map_or(priority, |at| at.max(priority));
@@ -4840,7 +4869,7 @@ impl Scheduler {
         target.fresh_result = None;
         target.due = None;
         let automatic = cause == Cause::Automatic;
-        target.automatic = if waiting.is_some() {
+        target.automatic = if refresh_waiting {
             target.automatic && automatic
         } else {
             automatic
@@ -5375,7 +5404,7 @@ impl Scheduler {
                 }
             }
             TerminalReply::Finished(completion) => {
-                self.finish_validated(&slot, *completion, replied_at, now, publication);
+                self.finish_validated(slot, *completion, replied_at, now, publication);
             }
         }
         true
@@ -5402,19 +5431,30 @@ impl Scheduler {
 
     fn finish_validated(
         &mut self,
-        slot: &RunSlot,
+        slot: RunSlot,
         completion: ValidatedScheduledCompletion,
         replied_at: Millis,
         now: Millis,
         publication: Option<&mut PublicationContext<'_>>,
     ) {
+        if slot.page.is_some()
+            && self
+                .target(&slot.key)
+                .is_some_and(|target| target.pages.restoring())
+        {
+            self.step_restore(slot, completion, replied_at, now, publication);
+            return;
+        }
+        let Some((slot, completion)) = self.start_restore(slot, completion, replied_at) else {
+            return;
+        };
         let mut result = completion.result;
         let page = completion.page;
         if result.outcome != RunOutcome::Failed {
             let mut good = last_good(&slot.ran(), &result, replied_at);
             good.row_refs = completion.row_refs;
             if !self.publish_validated(
-                slot,
+                &slot,
                 good,
                 &result,
                 completion.refreshed.as_ref(),
@@ -5429,14 +5469,18 @@ impl Scheduler {
                 );
             }
         }
-        self.finish_validated_reply(slot, result, replied_at);
+        self.finish_validated_reply(&slot, result, replied_at);
     }
 
     fn finish_validated_reply(&mut self, slot: &RunSlot, result: ScheduledResult, at: Millis) {
         if slot.page.is_some() {
+            let failed = result.outcome == RunOutcome::Failed;
             let last = last_run(&slot.ran(), result);
             if let Some(target) = self.target_mut(&slot.key) {
                 target.pages.finish(last);
+            }
+            if !failed {
+                self.clear_failed_catch_up(&slot.key);
             }
             self.page_ends.insert(slot.key.panel.0.clone());
             self.note_target(&slot.key);
@@ -5447,6 +5491,52 @@ impl Scheduler {
         }
         self.note_target(&slot.key);
         self.arm_interval(&slot.key, at);
+    }
+
+    /// A later page loaded after a failed catch-up: the target's last run is again the one
+    /// that made its first page. Without that result the record stays, since a target with no
+    /// last run reads as validating.
+    fn clear_failed_catch_up(&mut self, key: &TargetKey) {
+        let Some(panel) = self.panel(&key.panel) else {
+            return;
+        };
+        let Some(target) = panel.target(key.audience).filter(|target| {
+            target
+                .last
+                .as_ref()
+                .is_some_and(|last| last.code.as_deref() == Some(LATER_PAGE_FAILED))
+        }) else {
+            return;
+        };
+        let good = match key.audience {
+            Audience::Shared => panel.last_good.as_ref(),
+            _ => target.drawn.and_then(|id| {
+                self.selection
+                    .cache
+                    .get_by_id(&key.panel.0, &key.panel.1, id)
+                    .map(|hit| &hit.value)
+            }),
+        };
+        let Some(last) = good.map(|good| LastRun {
+            generation: good.generation,
+            outcome: if good.errors.is_some_and(|errors| errors > 0) {
+                RunOutcome::Partial
+            } else {
+                RunOutcome::Ok
+            },
+            code: None,
+            message: None,
+            finished_unix_ms: good.finished_unix_ms,
+            records: good.records,
+            errors: good.errors,
+            event: good.event,
+            recent_through: good.recent_through,
+        }) else {
+            return;
+        };
+        if let Some(target) = self.target_mut(key) {
+            target.last = Some(last);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6073,6 +6163,11 @@ fn overlay_selected_run(status: &mut PluginPanelStatus, run: RunStatus) {
     status.run = Some(run);
 }
 
+/// Whether the run failed over the draw it left. A failed catch-up leaves it as it was.
+fn fails_the_draw(last: &LastRun) -> bool {
+    last.outcome == RunOutcome::Failed && last.code.as_deref() != Some(LATER_PAGE_FAILED)
+}
+
 fn run_status(
     target: &TargetState,
     policy: RefreshPolicy,
@@ -6084,10 +6179,11 @@ fn run_status(
 ) -> RunStatus {
     let last_good = good.map(|good| {
         let failed = kind_missing
-            || target.last.as_ref().is_some_and(|last| {
-                last.outcome == RunOutcome::Failed && last.generation >= good.generation
-            });
-        let stale = (!target.idle() && target.live_page().is_none())
+            || target
+                .last
+                .as_ref()
+                .is_some_and(|last| fails_the_draw(last) && last.generation >= good.generation);
+        let stale = target.refreshing()
             || projecting
             || (target.effective_input.is_some()
                 && target.incarnation.is_some()
@@ -6194,7 +6290,8 @@ fn announcement_of(id: &str, panel: &PanelSched, fill: Option<&Kind>) -> PanelAn
         let mut announced = announced_good(
             good,
             if eval.is_some_and(is_kind_missing)
-                || failed_last.is_some_and(|last| last.generation >= good.generation)
+                || failed_last
+                    .is_some_and(|last| fails_the_draw(last) && last.generation >= good.generation)
             {
                 LastGoodMark::Failed
             } else {

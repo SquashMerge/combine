@@ -1,19 +1,27 @@
 //! Later pages of a paged panel (SPEC.md, Loader runs, Later pages): the cursor a target may ask
 //! for, the page run that follows, and the kept pages. A later page takes a generation of its own
 //! and leaves the target's, so the first page's announcements and interval timer stay as they
-//! were. Pure: no I/O.
+//! were. A background refresh of a target with later pages also catches up: it stages its first
+//! page, runs the later pages again and publishes them all in one step. Pure: no I/O.
 
 use std::sync::Arc;
 
 use super::{
-    checked_id, effective_input, Audience, LastGood, LastRun, LaunchKind, Millis, PagingMode,
-    Priority, RefreshRefusal, Refreshed, ResultPage, RetainedOutcome, RetainedResult, RunOutcome,
-    ScheduledResult, Scheduler, SelectionReadRefusal, SpaceId, TargetKey, TargetState,
+    checked_id, effective_input, failed_completion, last_good, Audience, Cause, LastGood, LastRun,
+    LaunchKind, Millis, PagingMode, Priority, PublicationContext, RefreshRefusal, Refreshed,
+    ResultPage, RetainedOutcome, RetainedResult, RunOutcome, RunSlot, ScheduledResult, Scheduler,
+    SelectionReadRefusal, SpaceId, TargetKey, TargetState, TriggerEvent,
+    ValidatedScheduledCompletion,
 };
 use crate::core::records::paging_of;
 
 /// The most later pages an append target keeps.
 pub const PAGES_MAX: usize = 64;
+/// The most later pages a background refresh loads again.
+pub const RESTORE_PAGES_MAX: usize = 16;
+/// The code of a background refresh that published nothing because a later page failed. Its
+/// record leaves the draw's mark as it was.
+pub(super) const LATER_PAGE_FAILED: &str = "later_page_failed";
 
 /// The later-page run a target has admitted and not finished.
 #[derive(Debug, Clone)]
@@ -35,6 +43,24 @@ pub(super) struct KeptEntry {
     pub(super) generation: u64,
 }
 
+/// A run of a background refresh, held until the whole refresh publishes.
+struct StagedRun {
+    slot: RunSlot,
+    completion: ValidatedScheduledCompletion,
+}
+
+/// A background refresh catching up: its first page and the later pages loaded so far.
+struct Restore {
+    first: StagedRun,
+    /// Every page an append target loaded; only the latest of a snapshot target.
+    pages: Vec<StagedRun>,
+    /// How many later pages a chain from the first page may load, and how many it has.
+    want: usize,
+    taken: usize,
+    /// Whether the run out is a snapshot's one jump to the cursor of its kept page.
+    jump: bool,
+}
+
 /// What a target holds beyond its first page. The results live in the scheduler's page cache.
 #[derive(Default)]
 pub(super) struct TargetPages {
@@ -44,6 +70,10 @@ pub(super) struct TargetPages {
     kept: Vec<KeptEntry>,
     pub(super) pending: Option<PendingPage>,
     last: Option<LastRun>,
+    /// The later pages loaded since the first page, evicted and replaced ones too.
+    depth: usize,
+    /// Set exactly while a catch-up run is queued or running.
+    restore: Option<Box<Restore>>,
 }
 
 impl TargetPages {
@@ -57,6 +87,8 @@ impl TargetPages {
         self.base = base;
         self.offer = page.and_then(ResultPage::offer).cloned();
         self.last = None;
+        self.depth = 0;
+        self.restore = None;
         self.drain()
     }
 
@@ -66,6 +98,8 @@ impl TargetPages {
         self.offer = None;
         self.pending = None;
         self.last = None;
+        self.depth = 0;
+        self.restore = None;
         self.drain()
     }
 
@@ -97,9 +131,20 @@ impl TargetPages {
         self.pending = Some(page);
     }
 
-    /// Drops the pending page. Returns whether there was one.
+    /// Drops the pending page, and a catch-up with it. Returns whether there was one.
     pub(super) fn cancel_pending(&mut self) -> bool {
+        self.restore = None;
         self.pending.take().is_some()
+    }
+
+    /// Whether the pending page is a background refresh's.
+    pub(super) fn restoring(&self) -> bool {
+        self.restore.is_some()
+    }
+
+    /// The event the refresh now catching up was admitted for.
+    pub(super) fn restore_trigger(&self) -> Option<&TriggerEvent> {
+        self.restore.as_ref()?.first.slot.trigger.as_ref()
     }
 
     pub(super) fn has_pending(&self) -> bool {
@@ -133,6 +178,7 @@ impl TargetPages {
             generation,
         });
         self.offer = page.and_then(ResultPage::offer).cloned();
+        self.depth += 1;
         replaced
     }
 
@@ -281,7 +327,8 @@ impl Scheduler {
             panel: key,
             audience,
         };
-        let generation = self.admit_page(&target_key, Arc::from(cursor), input)?;
+        let generation =
+            self.admit_page(&target_key, Arc::from(cursor), input, Priority::Jump, false)?;
         self.pump(now);
         Ok(Refreshed {
             panel: target_key.panel.1,
@@ -290,13 +337,15 @@ impl Scheduler {
         })
     }
 
-    /// Queues the page run as a jump. It leaves the target's generation, interval deadline,
+    /// Queues the page run at `priority`. It leaves the target's generation, interval deadline,
     /// draw and trigger alone.
     fn admit_page(
         &mut self,
         key: &TargetKey,
         cursor: Arc<str>,
         input: Arc<str>,
+        priority: Priority,
+        automatic: bool,
     ) -> Result<u64, PageRefusal> {
         let Some(stamp) = checked_id(&mut self.next_stamp) else {
             self.exhausted("queue stamp");
@@ -318,14 +367,250 @@ impl Scheduler {
             target_generation,
             target_input,
         });
-        target.queued = Some(Priority::Jump);
+        target.queued = Some(priority);
         target.deferred = None;
         target.stamp = stamp;
-        target.automatic = false;
-        self.queue[Priority::Jump.index()].insert(stamp, key.clone());
+        target.automatic = automatic;
+        self.queue[priority.index()].insert(stamp, key.clone());
         self.overflow();
         self.note_target(key);
         Ok(generation)
+    }
+
+    /// Takes a first page that a background refresh of a target with later pages came to, and
+    /// starts loading those pages again. Gives the reply back when it publishes as it is.
+    pub(super) fn start_restore(
+        &mut self,
+        slot: RunSlot,
+        completion: ValidatedScheduledCompletion,
+        replied_at: Millis,
+    ) -> Option<(RunSlot, ValidatedScheduledCompletion)> {
+        if !slot.automatic
+            || slot.page.is_some()
+            || slot.key.audience == Audience::Explicit
+            || completion.result.outcome == RunOutcome::Failed
+            || self.details.entries.contains_key(&slot.key.panel)
+            || !self.app_connected()
+        {
+            return Some((slot, completion));
+        }
+        let pages = self.target(&slot.key).map(|target| &target.pages);
+        let (Some(pages), Some(mode), Some(offer)) = (
+            pages.filter(|pages| pages.depth > 0 && pages.base == slot.effective_input),
+            paging_of(&slot.descriptor).map(|paging| paging.mode),
+            completion.page.as_ref().and_then(ResultPage::offer),
+        ) else {
+            return Some((slot, completion));
+        };
+        let jump = match mode {
+            PagingMode::Append => None,
+            PagingMode::Snapshot => pages.kept.last().map(|entry| Arc::clone(&entry.cursor)),
+        };
+        let want = pages.depth.min(RESTORE_PAGES_MAX);
+        let is_jump = jump.is_some();
+        let cursor = jump.unwrap_or_else(|| Arc::clone(offer));
+        let restore = Box::new(Restore {
+            first: StagedRun { slot, completion },
+            pages: Vec::new(),
+            want,
+            taken: 0,
+            jump: is_jump,
+        });
+        self.continue_restore(restore, cursor, replied_at);
+        None
+    }
+
+    /// A catch-up run's reply: stages its page, then runs the next one or publishes them all.
+    pub(super) fn step_restore(
+        &mut self,
+        slot: RunSlot,
+        completion: ValidatedScheduledCompletion,
+        replied_at: Millis,
+        now: Millis,
+        publication: Option<&mut PublicationContext<'_>>,
+    ) {
+        let Some(mut restore) = self
+            .target_mut(&slot.key)
+            .and_then(|target| target.pages.restore.take())
+        else {
+            return;
+        };
+        if completion.result.outcome == RunOutcome::Failed {
+            // A snapshot's cursor may not outlive a refresh, so a refused jump follows the
+            // new first page's own chain.
+            let chain = restore
+                .first
+                .completion
+                .page
+                .as_ref()
+                .and_then(ResultPage::offer)
+                .filter(|offer| restore.jump && slot.page.as_ref() != Some(*offer))
+                .map(Arc::clone);
+            match chain {
+                Some(cursor) => {
+                    restore.jump = false;
+                    self.continue_restore(restore, cursor, replied_at);
+                }
+                None => self.fail_restore(&restore.first.slot, completion.result, replied_at),
+            }
+            return;
+        }
+        let next = completion
+            .page
+            .as_ref()
+            .and_then(ResultPage::offer)
+            .filter(|_| !restore.jump && restore.taken + 1 < restore.want)
+            .map(Arc::clone);
+        restore.taken += 1;
+        if paging_of(&slot.descriptor).is_some_and(|paging| paging.mode == PagingMode::Snapshot) {
+            restore.pages.clear();
+        }
+        restore.pages.push(StagedRun { slot, completion });
+        match next {
+            Some(cursor) => self.continue_restore(restore, cursor, replied_at),
+            None => self.publish_restore(*restore, now, publication),
+        }
+    }
+
+    /// Queues the catch-up run at `cursor`, at the first page's priority and as automatic work.
+    fn continue_restore(&mut self, restore: Box<Restore>, cursor: Arc<str>, at: Millis) {
+        let key = restore.first.slot.key.clone();
+        let priority = restore.first.slot.priority;
+        let input = self.panel(&key.panel).and_then(|panel| {
+            effective_input(
+                panel.eval.as_ref()?,
+                panel.revision,
+                panel.target(key.audience)?.selection.as_ref(),
+                Some(&cursor),
+            )
+        });
+        let Some(target) = self.target_mut(&key) else {
+            return;
+        };
+        target.pages.restore = Some(restore);
+        if input
+            .and_then(|input| self.admit_page(&key, cursor, input, priority, true).ok())
+            .is_some()
+        {
+            return;
+        }
+        let Some(restore) = self
+            .target_mut(&key)
+            .and_then(|target| target.pages.restore.take())
+        else {
+            return;
+        };
+        let first = restore.first;
+        let mut result = first.completion.result;
+        result.message = Some("the next page could not be queued".to_owned());
+        self.fail_restore(&first.slot, result, at);
+    }
+
+    /// Records the refresh as failed over the old pages, which stay as they are.
+    fn fail_restore(&mut self, first: &RunSlot, page: ScheduledResult, at: Millis) {
+        if let Some(target) = self.target_mut(&first.key) {
+            target.pages.cancel_pending();
+        }
+        let result = failed_completion(
+            page.finished_unix_ms,
+            LATER_PAGE_FAILED,
+            page.message.as_deref().unwrap_or_default(),
+        );
+        self.finish_validated_reply(first, result, at);
+    }
+
+    /// Installs a staged refresh: the first page, then each later page, with one finish time.
+    fn publish_restore(
+        &mut self,
+        restore: Restore,
+        now: Millis,
+        mut publication: Option<&mut PublicationContext<'_>>,
+    ) {
+        let Restore {
+            first,
+            pages,
+            taken,
+            jump,
+            ..
+        } = restore;
+        let key = first.slot.key.clone();
+        let Some(target) = self.target_mut(&key) else {
+            return;
+        };
+        // A jump stands for every page loaded before it.
+        let depth = if jump { target.pages.depth } else { taken };
+        target.pages.cancel_pending();
+        let StagedRun { slot, completion } = first;
+        let headroom = self
+            .next_result_id
+            .checked_add(1 + pages.len() as u64)
+            .is_some();
+        if !headroom {
+            self.exhausted("result ID");
+        }
+        let published =
+            headroom && self.publish_staged(&slot, &completion, now, publication.as_deref_mut());
+        if !published {
+            let result = failed_completion(
+                completion.result.finished_unix_ms,
+                "result_unavailable",
+                "the scheduled result could not be retained and published",
+            );
+            self.finish_validated_reply(&slot, result, now);
+            return;
+        }
+        for page in pages {
+            // A refused page leaves a shorter list with its own offer.
+            if !self.publish_staged(
+                &page.slot,
+                &page.completion,
+                now,
+                publication.as_deref_mut(),
+            ) {
+                break;
+            }
+        }
+        if let Some(target) = self.target_mut(&key) {
+            target.pages.depth = depth;
+        }
+        self.finish_validated_reply(&slot, completion.result, now);
+    }
+
+    fn publish_staged(
+        &mut self,
+        slot: &RunSlot,
+        completion: &ValidatedScheduledCompletion,
+        now: Millis,
+        publication: Option<&mut PublicationContext<'_>>,
+    ) -> bool {
+        let mut good = last_good(&slot.ran(), &completion.result, now);
+        good.row_refs = completion.row_refs.clone();
+        self.publish_validated(
+            slot,
+            good,
+            &completion.result,
+            completion.refreshed.as_ref(),
+            completion.page.as_ref(),
+            now,
+            publication,
+        )
+    }
+
+    /// A catch-up whose space nothing uses any more starts over from its first page, with its
+    /// trigger, once the space is used again.
+    pub(super) fn restart_restore(&mut self, key: &TargetKey) {
+        let Some(restore) = self
+            .target(key)
+            .and_then(|target| target.pages.restore.as_ref())
+        else {
+            return;
+        };
+        let priority = restore.first.slot.priority;
+        let trigger = restore.first.slot.trigger.clone();
+        self.admit(key, priority, Cause::Automatic);
+        if let Some(target) = self.target_mut(key) {
+            target.trigger = trigger;
+        }
     }
 
     /// Keeps a later page's result in the page cache and in its target's list. Returns whether
