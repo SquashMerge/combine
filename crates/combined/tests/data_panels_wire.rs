@@ -6789,7 +6789,8 @@ fn open_timeout_detail(world: &mut World) -> combine_protocol::DetailModalView {
 
 #[test]
 fn manifest_reread_stalled_inputs_expire_without_io() {
-    let (mut world, store) = World::stalling();
+    // Only the requests' own deadline can wake this server before the watchdog ends.
+    let (mut world, store) = World::stalling_quiet();
     let view = open_timeout_detail(&mut world);
     let source_hash = world.manifest("issues").unwrap().manifest_hash;
     let view_hash = view.plugin.manifest_hash.unwrap();
@@ -6808,13 +6809,13 @@ fn manifest_reread_stalled_inputs_expire_without_io() {
     manifest_barrier(&mut world, &ids);
 
     // Nothing else goes to the daemon until both timeouts have arrived. The blocked read
-    // stays blocked, so housekeeping, not an I/O completion, must make progress.
+    // stays blocked, so the deadline, not an I/O completion, must make progress.
     let watchdog = started + Duration::from_secs(15);
     while !requests.is_empty() {
         let (at, message) = world
             .client
             .recv_timed(watchdog.saturating_duration_since(Instant::now()))
-            .expect("housekeeping must answer a stalled manifest request");
+            .expect("the deadline must answer a stalled manifest request");
         if let Some(index) = requests
             .iter()
             .position(|(id, _)| manifest_answered(&message, *id))

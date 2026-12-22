@@ -1085,6 +1085,14 @@ impl PanelSched {
         }
     }
 
+    /// Retires the identity an evaluation that isn't installed would replace.
+    fn retire_changed_manifest(&mut self, eval: &Evaluation) {
+        let hash = eval.manifest.as_ref().and(eval.hash.as_ref());
+        if !eval.pending && self.published_manifest.as_ref().map(|prior| &prior.hash) != hash {
+            self.published_manifest = None;
+        }
+    }
+
     fn manifest_identity(&self) -> Option<Arc<()>> {
         self.published_manifest
             .as_ref()
@@ -3721,6 +3729,7 @@ impl Scheduler {
         for key in self.keys_of(space) {
             self.reevaluate(&key, wall);
         }
+        self.retire_detail_manifests(space);
         self.pump(now);
         self.note_space(space);
     }

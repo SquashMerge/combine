@@ -870,6 +870,31 @@ impl Scheduler {
         }
     }
 
+    /// A private View is reconciled only once both inputs are current, so an accepted input
+    /// that changes its manifest retires the identity here, as for an ordinary panel.
+    pub(super) fn retire_detail_manifests(&mut self, space: &SpaceId) {
+        let Some(sp) = self.spaces.get(space) else {
+            return;
+        };
+        for ((_, handle), entry) in self
+            .details
+            .entries
+            .iter_mut()
+            .filter(|(key, _)| key.0 == *space)
+        {
+            let eval = evaluate(
+                space,
+                handle,
+                sp,
+                &entry.panel,
+                &self.trust,
+                &self.overlay,
+                &self.kinds,
+            );
+            entry.panel.retire_changed_manifest(&eval);
+        }
+    }
+
     pub(crate) fn detail_manifest_identity(
         &self,
         space: &SpaceId,

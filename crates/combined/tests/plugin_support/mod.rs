@@ -11,10 +11,10 @@ use combine_protocol::{
     GetExecutionManifest, GetKind, GetPanelResult, Kind, Layout, PanelResult, PanelSummary, Panels,
     RequestId, TermId,
 };
-use combined::core::{SchedulerLimits, SchedulerSettings};
+use combined::core::{PanelTiming, SchedulerLimits, SchedulerSettings};
 use combined::model::{Scope, SpaceId, ACTIVE_TERMINAL_TAB};
 use combined::rpc::ServeOptions;
-use combined::testing::{FixedHostTrust, HeldLoaderEngine, WireClient};
+use combined::testing::{FixedHostTrust, HeldLoaderEngine, WireClient, TEST_TIMING};
 use serde_json::{json, Value};
 
 use crate::mcp_era::Era;
@@ -191,9 +191,23 @@ impl World {
     /// A world whose file store is a [`StallingStore`] over the rig's memory store, so a read of
     /// the space's settings or lockfile can be held.
     pub fn stalling() -> (World, Arc<StallingStore>) {
+        World::stalling_as(wire_options(), TEST_TIMING)
+    }
+
+    /// [`World::stalling`] with nothing periodic to wake an idle server for half a minute:
+    /// housekeeping is far off and the panel store keeps production's timing.
+    pub fn stalling_quiet() -> (World, Arc<StallingStore>) {
+        let options = ServeOptions {
+            housekeeping: Duration::from_secs(60),
+            ..wire_options()
+        };
+        World::stalling_as(options, PanelTiming::default())
+    }
+
+    fn stalling_as(options: ServeOptions, timing: PanelTiming) -> (World, Arc<StallingStore>) {
         let mut stalling = None;
-        let world = World::build_with(wire_options(), None, |config| {
-            let (rig, store) = PanelRig::stalling_with(config);
+        let world = World::build_with(options, None, |config| {
+            let (rig, store) = PanelRig::stalling_with(PanelServerConfig { timing, ..config });
             stalling = Some(store);
             rig
         });

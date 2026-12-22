@@ -5059,6 +5059,25 @@ impl Server {
         }
     }
 
+    /// Brings the scheduler's timer forward to the earliest deadline of a parked manifest
+    /// read, which no I/O may ever wake.
+    fn arm_manifest_expiry(&mut self) {
+        let Some(deadline) = self
+            .conns
+            .values()
+            .flat_map(|state| &state.held_manifests)
+            .map(|ask| ask.deadline)
+            .min()
+        else {
+            return;
+        };
+        let at = Instant::from_std(self.clock.instant_at(deadline));
+        if !self.scheduler_armed || at < self.scheduler_timer.deadline() {
+            self.scheduler_timer.as_mut().reset(at);
+            self.scheduler_armed = true;
+        }
+    }
+
     /// Approves a plugin panel's manifest as the user: checks the hash against the manifest now,
     /// and writes the approval on a blocking thread. The answer waits for the write.
     fn approve_panel(&mut self, conn: ConnectionId, approve: ApprovePanel) {
@@ -7577,6 +7596,7 @@ impl Server {
             self.mark_subscription_changes();
             let now = self.clock.now();
             self.settle_held_manifests(now);
+            self.arm_manifest_expiry();
             self.arm_status_push(now);
             self.arm_event_flush(now);
             if self.flush_armed || !self.has_pending(now) {
@@ -8711,7 +8731,7 @@ impl ManifestAsk {
         if self.watch != watch {
             return Some(read.error(
                 ErrorCode::InvalidRequest,
-                "the connection isn't watching that space",
+                "the connection's watch of that space changed; request the manifest again",
             ));
         }
         if identity.is_some_and(|current| Arc::ptr_eq(&current, &self.identity)) {
@@ -10764,6 +10784,74 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn manifest_reread_private_baseline_retires_under_a_continuous_fence() {
+            const SETTINGS: &[u8] = br#"{"version":1,"settings":{}}"#;
+            const LOCK: &[u8] = br#"{"version":1,"plugins":{}}"#;
+            let cases: [(SpaceFile, &[u8], bool); 4] = [
+                (
+                    SpaceFile::Settings,
+                    br#"{"version":1,"settings":{"focus.mode":"new"}}"#,
+                    true,
+                ),
+                (SpaceFile::Lock, b"[", true),
+                (
+                    SpaceFile::Settings,
+                    br#"{"version":1,"settings":{"unused.key":"x"}}"#,
+                    false,
+                ),
+                (SpaceFile::Lock, br#"{"version": 1, "plugins": {}}"#, false),
+            ];
+            for (file, accepted, changes) in cases {
+                let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+                let view = published_private_view(&mut rig, owner, &mut writer, source);
+                let hash = view.plugin.manifest_hash.as_deref().unwrap();
+                settled_manifest_writer(&mut rig, &mut writer).await;
+                hold_writer(&mut rig, owner, 30);
+                writer_manifest(&mut rig, owner, 20, &view.panel);
+                let (sibling, restored) = match file {
+                    SpaceFile::Settings => (SpaceFile::Lock, SETTINGS),
+                    SpaceFile::Lock => (SpaceFile::Settings, LOCK),
+                };
+
+                rig.store
+                    .write_quiet(&rig.space, file.path(), accepted.to_vec());
+                manifest_notification(&mut rig, file.path());
+                rig.server.settle().await.unwrap();
+                let initial = rig.server.layout_running.take().unwrap().await.unwrap();
+                manifest_notification(&mut rig, sibling.path());
+                rig.server.apply_layout_outcome(initial);
+                rig.server.settle().await.unwrap();
+                assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+
+                // Restored before the sibling read ends, so the fence never lifts.
+                rig.store
+                    .write_quiet(&rig.space, file.path(), restored.to_vec());
+                manifest_notification(&mut rig, file.path());
+                rig.server.settle().await.unwrap();
+                finish_writer_reread(&mut rig).await;
+                assert!(rig.server.scheduler.manifest_inputs_reading(&rig.space));
+                finish_writer_reread(&mut rig).await;
+                assert!(!rig.server.scheduler.manifest_inputs_reading(&rig.space));
+
+                writer.batch();
+                rig.server.flush(rig.server.clock.now());
+                let batch = writer.batch();
+                if changes {
+                    assert_manifest_refusal(
+                        &batch,
+                        20,
+                        "changed before it could be read; request it again",
+                    );
+                } else {
+                    assert_writer_manifest(&batch, 20, hash);
+                }
+                writer_manifest(&mut rig, owner, 21, &view.panel);
+                rig.server.flush(rig.server.clock.now());
+                assert_writer_manifest(&writer.batch(), 21, hash);
+            }
+        }
+
+        #[tokio::test]
         async fn manifest_reread_expiry_and_backlog_are_isolated() {
             manifest_expiry_wins_at_settlement().await;
             reparking_keeps_the_original_manifest_deadline().await;
@@ -10814,7 +10902,7 @@ mod tests {
                 rig.server.flush(Millis(5_201));
                 let batch = writer.batch();
                 if renewed {
-                    assert_manifest_refusal(&batch, 20, "isn't watching that space");
+                    assert_manifest_refusal(&batch, 20, "watch of that space changed");
                     assert_writer_error(&batch, 21, ErrorCode::UnknownPanel);
                 } else {
                     assert_writer_manifest(&batch, 20, &hash);
