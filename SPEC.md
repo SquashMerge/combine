@@ -8,7 +8,7 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 
 **Changes from rev 148 (#409: manifest reads across a settings reread):**
 
-- **A manifest read waits for the reread.** `get_execution_manifest` no longer fails at once while a known settings or plugin lockfile change is being read. With a manifest already evaluated for that panel and watch, it waits up to five seconds from daemon intake, then answers or gives the earlier refusal (Version 14 messages, `get_execution_manifest`).
+- **A manifest read waits for the reread.** `get_execution_manifest` no longer fails at once while a known settings or plugin lockfile change is being read. With a manifest already evaluated for that panel and watch, it waits up to five seconds from daemon intake, then answers or gives the earlier refusal (Version 11 messages, `get_execution_manifest`).
 - **A changed manifest refuses the request.** If the manifest changes or goes away during the wait, the request is refused, even if the original comes back. Private Views follow the same rule (Private Views across rereads).
 - **Wire.** No change; protocol 23.
 
