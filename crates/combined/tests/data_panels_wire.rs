@@ -6565,6 +6565,8 @@ fn get_execution_manifest_shows_what_the_cli_shows() {
     world.panel("c", "jira@1/log");
     world.watch();
 
+    // `also` lists only the panels that already have a manifest, so wait for `b` first.
+    world.wait_manifest("b");
     let manifest = world.wait_manifest("a");
     let status = world.mcp.tool("panel_status", json!({"panel": "a"}));
     assert!(!status.is_error, "{:?}", status.body);
