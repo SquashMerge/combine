@@ -332,8 +332,21 @@ When it worked, the reply contains `"type":"welcome"`, `"protocol_version":23` a
 
 To let agents build panels, register the `combine mcp` shim per project, never user-global:
 
-- In the project's `.mcp.json`, add an entry with `"command": "combine"` (or its absolute path if `~/.local/bin` isn't on the agents' `PATH`) and `"args": ["mcp"]`; or
-- For Claude Code, run `claude mcp add --scope project combine -- combine mcp`.
+- For Claude Code, run `claude mcp add --scope project combine -- combine mcp`; or
+- Add the entry to the project's `.mcp.json` yourself:
+
+  ```json
+  {
+    "mcpServers": {
+      "combine": {
+        "command": "combine",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
+
+If `~/.local/bin` isn't on your agents' `PATH`, use the absolute path of `combine` as the command.
 
 When it worked, an agent started in that project sees Combine's MCP tools (such as `show_diagram` and `create_panel`). See [guide.md](guide.md) for everyday use, [plugins.md](plugins.md) for writing plugins, and `SPEC.md`, "Agent integration", for the full MCP specification.
 
