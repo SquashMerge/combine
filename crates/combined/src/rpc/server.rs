@@ -10398,7 +10398,8 @@ mod tests {
                     request: RequestId(20),
                     space: rig.space.0.clone(),
                     panel: view.panel.clone(),
-                    result_id: offered.result_id,
+                    result_id: Some(offered.result_id),
+                    revision: None,
                     target_generation: offered.target_generation,
                     provenance: PanelRefreshProvenance::Gesture,
                 }),
@@ -10482,6 +10483,52 @@ mod tests {
             let active = rig.server.conns[&owner].detail.active.as_ref().unwrap();
             assert_eq!(active.selection.request, RequestId(3));
             assert_eq!(active.handles, [view.panel]);
+        }
+
+        /// The store's own watch reads both files again without a change notification: the
+        /// first time it watches a space, and when a watch it refused recovers.
+        #[tokio::test]
+        async fn manifest_reread_store_watch_holds_an_unchanged_ask() {
+            for recovered in [false, true] {
+                let (mut rig, owner, mut writer, source) = detail_writer_draw().await;
+                published_private_view(&mut rig, owner, &mut writer, source);
+                let hash = rig
+                    .server
+                    .scheduler
+                    .execution_manifest(&rig.space, "issues")
+                    .unwrap()
+                    .hash;
+                settled_manifest_writer(&mut rig, &mut writer).await;
+                let space = rig.space.clone();
+                if recovered {
+                    let refused = StoreError::Unavailable("offline".to_owned());
+                    rig.server.watched(&space, Err(refused));
+                } else {
+                    rig.server.ever_watched.remove(&space);
+                }
+
+                // One ask is already queued behind a busy writer, one arrives during the read.
+                hold_writer(&mut rig, owner, 30);
+                writer_manifest(&mut rig, owner, 20, "issues");
+                rig.server.watched(&space, Ok(()));
+                assert!(rig.server.scheduler.manifest_inputs_reading(&space));
+                writer_manifest(&mut rig, owner, 21, "issues");
+                assert_eq!(rig.server.conns[&owner].held_manifests.len(), 2);
+                writer.batch();
+                let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 31);
+                for id in [20, 21] {
+                    assert_no_writer_manifest_answer(&batch, id);
+                }
+
+                rig.server.settle().await.unwrap();
+                while rig.server.layout_running.is_some() {
+                    finish_writer_reread(&mut rig).await;
+                }
+                let batch = manifest_barrier_batch(&mut rig, owner, &mut writer, 32);
+                for id in [20, 21] {
+                    assert_writer_manifest(&batch, id, &hash);
+                }
+            }
         }
 
         #[tokio::test]
