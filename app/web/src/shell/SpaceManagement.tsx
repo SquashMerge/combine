@@ -324,8 +324,8 @@ function HostManagement({
   const [writing, setWriting] = useState(false);
   const writePending = useRef(false);
   const read = useRef<AbortController | null>(null);
-  /** The name as typed, ahead of its render: Create compares it right before it sends. */
-  const typedName = useRef('');
+  /** Counts name edits, ahead of their render: any edit before the send retires a Create, even one undone. */
+  const nameEdits = useRef(0);
   const closeOffer = useRef<Preview | null>(null);
   const startOffer = useRef<Inspection | null>(null);
   const offerDeadline = useRef(0);
@@ -542,14 +542,14 @@ function HostManagement({
   }
 
   function create() {
-    const typed = typedName.current;
-    const trimmed = typed.trim();
+    const trimmed = name.trim();
+    const edits = nameEdits.current;
     if (trimmed === '' || new TextEncoder().encode(trimmed).length > 256 || /\p{Cc}/u.test(trimmed)) {
       setNameError('Enter a name of 1–256 bytes without control characters.');
       return;
     }
     const send = (proof: Directory) => void write(
-      { type: 'create', folder: proof.path, name: trimmed }, () => folderProof.current === proof && typedName.current === typed,
+      { type: 'create', folder: proof.path, name: trimmed }, () => folderProof.current === proof && nameEdits.current === edits,
       `${trimmed} (${proof.path})`);
     const proof = folderProof.current;
     // A typed folder is checked first, so Create works without a separate Browse.
@@ -575,7 +575,7 @@ function HostManagement({
               Name
               <input data-testid="space-name" disabled={writing} value={name} aria-invalid={nameError !== null}
                 aria-describedby={nameError !== null ? nameMessage : undefined} onChange={(event) => {
-                  typedName.current = event.target.value;
+                  nameEdits.current += 1;
                   setName(event.target.value);
                   setNameError(null);
                 }} />

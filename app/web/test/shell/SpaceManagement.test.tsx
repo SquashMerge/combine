@@ -303,15 +303,65 @@ it('sends no create for a name edited between the folder reply and the send', as
   expect(calls).toHaveLength(1);
 });
 
-it('keeps a shown success while a failure is listed with it', async () => {
+it('sends no create after a name edit that was undone', async () => {
+  await mount();
+  click('New space…');
+  text('space-name', 'Build');
+  text('space-folder', '/work');
+  click('Create');
+  const check = await call(1, { type: 'browse', path: '/work' });
+  text('space-name', 'Other');
+  text('space-name', 'Build');
+  await result(check, directory());
+  expect(calls).toHaveLength(1);
+  click('Create');
+  await call(2, { type: 'create', name: 'Build', folder: '/work' });
+});
+
+it('drops on dismissal only the successes that were at the top of the view', async () => {
+  await mount();
+  await openManage([managed, peer]);
+  const closeLate = async (space: typeof managed, n: number) => {
+    click('Close space…', row(space.id));
+    await result(await call(n, { type: 'preview_close', space: space.id }), preview(space));
+    click('Close space');
+    const late = await call(n + 1, { type: 'close', space: space.id });
+    click('Done');
+    await result(late, { type: 'closed', space: { ...space, name: space.id }, ended_count: 0 });
+  };
+  await closeLate(managed, 2);
+  // Opening the view draws the first result at the top, so it goes when the view does.
+  click('Manage spaces…');
+  await result(await call(4, { type: 'inventory' }), inventory([managed, peer]));
+  await closeLate(peer, 5);
+  const texts = () => screen.queryAllByTestId('space-management-notice').map((notice) => notice.textContent);
+  expect(texts()).toEqual([expect.stringContaining('Closed sp2')]);
+  click('Manage spaces…');
+  await result(await call(7, { type: 'inventory' }), { type: 'refused', code: 'layout_unreadable', message: 'Unreadable' });
+  click('Done');
+  expect(texts()).toEqual([expect.stringContaining('Unreadable')]);
+});
+
+it('keeps a success that was below another when the view opened', async () => {
   await mount();
   await openNewThroughBrowse();
   click('Create');
-  await result(await call(2, { type: 'create' }), { type: 'created', space: managed, terminal: 'hc:new' });
-  await result(await call(3, { type: 'inventory' }), { type: 'refused', code: 'layout_unreadable', message: 'Unreadable' });
+  const first = await call(2, { type: 'create' });
+  click('Done');
+  click('Manage spaces…');
+  selectHost(HOST_B);
+  await result(await call(3, { type: 'inventory' }, HOST_B), inventory());
+  click('Close space…', row());
+  await result(await call(4, { type: 'preview_close' }, HOST_B), preview());
+  click('Close space');
+  const second = await call(5, { type: 'close' }, HOST_B);
+  click('Done');
+  await result(first, { type: 'created', space: managed, terminal: 'hc:new' });
+  await result(second, { type: 'closed', space: managed, ended_count: 0 });
+  click('Manage spaces…');
   click('Done');
   expect(screen.getAllByTestId('space-management-notice').map((notice) => notice.textContent))
-    .toEqual([expect.stringContaining('Unreadable'), expect.stringContaining('Created space <Build>')]);
+    .toEqual([expect.stringContaining('Created space <Build>')]);
 });
 
 it('labels a space that has no name or no folder', async () => {

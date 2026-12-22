@@ -376,10 +376,11 @@ export function App({
   const returnManagementFocus = useRef<HTMLElement | null>(null);
   const nextManagementId = useRef(0);
   const [spaceNotices, setSpaceNotices] = useState<{ id: number; notice: SpaceNotice }[]>([]);
-  /** The notices the open management view has drawn. */
+  /** The notices the open management view has drawn at the top, where they are in sight. */
   const noticesInView = useRef<ReadonlySet<number>>(new Set());
   useLayoutEffect(() => {
-    if (managementView !== null) noticesInView.current = new Set(spaceNotices.map(({ id }) => id));
+    const top = spaceNotices[0];
+    if (managementView !== null && top !== undefined) noticesInView.current = new Set([...noticesInView.current, top.id]);
   }, [managementView, spaceNotices]);
   const shellRecovery = useShellRecovery();
   const checkingRecovery = useRef<ConfirmEnd | null>(null);
@@ -1820,11 +1821,10 @@ export function App({
     returnManagementFocus.current = managementViewRef.current?.opener ?? managementTrigger.current;
     managementViewRef.current = null;
     setManagementView(null);
-    // Drop plain successes the view has shown. A failure can push one out of sight, so it keeps them all.
+    // Drop the plain successes the view has shown. Failures, and results that were never in sight, go to the rail.
     const shown = noticesInView.current;
     noticesInView.current = new Set();
-    setSpaceNotices((current) => current.some(({ notice }) => notice.error) ? current
-      : current.filter(({ id }) => !shown.has(id)));
+    setSpaceNotices((current) => current.filter(({ id, notice }) => notice.error || !shown.has(id)));
   }
 
   function reportSpaceNotice(notice: SpaceNotice) {
