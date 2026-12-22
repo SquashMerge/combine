@@ -491,9 +491,14 @@ describe('the install review', () => {
     expect(hint('cli-approved')).toBe('run combine approvals list on mini');
   });
 
-  it('names the project in the command for a server a project install is missing', async () => {
+  it.each([
+    ['/path/to/my-project', '/path/to/my-project'],
+    ['/path/to/my project', "'/path/to/my project'"],
+    ['/path/R&D; $HOME (1)', "'/path/R&D; $HOME (1)'"],
+    ["/path/it's", "'/path/it'\\''s'"],
+  ])('names the project %s for a shell in the command for a missing server', async (path, word) => {
     const screenUnder = mount();
-    const target: PluginTarget = { name: 'github', scope: { type: 'project', path: '/path/to/my project' } };
+    const target: PluginTarget = { name: 'github', scope: { type: 'project', path } };
     await open(screenUnder, 'Uninstall', { ...uninstall }, OFFER,
       listed({ installed: [plugin('github', { target, needs_approval: ['gone'], needs_approval_count: 1 })] }));
     click('Cancel');
@@ -503,7 +508,7 @@ describe('the install review', () => {
       sources: [server({ label: 'gone', state: 'missing', url: null, bearer_env: null, details: [] })],
     }, null));
     expect(dialogText()).toContain(
-      'Run combine approvals mcp approve <name> --proposal --project "/path/to/my project" there, then review again.');
+      `Run combine approvals mcp approve <name> --proposal --project ${word} there, then review again.`);
   });
 
   it('counts a tool added to an approved server on its own', async () => {

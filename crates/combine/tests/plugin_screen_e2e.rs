@@ -12,8 +12,8 @@ use combine_cli::trust_file::parse_trust_file;
 use combine_protocol::{
     ClientMessage, CreateAndPlace, CreateParams, DaemonMessage, HostId, InstallAction, KeptSources,
     LayoutSnapshot, PanelRefreshProvenance, PanelRefreshRequestedOutcome, PanelState, PanelSummary,
-    PluginHome, PluginManagement, PluginOp, PluginOutcome, PluginPreview, PluginReview,
-    PluginTarget, RequestId, RequestPanelRefresh, SourceState, WatchLayout,
+    PluginHome, PluginManagement, PluginOp, PluginOutcome, PluginPreview, PluginRefusalCode,
+    PluginReview, PluginTarget, RequestId, RequestPanelRefresh, SourceState, WatchLayout,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::adapters::fs::project_dirs::FsProjectDirs;
@@ -277,10 +277,20 @@ impl App {
     }
 
     /// Confirms `offer`, expecting `done`, and says whether sources still need approval.
+    ///
+    /// A new panel runs while the daemon still saves its approval under the trust lock, so a
+    /// confirm just then is `busy`. That keeps the offer, and the user confirms again.
     fn confirm(&mut self, offer: u64) -> bool {
-        match self.ask(PluginOp::Confirm { offer }) {
-            PluginOutcome::Done { needs_approval, .. } => needs_approval,
-            other => panic!("expected done, got {other:?}"),
+        let deadline = Instant::now() + ANSWER_WAIT;
+        loop {
+            match self.ask(PluginOp::Confirm { offer }) {
+                PluginOutcome::Done { needs_approval, .. } => return needs_approval,
+                PluginOutcome::Refused {
+                    code: PluginRefusalCode::Busy,
+                    ..
+                } if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                other => panic!("expected done, got {other:?}"),
+            }
         }
     }
 

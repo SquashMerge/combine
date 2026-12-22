@@ -8,7 +8,6 @@ import {
   isPluginFolder, pluginHostTarget,
 } from '../model/pluginManagement';
 import { ManagementFailure } from '../model/spaceManagement';
-import { quoteWord } from '../model/spawn';
 import { trapDialogTab } from './ApproveSheet';
 import './plugins.css';
 
@@ -1183,13 +1182,18 @@ function EnvNames({ source, hostName, approving }: { source: SourceReview; hostN
   );
 }
 
+/** A word to paste into a shell: bare when plain, else in single quotes, where nothing is special. */
+function shellWord(word: string): string {
+  return /^[A-Za-z0-9_./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
+}
+
 /** One source as every review shows it. `installsOnly` is a review that grants nothing. */
 function SourceBlock({ source, scope, hostName, installsOnly }: {
   source: SourceReview; scope: PluginHome; hostName: string; installsOnly: boolean;
 }) {
   const id = useId();
   const { kind, state, label } = source;
-  const project = scope.type === 'project' ? ` --project ${visible(quoteWord(scope.path))}` : '';
+  const project = scope.type === 'project' ? ` --project ${visible(shellWord(scope.path))}` : '';
   const missing = state === 'missing';
   const all = source.tools.map((tool) => tool.name);
   const approved = source.tools.filter((tool) => tool.approved).map((tool) => tool.name);
