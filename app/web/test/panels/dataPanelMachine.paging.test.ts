@@ -268,6 +268,24 @@ describe('the pages follow the first page', () => {
     expect(done.state.plugin.failed).toMatchObject({ resultId: '20', stage: 'pages' });
   });
 
+  it('ignores a mismatched reply for a page that is no longer listed', () => {
+    const { state, token } = staged();
+    const relisted = drive(state, sync('20', ['22']));
+    const late = drive(relisted.state, { kind: 'pageFetched', token, content: pageContent('99', [issue(4)], null) });
+    oldListKept(late.state);
+    expect(late.state.plugin.failed).toBeNull();
+    expect(effectsOf(late.effects, 'fetchPage').map((e) => e.resultId)).toEqual(['22']);
+  });
+
+  it('records a mismatched reply for a page that is still listed after the list changed', () => {
+    const { state, token } = staged();
+    const relisted = drive(state, sync('20', ['21', '22']));
+    const done = drive(relisted.state, { kind: 'pageFetched', token, content: pageContent('99', [issue(4)], null) });
+    oldListKept(done.state);
+    expect(done.state.plugin.failed).toMatchObject({ resultId: '20', stage: 'pages', page: '21' });
+    expect(done.effects).toEqual([]);
+  });
+
   it('pulls a superseded page of a staged replacement again', () => {
     const { state, token } = staged();
     const done = drive(state, { kind: 'pageFetchFailed', token, code: 'superseded', message: 'replaced' });

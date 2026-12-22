@@ -956,6 +956,10 @@ function pageFetched(state: DataState, token: number, content: PanelResultConten
   const staged = rendering?.staged;
   if (rendering != null && staged?.pulling?.token === token) {
     const { resultId } = staged.pulling;
+    // A reply for a page that is no longer listed says nothing about the list, whatever it holds.
+    if (!staged.announced.includes(resultId)) {
+      return { state: withStaged(state, rendering, { ...staged, pulling: null }), effects: [] };
+    }
     if (content.resultId !== resultId || content.descriptorHash !== rendering.drawn.announcement.descriptorHash
       || content.kindHash !== (rendering.drawn.kind?.hash ?? null)) {
       return { state: dropStaged(state, rendering, resultId, 'a page did not match the list'), effects: [] };
