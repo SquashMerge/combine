@@ -158,6 +158,33 @@ describe('DataPanel paging', () => {
     expect([...seen].filter((rows) => rows !== 'a,b,c old,d')).toEqual(['d,a,c new']);
   });
 
+  it.each(['before', 'after'])('takes a page listed in place of a gone one, listed %s the failure', async (order) => {
+    const panel = mount(undefined, ['11']);
+    await panel.draw();
+    await waitFor(() => expect(panel.port.resultSends).toHaveLength(2));
+    await act(async () => panel.port.resultSends[1]!.resolve(pageContent('11', [issue(4, 'd')], null)));
+    const pull = async (resultId: string, content: ReturnType<typeof pageContent>) => {
+      await waitFor(() => expect(panel.port.resultSends.at(-1)?.resultId).toBe(resultId));
+      await act(async () => panel.port.resultSends.at(-1)!.resolve(content));
+    };
+    const first = pageContent('20', [issue(1, 'a2')], 'c2');
+
+    act(() => panel.announce(['21'], '20'));
+    await pull('20', first);
+    await waitFor(() => expect(panel.port.resultSends.at(-1)?.resultId).toBe('21'));
+    const gone = panel.port.resultSends.at(-1)!;
+    if (order === 'before') act(() => panel.announce(['22'], '20'));
+    await act(async () => gone.reject(new PanelRequestError('result_gone', 'gone')));
+    if (order === 'after') {
+      act(() => panel.announce(['22'], '20'));
+      await pull('20', first);
+    }
+    await pull('22', pageContent('22', [issue(5, 'e')], null));
+
+    expect(items()).toEqual(['a2', 'e']);
+    expect(panel.container.textContent).not.toContain("Couldn't load more");
+  });
+
   it('starts without a reading position after a reconnect', async () => {
     geometry();
     const rows = [issue(1, 'a'), ...Array.from({ length: 60 }, (_, i) => issue(i + 2))];

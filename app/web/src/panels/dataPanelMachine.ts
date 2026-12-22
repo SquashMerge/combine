@@ -127,9 +127,12 @@ export interface PluginState {
   /**
    * The newest result that couldn't be pulled (`load`), or drawn over a result still on screen
    * (`draw`), or one of whose listed later pages couldn't be pulled before the swap (`pages`). The
-   * same offer isn't pulled again in the same host session.
+   * same offer isn't pulled again in the same host session, except that a `pages` failure lapses
+   * once its `page` is no longer listed.
    */
-  failed: (ResultOffer & { message: string; stage: 'load' | 'draw' | 'pages'; kindResult?: true }) | null;
+  failed: (ResultOffer & {
+    message: string; stage: 'load' | 'draw' | 'pages'; kindResult?: true; page?: DecimalU64;
+  }) | null;
   /** Appends that arrived for the result being fetched or rendered, oldest first. */
   appends: BufferedAppend[];
   /** The later pages of a paged View draw; absent until there is one. */
@@ -359,7 +362,8 @@ function pluginSync(state: DataState, summary: PanelSummary, plugin: PluginPanel
   if (next.gone !== null && !matchesResultOffer(next.gone, announcement, session)) {
     next = { ...next, gone: null };
   }
-  if (next.failed !== null && !matchesResultOffer(next.failed, announcement, session)) {
+  if (next.failed !== null && (!matchesResultOffer(next.failed, announcement, session)
+    || (next.failed.page !== undefined && !announcement.laterPages?.includes(next.failed.page)))) {
     next = { ...next, failed: null };
   }
   const { shown, fetching, rendering, failed } = next;
@@ -932,7 +936,9 @@ function withStaged(
 }
 
 /** Drops a staged replacement one of whose listed pages can't be had; the drawn pages stay. */
-function dropStaged(state: DataState, rendering: NonNullable<PluginState['rendering']>, message: string): DataState {
+function dropStaged(
+  state: DataState, rendering: NonNullable<PluginState['rendering']>, page: DecimalU64, message: string,
+): DataState {
   const listed = listedAnnouncement(state);
   const failed: PluginState['failed'] = {
     resultId: rendering.resultId,
@@ -940,6 +946,7 @@ function dropStaged(state: DataState, rendering: NonNullable<PluginState['render
     announcement: listed?.resultId === rendering.resultId ? listed : rendering.drawn.announcement,
     message,
     stage: 'pages',
+    page,
   };
   return { ...state, plugin: { ...state.plugin, rendering: null, appends: [], failed } };
 }
@@ -951,7 +958,7 @@ function pageFetched(state: DataState, token: number, content: PanelResultConten
     const { resultId } = staged.pulling;
     if (content.resultId !== resultId || content.descriptorHash !== rendering.drawn.announcement.descriptorHash
       || content.kindHash !== (rendering.drawn.kind?.hash ?? null)) {
-      return { state: dropStaged(state, rendering, 'a page did not match the list'), effects: [] };
+      return { state: dropStaged(state, rendering, resultId, 'a page did not match the list'), effects: [] };
     }
     const held = [...staged.held, { resultId, result: content.result }];
     return { state: withStaged(state, rendering, { ...staged, held, pulling: null }), effects: [] };
@@ -978,9 +985,13 @@ function pageFetchFailed(state: DataState, token: number, code: string | null, m
   const { rendering } = state.plugin;
   const staged = rendering?.staged;
   if (rendering != null && staged?.pulling?.token === token) {
-    if (code === 'superseded') return { state: withStaged(state, rendering, { ...staged, pulling: null }), effects: [] };
+    const { resultId } = staged.pulling;
+    // A page that is no longer listed was replaced, so what is listed now is pulled instead.
+    if (code === 'superseded' || !staged.announced.includes(resultId)) {
+      return { state: withStaged(state, rendering, { ...staged, pulling: null }), effects: [] };
+    }
     const why = code === RESULT_GONE ? 'some loaded pages are no longer kept' : message;
-    return { state: dropStaged(state, rendering, why), effects: [] };
+    return { state: dropStaged(state, rendering, resultId, why), effects: [] };
   }
   const pages = pagesOf(state.plugin);
   if (pages.pulling?.token !== token) return { state, effects: [] };

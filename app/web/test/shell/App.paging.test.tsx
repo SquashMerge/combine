@@ -218,6 +218,20 @@ describe('App paging and the selection', () => {
     expect(app.panels.selections).toHaveLength(1);
   });
 
+  it('keeps a page-1 selection through a refresh that shrinks the list after Load more', async () => {
+    const app = await mount();
+    await app.draw('10', [row(1), row(2)], 'c2');
+    fireEvent.click(app.rowOf(1));
+    app.applied(app.panels.selections[0]!);
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await act(async () => app.panels.pageRequests[0]!.resolve({ outcome: 'published', resultId: '11' as DecimalU64 }));
+    await app.pullLater('10', '11', [row(3)], null);
+
+    await app.draw('20', [row(2)], null);
+    expect(screen.queryByText('Issue 1')).toBeNull();
+    expect(app.panels.selections).toHaveLength(1);
+  });
+
   it('selects a record of a later page with the ref the assembled list holds', async () => {
     const app = await mount();
     await app.draw('10', [row(1), row(2)], 'c2');

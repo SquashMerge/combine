@@ -276,6 +276,33 @@ describe('the pages follow the first page', () => {
     expect(effectsOf(done.effects, 'fetchPage').map((e) => e.resultId)).toEqual(['21']);
   });
 
+  it('pulls the page listed in place of one that was replaced before its pull failed', () => {
+    const { state, token } = staged();
+    const relisted = drive(state, sync('20', ['22']));
+    const failed = drive(relisted.state, { kind: 'pageFetchFailed', token, code: 'result_gone', message: 'gone' });
+    oldListKept(failed.state);
+    expect(failed.state.plugin.failed).toBeNull();
+    const next = effectsOf(failed.effects, 'fetchPage');
+    expect(next.map((e) => e.resultId)).toEqual(['22']);
+    const done = drive(failed.state, { kind: 'pageFetched', token: next[0]!.token, content: pageContent('22', [issue(5)], null) });
+    expect(done.state.plugin.drawn?.resultId).toBe('20');
+    expect(pagesOf(done.state.plugin)).toMatchObject({ held: [{ resultId: '22' }], problem: null });
+  });
+
+  it('pulls the replacement again when the failed page is replaced after its pull failed', () => {
+    const { state, token } = staged();
+    const failed = drive(state, { kind: 'pageFetchFailed', token, code: 'result_gone', message: 'gone' });
+    const stillListed = drive(failed.state, sync('20', ['21', '22']));
+    expect(stillListed.effects).toEqual([]);
+    const next = presentNext(stillListed.state, '20', pageContent('20', [issue(1)], 'd2'), ['22']);
+    expect(next.state.plugin.failed).toBeNull();
+    const pull = effectsOf(next.effects, 'fetchPage');
+    expect(pull.map((e) => e.resultId)).toEqual(['22']);
+    const done = drive(next.state, { kind: 'pageFetched', token: pull[0]!.token, content: pageContent('22', [issue(5)], null) });
+    expect(done.state.plugin.drawn?.resultId).toBe('20');
+    expect(pagesOf(done.state.plugin)).toMatchObject({ held: [{ resultId: '22' }], problem: null });
+  });
+
   it('keeps a staged replacement across a target re-offer', () => {
     const { state, token } = staged();
     const offered = drive(state, sync('20', ['21'], { targetGeneration: '2' as DecimalU64 }));
