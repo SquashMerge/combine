@@ -187,8 +187,8 @@ pub use scheduler::{
     SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectedPanelStatus,
     SelectedStatusRefusal, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector,
     TrustStatus, UserApproval, ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS,
-    JUMP_STREAK_MAX, MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESULTS_MAX_BYTES,
-    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    JUMP_STREAK_MAX, MANIFEST_STILL_READING, PAGES_MAX, QUEUE_MAX, RESTORE_PAGES_MAX,
+    RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 pub(crate) use scheduler::{DetailRoute, RelatedDetailRef, RelatedDetailRoute};
 #[cfg(feature = "test-support")]
