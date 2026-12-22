@@ -27,6 +27,7 @@ import type {
 } from '../model/panels';
 import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
+import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
 import type { ActionSession, PromptOutcome } from '../model/terminalActions';
 
 export type Unsubscribe = () => void;
@@ -66,6 +67,16 @@ export interface LayoutPort {
 export interface SpawnPort {
   listTemplates(hostId: HostId, space: string): Promise<TemplateList>;
   spawnTerminal(hostId: HostId, space: string, source: SpawnSource): Promise<SpawnedTerminal>;
+}
+
+export interface SpaceManagementPort {
+  /** Cancel a read or fence a gesture before enqueue; a sent mutation continues to its receipt. */
+  request(
+    target: ManagementTarget,
+    op: ManagementOp,
+    options?: { signal?: AbortSignal; isCurrent?: () => boolean },
+  ): Promise<ManagementResult>;
+  hostsChanged(snapshot: HostsSnapshot): void;
 }
 
 export interface TerminalActionPort {

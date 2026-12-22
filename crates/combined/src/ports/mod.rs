@@ -22,8 +22,10 @@ mod wall_clock;
 #[cfg(feature = "test-support")]
 pub use backend::Half;
 pub use backend::{
-    AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError, BackendResult, Blocked,
-    Capabilities, PromptOutcome, PutResult, TerminalBackend,
+    space_management_refused, AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError,
+    BackendResult, Blocked, Capabilities, DirectoryRead, HostDirectories, HostDirectory,
+    PromptOutcome, PutResult, ReadHostDirectory, SpaceManagementAnswer, SpaceManagementProof,
+    SpaceManagementWork, TerminalBackend,
 };
 pub use caller_identity::CallerIdentity;
 pub use change_signal::{ChangeListener, ChangeSignal, Changed};

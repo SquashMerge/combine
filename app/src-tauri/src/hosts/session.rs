@@ -1,20 +1,21 @@
 //! The live session phase: subscribes to the host's terminals, publishes them as spaces, and
 //! runs the writer that the outbound channel feeds.
 
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 
 use combine_protocol::{
-    read_message, write_message, ClientMessage, DaemonMessage, DetailRowSelectedOutcome, ErrorCode,
-    HostId, LayoutSnapshot, PanelResultAppend, Panels, ReadError, RequestId, SelectionSetOutcome,
-    SpacePlugins, WatchTerminals,
+    read_message, write_message, ClientMessage, DaemonMessage, DecodeError,
+    DetailRowSelectedOutcome, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels,
+    ReadError, RequestId, SelectionSetOutcome, SpacePlugins, WatchTerminals,
 };
+use serde::Deserialize;
 
 use super::attachments::Attachments;
 use super::outbound::{
-    is_private_request, Outbound, Outgoing, Registration, RequestKind, SendError,
+    is_private_request, ManagementFailure, Outbound, Outgoing, Registration, RequestKind, SendError,
 };
 use super::panels::{
     EmitOutcome, PanelReply, PanelTraffic, RefreshOutcome, SelectionOutcome, SessionPanels,
@@ -91,6 +92,74 @@ impl LivePhase {
     }
 }
 
+/// Keep the JSON payload of a control frame until the wire decoder has accepted it. A rejected
+/// management body can still have an unambiguous request header. The normal codec owns frame
+/// lengths, allocation bounds and decoding for both control and terminal traffic.
+struct ControlCapture<'a> {
+    reader: &'a mut (dyn Read + Send),
+    length_left: usize,
+    kind: Option<u8>,
+    payload: Vec<u8>,
+}
+
+impl<'a> ControlCapture<'a> {
+    fn new(reader: &'a mut (dyn Read + Send)) -> Self {
+        Self {
+            reader,
+            length_left: 4,
+            kind: None,
+            payload: Vec::new(),
+        }
+    }
+
+    /// `None` means this is not recognizably a management receipt. `Some(None)` is a
+    /// management receipt with no usable correlation (including a duplicate request field).
+    fn malformed_management(&self) -> Option<Option<RequestId>> {
+        #[derive(Deserialize)]
+        struct Tag {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        #[derive(Deserialize)]
+        struct Header {
+            request: RequestId,
+        }
+        if self
+            .payload
+            .iter()
+            .find(|byte| !byte.is_ascii_whitespace())
+            .is_none_or(|byte| *byte != b'{')
+        {
+            return None;
+        }
+        let tag: Tag = serde_json::from_slice(&self.payload).ok()?;
+        (tag.kind == "space_management_result").then(|| {
+            serde_json::from_slice::<Header>(&self.payload)
+                .ok()
+                .map(|h| h.request)
+        })
+    }
+}
+
+impl Read for ControlCapture<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        let skip = n.min(self.length_left);
+        self.length_left -= skip;
+        let mut bytes = &buf[skip..n];
+        if self.kind.is_none() {
+            if let Some((&kind, body)) = bytes.split_first() {
+                self.kind = Some(kind);
+                bytes = body;
+            }
+        }
+        if self.kind == Some(1) {
+            self.payload.extend_from_slice(bytes);
+        }
+        Ok(n)
+    }
+}
+
 /// Writes queued messages until `Stop` or a write error. A batch's messages go out back to back,
 /// and the batch, with any image budget it holds, is dropped once they are written and flushed.
 /// A failed write can leave the reader alive. Discard unsent draw owners, and close the
@@ -147,6 +216,7 @@ impl SessionPhase for LivePhase {
         // session's instance, whatever the registry still shows from the last session.
         let mut session: Option<u64> = None;
         let native_session = registration.generation();
+        let management_reply = |reply| events.management_reply(reply);
         let panel_reply = |reply| {
             registration.notify(|| {
                 events.session_panels(host_id, native_session, SessionPanels::Reply(reply));
@@ -181,10 +251,24 @@ impl SessionPhase for LivePhase {
                 SessionEnd::Io("the writer stopped".to_string())
             } else {
                 loop {
-                    let message = match read_message::<DaemonMessage, _>(&mut *reader) {
+                    let mut frame = ControlCapture::new(reader);
+                    let message = match read_message::<DaemonMessage, _>(&mut frame) {
                         Ok(None) => break SessionEnd::Closed,
                         Ok(Some(message)) => message,
                         Err(ReadError::Io(e)) => break SessionEnd::Io(e.to_string()),
+                        Err(ReadError::Decode(e @ DecodeError::BadJson { .. })) => {
+                            let Some(request) = frame.malformed_management() else {
+                                break SessionEnd::Protocol(e.to_string());
+                            };
+                            if let Some(request) = request {
+                                registration.management_reply(
+                                    request,
+                                    || Err(ManagementFailure::MalformedReply),
+                                    management_reply,
+                                );
+                            }
+                            continue;
+                        }
                         Err(ReadError::Decode(e)) => break SessionEnd::Protocol(e.to_string()),
                     };
                     let message = match PanelTraffic::classify(message) {
@@ -195,6 +279,21 @@ impl SessionPhase for LivePhase {
                         PanelTraffic::Ordinary(message) => message,
                     };
                     if let DaemonMessage::Error(error) = &message {
+                        if error.request.is_some_and(|request| {
+                            error.attachment.is_none()
+                                && registration.management_reply(
+                                    request,
+                                    || {
+                                        Err(ManagementFailure::Daemon {
+                                            code: error.code,
+                                            message: display_text(error.trimmed_message()),
+                                        })
+                                    },
+                                    management_reply,
+                                )
+                        }) {
+                            continue;
+                        }
                         if let Some(request) = error.request.filter(|id| is_private_request(*id)) {
                             notify_detail(registration.detail_error(
                                 request,
@@ -250,6 +349,13 @@ impl SessionPhase for LivePhase {
                         }
                         DaemonMessage::SpacePlugins(plugins) => {
                             registration.notify(|| events.space_plugins(host_id, plugins));
+                        }
+                        DaemonMessage::SpaceManagementResult(receipt) => {
+                            registration.management_reply(
+                                receipt.request,
+                                || Ok(receipt.result),
+                                management_reply,
+                            );
                         }
                         DaemonMessage::Panel(panel) => {
                             panel_reply(PanelReply::Panel(panel));
@@ -500,14 +606,17 @@ impl SessionPhase for LivePhase {
             if let Some(session) = session {
                 self.attachments.session_ended_by(host_id, session);
             }
-            registration.retire(|| {
-                events.layout_disconnected(host_id);
-                events.session_panels(
-                    host_id,
-                    native_session,
-                    SessionPanels::Reply(PanelReply::Disconnected),
-                );
-            });
+            registration.retire(
+                || {
+                    events.layout_disconnected(host_id);
+                    events.session_panels(
+                        host_id,
+                        native_session,
+                        SessionPanels::Reply(PanelReply::Disconnected),
+                    );
+                },
+                management_reply,
+            );
             events.spawn_reply(host_id, SpawnReply::Disconnected);
             events.terminal_action_reply(host_id, TerminalActionReply::Disconnected);
             // The reads are over, so nothing the writer still holds will be answered. End the
@@ -3003,6 +3112,12 @@ mod tests {
 
     #[test]
     fn panels_and_panel_replies_route_to_the_events() {
+        use crate::hosts::{
+            outbound::DetailCall,
+            panels::{DetailEvent, DetailReply},
+        };
+        use combine_protocol::{SpaceManagementOutcome, SpaceManagementResult};
+
         let (mut rig, received) = layout_rig();
         let host = host_id(HOST_A);
         let list = Panels {
@@ -3067,6 +3182,78 @@ mod tests {
                 }
             )
         );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(ScopedEvents(tx)));
+        read_client(&mut rig.daemon);
+        watch_detail_space(&mut rig, &rx);
+        let activation = enqueue_detail(&mut rig, 1, TOKEN);
+        let next = || rx.recv_timeout(WAIT).unwrap().2;
+        write_daemon(&mut rig, opened_detail(activation, "selected_issue"));
+        let SessionPanels::DetailSelection {
+            admission: Some(admission),
+            ..
+        } = next()
+        else {
+            panic!("expected an admitted detail selection");
+        };
+        assert!(admission.receipt_sent());
+        write_daemon(&mut rig, detail_snapshot(activation, 7));
+        assert!(matches!(next(), SessionPanels::Detail(m) if m.activation == activation));
+        let call = |op| {
+            rig.outbound
+                .detail_call(&host_id(HOST_A), 1, "/work".into(), TOKEN.into(), op)
+        };
+        assert_eq!(call(DetailCall::Adopt {}).unwrap(), None);
+        let hash = "ef".repeat(32);
+        let request = call(DetailCall::GetKind {
+            call_id: 1,
+            hash: hash.clone(),
+        })
+        .unwrap()
+        .unwrap();
+        assert!(is_private_request(request));
+        assert!(matches!(
+            read_client(&mut rig.daemon),
+            ClientMessage::GetKind(m) if m.request == request
+        ));
+
+        let management = DaemonMessage::SpaceManagementResult(SpaceManagementResult {
+            request,
+            result: SpaceManagementOutcome::Inventory { spaces: vec![] },
+        });
+        assert!(matches!(
+            PanelTraffic::classify(management.clone()),
+            PanelTraffic::Ordinary(message) if message == management
+        ));
+        write_daemon(&mut rig, management);
+        panel_barrier(&mut rig, &rx);
+
+        let kind = Kind {
+            request,
+            hash,
+            definition: KindDefinition::new("{}".into()).unwrap(),
+        };
+        write_daemon(&mut rig, DaemonMessage::Kind(kind.clone()));
+        write_daemon(
+            &mut rig,
+            DaemonMessage::Panels(Panels {
+                request: None,
+                space: "/work".into(),
+                panels: vec![],
+                closed: vec![],
+                skipped: vec![],
+                error: None,
+            }),
+        );
+        assert!(matches!(next(), SessionPanels::Detail(m)
+            if m.activation == activation && matches!(&m.event,
+                DetailEvent::Reply { call_id: 1, reply: DetailReply::Kind(reply) } if reply == &kind
+            )
+        ));
+        assert!(matches!(next(), SessionPanels::List(_)));
         assert_eq!(end_session(rig), SessionEnd::Closed);
     }
 

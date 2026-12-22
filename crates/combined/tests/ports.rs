@@ -13,10 +13,10 @@ use combined::model::{
 };
 use combined::ports::{
     AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck, FileMark,
-    FileStore, GitEntry, GitProbe, HostTrust, LoaderEngine, Monotonic, NoCliSources,
-    RunningCommand, ScratchStore, SettingsState, SettingsWatch, SourceCatalog, SourceRunner,
-    StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink, TerminalBackend, ViewCheck,
-    WallClock,
+    FileStore, GitEntry, GitProbe, HostDirectories, HostTrust, LoaderEngine, Monotonic,
+    NoCliSources, RunningCommand, ScratchStore, SettingsState, SettingsWatch, SourceCatalog,
+    SourceRunner, StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink, TerminalBackend,
+    ViewCheck, WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -339,6 +339,7 @@ fn core_ports_and_model_have_no_unwrap_or_expect() {
 #[test]
 fn traits_are_object_safe() {
     fn _backend(_: &dyn TerminalBackend) {}
+    fn _host_directories(_: &dyn HostDirectories) {}
     fn _attachment(_: &dyn Attachment) {}
     fn _git(_: &dyn GitProbe) {}
     fn _callers(_: &dyn CallerIdentity) {}

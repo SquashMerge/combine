@@ -17,7 +17,7 @@ The daemon's socket is `<daemon data>/combined.sock`, mode 0600. A `hosts.json` 
 
 ## `daemon.json`
 
-Optional. With no file at `~/.config/combine/daemon.json`, every default applies. Every field is optional, paths must be absolute, and an unknown field, another `version`, bad JSON or a relative path stops the start with exit 2.
+Optional. With no file at `~/.config/combine/daemon.json`, every default applies. In a file, `version` is required and every other field is optional. Paths must be absolute, and an unknown field, a missing or different `version`, bad JSON or a relative path stops the start with exit 2.
 
 ```json
 {
@@ -106,7 +106,7 @@ printf '\000\000\000\047\001{"type":"hello","protocol_version":23}' \
   | ssh -T -o BatchMode=yes localhost /opt/homebrew/bin/combined connect | xxd | head
 ```
 
-Use the absolute path of `combined` on that machine in place of `<path>`. The frame is a 4-byte big-endian length (39), the kind byte (1, control) and a 38-byte JSON payload `{"type":"hello","protocol_version":23}`. The reply is a control frame holding `{"type":"welcome","protocol_version":23,"host_id":"..."}`, and the `host_id` is this host's ID, the one in `host.json`.
+Use the absolute path of `combined` on that machine in place of `<path>`. The frame is a 4-byte big-endian length (39), the kind byte (1, control) and a 38-byte JSON payload `{"type":"hello","protocol_version":23}`. The reply is a control frame holding `{"type":"welcome","protocol_version":23,"host_id":"..."}`, and the `host_id` is this host's ID, the one in `host.json`. Use matching builds of the app, daemons and latency client: `combined connect` forwards frames unchanged, and the handshake rejects a different version.
 
 ## Which ssh to use for the bridge
 

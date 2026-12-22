@@ -324,13 +324,24 @@ impl HerdrCoreTarget {
     }
 
     pub fn seed_grouped_terminal(&mut self, cwd: &str, group: &str) -> Result<String, String> {
+        self.seed_grouped_child(cwd, group, None, false)
+    }
+
+    pub fn seed_grouped_child(
+        &mut self,
+        cwd: &str,
+        group: &str,
+        parent: Option<&str>,
+        outlive_parent: bool,
+    ) -> Result<String, String> {
         let mut spec = self.spawn_spec(cwd, 80, 24);
         spec.labels.insert("herdr.space".into(), group.into());
         let result = self.pinned_probe(
             "terminal.run",
             json!({
                 "argv": spec.argv, "cwd": spec.cwd, "env": spec.env, "labels": spec.labels,
-                "size": {"cols": spec.cols, "rows": spec.rows}, "no_parent": true,
+                "size": {"cols": spec.cols, "rows": spec.rows},
+                "parent": parent, "no_parent": parent.is_none(), "outlive_parent": outlive_parent,
             }),
         )?;
         let result: Value =

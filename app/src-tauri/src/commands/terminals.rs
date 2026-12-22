@@ -183,6 +183,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::SubscriptionEnded(_)
             | DaemonMessage::McpOpened(_)
             | DaemonMessage::Mcp(_)
+            | DaemonMessage::SpaceManagementResult(_)
             | DaemonMessage::Data(_) => return None,
         })
     }
