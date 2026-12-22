@@ -100,14 +100,19 @@ export interface PluginsNotice {
   hostId: HostId;
   lines: readonly string[];
   error: boolean;
+  /** Offered with the lines: the review of an installed folder's sources. */
+  review?: PluginPreview;
 }
 
 /** `pinned` lines stay out of the scrolling text, so no scroll position can hide them. */
-function Lines({ lines, error, pinned = false }: { lines: readonly string[]; error: boolean; pinned?: boolean }) {
+function Lines({ lines, error, pinned = false, children }: {
+  lines: readonly string[]; error: boolean; pinned?: boolean; children?: ReactNode;
+}) {
   const className = [pinned && 'plugins__notice', error && 'plugins__problem'].filter(Boolean).join(' ');
   return (
     <div className={className || undefined} role={error ? 'alert' : 'status'} tabIndex={pinned ? 0 : undefined}>
       {lines.map((line, index) => <p key={index} className="plugins__prose">{visible(line, true)}</p>)}
+      {children}
     </div>
   );
 }
@@ -356,8 +361,11 @@ function HostPlugins({
   const opener = useRef<HTMLElement | null>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const done = useRef<HTMLButtonElement>(null);
+  const noticeReview = useRef<HTMLButtonElement>(null);
+  const offerFocus = useRef(false);
   const summary = useId();
   const asking = asked !== null;
+  const offering = notice?.review !== undefined;
   const isLive = () => live.current && isOpen();
 
   /** Built as the request is made: a restarted herdr-core changes it under the same connection. */
@@ -449,11 +457,16 @@ function HostPlugins({
   }
 
   /** Ends the review with what happened, and reads the list again. */
-  function finish(lines: readonly string[], error: boolean) {
-    onNotice({ hostId, lines, error });
+  function finish(lines: readonly string[], error: boolean, review?: PluginPreview) {
+    onNotice({ hostId, lines, error, ...(review === undefined ? {} : { review }) });
     if (!isLive()) return;
     stale.current = true;
     opener.current = done.current;
+    if (review !== undefined) {
+      offerFocus.current = true;
+      // The key that confirmed, still held, cannot also press the button offered next.
+      heldKey.current = enterHeld();
+    }
     setAsked(null);
     setBusy(false);
     load();
@@ -463,14 +476,12 @@ function HostPlugins({
     switch (outcome.type) {
       case 'done': {
         const release = outcome.release ?? review.release;
-        const lines = doneLines(review, release, outcome.guidance);
-        // A folder install approves nothing, so the sources are reviewed next.
-        if (of.type === 'folder' && outcome.needs_approval && isLive() && targetNow() !== null) {
-          onNotice({ hostId, lines, error: false });
-          stale.current = true;
-          opener.current = done.current;
-          preview({ type: 'sources', target: review.target }, enterHeld());
-        } else finish(lines, false);
+        const [line = '', ...rest] = doneLines(review, release, outcome.guidance);
+        // A folder install approves nothing. Its source review waits to be asked for, so that it
+        // never takes the place of the button just clicked.
+        if (of.type === 'folder' && outcome.needs_approval) {
+          finish([`${line} Its sources need your approval.`, ...rest], false, { type: 'sources', target: review.target });
+        } else finish([line, ...rest], false);
         return;
       }
       case 'partial':
@@ -538,8 +549,13 @@ function HostPlugins({
     else if (opener.current !== null) {
       const button = opener.current;
       opener.current = null;
-      if (button.isConnected) button.focus();
-      else done.current?.focus();
+      if (offerFocus.current) {
+        offerFocus.current = false;
+        const focused = document.activeElement;
+        if (focused === null || focused === document.body) noticeReview.current?.focus();
+      } else if (button.isConnected) button.focus();
+      // The notice's button is drawn again when the review it opened closes.
+      else (noticeReview.current ?? done.current)?.focus();
     }
   }, [asked?.serial]);
 
@@ -554,7 +570,7 @@ function HostPlugins({
 
   // As in ConfirmDialog, the key that opened the question cannot answer it.
   useEffect(() => {
-    if (!asking) return;
+    if (!asking && !offering) return;
     const release = () => { heldKey.current = false; };
     const down = (event: KeyboardEvent) => {
       if (!event.repeat && isActivationKey(event.key)) release();
@@ -568,7 +584,7 @@ function HostPlugins({
       document.removeEventListener('keyup', up, true);
       window.removeEventListener('blur', release);
     };
-  }, [asking]);
+  }, [asking, offering]);
 
   const view = asked === null ? null : reviewView(asked, name, pending);
   return (
@@ -578,7 +594,28 @@ function HostPlugins({
       onEscape={asked === null ? onDismiss : () => { if (!confirming.current) closeReview(); }}
     >
       <div className="plugins__view" hidden={asking}>
-        {notice !== null && !asking && <Lines lines={notice.lines} error={notice.error} pinned />}
+        {notice !== null && !asking && (
+          <Lines lines={notice.lines} error={notice.error} pinned>
+            {notice.review !== undefined && (
+              <div className="plugins__actions">
+                <button
+                  ref={noticeReview}
+                  type="button"
+                  data-testid="plugins-notice-review"
+                  data-plugins-option=""
+                  onClick={(event) => {
+                    // Nor a second click or a held key carried over from the install.
+                    if (event.detail > 1 || (heldKey.current && event.detail === 0)) return;
+                    opener.current = event.currentTarget;
+                    preview(notice.review!, event.detail === 0 && enterHeld());
+                  }}
+                >
+                  Review sources
+                </button>
+              </div>
+            )}
+          </Lines>
+        )}
         <div className="plugins__scroll">
           {selector}
           <div className="plugins__body" data-plugins-scroll="" role="region" aria-label="Plugin list" tabIndex={0}>

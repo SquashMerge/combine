@@ -423,7 +423,7 @@ describe('the install review', () => {
     expect(button('Update and approve 1 tool')).toBeTruthy();
   });
 
-  it('claims no approval or dropped grant for a folder install, then reviews the sources', async () => {
+  it('claims no approval or dropped grant for a folder install, then offers the source review', async () => {
     const screenUnder = mount();
     await screenUnder.answer(listed());
     fireEvent.change(screen.getByTestId('plugins-folder'), { target: { value: 'relative' } });
@@ -446,16 +446,54 @@ describe('the install review', () => {
     expect(dialogText()).not.toMatch(/You're approving|approves it|drops the approval|Approving covers/);
     click('Install');
     await screenUnder.answer({ type: 'done', release: '1.0.0', guidance: null, needs_approval: true });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
+    expect(dialogText()).toContain('Installed acme 1.0.0. Its sources need your approval.');
+    const offer = screen.getByTestId('plugins-notice-review');
+    expect(document.activeElement).toBe(offer);
+    await screenUnder.answer(listed());
+    expect(document.activeElement).toBe(offer);
+    fireEvent.click(offer, { detail: 1 });
     expect(screenUnder.request().op).toEqual({ type: 'preview', of: { type: 'sources', target: hostTarget('acme') } });
     expect(document.activeElement).toBe(button('Cancel'));
-    expect(dialogText()).toContain('Installed acme 1.0.0.');
+    // Closing the review without approving leaves the offer, with the focus back on it.
+    click('Cancel');
+    expect(document.activeElement).toBe(screen.getByTestId('plugins-notice-review'));
+    fireEvent.click(screen.getByTestId('plugins-notice-review'), { detail: 1 });
     await screenUnder.answer(review({ type: 'sources', target: hostTarget('acme'), release: '1.0.0', sources: [source()] }));
     expect(screen.getByRole('alertdialog', { name: 'Approve sources for acme?' })).toBeTruthy();
     expect(dialogText()).toContain('Its panels need these on mini:');
     click('Approve 1 source');
     await screenUnder.answer({ type: 'done', release: '1.0.0', guidance: null, needs_approval: false });
     expect(dialogText()).toContain('Approved. Retry the panel if it still shows an error.');
-    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'preview', 'confirm', 'list']);
+    expect(screen.queryByTestId('plugins-notice-review')).toBeNull();
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list', 'preview', 'preview', 'confirm', 'list']);
+  });
+
+  it('opens and confirms nothing from a click or Enter carried over from a folder install', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    const field = screen.getByTestId('plugins-folder');
+    fireEvent.change(field, { target: { value: '/path/to/plugin' } });
+    fireEvent.click(screen.getByTestId('plugins-folder-review'), { detail: 1 });
+    await screenUnder.answer(review(install({ target: projectTarget('acme'), release: '1.0.0' })));
+    screenUnder.hold(true);
+    fireEvent.click(button('Install'), { detail: 0 });
+    await screenUnder.answer({ type: 'done', release: '1.0.0', guidance: null, needs_approval: true });
+    const sent = ['list', 'preview', 'confirm', 'list'];
+    expect(screenUnder.port.ops()).toEqual(sent);
+    const offer = screen.getByTestId('plugins-notice-review');
+    // The second click of a double click, the held Enter's repeat, and the activation it would make.
+    fireEvent.click(offer, { detail: 2 });
+    expect(fireEvent.keyDown(offer, { key: 'Enter', repeat: true })).toBe(false);
+    fireEvent.click(offer, { detail: 0 });
+    expect(screenUnder.port.ops()).toEqual(sent);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+
+    fireEvent.keyUp(offer, { key: 'Enter' });
+    screenUnder.hold(false);
+    fireEvent.click(offer, { detail: 0 });
+    expect(screenUnder.request().op).toEqual({ type: 'preview', of: { type: 'sources', target: projectTarget('acme') } });
   });
 
   it('sends the user to the list for an installed folder whose sources are unapproved', async () => {
@@ -773,7 +811,9 @@ describe('results and progress', () => {
     await screenUnder.answer(review(install({ target: hostTarget('acme'), release: '1.0.0' })));
     click('Install');
     await screenUnder.answer({ type: 'done', release: '1.0.0', guidance: null, needs_approval: true });
-    expect(scrolls('Installed acme 1.0.0.')).toBe(false);
+    expect(scrolls('Installed acme 1.0.0. Its sources need your approval.')).toBe(false);
+    fireEvent.click(screen.getByTestId('plugins-notice-review'), { detail: 1 });
+    expect(scrolls('Installed acme 1.0.0. Its sources need your approval.')).toBe(false);
     await screenUnder.answer(review({ type: 'sources', target: hostTarget('acme'), release: '1.0.0', sources: [source()] }));
     click('Approve 1 source');
     await screenUnder.answer({ type: 'refused', code: 'busy', message: null });
