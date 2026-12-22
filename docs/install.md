@@ -77,7 +77,7 @@ base=https://github.com/SquashMerge/combine/releases/download/v$version
 
 Keep the subshell on its own: if you place it to the left of `&&` or `||`, or inside an `if`, the shell ignores `set -e` and runs later steps even after a failure.
 
-When it worked, `install-cli` prints `Installed combine, combined and starter plugins in <path>`, and the last two lines print `combined 0.1.0 (protocol 24)` and `combine 0.1.0 (protocol 24)`.
+When it worked, `install-cli` prints `Installed combine, combined and starter plugins in <path>`, and the last two lines print `combined 0.1.0 (protocol 23)` and `combine 0.1.0 (protocol 23)`.
 
 Put `$HOME/.local/bin` on your `PATH`, or invoke `$HOME/.local/bin/combine` directly. The helper allows only one install at a time in that directory. If an interrupted installer left an empty `.combine-install.lock` there, remove it with `rmdir` only after checking that no installer is running. The helper stages the copies before replacing the installed artifacts, but the two binaries and starter tree do not change as one transaction. If the helper reports an incomplete install, check the error and rerun `sh ./install-cli` from a freshly unpacked, verified archive. A CLI with missing or mismatched starter resources refuses setup.
 
@@ -306,20 +306,20 @@ On each agent host:
 
 ```sh
 ~/.local/bin/herdr-core server status         # core is running
-~/.local/bin/combined --version               # combined 0.1.0 (protocol 24)
+~/.local/bin/combined --version               # combined 0.1.0 (protocol 23)
 ls -l "$HOME/Library/Application Support/com.squashmerge.combined/combined.sock"
 ```
 
 That is the default socket path; use your own if `daemon.json` sets `socket` or `data_dir` (see step 3). When it worked, the file is a Unix socket with permissions `srw-------`. If it is missing, read the daemon's log (`~/Library/Logs/combined.log`, or `journalctl --user -u combined.service`): exit 3 means it can't reach herdr-core, exit 2 a configuration or lock problem.
 
-From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply. The v0.1.0 release installed above speaks protocol 24:
+From the client, check the SSH bridge to a remote host. This sends the protocol's `hello` and prints the reply. The v0.1.0 release installed above speaks protocol 23:
 
 ```sh
-printf '\000\000\000\047\001{"type":"hello","protocol_version":24}' \
+printf '\000\000\000\047\001{"type":"hello","protocol_version":23}' \
   | ssh -T -o BatchMode=yes homebox /home/me/.local/bin/combined connect | xxd | head
 ```
 
-When it worked, the reply contains `"type":"welcome"`, `"protocol_version":24` and `"host_id"`. A `hello` for any other version gets `version_mismatch` before the daemon closes.
+When it worked, the reply contains `"type":"welcome"`, `"protocol_version":23` and `"host_id"`. A `hello` for any other version gets `version_mismatch` before the daemon closes.
 
 ### Open your first panel
 
