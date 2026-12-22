@@ -126,9 +126,15 @@ impl HelperPluginHost {
             command.env("HOME", home);
         }
         let deadline = Instant::now() + self.limit;
-        let mut child = command.spawn().map_err(|error| match error.kind() {
-            ErrorKind::NotFound | ErrorKind::PermissionDenied => PluginHostError::Mismatch,
-            _ => PluginHostError::Unavailable,
+        let mut child = command.spawn().map_err(|error| {
+            eprintln!(
+                "combined: cannot run the plugin helper {}: {error}",
+                self.program.display()
+            );
+            match error.kind() {
+                ErrorKind::NotFound | ErrorKind::PermissionDenied => PluginHostError::Mismatch,
+                _ => PluginHostError::Unavailable,
+            }
         })?;
         let pid = child.id();
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
@@ -208,24 +214,36 @@ fn read_reply(
     struct Version {
         version: u32,
     }
-    let failed = |error| {
-        match status {
-            Some(status) => eprintln!("combined: the plugin helper exited with status {status}"),
-            None => eprintln!("combined: the plugin helper was ended by a signal"),
-        }
+    // A parse error can quote the output, so only a fixed reason is logged.
+    let failed = |why: &str, error| {
+        eprintln!("combined: the plugin helper {why}");
         Err(error)
     };
+    let invalid = "wrote a reply that isn't valid JSON of this protocol";
     match status {
         Some(0) => {}
-        Some(USAGE_STATUS) if output.is_empty() => return failed(PluginHostError::NoReply),
-        _ => return failed(PluginHostError::NoAnswer),
+        Some(status) => {
+            let error = if status == USAGE_STATUS && output.is_empty() {
+                PluginHostError::NoReply
+            } else {
+                PluginHostError::NoAnswer
+            };
+            return failed(&format!("exited with status {status}"), error);
+        }
+        None => return failed("was ended by a signal", PluginHostError::NoAnswer),
     }
     match serde_json::from_slice::<Version>(output) {
-        Ok(reply) if reply.version != version => return failed(PluginHostError::Mismatch),
+        Ok(reply) if reply.version != version => {
+            let why = format!(
+                "replied with protocol version {}, not {version}",
+                reply.version
+            );
+            return failed(&why, PluginHostError::Mismatch);
+        }
         Ok(_) => {}
-        Err(_) => return failed(PluginHostError::NoAnswer),
+        Err(_) => return failed(invalid, PluginHostError::NoAnswer),
     }
-    serde_json::from_slice(output).or_else(|_| failed(PluginHostError::NoAnswer))
+    serde_json::from_slice(output).or_else(|_| failed(invalid, PluginHostError::NoAnswer))
 }
 
 /// Sends SIGKILL to the helper's process group with `/bin/kill`, ignoring its status.

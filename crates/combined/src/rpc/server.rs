@@ -3728,10 +3728,11 @@ impl Server {
     }
 
     fn finish_plugins(&mut self, done: PluginDone) {
-        let connection = self
-            .conns
-            .get_mut(&done.conn)
-            .filter(|state| !state.closing && state.management.wire.open.load(Ordering::SeqCst));
+        let connection = self.conns.get_mut(&done.conn).filter(|state| {
+            !state.closing
+                && state.mcp.is_none()
+                && state.management.wire.open.load(Ordering::SeqCst)
+        });
         let finished = self
             .plugins
             .finish(done, connection.map(|state| &mut state.plugins));

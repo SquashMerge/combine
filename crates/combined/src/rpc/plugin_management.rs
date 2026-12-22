@@ -155,8 +155,8 @@ impl PluginLane {
         connection.running = true;
         let host = Arc::clone(&self.host);
         let audit = Arc::clone(&self.audit);
-        let review = match &work {
-            Work::Commit(offer) => Some(offer.review.clone()),
+        let confirmed = match &work {
+            Work::Commit(offer) => Some((offer.of.clone(), offer.review.clone())),
             Work::List | Work::Preview(_) => None,
         };
         let asked = match &work {
@@ -172,8 +172,8 @@ impl PluginLane {
                 action,
             });
             let answer = answer(asked, reply);
-            if let Some(review) = review {
-                for line in audit_lines(&review, &answer.outcome) {
+            if let Some((of, review)) = confirmed {
+                for line in audit_lines(&of, &review, &answer.outcome) {
                     audit.record(&line);
                 }
             }
@@ -232,7 +232,11 @@ impl PluginLane {
             if let PluginOutcome::Review { offer, review } = &mut outcome {
                 // Only the daemon numbers offers.
                 *offer = None;
-                if let (Work::Preview(of), Some(digest)) = (&work, digest) {
+                let offered = match &work {
+                    Work::Preview(of) if answers(of, review) => Some(of).zip(digest),
+                    _ => None,
+                };
+                if let Some((of, digest)) = offered {
                     self.serial += 1;
                     *offer = Some(self.serial);
                     connection.offer = Some(PluginOffer {
@@ -358,28 +362,58 @@ fn granted(source: &SourceReview, plugin: &str) -> Option<String> {
             .filter(|tool| !(only_missing && tool.approved))
             .map(|tool| word(&tool.name))
             .collect();
+        if only_missing && tools.is_empty() {
+            return None;
+        }
         line.push_str(&format!(" tools={}", tools.join(",")));
     }
     line.push_str(&format!(" plugin={}", word(plugin)));
     Some(line)
 }
 
-/// The lines of one confirm, built from the review it confirmed. No command, environment name
-/// or value is among them.
-fn audit_lines(review: &PluginReview, outcome: &PluginOutcome) -> Vec<String> {
-    let outcome = match outcome {
-        PluginOutcome::Done { .. } => "done",
-        PluginOutcome::Partial { .. } => "partial",
-        PluginOutcome::Unknown {} => "unknown",
-        _ => "refused",
+/// Whether `review` is the kind of review `of` asks for. Only such a review gets an offer, so a
+/// confirm's audit lines name what its commit does.
+fn answers(of: &PluginPreview, review: &PluginReview) -> bool {
+    matches!(
+        (of, review),
+        (
+            PluginPreview::Starter { .. } | PluginPreview::Folder { .. },
+            PluginReview::Install { .. }
+        ) | (PluginPreview::Sources { .. }, PluginReview::Sources { .. })
+            | (
+                PluginPreview::Uninstall { .. },
+                PluginReview::Uninstall { .. }
+            )
+    )
+}
+
+/// The lines of one confirm, built from what was asked and the review it confirmed: each names
+/// only what that commit does, with what became of that part. No command, environment name or
+/// value is among them.
+fn audit_lines(of: &PluginPreview, review: &PluginReview, outcome: &PluginOutcome) -> Vec<String> {
+    // What became of the plugin and of the sources. A partial commit can change only one.
+    let (plugin, sources_outcome) = match outcome {
+        PluginOutcome::Done { .. } => ("done", "done"),
+        PluginOutcome::Partial {
+            plugin_changed,
+            sources_changed,
+            ..
+        } => {
+            let part = |changed| if changed { "partial" } else { "refused" };
+            (part(*plugin_changed), part(*sources_changed))
+        }
+        PluginOutcome::Unknown {} => ("unknown", "unknown"),
+        _ => ("refused", "refused"),
     };
-    let grants = |sources: &[SourceReview], plugin: &str| -> Vec<String> {
+    let line = |text: String, outcome: &str| format!("{text} outcome={outcome} origin=user");
+    let grants = |sources: &[SourceReview], name: &str| -> Vec<String> {
         sources
             .iter()
-            .filter_map(|source| granted(source, plugin))
+            .filter_map(|source| granted(source, name))
+            .map(|text| line(text, sources_outcome))
             .collect()
     };
-    let lines = match review {
+    match review {
         PluginReview::Install {
             target,
             release,
@@ -388,10 +422,9 @@ fn audit_lines(review: &PluginReview, outcome: &PluginOutcome) -> Vec<String> {
             plugin_hash,
             ..
         } => {
-            let mut lines = grants(sources, &target.name);
-            if *action != (InstallAction::UpToDate {}) || lines.is_empty() {
-                lines.insert(
-                    0,
+            let mut lines = Vec::new();
+            if *action != (InstallAction::UpToDate {}) {
+                lines.push(line(
                     format!(
                         "plugin install name={} release={} scope={} hash={}",
                         word(&target.name),
@@ -399,7 +432,13 @@ fn audit_lines(review: &PluginReview, outcome: &PluginOutcome) -> Vec<String> {
                         scope(target),
                         word(plugin_hash)
                     ),
-                );
+                    plugin,
+                ));
+            }
+            // A folder install and a repair approve nothing.
+            if matches!(of, PluginPreview::Starter { .. }) && *action != (InstallAction::Repair {})
+            {
+                lines.extend(grants(sources, &target.name));
             }
             lines
         }
@@ -408,15 +447,14 @@ fn audit_lines(review: &PluginReview, outcome: &PluginOutcome) -> Vec<String> {
         } => grants(sources, &target.name),
         PluginReview::Uninstall {
             target, release, ..
-        } => vec![format!(
-            "plugin uninstall name={} release={} scope={}",
-            word(&target.name),
-            word(release),
-            scope(target)
+        } => vec![line(
+            format!(
+                "plugin uninstall name={} release={} scope={}",
+                word(&target.name),
+                word(release),
+                scope(target)
+            ),
+            plugin,
         )],
-    };
-    lines
-        .into_iter()
-        .map(|line| format!("{line} outcome={outcome} origin=user"))
-        .collect()
+    }
 }

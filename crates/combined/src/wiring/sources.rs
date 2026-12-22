@@ -77,12 +77,16 @@ pub(super) fn build_with_mcp(
 
 type Reread = Box<dyn Fn() + Send + Sync>;
 
+pub(super) fn rereader(watch: Arc<FsSettingsWatch>) -> Reread {
+    Box::new(move || watch.reread())
+}
+
 fn watch_settings(path: Option<PathBuf>) -> (Arc<dyn SettingsWatch>, Reread) {
     match path {
         Some(path) => {
             let watch = Arc::new(FsSettingsWatch::start(path));
-            let reread = Arc::clone(&watch);
-            (watch, Box::new(move || reread.reread()))
+            let reread = rereader(Arc::clone(&watch));
+            (watch, reread)
         }
         None => {
             eprintln!(

@@ -545,6 +545,7 @@ impl Startup {
         let mcp = Arc::clone(&wiring.mcp);
         let plugin_host = plugins::helper(
             helper_config,
+            std::env::current_exe().ok(),
             home,
             host_trust.0.clone(),
             wiring.reread_settings,

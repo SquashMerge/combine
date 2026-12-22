@@ -7,10 +7,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, HostId, InstallAction, KeptSources, PluginHelperAction,
-    PluginHelperReply, PluginHelperRequest, PluginHome, PluginManagement, PluginOp, PluginOutcome,
-    PluginPreview, PluginRefusalCode, PluginReview, PluginTarget, RequestId, SourceKind,
-    SourceReview, SourceState, ToolReview, WatchLayout, PROTOCOL_VERSION,
+    ClientMessage, DaemonMessage, HostId, InstallAction, KeptSources, McpCaller, McpOpen,
+    PluginHelperAction, PluginHelperReply, PluginHelperRequest, PluginHome, PluginManagement,
+    PluginOp, PluginOutcome, PluginPreview, PluginRefusalCode, PluginReview, PluginTarget,
+    RequestId, SourceKind, SourceReview, SourceState, ToolReview, WatchLayout, PROTOCOL_VERSION,
 };
 use combined::ports::{PluginHost, PluginHostError};
 use combined::rpc::ServeOptions;
@@ -185,6 +185,17 @@ fn install(sources: Vec<SourceReview>) -> PluginReview {
     }
 }
 
+fn uninstall(target: PluginTarget) -> PluginReview {
+    PluginReview::Uninstall {
+        target,
+        release: "2.2.1".into(),
+        kept_sources: KeptSources::CopyUnusable {},
+        falls_back: None,
+        dependents: Vec::new(),
+        unchecked: Vec::new(),
+    }
+}
+
 fn source(kind: SourceKind, label: &str, state: SourceState) -> SourceReview {
     SourceReview {
         kind,
@@ -249,7 +260,11 @@ fn ask(client: &mut WireClient, request: u64, op: PluginOp) -> PluginOutcome {
 }
 
 fn preview(client: &mut WireClient) -> u64 {
-    match ask(client, 1, PluginOp::Preview { of: starter() }) {
+    preview_of(client, starter())
+}
+
+fn preview_of(client: &mut WireClient, of: PluginPreview) -> u64 {
+    match ask(client, 1, PluginOp::Preview { of }) {
         PluginOutcome::Review {
             offer: Some(offer), ..
         } => offer,
@@ -565,22 +580,16 @@ fn a_confirm_is_audited_from_its_review_without_values() {
     let offer = preview(&mut client);
     assert!(is_done(&confirm(&mut client, offer)));
 
-    host.previews.lock().unwrap().push_back(review(
-        PluginReview::Uninstall {
-            target: PluginTarget {
-                name: "github".into(),
-                scope: PluginHome::Project {
-                    path: "/work/a b".into(),
-                },
-            },
-            release: "2.2.1".into(),
-            kept_sources: KeptSources::CopyUnusable {},
-            falls_back: None,
-            dependents: Vec::new(),
-            unchecked: Vec::new(),
+    let project = PluginTarget {
+        name: "github".into(),
+        scope: PluginHome::Project {
+            path: "/work/a b".into(),
         },
-        Some("digest-2"),
-    ));
+    };
+    host.previews
+        .lock()
+        .unwrap()
+        .push_back(review(uninstall(project.clone()), Some("digest-2")));
     host.commits.lock().unwrap().push_back(reply(
         PluginOutcome::Partial {
             message: "The record was removed, but its files couldn't be deleted.".into(),
@@ -589,7 +598,7 @@ fn a_confirm_is_audited_from_its_review_without_values() {
         },
         None,
     ));
-    let offer = preview(&mut client);
+    let offer = preview_of(&mut client, PluginPreview::Uninstall { target: project });
     confirm(&mut client, offer);
 
     assert_eq!(
@@ -615,22 +624,35 @@ fn a_target_reaches_the_helper_and_the_client_as_it_was_sent() {
             path: "/work//a b/./c/../".into(),
         },
     };
-    for of in [
-        PluginPreview::Starter {
-            target: target.clone(),
-        },
-        PluginPreview::Sources {
-            target: target.clone(),
-        },
-        PluginPreview::Uninstall {
-            target: target.clone(),
-        },
+    let mut installed = install(Vec::new());
+    if let PluginReview::Install { target: shown, .. } = &mut installed {
+        shown.clone_from(&target);
+    }
+    let sources = PluginReview::Sources {
+        target: target.clone(),
+        release: "2.2.1".into(),
+        sources: Vec::new(),
+    };
+    for (of, shown) in [
+        (
+            PluginPreview::Starter {
+                target: target.clone(),
+            },
+            installed,
+        ),
+        (
+            PluginPreview::Sources {
+                target: target.clone(),
+            },
+            sources,
+        ),
+        (
+            PluginPreview::Uninstall {
+                target: target.clone(),
+            },
+            uninstall(target.clone()),
+        ),
     ] {
-        let shown = PluginReview::Sources {
-            target: target.clone(),
-            release: "2.2.1".into(),
-            sources: Vec::new(),
-        };
         host.previews
             .lock()
             .unwrap()
@@ -692,6 +714,182 @@ fn a_read_is_never_answered_as_a_commit() {
         }
     }
     assert!(host.commits_asked().is_empty());
+}
+
+/// A folder install approves nothing, whatever its review says about the plugin's sources.
+#[test]
+fn a_folder_install_audits_no_source_approval() {
+    let host = Arc::new(Scripted::default());
+    let server = server(&host);
+    let mut client = client(&server);
+    let mut changed = source(SourceKind::Mcp, "linear", SourceState::ApproveChanged);
+    changed.tools = vec![tool("list_issues", false)];
+    let mut lacking = source(SourceKind::Mcp, "tracker", SourceState::AddTools);
+    lacking.tools = vec![tool("get_issue", false)];
+    host.previews.lock().unwrap().push_back(review(
+        install(vec![
+            source(SourceKind::Cli, "gh", SourceState::Approve),
+            changed,
+            lacking,
+        ]),
+        Some("digest-1"),
+    ));
+    let offer = preview_of(
+        &mut client,
+        PluginPreview::Folder {
+            folder: "/work/plugin".into(),
+        },
+    );
+    assert!(is_done(&confirm(&mut client, offer)));
+    assert_eq!(
+        server.audit.lines(),
+        ["plugin install name=github release=2.2.1 scope=host hash=abc123 outcome=done origin=user"]
+    );
+}
+
+#[test]
+fn an_audit_line_claims_only_what_its_commit_did() {
+    let host = Arc::new(Scripted::default());
+    let server = server(&host);
+    let mut client = client(&server);
+    let partial = |plugin_changed, sources_changed| {
+        reply(
+            PluginOutcome::Partial {
+                message: "half".into(),
+                plugin_changed,
+                sources_changed,
+            },
+            None,
+        )
+    };
+    let approving = || vec![source(SourceKind::Cli, "gh", SourceState::Approve)];
+    // Every tool it declares is approved already, so there is nothing to add.
+    let mut nothing_to_add = source(SourceKind::Mcp, "linear", SourceState::AddTools);
+    nothing_to_add.tools = vec![tool("list_issues", true)];
+    let acting = |action, sources| {
+        let mut shown = install(sources);
+        if let PluginReview::Install { action: set, .. } = &mut shown {
+            *set = action;
+        }
+        shown
+    };
+    let sources_of = PluginPreview::Sources { target: target() };
+    let sources = PluginReview::Sources {
+        target: target(),
+        release: "2.2.1".into(),
+        sources: approving(),
+    };
+    const INSTALL: &str = "plugin install name=github release=2.2.1 scope=host hash=abc123";
+    const GRANT: &str = "source approve kind=cli label=gh plugin=github";
+    let line = |text: &str, outcome: &str| format!("{text} outcome={outcome} origin=user");
+    for (of, shown, commit, expected) in [
+        (
+            starter(),
+            install(approving()),
+            partial(true, false),
+            vec![line(INSTALL, "partial"), line(GRANT, "refused")],
+        ),
+        (
+            starter(),
+            install(approving()),
+            partial(false, true),
+            vec![line(INSTALL, "refused"), line(GRANT, "partial")],
+        ),
+        (
+            sources_of,
+            sources,
+            partial(false, false),
+            vec![line(GRANT, "refused")],
+        ),
+        (
+            starter(),
+            acting(InstallAction::Repair {}, approving()),
+            done(),
+            vec![line(INSTALL, "done")],
+        ),
+        (
+            starter(),
+            acting(InstallAction::UpToDate {}, approving()),
+            done(),
+            vec![line(GRANT, "done")],
+        ),
+        (
+            starter(),
+            install(vec![nothing_to_add]),
+            done(),
+            vec![line(INSTALL, "done")],
+        ),
+    ] {
+        let before = server.audit.lines().len();
+        host.previews
+            .lock()
+            .unwrap()
+            .push_back(review(shown, Some("digest-1")));
+        host.commits.lock().unwrap().push_back(commit);
+        let offer = preview_of(&mut client, of);
+        confirm(&mut client, offer);
+        assert_eq!(server.audit.lines()[before..], expected);
+    }
+}
+
+#[test]
+fn a_review_of_another_kind_gets_no_offer() {
+    let host = Arc::new(Scripted::default());
+    let server = server(&host);
+    let mut client = client(&server);
+    let of = PluginPreview::Uninstall { target: target() };
+    host.previews
+        .lock()
+        .unwrap()
+        .push_back(review(install(Vec::new()), Some("digest-1")));
+    assert!(matches!(
+        ask(&mut client, 1, PluginOp::Preview { of }),
+        PluginOutcome::Review { offer: None, .. }
+    ));
+}
+
+#[test]
+fn answered_requests_do_not_count_against_the_unread_limit() {
+    let host = Arc::new(Scripted::default());
+    let server = server(&host);
+    let mut client = client(&server);
+    let limit = ServeOptions::default().watch_answer_limit as u64;
+    for request in 0..limit * 3 {
+        // Answers from the helper and from the daemon alone are both counted.
+        assert!(matches!(
+            ask(&mut client, request, PluginOp::List {}),
+            PluginOutcome::Listed { .. }
+        ));
+        assert_eq!(
+            ask(&mut client, request, PluginOp::Confirm { offer: 0 }),
+            refusal(PluginRefusalCode::Expired)
+        );
+    }
+}
+
+#[test]
+fn a_connection_that_became_an_mcp_channel_gets_no_reply() {
+    let host = Arc::new(Scripted::default());
+    let server = server(&host);
+    server.spawn_terminal();
+    server.wait_listed(std::path::Path::new(&server.space.0));
+    let mut client = client(&server);
+    let offer = preview(&mut client);
+    let held = host.hold_next();
+    send(&mut client, 2, "host-a", PluginOp::Confirm { offer });
+    held.wait();
+    client.send(&ClientMessage::McpOpen(McpOpen {
+        request: RequestId(3),
+        caller: McpCaller {
+            terminal_id: None,
+            terminal_socket: None,
+            cwd: Some(server.space.0.clone()),
+        },
+    }));
+    assert!(matches!(client.recv(), DaemonMessage::McpOpened(_)));
+    held.release();
+    server.wait_audit(|line| line.starts_with("plugin install "));
+    assert_eq!(client.recv_within(Duration::from_millis(500)), None);
 }
 
 #[test]
