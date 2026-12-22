@@ -487,3 +487,19 @@ describe('the data panel header', () => {
     expect(declarations('.data-panel-pending:not(:empty)')).toEqual({ 'margin-left': '8px' });
   });
 });
+
+describe('plugins screen', () => {
+  it('holds a review at one height and wraps what a host sends, so its buttons stay on screen', () => {
+    expect(declarations('.plugins')).toMatchObject({
+      display: 'flex', 'max-height': 'calc(85vh - 16px)', 'overflow-wrap': 'anywhere', width: 'min(620px, calc(100vw - 32px))',
+    });
+    expect(declarations('.plugins[data-review]').height).toBe('min(640px, calc(85vh - 16px))');
+    // A title that shrinks is squeezed to nothing by a long review.
+    expect(declarations('.plugins > h2').flex).toBe('none');
+    expect(declarations('.plugins__body')).toMatchObject({ overflow: 'auto', 'min-height': '0' });
+    expect(declarations('.plugins .confirm-actions')).toEqual({ flex: 'none', 'flex-wrap': 'wrap' });
+    expect(declarations('.plugins .plugins__body .plugins__command')).toMatchObject({
+      'white-space': 'pre-wrap', 'unicode-bidi': 'bidi-override', direction: 'ltr',
+    });
+  });
+});

@@ -552,4 +552,18 @@ describe('dataView', () => {
       "Panel p isn't loaded: bad json",
     ]);
   });
+
+  it('offers a source review only on a failed plugin panel that names its plugin', () => {
+    const target = { name: 'jira', scope: { type: 'host' } } as const;
+    const line = "This plugin has a source you haven't approved on this host.";
+    const failed = (sourceApproval?: typeof target) => dataView(initialState(), pluginEntry(null, {
+      state: 'failed',
+      error: { code: 'not_approved', message: 'no', line: null, column: null, snippet: null },
+      ...(sourceApproval === undefined ? {} : { plugin: { sourceApproval } }),
+    }), 'p', NOW);
+    expect(failed(target).sourceApproval).toEqual(target);
+    expect(text(failed(target).lines)).toEqual(['no', line]);
+    expect(failed().sourceApproval).toBeNull();
+    expect(text(failed().lines)).toEqual(['no']);
+  });
 });

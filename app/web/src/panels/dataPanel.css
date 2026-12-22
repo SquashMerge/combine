@@ -74,7 +74,10 @@
 }
 
 .data-panel-actions {
+  display: flex;
   flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
   margin: 0;
   padding: 4px 8px;
 }

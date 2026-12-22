@@ -1,0 +1,695 @@
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import type { HostsSnapshot, HostView } from '../../src/model/hosts';
+import type { DecimalU64, HostId } from '../../src/model/ids';
+import type {
+  InstalledPlugin, PluginOutcome, PluginReview, PluginTarget, SourceReview,
+} from '../../src/model/pluginManagement';
+import { ManagementFailure } from '../../src/model/spaceManagement';
+import { Plugins, type PluginsOpening } from '../../src/shell/Plugins';
+import { MemoryPluginManagementPort } from '../support/memoryPluginManagementPort';
+import { HOST_A, HOST_B, host, snapshot } from '../support/snapshots';
+
+const connected = { kind: 'connected' } as const;
+const mini = host('mini', HOST_A, connected, [], { id: 'herdr-core', instance: 'core-a' });
+const other = host('other', HOST_B, connected, [], { id: 'herdr-core', instance: 'core-b' });
+const away: HostView = { ...mini, connection: { kind: 'connecting' }, spacesLive: false };
+const OFFER = '18446744073709551615' as DecimalU64;
+
+const hostTarget = (name: string): PluginTarget => ({ name, scope: { type: 'host' } });
+const projectTarget = (name: string): PluginTarget => ({ name, scope: { type: 'project', path: '/path/to/project' } });
+
+const plugin = (name: string, change: Partial<InstalledPlugin> = {}): InstalledPlugin => ({
+  target: hostTarget(name), release: '2.2.1', project: 'not_project', copy: { type: 'good' }, update: null,
+  needs_approval: [], needs_approval_count: 0, ...change,
+});
+
+const listed = (change: Partial<Extract<PluginOutcome, { type: 'listed' }>> = {}): PluginOutcome => ({
+  type: 'listed', installed: [plugin('github', { update: '2.3.0' })], starters: [{ name: 'jira', release: '2.1.1' }],
+  starters_missing: false, settings_unusable: false, ...change,
+});
+
+const source = (change: Partial<SourceReview> = {}): SourceReview => ({
+  kind: 'cli', label: 'gh', state: 'approve', command: '/usr/bin/gh pr list --repo {repo: string matching "a b"}',
+  url: null, cwd: null, details: ['output: json; timeout: 8000 ms (default); ttl: 10000 ms (default)'],
+  env_names: [], bearer_env: null, tools: [], dropped_tools: [], used_by: [], ...change,
+});
+
+const server = (change: Partial<SourceReview> = {}): SourceReview => source({
+  kind: 'mcp', label: 'linear', command: null, url: 'https://mcp.linear.app/mcp', details: ['timeout_ms: 1'],
+  bearer_env: 'LINEAR_API_KEY', tools: [{ name: 'list_issues', approved: false }, { name: 'get_issue', approved: false }],
+  ...change,
+});
+
+type Install = Extract<PluginReview, { type: 'install' }>;
+
+const install = (change: Partial<Install> = {}): Install => ({
+  type: 'install', target: hostTarget('jira'), release: '2.1.1', action: { type: 'install' }, old_copy_unusable: false,
+  panels: [{ title: 'Issues', added: true }], removed_panels: [], sources: [source()], unchecked: [],
+  files: [{ path: 'plugin.json', hash: 'abc', change: 'added' }], skipped: ['.git'], plugin_hash: 'f00d', notes: [],
+  ...change,
+});
+
+const review = (body: PluginReview, offer: DecimalU64 | null = OFFER): PluginOutcome =>
+  ({ type: 'review', offer, review: body });
+
+function mount(options: {
+  hosts?: HostView[]; initialHost?: HostId | null; initialReview?: PluginsOpening | null;
+} = {}) {
+  const port = new MemoryPluginManagementPort();
+  let current: HostsSnapshot = snapshot(options.hosts ?? [mini, other]);
+  let held = false;
+  let dismissed = 0;
+  const element = () => (
+    <Plugins
+      initialHost={options.initialHost === undefined ? HOST_A : options.initialHost}
+      initialReview={options.initialReview ?? null}
+      snapshot={current}
+      currentHosts={() => current}
+      isOpen={() => true}
+      enterHeld={() => held}
+      port={port}
+      onDismiss={() => { dismissed++; }}
+    />
+  );
+  const view = render(element());
+  return {
+    port,
+    push(hosts: HostView[]) {
+      current = snapshot(hosts, '2');
+      view.rerender(element());
+    },
+    /** A newer snapshot the screen has not rendered yet. */
+    advance(hosts: HostView[]) { current = snapshot(hosts, '2'); },
+    hold(value: boolean) { held = value; },
+    dismissed: () => dismissed,
+    request: (at = port.requests.length - 1) => port.requests[at]!,
+    async answer(outcome: PluginOutcome, at = port.requests.length - 1) {
+      await act(async () => port.requests[at]!.resolve(outcome));
+    },
+    async fail(error: unknown, at = port.requests.length - 1) {
+      await act(async () => port.requests[at]!.reject(error));
+    },
+  };
+}
+
+type Mounted = ReturnType<typeof mount>;
+
+const button = (name: string) => screen.getByRole('button', { name });
+const click = (name: string) => fireEvent.click(button(name), { detail: 1 });
+/** The starter row's Review; the folder field has one too. */
+const reviewStarter = () =>
+  fireEvent.click(within(screen.getByRole('list', { name: 'Available' })).getByRole('button', { name: 'Review' }), { detail: 1 });
+const dialogText = () => document.querySelector('.plugins')!.textContent ?? '';
+const confirmButton = () => screen.queryByTestId('plugins-confirm');
+const press = (key: string, more: object = {}) =>
+  fireEvent.keyDown(document.activeElement ?? document.body, { key, ...more });
+
+/** The list, then the review a click on `name` asks for, answered with `body`. */
+async function open(screenUnder: Mounted, name: string, body: PluginReview, offer: DecimalU64 | null = OFFER,
+  list: PluginOutcome = listed()) {
+  await screenUnder.answer(list);
+  if (name === 'Review') reviewStarter();
+  else click(name);
+  await screenUnder.answer(review(body, offer));
+}
+
+const uninstall: PluginReview = {
+  type: 'uninstall', target: hostTarget('github'), release: '2.2.1',
+  kept_sources: { type: 'known', labels: ['cli gh', 'mcp linear'] }, falls_back: null, dependents: ['acme'],
+  unchecked: ['broken'],
+};
+
+describe('the list', () => {
+  it('reads the chosen host and lists what is installed and available', async () => {
+    const screenUnder = mount();
+    expect(screen.getByRole('status').textContent).toBe('Reading plugins on mini…');
+    expect(screenUnder.request().op).toEqual({ type: 'list' });
+    expect(screenUnder.request().target).toEqual({ hostId: HOST_A, expected: { connectionNumber: '1', instance: 'core-a' } });
+    await screenUnder.answer(listed({
+      installed: [
+        plugin('github', { update: '2.3.0', needs_approval: ['gh', 'linear'], needs_approval_count: 3 }),
+        plugin('linear', { target: projectTarget('linear'), project: 'unknown', copy: { type: 'differs' } }),
+      ],
+      starters_missing: true,
+      settings_unusable: true,
+    }));
+    const rows = [...document.querySelectorAll('[data-plugin]')].map((row) => row.textContent);
+    expect(rows[0]).toContain('github 2.2.1 · Whole host');
+    expect(rows[0]).toContain('Version 2.3.0 is available.');
+    expect(rows[0]).toContain('Needs your approval: gh, linear and 1 more');
+    expect(rows[1]).toContain('linear 2.2.1 · Only /path/to/project');
+    expect(rows[1]).toContain("Combine can't check the project folder.");
+    expect(rows[1]).toContain('This copy differs from the one that ships with Combine.');
+    expect(dialogText()).toContain("The plugins that ship with Combine aren't on mini.");
+    expect(dialogText()).toContain("Combine can't use settings.json on mini");
+    expect(document.querySelector('[data-starter="jira"]')!.textContent).toContain('jira 2.1.1');
+  });
+
+  it('offers only Uninstall for an orphaned project install', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed({
+      installed: [plugin('github', {
+        target: projectTarget('github'), project: 'missing', update: '2.3.0', needs_approval: ['gh'],
+        needs_approval_count: 1,
+      })],
+    }));
+    const row = document.querySelector('[data-plugin="github"]') as HTMLElement;
+    expect(row.textContent).toContain("The project folder wasn't found.");
+    expect(within(row).getAllByRole('button').map((entry) => entry.textContent)).toEqual(['Uninstall']);
+  });
+
+  it('unusable copies', async () => {
+    const screenUnder = mount();
+    const broken = (name: string, fix: 'repair' | 'update' | 'reinstall', project: boolean) => plugin(name, {
+      copy: { type: 'unusable', fix }, update: fix === 'update' ? '2.3.0' : null,
+      ...(project ? { target: projectTarget(name), project: 'present' } : {}),
+    });
+    await screenUnder.answer(listed({
+      starters: [],
+      installed: [false, true].flatMap((project) => (['repair', 'update', 'reinstall'] as const)
+        .map((fix) => broken(`${fix}-${project}`, fix, project))),
+    }));
+    for (const project of [false, true]) {
+      const row = (fix: string) => document.querySelector(`[data-plugin="${fix}-${project}"]`) as HTMLElement;
+      const buttons = (fix: string) => within(row(fix)).getAllByRole('button').map((entry) => entry.textContent);
+      expect(row('repair').querySelector('.plugins__problem')!.textContent).toBe("The installed copy can't be used.");
+      expect(buttons('repair')).toEqual(['Repair', 'Uninstall']);
+      expect(row('update').textContent).toContain("The installed copy can't be used.Version 2.3.0 is available.");
+      expect(buttons('update')).toEqual(['Review update', 'Uninstall']);
+      expect(row('reinstall').querySelector('.plugins__problem')!.textContent)
+        .toBe("The installed copy can't be used. Uninstall it, then install it again.");
+      expect(buttons('reinstall')).toEqual(['Uninstall']);
+    }
+  });
+
+  it.each([
+    ['refused', 'why it failed', ["Can't read plugins on mini.", 'why it failed']],
+    ['update_combine', null, ["Combine's command line on mini is missing or out of date."]],
+    ['unavailable', null, ["Combine couldn't read plugins on mini. Nothing was changed. Try again."]],
+    ['busy', null, ['Another plugin change is in progress on mini.']],
+    ['too_large', null, ['This is too large to show here.']],
+  ] as const)('says why the list was refused: %s', async (code, message, texts) => {
+    const screenUnder = mount();
+    await screenUnder.answer({ type: 'refused', code, message });
+    for (const text of texts) expect(screen.getByRole('alert').textContent).toContain(text);
+    click('Reload list');
+    expect(screenUnder.port.ops()).toEqual(['list', 'list']);
+  });
+
+  it('says an empty host has nothing, and a host away is not connected', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed({ installed: [], starters: [] }));
+    expect(screen.getByText('No plugins installed.')).toBeTruthy();
+    screenUnder.push([away, other]);
+    expect(screen.getByRole('status').textContent).toBe('mini is not connected.');
+    expect(document.activeElement).toBe(screen.getByTestId('plugins-host'));
+    expect(screenUnder.port.requests).toHaveLength(1);
+  });
+
+  it('shows every string from the host with its hidden characters written out', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed({
+      installed: [plugin('a\u202Eb', {
+        release: '1\u00070', target: { name: 'a\u202Eb', scope: { type: 'project', path: '/x\ny\u2066' } },
+        project: 'present', needs_approval: ['g\u200Bh'], needs_approval_count: 1,
+      })],
+      starters: [],
+    }));
+    const text = document.querySelector('[data-plugin]')!.textContent!;
+    expect(text).toContain('a\\u{202E}b 1\\u{0007}0 · Only /x\\ny\\u{2066}');
+    expect(text).toContain('g\\u{200B}h');
+    expect(dialogText()).not.toMatch(/[\u202E\u2066\u200B\u0007]/u);
+    click('Uninstall');
+    await screenUnder.answer(review({
+      ...uninstall, target: screenUnder.request().op.type === 'preview'
+        ? { name: 'a\u202Eb', scope: { type: 'project', path: '/x\ny\u2066' } } : hostTarget('x'),
+      kept_sources: { type: 'known', labels: ['cli\u202E gh'] }, dependents: ['d\u202Ee'],
+    }));
+    expect(dialogText()).not.toMatch(/[\u202E\u2066\u200B\u0007]/u);
+    expect(dialogText()).toContain('d\\u{202E}e');
+  });
+
+  it('escapes what an install review shows, files and skipped files included', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review', install({
+      panels: [{ title: 'Is\u202Esues', added: false }], removed_panels: ['O\u200Fld'],
+      sources: [source({ label: 'g\u202Eh', env_names: ['A\u001BB'], used_by: ['u\u2028v'] })],
+      files: [{ path: 'a\rb', hash: 'h\u202E', change: 'same' }], skipped: ['s\tk\u00A0p'], plugin_hash: 'p\u0000q',
+    }));
+    click('Show files (1)');
+    expect(dialogText()).not.toMatch(/[\u202E\u200F\u001B\u2028\r\t\u00A0\u0000]/u);
+    for (const shown of ['Is\\u{202E}sues', 'O\\u{200F}ld', 'A\\u{001B}B', 'u\\u{2028}v', 'a\\rb', 's\\tk\\u{00A0}p',
+      'p\\u{0000}q']) {
+      expect(dialogText()).toContain(shown);
+    }
+  });
+});
+
+describe('the install review', () => {
+  it('shows the summary first, the files only on request, and installs on one click', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    reviewStarter();
+    expect(screenUnder.request().op).toEqual({ type: 'preview', of: { type: 'starter', target: hostTarget('jira') } });
+    expect(screen.getByRole('alertdialog', { name: 'Review jira' })).toBeTruthy();
+    expect(document.activeElement).toBe(button('Cancel'));
+    expect(confirmButton()).toBeNull();
+    await screenUnder.answer(review(install()));
+    expect(screen.getByRole('alertdialog', { name: 'Install jira 2.1.1?' })).toBeTruthy();
+    expect(document.activeElement).toBe(button('Cancel'));
+    const text = dialogText();
+    for (const shown of ['For the whole host mini.', 'Panels:Issues', 'What it runs on mini:', 'gh · CLI source',
+      '/usr/bin/gh pr list --repo {repo: string matching "a b"}', 'output: json; timeout: 8000 ms (default)',
+      "Runs in the space's folder.", "You're approving this."]) {
+      expect(text).toContain(shown);
+    }
+    expect(text).not.toContain('plugin.json');
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview']);
+
+    click('Show files (1)');
+    expect(button('Hide files').getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('list', { name: 'Files' }).textContent).toBe('Added · plugin.json · abc');
+    expect(screen.getByRole('list', { name: 'Skipped files' }).textContent).toBe('.git');
+    expect(dialogText()).toContain('Plugin hash: f00d');
+    click('Hide files');
+    expect(screen.queryByRole('list', { name: 'Files' })).toBeNull();
+
+    const confirm = button('Install and approve 1 source');
+    fireEvent.click(confirm, { detail: 1 });
+    fireEvent.click(confirm, { detail: 1 });
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm']);
+    expect(screenUnder.request().op).toEqual({ type: 'confirm', offer: OFFER });
+    expect(confirm.textContent).toBe('Installing…');
+    // Nothing closes the review while the host works.
+    press('Escape');
+    click('Cancel');
+    expect(screen.getByRole('alertdialog')).toBeTruthy();
+    expect(screenUnder.dismissed()).toBe(0);
+
+    await screenUnder.answer({ type: 'done', release: '2.1.1', guidance: 'Sign in with acli.', needs_approval: false });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(dialogText()).toContain('Installed jira 2.1.1.Sign in with acli.');
+    expect(document.activeElement).toBe(button('Done'));
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
+  });
+
+  it('builds the confirm target at the click', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review', install());
+    screenUnder.push([{ ...mini, backend: { id: 'herdr-core', instance: 'core-new' } }, other]);
+    click('Install and approve 1 source');
+    expect(screenUnder.request().target.expected.instance).toBe('core-new');
+  });
+
+  it('keeps what it showed while the host list is redrawn', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    click('Reload list');
+    const stale = screenUnder.request();
+    reviewStarter();
+    expect(stale.signal!.aborted).toBe(true);
+    await screenUnder.answer(review(install()));
+    const confirm = button('Install and approve 1 source');
+    const body = screen.getByRole('region', { name: 'Review details' });
+    const before = body.innerHTML;
+    button('Cancel').focus();
+    await act(async () => stale.resolve(listed({ starters: [] })));
+    screenUnder.push([{ ...mini, name: 'mini' }, other]);
+    expect(body.innerHTML).toBe(before);
+    expect(confirmButton()).toBe(confirm);
+    expect(confirm.parentElement!.lastElementChild).toBe(confirm);
+    expect(document.activeElement).toBe(button('Cancel'));
+    expect(screenUnder.port.ops()).toEqual(['list', 'list', 'preview']);
+    // The list it interrupted is read once the review is gone.
+    click('Cancel');
+    expect(screenUnder.port.ops()).toEqual(['list', 'list', 'preview', 'list']);
+  });
+
+  it('names what an update adds, removes and drops', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review update', install({
+      target: hostTarget('github'), release: '3.0.0', action: { type: 'update', from: '2.2.1' },
+      panels: [{ title: 'Pulls', added: false }, { title: 'Checks', added: true }], removed_panels: ['Old'],
+      sources: [server({ state: 'approve_changed', dropped_tools: ['save_issue'] })], unchecked: ['broken'],
+      notes: [{ type: 'new_major', from: 2, to: 3 }, { type: 'pins_may_break', from: '2.2.1' },
+        { type: 'kinds_changed', kinds: ['github/pr'] }],
+    }));
+    expect(screen.getByRole('alertdialog', { name: 'Update github from 2.2.1 to 3.0.0?' })).toBeTruthy();
+    for (const shown of ['Checks · New', 'Removed: Old', 'https://mcp.linear.app/mcp', 'Uses the key in LINEAR_API_KEY.',
+      'It changed since it was approved.', "You're approving these tools: list_issues, get_issue.",
+      'This drops the approval of these tools: save_issue.',
+      "Combine couldn't check broken, because its installed copy can't be read.",
+      'This is a new major version. Panels made with github@2 will show "Plugin missing"',
+      'Projects that pin github 2.2.1 in .workspace/plugins.lock.json', 'Panels already placed may ask for your approval again.']) {
+      expect(dialogText()).toContain(shown);
+    }
+    click('Show files (1)');
+    expect(dialogText()).toContain('Changed kinds: github/pr');
+    expect(button('Update and approve 1 source')).toBeTruthy();
+  });
+
+  it('does not call a move to an older major new', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review update', install({
+      target: hostTarget('github'), action: { type: 'replace', from: '3.0.0' }, notes: [{ type: 'new_major', from: 3, to: 2 }],
+    }));
+    expect(dialogText()).toContain('This is an older major version. Panels made with github@3 will show "Plugin missing"');
+  });
+
+  it('source blocks', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review update', install({
+      target: hostTarget('github'), release: '2.3.0', action: { type: 'update', from: '2.2.1' },
+      sources: [
+        source({ label: 'replaced', state: 'replace', used_by: ['acme 1.2.0'], command: '"a b" a b "\\u{0007}"',
+          env_names: ['GH_HOST', 'GH_TOKEN'] }),
+        source({ label: 'kept', state: 'approved', env_names: ['ONE'] }),
+        source({ label: 'added', state: 'add' }),
+        server({ label: 'tools', state: 'add_tools', url: null, bearer_env: null, command: 'npx linear', cwd: '/srv',
+          env_names: ['KEY'], tools: [{ name: 'list_issues', approved: true }, { name: 'get_issue', approved: false }] }),
+        source({ label: 'jira-search', state: 'missing', command: null, details: [] }),
+        server({ label: 'gone', state: 'missing', url: null, bearer_env: null, details: [] }),
+      ],
+    }));
+    const block = (label: string) => document.querySelector(`[data-source="${label}"]`)!.textContent!;
+    expect([...document.querySelectorAll('[data-source="replaced"] .plugins__command')].map((line) => line.textContent))
+      .toEqual(['"a b" a b "\\u{0007}"', 'output: json; timeout: 8000 ms (default); ttl: 10000 ms (default)']);
+    expect(block('replaced')).toContain('Also sets GH_HOST and GH_TOKEN. Combine doesn\'t show their values here. '
+      + 'To see them, run combine approvals list on mini. Approving covers the values saved there now.');
+    expect(block('replaced')).toContain('This replaces the version saved on mini, including any changes made to it');
+    expect(block('replaced')).toContain('Also used by acme 1.2.0, which will run the new version too.');
+    expect(block('kept')).toContain('Already approved.');
+    expect(block('kept')).not.toContain('Approving covers');
+    expect(block('added')).toContain('This adds it to mini and approves it.');
+    expect(block('tools')).toContain("The server is already approved.You're approving these tools: get_issue."
+      + 'Already approved tools: list_issues.');
+    expect(block('tools')).toContain('Runs in /srv.');
+    expect(block('tools')).toContain('run combine approvals mcp approve tools on mini');
+    expect(block('jira-search')).toContain("jira-search isn't set up on mini. Add it to settings.json there");
+    expect(block('gone')).toContain("gone isn't set up on mini. Run combine approvals mcp approve <name> --proposal there");
+    expect(block('gone')).toContain('Its tools: list_issues, get_issue.');
+    expect(block('gone')).not.toContain('approving');
+    expect(button('Update and approve 2 sources and 1 tool')).toBeTruthy();
+  });
+
+  it('counts a tool added to an approved server on its own', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review update', install({
+      target: hostTarget('github'), action: { type: 'update', from: '2.2.0' },
+      sources: [server({ state: 'add_tools', tools: [{ name: 'get_issue', approved: false }] })],
+    }));
+    expect(button('Update and approve 1 tool')).toBeTruthy();
+  });
+
+  it('claims no approval or dropped grant for a folder install, then reviews the sources', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    fireEvent.change(screen.getByTestId('plugins-folder'), { target: { value: 'relative' } });
+    fireEvent.click(screen.getByTestId('plugins-folder-review'), { detail: 1 });
+    expect(screen.getByRole('alert').textContent).toBe('Enter the full path of a folder on mini, starting with /.');
+    fireEvent.change(screen.getByTestId('plugins-folder'), { target: { value: '/path/to/plugin' } });
+    fireEvent.click(screen.getByTestId('plugins-folder-review'), { detail: 1 });
+    expect(screenUnder.request().op).toEqual({ type: 'preview', of: { type: 'folder', folder: '/path/to/plugin' } });
+    await screenUnder.answer(review(install({
+      target: hostTarget('acme'), release: '1.0.0',
+      sources: [source({ env_names: ['A'] }), server({ state: 'approve_changed', dropped_tools: ['save_issue'] })],
+    })));
+    expect(dialogText()).toContain("Sources aren't approved here. You'll review them next.");
+    expect(dialogText()).toContain('Not approved.');
+    expect(dialogText()).not.toMatch(/You're approving|approves it|drops the approval|Approving covers/);
+    click('Install');
+    await screenUnder.answer({ type: 'done', release: '1.0.0', guidance: null, needs_approval: true });
+    expect(screenUnder.request().op).toEqual({ type: 'preview', of: { type: 'sources', target: hostTarget('acme') } });
+    expect(document.activeElement).toBe(button('Cancel'));
+    expect(dialogText()).toContain('Installed acme 1.0.0.');
+    await screenUnder.answer(review({ type: 'sources', target: hostTarget('acme'), release: '1.0.0', sources: [source()] }));
+    expect(screen.getByRole('alertdialog', { name: 'Approve sources for acme?' })).toBeTruthy();
+    expect(dialogText()).toContain('Its panels need these on mini:');
+    click('Approve 1 source');
+    await screenUnder.answer({ type: 'done', release: '1.0.0', guidance: null, needs_approval: false });
+    expect(dialogText()).toContain('Approved. Retry the panel if it still shows an error.');
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'preview', 'confirm', 'list']);
+  });
+
+  it.each([
+    [{ type: 'replace', from: '2.3.0' }, 'Replace github 2.3.0 with 2.2.1?', 'Replace and approve 1 source', 'Installing…'],
+    [{ type: 'repair' }, 'Repair github 2.2.1?', 'Repair', 'Repairing…'],
+  ] as const)('titles a %o review', async (action, title, label, waiting) => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review update', install({
+      target: hostTarget('github'), release: '2.2.1', action, sources: action.type === 'repair' ? [] : [source()],
+      old_copy_unusable: true,
+    }));
+    expect(screen.getByRole('alertdialog', { name: title })).toBeTruthy();
+    expect(dialogText()).toContain("The installed copy can't be read, so Combine can't say what this changes.");
+    click(label);
+    expect(confirmButton()!.textContent).toBe(waiting);
+  });
+
+  it('has nothing to confirm for an installed release', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Review update', install({
+      target: hostTarget('github'), release: '2.2.1', action: { type: 'up_to_date' }, sources: [],
+    }), null);
+    expect(dialogText()).toContain('github 2.2.1 is already installed.');
+    expect(confirmButton()).toBeNull();
+    click('Close');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+});
+
+describe('source and uninstall reviews', () => {
+  it('nothing left to approve', async () => {
+    const screenUnder = mount({ initialReview: { preview: { type: 'sources', target: hostTarget('github') }, keyHeld: false } });
+    expect(screenUnder.port.ops()).toEqual(['preview']);
+    await screenUnder.answer(review({
+      type: 'sources', target: hostTarget('github'), release: '2.2.1', sources: [source({ state: 'approved' })],
+    }, null));
+    expect(dialogText()).toContain('Nothing here needs your approval. Retry the panel if it still shows an error.');
+    expect(confirmButton()).toBeNull();
+    click('Close');
+    expect(screenUnder.port.ops()).toEqual(['preview', 'list']);
+    expect(document.activeElement).toBe(button('Done'));
+  });
+
+  it('only closes when every source left is missing', async () => {
+    const screenUnder = mount({ initialReview: { preview: { type: 'sources', target: hostTarget('github') }, keyHeld: false } });
+    await screenUnder.answer(review({
+      type: 'sources', target: hostTarget('github'), release: '2.2.1',
+      sources: [source({ state: 'missing', command: null, details: [] })],
+    }, null));
+    expect(dialogText()).not.toContain('Nothing here needs your approval');
+    expect(button('Close')).toBeTruthy();
+    expect(confirmButton()).toBeNull();
+  });
+
+  it('says what an uninstall removes and keeps', async () => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', uninstall);
+    expect(screen.getByRole('alertdialog', { name: 'Uninstall github 2.2.1?' })).toBeTruthy();
+    for (const shown of ['This removes it from the whole host mini and deletes the installed copy.',
+      'Panels already placed stay where they are and show "Plugin missing".',
+      'These plugins use it and may stop working: acme.', 'Still set up and approved on mini: cli gh, mcp linear.',
+      "Combine couldn't check broken, because its installed copy can't be read.",
+      'If you install the same files again, panels you approved before run without asking.']) {
+      expect(dialogText()).toContain(shown);
+    }
+    click('Uninstall');
+    expect(confirmButton()!.textContent).toBe('Uninstalling…');
+    await screenUnder.answer({ type: 'done', release: '2.2.1', guidance: null, needs_approval: false });
+    expect(dialogText()).toContain('Uninstalled github 2.2.1.');
+  });
+
+  it.each([
+    ['copy_unusable', "so it can't list the sources it used. They stay as they are."],
+    ['settings_unusable', "so it can't say which sources stay approved. Uninstalling doesn't change that file."],
+  ] as const)('says why kept sources are unknown: %s', async (type, text) => {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', { ...uninstall, kept_sources: { type }, falls_back: '2.2.0' });
+    expect(dialogText()).toContain(text);
+    expect(dialogText()).toContain('This project will use github 2.2.0 from the whole host instead.');
+    expect(dialogText()).not.toContain('Panels already placed stay');
+  });
+});
+
+describe('outcomes', () => {
+  async function confirming() {
+    const screenUnder = mount();
+    await open(screenUnder, 'Uninstall', uninstall);
+    click('Uninstall');
+    return screenUnder;
+  }
+
+  it('refused review', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    reviewStarter();
+    const sentence = "gh isn't installed where Combine looks for it (/usr/bin). Install it, then review again.";
+    await screenUnder.answer({ type: 'refused', code: 'refused', message: sentence });
+    expect([...screen.getByRole('alert').querySelectorAll('p')].map((line) => line.textContent))
+      .toEqual(["Can't review jira on mini.", sentence]);
+    expect(confirmButton()).toBeNull();
+    click('Close');
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'list']);
+  });
+
+  it('not sent', async () => {
+    const screenUnder = await confirming();
+    await screenUnder.fail(new ManagementFailure('invoke_failed', 'not_sent', 'The desktop refused it.'));
+    expect(screen.getByRole('alert').textContent).toBe('Nothing was sent. The desktop refused it.');
+
+    cleanup();
+    const gone = mount();
+    await open(gone, 'Uninstall', uninstall);
+    gone.advance([away, other]);
+    fireEvent.click(screen.getByTestId('plugins-confirm'), { detail: 1 });
+    expect(gone.port.ops()).not.toContain('confirm');
+    expect(document.body.textContent).toContain('Nothing was sent. This request is no longer current.');
+  });
+
+  it('outcome unknown', async () => {
+    const screenUnder = await confirming();
+    screenUnder.push([away, other]);
+    await screenUnder.fail(new ManagementFailure('disconnected', 'unknown', 'changed'), 2);
+    expect(screen.getByRole('alert').textContent)
+      .toBe('Combine lost contact before mini answered. The change may or may not have been made. Check the list.');
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm']);
+    screenUnder.push([{ ...mini, connectionNumber: '2' as DecimalU64 }, other]);
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
+    expect(screen.getByRole('alert').textContent).toContain('may or may not have been made');
+    expect(button('Reload list')).toBeTruthy();
+  });
+
+  it.each([
+    [{ type: 'unknown' }, ['may or may not have been made']],
+    [{ type: 'partial', message: 'github 2.2.1 was installed, but its sources weren\'t approved.', plugin_changed: true,
+      sources_changed: false }, ["but its sources weren't approved.", 'Check the list below.']],
+    [{ type: 'refused', code: 'changed', message: null }, ['Something changed on mini since you opened this. Nothing was done.']],
+    [{ type: 'refused', code: 'expired', message: null }, ['This review is out of date. Nothing was done.']],
+    [{ type: 'refused', code: 'unavailable', message: null }, ["Can't do that on mini.", 'Nothing was done. Try again.']],
+    [{ type: 'refused', code: 'update_combine', message: null }, ["Can't do that on mini.", 'Nothing was done.', 'out of date']],
+    [{ type: 'refused', code: 'refused', message: 'why' }, ["Can't do that on mini.", 'why']],
+    [{ type: 'refused', code: 'too_large', message: null }, ['This is too large to show here.']],
+  ] as const)('ends the review and reads the list after %o', async (outcome, texts) => {
+    const screenUnder = await confirming();
+    await screenUnder.answer(outcome);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    for (const text of texts) expect(screen.getByRole('alert').textContent).toContain(text);
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'list']);
+  });
+
+  it('busy keeps the review', async () => {
+    const screenUnder = await confirming();
+    await screenUnder.answer({ type: 'refused', code: 'busy', message: null });
+    expect(screen.getByRole('alertdialog', { name: 'Uninstall github 2.2.1?' })).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toBe('Another plugin change is in progress on mini. Try again in a moment.');
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm']);
+    click('Uninstall');
+    expect(screenUnder.request().op).toEqual({ type: 'confirm', offer: OFFER });
+    expect(screen.queryByRole('alert')).toBeNull();
+    await screenUnder.fail(new ManagementFailure('busy', 'not_sent', 'A plugin change is already in progress.'));
+    expect(screen.getByRole('alertdialog')).toBeTruthy();
+    expect(confirmButton()!.textContent).toBe('Uninstall');
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm', 'confirm']);
+  });
+
+  it('session changed', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    click('Uninstall');
+    const late = screenUnder.request();
+    screenUnder.push([{ ...mini, connectionNumber: '2' as DecimalU64 }, other]);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(late.signal!.aborted).toBe(true);
+    await act(async () => late.resolve(review(uninstall)));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'list']);
+
+    fireEvent.change(screen.getByTestId('plugins-host'), { target: { value: HOST_B } });
+    expect(screenUnder.request().target.hostId).toBe(HOST_B);
+  });
+
+  it('never opens a review by itself once its host has gone', () => {
+    const screenUnder = mount({
+      hosts: [away, other], initialReview: { preview: { type: 'sources', target: hostTarget('github') }, keyHeld: false },
+    });
+    screenUnder.push([mini, other]);
+    expect(screenUnder.port.ops()).toEqual(['list']);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+});
+
+describe('the keyboard', () => {
+  it('held key', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    screenUnder.hold(true);
+    fireEvent.click(button('Uninstall'), { detail: 0 });
+    await screenUnder.answer(review(uninstall));
+    const confirm = screen.getByTestId('plugins-confirm');
+    confirm.focus();
+    fireEvent.click(confirm, { detail: 0 });
+    expect(fireEvent.keyDown(confirm, { key: 'Enter', repeat: true })).toBe(false);
+    fireEvent.click(button('Cancel'), { detail: 0 });
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview']);
+    expect(screen.getByRole('alertdialog')).toBeTruthy();
+    fireEvent.keyUp(confirm, { key: 'Enter' });
+    fireEvent.click(confirm, { detail: 0 });
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview', 'confirm']);
+  });
+
+  it('opens a folder review on Enter, and that Enter cannot confirm it', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    const field = screen.getByTestId('plugins-folder');
+    fireEvent.change(field, { target: { value: '/path/to/plugin' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    await screenUnder.answer(review(install({ target: hostTarget('acme') })));
+    fireEvent.click(screen.getByTestId('plugins-confirm'), { detail: 0 });
+    expect(screenUnder.port.ops()).toEqual(['list', 'preview']);
+  });
+
+  it('starts the arrows after a press on the dialog text, and returns focus on Escape', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    expect(document.activeElement).toBe(screen.getByTestId('plugins-host'));
+    const options = [...document.querySelectorAll<HTMLElement>('[data-plugins-option]')];
+    screen.getByTestId('plugins-screen').focus();
+    press('ArrowDown');
+    expect(document.activeElement).toBe(options[0]);
+    press('ArrowUp');
+    expect(document.activeElement).toBe(options.at(-1));
+    press('ArrowDown');
+    expect(document.activeElement).toBe(options[0]);
+    screen.getByRole('region', { name: 'Plugin list' }).focus();
+    press('ArrowDown');
+    expect(document.activeElement).toBe(options[0]);
+    (document.activeElement as HTMLElement).blur();
+    press('ArrowDown');
+    expect(document.activeElement).toBe(options[0]);
+
+    const opener = button('Uninstall');
+    fireEvent.click(opener, { detail: 1 });
+    await screenUnder.answer(review(uninstall));
+    const body = screen.getByRole('region', { name: 'Review details' });
+    screen.getByTestId('plugins-review').focus();
+    press('ArrowDown');
+    expect(body.scrollTop).toBe(40);
+    expect(document.activeElement).toBe(body);
+    press('Escape');
+    expect(document.activeElement).toBe(opener);
+    press('Escape');
+    expect(screenUnder.dismissed()).toBe(1);
+  });
+
+  it('keeps Tab inside the dialog', async () => {
+    const screenUnder = mount();
+    await screenUnder.answer(listed());
+    button('Done').focus();
+    press('Tab');
+    expect(document.activeElement).toBe(screen.getByTestId('plugins-host'));
+    press('Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(button('Done'));
+  });
+});

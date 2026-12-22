@@ -1,0 +1,120 @@
+/* The frame is top-aligned at 15vh, so this leaves a margin below it in any window. */
+.plugins {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(620px, calc(100vw - 32px));
+  max-height: calc(85vh - 16px);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* A fixed height: nothing that arrives or opens inside a review moves its buttons. */
+.plugins[data-review] {
+  height: min(640px, calc(85vh - 16px));
+}
+
+.plugins > h2 {
+  flex: none;
+  max-height: 30%;
+  overflow: auto;
+}
+
+.plugins__view {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.plugins__view[hidden] {
+  display: none;
+}
+
+.plugins__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-bottom: 12px;
+  overflow: auto;
+}
+
+.plugins .confirm-actions {
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.plugins h3,
+.plugins h4 {
+  margin: 12px 0 8px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.plugins .plugins__body p {
+  margin: 0 0 8px;
+}
+
+.plugins__field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin-block: 8px;
+}
+
+.plugins__field :is(input, select) {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  font: inherit;
+  color: var(--text);
+  background: var(--ink);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+}
+
+.plugins__list {
+  margin-block: 8px 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.plugins__row,
+.plugins__source {
+  margin-block: 8px;
+  padding: 8px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+}
+
+.plugins__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.plugins .plugins__body .plugins__prose {
+  white-space: pre-wrap;
+}
+
+/* Left to right in logical order, so right-to-left letters can't reorder a command's words. */
+.plugins .plugins__body .plugins__command {
+  direction: ltr;
+  unicode-bidi: bidi-override;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+}
+
+.plugins__problem {
+  color: var(--danger);
+}
+
+.plugins__note {
+  font-weight: 600;
+}
+
+.plugins__hint {
+  color: var(--text-muted);
+}
