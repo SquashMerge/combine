@@ -93,11 +93,6 @@ export function zoneAt(body: Rect, x: number, y: number): DropZone | null {
   return nearest[0];
 }
 
-/** The tab slot under x: how many of the tabs have their midpoint left of it. */
-export function tabSlotAt(tabRects: readonly Rect[], x: number): number {
-  return tabRects.filter((rect) => rect.left + rect.width / 2 < x).length;
-}
-
 /** The part of the body a drop in the zone fills: the matching half of it, or all of it. */
 export function zonePreview(body: Rect, zone: DropZone): Rect {
   const halfW = body.width / 2;
@@ -116,16 +111,70 @@ export function zonePreview(body: Rect, zone: DropZone): Rect {
   }
 }
 
-/** The line drawn at a tab slot: full bar height, on the boundary the tab would be inserted at. */
-export function slotPreview(bar: Rect, tabRects: readonly Rect[], index: number): Rect {
-  const before = tabRects[index - 1];
-  const after = tabRects[index];
+/** A row of a tab strip: a strip too narrow for its tabs wraps them onto further rows. */
+interface TabRow {
+  tabs: Rect[];
+  /** How many tabs the rows before this one hold. */
+  before: number;
+  top: number;
+  bottom: number;
+}
+
+function tabRows(tabRects: readonly Rect[]): TabRow[] {
+  const rows: TabRow[] = [];
+  tabRects.forEach((rect, i) => {
+    const row = rows[rows.length - 1];
+    if (row === undefined || rect.top >= (row.top + row.bottom) / 2) {
+      rows.push({ tabs: [rect], before: i, top: rect.top, bottom: rect.top + rect.height });
+      return;
+    }
+    row.tabs.push(rect);
+    row.top = Math.min(row.top, rect.top);
+    row.bottom = Math.max(row.bottom, rect.top + rect.height);
+  });
+  return rows;
+}
+
+/** The row at y, or the nearest one when y is between, above or below the rows. */
+function rowAt(rows: readonly TabRow[], y: number): TabRow | undefined {
+  const distance = (row: TabRow): number => Math.max(row.top - y, y - row.bottom, 0);
+  let nearest = rows[0];
+  for (const row of rows) {
+    if (nearest !== undefined && distance(row) < distance(nearest)) nearest = row;
+  }
+  return nearest;
+}
+
+/**
+ * The tab slot under (x, y): the tabs of the rows before the pointer's, and those of its row whose
+ * midpoint is left of it.
+ */
+export function tabSlotAt(tabRects: readonly Rect[], x: number, y: number): number {
+  const row = rowAt(tabRows(tabRects), y);
+  if (row === undefined) return 0;
+  return row.before + row.tabs.filter((rect) => rect.left + rect.width / 2 < x).length;
+}
+
+/**
+ * The line drawn at a tab slot, on the boundary the tab would be inserted at. On a strip of one row
+ * it takes the full bar height; on a wrapped one, the height of the row at y, so the slot that ends
+ * one row and starts the next is drawn where the pointer is.
+ */
+export function slotPreview(bar: Rect, tabRects: readonly Rect[], index: number, y: number): Rect {
+  const rows = tabRows(tabRects);
+  const row = rowAt(rows, y);
+  const tabs = row?.tabs ?? [];
+  const at = index - (row?.before ?? 0);
+  const before = tabs[at - 1];
+  const after = tabs[at];
   let x = bar.left;
   if (before !== undefined && after !== undefined) x = (before.left + before.width + after.left) / 2;
   else if (after !== undefined) x = after.left;
   else if (before !== undefined) x = before.left + before.width;
   const left = Math.min(Math.max(x - SLOT_LINE_PX / 2, bar.left), bar.left + bar.width - SLOT_LINE_PX);
-  return { left, top: bar.top, width: SLOT_LINE_PX, height: bar.height };
+  const { top, height } =
+    row !== undefined && rows.length > 1 ? { top: row.top, height: row.bottom - row.top } : bar;
+  return { left, top, width: SLOT_LINE_PX, height };
 }
 
 const NONE: MoveOutcome = { kind: 'none' };
@@ -191,7 +240,9 @@ function planTab(
 
   if (target.zone === 'tab') {
     const k = target.index;
-    if (!Number.isInteger(k) || k < 0 || k > to.panels.length) return NONE;
+    if (!Number.isInteger(k) || k < 0) return NONE;
+    // Past the end: the tile has lost a tab since the drop was aimed.
+    if (k > to.panels.length) return STALE;
     if (t === s) {
       if (k === at || k === at + 1) return NONE;
       return checked({
@@ -258,9 +309,8 @@ function planTile(
   const ops: LayoutOp[] = [];
   const requires: LayoutRequirement[] = [{ tile: s, exactly: from.panels }];
   if (target.zone === 'tab') {
-    if (!Number.isInteger(target.index) || target.index < 0 || target.index > to.panels.length) {
-      return NONE;
-    }
+    if (!Number.isInteger(target.index) || target.index < 0) return NONE;
+    if (target.index > to.panels.length) return STALE;
     base = target.index;
     requires.push({ tile: t, exactly: to.panels });
   } else if (target.zone === 'center') {

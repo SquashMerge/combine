@@ -70,6 +70,7 @@ import {
   terminalTabId,
   terminalTabLabel,
 } from '../model/terminalTabs';
+import type { DragSource, DropTarget } from '../model/tileDrop';
 import { AddTerminalMenu } from './AddTerminalMenu';
 import { ApproveSheet } from './ApproveSheet';
 import { busyKey, busyPanelsOf } from './busyPanels';
@@ -1418,6 +1419,26 @@ export function App({
     [changeSpaceState, layout, layoutEditable, selectSpace, selectedId],
   );
 
+  // A dropped tab or tile. Once applied, its destination shows it and becomes the focused tile; the
+  // keyboard focus stays where it is (#295).
+  const moveTo = useCallback(
+    (source: DragSource, target: DropTarget) => {
+      if (selected === null || !layoutEditable) return;
+      const space = selected;
+      layout.move(source, target, {
+        onApplied: (shows) => {
+          if (!mounted.current || selectedIdRef.current !== spaceKeyId(space)) return;
+          changeSpaceState(space, (state) => ({
+            ...state,
+            focusedTile: shows.tile,
+            activeTabs: dictWith(state.activeTabs, shows.tile, shows.panel),
+          }));
+        },
+      });
+    },
+    [changeSpaceState, layout, layoutEditable, selected],
+  );
+
   const openTerminal = useCallback(
     (space: SpaceKey, id: TermId) => {
       recordSelection(space, id);
@@ -2142,6 +2163,7 @@ export function App({
           onSplit={splitTile}
           onAddPanel={(tile) => selected !== null && openChooser(selected, tile, enterDown.current)}
           onClose={layout.close}
+          onMove={moveTo}
           onSetRatio={layout.setRatio}
           terminalPort={terminalPort}
           terminalTabs={terminalTabs}
