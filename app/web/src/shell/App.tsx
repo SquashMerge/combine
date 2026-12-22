@@ -1902,7 +1902,8 @@ export function App({
   function reportSpaceNotice(notice: SpaceNotice) {
     if (!mounted.current) return;
     const id = ++nextManagementId.current;
-    setSpaceNotices((current) => [{ id, notice }, ...current]);
+    setSpaceNotices((current) => [{ id, notice }, ...current.filter((entry) => !(
+      notice.list && entry.notice.list && entry.notice.target.hostId === notice.target.hostId))]);
   }
 
   function watchedForRecovery(question: EndQuestion): boolean {
