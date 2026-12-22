@@ -4,14 +4,10 @@
   display: flex;
   flex-direction: column;
   width: min(620px, calc(100vw - 32px));
-  max-height: calc(85vh - 16px);
+  /* A fixed height: nothing that arrives, opens or goes away moves the buttons at the bottom. */
+  height: min(640px, calc(85vh - 16px));
   overflow: hidden;
   overflow-wrap: anywhere;
-}
-
-/* A fixed height: nothing that arrives or opens inside a review moves its buttons. */
-.plugins[data-review] {
-  height: min(640px, calc(85vh - 16px));
 }
 
 .plugins > h2 {
@@ -32,15 +28,60 @@
 }
 
 .plugins__body {
-  flex: 1 1 auto;
+  /* No basis from the content: a long review must not shrink the lines pinned around it. */
+  flex: 1 1 0;
   min-height: 0;
   margin-bottom: 12px;
+  overflow: auto;
+}
+
+/* In a small window the host picker and the list scroll together above the buttons. */
+.plugins__scroll {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 0;
+  margin-bottom: 12px;
+  overflow: auto;
+}
+
+.plugins__scroll > .plugins__field {
+  flex: none;
+}
+
+.plugins__scroll > .plugins__body {
+  flex: 1 0 120px;
+  margin-bottom: 0;
+}
+
+.plugins__notice {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 40%;
+  margin-bottom: 8px;
   overflow: auto;
 }
 
 .plugins .confirm-actions {
   flex: none;
   flex-wrap: wrap;
+}
+
+/*
+ * Cancel stays at the left end and confirm at the right, on one row, so confirm is never where
+ * Cancel was while the review loaded.
+ */
+.plugins .plugins__review-actions {
+  flex-wrap: nowrap;
+  justify-content: space-between;
+}
+
+.plugins__review-actions button:first-child {
+  flex: none;
+}
+
+.plugins__review-actions button + button {
+  min-width: 0;
 }
 
 .plugins h3,
@@ -52,6 +93,10 @@
 
 .plugins .plugins__body p {
   margin: 0 0 8px;
+}
+
+.plugins .plugins__notice p {
+  margin: 0 0 4px;
 }
 
 .plugins__field {
@@ -93,7 +138,7 @@
   margin-top: 8px;
 }
 
-.plugins .plugins__body .plugins__prose {
+.plugins .plugins__prose {
   white-space: pre-wrap;
 }
 

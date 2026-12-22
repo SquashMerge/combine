@@ -45,8 +45,18 @@ const outdatedText = (host: string) =>
 const unavailableText = (host: string) => `Combine couldn't read plugins on ${host}. Nothing was changed. Try again.`;
 const unknownText = (host: string) =>
   `Combine lost contact before ${host} answered. The change may or may not have been made. Check the list.`;
+const unclearText = (host: string) =>
+  `Combine didn't get a clear answer from ${host}. The change may or may not have been made. Check the list.`;
+const reconnectedText = (host: string) => `${host}'s connection changed. Nothing was sent. Review it again.`;
 
-function refusalLines(host: string, code: PluginRefusalCode, message: string | null, heading: string): string[] {
+function tooLargeText(host: string, uninstall: boolean, confirmed: boolean): string {
+  const commands = uninstall ? 'combine plugin uninstall' : 'combine plugin install or combine approvals';
+  return `This is too large to show here.${confirmed ? ' Nothing was done.' : ''} On ${host}, use ${commands} instead.`;
+}
+
+function refusalLines(
+  host: string, code: PluginRefusalCode, message: string | null, heading: string, uninstall = false,
+): string[] {
   switch (code) {
     case 'changed':
       return [`Something changed on ${host} since you opened this. Nothing was done. Review it again.`];
@@ -55,7 +65,7 @@ function refusalLines(host: string, code: PluginRefusalCode, message: string | n
     case 'busy':
       return [busyText(host)];
     case 'too_large':
-      return [`This is too large to show here. On ${host}, use combine plugin install or combine approvals instead.`];
+      return [tooLargeText(host, uninstall, false)];
     case 'unavailable':
       return [unavailableText(host)];
     case 'update_combine':
@@ -66,7 +76,10 @@ function refusalLines(host: string, code: PluginRefusalCode, message: string | n
 }
 
 /** A refused confirm. `unavailable` and `update_combine` were sent to change something and didn't. */
-function confirmRefusalLines(host: string, code: PluginRefusalCode, message: string | null): string[] {
+function confirmRefusalLines(
+  host: string, code: PluginRefusalCode, message: string | null, uninstall: boolean,
+): string[] {
+  if (code === 'too_large') return [tooLargeText(host, uninstall, true)];
   const heading = `Can't do that on ${host}.`;
   if (code === 'unavailable') return [heading, 'Nothing was done. Try again.'];
   if (code === 'update_combine') return [heading, `Nothing was done. ${outdatedText(host)}`];
@@ -76,7 +89,11 @@ function confirmRefusalLines(host: string, code: PluginRefusalCode, message: str
 /** A list or preview that got no answer. It changes nothing, whatever reached the host. */
 function readFailureLines(host: string, error: unknown): string[] {
   if (!(error instanceof ManagementFailure) || error.effect !== 'not_sent') return [unavailableText(host)];
-  return error.code === 'busy' ? [busyText(host)] : [`Nothing was sent. ${error.message}`];
+  return error.code === 'busy' ? [busyText(host)] : notSentLines(host, error);
+}
+
+function notSentLines(host: string, error: ManagementFailure): string[] {
+  return [error.code === 'host_changed' ? reconnectedText(host) : `Nothing was sent. ${error.message}`];
 }
 
 export interface PluginsNotice {
@@ -85,9 +102,11 @@ export interface PluginsNotice {
   error: boolean;
 }
 
-function Lines({ lines, error }: { lines: readonly string[]; error: boolean }) {
+/** `pinned` lines stay out of the scrolling text, so no scroll position can hide them. */
+function Lines({ lines, error, pinned = false }: { lines: readonly string[]; error: boolean; pinned?: boolean }) {
+  const className = [pinned && 'plugins__notice', error && 'plugins__problem'].filter(Boolean).join(' ');
   return (
-    <div className={error ? 'plugins__problem' : undefined} role={error ? 'alert' : 'status'}>
+    <div className={className || undefined} role={error ? 'alert' : 'status'} tabIndex={pinned ? 0 : undefined}>
       {lines.map((line, index) => <p key={index} className="plugins__prose">{visible(line, true)}</p>)}
     </div>
   );
@@ -101,7 +120,9 @@ const ARROW_SCROLL_PX = 40;
 /** The arrows move between the list's actions, and otherwise scroll the dialog's text. */
 function onArrow(event: KeyboardEvent, frame: HTMLElement, asking: boolean): void {
   const target = event.target as HTMLElement;
-  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || target.matches('input, select, textarea')) return;
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  // These take the arrows themselves; a focused notice scrolls its own text.
+  if (target.matches('input, select, textarea, .plugins__notice')) return;
   const down = event.key === 'ArrowDown';
   const options = asking ? [] : [...frame.querySelectorAll<HTMLElement>('[data-plugins-option]')];
   if (options.length > 0) {
@@ -167,7 +188,6 @@ function Frame({ title, description, onEscape, children }: {
       <section
         ref={frame}
         className="confirm-close plugins"
-        data-review={asking || undefined}
         data-testid={asking ? 'plugins-review' : 'plugins-screen'}
         role={asking ? 'alertdialog' : 'dialog'}
         aria-modal="true"
@@ -200,6 +220,15 @@ interface PluginsProps {
   onDismiss(): void;
 }
 
+/** The folder field, kept while a reconnect replaces the screen around it. */
+interface FolderDraft {
+  text: string;
+  focused: boolean;
+  selection: [number, number];
+}
+
+const noFolder = (): FolderDraft => ({ text: '', focused: false, selection: [0, 0] });
+
 /** The Plugins screen: what a chosen host has installed, and every change to it through a review. */
 export function Plugins(props: PluginsProps) {
   const { snapshot, onDismiss } = props;
@@ -207,6 +236,7 @@ export function Plugins(props: PluginsProps) {
   const [notice, setNotice] = useState<PluginsNotice | null>(null);
   const opening = useRef(props.initialReview);
   const hostSelect = useRef<HTMLSelectElement>(null);
+  const folder = useRef(noFolder());
   const host = snapshot.hosts.find((entry) => entry.hostId === choice.hostId);
   const target = pluginHostTarget(host);
   const key = JSON.stringify([choice.revision, target?.expected.connectionNumber ?? null]);
@@ -230,13 +260,14 @@ export function Plugins(props: PluginsProps) {
         onChange={(event) => {
           const hostId = snapshot.hosts.find((entry) => entry.hostId === event.target.value)?.hostId ?? null;
           opening.current = null;
+          folder.current = noFolder();
           setNotice(null);
           setChoice((current) => ({ hostId, revision: current.revision + 1 }));
         }}
       >
         <option value="">Choose a host</option>
         {snapshot.hosts.map((entry) => entry.hostId === null ? null : (
-          <option key={entry.hostId} value={entry.hostId}>{entry.name}</option>
+          <option key={entry.hostId} value={entry.hostId}>{visible(entry.name)}</option>
         ))}
       </select>
     </label>
@@ -247,10 +278,15 @@ export function Plugins(props: PluginsProps) {
     return (
       <Frame key={key} title="Plugins" onEscape={onDismiss}>
         <div className="plugins__view">
-          {selector}
-          <div className="plugins__body" data-plugins-scroll="">
-            {shown !== null && <Lines lines={shown.lines} error={shown.error} />}
-            {host !== undefined && <p role="status"><Host value={host.name} /> is not connected.</p>}
+          {shown !== null && <Lines lines={shown.lines} error={shown.error} pinned />}
+          <div className="plugins__scroll">
+            {selector}
+            <div className="plugins__body" data-plugins-scroll="">
+              {host !== undefined && <p role="status"><Host value={host.name} /> is not connected.</p>}
+              {host !== undefined && (folder.current.focused || folder.current.text !== '') && (
+                <FolderForm hostName={host.name} draft={folder.current} connected={null} />
+              )}
+            </div>
           </div>
           <div className="confirm-actions"><button type="button" onClick={onDismiss}>Done</button></div>
         </div>
@@ -265,6 +301,7 @@ export function Plugins(props: PluginsProps) {
       hostName={host.name}
       connectionNumber={target.expected.connectionNumber}
       selector={selector}
+      folder={folder.current}
       notice={shown}
       onNotice={setNotice}
       takeOpening={() => {
@@ -292,13 +329,14 @@ type HostPluginsProps = Pick<PluginsProps, 'currentHosts' | 'isOpen' | 'enterHel
   hostName: string;
   connectionNumber: string;
   selector: ReactNode;
+  folder: FolderDraft;
   notice: PluginsNotice | null;
   onNotice(notice: PluginsNotice | null): void;
   takeOpening(): PluginsOpening | null;
 };
 
 function HostPlugins({
-  hostId, hostName, connectionNumber, currentHosts, isOpen, enterHeld, port, selector, notice,
+  hostId, hostName, connectionNumber, currentHosts, isOpen, enterHeld, port, selector, folder, notice,
   onNotice, onDismiss, takeOpening,
 }: HostPluginsProps) {
   const name = visible(hostName);
@@ -308,8 +346,6 @@ function HostPlugins({
   const [asked, setAsked] = useState<Asked | null>(null);
   const [pending, setPending] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [folder, setFolder] = useState('');
-  const [badFolder, setBadFolder] = useState(false);
   const live = useRef(true);
   const serial = useRef(0);
   const listRead = useRef<AbortController | null>(null);
@@ -321,7 +357,6 @@ function HostPlugins({
   const cancel = useRef<HTMLButtonElement>(null);
   const done = useRef<HTMLButtonElement>(null);
   const summary = useId();
-  const folderProblem = useId();
   const asking = asked !== null;
   const isLive = () => live.current && isOpen();
 
@@ -388,7 +423,8 @@ function HostPlugins({
       else if (outcome.type === 'refused') {
         // The list may be behind what made the host refuse.
         stale.current = true;
-        answer({ type: 'failed', lines: refusalLines(name, outcome.code, outcome.message, heading) });
+        const lines = refusalLines(name, outcome.code, outcome.message, heading, of.type === 'uninstall');
+        answer({ type: 'failed', lines });
       }
     }, (error: unknown) => {
       if (current()) answer({ type: 'failed', lines: readFailureLines(name, error) });
@@ -442,10 +478,10 @@ function HostPlugins({
         return;
       case 'refused':
         if (outcome.code === 'busy') setBusy(true);
-        else finish(confirmRefusalLines(name, outcome.code, outcome.message), true);
+        else finish(confirmRefusalLines(name, outcome.code, outcome.message, review.type === 'uninstall'), true);
         return;
       default:
-        finish([unknownText(name)], true);
+        finish([targetNow() === null ? unknownText(name) : unclearText(name)], true);
     }
   }
 
@@ -456,7 +492,7 @@ function HostPlugins({
     const { of, reply: { offer, review } } = asked;
     const target = targetNow();
     if (target === null) {
-      finish(['Nothing was sent. This request is no longer current.'], true);
+      finish([reconnectedText(name)], true);
       return;
     }
     confirming.current = true;
@@ -471,9 +507,11 @@ function HostPlugins({
       settled(of, review, outcome);
     }, (error: unknown) => {
       settle();
-      if (!(error instanceof ManagementFailure) || error.effect === 'unknown') finish([unknownText(name)], true);
-      else if (error.code === 'busy') setBusy(true);
-      else finish([`Nothing was sent. ${error.message}`], true);
+      if (!(error instanceof ManagementFailure) || error.effect === 'unknown') {
+        const lost = (error instanceof ManagementFailure && error.code === 'disconnected') || targetNow() === null;
+        finish([lost ? unknownText(name) : unclearText(name)], true);
+      } else if (error.code === 'busy') setBusy(true);
+      else finish(notSentLines(name, error), true);
     });
   }
 
@@ -507,7 +545,11 @@ function HostPlugins({
 
   // A reload can take away the focused row. The focus moves only if it is then nowhere.
   useLayoutEffect(() => {
-    if (!asking && list !== null && document.activeElement === document.body) done.current?.focus();
+    if (asking || list === null) return;
+    const focused = document.activeElement;
+    if (focused === document.body) done.current?.focus();
+    // The rows arrive above the folder field, which a reconnect may have left focused.
+    else if (focused?.matches('[data-testid="plugins-folder"]')) focused.scrollIntoView?.({ block: 'nearest' });
   }, [list]);
 
   // As in ConfirmDialog, the key that opened the question cannot answer it.
@@ -528,12 +570,6 @@ function HostPlugins({
     };
   }, [asking]);
 
-  function reviewFolder(button: HTMLElement | null, keyHeld: boolean) {
-    const path = folder.trim();
-    setBadFolder(!isPluginFolder(path));
-    if (isPluginFolder(path)) ask({ type: 'folder', folder: path }, button, keyHeld);
-  }
-
   const view = asked === null ? null : reviewView(asked, name, pending);
   return (
     <Frame
@@ -542,52 +578,19 @@ function HostPlugins({
       onEscape={asked === null ? onDismiss : () => { if (!confirming.current) closeReview(); }}
     >
       <div className="plugins__view" hidden={asking}>
-        {selector}
-        <div className="plugins__body" data-plugins-scroll="" role="region" aria-label="Plugin list" tabIndex={0}>
-          {notice !== null && !asking && <Lines lines={notice.lines} error={notice.error} />}
-          {reading && <p role="status">Reading plugins on <Host value={hostName} />…</p>}
-          {listProblem !== null && <Lines lines={listProblem} error />}
-          {list !== null && <PluginList list={list} hostName={hostName} askOn={askOn} />}
-          <form
-            className="plugins__folder"
-            onSubmit={(event) => {
-              event.preventDefault();
-              reviewFolder(event.currentTarget.querySelector('button'), false);
-            }}
-          >
-            <h3>Install from a folder</h3>
-            <label className="plugins__field">
-              <span>Folder on <Host value={hostName} /></span>
-              <input
-                data-testid="plugins-folder"
-                placeholder="/path/to/plugin"
-                value={folder}
-                aria-invalid={badFolder}
-                aria-describedby={badFolder ? folderProblem : undefined}
-                onChange={(event) => {
-                  setFolder(event.target.value);
-                  setBadFolder(false);
-                }}
-                onKeyDown={(event) => {
-                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
-                  event.preventDefault();
-                  if (!event.repeat) reviewFolder(event.currentTarget, true);
-                }}
-              />
-            </label>
-            <button
-              type="button"
-              data-testid="plugins-folder-review"
-              onClick={(event) => reviewFolder(event.currentTarget, event.detail === 0 && enterHeld())}
-            >
-              Review
-            </button>
-            {badFolder && (
-              <p className="plugins__problem" role="alert" id={folderProblem}>
-                Enter the full path of a folder on <Host value={hostName} />, starting with /.
-              </p>
-            )}
-          </form>
+        {notice !== null && !asking && <Lines lines={notice.lines} error={notice.error} pinned />}
+        <div className="plugins__scroll">
+          {selector}
+          <div className="plugins__body" data-plugins-scroll="" role="region" aria-label="Plugin list" tabIndex={0}>
+            {reading && <p role="status">Reading plugins on <Host value={hostName} />…</p>}
+            {listProblem !== null && <Lines lines={listProblem} error />}
+            {list !== null && <PluginList list={list} hostName={hostName} askOn={askOn} />}
+            <FolderForm
+              hostName={hostName}
+              draft={folder}
+              connected={{ enterHeld, review: (path, button, keyHeld) => ask({ type: 'folder', folder: path }, button, keyHeld) }}
+            />
+          </div>
         </div>
         <div className="confirm-actions">
           <button type="button" data-testid="plugins-reload" onClick={() => { onNotice(null); load(); }}>Reload list</button>
@@ -596,13 +599,13 @@ function HostPlugins({
       </div>
       {view !== null && asked !== null && (
         <div className="plugins__view" key={asked.serial}>
+          {notice !== null && <Lines lines={notice.lines} error={notice.error} pinned />}
           <div className="plugins__body" data-plugins-scroll="" role="region" aria-label="Review details" tabIndex={0}>
-            {notice !== null && <Lines lines={notice.lines} error={notice.error} />}
             <div id={summary}>{view.summary}</div>
             {view.body}
-            {busy && <Lines lines={[busyText(name)]} error />}
           </div>
-          <div className="confirm-actions">
+          {busy && <Lines lines={[busyText(name)]} error pinned />}
+          <div className="confirm-actions plugins__review-actions">
             <button
               ref={cancel}
               type="button"
@@ -629,6 +632,89 @@ function HostPlugins({
         </div>
       )}
     </Frame>
+  );
+}
+
+function FolderForm({ hostName, draft, connected }: {
+  hostName: string;
+  draft: FolderDraft;
+  /** Null while the host is not connected: the field stays, with nothing to ask. */
+  connected: {
+    enterHeld(): boolean;
+    review(path: string, button: HTMLElement | null, keyHeld: boolean): void;
+  } | null;
+}) {
+  const [folder, setFolder] = useState(draft.text);
+  const [bad, setBad] = useState(false);
+  const field = useRef<HTMLInputElement>(null);
+  const problem = useId();
+
+  useLayoutEffect(() => {
+    const input = field.current!;
+    if (draft.focused) {
+      input.focus();
+      input.setSelectionRange(...draft.selection);
+    }
+    return () => { draft.selection = [input.selectionStart ?? 0, input.selectionEnd ?? 0]; };
+  }, []);
+
+  function review(button: HTMLElement | null, keyHeld: boolean) {
+    if (connected === null) return;
+    const path = folder.trim();
+    setBad(!isPluginFolder(path));
+    if (isPluginFolder(path)) connected.review(path, button, keyHeld);
+  }
+
+  return (
+    <form
+      className="plugins__folder"
+      onSubmit={(event) => {
+        event.preventDefault();
+        review(event.currentTarget.querySelector('button'), false);
+      }}
+    >
+      <h3>Install from a folder</h3>
+      <label className="plugins__field">
+        <span>Folder on <Host value={hostName} /></span>
+        <input
+          ref={field}
+          data-testid="plugins-folder"
+          placeholder="/path/to/plugin"
+          value={folder}
+          aria-invalid={bad}
+          aria-describedby={bad ? problem : undefined}
+          onFocus={() => { draft.focused = true; }}
+          onBlur={(event) => {
+            // A window that goes to the background blurs the field but leaves it focused.
+            if (event.target !== document.activeElement) draft.focused = false;
+          }}
+          onChange={(event) => {
+            draft.text = event.target.value;
+            setFolder(event.target.value);
+            setBad(false);
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+            event.preventDefault();
+            if (!event.repeat) review(event.currentTarget, true);
+          }}
+        />
+      </label>
+      {connected !== null && (
+        <button
+          type="button"
+          data-testid="plugins-folder-review"
+          onClick={(event) => review(event.currentTarget, event.detail === 0 && connected.enterHeld())}
+        >
+          Review
+        </button>
+      )}
+      {bad && (
+        <p className="plugins__problem" role="alert" id={problem}>
+          Enter the full path of a folder on <Host value={hostName} />, starting with /.
+        </p>
+      )}
+    </form>
   );
 }
 
@@ -841,11 +927,16 @@ function reviewView({ of, reply }: Asked, hostName: string, pending: boolean): R
         {review.removed_panels.length > 0 && <p>Removed: <Names values={review.removed_panels} /></p>}
         {review.sources.length > 0 && (
           <>
-            <p>What it runs on {hostName}:</p>
+            <p>What it runs on {hostName} ({plural(review.sources.length, 'source')}):</p>
             <Sources sources={review.sources} hostName={hostName} installsOnly={installsOnly} />
           </>
         )}
-        {installsOnly && unapproved && <p>Sources aren't approved here. You'll review them next.</p>}
+        {installsOnly && unapproved && (
+          <p>
+            {offer === null ? "Its sources aren't approved yet. Use Review sources in the list."
+              : "Sources aren't approved here. You'll review them next."}
+          </p>
+        )}
         <Unchecked names={review.unchecked} />
         {review.notes.map((note, index) => (
           <p key={index} className="plugins__note">
@@ -923,11 +1014,14 @@ function EnvNames({ source, hostName, approving }: { source: SourceReview; hostN
   const one = names.length === 0;
   const command = source.kind === 'cli' ? 'combine approvals list'
     : `combine approvals mcp approve ${visible(source.label)}`;
+  // A source to be added or replaced gets new values, so the saved ones aren't what is approved.
+  const saved = source.state !== 'add' && source.state !== 'replace';
   return (
     <p>
       Also sets <bdi>{one ? last : `${names.join(', ')} and ${last}`}</bdi>. Combine doesn't show{' '}
-      {one ? 'its value' : 'their values'} here. To see {one ? 'it' : 'them'}, run <code>{command}</code> on {hostName}.
-      {approving && ' Approving covers the values saved there now.'}
+      {one ? 'its value' : 'their values'} here.
+      {saved && <> To see {one ? 'it' : 'them'}, run <code>{command}</code> on {hostName}.</>}
+      {saved && approving && ' Approving covers the values saved there now.'}
     </p>
   );
 }
@@ -975,12 +1069,15 @@ function SourceBlock({ source, hostName, installsOnly }: {
       ) : state === 'add_tools' ? (
         <>
           <p>The server is already approved.</p>
-          {tools(installsOnly ? 'Not approved tools' : "You're approving these tools", unapproved)}
+          {tools(installsOnly ? 'Tools not approved yet' : "You're approving these tools", unapproved)}
           {tools('Already approved tools', approved)}
         </>
       ) : installsOnly ? (
         <>
-          <p>{state === 'approve_changed' ? "It changed since it was approved. It isn't approved." : 'Not approved.'}</p>
+          <p>
+            {state === 'approve_changed' ? 'It changed since it was approved, so it needs your approval again.'
+              : 'Not approved.'}
+          </p>
           {tools('Its tools', all)}
         </>
       ) : (
