@@ -1815,6 +1815,8 @@ export function App({
     returnManagementFocus.current = managementViewRef.current?.opener ?? managementTrigger.current;
     managementViewRef.current = null;
     setManagementView(null);
+    // A plain success was already shown in the view. Failures, and results that arrive later, stay in the rail.
+    setSpaceNotices((current) => current.filter(({ notice }) => notice.error));
   }
 
   function reportSpaceNotice(notice: SpaceNotice) {

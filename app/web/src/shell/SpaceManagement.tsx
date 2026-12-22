@@ -8,6 +8,7 @@ import {
   type ManagementWrite, type RemainingSession, ManagementFailure,
   isManagementDirectory, managementTarget, managementTargetIsCurrent,
 } from '../model/spaceManagement';
+import { folderName } from '../model/space';
 import { type EndQuestion, recoveryEndQuestion } from './endQuestion';
 import './spaceManagement.css';
 
@@ -52,7 +53,7 @@ export function DependentEndList({ dependents, label }: { dependents: readonly D
       <p>{label}</p>
       <ul className="space-management__list" aria-label={label}>
         {dependents.map(({ terminal, space_name }) => (
-          <li key={terminal.id}><TerminalEndName terminal={terminal} /> · {space_name}</li>
+          <li key={terminal.id}><TerminalEndName terminal={terminal} /> · {space_name || UNNAMED}</li>
         ))}
       </ul>
     </>
@@ -108,8 +109,17 @@ function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const UNNAMED = 'Unnamed space';
+
+/** As the rail names it: herdr's name, else the folder's. Herdr can store a space with neither. */
+function spaceTitle(space: ManagedSpace) {
+  return space.name || (space.folder === '' ? UNNAMED : folderName(space.folder));
+}
+
+const spaceFolder = (space: ManagedSpace) => space.folder || 'No folder';
+
 function spaceLabel(space: ManagedSpace) {
-  return `${space.name} (${space.folder}, ${space.id})`;
+  return `${spaceTitle(space)} (${spaceFolder(space)})`;
 }
 
 const refreshAdvice = 'Refresh spaces on this host to check before taking another action.';
@@ -132,7 +142,7 @@ function writeNotice(origin: Origin, op: ManagementWrite, label: string, reply: 
     case 'refused':
       return notice(`Could not ${writeVerb(op)} ${label}. No change was made. ${reply.message}`);
     case 'created':
-      return notice(`Created ${name} and started its shell.`, false);
+      return notice(`Created space ${spaceTitle(reply.space)} in ${spaceFolder(reply.space)} and started a shell.`, false);
     case 'closed':
       return notice(`Closed ${name}. ${sessionCount(reply.ended_count)} resolved.`, false);
     case 'shell_started':
@@ -426,7 +436,7 @@ function HostManagement({
     setDirectory(null);
   }
 
-  function browse(value: string) {
+  function browse(value: string, found?: (directory: Directory) => void) {
     changePath(value);
     if (!isManagementDirectory(value)) {
       setBrowseError('Enter an absolute folder path on this host (at most 4,096 bytes).');
@@ -436,6 +446,7 @@ function HostManagement({
       if (reply.type === 'directory') {
         folderProof.current = reply;
         setDirectory(reply);
+        found?.(reply);
       }
     }, setBrowseError);
   }
@@ -460,7 +471,7 @@ function HostManagement({
       setPreview({ space: reply.space, receipt: reply });
     }, (message) => {
       cancelPreview();
-      report(`Could not preview closing ${space.name} (${space.id}). ${message}`);
+      report(`Could not preview closing ${spaceLabel(space)}. ${message}`);
     });
   }
 
@@ -473,7 +484,7 @@ function HostManagement({
       offerDeadline.current = deadline;
       startOffer.current = reply;
       setInspection(reply);
-    }, (message) => report(`Could not inspect ${space.name} (${space.id}). ${message}`));
+    }, (message) => report(`Could not inspect ${spaceLabel(space)}. ${message}`));
   }
 
   useEffect(() => {
@@ -519,7 +530,8 @@ function HostManagement({
         }
         if (reply?.type === 'created' || reply?.type === 'create_incomplete') {
           setMode('manage');
-          done.current?.focus();
+          // Scrolling down to Done would hide the result at the top.
+          done.current?.focus({ preventScroll: true });
         }
         else if (reply?.type === 'closed' || reply?.type === 'close_incomplete' || reply?.type === 'shell_started') refresh();
       }
@@ -527,21 +539,25 @@ function HostManagement({
   }
 
   function create() {
-    const proof = folderProof.current;
     const trimmed = name.trim();
     if (trimmed === '' || new TextEncoder().encode(trimmed).length > 256 || /\p{Cc}/u.test(trimmed)) {
       setNameError('Enter a name of 1–256 bytes without control characters.');
-    } else if (proof !== null && proof.path === path) {
-      void write({ type: 'create', folder: proof.path, name: trimmed }, () => folderProof.current === proof,
-        `${trimmed} (${proof.path})`);
+      return;
     }
+    const send = (proof: Directory) => void write(
+      { type: 'create', folder: proof.path, name: trimmed }, () => folderProof.current === proof,
+      `${trimmed} (${proof.path})`);
+    const proof = folderProof.current;
+    // A typed folder is checked first, so Create works without a separate Browse.
+    if (proof !== null && proof.path === path) send(proof);
+    else browse(path, send);
   }
 
   const enabled = !writing && readType === null;
   const parentPath = directory?.parent ?? null;
   return (
     <ManagementDialog
-      title={preview !== null ? `Close ${preview.space.name}?` : mode === 'new' ? 'New space' : 'Manage spaces'}
+      title={preview !== null ? `Close ${spaceTitle(preview.space)}?` : mode === 'new' ? 'New space' : 'Manage spaces'}
       {...(asking ? { description: closeWarning } : {})}
       onEscape={asking ? cancelPreview : onDismiss}
     >
@@ -555,6 +571,7 @@ function HostManagement({
               Name
               <input data-testid="space-name" disabled={writing} value={name} aria-invalid={nameError !== null}
                 aria-describedby={nameError !== null ? nameMessage : undefined} onChange={(event) => {
+                  if (readType === 'browse') stopRead();
                   setName(event.target.value);
                   setNameError(null);
                 }} />
@@ -602,8 +619,8 @@ function HostManagement({
                   const blocked = shellRecovery.block(target, space.id);
                   return (
                     <li className="space-management__row" key={space.id} data-space-id={space.id}>
-                      <b>{space.name}</b>
-                      <span>{space.folder} · <code>{space.id}</code></span>
+                      <b>{spaceTitle(space)}</b>
+                      <span>{spaceFolder(space)}</span>
                       <div className="space-management__toolbar">
                         <button type="button" disabled={!enabled || blocked !== null} onClick={() => inspect(space)}>Inspect</button>
                         <button type="button" disabled={!enabled} onClick={(event) =>
@@ -613,7 +630,7 @@ function HostManagement({
                       {inspection?.space.id === space.id && blocked === null && (
                         inspection.offer !== null ? (
                           <div>
-                            <p>{inspection.space.folder} has no live sessions in this space.</p>
+                            <p>{spaceFolder(inspection.space)} has no live sessions in this space.</p>
                             <button type="button" data-testid="space-start-shell" disabled={!enabled} onClick={() => {
                               const offer = inspection.offer;
                               if (offer !== null) void write({ type: 'start_shell', space: inspection.space.id, offer },
@@ -634,13 +651,13 @@ function HostManagement({
         <div className="confirm-actions">
           <button ref={done} type="button" onClick={onDismiss}>Done</button>
           {mode === 'new' && (
-            <button type="button" data-testid="space-create" disabled={!enabled || directory === null} onClick={create}>Create</button>
+            <button type="button" data-testid="space-create" disabled={!enabled} onClick={create}>Create</button>
           )}
         </div>
       </div>
       {preview !== null && (
         <div className="space-management__preview">
-          <p>{hostName} · {preview.space.folder} · <code>{preview.space.id}</code></p>
+          <p>{hostName} · {spaceFolder(preview.space)}</p>
           <p id={closeWarning}>Closing this space will end the listed terminal sessions.</p>
           {receipt === undefined ? <p role="status">Checking which terminal sessions would end…</p> : (
             <>
@@ -784,8 +801,9 @@ export function SpaceManagementNotice({
     }
   }
 
+  // Not a section: the rail styles its own sections, one per host.
   return (
-    <section className="space-management-notice" data-testid="space-management-notice">
+    <div className="space-management-notice" data-testid="space-management-notice">
       <p role={error ? 'alert' : 'status'}><b>{hostName}:</b> {message}</p>
       <div hidden={messageOnly}>
         {remaining !== undefined && (
@@ -841,6 +859,6 @@ export function SpaceManagementNotice({
           <button type="button" onClick={onDismiss}>Dismiss notice</button>
         </div>
       </div>
-    </section>
+    </div>
   );
 }
