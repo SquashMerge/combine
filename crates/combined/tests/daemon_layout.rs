@@ -18,7 +18,9 @@ use combine_protocol::{
 };
 use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{encode_layout, parse_layout, LayoutTiming, LAYOUT_FILE};
-use combined::model::{SpaceId, SpaceLayout, SplitDir, SplitNode, Tile, TileId};
+use combined::model::{
+    LayoutTab, LayoutTabId, SpaceId, SpaceLayout, SplitDir, SplitNode, Tile, TileId,
+};
 use combined::testing::{MemoryFileStore, ANSWER_WAIT};
 use daemon_support::{
     layout_server, refuse_default_herdr_core, seed_project_terminal, wait_until, LayoutServer,
@@ -238,15 +240,20 @@ fn model_tile(id: &str) -> SplitNode {
 
 /// The bytes of a two-tile layout with the given ratio, as someone else would write them.
 fn outside_layout(ratio: f64) -> Vec<u8> {
+    let root = SplitNode::Split(combined::model::Split {
+        dir: SplitDir::H,
+        ratio,
+        a: Box::new(model_tile("main")),
+        b: Box::new(model_tile("side")),
+        extra: Map::new(),
+    });
     let layout = SpaceLayout {
-        version: 1,
-        root: SplitNode::Split(combined::model::Split {
-            dir: SplitDir::H,
-            ratio,
-            a: Box::new(model_tile("main")),
-            b: Box::new(model_tile("side")),
+        tabs: vec![LayoutTab {
+            id: LayoutTabId::main(),
+            name: None,
+            root,
             extra: Map::new(),
-        }),
+        }],
         extra: Map::new(),
     };
     encode_layout(&layout).unwrap()
@@ -260,7 +267,7 @@ fn root_ratio(root: &LayoutNode) -> f64 {
 }
 
 fn stored_ratio(layout: &SpaceLayout) -> f64 {
-    match &layout.root {
+    match &layout.tabs[0].root {
         SplitNode::Split(split) => split.ratio,
         SplitNode::Tile(_) => panic!("the root is a tile"),
     }
@@ -315,7 +322,7 @@ fn split_tile_new_first_batch_applies_atomically() {
         "one batch has one reply"
     );
     assert!(env.server.server.shutdown().is_none());
-    let SplitNode::Split(stored) = env.stored().root else {
+    let SplitNode::Split(stored) = env.stored().tabs[0].root.clone() else {
         panic!("the root is a tile");
     };
     let SplitNode::Tile(first) = *stored.a else {

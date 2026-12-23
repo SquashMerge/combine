@@ -42,8 +42,8 @@ pub use events::{
 };
 pub use kind_id::{valid_kind_name, KindId, KindRef};
 pub use layout::{
-    InvalidId, LayoutRevision, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId,
-    ACTIVE_TERMINAL_TAB,
+    InvalidId, LayoutRevision, LayoutTab, LayoutTabId, PanelId, SpaceLayout, Split, SplitDir,
+    SplitNode, Tile, TileId, ACTIVE_TERMINAL_TAB,
 };
 pub use names::{
     folder_name, group_space_name, plain_name, terminal_name, NAME_LABEL, NAME_LABEL_MAX_BYTES,

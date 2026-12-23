@@ -915,7 +915,7 @@ impl DetailWorld<'_> {
             .ok_or(DetailOutcome::NotReady)?;
         match self
             .selections
-            .detail_pin(space, key, &layout.root, self.panels, |panel| {
+            .detail_pin(space, key, layout, self.panels, |panel| {
                 destination.map_or(Some(true), |destination| {
                     self.scheduler.related_detail_pin(space, panel, destination)
                 })
@@ -11713,6 +11713,7 @@ mod tests {
                     revision,
                     vec![LayoutOp::RemovePanel {
                         panel: PanelId::new("linked").unwrap(),
+                        tile: None,
                     }],
                     now,
                 )

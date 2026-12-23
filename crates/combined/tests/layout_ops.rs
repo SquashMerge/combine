@@ -6,7 +6,9 @@ use combined::core::{
     apply_ops, default_layout, diff_fields, encode_layout, identity_origins, validate_layout,
     AppliedOps, FieldPath, LayoutError, LayoutOp, SplitKey, LAYOUT_MAX_BYTES, LAYOUT_MAX_DEPTH,
 };
-use combined::model::{PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId};
+use combined::model::{
+    LayoutTab, LayoutTabId, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId,
+};
 use serde_json::{json, Map};
 
 fn t(id: &str) -> TileId {
@@ -38,8 +40,12 @@ fn split(ratio: f64, a: SplitNode, b: SplitNode) -> SplitNode {
 
 fn layout(root: SplitNode) -> SpaceLayout {
     SpaceLayout {
-        version: 1,
-        root,
+        tabs: vec![LayoutTab {
+            id: LayoutTabId::main(),
+            name: None,
+            root,
+            extra: Map::new(),
+        }],
         extra: Map::new(),
     }
 }
@@ -78,7 +84,7 @@ fn set_active_touches_tile_active() {
     )
     .unwrap();
     assert_eq!(
-        tile_of(&applied.layout.root, "a").unwrap().active,
+        tile_of(&applied.layout.tabs[0].root, "a").unwrap().active,
         Some(p("p3"))
     );
     assert_eq!(
@@ -107,7 +113,7 @@ fn set_ratio_addresses_split_by_leaf_set() {
         ratio: 0.8,
     };
     let applied = apply(&nested, &[op]).unwrap();
-    let SplitNode::Split(root) = &applied.layout.root else {
+    let SplitNode::Split(root) = &applied.layout.tabs[0].root else {
         panic!("split")
     };
     assert_eq!(root.ratio, 0.5);
@@ -132,15 +138,16 @@ fn set_ratio_addresses_split_by_leaf_set() {
 #[test]
 fn move_panel_updates_both_tiles_and_rule_r() {
     let op = LayoutOp::MovePanel {
+        from: None,
         panel: p("p2"),
         to_tile: t("b"),
         index: 0,
     };
     let applied = apply(&two_tiles(), &[op]).unwrap();
-    let a = tile_of(&applied.layout.root, "a").unwrap();
+    let a = tile_of(&applied.layout.tabs[0].root, "a").unwrap();
     assert_eq!(a.panels, vec![p("p1"), p("p3")]);
     assert_eq!(a.active, Some(p("p3")));
-    let b = tile_of(&applied.layout.root, "b").unwrap();
+    let b = tile_of(&applied.layout.tabs[0].root, "b").unwrap();
     assert_eq!(b.panels, vec![p("p2"), p("p4")]);
     assert_eq!(b.active, Some(p("p2")));
     let expected: BTreeSet<_> = [
@@ -154,14 +161,15 @@ fn move_panel_updates_both_tiles_and_rule_r() {
     assert_eq!(applied.touched, expected);
 
     let last = LayoutOp::MovePanel {
+        from: None,
         panel: p("p3"),
         to_tile: t("b"),
         index: 99,
     };
     let after_last = apply(&two_tiles(), &[last]).unwrap();
-    let a = tile_of(&after_last.layout.root, "a").unwrap();
+    let a = tile_of(&after_last.layout.tabs[0].root, "a").unwrap();
     assert_eq!(a.active, Some(p("p2")));
-    let b = tile_of(&after_last.layout.root, "b").unwrap();
+    let b = tile_of(&after_last.layout.tabs[0].root, "b").unwrap();
     assert_eq!(b.panels, vec![p("p4"), p("p3")]);
 
     let only = layout(split(
@@ -172,22 +180,29 @@ fn move_panel_updates_both_tiles_and_rule_r() {
     let emptied = apply(
         &only,
         &[LayoutOp::MovePanel {
+            from: None,
             panel: p("p1"),
             to_tile: t("b"),
             index: 0,
         }],
     )
     .unwrap();
-    assert_eq!(tile_of(&emptied.layout.root, "a").unwrap().active, None);
+    assert_eq!(
+        tile_of(&emptied.layout.tabs[0].root, "a").unwrap().active,
+        None
+    );
 
     let kept = LayoutOp::MovePanel {
+        from: None,
         panel: p("p1"),
         to_tile: t("b"),
         index: 0,
     };
     let non_active = apply(&two_tiles(), &[kept]).unwrap();
     assert_eq!(
-        tile_of(&non_active.layout.root, "a").unwrap().active,
+        tile_of(&non_active.layout.tabs[0].root, "a")
+            .unwrap()
+            .active,
         Some(p("p2"))
     );
 }
@@ -203,14 +218,14 @@ fn split_tile_moves_panel_out_and_recomputes_active() {
         new_first: false,
     };
     let applied = apply(&two_tiles(), &[op]).unwrap();
-    let a = tile_of(&applied.layout.root, "a").unwrap();
+    let a = tile_of(&applied.layout.tabs[0].root, "a").unwrap();
     assert_eq!(a.panels, vec![p("p1"), p("p3")]);
     assert_eq!(a.active, Some(p("p3")));
-    let n = tile_of(&applied.layout.root, "n").unwrap();
+    let n = tile_of(&applied.layout.tabs[0].root, "n").unwrap();
     assert_eq!(n.panels, vec![p("p2")]);
     assert_eq!(n.active, Some(p("p2")));
     let expected: BTreeSet<_> = [
-        FieldPath::Structure,
+        FieldPath::Structure(LayoutTabId::main()),
         FieldPath::TilePanels(t("a")),
         FieldPath::TileActive(t("a")),
     ]
@@ -227,11 +242,13 @@ fn split_tile_moves_panel_out_and_recomputes_active() {
         new_first: false,
     };
     let applied = apply(&two_tiles(), &[empty]).unwrap();
-    let e = tile_of(&applied.layout.root, "e").unwrap();
+    let e = tile_of(&applied.layout.tabs[0].root, "e").unwrap();
     assert!(e.panels.is_empty() && e.active.is_none());
     assert_eq!(
         applied.touched,
-        [FieldPath::Structure].into_iter().collect()
+        [FieldPath::Structure(LayoutTabId::main())]
+            .into_iter()
+            .collect()
     );
 }
 
@@ -250,7 +267,7 @@ fn split_tile_new_first_puts_new_tile_first() {
             let second = apply(&two_tiles(), &[split_a(false)]).unwrap();
             let first = apply(&two_tiles(), &[split_a(true)]).unwrap();
 
-            let SplitNode::Split(root) = &first.layout.root else {
+            let SplitNode::Split(root) = &first.layout.tabs[0].root else {
                 panic!("split")
             };
             let SplitNode::Split(inner) = &*root.a else {
@@ -263,7 +280,7 @@ fn split_tile_new_first_puts_new_tile_first() {
             assert_eq!((&a.id, &b.id), (&t("n"), &t("a")));
             assert_eq!(a.panels, panel.iter().cloned().collect::<Vec<_>>());
             assert_eq!(a.active, panel);
-            assert_eq!(Some(b), tile_of(&second.layout.root, "a"));
+            assert_eq!(Some(b), tile_of(&second.layout.tabs[0].root, "a"));
             assert_eq!(first.touched, second.touched);
             assert_eq!(first.origins, second.origins);
         }
@@ -342,13 +359,13 @@ fn close_tile_touches_structure_panels_active() {
         split(0.3, tile("b", &["p2"], Some("p2")), tile("c", &[], None)),
     ));
     let applied = apply(&three, &[LayoutOp::CloseTile { tile: t("b") }]).unwrap();
-    let SplitNode::Split(root) = &applied.layout.root else {
+    let SplitNode::Split(root) = &applied.layout.tabs[0].root else {
         panic!("split")
     };
     assert!(matches!(&*root.b, SplitNode::Tile(tile) if tile.id == t("c")));
-    assert!(tile_of(&applied.layout.root, "b").is_none());
+    assert!(tile_of(&applied.layout.tabs[0].root, "b").is_none());
     let expected: BTreeSet<_> = [
-        FieldPath::Structure,
+        FieldPath::Structure(LayoutTabId::main()),
         FieldPath::TilePanels(t("b")),
         FieldPath::TileActive(t("b")),
     ]
@@ -548,7 +565,7 @@ fn diff_fields_reports_ratio_active_panels_structure() {
     assert!(diff_fields(&disk, &disk).is_empty());
 
     let mut changed = two_tiles();
-    let SplitNode::Split(root) = &mut changed.root else {
+    let SplitNode::Split(root) = &mut changed.tabs[0].root else {
         panic!("split")
     };
     root.ratio = 0.7;
@@ -570,26 +587,30 @@ fn diff_fields_reports_ratio_active_panels_structure() {
     let closed = apply(&disk, &[LayoutOp::CloseTile { tile: t("b") }])
         .unwrap()
         .layout;
-    assert!(diff_fields(&disk, &closed).contains(&FieldPath::Structure));
+    assert!(diff_fields(&disk, &closed).contains(&FieldPath::Structure(LayoutTabId::main())));
 
     let mut turned = two_tiles();
-    let SplitNode::Split(root) = &mut turned.root else {
+    let SplitNode::Split(root) = &mut turned.tabs[0].root else {
         panic!("split")
     };
     root.dir = SplitDir::V;
     assert_eq!(
         diff_fields(&disk, &turned),
-        [FieldPath::Structure].into_iter().collect()
+        [FieldPath::Structure(LayoutTabId::main())]
+            .into_iter()
+            .collect()
     );
 
     let mut swapped = two_tiles();
-    let SplitNode::Split(root) = &mut swapped.root else {
+    let SplitNode::Split(root) = &mut swapped.tabs[0].root else {
         panic!("split")
     };
     std::mem::swap(&mut root.a, &mut root.b);
     assert_eq!(
         diff_fields(&disk, &swapped),
-        [FieldPath::Structure].into_iter().collect()
+        [FieldPath::Structure(LayoutTabId::main())]
+            .into_iter()
+            .collect()
     );
 
     let mut extra = two_tiles();
@@ -623,11 +644,14 @@ fn add(panel: &str, tile: Option<&str>, activate: bool) -> LayoutOp {
 }
 
 fn remove(panel: &str) -> LayoutOp {
-    LayoutOp::RemovePanel { panel: p(panel) }
+    LayoutOp::RemovePanel {
+        panel: p(panel),
+        tile: None,
+    }
 }
 
 fn panels_of(layout: &SpaceLayout, id: &str) -> Vec<String> {
-    tile_of(&layout.root, id)
+    tile_of(&layout.tabs[0].root, id)
         .unwrap()
         .panels
         .iter()
@@ -638,7 +662,7 @@ fn panels_of(layout: &SpaceLayout, id: &str) -> Vec<String> {
 #[test]
 fn add_panel_appends_to_the_hinted_tile_and_activates_it() {
     let applied = apply(&two_tiles(), &[add("p9", Some("b"), true)]).unwrap();
-    let b = tile_of(&applied.layout.root, "b").unwrap();
+    let b = tile_of(&applied.layout.tabs[0].root, "b").unwrap();
     assert_eq!(panels_of(&applied.layout, "b"), ["p4", "p9"]);
     assert_eq!(b.active, Some(p("p9")));
     assert_eq!(panels_of(&applied.layout, "a"), ["p1", "p2", "p3"]);
@@ -646,7 +670,7 @@ fn add_panel_appends_to_the_hinted_tile_and_activates_it() {
     let quiet = apply(&two_tiles(), &[add("p9", Some("b"), false)]).unwrap();
     assert_eq!(panels_of(&quiet.layout, "b"), ["p4", "p9"]);
     assert_eq!(
-        tile_of(&quiet.layout.root, "b").unwrap().active,
+        tile_of(&quiet.layout.tabs[0].root, "b").unwrap().active,
         Some(p("p4"))
     );
 
@@ -657,7 +681,7 @@ fn add_panel_appends_to_the_hinted_tile_and_activates_it() {
     ));
     let applied = apply(&empty, &[add("p9", Some("a"), false)]).unwrap();
     assert_eq!(
-        tile_of(&applied.layout.root, "a").unwrap().active,
+        tile_of(&applied.layout.tabs[0].root, "a").unwrap().active,
         Some(p("p9"))
     );
 
@@ -686,7 +710,7 @@ fn with_no_hint_the_first_tile_in_tree_order_gets_it() {
             .into_iter()
             .collect()
     );
-    assert_eq!(combined::core::first_tile(&tree.root).id, t("z"));
+    assert_eq!(combined::core::first_tile(&tree.tabs[0].root).id, t("z"));
 }
 
 #[test]
@@ -694,11 +718,15 @@ fn a_hint_naming_no_tile_falls_back_to_the_first_tile() {
     let applied = apply(&two_tiles(), &[add("p9", Some("nope"), true)]).unwrap();
     assert_eq!(panels_of(&applied.layout, "a"), ["p1", "p2", "p3", "p9"]);
     assert_eq!(
-        combined::core::target_tile(&two_tiles().root, Some(&t("nope"))).id,
+        combined::core::target_tile(&two_tiles(), Some(&t("nope")))
+            .unwrap()
+            .id,
         t("a")
     );
     assert_eq!(
-        combined::core::target_tile(&two_tiles().root, Some(&t("b"))).id,
+        combined::core::target_tile(&two_tiles(), Some(&t("b")))
+            .unwrap()
+            .id,
         t("b")
     );
 }
@@ -716,31 +744,36 @@ fn add_and_remove_panel_never_change_the_tiles() {
                 }
             }
         }
-        walk(&layout.root, &mut flat);
+        walk(&layout.tabs[0].root, &mut flat);
         flat
     };
     let before = two_tiles();
     let added = apply(&before, &[add("p9", None, true)]).unwrap();
     assert_eq!(tiles(&added.layout), tiles(&before));
-    assert!(!added.touched.contains(&FieldPath::Structure));
+    assert!(!added
+        .touched
+        .contains(&FieldPath::Structure(LayoutTabId::main())));
     let removed = apply(&before, &[remove("p4")]).unwrap();
     assert_eq!(tiles(&removed.layout), tiles(&before));
 
     // RemovePanel moves active to the panel now at its index, else the one before, else none.
     let middle = apply(&before, &[remove("p2")]).unwrap();
     assert_eq!(
-        tile_of(&middle.layout.root, "a").unwrap().active,
+        tile_of(&middle.layout.tabs[0].root, "a").unwrap().active,
         Some(p("p3"))
     );
     let end = apply(&before, &[set_active_op("a", "p3"), remove("p3")]).unwrap();
     assert_eq!(
-        tile_of(&end.layout.root, "a").unwrap().active,
+        tile_of(&end.layout.tabs[0].root, "a").unwrap().active,
         Some(p("p2"))
     );
-    assert_eq!(tile_of(&removed.layout.root, "b").unwrap().active, None);
+    assert_eq!(
+        tile_of(&removed.layout.tabs[0].root, "b").unwrap().active,
+        None
+    );
     let inactive = apply(&before, &[remove("p1")]).unwrap();
     assert_eq!(
-        tile_of(&inactive.layout.root, "a").unwrap().active,
+        tile_of(&inactive.layout.tabs[0].root, "a").unwrap().active,
         Some(p("p2"))
     );
     assert!(matches!(
@@ -800,7 +833,7 @@ fn reserved_terminal_tab_ids_are_ordinary_panel_ids() {
     );
     assert_eq!(panels_of(&applied.layout, "b"), ["p4", pinned]);
     assert_eq!(
-        tile_of(&applied.layout.root, "b").unwrap().active,
+        tile_of(&applied.layout.tabs[0].root, "b").unwrap().active,
         Some(p(pinned))
     );
 
@@ -813,6 +846,7 @@ fn reserved_terminal_tab_ids_are_ordinary_panel_ids() {
         Err(LayoutError::PanelNotInTile(..))
     ));
     let moved = LayoutOp::MovePanel {
+        from: None,
         panel: p(pinned),
         to_tile: t("a"),
         index: 0,
@@ -845,10 +879,430 @@ fn split_then_add_into_the_new_tile_in_one_batch() {
     let applied = apply(&two_tiles(), &[split, add(pinned, Some("n"), true)]).unwrap();
     assert_eq!(panels_of(&applied.layout, "n"), [pinned]);
     assert_eq!(
-        tile_of(&applied.layout.root, "n").unwrap().active,
+        tile_of(&applied.layout.tabs[0].root, "n").unwrap().active,
         Some(p(pinned))
     );
     assert_eq!(panels_of(&applied.layout, "a"), ["p1", "p2", "p3"]);
-    assert!(applied.touched.contains(&FieldPath::Structure));
+    assert!(applied
+        .touched
+        .contains(&FieldPath::Structure(LayoutTabId::main())));
     assert!(applied.touched.contains(&FieldPath::TilePanels(t("n"))));
+}
+
+// Layout tabs
+
+const FOLLOW: &str = ".active-terminal";
+const PINNED: &str = ".terminal/core/t1";
+
+fn tab_id(id: &str) -> LayoutTabId {
+    LayoutTabId::new(id).unwrap()
+}
+
+fn tab(id: &str, root: SplitNode) -> LayoutTab {
+    LayoutTab {
+        id: tab_id(id),
+        name: None,
+        root,
+        extra: Map::new(),
+    }
+}
+
+fn tabbed(tabs: Vec<LayoutTab>) -> SpaceLayout {
+    SpaceLayout {
+        tabs,
+        extra: Map::new(),
+    }
+}
+
+/// Tab `main`: `a` | `b`. Tab `two`: `c` over `d`, each holding a copy of the pinned terminal
+/// and of the follow-active tab that `main` also holds.
+fn two_tabs() -> SpaceLayout {
+    tabbed(vec![
+        tab(
+            "main",
+            split(
+                0.5,
+                tile("a", &["p1", FOLLOW], Some("p1")),
+                tile("b", &[PINNED], Some(PINNED)),
+            ),
+        ),
+        tab(
+            "two",
+            split(
+                0.5,
+                tile("c", &[FOLLOW, "p2"], Some("p2")),
+                tile("d", &[PINNED], Some(PINNED)),
+            ),
+        ),
+    ])
+}
+
+fn tab_ids(layout: &SpaceLayout) -> Vec<&str> {
+    layout.tabs.iter().map(|tab| tab.id.as_str()).collect()
+}
+
+fn held_by(layout: &SpaceLayout, id: &str) -> Vec<String> {
+    let tile = layout
+        .tabs
+        .iter()
+        .find_map(|tab| tile_of(&tab.root, id))
+        .unwrap();
+    tile.panels
+        .iter()
+        .map(|panel| panel.as_str().to_string())
+        .collect()
+}
+
+fn move_panel(panel: &str, from: Option<&str>, to: &str) -> LayoutOp {
+    LayoutOp::MovePanel {
+        panel: p(panel),
+        from: from.map(t),
+        to_tile: t(to),
+        index: 9,
+    }
+}
+
+fn remove_from(panel: &str, tile: &str) -> LayoutOp {
+    LayoutOp::RemovePanel {
+        panel: p(panel),
+        tile: Some(t(tile)),
+    }
+}
+
+fn add_tab(id: &str, tile: &str) -> LayoutOp {
+    LayoutOp::AddTab {
+        new_tab: tab_id(id),
+        new_tile: t(tile),
+    }
+}
+
+fn rename(id: &str, name: Option<&str>) -> LayoutOp {
+    LayoutOp::RenameTab {
+        tab: tab_id(id),
+        name: name.map(str::to_string),
+    }
+}
+
+fn close_tab(id: &str) -> LayoutOp {
+    LayoutOp::CloseTab { tab: tab_id(id) }
+}
+
+fn move_tab(id: &str, index: usize) -> LayoutOp {
+    LayoutOp::MoveTab {
+        tab: tab_id(id),
+        index,
+    }
+}
+
+fn tile_fields(ids: &[&str]) -> BTreeSet<FieldPath> {
+    ids.iter()
+        .flat_map(|id| [FieldPath::TilePanels(t(id)), FieldPath::TileActive(t(id))])
+        .collect()
+}
+
+fn named(ids: &[&str]) -> BTreeSet<LayoutTabId> {
+    ids.iter().map(|id| tab_id(id)).collect()
+}
+
+#[test]
+fn tile_and_split_ops_reach_any_tab() {
+    let applied = apply(
+        &two_tabs(),
+        &[
+            LayoutOp::SetActive {
+                tile: t("c"),
+                panel: p(FOLLOW),
+            },
+            LayoutOp::SetRatio {
+                leaves: key(&["c", "d"]).0,
+                ratio: 0.3,
+            },
+        ],
+    )
+    .unwrap();
+    let SplitNode::Split(second) = &applied.layout.tabs[1].root else {
+        panic!("not a split");
+    };
+    assert_eq!(second.ratio, 0.3);
+    assert_eq!(
+        applied.touched,
+        BTreeSet::from([
+            FieldPath::TileActive(t("c")),
+            FieldPath::Ratio(key(&["c", "d"]))
+        ])
+    );
+    assert_eq!(applied.reach[0].tabs, named(&["two"]));
+    assert_eq!(applied.reach[1].tabs, named(&["two"]));
+}
+
+#[test]
+fn a_split_touches_its_own_tab_and_takes_an_id_unused_in_every_tab() {
+    let split_c = |new_tile: &str| LayoutOp::SplitTile {
+        tile: t("c"),
+        dir: SplitDir::V,
+        new_tile: t(new_tile),
+        ratio: 0.5,
+        panel: None,
+        new_first: false,
+    };
+    let applied = apply(&two_tabs(), &[split_c("n")]).unwrap();
+    assert_eq!(
+        applied.touched,
+        BTreeSet::from([FieldPath::Structure(tab_id("two"))])
+    );
+    assert_eq!(
+        apply(&two_tabs(), &[split_c("a")]).unwrap_err(),
+        LayoutError::TileIdInUse(t("a"))
+    );
+}
+
+#[test]
+fn close_tile_is_refused_on_any_tabs_root() {
+    let layout = tabbed(vec![
+        tab("main", tile("a", &[], None)),
+        tab("two", tile("c", &[], None)),
+    ]);
+    for id in ["a", "c"] {
+        let refused = apply(&layout, &[LayoutOp::CloseTile { tile: t(id) }]).unwrap_err();
+        assert_eq!(refused, LayoutError::CannotCloseRoot);
+    }
+    let applied = apply(&two_tabs(), &[LayoutOp::CloseTile { tile: t("d") }]).unwrap();
+    assert!(applied
+        .touched
+        .contains(&FieldPath::Structure(tab_id("two"))));
+    assert!(matches!(applied.layout.tabs[1].root, SplitNode::Tile(_)));
+}
+
+#[test]
+fn add_panel_holds_a_data_panel_once_and_a_terminal_tab_once_per_tab() {
+    let data = apply(&two_tabs(), &[add("p2", Some("a"), true)]);
+    assert_eq!(data.unwrap_err(), LayoutError::PanelInLayout(p("p2")));
+    let terminal = apply(&two_tabs(), &[add(FOLLOW, Some("d"), true)]);
+    assert_eq!(terminal.unwrap_err(), LayoutError::PanelInLayout(p(FOLLOW)));
+
+    let applied = apply(
+        &two_tabs(),
+        &[
+            remove_from(FOLLOW, "c"),
+            add(FOLLOW, Some("d"), true),
+            add("p9", None, true),
+        ],
+    )
+    .unwrap();
+    assert_eq!(held_by(&applied.layout, "d"), [PINNED, FOLLOW]);
+    assert_eq!(held_by(&applied.layout, "a"), ["p1", FOLLOW, "p9"]);
+    assert_eq!(applied.reach[1].tabs, named(&["two"]));
+    assert_eq!(applied.reach[2].tabs, named(&["main"]));
+}
+
+#[test]
+fn move_panel_takes_the_copy_its_source_names() {
+    let base = apply(&two_tabs(), &[remove_from(FOLLOW, "a")])
+        .unwrap()
+        .layout;
+    let applied = apply(&base, &[move_panel(FOLLOW, Some("c"), "b")]).unwrap();
+    assert_eq!(held_by(&applied.layout, "b"), [PINNED, FOLLOW]);
+    assert_eq!(held_by(&applied.layout, "c"), ["p2"]);
+    assert_eq!(applied.touched, tile_fields(&["b", "c"]));
+    assert_eq!(applied.reach[0].tabs, named(&["main", "two"]));
+
+    let first = apply(&two_tabs(), &[move_panel(FOLLOW, None, "b")]).unwrap();
+    assert_eq!(held_by(&first.layout, "a"), ["p1"]);
+    assert_eq!(held_by(&first.layout, "c"), [FOLLOW, "p2"]);
+
+    // Within one tile, the move only reorders.
+    let kept = apply(&two_tabs(), &[move_panel(FOLLOW, Some("c"), "c")]).unwrap();
+    assert_eq!(held_by(&kept.layout, "c"), ["p2", FOLLOW]);
+}
+
+#[test]
+fn move_panel_is_refused_for_what_it_cant_take_or_put() {
+    let refused = |op: LayoutOp| apply(&two_tabs(), &[op]).unwrap_err();
+    assert_eq!(
+        refused(move_panel("p1", Some("c"), "d")),
+        LayoutError::PanelNotInTile(t("c"), p("p1"))
+    );
+    assert_eq!(
+        refused(move_panel("p1", Some("nope"), "d")),
+        LayoutError::UnknownTile(t("nope"))
+    );
+    assert_eq!(
+        refused(move_panel("p1", None, "nope")),
+        LayoutError::UnknownTile(t("nope"))
+    );
+    assert_eq!(
+        refused(move_panel("gone", None, "a")),
+        LayoutError::UnknownPanel(p("gone"))
+    );
+    // Another tile of the target's tab holds the terminal, from within it or from outside.
+    for (from, to) in [("c", "b"), ("c", "a"), ("d", "a")] {
+        let panel = if from == "d" { PINNED } else { FOLLOW };
+        assert_eq!(
+            refused(move_panel(panel, Some(from), to)),
+            LayoutError::PanelInLayout(p(panel)),
+            "{from} to {to}"
+        );
+    }
+}
+
+#[test]
+fn removing_or_moving_one_copy_of_a_terminal_leaves_the_other_tabs_copy() {
+    let removed = apply(&two_tabs(), &[remove_from(PINNED, "d")]).unwrap();
+    assert_eq!(held_by(&removed.layout, "b"), [PINNED]);
+    assert!(held_by(&removed.layout, "d").is_empty());
+    assert_eq!(removed.touched, tile_fields(&["d"]));
+    assert_eq!(removed.reach[0].tabs, named(&["two"]));
+
+    let moved = apply(&two_tabs(), &[move_panel(PINNED, Some("d"), "c")]).unwrap();
+    assert_eq!(held_by(&moved.layout, "b"), [PINNED]);
+    assert_eq!(held_by(&moved.layout, "c"), [FOLLOW, "p2", PINNED]);
+
+    assert_eq!(
+        apply(&two_tabs(), &[remove_from("p2", "a")]).unwrap_err(),
+        LayoutError::PanelNotInTile(t("a"), p("p2"))
+    );
+    // Without a tile, the first holder in tab order loses it.
+    let first = apply(&two_tabs(), &[remove(PINNED)]).unwrap();
+    assert!(held_by(&first.layout, "b").is_empty());
+    assert_eq!(held_by(&first.layout, "d"), [PINNED]);
+}
+
+#[test]
+fn add_tab_appends_an_unnamed_tab_with_the_follow_active_terminal() {
+    let applied = apply(&two_tabs(), &[add_tab("three", "n")]).unwrap();
+    assert_eq!(tab_ids(&applied.layout), ["main", "two", "three"]);
+    assert_eq!(applied.layout.tabs[2].name, None);
+    assert_eq!(held_by(&applied.layout, "n"), [FOLLOW]);
+    assert_eq!(
+        applied.touched,
+        BTreeSet::from([FieldPath::Tab(tab_id("three"))])
+    );
+    assert_eq!(applied.reach[0].tabs, named(&["three"]));
+
+    assert_eq!(
+        apply(&two_tabs(), &[add_tab("two", "n")]).unwrap_err(),
+        LayoutError::TabIdInUse(tab_id("two"))
+    );
+    assert_eq!(
+        apply(&two_tabs(), &[add_tab("three", "d")]).unwrap_err(),
+        LayoutError::TileIdInUse(t("d"))
+    );
+}
+
+#[test]
+fn a_seventeenth_tab_is_refused() {
+    let adds: Vec<LayoutOp> = (1..16)
+        .map(|n| add_tab(&format!("lt-{n}"), &format!("t-{n}")))
+        .collect();
+    let full = apply(&default_layout(), &adds).unwrap().layout;
+    assert_eq!(full.tabs.len(), 16);
+    let refused = apply(&full, &[add_tab("lt-16", "t-16")]).unwrap_err();
+    assert_eq!(refused, LayoutError::TooManyTabs(17));
+    assert_eq!(
+        refused.to_string(),
+        "the layout has 17 tabs; the limit is 16"
+    );
+}
+
+#[test]
+fn rename_tab_sets_and_clears_the_name() {
+    let named_two = apply(&two_tabs(), &[rename("two", Some("Review"))]).unwrap();
+    assert_eq!(named_two.layout.tabs[1].name.as_deref(), Some("Review"));
+    assert_eq!(
+        named_two.touched,
+        BTreeSet::from([FieldPath::TabName(tab_id("two"))])
+    );
+    let cleared = apply(&named_two.layout, &[rename("two", None)]).unwrap();
+    assert_eq!(cleared.layout.tabs[1].name, None);
+
+    let refused = apply(&two_tabs(), &[rename("nope", Some("x"))]).unwrap_err();
+    assert_eq!(refused, LayoutError::UnknownTab(tab_id("nope")));
+    assert_eq!(refused.to_string(), "there is no tab nope");
+    for name in ["", " ", "a\nb", &"x".repeat(65)] {
+        let refused = apply(&two_tabs(), &[rename("two", Some(name))]).unwrap_err();
+        assert_eq!(refused, LayoutError::InvalidTabName, "{name:?}");
+    }
+}
+
+#[test]
+fn close_tab_touches_everything_it_held_and_drops_its_splits_origins() {
+    let applied = apply(&two_tabs(), &[close_tab("two")]).unwrap();
+    assert_eq!(tab_ids(&applied.layout), ["main"]);
+    let mut touched = tile_fields(&["c", "d"]);
+    touched.insert(FieldPath::Tab(tab_id("two")));
+    touched.insert(FieldPath::Structure(tab_id("two")));
+    assert_eq!(applied.touched, touched);
+    assert_eq!(applied.reach[0].tabs, named(&["two"]));
+    assert_eq!(
+        applied.origins,
+        identity_origins(&applied.layout),
+        "only the kept tab's split is left"
+    );
+
+    let refused = apply(&applied.layout, &[close_tab("main")]).unwrap_err();
+    assert_eq!(refused, LayoutError::CannotCloseLastTab);
+    assert_eq!(refused.to_string(), "the only tab can't be closed");
+    assert_eq!(
+        apply(&two_tabs(), &[close_tab("nope")]).unwrap_err(),
+        LayoutError::UnknownTab(tab_id("nope"))
+    );
+}
+
+#[test]
+fn move_tab_counts_without_the_moved_tab_and_clamps() {
+    let base = apply(&two_tabs(), &[add_tab("three", "n")]).unwrap().layout;
+    for (tab, index, order) in [
+        ("main", 1, ["two", "main", "three"]),
+        ("main", 99, ["two", "three", "main"]),
+        ("three", 0, ["three", "main", "two"]),
+    ] {
+        let applied = apply(&base, &[move_tab(tab, index)]).unwrap();
+        assert_eq!(tab_ids(&applied.layout), order, "{tab} to {index}");
+        assert_eq!(applied.touched, BTreeSet::from([FieldPath::TabOrder]));
+    }
+    assert_eq!(
+        apply(&base, &[move_tab("nope", 0)]).unwrap_err(),
+        LayoutError::UnknownTab(tab_id("nope"))
+    );
+}
+
+#[test]
+fn diff_fields_tells_tabs_names_and_order_apart() {
+    let disk = apply(&two_tabs(), &[add_tab("three", "n")]).unwrap().layout;
+    let changed = |ops: &[LayoutOp]| diff_fields(&disk, &apply(&disk, ops).unwrap().layout);
+
+    assert_eq!(
+        changed(&[close_tab("two")]),
+        BTreeSet::from([FieldPath::Tab(tab_id("two"))])
+    );
+    assert_eq!(
+        changed(&[add_tab("four", "m")]),
+        BTreeSet::from([FieldPath::Tab(tab_id("four"))])
+    );
+    assert_eq!(
+        changed(&[rename("two", Some("x"))]),
+        BTreeSet::from([FieldPath::TabName(tab_id("two"))])
+    );
+    assert_eq!(
+        changed(&[move_tab("three", 0)]),
+        BTreeSet::from([FieldPath::TabOrder])
+    );
+    assert_eq!(
+        changed(&[remove_from("p2", "c")]),
+        tile_fields(&["c"]),
+        "a tile in a later tab is compared"
+    );
+    assert_eq!(
+        changed(&[LayoutOp::CloseTile { tile: t("d") }]),
+        BTreeSet::from([FieldPath::Structure(tab_id("two"))])
+    );
+
+    let mut edited = disk.clone();
+    edited.tabs[2]
+        .extra
+        .insert("color".to_string(), json!("red"));
+    assert_eq!(
+        diff_fields(&disk, &edited),
+        BTreeSet::from([FieldPath::Extra])
+    );
 }

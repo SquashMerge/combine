@@ -9,13 +9,23 @@ use std::fmt;
 
 use serde_json::{Map, Number, Value};
 
-use crate::model::{InvalidId, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId};
+use crate::model::{
+    InvalidId, LayoutTab, LayoutTabId, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile,
+    TileId,
+};
 
 /// The largest encoded layout the daemon accepts or writes.
 pub const LAYOUT_MAX_BYTES: usize = 256 * 1024;
 /// The most nodes on one path from the root to a tile.
 pub const LAYOUT_MAX_DEPTH: usize = 64;
-const SUPPORTED_VERSION: u32 = 1;
+/// The most tabs a layout holds.
+pub const LAYOUT_MAX_TABS: usize = 16;
+/// The longest name of a layout tab.
+pub const LAYOUT_TAB_NAME_MAX_BYTES: usize = 64;
+/// A file with a `root`: the one tab `main`, without a name.
+const SINGLE_TAB_VERSION: u32 = 1;
+/// A file with a list of `tabs`.
+const TABBED_VERSION: u32 = 2;
 
 /// Why a layout, or a change to it, was refused. The text is shown to the user.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +49,13 @@ pub enum LayoutError {
     TileIdInUse(TileId),
     CannotCloseRoot,
     PanelInLayout(PanelId),
+    NoTabs,
+    TooManyTabs(usize),
+    DuplicateTab(LayoutTabId),
+    UnknownTab(LayoutTabId),
+    TabIdInUse(LayoutTabId),
+    InvalidTabName,
+    CannotCloseLastTab,
 }
 
 impl fmt::Display for LayoutError {
@@ -49,7 +66,8 @@ impl fmt::Display for LayoutError {
             LayoutError::UnsupportedVersion(version) => {
                 write!(
                     f,
-                    "layout version {version} isn't supported (expected {SUPPORTED_VERSION})"
+                    "layout version {version} isn't supported (expected {SINGLE_TAB_VERSION} or \
+                     {TABBED_VERSION})"
                 )
             }
             LayoutError::TooLarge(bytes) => {
@@ -106,6 +124,21 @@ impl fmt::Display for LayoutError {
             LayoutError::PanelInLayout(id) => {
                 write!(f, "panel {} is already in the layout", id.as_str())
             }
+            LayoutError::NoTabs => write!(f, "the layout has no tabs"),
+            LayoutError::TooManyTabs(count) => {
+                write!(
+                    f,
+                    "the layout has {count} tabs; the limit is {LAYOUT_MAX_TABS}"
+                )
+            }
+            LayoutError::DuplicateTab(id) => write!(f, "tab {} appears twice", id.as_str()),
+            LayoutError::UnknownTab(id) => write!(f, "there is no tab {}", id.as_str()),
+            LayoutError::TabIdInUse(id) => write!(f, "tab {} already exists", id.as_str()),
+            LayoutError::InvalidTabName => write!(
+                f,
+                "a tab's name must be 1 to {LAYOUT_TAB_NAME_MAX_BYTES} bytes on one line"
+            ),
+            LayoutError::CannotCloseLastTab => write!(f, "the only tab can't be closed"),
         }
     }
 }
@@ -118,13 +151,22 @@ impl From<InvalidId> for LayoutError {
     }
 }
 
-/// A new layout with a single tile holding the follow-active tab, used until the first change is
-/// accepted.
+/// A new layout with one tab of a single tile holding the follow-active tab, used until the
+/// first change is accepted.
 pub fn default_layout() -> SpaceLayout {
     SpaceLayout {
-        version: SUPPORTED_VERSION,
+        tabs: vec![new_tab(LayoutTabId::main(), TileId::main())],
+        extra: Map::new(),
+    }
+}
+
+/// An unnamed tab of one tile holding the follow-active tab.
+fn new_tab(id: LayoutTabId, tile: TileId) -> LayoutTab {
+    LayoutTab {
+        id,
+        name: None,
         root: SplitNode::Tile(Tile {
-            id: TileId::main(),
+            id: tile,
             panels: vec![PanelId::active_terminal()],
             active: Some(PanelId::active_terminal()),
             extra: Map::new(),
@@ -145,19 +187,58 @@ pub fn parse_layout(value: &Value) -> Result<SpaceLayout, LayoutError> {
             .as_u64()
             .ok_or_else(|| LayoutError::Malformed("version must be a whole number".to_string()))?,
     };
-    if version != u64::from(SUPPORTED_VERSION) {
-        return Err(LayoutError::UnsupportedVersion(version));
-    }
-    let root = object
-        .get("root")
-        .ok_or_else(|| LayoutError::Malformed("root is missing".to_string()))?;
     let mut extra = object.clone();
-    for known in ["version", "root"] {
-        extra.remove(known);
-    }
-    Ok(SpaceLayout {
-        version: SUPPORTED_VERSION,
-        root: parse_node(root, 1)?,
+    extra.remove("version");
+    let tabs = if version == u64::from(SINGLE_TAB_VERSION) {
+        let root = extra
+            .remove("root")
+            .ok_or_else(|| LayoutError::Malformed("root is missing".to_string()))?;
+        vec![LayoutTab {
+            id: LayoutTabId::main(),
+            name: None,
+            root: parse_node(&root, 1)?,
+            extra: Map::new(),
+        }]
+    } else if version == u64::from(TABBED_VERSION) {
+        match extra.remove("tabs") {
+            Some(Value::Array(tabs)) => tabs.iter().map(parse_tab).collect::<Result<_, _>>()?,
+            _ => return Err(LayoutError::Malformed("tabs must be a list".to_string())),
+        }
+    } else {
+        return Err(LayoutError::UnsupportedVersion(version));
+    };
+    Ok(SpaceLayout { tabs, extra })
+}
+
+fn parse_tab(value: &Value) -> Result<LayoutTab, LayoutError> {
+    let mut extra = value
+        .as_object()
+        .ok_or_else(|| LayoutError::Malformed("a tab must be an object".to_string()))?
+        .clone();
+    let id = match extra.remove("id") {
+        Some(Value::String(id)) => LayoutTabId::new(id)?,
+        _ => {
+            return Err(LayoutError::Malformed(
+                "a tab's id must be a string".to_string(),
+            ))
+        }
+    };
+    let name = match extra.remove("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name),
+        Some(_) => {
+            return Err(LayoutError::Malformed(
+                "a tab's name must be a string".to_string(),
+            ))
+        }
+    };
+    let root = extra
+        .remove("root")
+        .ok_or_else(|| LayoutError::Malformed("a tab is missing root".to_string()))?;
+    Ok(LayoutTab {
+        id,
+        name,
+        root: parse_node(&root, 1)?,
         extra,
     })
 }
@@ -245,14 +326,28 @@ fn parse_node(value: &Value, depth: usize) -> Result<SplitNode, LayoutError> {
     }
 }
 
-/// Checks everything the daemon requires of a layout: version 1, at most [`LAYOUT_MAX_BYTES`]
-/// encoded, at most [`LAYOUT_MAX_DEPTH`] deep, finite ratios strictly between 0 and 1, unique
-/// tile IDs and unique panel IDs, and an active panel that matches each tile's panels.
+/// Checks everything the daemon requires of a layout: 1 to [`LAYOUT_MAX_TABS`] tabs with unique
+/// IDs and valid names, at most [`LAYOUT_MAX_BYTES`] encoded, at most [`LAYOUT_MAX_DEPTH`] deep,
+/// finite ratios strictly between 0 and 1, tile IDs unique across all tabs, a data panel in one
+/// tile of one tab, a terminal tab at most once per layout tab, and an active panel that matches
+/// each tile's panels.
 pub fn validate_layout(layout: &SpaceLayout) -> Result<(), LayoutError> {
-    if layout.version != SUPPORTED_VERSION {
-        return Err(LayoutError::UnsupportedVersion(u64::from(layout.version)));
+    if layout.tabs.is_empty() {
+        return Err(LayoutError::NoTabs);
     }
-    check_node(&layout.root, 1, &mut BTreeSet::new(), &mut BTreeSet::new())?;
+    if layout.tabs.len() > LAYOUT_MAX_TABS {
+        return Err(LayoutError::TooManyTabs(layout.tabs.len()));
+    }
+    let mut ids = BTreeSet::new();
+    let mut seen = Seen::default();
+    for tab in &layout.tabs {
+        if !ids.insert(&tab.id) {
+            return Err(LayoutError::DuplicateTab(tab.id.clone()));
+        }
+        check_name(tab.name.as_deref())?;
+        seen.terminal_tabs.clear();
+        check_node(&tab.root, 1, &mut seen)?;
+    }
     let size = encode_layout(layout)?.len();
     if size > LAYOUT_MAX_BYTES {
         return Err(LayoutError::TooLarge(size));
@@ -260,12 +355,28 @@ pub fn validate_layout(layout: &SpaceLayout) -> Result<(), LayoutError> {
     Ok(())
 }
 
-fn check_node(
-    node: &SplitNode,
-    depth: usize,
-    tiles: &mut BTreeSet<TileId>,
-    panels: &mut BTreeSet<PanelId>,
-) -> Result<(), LayoutError> {
+fn check_name(name: Option<&str>) -> Result<(), LayoutError> {
+    let valid = name.is_none_or(|name| {
+        name.len() <= LAYOUT_TAB_NAME_MAX_BYTES
+            && !name.trim().is_empty()
+            && !name.chars().any(char::is_control)
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(LayoutError::InvalidTabName)
+    }
+}
+
+/// The IDs met while checking a layout. `terminal_tabs` covers one layout tab, the others all.
+#[derive(Default)]
+struct Seen {
+    tiles: BTreeSet<TileId>,
+    data_panels: BTreeSet<PanelId>,
+    terminal_tabs: BTreeSet<PanelId>,
+}
+
+fn check_node(node: &SplitNode, depth: usize, seen: &mut Seen) -> Result<(), LayoutError> {
     if depth > LAYOUT_MAX_DEPTH {
         return Err(LayoutError::TooDeep);
     }
@@ -274,15 +385,20 @@ fn check_node(
             if !(split.ratio.is_finite() && split.ratio > 0.0 && split.ratio < 1.0) {
                 return Err(LayoutError::RatioOutOfRange(split.ratio));
             }
-            check_node(&split.a, depth + 1, tiles, panels)?;
-            check_node(&split.b, depth + 1, tiles, panels)
+            check_node(&split.a, depth + 1, seen)?;
+            check_node(&split.b, depth + 1, seen)
         }
         SplitNode::Tile(tile) => {
-            if !tiles.insert(tile.id.clone()) {
+            if !seen.tiles.insert(tile.id.clone()) {
                 return Err(LayoutError::DuplicateTile(tile.id.clone()));
             }
             for panel in &tile.panels {
-                if !panels.insert(panel.clone()) {
+                let held = if panel.is_terminal_tab() {
+                    &mut seen.terminal_tabs
+                } else {
+                    &mut seen.data_panels
+                };
+                if !held.insert(panel.clone()) {
                     return Err(LayoutError::DuplicatePanel(panel.clone()));
                 }
             }
@@ -298,15 +414,35 @@ fn check_node(
     }
 }
 
-/// The file's bytes: pretty-printed JSON and a trailing newline.
+/// The file's bytes: pretty-printed JSON and a trailing newline. Version 1 when the layout is
+/// one unnamed tab `main` without unknown keys, and version 2 otherwise.
 pub fn encode_layout(layout: &SpaceLayout) -> Result<Vec<u8>, LayoutError> {
     let mut object = layout.extra.clone();
-    object.insert("version".to_string(), Value::from(layout.version));
-    object.insert("root".to_string(), node_value(&layout.root)?);
+    match layout.tabs.as_slice() {
+        [tab] if tab.id == LayoutTabId::main() && tab.name.is_none() && tab.extra.is_empty() => {
+            object.insert("version".to_string(), Value::from(SINGLE_TAB_VERSION));
+            object.insert("root".to_string(), node_value(&tab.root)?);
+        }
+        tabs => {
+            object.insert("version".to_string(), Value::from(TABBED_VERSION));
+            let tabs = tabs.iter().map(tab_value).collect::<Result<_, _>>()?;
+            object.insert("tabs".to_string(), Value::Array(tabs));
+        }
+    }
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(object))
         .map_err(|why| LayoutError::Encode(why.to_string()))?;
     bytes.push(b'\n');
     Ok(bytes)
+}
+
+fn tab_value(tab: &LayoutTab) -> Result<Value, LayoutError> {
+    let mut object = tab.extra.clone();
+    object.insert("id".to_string(), Value::from(tab.id.as_str()));
+    if let Some(name) = &tab.name {
+        object.insert("name".to_string(), Value::from(name.as_str()));
+    }
+    object.insert("root".to_string(), node_value(&tab.root)?);
+    Ok(Value::Object(object))
 }
 
 fn node_value(node: &SplitNode) -> Result<Value, LayoutError> {
@@ -354,8 +490,13 @@ pub struct SplitKey(pub BTreeSet<TileId>);
 /// A part of a layout that changes independently of the others.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FieldPath {
-    /// The splits and tiles present, each split's direction and where each tile sits.
-    Structure,
+    /// A tab's splits and tiles, each split's direction and where each tile sits.
+    Structure(LayoutTabId),
+    /// Whether the tab is in the layout.
+    Tab(LayoutTabId),
+    TabName(LayoutTabId),
+    /// The order of the tabs.
+    TabOrder,
     Ratio(SplitKey),
     TilePanels(TileId),
     TileActive(TileId),
@@ -366,7 +507,8 @@ pub enum FieldPath {
 /// pending [`LayoutOp::SplitTile`] created it.
 pub type Origins = BTreeMap<SplitKey, Option<SplitKey>>;
 
-/// One change to a layout. New tile IDs come from the client, so core needs no randomness.
+/// One change to a layout. New tab and tile IDs come from the client, so core needs no
+/// randomness.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LayoutOp {
     SetActive {
@@ -377,8 +519,12 @@ pub enum LayoutOp {
         leaves: BTreeSet<TileId>,
         ratio: f64,
     },
+    /// Takes the panel out of the tile `from`, or out of the first tile in tab order that holds
+    /// it, and puts it in `to_tile`. Refused for a terminal tab that another tile of the target's
+    /// layout tab holds.
     MovePanel {
         panel: PanelId,
+        from: Option<TileId>,
         to_tile: TileId,
         index: usize,
     },
@@ -394,34 +540,62 @@ pub enum LayoutOp {
     CloseTile {
         tile: TileId,
     },
-    /// Puts a panel ID that isn't in the tree at the end of a tile's `panels`: the tile `tile`
-    /// names, else the first tile in tree order (also when `tile` is None). With `activate`, or in
-    /// an empty tile, the panel becomes the tile's `active`. Never creates, splits or closes a tile.
+    /// Puts a panel ID at the end of a tile's `panels`: the tile `tile` names, else the first
+    /// tile of the first tab (also when `tile` is None). Refused for a data panel any tab holds,
+    /// and for a terminal tab the target's layout tab holds. With `activate`, or in an empty
+    /// tile, the panel becomes the tile's `active`. Never creates, splits or closes a tile.
     AddPanel {
         panel: PanelId,
         tile: Option<TileId>,
         activate: bool,
     },
-    /// Takes a panel ID out of the tile holding it; that tile's `active` moves as `remove_panel`
-    /// does.
+    /// Takes a panel ID out of the tile `tile`, or out of the first tile in tab order that holds
+    /// it; that tile's `active` moves as `remove_panel` does.
     RemovePanel {
         panel: PanelId,
+        tile: Option<TileId>,
     },
+    /// Appends an unnamed tab of one tile holding the follow-active tab.
+    AddTab {
+        new_tab: LayoutTabId,
+        new_tile: TileId,
+    },
+    RenameTab {
+        tab: LayoutTabId,
+        name: Option<String>,
+    },
+    CloseTab {
+        tab: LayoutTabId,
+    },
+    /// `index` counts the tabs without the moved one and is clamped to their number.
+    MoveTab {
+        tab: LayoutTabId,
+        index: usize,
+    },
+}
+
+/// What one op reached: the fields it touched and the layout tabs it names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpReach {
+    pub touched: BTreeSet<FieldPath>,
+    pub tabs: BTreeSet<LayoutTabId>,
 }
 
 /// The result of [`apply_ops`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppliedOps {
     pub layout: SpaceLayout,
+    /// Every field any of the ops touched.
     pub touched: BTreeSet<FieldPath>,
     pub origins: Origins,
+    /// One entry per op, in order.
+    pub reach: Vec<OpReach>,
 }
 
 /// The origin map of a layout with nothing pending: every split is its own origin.
 pub fn identity_origins(layout: &SpaceLayout) -> Origins {
-    let mut flat = Flat::default();
-    flatten(&layout.root, &mut flat);
-    flat.splits
+    flat(layout)
+        .splits
         .into_keys()
         .map(|key| (key.clone(), Some(key)))
         .collect()
@@ -437,11 +611,21 @@ pub fn apply_ops(
     let mut layout = layout.clone();
     let mut origins = origins.clone();
     let mut touched = BTreeSet::new();
+    let mut reach = Vec::with_capacity(ops.len());
     for op in ops {
-        touched.extend(touched_with_origins(&layout, &origins, op));
+        let reached = OpReach {
+            touched: touched_with_origins(&layout, &origins, op),
+            tabs: named_tabs(&layout, op),
+        };
+        touched.extend(reached.touched.iter().cloned());
+        reach.push(reached);
         origins = next_origins(&layout, &origins, op);
         apply_op(&mut layout, op)?;
-        if depth(&layout.root) > LAYOUT_MAX_DEPTH {
+        if layout
+            .tabs
+            .iter()
+            .any(|tab| depth(&tab.root) > LAYOUT_MAX_DEPTH)
+        {
             return Err(LayoutError::TooDeep);
         }
     }
@@ -450,6 +634,7 @@ pub fn apply_ops(
         layout,
         touched,
         origins,
+        reach,
     })
 }
 
@@ -461,6 +646,10 @@ pub fn touched_with_origins(
     op: &LayoutOp,
 ) -> BTreeSet<FieldPath> {
     let mut touched = BTreeSet::new();
+    let mut tile_fields = |tile: &TileId| {
+        touched.insert(FieldPath::TilePanels(tile.clone()));
+        touched.insert(FieldPath::TileActive(tile.clone()));
+    };
     match op {
         LayoutOp::SetActive { tile, .. } => {
             touched.insert(FieldPath::TileActive(tile.clone()));
@@ -470,39 +659,107 @@ pub fn touched_with_origins(
                 touched.insert(FieldPath::Ratio(origin.clone()));
             }
         }
-        LayoutOp::MovePanel { panel, to_tile, .. } => {
-            if let Some(source) = tile_holding(&layout.root, panel) {
-                touched.insert(FieldPath::TilePanels(source.id.clone()));
-                touched.insert(FieldPath::TileActive(source.id.clone()));
+        LayoutOp::MovePanel {
+            panel,
+            from,
+            to_tile,
+            ..
+        } => {
+            if let Some(source) = source_tile(layout, from.as_ref(), panel) {
+                tile_fields(&source.id);
             }
-            touched.insert(FieldPath::TilePanels(to_tile.clone()));
-            touched.insert(FieldPath::TileActive(to_tile.clone()));
+            tile_fields(to_tile);
         }
         LayoutOp::SplitTile { tile, panel, .. } => {
-            touched.insert(FieldPath::Structure);
             if panel.is_some() {
-                touched.insert(FieldPath::TilePanels(tile.clone()));
-                touched.insert(FieldPath::TileActive(tile.clone()));
+                tile_fields(tile);
+            }
+            if let Some(tab) = tab_of_tile(layout, tile) {
+                touched.insert(FieldPath::Structure(tab.id.clone()));
             }
         }
         LayoutOp::CloseTile { tile } => {
-            touched.insert(FieldPath::Structure);
-            touched.insert(FieldPath::TilePanels(tile.clone()));
-            touched.insert(FieldPath::TileActive(tile.clone()));
+            tile_fields(tile);
+            if let Some(tab) = tab_of_tile(layout, tile) {
+                touched.insert(FieldPath::Structure(tab.id.clone()));
+            }
         }
         LayoutOp::AddPanel { tile, .. } => {
-            let target = target_tile(&layout.root, tile.as_ref()).id.clone();
-            touched.insert(FieldPath::TilePanels(target.clone()));
-            touched.insert(FieldPath::TileActive(target));
-        }
-        LayoutOp::RemovePanel { panel } => {
-            if let Some(source) = tile_holding(&layout.root, panel) {
-                touched.insert(FieldPath::TilePanels(source.id.clone()));
-                touched.insert(FieldPath::TileActive(source.id.clone()));
+            if let Some(target) = target_tile(layout, tile.as_ref()) {
+                tile_fields(&target.id);
             }
+        }
+        LayoutOp::RemovePanel { panel, tile } => {
+            if let Some(source) = source_tile(layout, tile.as_ref(), panel) {
+                tile_fields(&source.id);
+            }
+        }
+        LayoutOp::AddTab { new_tab, .. } => {
+            touched.insert(FieldPath::Tab(new_tab.clone()));
+        }
+        LayoutOp::RenameTab { tab, .. } => {
+            touched.insert(FieldPath::TabName(tab.clone()));
+        }
+        LayoutOp::CloseTab { tab } => {
+            if let Some(closed) = layout.tabs.iter().find(|held| held.id == *tab) {
+                leaves(&closed.root).iter().for_each(tile_fields);
+            }
+            touched.insert(FieldPath::Tab(tab.clone()));
+            touched.insert(FieldPath::Structure(tab.clone()));
+        }
+        LayoutOp::MoveTab { .. } => {
+            touched.insert(FieldPath::TabOrder);
         }
     }
     touched
+}
+
+/// The layout tabs `op` names when applied to `layout`: the tabs of its tiles, or its own tab.
+fn named_tabs(layout: &SpaceLayout, op: &LayoutOp) -> BTreeSet<LayoutTabId> {
+    let tab = |tile: &TileId| tab_of_tile(layout, tile).map(|tab| tab.id.clone());
+    let source = |from: &Option<TileId>, panel: &PanelId| {
+        source_tile(layout, from.as_ref(), panel).and_then(|source| tab(&source.id))
+    };
+    match op {
+        LayoutOp::SetActive { tile, .. }
+        | LayoutOp::SplitTile { tile, .. }
+        | LayoutOp::CloseTile { tile } => tab(tile).into_iter().collect(),
+        LayoutOp::SetRatio { leaves, .. } => leaves.iter().filter_map(tab).collect(),
+        LayoutOp::MovePanel {
+            panel,
+            from,
+            to_tile,
+            ..
+        } => source(from, panel)
+            .into_iter()
+            .chain(tab(to_tile))
+            .collect(),
+        LayoutOp::AddPanel { tile, .. } => target_tile(layout, tile.as_ref())
+            .and_then(|target| tab(&target.id))
+            .into_iter()
+            .collect(),
+        LayoutOp::RemovePanel { panel, tile } => source(tile, panel).into_iter().collect(),
+        LayoutOp::AddTab { new_tab: id, .. }
+        | LayoutOp::RenameTab { tab: id, .. }
+        | LayoutOp::CloseTab { tab: id }
+        | LayoutOp::MoveTab { tab: id, .. } => [id.clone()].into(),
+    }
+}
+
+/// The tile an op takes `panel` from: `from` if it holds it, or without `from` the first holder.
+fn source_tile<'a>(
+    layout: &'a SpaceLayout,
+    from: Option<&TileId>,
+    panel: &PanelId,
+) -> Option<&'a Tile> {
+    match from {
+        Some(id) => layout
+            .tabs
+            .iter()
+            .find_map(|tab| find_tile(&tab.root, id))
+            .filter(|tile| tile.panels.contains(panel)),
+        None => tile_holding(layout, panel),
+    }
 }
 
 fn next_origins(layout: &SpaceLayout, origins: &Origins, op: &LayoutOp) -> Origins {
@@ -523,7 +780,11 @@ fn next_origins(layout: &SpaceLayout, origins: &Origins, op: &LayoutOp) -> Origi
             next
         }
         LayoutOp::CloseTile { tile } => {
-            let parent = parent_leaves(&layout.root, tile).map(SplitKey);
+            let parent = layout
+                .tabs
+                .iter()
+                .find_map(|tab| parent_leaves(&tab.root, tile))
+                .map(SplitKey);
             origins
                 .iter()
                 .filter(|(key, _)| Some(*key) != parent.as_ref())
@@ -534,6 +795,19 @@ fn next_origins(layout: &SpaceLayout, origins: &Origins, op: &LayoutOp) -> Origi
                 })
                 .collect()
         }
+        LayoutOp::CloseTab { tab } => {
+            let closed = layout
+                .tabs
+                .iter()
+                .find(|held| held.id == *tab)
+                .map(|held| leaves(&held.root))
+                .unwrap_or_default();
+            origins
+                .iter()
+                .filter(|(key, _)| key.0.is_disjoint(&closed))
+                .map(|(key, origin)| (key.clone(), origin.clone()))
+                .collect()
+        }
         _ => origins.clone(),
     }
 }
@@ -541,38 +815,26 @@ fn next_origins(layout: &SpaceLayout, origins: &Origins, op: &LayoutOp) -> Origi
 fn apply_op(layout: &mut SpaceLayout, op: &LayoutOp) -> Result<(), LayoutError> {
     match op {
         LayoutOp::SetActive { tile: id, panel } => {
-            let tile = find_tile_mut(&mut layout.root, id)
-                .ok_or_else(|| LayoutError::UnknownTile(id.clone()))?;
+            let tile = find_tile_mut(layout, id)?;
             if !tile.panels.contains(panel) {
                 return Err(LayoutError::PanelNotInTile(id.clone(), panel.clone()));
             }
             tile.active = Some(panel.clone());
         }
         LayoutOp::SetRatio { leaves, ratio } => {
-            let split =
-                find_split_mut(&mut layout.root, leaves).ok_or(LayoutError::UnknownSplit)?;
+            let split = layout
+                .tabs
+                .iter_mut()
+                .find_map(|tab| find_split_mut(&mut tab.root, leaves))
+                .ok_or(LayoutError::UnknownSplit)?;
             split.ratio = *ratio;
         }
         LayoutOp::MovePanel {
             panel,
+            from,
             to_tile,
             index,
-        } => {
-            let source = tile_holding(&layout.root, panel)
-                .map(|tile| tile.id.clone())
-                .ok_or_else(|| LayoutError::UnknownPanel(panel.clone()))?;
-            if find_tile_mut(&mut layout.root, to_tile).is_none() {
-                return Err(LayoutError::UnknownTile(to_tile.clone()));
-            }
-            if let Some(tile) = find_tile_mut(&mut layout.root, &source) {
-                remove_panel(tile, panel);
-            }
-            if let Some(tile) = find_tile_mut(&mut layout.root, to_tile) {
-                tile.panels
-                    .insert((*index).min(tile.panels.len()), panel.clone());
-                tile.active = Some(panel.clone());
-            }
-        }
+        } => move_panel(layout, panel, from.as_ref(), to_tile, *index)?,
         LayoutOp::SplitTile {
             tile: id,
             dir,
@@ -589,32 +851,119 @@ fn apply_op(layout: &mut SpaceLayout, op: &LayoutOp) -> Result<(), LayoutError> 
             panel.as_ref(),
             *new_first,
         )?,
-        LayoutOp::CloseTile { tile } => close_tile(&mut layout.root, tile)?,
+        LayoutOp::CloseTile { tile } => close_tile(layout, tile)?,
         LayoutOp::AddPanel {
             panel,
             tile,
             activate,
         } => {
-            if tile_holding(&layout.root, panel).is_some() {
+            let target = target_tile(layout, tile.as_ref())
+                .ok_or(LayoutError::NoTabs)?
+                .id
+                .clone();
+            let held = if panel.is_terminal_tab() {
+                tab_of_tile(layout, &target).and_then(|tab| tab_tile_holding(tab, panel))
+            } else {
+                tile_holding(layout, panel)
+            };
+            if held.is_some() {
                 return Err(LayoutError::PanelInLayout(panel.clone()));
             }
-            let target = target_tile(&layout.root, tile.as_ref()).id.clone();
-            if let Some(tile) = find_tile_mut(&mut layout.root, &target) {
-                tile.panels.push(panel.clone());
-                if *activate || tile.active.is_none() {
-                    tile.active = Some(panel.clone());
-                }
+            let tile = find_tile_mut(layout, &target)?;
+            tile.panels.push(panel.clone());
+            if *activate || tile.active.is_none() {
+                tile.active = Some(panel.clone());
             }
         }
-        LayoutOp::RemovePanel { panel } => {
-            let source = tile_holding(&layout.root, panel)
-                .map(|tile| tile.id.clone())
-                .ok_or_else(|| LayoutError::UnknownPanel(panel.clone()))?;
-            if let Some(tile) = find_tile_mut(&mut layout.root, &source) {
-                remove_panel(tile, panel);
+        LayoutOp::RemovePanel { panel, tile: from } => {
+            let source = source_of(layout, from.as_ref(), panel)?;
+            remove_panel(find_tile_mut(layout, &source)?, panel);
+        }
+        LayoutOp::AddTab {
+            new_tab: id,
+            new_tile: tile,
+        } => {
+            if layout.tabs.iter().any(|tab| tab.id == *id) {
+                return Err(LayoutError::TabIdInUse(id.clone()));
             }
+            if layout.tabs.len() >= LAYOUT_MAX_TABS {
+                return Err(LayoutError::TooManyTabs(layout.tabs.len() + 1));
+            }
+            if tab_of_tile(layout, tile).is_some() {
+                return Err(LayoutError::TileIdInUse(tile.clone()));
+            }
+            layout.tabs.push(new_tab(id.clone(), tile.clone()));
+        }
+        LayoutOp::RenameTab { tab, name } => {
+            check_name(name.as_deref())?;
+            let index = tab_index(layout, tab)?;
+            layout.tabs[index].name.clone_from(name);
+        }
+        LayoutOp::CloseTab { tab } => {
+            let index = tab_index(layout, tab)?;
+            if layout.tabs.len() == 1 {
+                return Err(LayoutError::CannotCloseLastTab);
+            }
+            layout.tabs.remove(index);
+        }
+        LayoutOp::MoveTab { tab, index } => {
+            let moved = layout.tabs.remove(tab_index(layout, tab)?);
+            layout.tabs.insert((*index).min(layout.tabs.len()), moved);
         }
     }
+    Ok(())
+}
+
+fn tab_index(layout: &SpaceLayout, id: &LayoutTabId) -> Result<usize, LayoutError> {
+    layout
+        .tabs
+        .iter()
+        .position(|tab| tab.id == *id)
+        .ok_or_else(|| LayoutError::UnknownTab(id.clone()))
+}
+
+/// [`source_tile`]'s ID, or why there is none.
+fn source_of(
+    layout: &SpaceLayout,
+    from: Option<&TileId>,
+    panel: &PanelId,
+) -> Result<TileId, LayoutError> {
+    match source_tile(layout, from, panel) {
+        Some(tile) => Ok(tile.id.clone()),
+        None => Err(match from {
+            Some(id) if tab_of_tile(layout, id).is_some() => {
+                LayoutError::PanelNotInTile(id.clone(), panel.clone())
+            }
+            Some(id) => LayoutError::UnknownTile(id.clone()),
+            None => LayoutError::UnknownPanel(panel.clone()),
+        }),
+    }
+}
+
+fn move_panel(
+    layout: &mut SpaceLayout,
+    panel: &PanelId,
+    from: Option<&TileId>,
+    to_tile: &TileId,
+    index: usize,
+) -> Result<(), LayoutError> {
+    let source = source_of(layout, from, panel)?;
+    let target =
+        tab_of_tile(layout, to_tile).ok_or_else(|| LayoutError::UnknownTile(to_tile.clone()))?;
+    let mut in_target = Flat::default();
+    flatten(&target.root, &mut in_target);
+    if in_target
+        .tiles
+        .values()
+        .any(|tile| tile.id != source && tile.panels.contains(panel))
+    {
+        return Err(LayoutError::PanelInLayout(panel.clone()));
+    }
+    remove_panel(find_tile_mut(layout, &source)?, panel);
+    let tile = find_tile_mut(layout, to_tile)?;
+    tile.panels
+        .insert(index.min(tile.panels.len()), panel.clone());
+    tile.active = Some(panel.clone());
     Ok(())
 }
 
@@ -627,15 +976,16 @@ fn split_tile(
     panel: Option<&PanelId>,
     new_first: bool,
 ) -> Result<(), LayoutError> {
-    let mut flat = Flat::default();
-    flatten(&layout.root, &mut flat);
-    if !flat.tiles.contains_key(id) {
+    if tab_of_tile(layout, id).is_none() {
         return Err(LayoutError::UnknownTile(id.clone()));
     }
-    if flat.tiles.contains_key(new_tile) {
+    if tab_of_tile(layout, new_tile).is_some() {
         return Err(LayoutError::TileIdInUse(new_tile.clone()));
     }
-    let node = find_tile_node_mut(&mut layout.root, id)
+    let node = layout
+        .tabs
+        .iter_mut()
+        .find_map(|tab| find_tile_node_mut(&mut tab.root, id))
         .ok_or_else(|| LayoutError::UnknownTile(id.clone()))?;
     let SplitNode::Tile(tile) = node else {
         return Err(LayoutError::UnknownTile(id.clone()));
@@ -670,11 +1020,15 @@ fn split_tile(
     Ok(())
 }
 
-fn close_tile(root: &mut SplitNode, id: &TileId) -> Result<(), LayoutError> {
-    if matches!(root, SplitNode::Tile(tile) if &tile.id == id) {
+fn close_tile(layout: &mut SpaceLayout, id: &TileId) -> Result<(), LayoutError> {
+    if layout.tabs.iter().any(|tab| is_tile(&tab.root, id)) {
         return Err(LayoutError::CannotCloseRoot);
     }
-    if close_in(root, id) {
+    if layout
+        .tabs
+        .iter_mut()
+        .any(|tab| close_in(&mut tab.root, id))
+    {
         Ok(())
     } else {
         Err(LayoutError::UnknownTile(id.clone()))
@@ -738,11 +1092,19 @@ fn find_tile_node_mut<'a>(node: &'a mut SplitNode, id: &TileId) -> Option<&'a mu
     }
 }
 
-fn find_tile_mut<'a>(node: &'a mut SplitNode, id: &TileId) -> Option<&'a mut Tile> {
-    match find_tile_node_mut(node, id)? {
-        SplitNode::Tile(tile) => Some(tile),
-        SplitNode::Split(_) => None,
-    }
+fn find_tile_mut<'a>(
+    layout: &'a mut SpaceLayout,
+    id: &TileId,
+) -> Result<&'a mut Tile, LayoutError> {
+    layout
+        .tabs
+        .iter_mut()
+        .find_map(|tab| find_tile_node_mut(&mut tab.root, id))
+        .and_then(|node| match node {
+            SplitNode::Tile(tile) => Some(tile),
+            SplitNode::Split(_) => None,
+        })
+        .ok_or_else(|| LayoutError::UnknownTile(id.clone()))
 }
 
 /// The first tile in tree order: depth first, a split's `a` before its `b`.
@@ -753,10 +1115,11 @@ pub fn first_tile(node: &SplitNode) -> &Tile {
     }
 }
 
-/// The tile `hint` names, else the first tile in tree order.
-pub fn target_tile<'a>(root: &'a SplitNode, hint: Option<&TileId>) -> &'a Tile {
-    hint.and_then(|id| find_tile(root, id))
-        .unwrap_or_else(|| first_tile(root))
+/// The tile `hint` names, else the first tile of the first tab. `None` only without tabs,
+/// which [`validate_layout`] refuses.
+pub fn target_tile<'a>(layout: &'a SpaceLayout, hint: Option<&TileId>) -> Option<&'a Tile> {
+    hint.and_then(|id| layout.tabs.iter().find_map(|tab| find_tile(&tab.root, id)))
+        .or_else(|| layout.tabs.first().map(|tab| first_tile(&tab.root)))
 }
 
 fn find_tile<'a>(node: &'a SplitNode, id: &TileId) -> Option<&'a Tile> {
@@ -766,12 +1129,31 @@ fn find_tile<'a>(node: &'a SplitNode, id: &TileId) -> Option<&'a Tile> {
     }
 }
 
-/// The tile whose `panels` hold `panel`.
-pub fn tile_holding<'a>(node: &'a SplitNode, panel: &PanelId) -> Option<&'a Tile> {
+fn tab_of_tile<'a>(layout: &'a SpaceLayout, id: &TileId) -> Option<&'a LayoutTab> {
+    layout
+        .tabs
+        .iter()
+        .find(|tab| find_tile(&tab.root, id).is_some())
+}
+
+/// The first tile in tab order whose `panels` hold `panel`.
+pub fn tile_holding<'a>(layout: &'a SpaceLayout, panel: &PanelId) -> Option<&'a Tile> {
+    layout
+        .tabs
+        .iter()
+        .find_map(|tab| tab_tile_holding(tab, panel))
+}
+
+/// The tile of `tab` whose `panels` hold `panel`.
+pub fn tab_tile_holding<'a>(tab: &'a LayoutTab, panel: &PanelId) -> Option<&'a Tile> {
+    node_holding(&tab.root, panel)
+}
+
+fn node_holding<'a>(node: &'a SplitNode, panel: &PanelId) -> Option<&'a Tile> {
     match node {
         SplitNode::Tile(tile) => tile.panels.contains(panel).then_some(tile),
         SplitNode::Split(split) => {
-            tile_holding(&split.a, panel).or_else(|| tile_holding(&split.b, panel))
+            node_holding(&split.a, panel).or_else(|| node_holding(&split.b, panel))
         }
     }
 }
@@ -838,6 +1220,15 @@ fn flatten<'a>(node: &'a SplitNode, flat: &mut Flat<'a>) -> BTreeSet<TileId> {
     }
 }
 
+/// The splits and tiles of every tab.
+fn flat(layout: &SpaceLayout) -> Flat<'_> {
+    let mut flat = Flat::default();
+    for tab in &layout.tabs {
+        flatten(&tab.root, &mut flat);
+    }
+    flat
+}
+
 fn same_shape(a: &SplitNode, b: &SplitNode) -> bool {
     match (a, b) {
         (SplitNode::Tile(a), SplitNode::Tile(b)) => a.id == b.id,
@@ -848,17 +1239,44 @@ fn same_shape(a: &SplitNode, b: &SplitNode) -> bool {
     }
 }
 
-/// The fields that differ between the layout on disk and `new`. Splits and tiles are matched by
-/// key and ID, so a field of one present in only one layout counts as `Structure`.
+/// The fields that differ between the layout on disk and `new`. Tabs are matched by ID, and
+/// splits and tiles by key and ID across all tabs, so a field of one present in only one layout
+/// counts as its tab's `Structure` or `Tab`.
 pub fn diff_fields(disk: &SpaceLayout, new: &SpaceLayout) -> BTreeSet<FieldPath> {
     let mut fields = BTreeSet::new();
-    if !same_shape(&disk.root, &new.root) {
-        fields.insert(FieldPath::Structure);
-    }
-    let (mut before, mut after) = (Flat::default(), Flat::default());
-    flatten(&disk.root, &mut before);
-    flatten(&new.root, &mut after);
     let mut extra_differs = disk.extra != new.extra;
+    let old_tabs: BTreeMap<&LayoutTabId, &LayoutTab> =
+        disk.tabs.iter().map(|tab| (&tab.id, tab)).collect();
+    let new_tabs: BTreeMap<&LayoutTabId, &LayoutTab> =
+        new.tabs.iter().map(|tab| (&tab.id, tab)).collect();
+    for (id, old) in &old_tabs {
+        let Some(current) = new_tabs.get(id) else {
+            fields.insert(FieldPath::Tab((*id).clone()));
+            continue;
+        };
+        if !same_shape(&old.root, &current.root) {
+            fields.insert(FieldPath::Structure((*id).clone()));
+        }
+        if old.name != current.name {
+            fields.insert(FieldPath::TabName((*id).clone()));
+        }
+        extra_differs |= old.extra != current.extra;
+    }
+    for id in new_tabs.keys().filter(|id| !old_tabs.contains_key(*id)) {
+        fields.insert(FieldPath::Tab((*id).clone()));
+    }
+    let kept_before = disk
+        .tabs
+        .iter()
+        .filter(|tab| new_tabs.contains_key(&tab.id));
+    let kept_after = new.tabs.iter().filter(|tab| old_tabs.contains_key(&tab.id));
+    if !kept_before
+        .map(|tab| &tab.id)
+        .eq(kept_after.map(|tab| &tab.id))
+    {
+        fields.insert(FieldPath::TabOrder);
+    }
+    let (before, after) = (flat(disk), flat(new));
     for (key, old) in &before.splits {
         if let Some(current) = after.splits.get(key) {
             if old.ratio != current.ratio {

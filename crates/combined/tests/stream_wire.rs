@@ -192,6 +192,34 @@ impl Rig {
             .approve(&hash, &self.space.0, &self.panel, BTreeMap::new());
     }
 
+    /// Rewrites `layout.json` with the panel in a second layout tab, and waits for the client
+    /// to see the first tab without it.
+    fn move_to_a_hidden_tab(&mut self) {
+        let layout = json!({
+            "version": 2,
+            "tabs": [
+                { "id": "main", "root": {
+                    "type": "tile", "id": "main",
+                    "panels": [".active-terminal"], "active": ".active-terminal" } },
+                { "id": "two", "root": {
+                    "type": "tile", "id": "other",
+                    "panels": [&self.panel], "active": &self.panel } },
+            ],
+        });
+        self.rig.store.write_outside(
+            &self.space,
+            "layout.json",
+            serde_json::to_vec(&layout).unwrap(),
+        );
+        self.pick(ANSWER_WAIT, |message| match message {
+            DaemonMessage::Layout(pushed) if !layout_names(pushed).contains(&self.panel) => {
+                Some(())
+            }
+            _ => None,
+        })
+        .expect("the outside edit was not pushed");
+    }
+
     /// Finishes the panel's first run with a result whose `load` asked to stream the entry.
     fn finish_with_stream(&self, run: usize, on_lines: bool) {
         assert!(self.engine.wait_for_runs(run + 1));
@@ -921,6 +949,33 @@ fn a_live_kind_log_ring_cannot_keep_replaced_or_evicted_bases() {
     .expect("the competing panel evicted the last base");
     assert_gone(&mut rig, 2, &second_hash);
     assert!(rig.cancelled(1));
+}
+
+#[test]
+fn a_panel_in_a_hidden_layout_tab_streams_and_refreshes_as_before() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.move_to_a_hidden_tab();
+    std::thread::sleep(QUIET);
+    assert_eq!(rig.runner.cancels(), 0, "the hidden tab's stream stopped");
+    rig.feed("hidden");
+    let append = rig
+        .next_append(ANSWER_WAIT)
+        .expect("an append for the hidden panel");
+    assert_eq!(texts(&[append]), ["hidden"]);
+
+    rig.unwatch_until_stopped(1);
+    rig.rewatch();
+    assert!(
+        rig.engine.wait_for_runs(2),
+        "watching again asked for no fresh load"
+    );
+    rig.finish_with_stream(1, false);
+    assert!(
+        rig.runner.wait_for_starts(2),
+        "the fresh load started nothing"
+    );
 }
 
 #[test]

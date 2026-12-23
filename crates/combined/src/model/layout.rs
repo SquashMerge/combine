@@ -60,6 +60,28 @@ impl TileId {
     }
 }
 
+/// A layout tab's ID, with the same rules as [`TileId`]. Tab IDs and tile IDs are separate
+/// namespaces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LayoutTabId(String);
+
+impl LayoutTabId {
+    pub fn new(text: impl Into<String>) -> Result<LayoutTabId, InvalidId> {
+        let text = text.into();
+        check_id(&text)?;
+        Ok(LayoutTabId(text))
+    }
+
+    /// The tab of a default layout, and of a version 1 file.
+    pub fn main() -> LayoutTabId {
+        LayoutTabId("main".to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// An opaque panel ID with the same rules as [`TileId`]. The layout stores it whether or not a
 /// panel by that ID exists.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -75,6 +97,12 @@ impl PanelId {
     /// The follow-active tab's ID.
     pub fn active_terminal() -> PanelId {
         PanelId(ACTIVE_TERMINAL_TAB.to_string())
+    }
+
+    /// A terminal tab, which each layout tab may hold once. Any other ID names a data panel,
+    /// which the whole layout holds once.
+    pub fn is_terminal_tab(&self) -> bool {
+        self.0.starts_with('.')
     }
 
     pub fn as_str(&self) -> &str {
@@ -116,11 +144,19 @@ pub enum SplitNode {
     Tile(Tile),
 }
 
-/// The contents of one `layout.json`.
+/// One tree of tiles. A window shows one layout tab at a time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutTab {
+    pub id: LayoutTabId,
+    pub name: Option<String>,
+    pub root: SplitNode,
+    pub extra: Map<String, Value>,
+}
+
+/// The contents of one `layout.json`: its tabs, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpaceLayout {
-    pub version: u32,
-    pub root: SplitNode,
+    pub tabs: Vec<LayoutTab>,
     /// Unknown top-level keys, kept so a rewrite doesn't lose them.
     pub extra: Map<String, Value>,
 }
