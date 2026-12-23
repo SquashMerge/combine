@@ -323,7 +323,7 @@ describe('a table comes back as it was left', () => {
     { kind: 'sorted', after: range(1, 20) },
     { kind: 'filtered', after: range(1, 20) },
     { kind: 'restarted', after: range(101, 140) },
-  ])('a_$kind_table_keeps_the_place_of_an_unloaded_row', async ({ kind, after }) => {
+  ])('a_table_keeps_the_place_of_an_unloaded_row ($kind)', async ({ kind, after }) => {
     const panel = mount(view(), { later: ['11'] });
     await panel.pull(range(1, 20), 'c2');
     await panel.pull(range(21, 60));
@@ -343,6 +343,8 @@ describe('a table comes back as it was left', () => {
     await grid();
     expect(scroller().scrollTop).toBe(0);
     expect(keptKey()).toBe(key);
+    // The app doesn't load pages to reach the row.
+    expect(back.port.pageRequests).toHaveLength(0);
   });
 
   it('a_row_pushed_off_the_first_page_keeps_its_place', async () => {
@@ -1040,7 +1042,7 @@ describe('a table read at the very top shows the newest rows when it comes back'
     return panel;
   }
 
-  it.each(TABLES)('a_$table_table_at_the_very_top_returns_to_the_top', async ({ source }) => {
+  it.each(TABLES)('a_table_at_the_very_top_returns_to_the_top ($table)', async ({ source }) => {
     (await atTop(source)).unmount();
     const back = mount(source);
     await back.pull(newest);
@@ -1050,7 +1052,7 @@ describe('a table read at the very top shows the newest rows when it comes back'
     back.unmount();
   });
 
-  it.each(TABLES)('a_$table_table_at_the_very_top_returns_to_the_top_after_a_new_session', async ({ source }) => {
+  it.each(TABLES)('a_table_at_the_very_top_returns_to_the_top_after_a_new_session ($table)', async ({ source }) => {
     const panel = await atTop(source);
     panel.show({ connected: false });
     panel.show({ connected: true, session: 2, resultId: '20' });

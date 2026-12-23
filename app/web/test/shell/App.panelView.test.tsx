@@ -45,6 +45,17 @@ const KINDS = {
       columns: [{ label: 'Title', sort: '/title', filter: true, cell: { node: 'text', value: '/title' } }],
     },
   },
+  columns: {
+    record, paging: PAGED,
+    view: {
+      node: 'table',
+      columns: [
+        { label: 'Title', sort: '/title', filter: true, cell: { node: 'text', value: '/title' } },
+        { label: 'Number', sort: '/id', filter: true, cell: { node: 'text', value: '/id' } },
+        { label: 'Again', cell: { node: 'text', value: '/title' } },
+      ],
+    },
+  },
   paged: { record, paging: PAGED, selection: SELECTION, view: list },
   unpaged: { record, selection: SELECTION, view: list },
 } satisfies Record<string, JsonObject>;
@@ -678,5 +689,136 @@ describe('a panel read in the records modal', () => {
     expect(screen.getByRole('dialog').contains(panel('scratch'))).toBe(true);
     expect(offsetOf(21, 'scratch')).toBe(-10);
     next.unmount();
+  });
+});
+
+const body = () => within(document.body);
+const headers = () => within(panel()).getAllByRole('columnheader').map((one) => one.textContent);
+
+/** Filters, renames, moves, widens and sorts columns, types in the box and scrolls both ways. */
+async function arrange(drawing: 'columns' | 'native') {
+  const [filtered, sorted] = drawing === 'columns' ? ['Number', 'Title'] : ['Status', 'Name'];
+  fireEvent.click(within(panel()).getByRole('button', { name: `Filter ${filtered}` }));
+  const values = drawing === 'columns' ? range(1, 12).map(String) : ['Done'];
+  for (const value of values) {
+    const option = within(body().getByRole('dialog')).getAllByRole('option')
+      .find((one) => one.querySelector('.records-value-text')!.textContent === value)!;
+    fireEvent.click(option);
+    await flush();
+  }
+  fireEvent.keyDown(body().getByRole('dialog'), { key: 'Escape' });
+  await flush();
+
+  fireEvent.click(within(panel()).getByRole('button', { name: 'Columns' }));
+  const chooser = () => within(body().getByRole('dialog', { name: 'Columns' }));
+  if (drawing === 'columns') {
+    fireEvent.click(chooser().getByRole('checkbox', { name: /Again/ }));
+    await flush();
+  }
+  fireEvent.click(chooser().getByRole('button', { name: `Move ${filtered} up` }));
+  await flush();
+  fireEvent.click(chooser().getByRole('button', { name: `Rename ${filtered}` }));
+  const field = chooser().getByRole('textbox', { name: `Rename ${filtered}` });
+  fireEvent.input(field, { target: { value: 'Stage' } });
+  fireEvent.keyDown(field, { key: 'Enter' });
+  await flush();
+  fireEvent.click(within(panel()).getByRole('button', { name: 'Columns' }));
+  await flush();
+
+  fireEvent.keyDown(within(panel()).getByRole('separator', { name: 'Resize Stage' }), { key: 'ArrowRight' });
+  fireEvent.click(header(new RegExp(`^${sorted}\\b`)));
+  fireEvent.click(header(new RegExp(`^${sorted}\\b`)));
+  fireEvent.input(search(), { target: { value: 'Item 0' } });
+  await flush();
+  scroller().scrollLeft = 120;
+  await scroll(8 * ROW + 10);
+}
+
+const arranged = () => ({
+  ...reading(),
+  left: scroller().scrollLeft,
+  headers: headers(),
+  query: search().value,
+  sorts: within(panel()).getAllByRole('columnheader').map((one) => one.getAttribute('aria-sort')),
+  widths: panel().querySelector<HTMLElement>('.records-table')!.style.getPropertyValue('--records-template'),
+  shown: within(panel()).getByRole('grid').getAttribute('aria-rowcount'),
+  filtered: within(panel()).getByRole('button', { name: /^Filter Stage/ }).getAttribute('aria-label'),
+});
+
+describe('a table arranged by the user, through one way of leaving after another', () => {
+  it.each(['columns', 'native'] as const)('a_%s_table_is_as_left_after_every_way_in_turn', async (drawing) => {
+    vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(1_000);
+    const options: Options = {
+      drawing, root: split(tile('t1', ['rec', 'other']), tile('t2', ['spare'])), others: ['other', 'spare'],
+    };
+    let app = await mount(options);
+    await arrange(drawing);
+    await save();
+    const before = arranged();
+    const entry = stored(app).viewState!.rec;
+    expect(before).toMatchObject({ left: 120, query: 'Item 0', filtered: 'Filter Stage (filtered)' });
+    expect(before.headers).toHaveLength(2);
+    expect(before.top).toBeGreaterThan(0);
+    const same = async (after: string) => {
+      expect(arranged(), after).toEqual(before);
+      await save();
+      expect(stored(app).viewState!.rec, after).toEqual(entry);
+    };
+
+    for (const way of ['tab switch', 'space switch']) {
+      app = await WAYS[way]!(app, options);
+      await same(way);
+    }
+
+    // Nothing is written over the entry while the host is away, however long that lasts.
+    await app.disconnect();
+    await save();
+    await save();
+    expect(stored(app).viewState!.rec).toEqual(entry);
+    await app.list({ error: PANELS_LOADING }, []);
+    await app.list({}, ['rec', 'other', 'spare']);
+    await same('reconnect');
+
+    for (const way of ['daemon restart', 'app restart', 'tab move']) {
+      app = await WAYS[way]!(app, options);
+      await same(way);
+    }
+    app = await restartApp(app, { ...options, root: split(tile('t1', ['other']), tile('t2', ['spare', 'rec'], 'rec')) });
+    await same('a second app restart');
+    app.unmount();
+  });
+
+  it('a_panel_read_in_the_records_modal_is_the_same_once_it_has_a_tile', async () => {
+    const options: Options = { drawing: 'native', others: ['scratch'] };
+    const app = await mount(options);
+    const inModal = () => within(panel('scratch')).getByRole<HTMLInputElement>('searchbox', { name: 'Filter rows' });
+    fireEvent.input(inModal(), { target: { value: 'Item 0' } });
+    await flush();
+    await scroll(20 * ROW + 10, 'scratch');
+    await app.layout(tile('t1', ['rec', 'scratch'], 'scratch'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(inModal().value).toBe('Item 0');
+    expect(offsetOf(21, 'scratch')).toBe(-10);
+    const next = await restartApp(app, { ...options, root: tile('t1', ['rec', 'scratch'], 'scratch') });
+    expect(inModal().value).toBe('Item 0');
+    expect(offsetOf(21, 'scratch')).toBe(-10);
+    next.unmount();
+  });
+
+  it('a_file_from_before_this_feature_loads_unchanged', async () => {
+    const viewState = { rec: { table: { version: 1, widths: { name: 200 } } } };
+    const clients = starting(viewState);
+    const app = await mount({ drawing: 'native', port: clients });
+    expect(panel().querySelector<HTMLElement>('.records-table')!.style.getPropertyValue('--records-template'))
+      .toContain('200px');
+    expect(scroller().scrollTop).toBe(0);
+    await save();
+    await save();
+    // Drawing the panel adds nothing to the file and changes nothing in it.
+    for (const write of spaceWrites(app)) {
+      expect((write as { state: ClientSpaceState }).state.viewState).toEqual(viewState);
+    }
+    expect(stored(app).viewState).toEqual(viewState);
+    app.unmount();
   });
 });

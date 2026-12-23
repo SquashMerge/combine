@@ -763,7 +763,7 @@ describe('a list read at the very top shows the newest rows when it comes back',
     return panel;
   }
 
-  it.each(KINDS)('a_$list_list_at_the_very_top_returns_to_the_top', async ({ kind }) => {
+  it.each(KINDS)('a_list_at_the_very_top_returns_to_the_top ($list)', async ({ kind }) => {
     (await atTop(kind)).unmount();
     const back = mount({}, kind);
     await back.pull(newest);
@@ -772,7 +772,7 @@ describe('a list read at the very top shows the newest rows when it comes back',
     expect(offsetOf(101)).toBe(0);
   });
 
-  it.each(KINDS)('a_$list_list_at_the_very_top_returns_to_the_top_after_a_new_session', async ({ kind }) => {
+  it.each(KINDS)('a_list_at_the_very_top_returns_to_the_top_after_a_new_session ($list)', async ({ kind }) => {
     const panel = await atTop(kind);
     const before = list();
     panel.show({ connected: false });
