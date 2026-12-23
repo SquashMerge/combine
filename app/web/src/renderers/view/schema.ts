@@ -95,6 +95,12 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
       members: members([
         ['patch', member('pointer', true)],
         ['truncated', member('pointer')],
+        ['path', member('pointer')],
+        ['old_path', member('pointer')],
+        ['status', member('pointer')],
+        ['additions', member('pointer')],
+        ['deletions', member('pointer')],
+        ['binary', member('pointer')],
         TOOLTIP,
         ON,
         EMPTY,
@@ -395,6 +401,12 @@ export interface DiffNode {
   node: 'diff';
   patch: string;
   truncated?: string;
+  path?: string;
+  old_path?: string;
+  status?: string;
+  additions?: string;
+  deletions?: string;
+  binary?: string;
   tooltip?: string;
   on?: On;
   empty?: EmptyNode;
