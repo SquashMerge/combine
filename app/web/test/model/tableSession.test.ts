@@ -15,10 +15,12 @@ interface Fake extends TableHandle {
   update: ReturnType<typeof vi.fn<(draw: TableDraw) => void>>;
   setView: ReturnType<typeof vi.fn<TableHandle['setView']>>;
   dispose: ReturnType<typeof vi.fn<() => void>>;
+  settle: ReturnType<typeof vi.fn<() => void>>;
+  reseed: ReturnType<typeof vi.fn<() => void>>;
 }
 
 function handle(attached = true): Fake {
-  return { attached, update: vi.fn(), setView: vi.fn(), dispose: vi.fn() };
+  return { attached, update: vi.fn(), setView: vi.fn(), dispose: vi.fn(), settle: vi.fn(), reseed: vi.fn() };
 }
 
 function present(session: TableSession<DocumentFragment>, h: TableHandle, bind = true): [DocumentFragment, boolean] {

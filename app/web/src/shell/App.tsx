@@ -14,6 +14,7 @@ import {
   storedSpaceState,
   withCollapsed,
   withoutActiveTabs,
+  withBoundedPanelView,
   withPanelView,
   withSpaceOrder,
   withSelection,
@@ -37,12 +38,13 @@ import type {
 import type { TerminalPort } from '../ipc/terminalPort';
 import { DEFAULT_LOOK } from '../model/look';
 import type { JsonObject } from '../model/records';
+import { PANEL_VIEW_KEY } from '../model/panelView';
 import { TABLE_VIEW_KEY } from '../model/tableView';
 import { FocusRequest } from '../panels/focusRequest';
 import type { RelatedRefChange, ViewSelectionChange } from '../panels/DataPanel';
 import { fenceTerminalRefocus } from '../panels/terminalController';
 import { TerminalLookContext } from '../panels/terminalLookContext';
-import { keepViewTables } from '../panels/viewTableMemory';
+import { keepPanelViews } from '../panels/panelViewMemory';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
 import { type HostsSnapshot, type SpaceView, type TerminalSummary, isConnected, isLive } from '../model/hosts';
@@ -1039,13 +1041,6 @@ export function App({
   }, [layout.snapshot, layout.panels, selectedId]);
   const viewStateKeepRef = useRef(viewStateKeep);
   viewStateKeepRef.current = viewStateKeep;
-  // A removed panel's View tables lose the layout they kept in memory this session.
-  useEffect(() => {
-    if (viewStateKeep !== null && selected !== null && viewStateKeep.space === spaceKeyId(selected)) {
-      keepViewTables(selected.hostId, selected.path, viewStateKeep.ids);
-    }
-  }, [viewStateKeep, selected]);
-
   const changeSpaceState = useCallback(
     (space: SpaceKey, change: (state: ClientSpaceState) => ClientSpaceState) => {
       const write = patchSpace(space, (base) => {
@@ -1058,6 +1053,17 @@ export function App({
     },
     [patchSpace, persist],
   );
+
+  // A removed panel loses what its tables and lists kept, in memory and stored: a panel that takes
+  // its ID must not start from it.
+  useEffect(() => {
+    if (viewStateKeep === null || selected === null || viewStateKeep.space !== spaceKeyId(selected)) return;
+    keepPanelViews(selected.hostId, selected.path, viewStateKeep.ids);
+    changeSpaceState(selected, (state) => Object.keys(state.viewState ?? {}).reduce(
+      (next, panel) => viewStateKeep.ids.has(panel) ? next : withPanelView(next, panel, PANEL_VIEW_KEY, null),
+      state,
+    ));
+  }, [viewStateKeep, selected, changeSpaceState]);
 
   const storedTable = useCallback(
     (panel: string): unknown => {
@@ -1087,6 +1093,25 @@ export function App({
     },
     [changeSpaceState],
   );
+  const storedView = useCallback(
+    (panel: string): unknown => {
+      const hostState = selected === null ? undefined : states.get(selected.hostId);
+      if (selected === null || hostState === undefined) return undefined;
+      return panelViewOf(storedSpaceState(hostState, selected.path), panel, PANEL_VIEW_KEY) ?? null;
+    },
+    [selected, states],
+  );
+
+  // Nothing is queued before the load: a panel holds its change in memory until then.
+  const savePanelView = useCallback(
+    (space: SpaceKey, panel: string, value: JsonObject | null) => {
+      const host = statesRef.current.get(space.hostId);
+      if (host === undefined) return;
+      changeSpaceState(space, (state) => withBoundedPanelView(host, space.path, state, panel, value));
+    },
+    [changeSpaceState],
+  );
+
   replayTableViews.current = (hostId: HostId) => {
     const held = pendingTableViews.current.get(hostId);
     if (held === undefined) return;
@@ -2503,6 +2528,8 @@ export function App({
           })}
           storedTable={storedTable}
           onTableView={saveTableView}
+          storedView={storedView}
+          onPanelView={savePanelView}
           {...(selected === null ? {} : { viewSelection: selections.view(selected, layout.panels?.session ?? 0, armDetail) })}
           {...(relatedDetail === undefined ? {} : { relatedDetail })}
           {...(panelPort === undefined ? {} : { panelPort })}
@@ -2604,6 +2631,8 @@ export function App({
           }
           storedTable={storedTable(modalPanel.id)}
           onTableView={(value) => saveTableView(selected, modalPanel.id, value)}
+          storedView={storedView(modalPanel.id)}
+          onPanelView={(value) => savePanelView(selected, modalPanel.id, value)}
           onClose={(revision) => closeFromModal(selected, modalPanel.id, revision)}
           onPin={() => pinFromModal(selected, modalPanel.id)}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}

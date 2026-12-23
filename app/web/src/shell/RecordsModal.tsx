@@ -31,6 +31,10 @@ interface RecordsModalProps {
   storedTable?: unknown;
   /** Stores the panel's table view state, or removes it with null. */
   onTableView?: (value: JsonObject | null) => void;
+  /** The panel's stored entry of how it was left: undefined while the client state is unknown, null when none. */
+  storedView?: unknown;
+  /** Stores how the panel was left, or removes it with null. */
+  onPanelView?: (value: JsonObject | null) => void;
   /** Close and Pin are held while the panel has an action in flight. */
   busy: boolean;
   /** Why Pin is unavailable, such as a read-only layout, or null. Closing a scratch panel never needs the layout. */
@@ -61,6 +65,8 @@ export function RecordsModal({
   openUrlPort,
   storedTable,
   onTableView,
+  storedView,
+  onPanelView,
   busy,
   pinBlocked,
   actionError = null,
@@ -139,6 +145,8 @@ export function RecordsModal({
             onShownRevision={setShown}
             {...(storedTable === undefined ? {} : { storedTable })}
             {...(onTableView === undefined ? {} : { onTableView })}
+            {...(storedView === undefined ? {} : { storedView })}
+            {...(onPanelView === undefined ? {} : { onPanelView })}
             {...(openUrlPort === undefined ? {} : { openUrlPort })}
           />
         </div>

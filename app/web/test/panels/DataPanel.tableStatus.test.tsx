@@ -11,6 +11,7 @@ import {
 } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { DataPanel, type DataPanelProps, type DrawRecords } from '../../src/panels/DataPanel';
+import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import { TableStatusHost } from '../../src/panels/tableStatus';
 import { renderRecords } from '../../src/renderers/lazy';
 import type { RenderOutcome } from '../../src/model/render';
@@ -171,6 +172,8 @@ const lines = (section: HTMLElement) =>
   [...section.querySelectorAll(':scope > p')].map((line) => `${line.className}: ${line.textContent}`);
 
 afterEach(() => {
+  // What a table keeps lasts for the run, and every test here draws under one panel ID.
+  forgetPanelView(HOST, '/work', 'p');
   vi.restoreAllMocks();
   document.body.replaceChildren();
 });

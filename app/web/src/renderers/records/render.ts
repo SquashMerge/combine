@@ -1,3 +1,4 @@
+import type { SiteAccess } from '../../model/panelView';
 import type { LogPause } from '../../model/logPause';
 import type { TableSession, TableToolbarSlot } from '../../model/tableSession';
 import { rowIdentities } from '../../model/tableView';
@@ -27,6 +28,8 @@ interface RecordsOptions {
   logPause?: LogPause<DocumentFragment>;
   /** Where a table's view state and live table live, so they outlast this drawing. */
   table?: TableSession<DocumentFragment>;
+  /** Where a table keeps its sort, free-text box and position, so they outlast this drawing. */
+  memory?: SiteAccess;
   /** The panel's slot on a table's toolbar line, right after the row count, for its status. */
   status?: TableToolbarSlot;
 }
@@ -66,6 +69,7 @@ export async function renderRecords(
           nowMs: options.nowMs,
           keys: rowIdentities(result.records, rows),
           session: options.table,
+          ...(options.memory === undefined ? {} : { memory: options.memory }),
           ...(options.status === undefined ? {} : { status: options.status }),
         }).root;
         break;
