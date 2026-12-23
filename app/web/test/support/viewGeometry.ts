@@ -16,7 +16,14 @@ export function diffBox(element: HTMLElement, line: (row: HTMLElement) => number
   if (element.tagName === 'H3') return { top: 0, height: header };
   const rowHeight = (row: Element) => row.classList.contains('combine-view__diff-fold') ? 24 : line(row as HTMLElement);
   let top = header;
-  for (const part of file.querySelector('.combine-view__diff-lines')?.children ?? []) {
+  const parts = [...file.querySelector('.combine-view__diff-lines')?.children ?? []];
+  if (element === file) {
+    const last = parts.at(-1) as HTMLElement | undefined;
+    const box = last === undefined ? null : diffBox(last, line);
+    const more = file.querySelector('.combine-view__diff-more') === null ? 0 : 36;
+    return { top: 0, height: (box === null ? header : box.top + box.height) + more };
+  }
+  for (const part of parts) {
     const spacer = parseFloat((part as HTMLElement).style.height);
     const rows = Number.isFinite(spacer) ? [] : [...part.children];
     const height = Number.isFinite(spacer) ? spacer : rows.reduce((sum, row) => sum + rowHeight(row), 0);

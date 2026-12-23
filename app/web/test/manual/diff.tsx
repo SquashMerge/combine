@@ -373,6 +373,72 @@ async function windowWidth(): Promise<Check> {
   };
 }
 
+const SHORT = Array.from({ length: 20 }, (_, file) => record(file + 1, 60));
+
+/** Folds all, opens file 5, then opens a folded file above it with its header `down` px from the top. */
+async function openAbove(index: number, down: number, by: 'press' | 'Right'): Promise<Check> {
+  const stage = await show(BARE, SHORT);
+  const list = scroller(stage);
+  one(stage, '[aria-label="Fold all files"]').click();
+  await settleLayout();
+  await scrollTo(list, parseFloat(fileRow(stage, 5).style.top));
+  one(fileRow(stage, 5), 'h3 > button').click();
+  await settleLayout();
+  await scrollTo(list, parseFloat(fileRow(stage, index).style.top) - down);
+  const offset = () => one(fileRow(stage, index), 'h3').getBoundingClientRect().top - list.getBoundingClientRect().top;
+  const before = offset();
+  if (by === 'press') one(fileRow(stage, index), 'h3 > button').click();
+  else fileRow(stage, index).dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+  await settleLayout();
+  const after = offset();
+  return {
+    name: `file ${index}, opened by ${by} ${down}px down above the line read, stays`,
+    pass: near(before, down) && near(after, down)
+      && one(fileRow(stage, index), 'h3 > button').getAttribute('aria-expanded') === 'true',
+    measured: { before, after },
+  };
+}
+
+async function moreAtTheButton(): Promise<Check> {
+  const stage = await show(BARE, [record(1, 600), record(2, 60), record(3, 60)]);
+  const list = scroller(stage);
+  one(fileRow(stage, 0), 'h3 > button').click();
+  await settleLayout();
+  for (let pass = 0; pass < 3; pass += 1) await scrollTo(list, parseFloat(fileRow(stage, 1).style.top) - 36);
+  const drawnLines = () => all(fileRow(stage, 0), '.combine-view__diff-row[data-new-line]');
+  const last = drawnLines().at(-1)!;
+  const number = last.dataset.newLine;
+  const top = () => one(fileRow(stage, 0), `.combine-view__diff-row[data-new-line="${number}"]`)
+    .getBoundingClientRect().top;
+  const before = top();
+  one(fileRow(stage, 0), '.combine-view__diff-more').click();
+  await settleLayout();
+  const after = top();
+  return {
+    name: 'more lines, asked for with only the button in sight, appear where it was',
+    pass: near(before, after) && Number(drawnLines().at(-1)!.dataset.newLine) > Number(number),
+    measured: { line: number, before, after },
+  };
+}
+
+/** A slow scroll, a pixel at a time, is never pulled back. */
+async function pixels(): Promise<Check> {
+  const stage = await show(BARE, SHORT);
+  const list = scroller(stage);
+  await scrollTo(list, 300);
+  const frame = () => new Promise<void>((done) => { requestAnimationFrame(() => setTimeout(done, 20)); });
+  for (let step = 0; step < 30; step += 1) { list.scrollTop += 1; await frame(); }
+  await settle();
+  const down = list.scrollTop;
+  for (let step = 0; step < 30; step += 1) { list.scrollTop -= 1; await frame(); }
+  await settle();
+  return {
+    name: '30 scrolls of 1px from 300 end at 330, and back at 300',
+    pass: near(down, 330) && near(list.scrollTop, 300),
+    measured: { down, back: list.scrollTop },
+  };
+}
+
 async function run() {
   await document.fonts.load('12px "JetBrains Mono"');
   const checks: Check[] = [];
@@ -384,6 +450,8 @@ async function run() {
     () => foldAllFromHeader('fold all with a header exactly at the top: the file stays at the top', false),
     () => level(false), () => level(true), () => kept(false), () => kept(true),
     () => together(WIDE), () => together(NARROW), stripFocus, windowWidth,
+    () => openAbove(4, 0, 'press'), () => openAbove(2, 36, 'press'),
+    () => openAbove(4, 0, 'Right'), () => openAbove(2, 36, 'Right'), moreAtTheButton, pixels,
   ]) {
     try {
       checks.push(await check());

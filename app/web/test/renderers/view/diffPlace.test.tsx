@@ -1,6 +1,9 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { View } from '../../../src/renderers/view/View';
+import type { ViewSites } from '../../../src/renderers/view/viewSites';
+import { forgetPanelView, PanelSites } from '../../../src/panels/panelViewMemory';
+import type { HostId } from '../../../src/model/ids';
 import { diffBox, geometry } from '../../support/viewGeometry';
 
 const FILE = { node: 'diff', patch: '/patch', path: '/path' };
@@ -10,6 +13,7 @@ const WIDE = 1_000;
 const NARROW = 640;
 
 afterEach(() => {
+  forgetPanelView('host' as HostId, '/work', 'panel');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -74,7 +78,8 @@ function read(layoutSizes: Geometry, index: number, n: number): number {
   for (let pass = 0; pass < 3; pass += 1) {
     const element = lineAt(index, n);
     scroll(element === null
-      ? parseFloat(row(index).style.top) + n * 18
+      // In one column a changed pair every tenth line adds a row in ten.
+      ? parseFloat(row(index).style.top) + n * (layout(index) === 'two' ? 18 : 19.8)
       : viewport().scrollTop + offsetOf(element) - 28);
     settle(layoutSizes);
   }
@@ -206,4 +211,143 @@ it('26: moves nothing when more files or more lines are loaded', () => {
   fireEvent.click(row(1).querySelector('.combine-view__diff-more')!);
   settle(sized);
   expect([offsetOf(lineAt(1, 40)), viewport().scrollTop]).toEqual([at, top]);
+});
+
+/** Sixty files of sixty lines, all folded, then those named opened. */
+function folded(count: number, open: number[]) {
+  const sized = sizes();
+  render(show(files(count, 60)));
+  settle(sized);
+  fireEvent.click(screen.getByRole('button', { name: 'Fold all files' }));
+  settle(sized);
+  for (const index of open) {
+    scroll(parseFloat(row(index).style.top));
+    settle(sized);
+    fireEvent.click(header(index).querySelector('button')!);
+    settle(sized);
+  }
+  return sized;
+}
+
+it.each([
+  { file: 4, at: 0, by: 'press' }, { file: 2, at: 36, by: 'press' },
+  { file: 4, at: 0, by: 'Right' }, { file: 2, at: 36, by: 'Right' },
+])('12: leaves file $file\'s header $at px down as it is opened by $by above the line read', ({ file: index, at, by }) => {
+  const sized = folded(20, [5]);
+  scroll(parseFloat(row(index).style.top) - at);
+  settle(sized);
+  expect(offsetOf(header(index))).toBe(at);
+  if (by === 'press') fireEvent.click(header(index).querySelector('button')!);
+  else fireEvent.keyDown(row(index), { key: 'ArrowRight' });
+  settle(sized);
+  expect(header(index).querySelector('button')!.getAttribute('aria-expanded')).toBe('true');
+  expect(offsetOf(header(index))).toBe(at);
+});
+
+it('26: shows the new lines where the button was, when only it is in sight above the next file', () => {
+  const sized = sizes();
+  render(show([file(0, 600), file(1), file(2)]));
+  act(() => { header(0).querySelector('button')!.click(); });
+  settle(sized);
+  const more = () => row(0).querySelector<HTMLElement>('.combine-view__diff-more')!;
+  // The button's 36px at the top edge, and the next file under it.
+  scroll(parseFloat(row(1).style.top) - 36);
+  settle(sized);
+  const count = () => row(0).querySelectorAll('.combine-view__diff-row').length;
+  const last = () => [...row(0).querySelectorAll<HTMLElement>('.combine-view__diff-row[data-new-line]')];
+  expect(more()).not.toBeNull();
+  const before = last().at(-1)!;
+  const [line, at] = [Number(before.dataset.newLine), offsetOf(before)];
+  expect(count()).toBeGreaterThan(0);
+  fireEvent.click(more());
+  settle(sized);
+  expect(offsetOf(lineAt(0, line))).toBe(at);
+  expect(offsetOf(lineAt(0, line + 1))).toBeLessThan(HEIGHT);
+});
+
+it('4: undoes no scroll of a pixel, down or back', () => {
+  const sized = sizes();
+  render(show(files(4)));
+  settle(sized);
+  scroll(300);
+  settle(sized);
+  for (let step = 1; step <= 30; step += 1) scroll(viewport().scrollTop + 1);
+  expect(viewport().scrollTop).toBe(330);
+  for (let step = 1; step <= 30; step += 1) scroll(viewport().scrollTop - 1);
+  expect(viewport().scrollTop).toBe(300);
+});
+
+it('4: keeps a scroll that arrives with a new measurement', () => {
+  const sized = sizes();
+  const drawn = render(show(files(4)));
+  settle(sized);
+  const at = read(sized, 2, 50);
+  // Scrolled, with its event not yet delivered, as a file arrives above.
+  viewport().scrollTop += 1;
+  drawn.rerender(show([file(9, 30), ...files(4)]));
+  settle(sized);
+  expect(offsetOf(lineAt(3, 50))).toBe(at - 1);
+});
+
+/** A list with a panel's memory, as a panel draws it. */
+function remembered(records: readonly { path: string }[]) {
+  const sites = new PanelSites('host' as HostId, '/work', 'panel', () => undefined);
+  const site = () => sites.site('kind', '');
+  const kept: ViewSites = { site, keyAt: (at) => records[Number(at.slice(1))]!.path };
+  return {
+    site,
+    draw: () => render(<View view={LIST} records={records} nowMs={0} zone={0} sites={kept} />),
+  };
+}
+
+/** jsdom keeps no sideways scroll. */
+function sidewaysScroll() {
+  const offsets = new WeakMap<Element, number>();
+  vi.spyOn(Element.prototype, 'scrollLeft', 'get').mockImplementation(function (this: Element) {
+    return offsets.get(this) ?? 0;
+  });
+  vi.spyOn(Element.prototype, 'scrollLeft', 'set').mockImplementation(function (this: Element, value: number) {
+    offsets.set(this, value);
+  });
+}
+
+it('23: records a sideways scroll on its own, so it is still there when the list is drawn again', () => {
+  sidewaysScroll();
+  const sized = sizes();
+  const long = { path: 'src/long.ts', patch: `index 1111111..2222222 100644\n@@ -1,60 +1,60 @@\n${` ${'x'.repeat(300)}\n`.repeat(60)}` };
+  const { site, draw } = remembered([long, file(1)]);
+  const drawn = draw();
+  settle(sized);
+  const at = read(sized, 0, 20);
+  const strip = () => row(0).querySelector<HTMLElement>('.combine-view__diff-scroll')!;
+  strip().scrollLeft = 80;
+  fireEvent.scroll(strip());
+  expect(site().read()!.place!.left).toBe(80);
+  drawn.unmount();
+  draw();
+  settle(sized);
+  expect(strip().scrollLeft).toBe(80);
+  expect(offsetOf(lineAt(0, 20))).toBe(at);
+});
+
+it('13: raises the steps to a stored line in step 3, and shows it', () => {
+  const sized = sizes();
+  const records = [file(0, 1_200), file(1), file(2)];
+  const { site, draw } = remembered(records);
+  const drawn = draw();
+  settle(sized);
+  act(() => { header(0).querySelector('button')!.click(); });
+  settle(sized);
+  for (let step = 0; step < 2; step += 1) {
+    fireEvent.click(row(0).querySelector('.combine-view__diff-more')!);
+    settle(sized);
+  }
+  const at = read(sized, 0, 1_100);
+  const stored = site().read()!;
+  drawn.unmount();
+  // Kept with fewer steps open than the line needs.
+  site().write({ ...stored, diff: { folds: [['src/file-0.ts', 1]] } }, null);
+  draw();
+  settle(sized);
+  expect(offsetOf(lineAt(0, 1_100))).toBe(at);
 });

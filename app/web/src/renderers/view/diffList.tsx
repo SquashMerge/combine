@@ -45,6 +45,8 @@ export interface DiffRowValue {
   wrap: boolean;
   /** The line being read, whose chunk stays mounted. */
   reading: RefObject<Reading | null>;
+  /** A strip was scrolled, which changes what is kept of the place. */
+  movedSideways(): void;
 }
 
 /** The line a list of diffs holds in place while heights change around it. */
@@ -54,7 +56,12 @@ export interface Reading extends LinePlace {
   index: number;
   /** Where that row sat in the viewport. */
   rowOffset: number;
+  /** The list's scroll when both offsets were taken. */
+  at: number;
 }
+
+/** A line row as read off the screen. */
+export type SeenLine = Omit<Reading, 'index' | 'rowOffset' | 'at'>;
 
 const parsed = new WeakMap<BoundDiff, DiffFile>();
 
@@ -84,8 +91,25 @@ export function stepsFor(node: BoundDiff, line: LinePlace, columns: Columns): nu
 
 const LINE_ROWS = '.combine-view__diff-row[data-old-line], .combine-view__diff-row[data-new-line]';
 
+function seenLine(file: HTMLElement, line: HTMLElement, hostTop: number): SeenLine | null {
+  const { id, key } = file.dataset;
+  if (!id || key === undefined) return null;
+  const side = line.dataset.newLine === undefined ? 'old' : 'new';
+  return {
+    key, id, side, n: Number(side === 'new' ? line.dataset.newLine : line.dataset.oldLine),
+    section: Number(line.dataset.section ?? 0), offset: line.getBoundingClientRect().top - hostTop,
+  };
+}
+
+/** The last line mounted of a file, which is the one above its button for more. */
+export function lastLine(file: HTMLElement, hostTop: number): SeenLine | null {
+  const lines = file.querySelectorAll<HTMLElement>(LINE_ROWS);
+  const line = lines[lines.length - 1];
+  return line === undefined ? null : seenLine(file, line, hostTop);
+}
+
 /** The first line of the row in sight under a file's header, if one is mounted. */
-export function lineOnScreen(row: Element, hostTop: number, hostBottom: number): Omit<Reading, 'index' | 'rowOffset'> | null {
+export function lineOnScreen(row: Element, hostTop: number, hostBottom: number): SeenLine | null {
   for (const file of row.querySelectorAll<HTMLElement>('.combine-view__diff')) {
     const header = file.querySelector('h3');
     const edge = hostTop + (header?.getBoundingClientRect().height ?? 0);
@@ -98,15 +122,9 @@ export function lineOnScreen(row: Element, hostTop: number, hostBottom: number):
       else low = middle + 1;
     }
     const line = lines[low];
-    const { id, key } = file.dataset;
-    if (line === undefined || !id || key === undefined) continue;
-    const top = line.getBoundingClientRect().top;
-    if (top >= hostBottom) return null;
-    const side = line.dataset.newLine === undefined ? 'old' : 'new';
-    return {
-      key, id, side, n: Number(side === 'new' ? line.dataset.newLine : line.dataset.oldLine),
-      section: Number(line.dataset.section ?? 0), offset: top - hostTop,
-    };
+    const seen = line === undefined ? null : seenLine(file, line, hostTop);
+    if (seen === null) continue;
+    return seen.offset >= hostBottom - hostTop ? null : seen;
   }
   return null;
 }

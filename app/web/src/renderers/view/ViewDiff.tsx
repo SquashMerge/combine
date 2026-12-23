@@ -352,6 +352,11 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     }
     if (measured.rows !== rows || seen > widest) setMeasured({ rows, width: Math.max(seen, widest) });
   });
+  const stripScrolled = () => {
+    const moved = listed !== undefined && (strip.current?.scrollLeft ?? 0) !== (listed.sideways.get(key) ?? 0);
+    scrolled();
+    if (moved) listed.movedSideways();
+  };
   useLayoutEffect(() => {
     if (strip.current === null) {
       root.current?.style.removeProperty('--diff-x');
@@ -527,7 +532,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
         </div>
       )}
       {!folded && range > 0 && (
-        <div className="combine-view__diff-scroll" ref={strip} tabIndex={-1} aria-hidden="true" onScroll={scrolled}
+        <div className="combine-view__diff-scroll" ref={strip} tabIndex={-1} aria-hidden="true" onScroll={stripScrolled}
           onFocus={stripFocused}>
           <div style={{ width: `calc(100% + ${range}px)` }} />
         </div>
