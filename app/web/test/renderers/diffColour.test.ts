@@ -3,7 +3,7 @@ import { createElement } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { colourFile, colourLines, languageOf } from '../../src/renderers/markdown/diffColour';
 import type { Colours } from '../../src/renderers/markdown/diffColour';
-import { COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
+import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 import type { DiffFile } from '../../src/renderers/view/diffModel';
 import { View } from '../../src/renderers/view/View';
 import * as highlight from '../../src/renderers/markdown/highlight';
@@ -107,14 +107,17 @@ it('37: publishes what it remembers at once, without highlighting again', () => 
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it('37: colours nothing of an unknown language, and leaves a line over the limit plain', () => {
+it('37: colours nothing of an unknown language, and leaves a line over the line limit plain', () => {
   expect(watch(added(['const a = 1;']), { old: 'a.txt', new: 'a.txt' }).published).toEqual([]);
   expect(vi.getTimerCount()).toBe(0);
-  const long = `const long = "${'x'.repeat(COLOUR_PIECE_CHARACTERS)}";`;
+  // One unbroken run, which some grammars take seconds over, one character past the limit.
+  const long = `let ${'x'.repeat(COLOUR_LINE_CHARACTERS - 3)}`;
   const { coloured, colourer, lines } = grown(3, (at) => (at === 1 ? long : `let around${at};`));
+  const called = vi.spyOn(highlight, 'highlightCode');
   colourer.near(lines);
   vi.runAllTimers();
   expect(coloured()).toEqual([0, 2]);
+  expect(called.mock.calls.some(([code]) => code.includes('xxx'))).toBe(false);
 });
 
 it('37: cuts a long side into pieces under the limit, and highlights only those asked for', () => {

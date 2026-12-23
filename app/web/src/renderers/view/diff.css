@@ -206,8 +206,9 @@
   color: var(--lavender);
 }
 
-/* The characters that changed. The bar is a shadow, so no text moves. */
-.combine-view__diff-row .combine-view__diff-text > .combine-view__diff-mark {
+/* The characters that changed, in --text whatever their class, so the selector has to outweigh a
+   tinted row's comment. The bar is a shadow, so no text moves. */
+.combine-view__diff-row[data-kind] .combine-view__diff-text > .combine-view__diff-mark {
   background: var(--diff-mark);
   color: var(--text);
   box-shadow: inset 0 -2px 0 var(--lavender);

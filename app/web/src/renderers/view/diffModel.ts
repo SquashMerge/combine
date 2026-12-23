@@ -91,6 +91,8 @@ export const STEP_ROWS = 500;
 export const CHUNK_ROWS = 100;
 /** The characters highlighted in one task: a longer side of a hunk is coloured in pieces. */
 export const COLOUR_PIECE_CHARACTERS = 8_192;
+/** A longer line stays plain: some grammars take time by the square of an unbroken run. */
+export const COLOUR_LINE_CHARACTERS = 2_000;
 
 const CUT_TEXT = "Patch cut here. The rest of this file wasn't loaded.";
 const NO_NEWLINE_NOTE = 'No newline at end of file';

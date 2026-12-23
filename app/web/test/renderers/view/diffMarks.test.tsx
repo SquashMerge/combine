@@ -138,3 +138,32 @@ it('39b: marks nothing on lines that are only added or only removed', () => {
   show('@@ -1,1 +1,2 @@\n-gone entirely\n+one new line\n+another new line\n@@ -9,0 +10 @@\n+alone\n', 'notes.txt');
   expect(marked(document.body)).toEqual([]);
 });
+
+/** The classes, attributes and pseudo-classes of a selector, `:is()` counting as one of its list. */
+const weight = (selector: string) => (selector.replace(/:is\(([^,)]*)[^)]*\)/g, '$1').match(/\.[\w-]+|\[[^\]]*\]|:[\w-]+/g) ?? []).length;
+
+/** The `color` the stylesheet gives an element, by weight and then order. */
+function colourOf(element: Element): string {
+  const css = readFileSync(resolve(import.meta.dirname, '../../../src/renderers/view/diff.css'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  let best = { weight: -1, colour: '' };
+  for (const [, selectors, body] of css.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+    const colour = /(?:^|;)\s*color:\s*([^;]+)/.exec(body!)?.[1];
+    if (colour === undefined) continue;
+    for (const selector of selectors!.split(/,(?![^(]*\))/).map((each) => each.trim())) {
+      if (element.matches(selector) && weight(selector) >= best.weight) best = { weight: weight(selector), colour };
+    }
+  }
+  return best.colour;
+}
+
+it('36: draws a changed word of a comment in the text colour, on a tinted row', async () => {
+  show(changed('total(); // the old sum', 'total(); // the new sum'));
+  await colour();
+  const marks = [...document.querySelectorAll('.combine-view__diff-mark')];
+  expect(marks.map((mark) => [mark.textContent, mark.classList.contains('hljs-comment')]))
+    .toEqual([['old', true], ['new', true]]);
+  for (const mark of marks) expect(colourOf(mark)).toBe('var(--text)');
+  // The rest of the comment keeps the quiet colour of a tinted row.
+  expect(colourOf(document.querySelector('.hljs-comment:not(.combine-view__diff-mark)')!)).toBe('var(--diff-muted)');
+});

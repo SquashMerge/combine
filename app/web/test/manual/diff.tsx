@@ -16,7 +16,7 @@ import '../../src/shell/shell.css';
 import '../../src/panels/dataPanel.css';
 import { colourLines } from '../../src/renderers/markdown/diffColour';
 import { View } from '../../src/renderers/view/View';
-import { COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
+import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 
 interface Check {
   name: string;
@@ -564,14 +564,18 @@ async function markStyle(): Promise<Check> {
   const stage = await show(BARE, [source('mark', 20)]);
   await settleLayout();
   const mark = one(stage, '.combine-view__diff-mark');
+  // A changed word inside a comment, which a tinted row otherwise quietens.
+  const quiet = all(stage, '.combine-view__diff-mark.hljs-comment');
   const style = getComputedStyle(mark);
   const measured = {
     background: style.backgroundColor, shadow: style.boxShadow, color: style.color,
     text: getComputedStyle(one(stage, '.combine-view__diff')).color,
+    inComments: [...new Set(quiet.map((each) => getComputedStyle(each).color))],
   };
   return {
     name: 'a mark has its own background and underline, and the text colour',
-    pass: measured.background !== 'rgba(0, 0, 0, 0)' && measured.shadow.includes('inset') && measured.color === measured.text,
+    pass: measured.background !== 'rgba(0, 0, 0, 0)' && measured.shadow.includes('inset') && measured.color === measured.text
+      && measured.inComments.join() === measured.text,
     measured,
   };
 }
@@ -608,23 +612,49 @@ async function lineFocus(width: number): Promise<Check> {
   };
 }
 
-async function shiftAcross(): Promise<Check> {
-  const short = [record(1, 5), record(2, 5)];
-  const stage = await show(BARE, short);
-  const texts = (index: number) => all(fileRow(stage, index), '.combine-view__diff-text')[1]!;
+/**
+ * A press as near to a real one as a page can make: the events in order, and what the engine does
+ * on a press it was not stopped from, which is to focus the nearest thing that can be.
+ */
+function pressAt(target: HTMLElement, clientX: number, clientY: number, shiftKey: boolean) {
+  const init = { bubbles: true, cancelable: true, shiftKey, button: 0, clientX, clientY, detail: 1 };
+  const kept = target.dispatchEvent(new MouseEvent('mousedown', init));
+  if (kept) {
+    target.closest<HTMLElement>('[tabindex]')?.focus();
+    const caret = document.caretRangeFromPoint(clientX, clientY)!;
+    if (!shiftKey) document.getSelection()!.collapse(caret.startContainer, caret.startOffset);
+  }
+  target.dispatchEvent(new MouseEvent('mouseup', init));
+  target.dispatchEvent(new MouseEvent('click', init));
+}
+
+/** Click a line, Shift-click another: down, up, and into another file, in one and two columns. */
+async function shiftClick(width: number): Promise<Check> {
+  const stage = await show(BARE, [record(1, 8), record(2, 8)], false, width);
+  await settleLayout();
+  const text = (index: number, line: number) => all(fileRow(stage, index),
+    '.combine-view__diff-code:not([data-side="old"]) > .combine-view__diff-text')[line]!;
+  const press = (element: HTMLElement, shift: boolean) => {
+    const box = element.getBoundingClientRect();
+    pressAt(element, box.left + 40, box.top + 9, shift);
+  };
   const selection = document.getSelection()!;
-  selection.collapse(textNode(texts(0)), 2);
-  const box = texts(1).getBoundingClientRect();
-  texts(1).dispatchEvent(new MouseEvent('mousedown', {
-    bubbles: true, cancelable: true, shiftKey: true, button: 0, clientX: box.left + 40, clientY: box.top + 9,
-  }));
-  const extended = selection.toString();
-  const ends = [fileRow(stage, 0).contains(selection.anchorNode), fileRow(stage, 1).contains(selection.focusNode)];
+  const seen: unknown[] = [];
+  let pass = true;
+  for (const [name, from, to] of [['down', [0, 0], [0, 3]], ['up', [0, 3], [0, 0]], ['across', [0, 1], [1, 2]]] as const) {
+    selection.removeAllRanges();
+    press(text(from[0], from[1]), false);
+    press(text(to[0], to[1]), true);
+    const characters = selection.toString().length;
+    const ends = [fileRow(stage, from[0]).contains(selection.anchorNode), fileRow(stage, to[0]).contains(selection.focusNode),
+      text(to[0], to[1]).parentElement!.parentElement!.contains(selection.focusNode)];
+    pass &&= characters > 40 && ends.every(Boolean);
+    seen.push({ name, characters, ends });
+  }
   selection.removeAllRanges();
   return {
-    name: 'Shift-click in another file extends the selection into it',
-    pass: ends[0]! && ends[1]! && extended.length > 20,
-    measured: { ends, characters: extended.length },
+    name: `Shift-click extends a selection down, up and into another file, at ${width}px`,
+    pass, measured: { layout: layouts(stage), seen },
   };
 }
 
@@ -774,12 +804,14 @@ async function timing() {
     ['typescript', 'const a = f("b", 1); // c\n'], ['typescript', 'x\n'], ['rust', 'let a: u8 = f("b", 1); // c\n'],
     ['json', '{"a": [1, true, "b"]},\n'], ['bash', 'a="$b" && echo ${c} # d\n'], ['python', 'def a(b="c"): return 1\n'],
     ['yaml', 'a: [1, "b"] # c\n'], ['javascript', 'const a = `b ${c}`;\n'], ['toml', 'a = "b" # c\n'],
+    // Unbroken runs, as long as a coloured line may be.
+    ['toml', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`], ['typescript', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`],
   ];
   const tasks = dense.map(([language, line], at) => {
     const source = `${full(line)}${at % 10}`;
     const from = performance.now();
     colourLines(source, language);
-    return { language, line: line.trim(), ms: round(performance.now() - from) };
+    return { language, line: line.trim().slice(0, 40), ms: round(performance.now() - from) };
   });
   add('one highlight task', Math.max(...tasks.map((task) => task.ms)), 50, { characters: COLOUR_PIECE_CHARACTERS, tasks });
   flushSync(() => root.render(null));
@@ -806,7 +838,7 @@ async function run() {
     () => upWrapped(NARROW), () => upWrapped(WIDE),
     () => colourHeights(NARROW, false), () => colourHeights(NARROW, true),
     () => colourHeights(WIDE, false), () => colourHeights(WIDE, true),
-    lateColour, markStyle, () => lineFocus(NARROW), () => lineFocus(WIDE), shiftAcross,
+    lateColour, markStyle, () => lineFocus(NARROW), () => lineFocus(WIDE), () => shiftClick(NARROW), () => shiftClick(WIDE),
   ]) {
     try {
       checks.push(await check());

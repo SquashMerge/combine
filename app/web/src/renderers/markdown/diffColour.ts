@@ -3,7 +3,7 @@
  * lines, one piece per timer task and only those with lines asked for, and comes back as runs of
  * text with classes, which the diff draws as text: the highlighter's markup is never put on the page.
  */
-import { COLOUR_PIECE_CHARACTERS } from '../view/diffModel';
+import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS } from '../view/diffModel';
 import type { DiffFile, DiffLine, Side } from '../view/diffModel';
 import { sanitize } from '../sanitize/sanitize';
 import { highlightCode } from './highlight';
@@ -78,7 +78,7 @@ interface Piece {
 
 /**
  * Cuts a side into texts of at most the limit, between lines, at a blank line near the end of the
- * piece where there is one. A line over the limit by itself is in no piece.
+ * piece where there is one. A line over the line limit is in no piece, and ends one.
  */
 function cut(lines: readonly DiffLine[]): DiffLine[][] {
   const pieces: DiffLine[][] = [];
@@ -86,7 +86,8 @@ function cut(lines: readonly DiffLine[]): DiffLine[][] {
     let size = -1;
     let end = from;
     let blank = 0;
-    for (; end < lines.length && size + lines[end]!.text.length + 1 <= COLOUR_PIECE_CHARACTERS; end += 1) {
+    for (; end < lines.length && lines[end]!.text.length <= COLOUR_LINE_CHARACTERS
+      && size + lines[end]!.text.length + 1 <= COLOUR_PIECE_CHARACTERS; end += 1) {
       size += lines[end]!.text.length + 1;
       if (size > COLOUR_PIECE_CHARACTERS * 0.75 && lines[end]!.text.trim() === '') blank = end + 1;
     }

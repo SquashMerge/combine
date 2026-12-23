@@ -667,20 +667,53 @@ it('38: takes no focus when a refresh changes a diff nothing is focused in', () 
   expect(focused()).toBe(document.body);
 });
 
-it('38: extends a selection with Shift-click into another file, without focusing it', () => {
+it('38: extends a selection with Shift-click by hand, within a file and into another, both ways', () => {
   laid();
-  render(show([file(0, 3, { patch: added(3, 'first') }), file(1, 3, { patch: added(3, 'second') })]));
-  const text = (index: number) => row(index).querySelector('.combine-view__diff-text')!.firstChild!;
+  render(show([file(0, 4, { patch: added(4, 'first') }), file(1, 3, { patch: added(3, 'second') })]));
+  const text = (index: number, line = 0) => row(index).querySelectorAll('.combine-view__diff-text')[line]!.firstChild!;
   const selection = document.getSelection()!;
-  selection.collapse(text(0), 2);
-  document.caretPositionFromPoint = () => ({ offsetNode: text(1), offset: 4 }) as unknown as CaretPosition;
-  const press = () => fireEvent.mouseDown(text(1).parentElement!, { shiftKey: true, button: 0 });
-  expect(press()).toBe(false);
-  expect([selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset])
-    .toEqual([text(0), 2, text(1), 4]);
-  // Within one file it stays the browser's.
-  selection.collapse(text(1), 0);
-  expect(press()).toBe(true);
+  const shift = (to: Node, offset: number) => {
+    document.caretPositionFromPoint = () => ({ offsetNode: to, offset }) as unknown as CaretPosition;
+    return fireEvent.mouseDown(to.parentElement!, { shiftKey: true, button: 0 });
+  };
+  const ends = () => [selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset];
+  for (const [from, to] of [[[0, 0], [0, 3]], [[0, 3], [0, 0]], [[0, 0], [1, 2]], [[1, 2], [0, 0]]] as const) {
+    selection.collapse(text(from[0], from[1]), 2);
+    // Stopped, so the press focuses nothing.
+    expect(shift(text(to[0], to[1]), 4)).toBe(false);
+    expect(ends()).toEqual([text(from[0], from[1]), 2, text(to[0], to[1]), 4]);
+  }
+  // With nothing selected there is nothing to extend, and a plain press is the browser's.
+  selection.removeAllRanges();
+  expect(shift(text(0), 1)).toBe(true);
+  selection.collapse(text(0), 0);
+  expect(fireEvent.mouseDown(text(0, 1).parentElement!, { button: 0 })).toBe(true);
   delete (document as { caretPositionFromPoint?: unknown }).caretPositionFromPoint;
   selection.removeAllRanges();
+});
+
+it('38: keeps the focus on its line, not its row number, across the change of columns', () => {
+  const layout = geometry({ height: HEIGHT, width: 700, line: () => 18, size: (_index, item) => laidOut(item) });
+  const patch = `@@ -1,6 +1,6 @@\n${'-old\n'.repeat(3)}${'+new\n'.repeat(3)} a\n b\n c\n`;
+  render(show([file(0, 6, { patch })]));
+  const wide = (width: number) => {
+    layout.dimensions.width = width;
+    layout.notify();
+    layout.notify();
+  };
+  enter();
+  for (let step = 0; step < 7; step += 1) key(focused(), 'ArrowDown');
+  expect(label()).toBe('Line 5: b');
+  wide(1000);
+  expect(label()).toBe('Line 5: b');
+  wide(700);
+  expect(label()).toBe('Line 5: b');
+  // A removed line shares its row with an added one in two columns, and is still the one kept.
+  key(focused(), 'Home');
+  key(focused(), 'ArrowDown');
+  const removed = label();
+  wide(1000);
+  expect(label()).toContain('old line 2: old');
+  wide(700);
+  expect(label()).toBe(removed);
 });
