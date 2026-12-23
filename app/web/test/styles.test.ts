@@ -144,7 +144,7 @@ describe('the find bar', () => {
   });
 
   it('marks each match, and the current one apart', () => {
-    expect(declarations('::highlight(combine-find)')).toEqual({ 'background-color': 'var(--selection)' });
+    expect(declarations('::highlight(combine-find)')).toEqual({ 'background-color': 'var(--selection)', color: 'var(--text)' });
     expect(declarations('::highlight(combine-find-current)')).toEqual({ 'background-color': 'var(--purple)', color: 'var(--ink)' });
   });
 });

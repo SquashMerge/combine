@@ -133,6 +133,21 @@ async function run(): Promise<void> {
   await frame();
   check('Escape closes it', !input() && CSS.highlights.size === 0, CSS.highlights.size);
 
+  await show(['[link](https://example.com/)', 'a  double  space', '> muted and marked', '```js\n// marked\n```'].join('\n\n'));
+  open();
+  await frame();
+  await type('double space');
+  check('two spaces drawn as one are found', said() === '1 of 1' && mark()?.toString() === 'double  space', said());
+  await type('double');
+  const next = tile.querySelector('[aria-label="Next match"]') as HTMLElement;
+  next.focus();
+  await show('nothing here');
+  check('a button with nothing to go to keeps the focus', document.activeElement === next, document.activeElement?.nodeName);
+  (document.activeElement as HTMLElement).blur();
+  key('Escape');
+  await frame();
+  check('Escape closes it with the focus nowhere', !input(), 'open');
+
   const url = new URLSearchParams(location.search).get('doc');
   const long = url !== null ? await (await fetch(url)).text()
     : Array.from({ length: 5_000 }, (_, i) => `${i % 50 === 0 ? `# Part ${i}\n\n` : ''}- item ${i} with \`code\`. ${words.repeat(2)}`).join('\n');
@@ -163,7 +178,7 @@ async function run(): Promise<void> {
   await show(long);
   checks['ms for a new revision, bar shut'] = Math.round(performance.now() - again);
 
-  await show(['# Finding', words, `- [x] a task about dolor\n- \`dolor\` in code`, '```js\nconst dolor = "sit"; // dolor\n```', words].join('\n\n'));
+  await show(['# Finding', words, `- [x] a task about dolor\n- \`dolor\` in code`, '```js\nconst dolor = "sit"; // dolor\n```', `> quoted ${words}`].join('\n\n'));
   open();
   await frame();
   await type('dolor');

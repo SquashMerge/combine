@@ -176,7 +176,7 @@ describe('finding', () => {
     expect(said()).toBe('2 of 3');
     type('words');
     expect(said()).toBe('No matches');
-    expect(button('Next match').disabled).toBe(true);
+    expect(button('Next match').getAttribute('aria-disabled')).toBe('true');
     expect(marks.size).toBe(0);
   });
 
@@ -242,6 +242,16 @@ describe('finding', () => {
     expect(current()).toBe('word 1198');
   });
 
+  it('starts over from the first of all when more matches than it holds are above the view', async () => {
+    await mount({ 1: doc(...Array.from({ length: 1_500 }, (_, i) => `word ${i}`), ...lines(1, 60)) });
+    scroll(1_550 * LINE);
+    press();
+    type('word');
+    expect([said(), current(), scrollTop]).toEqual(['1,000+ matches', 'word 0', 0]);
+    key('Enter', { shiftKey: true });
+    expect(current()).toBe('word 1499');
+  });
+
   it('counts and scrolls without the CSS Custom Highlight API', async () => {
     vi.stubGlobal('Highlight', undefined);
     vi.stubGlobal('CSS', undefined);
@@ -281,6 +291,54 @@ describe('closing', () => {
     two?.focus();
     fireEvent.click(button('Close find'));
     expect(document.activeElement).toBe(two);
+  });
+
+  it('closes on Escape once the focus is in the document, on a button of the bar, or nowhere', async () => {
+    const panel = await mount({ 1: doc('[link](https://example.com/)', 'word'), 2: doc('[link](https://example.com/)', 'gone') });
+    const link = panel.content().querySelector<HTMLElement>('[role="link"]') as HTMLElement;
+    const escape = () => fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
+    press();
+    link.focus();
+    expect(escape()).toBe(false);
+    expect(input()).toBeNull();
+    expect(document.activeElement).toBe(link);
+
+    press();
+    act(() => input()?.blur());
+    expect(document.activeElement).toBe(document.body);
+    escape();
+    expect(input()).toBeNull();
+    expect(document.activeElement).toBe(link);
+
+    press();
+    type('word');
+    button('Next match').focus();
+    await panel.show('2');
+    expect(said()).toBe('No matches');
+    // A disabled button would lose the focus.
+    expect(button('Next match').disabled).toBe(false);
+    expect(document.activeElement).toBe(button('Next match'));
+    escape();
+    expect(input()).toBeNull();
+  });
+
+  it('takes no Escape from another tile, the rail, a menu that used it or a dialog', async () => {
+    const panel = await mount({ 1: 'word' });
+    panel.view.container.setAttribute('data-tile-id', 'a');
+    const elsewhere = document.createElement('div');
+    elsewhere.innerHTML = '<div data-tile-id="b"><textarea></textarea></div><button>rail</button>';
+    document.body.append(elsewhere);
+    press();
+    for (const target of elsewhere.querySelectorAll('textarea, button')) {
+      expect(fireEvent.keyDown(target, { key: 'Escape' })).toBe(true);
+    }
+    const menu = (event: KeyboardEvent) => event.preventDefault();
+    document.addEventListener('keydown', menu);
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    document.removeEventListener('keydown', menu);
+    elsewhere.setAttribute('role', 'dialog');
+    expect(fireEvent.keyDown(document.body, { key: 'Escape' })).toBe(true);
+    expect(input()).not.toBeNull();
   });
 
   it('leaves Enter and Escape to an input method', async () => {
@@ -349,6 +407,17 @@ describe('a new revision while it is open', () => {
     expect([said(), current()]).toEqual(['3 of 3', 'word three']);
     expect(scrollTop).toBe(0);
     expect(document.activeElement).toBe(input());
+  });
+
+  it('keeps the current match when words are added to its paragraph', async () => {
+    const panel = await mount({ 1: doc('word word word', 'word'), 2: doc('word word word more', 'word') });
+    press();
+    type('word');
+    key('Enter');
+    key('Enter');
+    expect(said()).toBe('3 of 4');
+    await panel.show('2');
+    expect(said()).toBe('3 of 4');
   });
 
   it('keeps the block being read, and says when there are no matches left', async () => {

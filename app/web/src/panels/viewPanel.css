@@ -95,8 +95,10 @@
   padding: 0;
 }
 
+/* Its own text colour: muted text is too faint on the selection colour. */
 ::highlight(combine-find) {
   background-color: var(--selection);
+  color: var(--text);
 }
 
 ::highlight(combine-find-current) {

@@ -3,15 +3,26 @@ import { matchBlocks, successor } from '../model/blockDiff';
 /** The most matches found at once. */
 export const MATCH_LIMIT = 1_000;
 
+/** A piece of one text node, and where it is in the drawn text. */
+interface Segment {
+  node: Text;
+  from: number;
+  to: number;
+  /** One character of the text for each of the node's, but in a piece that was composed. */
+  start: number;
+  length: number;
+}
+
 /**
  * The text a Markdown drawing shows, folded for matching. A line break stands between two blocks
- * and at each break drawn inside one. Every other white space is a space, as it is drawn, so a
- * search text, which holds no line break, never matches across blocks.
+ * and at each break drawn inside one. Every other white space is a space, and a run of it is one
+ * outside code blocks, as it is drawn, so a search text, which holds no line break, never matches
+ * across blocks. A letter with its accents is one character however it was written.
  */
 export interface DrawnText {
   text: string;
-  /** The text nodes in it, in order, and where each starts. */
-  nodes: readonly Text[];
+  /** In order, and where each starts. */
+  segments: readonly Segment[];
   starts: readonly number[];
 }
 
@@ -39,44 +50,83 @@ export function fold(text: string): string {
 const spaces = (text: string): string => text.replace(/\s/g, ' ');
 
 /** A typed search text, as it is looked for. */
-export const foldQuery = (typed: string): string => fold(spaces(typed));
+export const foldQuery = (typed: string): string => fold(spaces(typed.normalize('NFC')));
+
+/** White space the browser draws less of than was written: a run, or any after a space or a line's start. */
+const COLLAPSED = /[ \t\n\r\f]{2,}/g;
+const COLLAPSED_AFTER_SPACE = /^[ \t\n\r\f]+|[ \t\n\r\f]{2,}/g;
 
 export function drawnText(root: Element): DrawnText {
-  const nodes: Text[] = [];
+  const segments: Segment[] = [];
   const starts: number[] = [];
   const parts: string[] = [];
   let length = 0;
   let broken = true;
+  /** White space here isn't drawn: a line starts, or there is a space already. */
+  let spaced = true;
+  let pre = false;
   const breakLine = (): void => {
+    spaced = true;
     if (broken) return;
     parts.push('\n');
     length += 1;
     broken = true;
   };
-  const visit = (parent: Node, pre: boolean): void => {
+  const add = (node: Text, from: number, to: number, text: string): void => {
+    segments.push({ node, from, to, start: length, length: text.length });
+    starts.push(length);
+    parts.push(pre ? text.replace(/[^\S\n]/g, ' ') : spaces(text));
+    length += text.length;
+    broken = false;
+  };
+  const addPiece = (node: Text, from: number, to: number): void => {
+    if (from >= to) return;
+    const raw = node.data.slice(from, to);
+    if (raw.normalize('NFC') === raw) {
+      add(node, from, to, raw);
+      return;
+    }
+    let plain = from;
+    for (const { segment, index } of new Intl.Segmenter().segment(raw)) {
+      const composed = segment.normalize('NFC');
+      if (composed === segment) continue;
+      const at = from + index;
+      if (plain < at) add(node, plain, at, node.data.slice(plain, at));
+      plain = at + segment.length;
+      add(node, at, plain, composed);
+    }
+    if (plain < to) add(node, plain, to, node.data.slice(plain, to));
+  };
+  const addText = (node: Text): void => {
+    const { data } = node;
+    if (data === '') return;
+    let from = 0;
+    if (!pre) {
+      for (const run of data.matchAll(spaced ? COLLAPSED_AFTER_SPACE : COLLAPSED)) {
+        // The first of a run is the one drawn.
+        addPiece(node, from, run.index + (run.index === 0 && spaced ? 0 : 1));
+        from = run.index + run[0].length;
+      }
+      spaced = /[ \t\n\r\f]$/.test(data);
+    }
+    addPiece(node, from, data.length);
+  };
+  const visit = (parent: Node): void => {
     for (let node = parent.firstChild; node !== null; node = node.nextSibling) {
-      if (node.nodeType === Node.TEXT_NODE) {
-        const { data } = node as Text;
-        if (data === '') continue;
-        // White space between blocks, or at the edge of one, isn't drawn.
-        if (!pre && isBlock(parent) && data.trim() === ''
-          && (node.previousSibling === null || node.nextSibling === null
-            || isBlock(node.previousSibling) || isBlock(node.nextSibling))) continue;
-        nodes.push(node as Text);
-        starts.push(length);
-        parts.push(pre ? data.replace(/[^\S\n]/g, ' ') : spaces(data));
-        length += data.length;
-        broken = false;
-      } else if (node.nodeName === 'BR') breakLine();
+      if (node.nodeType === Node.TEXT_NODE) addText(node as Text);
+      else if (node.nodeName === 'BR') breakLine();
       else if (isBlock(node)) {
         breakLine();
-        visit(node, pre || node.nodeName === 'PRE');
+        // Markdown puts no block inside a code block.
+        pre = node.nodeName === 'PRE';
+        visit(node);
+        pre = false;
         breakLine();
-      } else visit(node, pre);
+      } else visit(node);
     }
   };
-  visit(root, false);
-  return { text: fold(parts.join('')), nodes, starts };
+  visit(root);
+  return { text: fold(parts.join('')), segments, starts };
 }
 
 /** How many of `sorted` are at or below `value`. */
@@ -93,11 +143,12 @@ function countUpTo(sorted: readonly number[], value: number): number {
 
 /** The part of the drawing from `start` up to `end`, which must hold text. */
 export function rangeOf(drawn: DrawnText, start: number, end: number): Range {
-  const first = countUpTo(drawn.starts, start) - 1;
-  const last = countUpTo(drawn.starts, end - 1) - 1;
+  const first = drawn.segments[countUpTo(drawn.starts, start) - 1] as Segment;
+  const last = drawn.segments[countUpTo(drawn.starts, end - 1) - 1] as Segment;
   const range = document.createRange();
-  range.setStart(drawn.nodes[first] as Text, start - (drawn.starts[first] as number));
-  range.setEnd(drawn.nodes[last] as Text, end - (drawn.starts[last] as number));
+  range.setStart(first.node, Math.min(first.from + start - first.start, first.to));
+  const into = end - last.start;
+  range.setEnd(last.node, into >= last.length ? last.to : Math.min(last.from + into, last.to));
   return range;
 }
 
@@ -149,10 +200,11 @@ export function matchFrom(starts: readonly number[], from: number): number {
 }
 
 /**
- * Where offset `at` of one drawing's text is in the next one's: the same place in a line that is
- * still there, the start of the line that now stands for one that went, or null in another document.
+ * Where a match at `at`, `size` long, of one drawing's text is in the next one's: the same place in a
+ * line that is still there, or was edited only after the match or before it; else the start of the line
+ * that now stands for its own; or null in another document.
  */
-export function carryOffset(before: string, after: string, at: number): number | null {
+export function carryOffset(before: string, after: string, at: number, size: number): number | null {
   if (before === after) return at;
   const old = before.split('\n');
   const lines = after.split('\n');
@@ -167,5 +219,11 @@ export function carryOffset(before: string, after: string, at: number): number |
   let start = 0;
   for (let i = 0; i < found.index; i += 1) start += (lines[i] as string).length + 1;
   if (found.kind === 'same') return start + column;
+  if (found.kind === 'edited') {
+    const was = old[line] as string;
+    const now = lines[found.index] as string;
+    if (now.startsWith(was.slice(0, column + size))) return start + column;
+    if (now.endsWith(was.slice(column))) return start + now.length - (was.length - column);
+  }
   return found.kind === 'previous' ? start + (lines[found.index] as string).length : start;
 }

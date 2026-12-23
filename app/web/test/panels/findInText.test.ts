@@ -52,6 +52,24 @@ describe('matching', () => {
     expect(await found('a &amp; b', 'a & b')).toEqual(['a & b']);
   });
 
+  it('takes a run of white space as the one space it is drawn as, but in a code block as written', async () => {
+    expect(await found('a  double  space. Then  more', 'double space')).toEqual(['double  space']);
+    expect(await found('a  run  before `in  code` here', 'in code')).toEqual(['in  code']);
+    expect(await found('a  run  before a word', 'word')).toEqual(['word']);
+    expect(await found('some `code ` after', 'code after')).toEqual(['code  after']);
+    expect(await found('```\nin  code\n```', 'in code')).toEqual([]);
+    expect(await found('```\nin  code\n```', 'in  code')).toEqual(['in  code']);
+  });
+
+  it('finds an accented letter composed or decomposed, and keeps offsets right after it', async () => {
+    const [one, two] = ['caf\u00e9', 'cafe\u0301'];
+    for (const query of [one, two]) expect(await found(`${two} and ${one} x`, query)).toEqual([two, one]);
+    expect(await found(`${two} and`, 'and')).toEqual(['and']);
+    const hangul = '\ud55c\uae00';
+    expect(await found(`${hangul.normalize('NFD')} x`, hangul)).toEqual([hangul.normalize('NFD')]);
+    expect(await found(`\`\`\`\n${two} x\n\`\`\``, 'x')).toEqual(['x']);
+  });
+
   it('keeps offsets right after a character whose lower case is longer', async () => {
     expect('İ'.toLowerCase()).toHaveLength(2);
     expect(await found('İİ x Word 😀 word', 'WORD')).toEqual(['Word', 'word']);
@@ -99,7 +117,7 @@ describe('a place carried to the next drawing', () => {
   const at = text.indexOf('here', text.indexOf('gamma'));
   const carried = (...after: string[]) => {
     const next = after.join('\n');
-    const offset = carryOffset(text, next, at);
+    const offset = carryOffset(text, next, at, 'here'.length);
     return offset === null ? null : next.slice(offset);
   };
 
@@ -108,8 +126,13 @@ describe('a place carried to the next drawing', () => {
   });
 
   it('is the start of the line it was edited to', () => {
-    expect(carried('alpha here', 'beta here', 'another here', 'gamma here, edited', 'delta here'))
-      .toBe('gamma here, edited\ndelta here');
+    expect(carried('alpha here', 'beta here', 'another here', 'the gamma here, edited', 'delta here'))
+      .toBe('the gamma here, edited\ndelta here');
+  });
+
+  it('is the same in a line edited only after it, or only before it', () => {
+    expect(carried('alpha here', 'beta here', 'gamma here and here', 'delta here')).toBe('here and here\ndelta here');
+    expect(carried('alpha here', 'beta here', 'here gamma here', 'delta here')).toBe('here\ndelta here');
   });
 
   it('is the next line when its own went, or the end of the last one left', () => {

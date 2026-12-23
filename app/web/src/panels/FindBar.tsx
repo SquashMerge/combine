@@ -72,7 +72,7 @@ class Finder {
     if (this.matches.more && this.matches.starts[this.at + by] === undefined) {
       this.find(current.start);
       if (this.matches.starts[this.at + by] === undefined) {
-        this.find(by > 0 ? 0 : this.drawn.text.length);
+        this.matches = findMatches(this.drawn.text, this.query, by > 0 ? 0 : this.drawn.text.length);
         this.at = by > 0 ? 0 : this.matches.starts.length - 1;
       } else this.at += by;
       this.mark();
@@ -91,7 +91,7 @@ class Finder {
     if (before === null || this.query === '') return;
     const was = this.matches.starts[this.at];
     this.drawn = drawnText(this.root);
-    const from = was === undefined ? null : carryOffset(before.text, this.drawn.text, was);
+    const from = was === undefined ? null : carryOffset(before.text, this.drawn.text, was, this.query.length);
     this.find(from ?? this.topEdge());
     this.mark();
   }
@@ -102,7 +102,10 @@ class Finder {
   }
 
   private find(from: number): void {
-    this.matches = findMatches((this.drawn as DrawnText).text, this.query, from);
+    const { text } = this.drawn as DrawnText;
+    this.matches = findMatches(text, this.query, from);
+    // Past the last match it starts over, from the first of all rather than of the ones held.
+    if (this.matches.more && (this.matches.starts.at(-1) as number) < from) this.matches = findMatches(text, this.query, 0);
     this.at = matchFrom(this.matches.starts, from);
   }
 
@@ -136,28 +139,26 @@ class Finder {
 
   /** Where the text at the top edge of the view starts. */
   private topEdge(): number {
-    const { nodes, starts, text } = this.drawn as DrawnText;
+    const drawn = this.drawn as DrawnText;
+    const { segments, text } = drawn;
     const edge = this.scroller.getBoundingClientRect().top;
-    const range = document.createRange();
     /** The first of `length` pieces, in order down the page, that ends below the edge. */
-    const first = (length: number, select: (i: number) => void): number => {
+    const first = (length: number, piece: (i: number) => Range): number => {
       let low = 0;
       let high = length;
       while (low < high) {
         const middle = (low + high) >> 1;
-        select(middle);
-        if (range.getBoundingClientRect().bottom <= edge) low = middle + 1;
+        if (piece(middle).getBoundingClientRect().bottom <= edge) low = middle + 1;
         else high = middle;
       }
       return low;
     };
-    const i = first(nodes.length, (at) => range.selectNodeContents(nodes[at] as Text));
-    const node = nodes[i];
-    if (node === undefined) return text.length;
-    return (starts[i] as number) + first(node.length - 1, (at) => {
-      range.setStart(node, at);
-      range.setEnd(node, at + 1);
-    });
+    const whole = segments[first(segments.length, (i) => {
+      const { start, length } = segments[i] as (typeof segments)[number];
+      return rangeOf(drawn, start, start + length);
+    })];
+    if (whole === undefined) return text.length;
+    return whole.start + first(whole.length - 1, (i) => rangeOf(drawn, whole.start + i, whole.start + i + 1));
   }
 
   private inView(range: Range): boolean {
@@ -198,6 +199,10 @@ interface FindBarProps {
   listenForShortcut: ListenForShortcut;
 }
 
+const DIALOG = '[role="dialog"], [role="alertdialog"]';
+/** An Enter or Escape that ends an input method's composition is its own. */
+const composing = (event: globalThis.KeyboardEvent): boolean => event.isComposing || event.keyCode === 229;
+
 const tileOf = (node: Element | null): Element | null => node?.closest('[data-tile-id]') ?? null;
 
 /**
@@ -213,7 +218,7 @@ export function FindBar({ document: root, revision, scroller, listenForShortcut 
   useLayoutEffect(
     () =>
       listenForShortcut('f', () => {
-        if (document.querySelector('[role="dialog"], [role="alertdialog"]') !== null) return;
+        if (document.querySelector(DIALOG) !== null) return;
         const active = document.activeElement;
         // The keyboard can be in another tile, as after Tab, before that tile is the focused one.
         const tile = tileOf(active);
@@ -282,14 +287,30 @@ function Bar({ bar, input, root, revision, scroller, onClose, onLeave }: BarProp
     return () => document.removeEventListener('focusin', onFocusIn);
   }, [scroller]);
 
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    // Escape in the bar is handled there. This is for one in the document, or with the focus nowhere,
+    // as after a click in the document. On the window, so that an open menu or dialog comes first.
+    const onEscape = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || composing(event)) return;
+      const { target } = event;
+      const here = target === document.body || (target instanceof Node && scroller.current?.contains(target) === true);
+      if (!here || document.querySelector(DIALOG) !== null) return;
+      event.preventDefault();
+      close.current();
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [scroller]);
+
   const step = (by: 1 | -1): void => {
     finder.current?.step(by);
     setSummary(finder.current?.summary ?? '');
   };
 
   function onKeyDown(event: KeyboardEvent): void {
-    // Enter and Escape that end an input method's composition are its own.
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (composing(event.nativeEvent)) return;
     if (event.key === 'Escape') onClose();
     else if (event.key === 'Enter' && event.target === input.current) step(event.shiftKey ? -1 : 1);
     else return;
@@ -298,6 +319,7 @@ function Bar({ bar, input, root, revision, scroller, onClose, onLeave }: BarProp
   }
 
   const none = summary === '' || summary === 'No matches';
+  // The step buttons are aria-disabled, not disabled, which would drop the focus from the one just pressed.
   return (
     <div className="view-panel-find">
       {/* A press on a button leaves the focus, and so the next Enter, in the input. */}
@@ -326,10 +348,10 @@ function Bar({ bar, input, root, revision, scroller, onClose, onLeave }: BarProp
           }}
         />
         <span className="view-panel-find-count" role="status">{summary}</span>
-        <button type="button" aria-label="Previous match" title="Previous match" disabled={none} onClick={() => step(-1)}>
+        <button type="button" aria-label="Previous match" title="Previous match" aria-disabled={none} onClick={() => step(-1)}>
           ↑
         </button>
-        <button type="button" aria-label="Next match" title="Next match" disabled={none} onClick={() => step(1)}>
+        <button type="button" aria-label="Next match" title="Next match" aria-disabled={none} onClick={() => step(1)}>
           ↓
         </button>
         <button type="button" aria-label="Close find" title="Close" onClick={onClose}>
