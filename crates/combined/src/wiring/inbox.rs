@@ -8,9 +8,9 @@ use crate::adapters::inbox::AgentInboxes;
 use crate::ports::{AgentInbox, NoAgentInbox};
 
 /// The folder a test build takes for the agents' home. Without it, a test build reads no
-/// agent's files.
+/// agent's files. With it, the fake backend can deliver events.
 #[cfg(feature = "test-support")]
-const TEST_AGENT_HOME_VAR: &str = "COMBINE_TEST_AGENT_HOME";
+pub(super) const TEST_AGENT_HOME_VAR: &str = "COMBINE_TEST_AGENT_HOME";
 
 /// The inboxes of the agents `env`'s user runs, or none when their folders can't be told.
 #[cfg_attr(feature = "test-support", allow(unused_variables))]
