@@ -9,14 +9,14 @@ use std::collections::BTreeMap;
 
 use combine_protocol::{HostId, SubscriptionDelivery, TermId};
 use combined::core::{
-    AppendTime, ConnectionId, DeliveryEffect, DeliveryFacts, DeliveryLimits, EventBus,
+    AppendTime, CallSource, ConnectionId, DeliveryEffect, DeliveryFacts, DeliveryLimits, EventBus,
     EventDelivery, EventLimits, IdSource, SendTicket, SendTo, SubscribeNote, SubscribeRequest,
     Subscribed, TerminalList,
 };
 use combined::model::{
     AgentSession, AgentState, AgentStatus, Millis, SpaceId, TermInfo, TermState,
 };
-use combined::ports::{Blocked, Capabilities, InboxOutcome, NoInbox, PromptOutcome};
+use combined::ports::{Blocked, Capabilities, InboxOutcome, NoInbox, PromptOutcome, SessionFacts};
 use common::{fake_backend_info, FakeGitProbe};
 
 const SPACE: &str = "/work/repo";
@@ -125,9 +125,11 @@ impl Rig {
         let request = SubscribeRequest {
             space: SpaceId(SPACE.to_owned()),
             conn: ConnectionId(conn),
-            terminal: term(name),
+            source: CallSource {
+                terminal: Some(term(name)),
+                session,
+            },
             patterns: vec!["agent/*".to_owned()],
-            session,
         };
         let facts = DeliveryFacts {
             terminals: &self.list,
@@ -145,7 +147,14 @@ impl Rig {
             },
         };
         self.d
-            .subscribe(request, checked, facts, &mut self.bus, at(0), &mut self.ids)
+            .subscribe(
+                request,
+                checked.map(|checked| checked.map(|()| SessionFacts::default())),
+                facts,
+                &mut self.bus,
+                at(0),
+                &mut self.ids,
+            )
             .unwrap()
     }
 
@@ -472,4 +481,96 @@ fn cool_down_spans_routes() {
     rig.emit(Some("b"), "ping", t + 1);
     rig.emit(Some("a"), "ping", t + 1);
     assert!(rig.pump(t + 1).is_empty());
+}
+
+#[test]
+fn an_inbox_send_of_any_end_spaces_the_next() {
+    let limits = DeliveryLimits::default();
+    for end in ["written", "unknown", "timeout"] {
+        let mut rig = Rig::with(DeliveryLimits::default());
+        rig.inbox_sub();
+        rig.emit(None, "first", 1);
+        let send = rig.one_send(1);
+        let ended = match end {
+            "written" => {
+                rig.outcome(send.ticket, InboxOutcome::Written, 100);
+                100
+            }
+            "unknown" => {
+                rig.outcome(send.ticket, InboxOutcome::Unknown, 100);
+                100
+            }
+            _ => {
+                let deadline = 1 + limits.send_timeout_ms;
+                assert!(rig.pump(deadline).is_empty());
+                deadline
+            }
+        };
+        rig.emit(None, "second", ended);
+        assert!(rig.pump(ended + limits.spacing_ms - 1).is_empty(), "{end}");
+        assert!(rig.one_send(ended + limits.spacing_ms).inbox, "{end}");
+    }
+}
+
+#[test]
+fn a_timed_out_inbox_send_counts_as_the_route_used() {
+    let mut rig = Rig::new();
+    rig.claude(AgentState::Working);
+    rig.sub(
+        "a",
+        1,
+        Some(session()),
+        Some(Err(NoInbox::Unproven("session_file"))),
+    );
+    rig.emit(None, "first", 1);
+    let send = rig.one_send(1);
+    rig.refused(send.ticket, NoInbox::Unavailable("connect"), 2);
+    let typed = rig.sends().remove(0);
+    rig.typed(typed.ticket, PromptOutcome::Sent { turn: 1 }, 3);
+    rig.lines();
+
+    rig.emit(None, "second", 4);
+    rig.one_send(4);
+    assert!(rig
+        .pump(4 + DeliveryLimits::default().send_timeout_ms)
+        .is_empty());
+    assert_eq!(rig.route(), Some(SubscriptionDelivery::Inbox));
+    rig.lines();
+
+    // The reason logged before is news again.
+    let later = 5 + DeliveryLimits::default().send_timeout_ms;
+    rig.emit(None, "third", later);
+    let send = rig.one_send(later);
+    rig.refused(send.ticket, NoInbox::Unavailable("connect"), later);
+    assert_eq!(
+        rig.lines(),
+        [line(1, "route=inbox reason=connect result=not_delivered")]
+    );
+}
+
+#[test]
+fn a_batch_put_back_keeps_its_order_and_the_pending_limit() {
+    let mut rig = Rig::new();
+    rig.inbox_sub();
+    rig.emit(None, "old1", 1);
+    rig.emit(None, "old2", 1);
+    let send = rig.one_send(1);
+    let newer = DeliveryLimits::default().pending_max - 1;
+    for n in 0..newer {
+        rig.emit(None, &format!("new{n}"), 2);
+    }
+    assert!(rig.pump(2).is_empty());
+    rig.claude(AgentState::Blocked);
+    rig.refused(send.ticket, NoInbox::Unavailable("connect"), 3);
+    assert_eq!(
+        rig.d.view().subscriptions[0].pending,
+        DeliveryLimits::default().pending_max
+    );
+
+    rig.claude(AgentState::Working);
+    let text = rig.one_send(4).text;
+    assert!(!text.contains("agent/old1"), "{text}");
+    assert!(text.contains("1 event was dropped"), "{text}");
+    let kept = text.find("agent/old2").unwrap();
+    assert!(kept < text.find("agent/new0 ").unwrap(), "{text}");
 }
