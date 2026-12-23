@@ -3,7 +3,7 @@
 use combined::core::{agent_program, describe_refusal, events_refusal, AGENT_PROGRAMS};
 
 #[test]
-fn describe_reaches_every_program_but_codex_and_claude_code_alone_has_an_inbox() {
+fn describe_reaches_every_program_but_codex_and_two_programs_have_an_inbox() {
     let described: Vec<&str> = AGENT_PROGRAMS
         .iter()
         .filter(|program| program.describe)
@@ -21,7 +21,7 @@ fn describe_reaches_every_program_but_codex_and_claude_code_alone_has_an_inbox()
         .filter(|program| program.inbox)
         .map(|program| program.app)
         .collect();
-    assert_eq!(inboxes, ["claude-code"]);
+    assert_eq!(inboxes, ["claude-code", "opencode"]);
 }
 
 #[test]
@@ -51,23 +51,19 @@ fn unknown_app_is_never_quoted() {
         assert_eq!(
             events_refusal(app),
             "Combine can't deliver events to this agent yet. subscribe_events works with Claude \
-             Code."
+             Code and OpenCode."
         );
     }
 }
 
 #[test]
 fn events_refusal_names_the_agent() {
-    for (app, name) in [
-        ("antigravity", "Antigravity"),
-        ("codex", "Codex"),
-        ("opencode", "OpenCode"),
-    ] {
+    for (app, name) in [("antigravity", "Antigravity"), ("codex", "Codex")] {
         assert_eq!(
             events_refusal(Some(app)),
             format!(
                 "Combine can't deliver events to {name} yet. subscribe_events works with Claude \
-                 Code."
+                 Code and OpenCode."
             )
         );
     }

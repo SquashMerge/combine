@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use combine_protocol::{McpCaller, TermId};
 use combined::model::{AgentSession, BusEvent, EventSource, Scope, SpaceId, TermGroup};
 use combined::testing::{FixedHostTrust, ANSWER_WAIT};
+use daemon_support::wait_until;
 use mcp_era::{modern_meta, Era};
 use mcp_support::{terminal_caller, tool_result, wire_options, McpWire, ToolResult};
-use panel_support::{PanelServer, PanelServerConfig};
+use panel_support::{PanelRig, PanelServer, PanelServerConfig};
 use serde_json::{json, Value};
 
 /// The session OpenCode stamps. It must reach no audit line.
@@ -332,6 +333,127 @@ fn an_ignored_claim_is_not_followed() {
     assert_eq!(rig.emitted(&moved, "agent/after").len(), 1);
 }
 
+/// While the panel lane is held, a newly listed terminal's space isn't enrolled, so only the
+/// channel that opens for a caller in it starts the folder's reads and watch.
+#[test]
+fn the_folder_space_is_enrolled_while_the_panel_lane_is_held() {
+    const LOCK: &str = "plugins.lock.json";
+    let (server, store) = PanelRig::stalling_with(PanelServerConfig {
+        host_trust: Some(Arc::new(FixedHostTrust::new())),
+        options: wire_options(),
+        ..PanelServerConfig::default()
+    });
+    let home = server.spawn_terminal();
+    server.wait_terminal_in_space(&home, &server.space);
+
+    let blocker = repository(&server.dir.path().join("blocker"));
+    let hold = store.stall_watch(&blocker);
+    server.spawn_terminal_in(Path::new(&blocker.0));
+    assert!(
+        wait_until(ANSWER_WAIT, || store.entered()),
+        "the panel lane never reached the held watch"
+    );
+
+    let folder = repository(&server.dir.path().join("folder"));
+    let listed = server.spawn_terminal_in(Path::new(&folder.0));
+    server.wait_terminal_in_space(&listed, &folder);
+    assert_eq!(server.store.read_count(&folder, LOCK), 0);
+    assert_eq!(server.store.watch_count(&folder), 0);
+
+    let caller = McpCaller {
+        agent_program: Some("opencode".to_owned()),
+        cwd: Some(folder.0.clone()),
+        ..terminal_caller(&server, &home)
+    };
+    let wire = McpWire::open(&server, caller, Era::Legacy);
+    assert_eq!(wire.space, server.space.0);
+    assert!(
+        wait_until(ANSWER_WAIT, || server.store.read_count(&folder, LOCK) > 0
+            && server.store.watch_count(&folder) > 0),
+        "the folder's space wasn't enrolled while the panel lane was held"
+    );
+    hold.release();
+}
+
+/// Once the folder's last terminal is gone and no client watches it, only the channel's stamped
+/// calls use it.
+#[test]
+fn the_folder_space_stays_in_use_while_its_channel_is_open() {
+    let server = PanelServer::start(PanelServerConfig {
+        options: wire_options(),
+        ..PanelServerConfig::default()
+    });
+    let project = server.spawn_terminal();
+    let other = server.dir.path().join("other");
+    let claimed = repository(&other);
+    let home = server.spawn_terminal_in(&other);
+    server.wait_terminal_in_space(&project, &server.space);
+    server.wait_terminal_in_space(&home, &claimed);
+    let folder = server.space.clone();
+    let inactive = || server.panels.inactive_spaces().unwrap().contains(&folder);
+
+    let caller = McpCaller {
+        agent_program: Some("opencode".to_owned()),
+        ..terminal_caller(&server, &home)
+    };
+    let wire = McpWire::open(&server, caller, Era::Legacy);
+    server.control.lose(&project);
+    // Listed after the loss, so the daemon has heard of both.
+    let next = server.spawn_terminal_in(&other);
+    server.wait_terminal_in_space(&next, &claimed);
+    assert!(!inactive(), "the folder's space went out of use");
+    drop(wire);
+    assert!(
+        wait_until(ANSWER_WAIT, inactive),
+        "the folder's space stayed in use"
+    );
+}
+
+#[test]
+fn a_stamped_call_acts_on_the_folders_panel_of_a_shared_id() {
+    let rig = rig();
+    let era = Era::Legacy;
+    let mut wire = rig.open(Some("opencode"), era);
+    ok(wire.tool("create_panel", note("same")));
+    ok(stamped(
+        &mut wire,
+        era,
+        json!(SESSION),
+        "create_panel",
+        note("same"),
+    ));
+    let content = |space: &SpaceId| rig.server.store.bytes(space, "panels/same/content.md");
+    let claimed = content(&rig.claimed).unwrap();
+    let mut call =
+        |tool: &str, arguments: Value| stamped(&mut wire, era, json!(SESSION), tool, arguments);
+
+    ok(call(
+        "update_panel",
+        json!({"panel": "same", "content": "mine"}),
+    ));
+    assert_eq!(content(&rig.server.space).unwrap(), b"mine");
+    assert_eq!(content(&rig.claimed).unwrap(), claimed);
+
+    let status = ok(call("panel_status", json!({"panel": "same"})));
+    let listed = ok(call("list_panels", json!({})));
+    assert_eq!(listed["space"], rig.server.space.0, "{listed}");
+    assert_eq!(listed["panels"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["panels"][0]["revision"], status["revision"]);
+    assert_eq!(
+        call("refresh_panel", json!({"panel": "same"})).code(),
+        "not_a_plugin_panel"
+    );
+
+    ok(call("remove_panel", json!({"panel": "same"})));
+    assert!(rig.panel_file(&rig.server.space, "same").is_none());
+    assert!(rig.panel_file(&rig.claimed, "same").is_some());
+    // The claimed space still has its panel; the folder, where this refresh acts, doesn't.
+    assert_eq!(
+        call("refresh_panel", json!({"panel": "same"})).code(),
+        "removed"
+    );
+}
+
 both_eras!(a_stamp_decides_whose_call_it_is);
 fn a_stamp_decides_whose_call_it_is(era: Era) {
     let rig = rig();
@@ -423,7 +545,7 @@ fn a_bad_stamp_counts_as_none(era: Era) {
 }
 
 /// The spellings a JSON value can't hold: a repeated key, and a `_meta` that isn't an object.
-/// Only a legacy request may have either.
+/// Each is sent as a legacy request, which may have either.
 #[test]
 fn a_repeated_or_shapeless_stamp_counts_as_none() {
     let rig = rig();
@@ -447,6 +569,23 @@ fn a_repeated_or_shapeless_stamp_counts_as_none() {
         assert_eq!(events.len(), 1, "{meta}");
         assert_eq!(events[0].emitter, None, "{meta}");
     }
+}
+
+/// A modern request reads its `_meta` for the era too, and a stamp written twice there is none.
+#[test]
+fn a_modern_request_with_a_repeated_stamp_counts_as_none() {
+    let rig = rig();
+    let mut wire = rig.open(Some("opencode"), Era::Modern);
+    let key = r#""ai.opencode/sessionID":"ses_1""#;
+    let mut meta = modern_meta().to_string();
+    meta.pop();
+    wire.send_raw(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"emit_event","arguments":{{"topic":"agent/twice","payload":{{}}}},"_meta":{meta},{key},{key}}}}}}}"#
+    ));
+    ok(tool_result(&wire.recv()));
+    let events = rig.emitted(&rig.claimed, "agent/twice");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].emitter, None);
 }
 
 #[test]

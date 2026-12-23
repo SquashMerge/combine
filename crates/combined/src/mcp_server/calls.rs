@@ -20,15 +20,15 @@ use super::jsonrpc::{
 };
 use super::{tool_error_code, McpServer};
 use crate::core::{
-    canonical_json, check_mcp_emit, check_patterns, finish_lines_run, finish_run, records_file,
-    topics_dts_typed, CallSource, CallerMatch, ClientRender, ColumnSpec, Descriptor,
-    DescriptorRefusal, DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun,
-    ListedAvailability, ListedKind, PanelApiError, PanelCreate, PanelUpdate, PanelView,
-    PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal, ResolvedParam,
-    ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal,
-    SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote,
-    SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS,
-    PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
+    canonical_json, check_mcp_emit, check_patterns, events_refusal, finish_lines_run, finish_run,
+    records_file, topics_dts_typed, unknown_session_refusal, CallSource, CallerMatch, ClientRender,
+    ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec, EmitRefusal, EventLimits,
+    LastGoodStatus, LastRun, ListedAvailability, ListedKind, PanelApiError, PanelCreate,
+    PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry,
+    RefreshRefusal, ResolvedParam, ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus,
+    SelectedStatusRefusal, SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal,
+    StatusSelector, SubscribeNote, SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus,
+    ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
     valid_param_name, AgentSession, ArgWord, EventCursor, KindRef, Lifetime, PanelBody,
@@ -79,6 +79,11 @@ const KIND_REFERENCE_RULE: &str = "kind must be <plugin>@<major>/<kind>, the for
 const SUBSCRIBE_ARGUMENTS: &str =
     "subscribe_events takes {topics}: topics an array of 1 to 16 strings, and no other field";
 const UNSUBSCRIBE_ARGUMENTS: &str = "unsubscribe_events takes no arguments";
+/// The `agent_program` of a caller that runs its own private OpenCode server, which Combine
+/// can't deliver to.
+pub(super) const STANDALONE: &str = "opencode --standalone";
+/// The `agent_program` of a caller that OpenCode's shared service runs.
+const SHARED_SERVICE: &str = "opencode";
 const REMOVE_CONFLICT: &str = "the panel's files changed outside Combine, so it wasn't removed";
 
 #[derive(Clone, Copy)]
@@ -1707,9 +1712,10 @@ impl McpServer {
         );
         let end = error.map_or_else(String::new, |code| format!(" error={code}"));
         self.audit.record(&format!(
-            "mcp subscribe_events space={:?} terminal={} topics={topics}{end}",
+            "mcp subscribe_events space={:?} terminal={} topics={topics}{}{end}",
             self.space().0,
-            self.audit_terminal()
+            self.audit_terminal(),
+            self.audit_agent()
         ));
     }
 
@@ -1743,22 +1749,11 @@ impl McpServer {
         if let Err(refusal) = check_patterns(&patterns) {
             return self.subscribe_refused(None, pattern_refusal(refusal), era);
         }
-        let terminal = match (&self.caller.terminal, self.caller.by) {
-            (Some(terminal), CallerMatch::Terminal) => terminal,
-            _ => {
-                let error = ToolError::new(
-                    "caller_not_terminal",
-                    "only an agent matched by its own terminal (HC_TERMINAL_ID and HC_TERMINAL_SOCKET) can subscribe; this caller was matched by its working directory",
-                );
-                return self.subscribe_refused(Some(&patterns), error, era);
-            }
+        let source = match self.subscriber() {
+            Ok(source) => source,
+            Err(error) => return self.subscribe_refused(Some(&patterns), error, era),
         };
-        let session = self
-            .caller
-            .agent_socket
-            .clone()
-            .map(|socket| AgentSession::ClaudeCode { socket });
-        match api.subscribe(terminal, session.as_ref(), &patterns) {
+        match api.subscribe(&source, &patterns) {
             Ok(Ok(subscribed)) => {
                 self.audit_subscribe(Some(&patterns), None);
                 let topics: Vec<String> = subscribed.topics.iter().map(|t| quoted(t)).collect();
@@ -1766,7 +1761,7 @@ impl McpServer {
                     text: format!(
                         r#"{{"space":{},"terminal":{},"topics":[{}],"cursor":{{"epoch":{},"seq":{}}},"delivery":{},"note":{}}}"#,
                         quoted(&subscribed.space.0),
-                        quoted(&subscribed.terminal.0),
+                        quoted_or_null(subscribed.terminal.as_ref().map(|terminal| terminal.0.as_str())),
                         topics.join(","),
                         subscribed.cursor.epoch,
                         subscribed.cursor.seq,
@@ -1781,6 +1776,53 @@ impl McpServer {
                 self.subscribe_refused(Some(&patterns), subscribe_refusal(refusal), era)
             }
             Err(error) => self.subscribe_refused(Some(&patterns), ToolError::api(&error), era),
+        }
+    }
+
+    /// Who a `subscribe_events` call subscribes. A call OpenCode stamped is its session, which
+    /// only the shared service can be posted to. Any other is its own terminal, with the inbox
+    /// its environment names.
+    fn subscriber(&self) -> Result<CallSource, ToolError> {
+        if let Some(session) = &self.stamp {
+            return match self.caller.agent_program.as_deref() {
+                Some(SHARED_SERVICE) => Ok(CallSource {
+                    terminal: None,
+                    session: Some(session.clone()),
+                }),
+                Some(STANDALONE) => Err(ToolError::not_supported(
+                    "Combine can't deliver events to opencode --standalone. Run opencode without it.",
+                )),
+                _ => Err(ToolError::new(
+                    "inbox_unavailable",
+                    "Combine couldn't confirm that this agent runs in OpenCode's shared service, so it can't deliver events to it. Restart this MCP server and try again.",
+                )),
+            };
+        }
+        if self.codex {
+            return Err(ToolError::not_supported(events_refusal(Some("codex"))));
+        }
+        match (&self.caller.terminal, self.caller.by) {
+            (Some(terminal), CallerMatch::Terminal) => Ok(CallSource {
+                terminal: Some(terminal.clone()),
+                session: self
+                    .caller
+                    .agent_socket
+                    .clone()
+                    .map(|socket| AgentSession::ClaudeCode { socket }),
+            }),
+            _ => Err(ToolError::new(
+                "caller_not_terminal",
+                unknown_session_refusal(),
+            )),
+        }
+    }
+
+    /// The `agent=` field of the audit line of a call an agent's harness stamped.
+    fn audit_agent(&self) -> &'static str {
+        match (&self.stamp, self.codex) {
+            (Some(_), _) => " agent=opencode",
+            (None, true) => " agent=codex",
+            (None, false) => "",
         }
     }
 
@@ -1802,11 +1844,21 @@ impl McpServer {
         } else {
             Err(ToolError::invalid("arguments must be an object"))
         };
-        let ended = parsed.and_then(|UnsubscribeArgs {}| match &self.caller.terminal {
-            Some(terminal) => api
-                .unsubscribe(terminal)
-                .map_err(|error| ToolError::api(&error)),
-            None => Ok(false),
+        let ended = parsed.and_then(|UnsubscribeArgs {}| {
+            // A stamped call ends its own session's, never the terminal's its channel claims.
+            let source = CallSource {
+                terminal: self
+                    .caller
+                    .terminal
+                    .clone()
+                    .filter(|_| self.stamp.is_none()),
+                session: self.stamp.clone(),
+            };
+            if source == CallSource::default() {
+                return Ok(false);
+            }
+            api.unsubscribe(&source)
+                .map_err(|error| ToolError::api(&error))
         });
         let (end, reply) = match ended {
             Ok(ended) => (
@@ -1820,9 +1872,10 @@ impl McpServer {
             Err(error) => (format!("error={}", error.code), error.reply().result(era)),
         };
         self.audit.record(&format!(
-            "mcp unsubscribe_events space={:?} terminal={} {end}",
+            "mcp unsubscribe_events space={:?} terminal={}{} {end}",
             self.space().0,
-            self.audit_terminal()
+            self.audit_terminal(),
+            self.audit_agent()
         ));
         reply
     }
@@ -2402,6 +2455,16 @@ fn subscribe_refusal(refusal: SubscribeRefusal) -> ToolError {
             "caller_not_terminal",
             "This Claude Code session isn't the one in its terminal, so Combine can't deliver events to it.",
         ),
+        SubscribeRefusal::UnknownSession => {
+            ToolError::new("caller_not_terminal", unknown_session_refusal())
+        }
+        SubscribeRefusal::Subagent => ToolError::not_supported(
+            "A subagent's session can't subscribe; the main agent can.",
+        ),
+        SubscribeRefusal::Unconfirmed(name) => ToolError::new(
+            "inbox_unavailable",
+            format!("Combine couldn't confirm this session with {name}, so it can't deliver events to it. Try again."),
+        ),
     }
 }
 
@@ -2417,6 +2480,7 @@ fn delivery_word(delivery: SubscriptionDelivery) -> &'static str {
 fn subscribe_note(note: SubscribeNote) -> &'static str {
     match note {
         SubscribeNote::Inbox => "Events are written to this session's inbox. Combine can't confirm that a delivery was read.",
+        SubscribeNote::Queued => "Events are queued in this session's inbox.",
         SubscribeNote::Bypass => "This session bypasses permission prompts, so its inbox would hold the events. They are typed into the terminal instead.",
         SubscribeNote::Unproven => "This session's inbox couldn't be confirmed, so events are typed into the terminal instead.",
         SubscribeNote::Typed => "Events are typed into this terminal as prompts.",

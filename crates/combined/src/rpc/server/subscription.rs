@@ -22,7 +22,8 @@ const NOT_LISTED: &str = "the space lists no such terminal";
 const NOT_ONE: &str = "name one terminal or one session";
 
 /// The `terminals` message the server sends: every terminal carries the delivery of its
-/// subscription and why Describe can't reach its agent. Every `terminals` message goes through here.
+/// subscription and why Describe can't reach its agent, and every space the rows of its sessions
+/// linked to no terminal. Every `terminals` message goes through here.
 pub(super) fn terminals_snapshot(
     terminals: &TerminalList,
     delivery: &EventDelivery,
@@ -32,6 +33,14 @@ pub(super) fn terminals_snapshot(
         request,
         |id| delivery.delivery_of(id),
         |app| delivery.prompt_refusal(app),
+        |space| {
+            delivery
+                .session_rows()
+                .into_iter()
+                .filter(|(of, _)| of == space)
+                .map(|(_, row)| row)
+                .collect()
+        },
     )
 }
 
@@ -53,9 +62,9 @@ impl Server {
         self.queue_terminal_out(conn, DaemonMessage::Error(error));
     }
 
-    /// Ends the subscription of a terminal or session for a connection watching its space. No
-    /// session has one yet, so a session is answered `ended: false`. Nothing is sent to
-    /// the backend: ending a subscription cancels a send in flight and nothing more. When one
+    /// Ends the subscription of a terminal or session for a connection watching its space. A
+    /// terminal ends a session linked to it too; a session another space holds, or none, is
+    /// answered `ended: false`. Nothing is sent to the backend: ending a subscription cancels a send in flight and nothing more. When one
     /// ended (`ended: true`) and the connection watches terminals, the reply follows a
     /// `terminals` listing built no earlier than the end, from which a terminal lost since is
     /// simply absent; `ended: false` changes nothing and causes no listing (SPEC Version 15,
@@ -83,9 +92,9 @@ impl Server {
                     self.refuse_end_subscription(conn, request, code, NOT_LISTED);
                     return;
                 }
-                self.delivery.unsubscribe(terminal)
+                self.delivery.stop_terminal(terminal)
             }
-            (None, Some(_)) => false,
+            (None, Some(session)) => self.delivery.stop_session(session, &space),
             _ => {
                 let code = ErrorCode::InvalidRequest;
                 self.refuse_end_subscription(conn, request, code, NOT_ONE);
@@ -102,13 +111,17 @@ impl Server {
         self.queue_terminal_out(conn, DaemonMessage::SubscriptionEnded(reply));
     }
 
-    /// Marks every watching connection's `terminals` list stale when the subscribed terminals
-    /// differ from what the last push showed. One diff per settle pass covers every way a
+    /// Marks every watching connection's `terminals` list stale when the subscribed terminals or
+    /// the session rows differ from what the last push showed. One diff per settle pass covers every way a
     /// subscription starts or ends, including the ones event delivery drops on its own.
     pub(super) fn mark_subscription_changes(&mut self) {
-        if self.delivery.subscribed_matches(&self.subscribed_pushed) {
+        let sessions = self.delivery.session_rows();
+        if sessions == self.sessions_pushed
+            && self.delivery.subscribed_matches(&self.subscribed_pushed)
+        {
             return;
         }
+        self.sessions_pushed = sessions;
         self.subscribed_pushed = self.delivery.subscribed();
         for state in self.conns.values_mut().filter(|state| state.watching) {
             state.stale = true;

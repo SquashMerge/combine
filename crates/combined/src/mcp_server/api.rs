@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use combine_protocol::{DroppedNotice, TermId};
+use combine_protocol::DroppedNotice;
 
 use super::CancelKey;
 use crate::core::{
@@ -12,7 +12,7 @@ use crate::core::{
     SelectedPanelStatus, SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal,
     StatusSelector, SubscribeRefusal, Subscribed, TopicList,
 };
-use crate::model::{AgentSession, EventCursor, KindRef};
+use crate::model::{EventCursor, KindRef};
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
 
 /// One space's panel API as the tools call it. Each call blocks until the server loop answers.
@@ -110,19 +110,19 @@ pub trait PanelApi {
     ) -> Result<Result<EventStreamOpened, EventStreamRefusal>, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
-    /// Subscribes `terminal` to the space's events, replacing any subscription it has: to the
-    /// inbox of `session` when the terminal's agent has one, else as prompts typed into it.
-    /// The outer error is the call failing, the inner one delivery refusing the subscription.
+    /// Subscribes `source` to the space's events, replacing any subscription it has: an OpenCode
+    /// session to its own inbox; any other caller's terminal, to the inbox of its session when
+    /// the terminal's agent has one, else as prompts typed into it. The outer error is the call
+    /// failing, the inner one delivery refusing the subscription.
     fn subscribe(
         &self,
-        _terminal: &TermId,
-        _session: Option<&AgentSession>,
+        _source: &CallSource,
         _patterns: &[String],
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
-    /// Ends the subscription of `terminal`, whichever channel made it: whether there was one.
-    fn unsubscribe(&self, _terminal: &TermId) -> Result<bool, PanelApiError> {
+    /// Ends the subscription of `source`, whichever channel made it: whether there was one.
+    fn unsubscribe(&self, _source: &CallSource) -> Result<bool, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
     /// What the run scheduler knows of the space's plugin panels, by ID.

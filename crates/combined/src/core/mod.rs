@@ -48,7 +48,8 @@ mod trust;
 pub use crate::model::SelectionContext;
 
 pub use agent_programs::{
-    agent_program, describe_refusal, events_refusal, AgentProgram, AGENT_PROGRAMS,
+    agent_program, describe_refusal, events_refusal, unknown_session_refusal, AgentProgram,
+    AGENT_PROGRAMS,
 };
 pub use caller::{ignores_claim, resolve_caller, CallSource, CallerMatch, ResolvedCaller};
 pub use canonical::{canonical_json, sha256_hex};

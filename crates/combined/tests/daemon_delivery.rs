@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use combine_protocol::{DaemonMessage, ErrorCode, McpCaller, TermId};
-use combined::core::{prompt_header, ConnectionId, DeliveryLimits, DeliveryView};
+use combined::core::{prompt_header, CallSource, ConnectionId, DeliveryLimits, DeliveryView};
 use combined::model::{AgentState, AgentStatus, BusEvent, SpaceId};
 use combined::rpc::ServeOptions;
 use combined::testing::{
@@ -146,7 +146,7 @@ fn result_of(code: &'static str) -> impl Fn(&str) -> bool {
 fn has_slot(view: &DeliveryView, term: &TermId, cancelled: bool) -> bool {
     view.slots
         .iter()
-        .any(|slot| slot.terminal == *term && slot.cancelled == cancelled)
+        .any(|slot| slot.terminal.as_ref() == Some(term) && slot.cancelled == cancelled)
 }
 
 // AC15
@@ -599,8 +599,10 @@ fn a_subscribe_from_a_closed_connection_creates_nothing() {
         .subscribe(
             &space,
             ConnectionId(u64::MAX),
-            term,
-            None,
+            CallSource {
+                terminal: Some(term),
+                session: None,
+            },
             vec!["agent/*".to_owned()],
         )
         .unwrap_err();

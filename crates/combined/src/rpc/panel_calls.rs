@@ -17,7 +17,7 @@ use crate::core::{
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
 use crate::mcp_server::CancelKey;
-use crate::model::{AgentSession, EventCursor, KindRef, SpaceId};
+use crate::model::{EventCursor, KindRef, SpaceId};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
 /// and sends the answer after the call's file work has run.
@@ -134,21 +134,19 @@ pub enum PanelCall {
         reply:
             oneshot::Sender<Result<Result<EventStreamOpened, EventStreamRefusal>, PanelApiError>>,
     },
-    /// Subscribes `terminal` to the space's events from the MCP channel of `conn`. The outer
+    /// Subscribes `source` to the space's events from the MCP channel of `conn`. The outer
     /// error is the call failing, the inner one delivery refusing the subscription.
     Subscribe {
         space: SpaceId,
         conn: ConnectionId,
-        terminal: TermId,
-        /// The session the caller's harness named.
-        session: Option<AgentSession>,
+        source: CallSource,
         patterns: Vec<String>,
         reply: oneshot::Sender<Result<Result<Subscribed, SubscribeRefusal>, PanelApiError>>,
     },
-    /// Ends the subscription of `terminal`, whichever channel made it. Answers whether there was
+    /// Ends the subscription of `source`, whichever channel made it. Answers whether there was
     /// one.
     Unsubscribe {
-        terminal: TermId,
+        source: CallSource,
         reply: oneshot::Sender<Result<bool, PanelApiError>>,
     },
     /// Answers with what the run scheduler knows of the space's plugin panels.
@@ -500,31 +498,28 @@ impl PanelHandle {
         })
     }
 
-    /// Subscribes `terminal` to the space's events, from the MCP channel of `conn`.
+    /// Subscribes `source` to the space's events, from the MCP channel of `conn`.
     pub fn subscribe(
         &self,
         space: &SpaceId,
         conn: ConnectionId,
-        terminal: TermId,
-        session: Option<AgentSession>,
+        source: CallSource,
         patterns: Vec<String>,
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         self.call(|reply| PanelCall::Subscribe {
             space: space.clone(),
             conn,
-            terminal,
-            session,
+            source,
             patterns,
             reply,
         })
     }
 
-    /// Ends the subscription of `terminal`: whether there was one.
-    pub fn unsubscribe(&self, terminal: TermId) -> Result<bool, PanelApiError> {
-        self.call(|reply| PanelCall::Unsubscribe { terminal, reply })
+    /// Ends the subscription of `source`: whether there was one.
+    pub fn unsubscribe(&self, source: CallSource) -> Result<bool, PanelApiError> {
+        self.call(|reply| PanelCall::Unsubscribe { source, reply })
     }
 
-    /// What the run scheduler knows of the space's plugin panels.
     pub fn plugin_panels(&self, space: &SpaceId) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
         self.call(|reply| PanelCall::PluginPanels {
             space: space.clone(),

@@ -37,7 +37,7 @@ pub const AGENT_PROGRAMS: [AgentProgram; 4] = [
         name: "OpenCode",
         describe: true,
         typed_events: false,
-        inbox: false,
+        inbox: true,
     },
     AgentProgram {
         app: "antigravity",
@@ -69,6 +69,15 @@ pub fn events_refusal(app: Option<&str>) -> String {
     format!(
         "Combine can't deliver events to {} yet. subscribe_events works with {}.",
         shown(app),
+        names(|program| program.typed_events || program.inbox)
+    )
+}
+
+/// The text of a refusal for a caller whose harness named no session, where events would go to
+/// a session's inbox.
+pub fn unknown_session_refusal() -> String {
+    format!(
+        "Combine can't tell which agent session is calling, so it can't deliver events to it. subscribe_events works with {}.",
         names(|program| program.typed_events || program.inbox)
     )
 }

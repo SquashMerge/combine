@@ -1,5 +1,6 @@
-//! The session an agent's harness stamps on a `tools/call`, in the request's `_meta`. It is read
-//! through typed probes, as the era is, and never from a tool argument.
+//! What an agent's harness stamps on a `tools/call`, in the request's `_meta`: OpenCode its
+//! session, Codex its turn. Both are read through typed probes, as the era is, and never from a
+//! tool argument.
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -21,17 +22,32 @@ struct OpenCodeProbe<'a> {
     session: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+struct CodexProbe<'a> {
+    #[serde(rename = "x-codex-turn-metadata", borrow, default)]
+    turn: Option<&'a RawValue>,
+}
+
+/// The call's `_meta`, when it is an object.
+fn meta(params: &RawValue) -> Option<&RawValue> {
+    let meta = serde_json::from_str::<MetaProbe<'_>>(params.get())
+        .ok()?
+        .meta?;
+    meta.get().starts_with('{').then_some(meta)
+}
+
+/// Whether Codex made the call. Its thread isn't read: Combine delivers nothing to Codex.
+pub(super) fn codex(params: &RawValue) -> bool {
+    meta(params).is_some_and(|meta| {
+        serde_json::from_str::<CodexProbe<'_>>(meta.get()).is_ok_and(|probe| probe.turn.is_some())
+    })
+}
+
 /// The session stamped on a call with these `params`. A stamp that is missing, repeated, not a
 /// plain string of 1 to 128 ID characters, or in a `_meta` that isn't an object counts as none,
 /// and never fails the call.
 pub(super) fn read(params: &RawValue) -> Option<AgentSession> {
-    let meta = serde_json::from_str::<MetaProbe<'_>>(params.get())
-        .ok()?
-        .meta?;
-    if !meta.get().starts_with('{') {
-        return None;
-    }
-    let session = serde_json::from_str::<OpenCodeProbe<'_>>(meta.get())
+    let session = serde_json::from_str::<OpenCodeProbe<'_>>(meta(params)?.get())
         .ok()?
         .session?;
     let id_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-';

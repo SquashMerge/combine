@@ -10,10 +10,10 @@ use combine_protocol::{HostId, SubscriptionDelivery, TermId};
 use combined::core::{
     check_emit, check_patterns, check_prompt_text, classify_topic, describe_refusal, escape_text,
     event_line, events_refusal, one_line_json, pattern_matches, prompt_header, AppendTime, BuiltIn,
-    BuiltInNote, ConnectionId, DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport,
-    EventBus, EventDelivery, EventLimits, IdSource, PatternRefusal, PromptRefusal, PromptStart,
-    SendTicket, SendTo, StatusChange, SubscribeRefusal, SubscribeRequest, TerminalList,
-    UNREADABLE_PAYLOAD,
+    BuiltInNote, CallSource, ConnectionId, DeliveryEffect, DeliveryFacts, DeliveryLimits,
+    DeliveryReport, EventBus, EventDelivery, EventLimits, IdSource, PatternRefusal, PromptRefusal,
+    PromptStart, SendTicket, SendTo, StatusChange, SubscribeRefusal, SubscribeRequest,
+    TerminalList, UNREADABLE_PAYLOAD,
 };
 use combined::model::{
     AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Millis, Provenance, SpaceId,
@@ -55,6 +55,13 @@ fn caps(agent_state: bool, prompt_delivery: bool) -> Capabilities {
 
 fn term(name: &str) -> TermId {
     TermId(format!("fake:{name}"))
+}
+
+fn source(name: &str) -> CallSource {
+    CallSource {
+        terminal: Some(term(name)),
+        session: None,
+    }
 }
 
 fn ch(code: u32) -> char {
@@ -149,9 +156,8 @@ impl Rig {
         let request = SubscribeRequest {
             space: self.space.clone(),
             conn: ConnectionId(conn),
-            terminal: term(name),
+            source: source(name),
             patterns: patterns.iter().map(|p| (*p).to_owned()).collect(),
-            session: None,
         };
         let facts = DeliveryFacts {
             terminals: &self.list,
@@ -414,9 +420,8 @@ fn an_app_not_on_the_list_is_not_supported() {
         let request = SubscribeRequest {
             space: SpaceId(SPACE.to_owned()),
             conn: ConnectionId(1),
-            terminal: term("a"),
+            source: source("a"),
             patterns: pats(&["agent/*"]),
-            session: None,
         };
         let facts = DeliveryFacts {
             terminals: &list,
@@ -442,8 +447,13 @@ fn an_app_not_on_the_list_is_not_supported() {
         ))))
     );
     assert_eq!(subscribe(Some("claude-code"), &mut d), Ok(()));
-    // Describe reaches these, and events don't yet.
-    for app in ["opencode", "antigravity", "codex"] {
+    // Events reach OpenCode only as a session, which this caller didn't name.
+    assert_eq!(
+        subscribe(Some("opencode"), &mut d),
+        Err(SubscribeRefusal::UnknownSession)
+    );
+    // Describe reaches these, and events don't.
+    for app in ["antigravity", "codex"] {
         assert_eq!(
             subscribe(Some(app), &mut d),
             Err(SubscribeRefusal::UnverifiedApp(events_refusal(Some(app))))
@@ -461,9 +471,8 @@ fn a_backend_without_agent_state_or_prompt_delivery_is_not_supported() {
         let request = SubscribeRequest {
             space: rig.space.clone(),
             conn: ConnectionId(1),
-            terminal: term("a"),
+            source: source("a"),
             patterns: pats(&["agent/*"]),
-            session: None,
         };
         let facts = DeliveryFacts {
             terminals: &rig.list,
@@ -1037,7 +1046,7 @@ fn keep_channels_ends_the_subscriptions_of_closed_channels() {
     rig.d.keep_channels(|conn| conn == ConnectionId(1));
     let view = rig.d.view();
     assert_eq!(view.subscriptions.len(), 1);
-    assert_eq!(view.subscriptions[0].terminal, term("a"));
+    assert_eq!(view.subscriptions[0].terminal, Some(term("a")));
     assert_eq!(rig.d.take_effects(), [DeliveryEffect::Cancel { ticket: t }]);
     assert_eq!(results(&mut rig), ["cancelled"]);
 }
@@ -1057,7 +1066,8 @@ fn report_lines_hold_counts_and_codes_only() {
     ] {
         let report = DeliveryReport::Delivered {
             space: SpaceId("/work/repo".to_owned()),
-            terminal: term("a"),
+            terminal: Some(term("a")),
+            agent: None,
             events: 3,
             dropped: 2,
             route: SubscriptionDelivery::Prompt,
@@ -1073,8 +1083,8 @@ fn report_lines_hold_counts_and_codes_only() {
     }
     let paused = DeliveryReport::Paused {
         space: SpaceId("/work/repo".to_owned()),
-        terminal: term("a"),
-        partner: term("b"),
+        terminal: Some(term("a")),
+        partner: Some(term("b")),
         until_ms: 1_700_000_600_000,
     };
     assert_eq!(
@@ -1416,14 +1426,14 @@ fn the_ping_pong_cool_down_pauses_both_directions() {
         [
             DeliveryReport::Paused {
                 space: rig.space.clone(),
-                terminal: term("a"),
-                partner: term("b"),
+                terminal: Some(term("a")),
+                partner: Some(term("b")),
                 until_ms: until
             },
             DeliveryReport::Paused {
                 space: rig.space.clone(),
-                terminal: term("b"),
-                partner: term("a"),
+                terminal: Some(term("b")),
+                partner: Some(term("a")),
                 until_ms: until
             },
         ]
