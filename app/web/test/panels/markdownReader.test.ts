@@ -21,6 +21,8 @@ let host: HTMLElement;
 let above = 0;
 let height = VIEW;
 let scrollTop = 0;
+/** How far a trackpad's bounce holds the view past its end, or below 0 its start. */
+let bounce = 0;
 
 const leaves = () => [...host.querySelectorAll(LEAVES)].filter((el) => el.parentElement?.closest('li') === null || el.nodeName === 'LI');
 const total = () => above + leaves().reduce((sum, el) => sum + ownHeight(el), 0);
@@ -45,7 +47,7 @@ function mount(panel = 'p'): MarkdownReader {
   Object.defineProperty(scroller, 'clientHeight', { get: () => height });
   Object.defineProperty(scroller, 'scrollHeight', { get: () => Math.max(total(), height) });
   Object.defineProperty(scroller, 'scrollTop', {
-    get: () => (scrollTop = clamp(scrollTop)),
+    get: () => (scrollTop = clamp(scrollTop)) + bounce,
     set: (value: number) => (scrollTop = clamp(value)),
   });
   const reader = new MarkdownReader(scroller, host, HOST, '/work', panel);
@@ -69,11 +71,13 @@ const at = (text: string) => {
   if (block === undefined) throw new Error(`no block says ${text}`);
   return topOf(block) - scroller.scrollTop;
 };
+const blockSaying = (text: string) => leaves().find((el) => ownText(el).includes(text)) as Element;
 const marked = () => [...host.querySelectorAll(`.${CHANGED_CLASS}`)].map((el) => ownText(el).trim());
 const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}`);
 
 beforeEach(() => {
   above = 0;
+  bounce = 0;
   height = VIEW;
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
     if (this === scroller) return new DOMRect(0, 0, 100, height);
@@ -160,6 +164,30 @@ describe('a newer revision', () => {
     expect(scroller.scrollTop).toBe(0);
   });
 
+  const tasks = (count: number, name: string) =>
+    Array.from({ length: count }, (_, i) => `- [ ] ${name.repeat(1 + (i % 3))} ${String.fromCharCode(97 + i).repeat(4)}`).join('\n');
+  it.each([
+    ['another task list', tasks(20, 'buy'), tasks(30, 'fix')],
+    ['as many other paragraphs', lines(1, 20), Array.from({ length: 20 }, (_, i) => `${i * 7919} other words`)],
+  ])('starts at the top of %s', async (_name, before, after) => {
+    const reader = mount();
+    await draw(reader, before);
+    scroll(200);
+    await draw(reader, after);
+    expect(scroller.scrollTop).toBe(0);
+  });
+
+  it('stays with a task that was ticked, and with the next when it went and another came', async () => {
+    const list = (...changed: string[]) => [...lines(1, 9).map((l) => `- [ ] ${l}`), ...changed, ...lines(11, 25).map((l) => `- [ ] ${l}`)].join('\n');
+    const reader = mount();
+    await draw(reader, list('- [ ] read me'));
+    scroll(9 * LINE + 7);
+    await draw(reader, list('- [ ] call home', '- [x] read me'));
+    expect(topOf(blockSaying('read me')) - scroller.scrollTop).toBe(-7);
+    await draw(reader, list('- [ ] unrelated', '- [ ] also new', '- [ ] and this'));
+    expect(topOf(blockSaying('line 11')) - scroller.scrollTop).toBe(0);
+  });
+
   it('keeps the place it was clamped to when the document got shorter and longer again', async () => {
     const reader = mount();
     await draw(reader, lines(1, 30));
@@ -223,7 +251,48 @@ describe('a line above the document', () => {
   });
 });
 
+describe('a trackpad bounce', () => {
+  const bounced = (to: number, by: number) => {
+    scroll(to);
+    bounce = by;
+    scroller.dispatchEvent(new Event('scroll'));
+  };
+
+  it.each([['with the view back at rest', true], ['with its last event still to come', false]])(
+    'past the end is not the position, %s', async (_name, event) => {
+      const reader = mount();
+      await draw(reader, lines(1, 20));
+      bounced(10_000, 65);
+      bounce = 0;
+      if (event) scroller.dispatchEvent(new Event('scroll'));
+      await draw(reader, lines(1, 30));
+      expect(at('line 16')).toBe(0);
+    });
+
+  it('past the start is the very top', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(60);
+    bounced(0, -30);
+    bounce = 0;
+    await draw(reader, ['new', ...lines(1, 20)]);
+    expect(scroller.scrollTop).toBe(0);
+  });
+});
+
 describe('a commit', () => {
+  it('does not take the wrapping of the line above, on a resize, for its own doing', async () => {
+    const reader = mount();
+    above = 28;
+    await draw(reader, lines(1, 20));
+    scroll(28 + 5 * LINE);
+    above = 68;
+    reader.settle();
+    scroll(68 + 8 * LINE, false);
+    reader.commit();
+    expect(at('line 9')).toBe(0);
+  });
+
   it('keeps a scroll whose event has not come yet, also when a line above came or went with it', async () => {
     const reader = mount();
     await draw(reader, lines(1, 20));
@@ -301,6 +370,16 @@ describe('a panel shown again', () => {
     await draw(mount(), ['new', 'newer', ...lines(1, 20)]);
     expect(at('line 6')).toBe(-7);
     expect(marked()).toEqual([]);
+  });
+
+  it('keeps the place it was clamped to when the document got shorter meanwhile', async () => {
+    await draw(mount(), lines(1, 30));
+    scroll(20 * LINE);
+    const reader = mount();
+    await draw(reader, lines(1, 22));
+    expect(at('line 18')).toBe(0);
+    await draw(reader, lines(1, 30));
+    expect(at('line 18')).toBe(0);
   });
 
   it('starts at the top when it was left there, or when another panel or a removed one was scrolled', async () => {

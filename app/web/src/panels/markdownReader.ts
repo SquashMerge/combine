@@ -15,6 +15,8 @@ interface Place {
 interface Kept {
   keys: readonly string[];
   place: Place;
+  /** What the block at `place` says. */
+  text: string;
 }
 
 /**
@@ -65,6 +67,15 @@ function keyOf(block: Element): string {
     .map((node) => (node.nodeName === 'P' ? (node as Element).innerHTML : markup(node)).trim())
     .filter((text) => text !== '');
   return `<li>${own.join('\n')}`;
+}
+
+/** What a block says, without its nested items and its task box: what tells an edit from another block. */
+function textOf(block: Element): string {
+  if (block.nodeName !== 'LI') return block.textContent ?? '';
+  const parts = [...block.childNodes].filter((node) => !isList(node)).flatMap((node) =>
+    node.nodeName === 'P' ? [...node.childNodes] : [node]);
+  return parts.filter((node) => !(node instanceof Element && node.classList.contains('combine-task')))
+    .map((node) => node.textContent ?? '').join('').trim();
 }
 
 /** Puts `next` into `wrapper`, leaving each top-level block that is the same in place, node and all. */
@@ -139,15 +150,19 @@ export class MarkdownReader {
       this.resized?.observe(next);
       this.start = this.startOf(next);
       this.place = null;
-      if (kept !== undefined) this.carry(kept, keys, matchBlocks(kept.keys, keys));
-      this.settle();
+      const matches = matchBlocks(kept?.keys ?? [], keys);
+      if (kept !== undefined) this.carry(kept, matches);
+      // The same document may only be waiting for its images; a shorter one is as below.
+      const same = matches.length === kept?.keys.length && matches.every((was, i) => was === i);
+      if (!this.settle() && !same) this.read();
     } else {
       this.follow();
+      const from = this.kept();
       const matches = matchBlocks(this.keys, keys);
       const old = this.blocks;
       patch(this.wrapper, this.topKeys, [...next.children], topKeys);
       this.blocks = blocksOf(this.wrapper);
-      if (this.place !== null) this.carry({ keys: this.keys, place: this.place }, keys, matches);
+      if (from !== null) this.carry(from, matches);
       this.mark(old, matches);
       // Where the document no longer reaches, the view is where the browser left it.
       if (!this.settle()) this.read();
@@ -190,6 +205,8 @@ export class MarkdownReader {
 
   /** Puts the reader's block back where it was. False when the document is too short for it. */
   settle(): boolean {
+    // A line above the document may have wrapped with the tile.
+    if (this.wrapper !== null && this.scroller.clientHeight > 0) this.start = this.startOf(this.wrapper);
     const block = this.place === null ? undefined : this.blocks[this.place.block];
     if (this.place === null || block === undefined || this.scroller.clientHeight === 0) return true;
     const gap = this.offsetOf(block) - this.place.offset;
@@ -234,7 +251,10 @@ export class MarkdownReader {
 
   /** The last block that starts at or above the view's top edge, or the next if that one has ended. */
   private read(): void {
-    this.top = this.scroller.scrollTop;
+    const { clientHeight, scrollHeight, scrollTop } = this.scroller;
+    // A trackpad's bounce goes past the ends and comes back, so past an end is read as at it.
+    this.top = Math.max(0, Math.min(scrollTop, scrollHeight - clientHeight));
+    const past = scrollTop - this.top;
     this.place = null;
     if (this.top <= 0 || this.blocks.length === 0) return;
     const edge = this.scroller.getBoundingClientRect().top;
@@ -248,12 +268,12 @@ export class MarkdownReader {
     let block = Math.max(low - 1, 0);
     const ended = (this.blocks[block] as Element).getBoundingClientRect().bottom <= edge;
     if (ended && block + 1 < this.blocks.length) block += 1;
-    this.place = { block, offset: this.offsetOf(this.blocks[block] as Element) };
+    this.place = { block, offset: this.offsetOf(this.blocks[block] as Element) + past };
   }
 
   /** Moves a place in one drawing to the one on screen. Nothing left of the old one is the top. */
-  private carry(from: Kept, keys: readonly string[], matches: readonly number[]): void {
-    const found = successor(from.keys, keys, matches, from.place.block);
+  private carry(from: Kept, matches: readonly number[]): void {
+    const found = successor(matches, from.keys.length, from.place.block, from.text, (i) => textOf(this.blocks[i] as Element));
     this.place = null;
     if (found === null) {
       this.scroller.scrollTop = 0;
@@ -268,11 +288,16 @@ export class MarkdownReader {
     this.place = { block: found.index, offset };
   }
 
+  private kept(): Kept | null {
+    const { keys, place } = this;
+    return place === null ? null : { keys, place, text: textOf(this.blocks[place.block] as Element) };
+  }
+
   private save(): void {
     const key = spaceKey(this.hostId, this.space);
     const panels = spaces.get(key);
-    if (this.place !== null) {
-      const kept = { keys: this.keys, place: this.place };
+    const kept = this.kept();
+    if (kept !== null) {
       if (panels === undefined) spaces.set(key, new Map([[this.panelId, kept]]));
       else panels.set(this.panelId, kept);
     } else if (panels?.delete(this.panelId) && panels.size === 0) spaces.delete(key);

@@ -3,8 +3,8 @@
  * what is kept, what is marked as changed and where the reader is left can be tested without a page.
  */
 
-/** Shared start and end, over the longer length: 1 for equal texts, 0 for unrelated ones. */
-function similarity(a: string, b: string): number {
+/** Shared start and end, over the longer length: right for a change in one place, or within a word. */
+function sharedEnds(a: string, b: string): number {
   const shorter = Math.min(a.length, b.length);
   let start = 0;
   while (start < shorter && a[start] === b[start]) start += 1;
@@ -13,7 +13,30 @@ function similarity(a: string, b: string): number {
   return (start + end) / Math.max(a.length, b.length, 1);
 }
 
+const wordsOf = (text: string): string[] => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+
+/** Words in common, over all the words of both: right for a few words changed here and there. */
+function sharedWords(a: string, b: string): number {
+  const [ours, theirs] = [wordsOf(a), wordsOf(b)];
+  const left = new Map<string, number>();
+  for (const word of ours) left.set(word, (left.get(word) ?? 0) + 1);
+  let shared = 0;
+  for (const word of theirs) {
+    const count = left.get(word) ?? 0;
+    if (count === 0) continue;
+    left.set(word, count - 1);
+    shared += 1;
+  }
+  return (2 * shared) / Math.max(ours.length + theirs.length, 1);
+}
+
+/** 1 for equal texts, 0 for unrelated ones. */
+const similarity = (a: string, b: string): number => Math.max(sharedEnds(a, b), sharedWords(a, b));
+
+/** Two texts are one edited when more than this much of them is the same. */
 const EDITED = 0.5;
+/** Shorter texts can be alike by chance, so with nothing around them left they are not taken for one. */
+const TELLING = 20;
 
 /** Where each key of `keys` within `[from, to)` is, or -1 for one that is there more than once. */
 function places(keys: readonly string[], from: number, to: number): Map<string, number> {
@@ -86,19 +109,21 @@ export interface Successor {
 }
 
 /**
- * Where a reader of block `at` of `before` is in `after`. A block that is gone is looked for among
- * the new ones between its nearest surviving neighbours: the one most like it, else the one in its
- * place when as many came as went. Failing that, the next survivor, then the previous one. Null
- * when nothing survives.
+ * Where a reader of block `at`, of `count` before, is among the blocks after, given their
+ * `matches`. A block that is gone is looked for among the new ones between its nearest surviving
+ * neighbours: the one whose text is most like its own `text`, else the one in its place when as many
+ * came as went. Failing that, the next survivor, then the previous one. With no survivor at all only
+ * a text of some length that is much the same will do, else null: it is another document.
  */
 export function successor(
-  before: readonly string[],
-  after: readonly string[],
   matches: readonly number[],
+  count: number,
   at: number,
+  text: string,
+  textAfter: (index: number) => string,
 ): Successor | null {
   let previous = { was: -1, now: -1 };
-  let next = { was: before.length, now: after.length };
+  let next = { was: count, now: matches.length };
   for (let now = 0; now < matches.length; now += 1) {
     const was = matches[now] as number;
     if (was < 0) continue;
@@ -109,15 +134,18 @@ export function successor(
       break;
     }
   }
+  const survivors = previous.now >= 0 || next.now < matches.length;
   const inPlace = previous.now + (at - previous.was);
   let best = { index: -1, score: 0 };
   for (let now = previous.now + 1; now < next.now; now += 1) {
-    const score = similarity(before[at] ?? '', after[now] as string);
+    const other = textAfter(now);
+    if (!survivors && Math.min(text.length, other.length) < TELLING) continue;
+    const score = similarity(text, other);
     if (score > best.score || (score === best.score && now === inPlace)) best = { index: now, score };
   }
-  if (best.score >= EDITED) return { index: best.index, kind: 'edited' };
-  if (next.now - previous.now === next.was - previous.was) return { index: inPlace, kind: 'edited' };
-  if (next.now < after.length) return { index: next.now, kind: 'next' };
+  if (best.score > EDITED) return { index: best.index, kind: 'edited' };
+  if (survivors && next.now - previous.now === next.was - previous.was) return { index: inPlace, kind: 'edited' };
+  if (next.now < matches.length) return { index: next.now, kind: 'next' };
   if (previous.now >= 0) return { index: previous.now, kind: 'previous' };
   return null;
 }

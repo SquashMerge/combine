@@ -49,7 +49,7 @@ describe('matchBlocks', () => {
 
 describe('successor', () => {
   const find = (before: string[], after: string[], at: number) =>
-    successor(before, after, matchBlocks(before, after), at);
+    successor(matchBlocks(before, after), before.length, at, before[at] as string, (i) => after[i] as string);
 
   it.each<[string, string[], string[], number, ReturnType<typeof successor>]>([
     ['the block itself', ['a', 'b', 'c'], ['x', 'y', 'a', 'b', 'c'], 1, { index: 3, kind: 'same' }],
@@ -57,6 +57,13 @@ describe('successor', () => {
     ['the one in its place, when it was rewritten', ['a', 'b', 'c'], ['a', 'x', 'c'], 1, { index: 1, kind: 'edited' }],
     ['the next one, when it was removed', ['a', 'b', 'c'], ['a', 'c'], 1, { index: 1, kind: 'next' }],
     ['the previous one, when the end was removed', ['a', 'b', 'c'], ['a'], 2, { index: 0, kind: 'previous' }],
+    ['a short one with a few words changed, among others new', ['a', 'fix the red bug now', 'c'], ['a', 'buy milk', 'fix a red bug today', 'c'], 1, { index: 2, kind: 'edited' }],
+    ['a short one added to', ['a', 'Ship it', 'c'], ['a', 'buy milk', 'Ship it on Monday', 'c'], 1, { index: 2, kind: 'edited' }],
+    ['a short one with a number changed', ['a', 'Status: 3/5', 'c'], ['a', 'buy milk', 'Status: 4/5', 'c'], 1, { index: 2, kind: 'edited' }],
+    ['the next one, when what came is unlike it', ['a', 'buy apples', 'c'], ['a', 'buy milk', 'call home', 'c'], 1, { index: 3, kind: 'next' }],
+    ['a whole document of one block, edited', ['The build passes on both hosts.'], ['The build passes on both hosts now.'], 0, { index: 0, kind: 'edited' }],
+    ['nothing, when as many other short ones came', ['alpha', 'beta', 'gamma'], ['11111', '22222', '33333'], 1, null],
+    ['nothing, when a short one is alike by chance', ['alpha', 'fix it', 'gamma'], ['fix it now', 'delta'], 1, null],
     ['nothing, when all of it is new', ['a', 'b', 'c'], ['x', 'y'], 1, null],
     ['nothing, when all of it is gone', ['a'], [], 0, null],
   ])('is %s', (_name, before, after, at, expected) => {
