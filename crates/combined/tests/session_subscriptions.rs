@@ -721,8 +721,7 @@ fn a_standalone_window_holds_the_batch() {
 
     // The link changes while the next read is out: that try still posts nothing.
     // First a try is stopped in its check, so that no read from before the hold is waiting.
-    let checks_hold = rig.inbox.hold_checks();
-    let checked = rig.inbox.checks().len();
+    let (checks_hold, checked) = rig.inbox.hold_checks_counted();
     assert!(wait_until(ANSWER_WAIT, || rig.inbox.checks().len() > checked));
     let hold = rig.server.control.hold_foreground();
     // A try started since the hold is one whose read is out.
