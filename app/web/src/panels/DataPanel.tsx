@@ -6,6 +6,8 @@ import {
   type RelatedDetailSource, type ResultAnnouncement, PanelRequestError,
 } from '../model/panels';
 import { LogPause } from '../model/logPause';
+import { NATIVE_SITE } from '../model/panelView';
+import type { SiteAccess } from '../model/panelView';
 import type { PluginTarget } from '../model/pluginManagement';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
 import type { RenderOutcome } from '../model/render';
@@ -16,8 +18,8 @@ import { recordCollection, type PageSentinelBinding } from '../renderers/view/Lo
 import type { RowAnchor, RowAnchorAccess } from '../renderers/view/rowAnchors';
 import { STATE_KEY } from '../renderers/view/schema';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
-import type { ViewTables } from '../renderers/view/ViewTable';
 import { isViewGesture, type SelectionValue, type ViewTrigger } from '../renderers/view/viewInteraction';
+import type { ViewSites } from '../renderers/view/viewSites';
 import { KindResultView, type KindViewActions } from './KindResultView';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph } from './StateGlyph';
@@ -39,7 +41,7 @@ import { type PageAttempts, laterPagesOf, pagesOf } from './laterPages';
 import { TableStatusHost, type ToolbarStatus } from './tableStatus';
 import { useNow } from './useNow';
 import type { SelectionIntakeResult } from './viewActionDispatcher';
-import { forgetViewTables, viewTableMemory } from './viewTableMemory';
+import { forgetPanelView, PanelSites } from './panelViewMemory';
 import { INERT_OPEN_URL } from './ViewPanel';
 import './dataPanel.css';
 
@@ -51,6 +53,7 @@ export type DrawRecords = (
     nowMs: number;
     logPause?: LogPause<DocumentFragment>;
     table?: TableSession<DocumentFragment>;
+    memory?: SiteAccess;
     status?: TableToolbarSlot;
   },
 ) => Promise<RenderOutcome>;
@@ -130,6 +133,8 @@ export interface DataPanelProps {
   viewSelection?: {
     scope: Pick<ViewDrawIdentity, 'hostId' | 'space' | 'session'>;
     held?: ReadonlyMap<string, SelectionValue>;
+    /** The keys whose held value the app itself sent again, not a gesture. */
+    resent?: ReadonlySet<string>;
     detailRows?: boolean;
     requestSelection(request: ViewSelectionChange): SelectionIntakeResult | Promise<SelectionIntakeResult>;
   };
@@ -282,7 +287,12 @@ function DataPanelInstance({
     });
     statusHost.current = host;
   }
-  const viewTables = useRef(new Map<string, ViewTables>());
+  // How each table of this panel was left. A private View keeps nothing.
+  const sites = useRef<PanelSites | null>(null);
+  if (sites.current === null && !privateView) {
+    sites.current = new PanelSites(hostId, space, panelId, () => undefined);
+  }
+  const viewSites = useRef(new Map<string, ViewSites>());
   // Where the drawn paged list was read, for the draw that replaces it. It goes with this panel.
   const readAt = useRef<{ session: number; kindHash: string; anchor: RowAnchor } | null>(null);
   const rowKeys = useRef<readonly (string | null)[]>([]);
@@ -333,6 +343,13 @@ function DataPanelInstance({
       }
     }
     current.current = decision.state;
+    // Here, before anything is drawn from the new state: a disconnect drops the later pages, and
+    // the next render shortens the list before any effect runs.
+    const after = decision.state;
+    const kindOf = (state: DataState) => state.plugin.drawn?.kind?.hash ?? null;
+    const isDrawn = (state: DataState) => state.plugin.drawn !== null || state.view.drawn !== null;
+    if ((before.connected && !after.connected) || before.session !== after.session
+      || kindOf(before) !== kindOf(after) || isDrawn(before) !== isDrawn(after)) sites.current?.reset();
     retireDrawRequests();
     for (const [token, resolve] of coherentKinds.current) {
       const fetching = decision.state.plugin.fetching;
@@ -505,6 +522,10 @@ function DataPanelInstance({
         }
         case 'render': {
           const { descriptor, result, stream } = effect;
+          // A native table keeps how it was left under the kind it is drawn with; a static one has none.
+          const { rendering } = decision.state.plugin;
+          const kind = rendering?.token === effect.token ? rendering.drawn.kind?.hash ?? null : null;
+          const memory = sites.current?.site(kind, NATIVE_SITE);
           const drawn =
             descriptor === null || result === null
               ? Promise.resolve(failure(NO_RECORDS))
@@ -513,6 +534,7 @@ function DataPanelInstance({
                   nowMs: now(),
                   ...(logPause.current === null ? {} : { logPause: logPause.current }),
                   ...(tables.current === null ? {} : { table: tables.current }),
+                  ...(memory === undefined ? {} : { memory }),
                   ...(statusHost.current === null ? {} : { status: statusHost.current }),
                 });
           void drawn.then((outcome) => {
@@ -795,6 +817,12 @@ function DataPanelInstance({
     : (invoker: HTMLButtonElement) => onReviewSources(sourceApproval, invoker);
   const shown = drawn?.view;
   rowKeys.current = pages?.keys ?? [];
+  // Whether a table returning to a row may still have it arrive.
+  if (sites.current !== null) {
+    const arriving = !connected || !state.connected || (drawn !== null && drawn.session !== session)
+      || pages?.waiting === true;
+    sites.current.pending = arriving ? 'arriving' : pages?.more === true || pages?.missing === true ? 'more' : null;
+  }
   const anchorSession = privateView || pages === null ? undefined : drawn?.session;
   const anchorKind = shown?.kind.hash;
   const anchorToken = shown?.token;
@@ -824,20 +852,21 @@ function DataPanelInstance({
     host.show(toolbarStatus);
     // A table drawn in this commit: move the status before the frame is painted.
     if (host.shown !== shownSlot.current) slotsChanged();
+    // The native table is laid out here, in the commit that shows it. A View lays out its own.
+    tables.current?.settle();
   });
-  // A View table keeps its layout for the panel and the kind it was drawn with (SPEC.md, Refresh in
-  // place). A committed draw of another kind, through its View or the default renderer, or of no
+  // What the panel's tables keep is for the panel and the kind it was drawn with (SPEC.md, Refresh
+  // in place). A committed draw of another kind, through its View or the default renderer, or of no
   // kind drops it: a kindless plugin result, or a static revision when the panel's body turned
   // static. A fetch or draw that isn't committed yet keeps it.
   const committedKind = drawn !== null ? (drawn.kind?.hash ?? null) : state.view.drawn !== null ? null : undefined;
   useEffect(() => {
-    if (privateView) return;
-    if (committedKind === null) forgetViewTables(hostId, space, panelId);
-    else if (committedKind !== undefined) forgetViewTables(hostId, space, panelId, committedKind);
+    if (privateView || committedKind === undefined) return;
+    forgetPanelView(hostId, space, panelId, committedKind);
   }, [hostId, space, panelId, committedKind, privateView]);
   const removed = entry.kind === 'missing';
   useEffect(() => {
-    if (removed && !privateView) forgetViewTables(hostId, space, panelId);
+    if (removed && !privateView) forgetPanelView(hostId, space, panelId);
   }, [hostId, space, panelId, removed, privateView]);
   let viewActions: KindViewActions | undefined;
   if (drawn !== null && shown != null && view.content) {
@@ -1059,6 +1088,7 @@ function DataPanelInstance({
           && session === drawn.session && state.session === drawn.session ? {
         pointer: setter.pointer,
         held: viewSelection?.held?.get(setter.key),
+        resent: viewSelection?.resent?.has(setter.key) === true,
         canClear: () => readSession()?.selection !== undefined,
       } : undefined,
     };
@@ -1071,16 +1101,20 @@ function DataPanelInstance({
     ? rendering.preparing
     : undefined;
   const views = [shown, preparing].flatMap((draw) => draw == null ? [] : [draw]);
-  const tablesOf = (hash: string): ViewTables => {
-    let tables = viewTables.current.get(hash);
-    if (tables === undefined) {
-      tables = { memory: privateView ? () => undefined : viewTableMemory(hostId, space, panelId, hash), status: host };
-      viewTables.current.set(hash, tables);
+  const sitesOf = (hash: string): ViewSites => {
+    let kept = viewSites.current.get(hash);
+    if (kept === undefined) {
+      kept = {
+        site: (path) => sites.current?.site(hash, path),
+        keyAt: (at) => rowKeys.current[Number(at.slice(1))] ?? null,
+        status: host,
+      };
+      viewSites.current.set(hash, kept);
     }
-    return tables;
+    return kept;
   };
-  for (const hash of viewTables.current.keys()) {
-    if (!views.some((draw) => draw.kind.hash === hash)) viewTables.current.delete(hash);
+  for (const hash of viewSites.current.keys()) {
+    if (!views.some((draw) => draw.kind.hash === hash)) viewSites.current.delete(hash);
   }
   const lines = view.content && emitProblem?.isLive() === true
     ? [...view.lines, { text: `Couldn't emit the event: ${emitProblem.message}`, alert: true }] : view.lines;
@@ -1175,7 +1209,7 @@ function DataPanelInstance({
           records={draw === shown ? pages?.records : undefined}
           paging={draw === shown && pages?.control != null && (view.state === 'current' || view.state === 'stale')
             ? { state: pages.control, onLoadMore: loadMore, sentinel: view.content ? armed : undefined } : undefined}
-          tables={tablesOf(draw.kind.hash)}
+          sites={sitesOf(draw.kind.hash)}
           privateView={privateView}
           rowAnchor={draw === shown ? rowAnchor : undefined}
         />

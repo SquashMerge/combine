@@ -1,34 +1,23 @@
-import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import type { SiteAccess } from '../../model/panelView';
 import type { Column, TableRow } from '../../model/records';
-import type { TableDraw, TableToolbarSlot, ViewTableMemoryAccess } from '../../model/tableSession';
+import type { TableDraw, TableToolbarSlot } from '../../model/tableSession';
 import type { RecordsTableFactory } from '../lazy';
 import { resolvePointer } from './binder';
 import type { BoundNode, BoundOn } from './binder';
 import { createTypeAhead, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { drawPiece, isPiece, pieceKey, pieceText, syncPieceInteraction } from './pieces';
 import type { PieceInteraction, PieceNode } from './pieces';
-import { resolveAnchor } from './rowAnchors';
-import type { RowAnchorAccess } from './rowAnchors';
 import { refreshViewTooltip, useViewTooltipOn } from './tooltip';
 import {
   dispatchViewEvent, offersRowDetail, registerViewRows, updateViewVisibility, viewElementIsLive, ViewInteractionContext, ViewVisibilityContext,
 } from './viewEvents';
+import { ViewSitesContext } from './viewSites';
 import type { ViewVisibility, VisibilitySite } from './viewVisibility';
 
 type TableNode = Extract<BoundNode, { node: 'table' }>;
-
-/** What the panel drawing a View keeps for its tables across its draws. */
-export interface ViewTables {
-  /** Where the table at this node path keeps its sort, free-text box and view state. */
-  memory(path: string): ViewTableMemoryAccess | undefined;
-  /** The panel's status slot, for the table that draws the panel's records. */
-  status?: TableToolbarSlot;
-}
-
-/** The View's tables, and the node path of the table that draws the panel's records, if any. */
-export const ViewTablesContext = createContext<{ tables: ViewTables; records: string | null } | undefined>(undefined);
 
 type Presentation = Parameters<RecordsTableFactory>[2]['presentation'];
 type SortKey =
@@ -147,24 +136,6 @@ function project(node: TableNode, records: readonly unknown[]): Projection {
   };
 }
 
-/** Puts the row an earlier draw was read at, or its nearest survivor, back at the same offset. */
-function placeAnchor(live: ReturnType<RecordsTableFactory>['live'], access: RowAnchorAccess): void {
-  const anchor = access.read();
-  const shown = anchor === undefined ? null : live.anchorRows();
-  if (anchor === undefined || shown === null) return;
-  const target = resolveAnchor(anchor, shown.rows.map((rowId) => access.keyAt(rowId)));
-  if (target !== null) live.restoreAnchor(shown.rows[target.index]!, target.offset);
-}
-
-/** Records the table's reading position: its held row when in view, else the first row in view with a key. */
-function writeAnchor(live: ReturnType<RecordsTableFactory>['live'], access: RowAnchorAccess): void {
-  const shown = live.anchorRows();
-  if (shown === null) return;
-  const order = shown.rows.map((rowId) => access.keyAt(rowId));
-  const at = shown.anchors.find(({ position }) => order[position] !== null);
-  if (at !== undefined) access.write({ key: order[at.position]!, offset: at.offset, order, index: at.position });
-}
-
 function enclosingDisclosures(host: HTMLElement): HTMLDetailsElement[] {
   const disclosures: HTMLDetailsElement[] = [];
   let parent = host.closest('details');
@@ -175,24 +146,26 @@ function enclosingDisclosures(host: HTMLElement): HTMLDetailsElement[] {
   return disclosures;
 }
 
-export function ViewTable({ node, path = '', records, factory, pageEnd, rowAnchor }: {
+export function ViewTable({ node, path = '', records, factory, pageEnd }: {
   node: TableNode;
   /** The table's node path in the View, which names what the panel keeps for it. */
   path?: string;
   records: readonly unknown[];
   factory: RecordsTableFactory | null;
   pageEnd?: ReactNode;
-  rowAnchor?: RowAnchorAccess | undefined;
 }) {
   const interaction = useContext(ViewInteractionContext);
-  const tables = useContext(ViewTablesContext);
+  const context = useContext(ViewSitesContext);
   // Read once, when the table is drawn: it keeps the memory and slot it was drawn with.
-  const kept = useRef<{ memory?: ViewTableMemoryAccess; status?: TableToolbarSlot }>({});
-  const memory = tables?.tables.memory(path);
-  const status = tables?.records === path ? tables.tables.status : undefined;
+  const kept = useRef<{ memory?: SiteAccess; status?: TableToolbarSlot }>({});
+  const memory = context?.sites.site(path);
+  const status = context?.root === path ? context.sites.status : undefined;
   kept.current = { ...(memory === undefined ? {} : { memory }), ...(status === undefined ? {} : { status }) };
-  const anchorAccess = useRef(rowAnchor);
-  anchorAccess.current = rowAnchor;
+  const contextRef = useRef(context);
+  contextRef.current = context;
+  const drawnTable = useRef<ReturnType<RecordsTableFactory>['live'] | null>(null);
+  /** The sites object the drawn table last took its state from. */
+  const seeded = useRef(context?.sites);
   const visibility = useContext(ViewVisibilityContext);
   const hooked = interaction !== undefined;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -204,6 +177,14 @@ export function ViewTable({ node, path = '', records, factory, pageEnd, rowAncho
   );
   const pending = useRef(snapshot);
   const sync = useRef<((repaint: boolean) => void) | null>(null);
+
+  // A replaced sites object brings stored state that arrived late. The table takes it before any
+  // other effect lays it out, or it would write what it shows over it.
+  useLayoutEffect(() => {
+    if (seeded.current === context?.sites) return;
+    seeded.current = context?.sites;
+    drawnTable.current?.reseed();
+  });
 
   useLayoutEffect(() => {
     pending.current = snapshot;
@@ -221,6 +202,10 @@ export function ViewTable({ node, path = '', records, factory, pageEnd, rowAncho
     let committed: typeof snapshot | null = null;
     let invalidations: PendingInvalidations | undefined;
     let waitingForLayout = false;
+    let site: SiteAccess | undefined;
+    // A new selection made while the table was returning, to reveal once a page brings its row. It
+    // goes with this drawing, so a newer draw forgets it.
+    let wanted = false;
     let disposed = false;
     let visibilityObserver: MutationObserver | null = null;
     const hasGeometry = () => disclosures.every((details) => details.open)
@@ -385,33 +370,48 @@ export function ViewTable({ node, path = '', records, factory, pageEnd, rowAncho
       const reveal = hooked && (waitingForLayout || before?.pointer !== selection?.pointer
         || !sameSelectionValue(before?.held, selection?.held)
         || (selection?.held !== undefined && dataReplaced && !sameSelectionValue(previous?.records, snapshot.records)));
+      // Read before the table is touched: laying it out can bring it back.
+      const returning = site?.returning() === true;
+      const returned = site?.returned() === true;
+      const appeared = !sameSelectionValue(before?.held, selection?.held);
+      const resent = selection?.resent === true;
+      if (appeared || !returning) {
+        wanted = returning && appeared && !resent && before !== undefined && selection?.held !== undefined;
+      }
+      // A table returning to a position reveals only a new selection. One that came back to it isn't
+      // moved by the selection the app sends again, or by showing again with the value it had.
+      const quiet = !wanted && (returning || (returned && (appeared ? resent : waitingForLayout)));
       waitingForLayout = false;
       if (dataReplaced) typeAhead.reset();
       committed = snapshot;
       if (table === null) {
         displayed = next;
         const { columns, rows, keys, nowMs } = next.draw;
+        site = kept.current.memory;
         table = factory(columns, rows, {
           keys, nowMs, presentation, onOpen: () => {}, ...kept.current,
-          onAnchor: () => {
-            if (table !== null && anchorAccess.current !== undefined) writeAnchor(table.live, anchorAccess.current);
+          rowKey: (rowId) => {
+            const current = contextRef.current;
+            return current?.root === path ? current.sites.keyAt(rowId) : null;
           },
         });
         host.append(table.root);
-        // In the commit that draws it, before the frame is painted: where the last draw was scrolled.
-        table.live.restoreScroll();
-        if (anchorAccess.current !== undefined) placeAnchor(table.live, anchorAccess.current);
+        drawnTable.current = table.live;
+        seeded.current = contextRef.current?.sites;
+        // In the commit that draws it, before the frame is painted: where the last draw was read.
+        table.live.settle();
         setScroller(table.live.scroller);
         table.live.setView();
       } else if (invalidations !== undefined || displayed?.key !== next.key) {
         const retired = invalidations;
         invalidations = undefined;
         displayed = next;
-        table.live.update(next.draw, retired);
-        if (reveal) table.live.syncSelection();
+        table.live.update(next.draw, retired, quiet);
+        if ((reveal || wanted) && table.live.syncSelection(true, quiet)) wanted = false;
       } else {
         if (repaint) table.live.setView();
-        if (hooked && (reveal || (!repaint && snapshot !== previous))) table.live.syncSelection(reveal);
+        if (hooked && (reveal || wanted || (!repaint && snapshot !== previous))
+          && table.live.syncSelection(reveal || wanted, quiet)) wanted = false;
       }
       retireDropped(false);
       refreshViewTooltip(host);
@@ -449,6 +449,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd, rowAncho
       table?.live.dispose();
       table?.root.remove();
       table = null;
+      drawnTable.current = null;
       setScroller(null);
       retireDropped(true);
     };

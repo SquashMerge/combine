@@ -6,7 +6,7 @@ import type { RenderOutcome, RendererName } from '../model/render';
 import { renderSource } from '../renderers/lazy';
 import { MarkedTextView } from './MarkedTextView';
 import { attachRenderedLinks } from './renderedLinks';
-import { forgetViewTables } from './viewTableMemory';
+import { forgetPanelView } from './panelViewMemory';
 import {
   type Effect,
   type Input,
@@ -115,7 +115,7 @@ export function ViewPanel({
   // the panel drew as a records panel lose what they kept (SPEC.md, Refresh in place).
   const committed = state.drawn !== null;
   useEffect(() => {
-    if (committed) forgetViewTables(hostId, space, panelId);
+    if (committed) forgetPanelView(hostId, space, panelId);
   }, [hostId, space, panelId, committed]);
 
   useEffect(() => {

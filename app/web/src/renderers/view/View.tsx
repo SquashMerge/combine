@@ -19,8 +19,9 @@ import type { ViewInteraction } from './viewInteraction';
 import { createViewVisibility } from './viewVisibility';
 import { ViewDiff } from './ViewDiff';
 import { ViewList } from './ViewList';
-import { ViewTable, ViewTablesContext } from './ViewTable';
-import type { ViewTables } from './ViewTable';
+import { ViewSitesContext } from './viewSites';
+import type { ViewSites } from './viewSites';
+import { ViewTable } from './ViewTable';
 import './view.css';
 
 export interface ViewProps {
@@ -36,8 +37,8 @@ export interface ViewProps {
   /** Draws Load more after the view when it has a root list or table of the panel's records. */
   paging?: ViewPaging;
   /** What the panel keeps for the View's tables across its draws. */
-  tables?: ViewTables;
-  /** Where the root list or table of the panel's records keeps its reading position. */
+  sites?: ViewSites;
+  /** Where the root list of the panel's records keeps its reading position. */
   rowAnchor?: RowAnchorAccess;
 }
 
@@ -161,7 +162,7 @@ function DrawNode({ node, path, drawing }: {
         </dl>
       );
     case 'table': {
-      const table = <ViewTable node={node} path={path} records={drawing.records} factory={drawing.factory} pageEnd={pageEnd} rowAnchor={rowAnchor} />;
+      const table = <ViewTable node={node} path={path} records={drawing.records} factory={drawing.factory} pageEnd={pageEnd} />;
       return interaction === undefined ? table : <ActionBoundary>{table}</ActionBoundary>;
     }
     case 'markdown':
@@ -211,7 +212,7 @@ function diagnostic(error: ViewError): Diagnostic {
 }
 
 export function View({
-  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, tables, rowAnchor,
+  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction, paging, sites, rowAnchor,
 }: ViewProps) {
   useViewTooltipLayer();
   const errors = useMemo(() => validateView(view), [view]);
@@ -272,11 +273,11 @@ export function View({
     [view, visibilityActions, sentinelOnly],
   );
   useLayoutEffect(() => visibility?.mount(), [visibility]);
-  const tableContext = useMemo(() => {
-    if (tables === undefined) return undefined;
+  const siteContext = useMemo(() => {
+    if (sites === undefined) return undefined;
     const root = errors.length === 0 ? recordCollection(view) : null;
-    return { tables, records: root?.node === 'table' ? root.path : null };
-  }, [tables, errors, view]);
+    return { sites, root: root?.path ?? null };
+  }, [sites, errors, view]);
   useLayoutEffect(() => { visibility?.recheck(); });
   const anchored = useMemo(() => {
     if (rowAnchor === undefined || errors.length > 0) return null;
@@ -305,9 +306,9 @@ export function View({
     <ViewInteractionContext.Provider value={interaction}>
       <ViewVisibilityContext.Provider value={visibility}>
         <ViewBindingContext.Provider value={records[0]}>
-          <ViewTablesContext.Provider value={tableContext}>
+          <ViewSitesContext.Provider value={siteContext}>
             <DrawNode node={tree} path="" drawing={drawing} />
-          </ViewTablesContext.Provider>
+          </ViewSitesContext.Provider>
         </ViewBindingContext.Provider>
         {loadMore}
         {readiness.status === 'failed' && <Alert {...readiness} />}
