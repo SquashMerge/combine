@@ -96,6 +96,26 @@ describe('renderMarkdown', () => {
       ['toml', '[t]\nk = "v"'],
       ['yaml', 'key: value'],
       ['diff', '-a\n+b'],
+      ['go', 'func main() {}'],
+      ['java', 'class A {}'],
+      ['c', 'int main(void) { return 0; }'],
+      ['cpp', 'class A {};'],
+      ['swift', 'let x = 1'],
+      ['sql', 'SELECT 1;'],
+      ['xml', '<a b="c">x</a>'],
+      ['html', '<b>x</b>'],
+      ['css', 'a { color: red; }'],
+      ['markdown', '# x'],
+      ['dockerfile', 'FROM scratch'],
+      ...['ts', 'tsx', 'js', 'jsx', 'golang', 'h', 'c++', 'hpp'].map((alias): [string, string] => [alias, 'return 1;']),
+      ['py', 'def f(): pass'],
+      ['rs', 'fn main() {}'],
+      ['yml', 'key: value'],
+      ['jsonc', '{"a": 1}'],
+      ['md', '# x'],
+      ['docker', 'FROM scratch'],
+      ['svg', '<g></g>'],
+      ...['sh', 'zsh', 'shell', 'console'].map((alias): [string, string] => [alias, 'echo "$HOME"']),
     ];
 
     it.each(samples)('highlights %s', async (lang, code) => {
@@ -107,7 +127,6 @@ describe('renderMarkdown', () => {
     const plain: Array<[string, string, string]> = [
       ['ini', '[t]\nk = "v"', '```ini\n[t]\nk = "v"\n```'],
       ['cobol', 'DISPLAY "x".', '```cobol\nDISPLAY "x".\n```'],
-      ['html', '<b>x</b>', '```html\n<b>x</b>\n```'],
       ['no language', 'plain', '```\nplain\n```'],
     ];
 
@@ -142,11 +161,92 @@ describe('renderMarkdown', () => {
   });
 });
 
-describe('markdown-it options', () => {
-  it('does not linkify a bare URL', async () => {
-    const fragment = await rendered('see https://example.com/bare and www.example.org now');
+describe('bare links', () => {
+  it('links an http or https URL written out, without its closing punctuation', async () => {
+    const fragment = await rendered('see https://example.com/bare, (http://example.org/a_(b)) and **https://example.net**.');
+    expect(markers(fragment)).toEqual(['https://example.com/bare', 'http://example.org/a_(b)', 'https://example.net/']);
+    expect(fragment.querySelector('[href]')).toBeNull();
+    expect(fragment.textContent).toContain('see https://example.com/bare, (http://example.org/a_(b)) and https://example.net.');
+  });
+
+  it.each([
+    'SPEC.md',
+    'docs/guide.md',
+    'www.example.org',
+    'example.com',
+    'someone@example.com',
+    'mailto:someone@example.com',
+    'ftp://example.com/x',
+    '//example.com/x',
+    '127.0.0.1:8080',
+    'file:///etc/hosts',
+    'javascript:alert(1)',
+  ])('leaves %s as text', async (text) => {
+    const fragment = await rendered(`see ${text} now`);
     expect(fragment.querySelector('a')).toBeNull();
-    expect(markers(fragment)).toEqual([]);
-    expect(fragment.textContent).toContain('https://example.com/bare');
+    expect(fragment.textContent).toContain(text);
+  });
+
+  it.each([
+    ['a lookalike domain', 'https://xn--80ak6aa92e.com/'],
+    ['a direction override', 'https://example.com/%E2%80%AEgpj.exe'],
+    ['an escaped space', 'https://example.com/a%20b'],
+  ])('shows %s as written, bare or in angle brackets', async (_name, url) => {
+    const fragment = await rendered(`${url} <${url}>`);
+    expect([...fragment.querySelectorAll('a')].map((a) => a.textContent)).toEqual([url, url]);
+    expect(markers(fragment)).toEqual([url, url]);
+  });
+
+  it('leaves the text and target of a written link alone', async () => {
+    const fragment = await rendered('[a *b* %20](https://xn--80ak6aa92e.com/%20c) [https://example.com/%20](https://example.org/)');
+    expect([...fragment.querySelectorAll('a')].map((a) => a.textContent)).toEqual(['a b %20', 'https://example.com/%20']);
+    expect(markers(fragment)).toEqual(['https://xn--80ak6aa92e.com/%20c', 'https://example.org/']);
+  });
+
+  it('leaves a URL in code alone, and one in a link to that link', async () => {
+    const fragment = await rendered('`https://example.com/a`\n\n```\nhttps://example.com/b\n```\n\n[https://example.com/c](https://example.com/d)');
+    expect(markers(fragment)).toEqual(['https://example.com/d']);
+  });
+});
+
+describe('task lists', () => {
+  const boxes = (fragment: DocumentFragment) =>
+    [...fragment.querySelectorAll('.combine-task')].map((box) => box.getAttribute('aria-label'));
+
+  it('draws a read-only box in place of each marker, and no input', async () => {
+    const fragment = await rendered('- [ ] one\n- [x] **two**\n  - [X] nested\n- three');
+    expect(boxes(fragment)).toEqual(['Not done', 'Done', 'Done']);
+    expect(fragment.querySelector('input, button, [tabindex]')).toBeNull();
+    expect([...fragment.querySelectorAll('li')].map((item) => item.className)).toEqual([
+      'combine-task-item', 'combine-task-item', 'combine-task-item', '',
+    ]);
+    expect(fragment.textContent).not.toContain('[');
+    expect(fragment.querySelector('strong')?.textContent).toBe('two');
+    for (const box of fragment.querySelectorAll('.combine-task')) expect(box.getAttribute('role')).toBe('img');
+  });
+
+  it('reads a marker in a loose or numbered list, and before code or a link', async () => {
+    const fragment = await rendered('- [ ] a\n\n- [x] b\n\n1. [ ] c\n2. [x] `d`\n3. [ ] https://example.com/e');
+    expect(boxes(fragment)).toEqual(['Not done', 'Done', 'Not done', 'Done', 'Not done']);
+    expect(markers(fragment)).toEqual(['https://example.com/e']);
+  });
+
+  it.each([
+    ['outside a list', '[ ] a'],
+    ['with nothing after it', '- [ ]'],
+    ['with no space after it', '- [x]a'],
+    ['escaped', '- \\[ ] a'],
+    ['in code', '- `[ ] a`'],
+    ['in the second paragraph of an item', '- a\n\n  [ ] b'],
+    ['that is a link', '- [x](https://example.com/) a'],
+    ['that is a heading', '- # [ ] a'],
+  ])('leaves a marker %s as written', async (_name, source) => {
+    expect(boxes(await rendered(source))).toEqual([]);
+  });
+
+  it('keeps a raw input as text', async () => {
+    const fragment = await rendered('- <input type="checkbox" checked> a');
+    expect(fragment.querySelector('input')).toBeNull();
+    expect(fragment.textContent).toContain('<input type="checkbox" checked>');
   });
 });

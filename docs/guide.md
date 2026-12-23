@@ -65,10 +65,12 @@ To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto ano
 | Type | How it's created | What it draws |
 | --- | --- | --- |
 | **Mermaid diagram** | Agent (`show_diagram` or `create_panel`) or `.workspace/panels/` | Mermaid 12.1.0 diagrams rendered with Pele, checked headless by the daemon before display |
-| **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with syntax-highlighted fenced code blocks |
+| **Markdown note** | Agent (`create_panel`) or `.workspace/panels/` | Sanitized CommonMark (no raw HTML) with tables, read-only task lists (`- [x]`), clickable `http(s)` URLs and syntax-highlighted fenced code blocks |
 | **Static records** | Agent (`create_panel` with `renderer: "records"`) | Always scratch; opens in a popup over the app until you close or pin it. Draws tables (`row`, `issue`, `pull_request`, `check`), logs (`log`) or charts (`series`) |
 | **Plugin panel** | Panel picker (`+` → **Plugin**) or agent (`create_panel` with `plugin`) | Live data fetched by a JS loader in the daemon, drawn through a kind's View or a built-in records renderer (tables, details, diffs, logs, charts) |
 | **Events panel** | Panel picker (**Built-in → Events**) or `create_panel` with `combine@1/events` | A live log of matching space events; runs no loader and needs no approval |
+
+When an agent updates a Markdown note, the block you are reading stays where it is, and the blocks that changed get a bar on their left for 2 seconds. A note you left at the top stays at the top. Switch tabs or spaces and come back, and the note is where you left it, until you quit the app.
 
 ### Working with tables
 

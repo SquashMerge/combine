@@ -44,6 +44,7 @@ import { FocusRequest } from '../panels/focusRequest';
 import type { RelatedRefChange, ViewSelectionChange } from '../panels/DataPanel';
 import { fenceTerminalRefocus } from '../panels/terminalController';
 import { TerminalLookContext } from '../panels/terminalLookContext';
+import { keepMarkdownPlaces } from '../panels/markdownReader';
 import { keepPanelViews } from '../panels/panelViewMemory';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
@@ -1086,11 +1087,12 @@ export function App({
     [patchSpace, persist],
   );
 
-  // A removed panel loses what its tables and lists kept, in memory and stored: a panel that takes
-  // its ID must not start from it.
+  // A removed panel loses what its tables and lists kept, in memory and stored, and where its Markdown
+  // was left: a panel that takes its ID must not start from it.
   useEffect(() => {
     if (viewStateKeep === null || selected === null || viewStateKeep.space !== spaceKeyId(selected)) return;
     keepPanelViews(selected.hostId, selected.path, viewStateKeep.ids);
+    keepMarkdownPlaces(selected.hostId, selected.path, viewStateKeep.ids);
     changeSpaceState(selected, (state) => Object.keys(state.viewState ?? {}).reduce(
       (next, panel) => viewStateKeep.ids.has(panel) ? next : withPanelView(next, panel, PANEL_VIEW_KEY, null),
       state,

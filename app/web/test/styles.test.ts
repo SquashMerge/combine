@@ -129,6 +129,14 @@ describe('fonts', () => {
   });
 });
 
+describe('a changed Markdown block', () => {
+  it('is marked with a bar that neither moves, fades nor takes room, so reduced motion needs no other', () => {
+    const marks = rules.filter((r) => r.selector.includes('.combine-changed'));
+    expect(marks).toHaveLength(5);
+    for (const r of marks) expect(Object.keys(r.declarations), r.selector).toEqual(['box-shadow']);
+  });
+});
+
 describe('source', () => {
   it('has no nested at-rules and no global box-sizing', () => {
     for (const { file, css } of sources) {

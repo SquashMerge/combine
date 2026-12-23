@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { HostId } from '../model/ids';
 import type { PanelEntry } from '../model/panels';
 import type { RenderOutcome, RendererName } from '../model/render';
 import { renderSource } from '../renderers/lazy';
+import { MarkdownReader } from './markdownReader';
 import { MarkedTextView } from './MarkedTextView';
 import { attachRenderedLinks } from './renderedLinks';
 import { forgetPanelView } from './panelViewMemory';
@@ -51,7 +52,9 @@ export function ViewPanel({
 }: ViewPanelProps) {
   const [state, setState] = useState<MachineState>(initialState);
   const current = useRef(state);
+  const scroller = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
+  const reader = useRef<MarkdownReader | null>(null);
   // Held in refs so the dispatcher stays one function for the panel's lifetime.
   const live = useRef({ hostId, space, panelId, port, render });
   live.current = { hostId, space, panelId, port, render };
@@ -96,14 +99,30 @@ export function ViewPanel({
             );
           return;
         case 'clear':
-          content.current?.replaceChildren();
+          reader.current?.clear();
           return;
         case 'show':
-          if (effect.fragment === null) content.current?.replaceChildren();
-          else content.current?.replaceChildren(effect.fragment);
+          if (effect.fragment === null) reader.current?.clear();
+          else reader.current?.draw(effect.fragment);
       }
     }
   }, []);
+
+  // A layout effect, so that its cleanup still finds the panel in the page.
+  useLayoutEffect(() => {
+    if (scroller.current === null || content.current === null) return undefined;
+    const drawn = new MarkdownReader(scroller.current, content.current, hostId, space, panelId);
+    reader.current = drawn;
+    return () => {
+      drawn.dispose();
+      reader.current = null;
+    };
+  }, [hostId, space, panelId]);
+
+  // A status or failure line above the document may have come or gone in this commit.
+  useLayoutEffect(() => {
+    reader.current?.commit();
+  });
 
   useEffect(() => {
     dispatch({ kind: 'sync', entry, session, connected, focused });
@@ -129,6 +148,7 @@ export function ViewPanel({
   return (
     <section
       className="view-panel"
+      ref={scroller}
       data-panel-id={panelId}
       data-view-state={view}
       data-shown-revision={state.shown?.revision}
