@@ -227,8 +227,10 @@ export function drawTable(
 
   let sort: TableSort | null = kept?.sort ?? null;
   if (kept !== undefined) filter.value = kept.query;
-  let spot: RowPlace | null = kept?.place ?? null;
   let moved = kept?.moved ?? false;
+  // A native table keeps its own scroll while it lives: one created anew starts at a place only if
+  // the user moved it there.
+  let spot: RowPlace | null = presentation === undefined && !moved ? null : kept?.place ?? null;
   /** Where this table last put or accepted its scroll, which tells the user's scrolls from its own. */
   let seen = { top: 0, left: 0 };
   /** It has a height, so its scroll can be compared with `seen`. */
@@ -1052,6 +1054,13 @@ export function drawTable(
     };
   }
 
+  /** What the user moved is what the memory holds, moved here or in the records modal. */
+  function takeMoved(now = memory?.read()): void {
+    if (now?.moved !== true) return;
+    spot = now.place;
+    moved = true;
+  }
+
   /** Writes the layout and the position as they now are. A detached table writes nothing. */
   function remember(): void {
     if (memory === undefined || inactive() || !root.isConnected) return;
@@ -1134,6 +1143,7 @@ export function drawTable(
       return;
     }
     const returning = memory.returning();
+    if (returning) takeMoved();
     const first = !placed;
     placed = true;
     if (spot !== null && (returning || first)) restore(spot, returning);
@@ -1448,10 +1458,7 @@ export function drawTable(
       sort = now.sort;
       filter.value = now.query;
       if (presentation !== undefined) ownView = now.view;
-      if (now.moved) {
-        spot = now.place;
-        moved = true;
-      }
+      takeMoved(now);
       // After the state is taken, so a scroll not yet told keeps the late layout under it.
       readScroll();
       layout();
