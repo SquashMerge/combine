@@ -345,12 +345,12 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | `settings.json` | Yes | Space settings (for example `github.repo`, `jira.site`, `linear.team`) |
 | `plugins.lock.json` | Yes | Pinned plugin `release` and `hash` expected by this project |
 
-Combine never writes a `.gitignore` file for `.workspace/`. When it creates the folder inside a git repository, it adds `.workspace/` to that repository's local exclude file (`.git/info/exclude`), which is never committed or shared, so the folder stays out of `git status`. To commit a file from it, such as `settings.json`, use `git add -f .workspace/settings.json`; git then tracks its changes as usual.
+Combine never writes a `.gitignore` file for `.workspace/`. When it creates the folder inside a git repository, it adds `.workspace/` to that repository's local exclude file (`.git/info/exclude`), which is never committed or shared, so the folder stays out of `git status`. To commit a file from it, such as `settings.json`, use `git add -f .workspace/settings.json`; once committed, its changes show in `git status`, and are staged with `git add -f <path>` or `git add -u`.
 
-For a space whose `.workspace/` was made before Combine did this, add this one line yourself, from anywhere in the repository:
+Combine adds the line only when it creates the folder. For a space whose `.workspace/` was made before Combine did this, or a clone that arrives with a committed `.workspace/settings.json`, add it yourself, from anywhere in the repository:
 
 ```sh
-printf '\n.workspace/\n' >> "$(git rev-parse --git-common-dir)/info/exclude"
+d="$(git rev-parse --git-common-dir)" && mkdir -p "$d/info" && printf '\n.workspace/\n' >> "$d/info/exclude"
 ```
 
 ## Known limits

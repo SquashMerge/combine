@@ -19,6 +19,8 @@ const PATTERN: &str = ".workspace/";
 /// The most read of a `.git` or `commondir` file, each of which holds one path.
 const MAX_POINTER_BYTES: usize = 4 * 1024;
 const MAX_EXCLUDE_BYTES: usize = 1024 * 1024;
+/// How often the file is read again when another program changes it during an edit.
+const ATTEMPTS: usize = 3;
 
 /// Spaces of one repository share its exclude file.
 static EDITING: Mutex<()> = Mutex::new(());
@@ -58,23 +60,44 @@ fn add_pattern(folder: &Path) -> Result<Outcome, String> {
     let file = info.join("exclude");
 
     let _editing = EDITING.lock().unwrap_or_else(PoisonError::into_inner);
-    let existing = read_exclude(&info, &file)?;
-    let mut bytes = Vec::new();
-    let mut permissions: Option<Permissions> = None;
-    if let Some((found, mode)) = existing {
-        if excludes_workspace(&found, repository.root == folder) {
-            return Ok(Outcome::Present(file));
+    for _ in 0..ATTEMPTS {
+        let existing = read_exclude(&info, &file)?;
+        let mut bytes = Vec::new();
+        if let Some((found, _)) = &existing {
+            if excludes_workspace(found, repository.root == folder) {
+                return Ok(Outcome::Present(file));
+            }
+            // The rename below would replace a file this user may not write.
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(&file)
+                .map_err(|error| failed(&file, &error))?;
+            bytes.clone_from(found);
         }
-        // The rename below would replace a file this user may not write.
-        OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(&file)
-            .map_err(|error| failed(&file, &error))?;
-        bytes = found;
-        permissions = Some(mode);
-    }
+        append_pattern(&mut bytes);
 
+        let staged = stage(&file, &bytes, 0o644).map_err(|error| failed(&file, &error))?;
+        if let Some((_, permissions)) = &existing {
+            staged
+                .set_permissions(permissions.clone())
+                .map_err(|error| failed(&file, &error))?;
+        }
+        // Another program's edit since the read would be lost by the rename.
+        if read_exclude(&info, &file)? != existing {
+            continue;
+        }
+        staged.commit().map_err(|error| failed(&file, &error))?;
+        return Ok(Outcome::Added(file));
+    }
+    Err(format!(
+        "{} kept changing while it was being edited",
+        file.display()
+    ))
+}
+
+/// Adds the line after `bytes`, in their line endings.
+fn append_pattern(bytes: &mut Vec<u8>) {
     let newline = if bytes.windows(2).any(|pair| pair == b"\r\n") {
         "\r\n"
     } else {
@@ -85,15 +108,6 @@ fn add_pattern(folder: &Path) -> Result<Outcome, String> {
     }
     bytes.extend_from_slice(PATTERN.as_bytes());
     bytes.extend_from_slice(newline.as_bytes());
-
-    let staged = stage(&file, &bytes, 0o644).map_err(|error| failed(&file, &error))?;
-    if let Some(permissions) = permissions {
-        staged
-            .set_permissions(permissions)
-            .map_err(|error| failed(&file, &error))?;
-    }
-    staged.commit().map_err(|error| failed(&file, &error))?;
-    Ok(Outcome::Added(file))
 }
 
 /// The exclude file's bytes and mode, or `None` when there is no file yet, after creating
@@ -119,7 +133,11 @@ fn read_exclude(info: &Path, file: &Path) -> Result<Option<(Vec<u8>, Permissions
 
 fn excludes_workspace(bytes: &[u8], at_root: bool) -> bool {
     bytes.split(|byte| *byte == b'\n').any(|line| {
-        let line = line.trim_ascii_end();
+        // As git reads a line: without the CR of a CRLF ending, then without trailing spaces.
+        let mut line = line.strip_suffix(b"\r").unwrap_or(line);
+        while let Some(shorter) = line.strip_suffix(b" ") {
+            line = shorter;
+        }
         let line = match line.strip_prefix(b"/") {
             Some(anchored) if at_root => anchored,
             _ => line,
@@ -145,7 +163,7 @@ fn find_repository(folder: &Path) -> Result<Option<Repository>, String> {
             let Some(target) = pointer.strip_prefix(b"gitdir: ") else {
                 return Err(format!("{} doesn't name a git folder", dot_git.display()));
             };
-            resolve(root, target)?
+            resolve(&dot_git, root, target)?
         } else {
             return Err(format!(
                 "{} is neither a folder nor a file",
@@ -157,7 +175,11 @@ fn find_repository(folder: &Path) -> Result<Option<Repository>, String> {
         let pointer = git_dir.join("commondir");
         let common_dir = match fs::symlink_metadata(&pointer) {
             Ok(_) => {
-                let common_dir = resolve(&git_dir, &read_small(&pointer, MAX_POINTER_BYTES)?)?;
+                let common_dir = resolve(
+                    &pointer,
+                    &git_dir,
+                    &read_small(&pointer, MAX_POINTER_BYTES)?,
+                )?;
                 require_head(&common_dir)?;
                 common_dir
             }
@@ -179,12 +201,16 @@ fn require_head(git_dir: &Path) -> Result<(), String> {
         .map_err(|error| failed(&head, &error))
 }
 
-/// The folder that the one-line path in a `.git` or `commondir` file names, from `base`.
-fn resolve(base: &Path, line: &[u8]) -> Result<PathBuf, String> {
+/// The folder that `line`, the one-line path in the `.git` or `commondir` file `pointer`, names
+/// from `base`.
+fn resolve(pointer: &Path, base: &Path, line: &[u8]) -> Result<PathBuf, String> {
     let end = line
         .iter()
         .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
         .map_or(0, |last| last + 1);
+    if end == 0 {
+        return Err(format!("{} names no folder", pointer.display()));
+    }
     let path = base.join(OsStr::from_bytes(&line[..end]));
     fs::canonicalize(&path).map_err(|error| failed(&path, &error))
 }
@@ -199,4 +225,64 @@ fn read_small(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
 
 fn failed(path: &Path, error: &io::Error) -> String {
     format!("{}: {error}", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::safe_write::staging;
+    use super::*;
+
+    /// A scratch repository whose exclude file holds `*.log`.
+    fn repository(name: &str) -> (PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("combine-git-exclude-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let file = root.join(".git/info/exclude");
+        fs::write(&file, "*.log\n").unwrap();
+        (root, file)
+    }
+
+    fn append(file: &Path, line: &str) {
+        let mut bytes = fs::read(file).unwrap();
+        bytes.extend_from_slice(line.as_bytes());
+        fs::write(file, bytes).unwrap();
+    }
+
+    fn append_at_every_attempt(file: PathBuf) {
+        staging::during(move || {
+            append(&file, "more\n");
+            append_at_every_attempt(file);
+        });
+    }
+
+    #[test]
+    fn a_line_added_during_the_edit_is_kept() {
+        let (root, file) = repository("once");
+        let edited = file.clone();
+        staging::during(move || append(&edited, "*.tmp\n"));
+        let line = exclude_workspace(&root);
+        assert!(line.starts_with("added "), "{line}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "*.log\n*.tmp\n.workspace/\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_keeps_changing_is_left_alone() {
+        let (root, file) = repository("always");
+        append_at_every_attempt(file.clone());
+        let line = exclude_workspace(&root);
+        staging::during(|| {});
+        assert!(line.contains("kept changing"), "{line}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "*.log\nmore\nmore\nmore\n"
+        );
+        assert_eq!(fs::read_dir(root.join(".git/info")).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

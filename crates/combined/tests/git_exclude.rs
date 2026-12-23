@@ -202,6 +202,49 @@ fn a_git_entry_that_makes_no_sense_is_not_touched() {
 }
 
 #[test]
+fn an_empty_path_in_a_git_file_is_refused() {
+    let scratch = ShortTempDir::new();
+    let folder = scratch.path();
+    put(folder.join(".git"), "gitdir: \n");
+    // Without the refusal the folder itself would pass for the git folder.
+    put(folder.join("HEAD"), "ref: refs/heads/main\n");
+    let line = exclude_workspace(folder);
+    assert!(line.contains(".git names no folder"), "{line}");
+    assert!(!folder.join("info").exists());
+}
+
+#[test]
+fn an_empty_commondir_is_refused() {
+    for empty in ["", "\n"] {
+        let scratch = ShortTempDir::new();
+        let git_dir = scratch.path().join("git-dir");
+        put(git_dir.join("HEAD"), "ref: refs/heads/side\n");
+        put(git_dir.join("commondir"), empty);
+        let side = scratch.path().join("side");
+        put(side.join(".git"), "gitdir: ../git-dir\n");
+        let line = exclude_workspace(&side);
+        assert!(line.contains("commondir names no folder"), "{line}");
+        assert!(!git_dir.join("info").exists());
+    }
+}
+
+#[test]
+fn a_line_git_reads_otherwise_is_not_taken_as_a_match() {
+    for (line, newline) in [
+        (".workspace/\t", "\n"),
+        (".workspace/\r ", "\n"),
+        (".workspace/\r\r", "\r\n"),
+    ] {
+        let scratch = ShortTempDir::new();
+        let before = format!("{line}\n");
+        let exclude = repository(scratch.path(), Some(&before));
+        create(scratch.path());
+        let after = format!("{before}.workspace/{newline}");
+        assert_eq!(read(&exclude), after, "{line:?}");
+    }
+}
+
+#[test]
 fn a_symlinked_exclude_file_is_not_followed() {
     let scratch = ShortTempDir::new();
     let exclude = repository(scratch.path(), None);
