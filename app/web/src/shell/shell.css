@@ -894,6 +894,16 @@ li[data-dimmed="true"] > .terminal-entry .name {
   background: var(--raised);
 }
 
+/* A tab's × shows while its tab is pointed at, or the tab or the × has the keyboard focus. Hidden, it
+   keeps its space and its place in the Tab order and takes no click. Without hover (touch) it always
+   shows. */
+@media (hover: hover) {
+  .tab-wrap:not(:hover):not(:has(> [role="tab"]:focus-visible, > .tab-close:focus-visible)) > .tab-close {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
 .layout-offline {
   border-bottom: 1px solid var(--raised);
 }

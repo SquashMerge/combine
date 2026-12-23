@@ -199,6 +199,12 @@ describe('TileTree terminal tabs', () => {
     ]);
   });
 
+  it('a terminal tab × says that it removes the tab and leaves the terminal running', () => {
+    render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [PIN_1, ACTIVE_TERMINAL_TAB])), { onCloseTab: vi.fn() }));
+    const titles = screen.getAllByRole('button', { name: /^Close panel / }).map((button) => button.title);
+    expect(titles).toEqual(Array(2).fill('Remove tab (the terminal keeps running)'));
+  });
+
   it('the follow-active tab with no active terminal says to pick one and attaches nothing', async () => {
     const port = new MemoryTerminalPort();
     render(tree(port, fakeXtermFactory(), layout(tile('t1', [ACTIVE_TERMINAL_TAB])), {}, { ctx: context({ activeTerminal: null }) }));
