@@ -14,14 +14,14 @@ use crate::core::{
     SubscribeRequest, Subscribed,
 };
 use crate::model::{AgentSession, InboxTarget};
-use crate::ports::{NoInbox, TerminalBackend};
+use crate::ports::{AgentInbox, InboxOutcome, NoInbox, SessionFacts, TerminalBackend};
 
 type SubscribeReply = oneshot::Sender<Result<Result<Subscribed, SubscribeRefusal>, PanelApiError>>;
 
 /// A subscription whose inbox has been checked.
 pub(super) struct CheckedSubscribe {
     request: SubscribeRequest,
-    checked: Result<(), NoInbox>,
+    checked: Result<SessionFacts, NoInbox>,
     reply: SubscribeReply,
 }
 
@@ -42,6 +42,39 @@ async fn inbox_target(
     }
 }
 
+/// Hands `text` to the session's inbox. A session linked to a terminal is posted to only while
+/// that terminal is seen to run no `--standalone` window, where the session may now be open and
+/// where a turn run for it elsewhere wouldn't show.
+async fn deliver_to_inbox(
+    backend: &dyn TerminalBackend,
+    inbox: &dyn AgentInbox,
+    session: AgentSession,
+    terminal: Option<TermId>,
+    text: &str,
+) -> DeliveryResult {
+    let linked = match (&session, &terminal) {
+        (AgentSession::OpenCode { .. }, Some(terminal)) => Some(terminal),
+        _ => None,
+    };
+    let Some(linked) = linked else {
+        let target = inbox_target(backend, terminal.as_ref(), session).await;
+        return DeliveryResult::Inbox(inbox.deliver(&target, text).await);
+    };
+    let target = InboxTarget {
+        session,
+        foreground: None,
+    };
+    match backend.foreground(linked).await {
+        Ok(Some(foreground)) if foreground.argv.iter().any(|arg| arg == "--standalone") => {
+            DeliveryResult::StandaloneWindow(inbox.check(&target).await.ok())
+        }
+        Ok(Some(_)) => DeliveryResult::Inbox(inbox.deliver(&target, text).await),
+        Ok(None) | Err(_) => DeliveryResult::Inbox(InboxOutcome::NotDelivered(NoInbox::Unproven(
+            "terminal_unread",
+        ))),
+    }
+}
+
 impl Server {
     /// Runs one send beside the loop. Its result returns as `Wake::Delivered`.
     pub(super) fn start_delivery(&mut self, ticket: SendTicket, to: SendTo, text: String) {
@@ -53,8 +86,7 @@ impl Server {
                     DeliveryResult::Typed(backend.send_prompt(&terminal, &text).await)
                 }
                 SendTo::Inbox { session, terminal } => {
-                    let target = inbox_target(&*backend, terminal.as_ref(), session).await;
-                    DeliveryResult::Inbox(inbox.deliver(&target, &text).await)
+                    deliver_to_inbox(&*backend, &*inbox, session, terminal, &text).await
                 }
             }
         });
@@ -75,6 +107,12 @@ impl Server {
                 let at = self.append_time();
                 self.delivery
                     .inbox_outcome(ticket, outcome, &self.terminals, at);
+                return;
+            }
+            Ok(DeliveryResult::StandaloneWindow(facts)) => {
+                let at = self.append_time();
+                self.delivery
+                    .standalone_window(ticket, facts, &self.terminals, at);
                 return;
             }
             Ok(DeliveryResult::Typed(result)) => Ok(result),
@@ -107,8 +145,13 @@ impl Server {
         let backend = Arc::clone(self.driver.backend());
         let inbox = Arc::clone(&self.agent_inbox);
         self.subscribing.push(Box::pin(async move {
-            let target = inbox_target(&*backend, Some(&request.terminal), session).await;
-            let checked = inbox.check(&target).await.map(drop);
+            let terminal = request
+                .source
+                .terminal
+                .as_ref()
+                .filter(|_| !request.of_session());
+            let target = inbox_target(&*backend, terminal, session).await;
+            let checked = inbox.check(&target).await;
             CheckedSubscribe {
                 request,
                 checked,
@@ -143,8 +186,22 @@ impl Server {
         if !self.channel_open(request.conn) {
             return Err(Err(PanelApiError::Stopped));
         }
-        if self.event_streams.has_terminal(&request.terminal) {
+        // A terminal gets typed prompts or a push by its own streams; a session, whose channel
+        // may name no terminal, by the channel's.
+        let pushed = if request.of_session() {
+            self.event_streams.has_channel(request.conn)
+        } else {
+            request
+                .source
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| self.event_streams.has_terminal(terminal))
+        };
+        if pushed {
             return Err(Ok(Err(SubscribeRefusal::EventStreamOpen)));
+        }
+        if request.of_session() && !self.terminals.space_listed(&request.space) {
+            return Err(Err(PanelApiError::UnknownSpace));
         }
         let facts = DeliveryFacts {
             terminals: &self.terminals,
@@ -159,7 +216,7 @@ impl Server {
     fn make_subscription(
         &mut self,
         request: SubscribeRequest,
-        checked: Option<Result<(), NoInbox>>,
+        checked: Option<Result<SessionFacts, NoInbox>>,
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         let at = self.append_time();
         let facts = DeliveryFacts {

@@ -16,13 +16,14 @@ mod panel_support;
 
 use combine_protocol::{HostId, SubscriptionDelivery, TermId};
 use combined::core::{
-    events_refusal, format_rfc3339_ms, topic_list, AppendTime, BuiltIn, BuiltInNote, CallSource,
-    CallerMatch, EmitRefusal, EventBus, EventLimits, EventPoll, EventType, IdSource, ListenedTopic,
-    Listeners, PanelApiError, PatternRefusal, ResolvedCaller, SubscribeNote, SubscribeRefusal,
-    Subscribed, TopicList, TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES,
+    events_refusal, format_rfc3339_ms, topic_list, unknown_session_refusal, AppendTime, BuiltIn,
+    BuiltInNote, CallSource, CallerMatch, EmitRefusal, EventBus, EventLimits, EventPoll, EventType,
+    IdSource, ListenedTopic, Listeners, PanelApiError, PatternRefusal, ResolvedCaller,
+    SubscribeNote, SubscribeRefusal, Subscribed, TopicList, TriggerRejection, BUILT_IN_TOPICS,
+    BUILT_IN_TYPES, CTX_TYPES,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
-use combined::model::{AgentSession, EventCursor, Millis, SpaceId};
+use combined::model::{EventCursor, Millis, SpaceId};
 use mcp_era::{assert_era, params_in, Era};
 use serde_json::{json, Value};
 
@@ -1101,7 +1102,7 @@ type SubscribeAnswer = Result<Result<Subscribed, SubscribeRefusal>, PanelApiErro
 fn subscribed() -> Subscribed {
     Subscribed {
         space: SpaceId(SPACE.to_owned()),
-        terminal: TermId("fake:t1".to_owned()),
+        terminal: Some(TermId("fake:t1".to_owned())),
         topics: vec!["agent/*".to_owned()],
         cursor: EventCursor { epoch: 9, seq: 4 },
         delivery: SubscriptionDelivery::Prompt,
@@ -1211,19 +1212,21 @@ impl PanelApi for EventsApi {
 
     fn subscribe(
         &self,
-        terminal: &TermId,
-        _session: Option<&AgentSession>,
+        source: &CallSource,
         patterns: &[String],
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         self.subscribes
             .lock()
             .unwrap()
-            .push((terminal.clone(), patterns.to_vec()));
+            .push((source.terminal.clone().unwrap(), patterns.to_vec()));
         self.subscribe.lock().unwrap().clone()
     }
 
-    fn unsubscribe(&self, terminal: &TermId) -> Result<bool, PanelApiError> {
-        self.unsubscribes.lock().unwrap().push(terminal.clone());
+    fn unsubscribe(&self, source: &CallSource) -> Result<bool, PanelApiError> {
+        self.unsubscribes
+            .lock()
+            .unwrap()
+            .push(source.terminal.clone().unwrap());
         self.unsubscribe.lock().unwrap().clone()
     }
 }
@@ -2192,10 +2195,7 @@ fn subscribe_events_from_a_cwd_caller_is_caller_not_terminal(era: Era) {
     let api = EventsApi::new();
     let answered = subscribe(era, &server, &api, r#"{"topics":["agent/*"]}"#);
     assert_eq!(code(&answered), "caller_not_terminal");
-    assert_eq!(
-        message(&answered),
-        "only an agent matched by its own terminal (HC_TERMINAL_ID and HC_TERMINAL_SOCKET) can subscribe; this caller was matched by its working directory"
-    );
+    assert_eq!(message(&answered), unknown_session_refusal());
     assert!(api.subscribes().is_empty());
 
     // Only a match by terminal counts, whatever else the caller carries.

@@ -31,7 +31,9 @@ use combine_protocol::JsonRpcMessage;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::core::{ignores_claim, CallerMatch, EventLimits, PanelApiError, ResolvedCaller};
+use crate::core::{
+    ignores_claim, CallSource, CallerMatch, EventLimits, PanelApiError, ResolvedCaller,
+};
 use crate::model::{AgentSession, SpaceId};
 use audit::IgnoredClaimAudit;
 use era::{Caching, Era, EraRead};
@@ -160,6 +162,8 @@ pub struct McpServer {
     events: EventLimits,
     /// The session stamped on the call being answered, in the copy made to answer it.
     stamp: Option<AgentSession>,
+    /// Whether Codex stamped that call.
+    codex: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -186,6 +190,7 @@ impl McpServer {
             audit,
             events,
             stamp: None,
+            codex: false,
         }
     }
 
@@ -416,8 +421,24 @@ impl McpServer {
             ));
         };
         let Some(stamp) = stamp::read(params) else {
+            if stamp::codex(params) {
+                let server = McpServer {
+                    codex: true,
+                    ..self.clone()
+                };
+                return server.run_tool(tool, call.arguments, api, closed, id, era);
+            }
             return self.run_tool(tool, call.arguments, api, closed, id, era);
         };
+        // The harness says the session now runs in a window of its own, where a turn Combine
+        // started for it elsewhere wouldn't show: whatever it was subscribed as ends first. A
+        // loop that is stopping ends it anyway.
+        if self.caller.agent_program.as_deref() == Some(calls::STANDALONE) {
+            drop(api.unsubscribe(&CallSource {
+                terminal: None,
+                session: Some(stamp.clone()),
+            }));
+        }
         match self.for_stamped_call(stamp) {
             Ok(server) => server.run_tool(tool, call.arguments, api, closed, id, era),
             Err(server) => Some(server.refuse_no_folder(tool, id, era)),

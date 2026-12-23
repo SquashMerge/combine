@@ -19,14 +19,14 @@ use tokio::sync::mpsc::Sender;
 use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
-    sample_lines_json, CallSource, CallerMatch, ClientRender, ConnectionId, EmitRefusal,
-    EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType,
-    Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    ignores_claim, sample_lines_json, CallSource, CallerMatch, ClientRender, ConnectionId,
+    EmitRefusal, EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
+    EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
     PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller,
     SubscribeRefusal, Subscribed, TokenBucket, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
-use crate::model::{AgentSession, ContentHash, EventCursor, KindRef, Millis, SpaceId};
+use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId};
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
 };
@@ -40,6 +40,8 @@ pub(super) struct McpLink {
     /// For a channel opened for a verified terminal: the terminal, whose space the server loop
     /// moves the channel's with. `None` for a channel that keeps its space.
     follows: Option<TermId>,
+    /// The caller's folder, when the calls its harness stamps act there instead.
+    stamped_folder: Option<SpaceId>,
     /// Debited only by the server loop. A new binding is still the same channel.
     pub(super) emit_bucket: TokenBucket,
     /// `None` until enrollment; an enrolled channel can have an empty catalogue (`Some(None)`).
@@ -239,6 +241,11 @@ impl McpLink {
             .filter(|now| now.0.starts_with('/') && *now != self.space())
     }
 
+    /// The folder the channel's stamped calls act in, when they ignore its terminal.
+    pub(super) fn stamped_folder(&self) -> Option<SpaceId> {
+        self.stamped_folder.clone()
+    }
+
     pub(super) fn move_to(&self, space: SpaceId) {
         self.space.set(space);
     }
@@ -306,6 +313,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         (CallerMatch::Terminal, Some(terminal)) => Some(terminal.clone()),
         _ => None,
     };
+    let stamped_folder = caller.folder.clone().filter(|_| ignores_claim(&caller));
     let link_space = space.clone();
     let closed = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&closed);
@@ -340,6 +348,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         closed,
         space: link_space,
         follows,
+        stamped_folder,
         emit_bucket: TokenBucket::full(events.emit_per_sec, events.emit_burst, now),
         events_baseline: None,
     })
@@ -520,21 +529,19 @@ impl PanelApi for SpacePanels {
 
     fn subscribe(
         &self,
-        terminal: &TermId,
-        session: Option<&AgentSession>,
+        source: &CallSource,
         patterns: &[String],
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         self.handle.subscribe(
             &self.space.get(),
             self.conn,
-            terminal.clone(),
-            session.cloned(),
+            source.clone(),
             patterns.to_vec(),
         )
     }
 
-    fn unsubscribe(&self, terminal: &TermId) -> Result<bool, PanelApiError> {
-        self.handle.unsubscribe(terminal.clone())
+    fn unsubscribe(&self, source: &CallSource) -> Result<bool, PanelApiError> {
+        self.handle.unsubscribe(source.clone())
     }
 
     fn plugin_panels(&self) -> Result<Vec<PluginPanelStatus>, PanelApiError> {

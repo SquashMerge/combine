@@ -27,9 +27,9 @@ use combine_protocol::{
     PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened,
     PanelResultAppend, PanelState, Panels, PinPanel, PluginManagement, PluginManagementResult,
     PluginOutcome, PluginRefusalCode, RecordsJson, RemoveTerminal, RenderStatus, Renderer,
-    ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh, SpaceManagement,
-    SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult,
-    SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
+    ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh, SessionInfo,
+    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode,
+    SpaceManagementResult, SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
 };
 use futures::future::{AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -1536,6 +1536,8 @@ struct Server {
     event_streams: EventStreams<CancelKey>,
     /// The subscribed terminals as the last `terminals` push showed them.
     subscribed_pushed: BTreeMap<String, SubscriptionDelivery>,
+    /// The session rows the last push showed.
+    sessions_pushed: Vec<(SpaceId, SessionInfo)>,
     /// The prompt sends running beside the loop, each abortable.
     delivering: Delivering,
     /// How to cancel each send in `delivering`.
@@ -1826,6 +1828,7 @@ pub async fn serve_watched(
         delivery,
         event_streams: EventStreams::new(event_limits.streams_per_channel),
         subscribed_pushed: BTreeMap::new(),
+        sessions_pushed: Vec::new(),
         delivering: FuturesUnordered::new(),
         agent_inbox,
         subscribing: FuturesUnordered::new(),
@@ -5789,7 +5792,8 @@ impl Server {
 
     /// Appends the built-in events core derived, each to its own space.
     /// Tells the scheduler which spaces are in use: listed, watched by a client (its layout and
-    /// panels), the space of an open MCP channel, the space of an event subscription, or the
+    /// panels), the space of an open MCP channel and the folder its stamped calls act in, the
+    /// space of an event subscription, or the
     /// space an open event stream was opened in (which it keeps when its channel follows its
     /// terminal elsewhere). Every other space's interval and event-triggered runs wait until it
     /// is used again.
@@ -5801,6 +5805,12 @@ impl Server {
                 .values()
                 .filter_map(|state| state.mcp.as_ref())
                 .map(McpLink::space),
+        );
+        active.extend(
+            self.conns
+                .values()
+                .filter_map(|state| state.mcp.as_ref())
+                .filter_map(McpLink::stamped_folder),
         );
         active.extend(self.delivery.subscribed_spaces().cloned());
         active.extend(self.event_streams.spaces());
@@ -6897,17 +6907,15 @@ impl Server {
             PanelCall::Subscribe {
                 space,
                 conn,
-                terminal,
-                session,
+                source,
                 patterns,
                 reply,
             } => {
                 let request = SubscribeRequest {
                     space,
                     conn,
-                    terminal,
+                    source,
                     patterns,
-                    session,
                 };
                 match self.subscribe_call(request, reply) {
                     Some(answer) => answer,
@@ -6926,8 +6934,8 @@ impl Server {
                 drop(reply.send(result));
                 return;
             }
-            PanelCall::Unsubscribe { terminal, reply } => {
-                PanelAnswer::Unsubscribed(reply, Ok(self.delivery.unsubscribe(&terminal)))
+            PanelCall::Unsubscribe { source, reply } => {
+                PanelAnswer::Unsubscribed(reply, Ok(self.delivery.end_caller(&source)))
             }
             PanelCall::PluginPanels { space, reply } => {
                 self.sync_scheduler_space(&space);

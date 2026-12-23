@@ -438,7 +438,7 @@ fn a_closed_connection_leaves_the_prompt_running() {
     assert!(
         view.slots
             .iter()
-            .any(|slot| slot.terminal == term && !slot.cancelled),
+            .any(|slot| slot.terminal.as_ref() == Some(&term) && !slot.cancelled),
         "{view:?}"
     );
     drop(hold);
