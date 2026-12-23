@@ -6,8 +6,9 @@ import { resolvePointer } from './binder';
 import type { BoundDiff, BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import {
-  columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, lastLine,
-  lineOnScreen, nearWindow, offsetWithin, openSteps, parsedFile, stepsFor, useSelectionEnds,
+  columnsAt, DiffRowContext, DiffToolbar, diffsIn, estimateHeight, fileLabel, fileNodeOf, findLine, isViewed, lastLine,
+  lineOnScreen, nearWindow, NO_FOLDS, offsetWithin, openSteps, parsedFile, readUnstoredMarks, stepsFor, useSelectionEnds,
+  withViewed, writeUnstoredMarks,
 } from './diffList';
 import type { DiffFolds, DiffRowValue, Near, Reading } from './diffList';
 import { isPiece, pieceKey } from './pieces';
@@ -166,13 +167,14 @@ interface RowDiffs {
   near: Near | null;
   folds: DiffFolds;
   setSteps: DiffRowValue['setSteps'];
+  toggleViewed: DiffRowValue['toggleViewed'];
   sideways: Map<string, number>;
   wrap: boolean;
   reading: DiffRowValue['reading'];
   movedSideways: DiffRowValue['movedSideways'];
 }
 
-function ListRow({ item, record, index, count, active, selected, top, diffs, file, folded, children }: {
+function ListRow({ item, record, index, count, active, selected, top, diffs, file, folded, viewed, children }: {
   item: BoundItem;
   record: unknown;
   index: number;
@@ -184,6 +186,7 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
   /** The diff this row draws alone, when it has a path to be named by. */
   file: BoundDiff | undefined;
   folded: boolean;
+  viewed: boolean;
   children: ReactNode;
 }) {
   const interaction = useContext(ViewInteractionContext);
@@ -191,7 +194,7 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
   const visibility = useVisibilitySite();
   useViewTooltipOn(row, () => item.item.tooltip ?? '');
   useLayoutEffect(() => { updateViewVisibility(visibility, row.current, item.on, interaction, record); });
-  const { width, near, folds, setSteps, sideways, wrap, reading, movedSideways } = diffs ?? {};
+  const { width, near, folds, setSteps, toggleViewed, sideways, wrap, reading, movedSideways } = diffs ?? {};
   const from = near?.from;
   const to = near?.to;
   const fileRow = file !== undefined;
@@ -199,10 +202,10 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
   const context = useMemo((): DiffRowValue | undefined => (
     width === undefined || folds === undefined || setSteps === undefined || sideways === undefined
       || wrap === undefined || reading === undefined || movedSideways === undefined ? undefined : {
-      active, fileRow, width, folds, setSteps, sideways, wrap, reading, movedSideways,
+      active, fileRow, width, folds, setSteps, toggleViewed, sideways, wrap, reading, movedSideways,
       near: from === undefined || to === undefined ? null : { from, to },
     }
-  ), [active, fileRow, width, from, to, folds, setSteps, sideways, wrap, reading, movedSideways]);
+  ), [active, fileRow, width, from, to, folds, setSteps, toggleViewed, sideways, wrap, reading, movedSideways]);
   return (
     <li
       ref={row}
@@ -217,7 +220,7 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
       tabIndex={active ? 0 : -1}
       style={{ top }}
       data-file={file === undefined ? undefined : 'true'}
-      aria-label={file === undefined ? undefined : fileLabel(file, folded)}
+      aria-label={file === undefined ? undefined : fileLabel(file, folded, viewed)}
     >
       <ViewBindingContext.Provider value={record}>
         <DiffRowContext.Provider value={context}>{children}</DiffRowContext.Provider>
@@ -232,6 +235,7 @@ const diffKey = (diff: { node: BoundDiff; path: string }) => diff.node.path || d
 const foldsFrom = (kept: DiffView | undefined): DiffFolds => ({
   ...(kept?.all === undefined ? {} : { all: kept.all }),
   files: new Map(kept?.folds),
+  viewed: new Set(kept?.viewed),
 });
 
 const linePlace = ({ id, side, n, section, offset }: LinePlace): LinePlace => ({ id, side, n, section, offset });
@@ -261,7 +265,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   // A list inside a list item keeps nothing: its path names a row by its position.
   const memory = path.includes('/items/') ? undefined : context?.sites.site(path);
   // Folds and wrap are stored for a list that fills its panel; elsewhere they last while it is mounted.
-  const [folds, setFolds] = useState(() => foldsFrom(memory?.read()?.diff));
+  const [ownFolds, setFolds] = useState((): DiffFolds => (path === '' && memory === undefined
+    ? { ...NO_FOLDS, viewed: readUnstoredMarks() } : foldsFrom(memory?.read()?.diff)));
+  /** Only a list that fills its panel has viewed marks. */
+  const folds = useMemo(() => (fill || ownFolds.viewed.size === 0 ? ownFolds
+    : { ...ownFolds, viewed: NO_FOLDS.viewed }), [fill, ownFolds]);
   const [wrap, setWrap] = useState(() => memory?.read()?.diff?.wrap === true);
   const [sideways] = useState(() => new Map<string, number>());
   /** The line in sight, held where it is while heights change. */
@@ -357,6 +365,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
   const setSteps = useCallback<DiffRowValue['setSteps']>(
     (key, steps, file) => changeSteps.current(key, steps, file), [],
   );
+  const changeViewed = useRef<(file: HTMLElement) => void>(() => {});
+  const toggleViewed = useCallback((file: HTMLElement) => changeViewed.current(file), []);
   const stripMoved = useRef<DiffRowValue['movedSideways']>(() => {});
   const movedSideways = useCallback(() => stripMoved.current(), []);
 
@@ -367,7 +377,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const at = items[index]?.at;
     if (host === null || row === null || at === undefined) return;
     const delta = offsetWithin(file, row);
-    if (host.scrollTop >= offsets[index]! + delta) pinned.current = { at, delta };
+    // One wholly above the view is only taken out from over the line being read.
+    if (host.scrollTop >= offsets[index]! + delta && host.scrollTop < offsets[index + 1]!) pinned.current = { at, delta };
   }
 
   function folding(): void {
@@ -376,9 +387,13 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     act();
   }
 
-  /** Stores the folds that differ from how a file starts, and the wrap. */
+  /** Stores the folds that differ from how a file starts, the viewed marks and the wrap. */
   function keepDiffs(next: DiffFolds, wrapped: boolean): void {
-    if (!fill || memory === undefined) return;
+    if (!fill) return;
+    if (memory === undefined) {
+      writeUnstoredMarks(next.viewed);
+      return;
+    }
     const base: DiffFolds = { ...next, files: new Map() };
     const nodes = new Map(diffs.flat().map((diff) => [diffKey(diff), diff.node]));
     const kept = [...next.files].filter(([key, steps]) => {
@@ -389,6 +404,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       ...(wrapped ? { wrap: true as const } : {}),
       ...(next.all === undefined ? {} : { all: next.all }),
       ...(kept.length === 0 ? {} : { folds: kept }),
+      ...(next.viewed.size === 0 ? {} : { viewed: [...next.viewed] }),
     };
     const { diff: _old, ...site } = memory.read() ?? emptySite();
     memory.write(Object.keys(diff).length === 0 ? site : { ...site, diff }, null);
@@ -414,7 +430,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     if (row && file && at !== undefined) {
       pinned.current = { at, delta: Math.min(offsetWithin(file, row), Math.max(0, host.scrollTop - offsets[first]!)) };
     }
-    const next: DiffFolds = { all: anyOpen ? 'folded' : 'open', files: new Map() };
+    // A viewed file starts folded whatever fold-all says, so unfolding it is its own.
+    const files = anyOpen ? [] : diffs.flat().filter(({ node }) => isViewed(folds.viewed, node));
+    const next: DiffFolds = {
+      all: anyOpen ? 'folded' : 'open', files: new Map(files.map((diff) => [diffKey(diff), 1])), viewed: folds.viewed,
+    };
     reading.current = null;
     setFolds(next);
     keepDiffs(next, wrap);
@@ -611,27 +631,47 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     focusPending.current = !focusRow(next);
   }
 
+  /** Takes up folds that change one file, null where it isn't mounted, without moving what is read. */
+  function changeFile(index: number, key: string, next: DiffFolds, file: HTMLElement | null): void {
+    folding();
+    const node = diffs[index]?.find((diff) => diffKey(diff) === key)?.node;
+    const before = node === undefined ? 0 : openSteps(folds, key, node);
+    const steps = node === undefined ? next.files.get(key) ?? 0 : openSteps(next, key, node);
+    if (file !== null) holdFile(index, key, before > 0 && steps > before, file);
+    if (steps === 0) {
+      if (file !== null) pinStuck(index, file);
+      if (reading.current?.key === key) reading.current = null;
+    }
+    // What is in sight after this is where the user reads, though the scroll may not move.
+    position.dirty = true;
+    setFolds(next);
+    keepDiffs(next, wrap);
+  }
+
+  function markFile(index: number, file: HTMLElement | null): void {
+    const node = files[index];
+    if (!fill || !node?.path) return;
+    // Another list without stored state may have added marks to the ones they share.
+    const base = memory === undefined ? { ...folds, viewed: readUnstoredMarks() } : folds;
+    changeFile(index, node.path, withViewed(base, node, !isViewed(folds.viewed, node)), file);
+  }
+
   useLayoutEffect(() => {
     changeSteps.current = (key, steps, file) => {
       const row = file.closest('li');
       if (row === null) return;
-      folding();
       const index = Number(row.dataset.viewIndex);
       const node = diffs[index]?.find((diff) => diffKey(diff) === key)?.node;
-      const before = node === undefined ? 0 : openSteps(folds, key, node);
-      holdFile(index, key, before > 0 && steps > before, file);
-      if (steps === 0) {
-        pinStuck(index, file);
-        if (reading.current?.key === key) reading.current = null;
-      }
-      // What is in sight after this is where the user reads, though the scroll may not move.
-      position.dirty = true;
       const changed = new Map(folds.files);
-      // The newest fold is last, so the oldest is what a full store drops.
+      // The newest fold is last, so the oldest is what a full store drops. A viewed file starts
+      // folded, so folding it stores nothing that would outlast its mark.
       changed.delete(key);
-      const next = { ...folds, files: changed.set(key, steps) };
-      setFolds(next);
-      keepDiffs(next, wrap);
+      if (steps > 0 || node === undefined || !isViewed(folds.viewed, node)) changed.set(key, steps);
+      changeFile(index, key, { ...folds, files: changed }, file);
+    };
+    changeViewed.current = (file) => {
+      const row = file.closest('li');
+      if (row !== null) markFile(Number(row.dataset.viewIndex), file);
     };
     stripMoved.current = () => {
       hold.current = null;
@@ -639,12 +679,18 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     };
   });
 
-  /** Left and Right fold and unfold a file row, as Enter and Space do where the row has no click. */
+  /** Left and Right fold and unfold a file row, as Enter and Space do where the row has no click. V marks it viewed. */
   function fileKey(event: KeyboardEvent, index: number, row: HTMLElement): boolean {
     const item = items[index]!;
     const file = files[index];
     const name = normalizeViewKey(event);
     if (file == null || !file.path || name === null || Object.hasOwn(item.on?.key ?? {}, name)) return false;
+    if (name === 'v' && fill) {
+      typeAhead.reset();
+      claimViewEvent(event);
+      markFile(index, row.querySelector<HTMLElement>('.combine-view__diff'));
+      return true;
+    }
     const steps = openSteps(folds, file.path, file);
     const clicks = item.on?.click !== undefined || file.on?.click !== undefined;
     const next = name === 'ArrowLeft' ? 0
@@ -1075,10 +1121,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
                 diffs={diffs[index]!.length === 0 ? undefined : {
                   width: fill ? geometry.frame : null,
                   near: nearWindow(top, geometry.height, offsets[index]!, offsets[index + 1]! - offsets[index]!),
-                  folds, setSteps, sideways, wrap, reading, movedSideways,
+                  folds, setSteps, toggleViewed: fill ? toggleViewed : undefined, sideways, wrap, reading, movedSideways,
                 }}
                 file={named}
                 folded={named !== undefined && openSteps(folds, named.path!, named) === 0}
+                viewed={named !== undefined && isViewed(folds.viewed, named)}
               >
                 {child}
               </ListRow>

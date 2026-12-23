@@ -12,6 +12,8 @@
 }
 
 .combine-view__diff-header {
+  display: flex;
+  align-items: center;
   position: sticky;
   inset-block-start: 0;
   z-index: 1;
@@ -30,12 +32,13 @@
   block-size: 46px;
 }
 
-.combine-view__diff-header > button {
+.combine-view__diff-header > button:first-child {
   display: flex;
   justify-content: flex-start;
   align-items: center;
   gap: 8px;
-  inline-size: 100%;
+  flex: 1 1 0;
+  min-inline-size: 0;
   block-size: 100%;
   min-height: 0;
   padding: 0 8px;
@@ -47,13 +50,29 @@
   cursor: pointer;
 }
 
-.combine-view__diff-header > button > svg {
+.combine-view__diff-header > button:first-child > svg {
   flex: none;
   color: var(--text-muted);
 }
 
-.combine-view__diff-header > button:hover > svg {
+.combine-view__diff-header > button:first-child:hover > svg {
   color: var(--text);
+}
+
+.combine-view__diff-viewed {
+  flex: none;
+  inline-size: 24px;
+  block-size: 24px;
+  min-height: 0;
+  margin-inline-end: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  color: var(--text-muted);
+}
+
+.combine-view__diff-viewed[aria-pressed="true"] {
+  color: var(--success);
 }
 
 .combine-view__diff-names {

@@ -194,6 +194,43 @@ function fileId(patch: string, drafts: readonly Draft[]): string {
   return `f:${patch.length}:${fnv1a(patch, 0x811c9dc5)}${fnv1a(patch, 0x050c5d1f)}`;
 }
 
+/** The header lines that say what a file was and is, each at the start of a line of the patch. */
+const IDENTITY = new RegExp('(?:^|\\n)(?:index ([0-9a-f]{4,64})\\.\\.([0-9a-f]{4,64})((?: [0-7]{6})?)'
+  + '|((?:old|new|new file|deleted file) mode [0-7]{6}))(?=\\r?(?:\\n|$))', 'g');
+/** Git prints longer IDs as a repository grows. */
+const MARK_ID_CHARACTERS = 7;
+
+/** What a viewed mark is made from. */
+export interface Markable {
+  path?: string | undefined;
+  patch: string;
+  status?: string | undefined;
+  additions?: number | undefined;
+  deletions?: number | undefined;
+}
+
+const marks = new WeakMap<Markable, string>();
+
+/**
+ * Stands for this diff of this file: a hash of the path and the blob IDs and modes. A patch without
+ * IDs counts as a whole, with its status and counts. Nothing is parsed.
+ */
+export function viewedMark(node: Markable): string {
+  let mark = marks.get(node);
+  if (mark === undefined) {
+    let ids = false;
+    const identity = [...node.patch.matchAll(IDENTITY)].map(([, before, after, mode, line]) => {
+      if (before === undefined || after === undefined) return line;
+      ids = true;
+      return `${before.slice(0, MARK_ID_CHARACTERS)}..${after.slice(0, MARK_ID_CHARACTERS)}${mode}`;
+    });
+    mark = fnv1a(JSON.stringify([node.path, ...(ids ? identity
+      : [node.status ?? null, node.additions ?? null, node.deletions ?? null, node.patch])]), 0x811c9dc5);
+    marks.set(node, mark);
+  }
+  return mark;
+}
+
 const blobId = (id: string): string | null => (/^0+$/.test(id) ? null : id);
 
 /** Reads a header line into the section. A line that is unknown, or repeats one, is refused. */

@@ -1,9 +1,10 @@
 /** What a list that draws diffs keeps for them, and what every diff on the page shares. */
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FocusEvent, KeyboardEvent, RefObject } from 'react';
+import { VIEWED_MAX_ENTRIES } from '../../model/panelView';
 import type { LinePlace } from '../../model/panelView';
 import type { BoundDiff, BoundNode } from './binder';
-import { CHUNK_ROWS, displayRows, isLarge, lineCount, parseDiff, STEP_ROWS } from './diffModel';
+import { CHUNK_ROWS, displayRows, isLarge, lineCount, parseDiff, STEP_ROWS, viewedMark } from './diffModel';
 import type { Columns, DiffFile, DiffLine, DisplayRow } from './diffModel';
 import { ViewSitesContext } from './viewSites';
 
@@ -19,9 +20,38 @@ export interface DiffFolds {
   all?: 'folded' | 'open';
   /** The steps a file has open, by path; 0 is folded. */
   files: ReadonlyMap<string, number>;
+  /** The marks of the files viewed, oldest first. */
+  viewed: ReadonlySet<string>;
 }
 
-export const NO_FOLDS: DiffFolds = { files: new Map() };
+export const NO_FOLDS: DiffFolds = { files: new Map(), viewed: new Set() };
+
+/** The marks of lists that fill a panel with no stored state, as the detail modal does. Kept until the app quits. */
+let unstoredMarks: ReadonlySet<string> = new Set();
+export const readUnstoredMarks = (): ReadonlySet<string> => unstoredMarks;
+export function writeUnstoredMarks(marks: ReadonlySet<string>): void {
+  unstoredMarks = marks;
+}
+
+/** Whether this diff of the file has been marked viewed. No mark is worked out while there are none. */
+export function isViewed(viewed: ReadonlySet<string>, node: BoundDiff): boolean {
+  return viewed.size > 0 && !!node.path && viewed.has(viewedMark(node));
+}
+
+/** The folds with the file marked, or not. Its own fold goes, so it starts again: folded if viewed. */
+export function withViewed(folds: DiffFolds, node: BoundDiff, on: boolean): DiffFolds {
+  const mark = viewedMark(node);
+  const viewed = new Set(folds.viewed);
+  viewed.delete(mark);
+  if (on) viewed.add(mark);
+  for (const oldest of viewed) {
+    if (viewed.size <= VIEWED_MAX_ENTRIES) break;
+    viewed.delete(oldest);
+  }
+  const files = new Map(folds.files);
+  files.delete(node.path!);
+  return { ...folds, files, viewed };
+}
 
 /** A span in pixels. */
 export interface Near {
@@ -40,6 +70,8 @@ export interface DiffRowValue {
   near: Near | null;
   folds: DiffFolds;
   setSteps(key: string, steps: number, file: HTMLElement): void;
+  /** Marks the file viewed, or not. Only in a list that fills its panel. */
+  toggleViewed: ((file: HTMLElement) => void) | undefined;
   /** How far each file is scrolled sideways, for as long as the list is mounted. */
   sideways: Map<string, number>;
   wrap: boolean;
@@ -153,6 +185,7 @@ export function openSteps(folds: DiffFolds, key: string, node: BoundDiff): numbe
   const kept = folds.files.get(key);
   if (!node.path) return Math.max(1, kept ?? 1);
   if (kept !== undefined) return kept;
+  if (isViewed(folds.viewed, node)) return 0;
   if (folds.all !== undefined) return folds.all === 'open' ? 1 : 0;
   return sizeOf(node).large ? 0 : 1;
 }
@@ -173,13 +206,14 @@ export function estimateHeight(node: BoundDiff, steps: number, width: number): n
   return header + LINE_HEIGHT * Math.max(1, Math.min(sizeOf(node).lines, steps * STEP_ROWS));
 }
 
-export function fileLabel(node: BoundDiff, folded: boolean): string {
+export function fileLabel(node: BoundDiff, folded: boolean, viewed = false): string {
   const parts = [
     node.path,
     node.status?.toLowerCase(),
     node.additions === undefined ? undefined : `${node.additions} added`,
     node.deletions === undefined ? undefined : `${node.deletions} removed`,
     node.truncated ? 'partly loaded' : undefined,
+    viewed ? 'viewed' : undefined,
     folded ? 'folded' : undefined,
   ];
   return parts.filter(Boolean).join(', ').slice(0, LABEL_LENGTH);
@@ -491,6 +525,8 @@ export function useLineKeys({ lines, strip, shown, toRow }: {
   return { chunks, onKeyDown, onFocus, onBlur };
 }
 
+const NOT_VIEWED = 'M7 6a1 1 0 1 1 0 2a1 1 0 1 1 0-2';
+const VIEWED = 'M2.5 7.5L5.5 10.5 11.5 4';
 const WRAP = 'M1.5 3h11M1.5 7h8.5a2 2 0 0 1 0 4H7.5M9 9.5L7.5 11 9 12.5';
 const FOLD_ALL = 'M1.5 7h11M4.5 1.75L7 4.25l2.5-2.5M4.5 12.25L7 9.75l2.5 2.5';
 const UNFOLD_ALL = 'M1.5 7h11M4.5 4.25L7 1.75l2.5 2.5M4.5 9.75L7 12.25l2.5-2.5';
@@ -503,6 +539,9 @@ export function DiffIcon({ d }: { d: string }) {
     </svg>
   );
 }
+
+/** A dot for a file not viewed, a tick for one that is. */
+export const ViewedIcon = ({ viewed }: { viewed: boolean }) => <DiffIcon d={viewed ? VIEWED : NOT_VIEWED} />;
 
 /** The line above a list that fills its panel. The panel's status, if it has one, sits on it. */
 export function DiffToolbar({ path, count, open, wrap, onWrap, onFoldAll }: {

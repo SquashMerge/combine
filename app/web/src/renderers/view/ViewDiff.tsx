@@ -8,8 +8,8 @@ import { loadDiffColour } from '../lazy';
 import type { Colourer, Colours, Run } from '../markdown/diffColour';
 import type { BoundDiff } from './binder';
 import {
-  columnsAt, DiffIcon, DiffRowContext, fileLabel, isRename, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS,
-  offsetWithin, openSteps, parsedFile, sizeOf, useDiffCopy, useLineKeys, useSelectionEnds,
+  columnsAt, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS,
+  offsetWithin, openSteps, parsedFile, sizeOf, useDiffCopy, useLineKeys, useSelectionEnds, ViewedIcon,
 } from './diffList';
 import type { DiffFolds } from './diffList';
 import { CHUNK_ROWS, displayRows, parseDiff, STEP_ROWS } from './diffModel';
@@ -581,14 +581,21 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
       // Elsewhere the focus stays on a button that has it, or WebKit would have none after a click.
       if (fileRow || document.activeElement !== root.current.querySelector('h3 > button')) focusRow();
       listed.setSteps(key, next, root.current);
-    } else setOwn({ files: new Map([[key, next]]) });
+    } else setOwn({ ...own, files: new Map([[key, next]]) });
   });
   const showMore = useControl(() => {
     if (listed !== undefined && root.current !== null) {
       // The last step takes the button away, and the focus with it.
       if (fileRow && left <= STEP_ROWS) focusRow();
       listed.setSteps(key, steps + 1, root.current);
-    } else setOwn({ files: new Map([[key, steps + 1]]) });
+    } else setOwn({ ...own, files: new Map([[key, steps + 1]]) });
+  });
+  const markable = listed?.toggleViewed !== undefined;
+  const viewed = markable && isViewed(listed.folds.viewed, node);
+  const mark = useControl(() => {
+    if (root.current === null) return;
+    focusRow();
+    listed?.toggleViewed?.(root.current);
   });
   const tabIndex = listed === undefined || listed.active ? undefined : -1;
   // A file row is folded by its own keys; elsewhere in a list only the button can do it.
@@ -601,7 +608,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     node.deletions === undefined ? undefined : `−${node.deletions}`,
     node.truncated ? 'partly loaded' : undefined,
   ];
-  const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), 38);
+  const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), markable ? 66 : 38);
   const room = width > 0 ? Math.floor((width - taken) / CHARACTER / (rename && two ? 2 : 1)) : Infinity;
   const [status, additions, deletions, partly] = counted;
   const section = file?.sections[0];
@@ -642,6 +649,12 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
             {deletions && <span className="combine-view__diff-deletions">{deletions}</span>}
             {partly && <span className="combine-view__diff-type">{partly}</span>}
           </button>
+          {markable && (
+            <button ref={mark} type="button" className="combine-view__diff-viewed" aria-label="Viewed"
+              aria-pressed={viewed} title={viewed ? 'Mark as not viewed' : 'Mark as viewed'} tabIndex={-1}>
+              <ViewedIcon viewed={viewed} />
+            </button>
+          )}
         </h3>
       )}
       {!folded && (

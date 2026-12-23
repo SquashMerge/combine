@@ -107,9 +107,10 @@ Each file has a header with its path, status and line counts. It stays at the to
 
 - **Long diffs:** large files start folded, and an open one shows 500 lines at a time, with a button for more.
 - **Long lines:** scroll them sideways, or turn on **Wrap long lines** in the toolbar.
+- **Viewed:** press the dot at the right of a file's header, or `V` on the file, once you have read it. The file folds and the dot becomes a tick. When the file changes, the tick goes and the file opens again. That includes a rebase onto a `main` that changed the same file. In a popup the ticks last until you quit Combine.
 - **Copying:** select code and copy it. Line numbers and signs are left out, and in two columns you get the side you started on. Select-all also picks up headers and notes, and only the lines near the screen.
 - **Colour:** code is coloured by the file's type. It is added as you reach each part; extremely long lines stay plain, and code that begins partway through a comment or a string can be coloured wrongly.
-- **Coming back:** a panel showing a list of files remembers your place, what you folded and the wrap setting.
+- **Coming back:** a panel showing a list of files remembers your place, what you folded or marked viewed, and the wrap setting.
 
 ### The Plugins screen
 
@@ -310,6 +311,7 @@ No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo
 | **View tables & lists** | `Escape` | Clear the selection, where the View supports clearing it |
 | **Tables** | `Cmd+C` / `Ctrl+C` | Copy the focused row's visible columns (tab-separated) |
 | **Diffs** | `←` / `→` on a file, or `Enter` / `Space` | Fold or unfold the file |
+| **Diffs** | `V` on a file | Mark the file viewed, or not |
 | **Diffs** | `Tab`, then `↓` or `↑` | Go into the file's lines |
 | **Diffs** | `↑` / `↓` / `Home` / `End` on a line | Move by line |
 | **Diffs** | `←` / `→` on a line | Scroll long lines sideways |

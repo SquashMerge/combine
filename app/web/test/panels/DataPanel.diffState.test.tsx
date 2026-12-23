@@ -268,3 +268,49 @@ it('40: folds, wraps and scrolls greyed content after a failed refresh', async (
   read(2, 40);
   expect(kept().place!.line).toMatchObject({ n: 40 });
 });
+
+const control = (index: number) => rowNamed(index).querySelector<HTMLButtonElement>('h3 > button[aria-pressed]')!;
+const viewed = (index: number) => control(index).getAttribute('aria-pressed') === 'true';
+const mark = (index: number) => {
+  fireEvent.click(control(index));
+  settle();
+};
+
+it('13: brings the marks back when the panel shows another pull request and then the first again', async () => {
+  const panel = mount();
+  await panel.pull(range(0, 3));
+  mark(1);
+  panel.show({ resultId: '20' });
+  await panel.pull(range(6, 8));
+  expect([6, 7].map(viewed)).toEqual([false, false]);
+  mark(6);
+  panel.show({ resultId: '30' });
+  await panel.pull(range(0, 3));
+  expect([0, 1].map(viewed)).toEqual([false, true]);
+  expect([0, 1].map(expanded)).toEqual(['true', 'false']);
+});
+
+it('14: brings the marks back after a tab switch, a restart and stored state that arrives late', async () => {
+  const panel = mount();
+  await panel.pull(range(0, 3));
+  mark(1);
+  panel.unmount();
+  const stored = panel.saved()!;
+  expect(stored.sites['']!.diff).toEqual({ viewed: [expect.stringMatching(/^[0-9a-f]{8}$/)] });
+  const back = async (first: Shown, late?: Shown) => {
+    const again = mount(first);
+    await again.pull(range(0, 3));
+    if (late !== undefined) {
+      expect(viewed(1)).toBe(false);
+      again.show(late);
+      settle();
+    }
+    expect([0, 1].map(viewed)).toEqual([false, true]);
+    expect([0, 1].map(expanded)).toEqual(['true', 'false']);
+    again.unmount();
+    forgetPanelView(HOST, SPACE, PANEL);
+  };
+  await back({});
+  await back({ storedView: stored });
+  await back({ storedView: undefined }, { storedView: stored });
+});

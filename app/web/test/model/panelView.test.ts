@@ -241,3 +241,36 @@ describe('a diff list\'s stored state (row 28)', () => {
     expect(withoutFolds({ version: 1, kind: 'k', sites: { '': { diff: { folds } } } })).toBeNull();
   });
 });
+
+describe('viewed marks', () => {
+  const mark = (i: number) => i.toString(16).padStart(8, '0');
+  const marks = (count: number) => Array.from({ length: count }, (_, i) => mark(i));
+  const stored = (entry: JsonObject | null) => entry!.sites as Record<string, { diff?: unknown; place?: unknown }>;
+
+  it('15: stores the newest 500, and drops what is not one', () => {
+    const entry = serializePanelView('k', new Map([['', site({ diff: { viewed: marks(501) } })]]));
+    const kept = marks(501).slice(1);
+    expect(stored(entry)['']!.diff).toEqual({ viewed: kept });
+    expect(JSON.stringify(kept)).toHaveLength(5_501);
+    expect(parsePanelView(entry)!.sites.get('')!.site.diff).toEqual({ viewed: kept });
+    const read = (viewed: unknown) => parsePanelView({ version: 1, kind: 'k', sites: { '': { query: 'q', diff: { viewed } } } })!
+      .sites.get('')!.site.diff;
+    expect(read([1, 'x', mark(7).toUpperCase().replace('7', 'G'), mark(3)])).toEqual({ viewed: [mark(3)] });
+    expect(read('00000003')).toBeUndefined();
+  });
+
+  it('16: drops folds and marks before any place from an entry over its limit', () => {
+    const sites = new Map(['a', 'b', 'c', 'd'].map((path) => [path, site({
+      diff: { wrap: true, folds: [['src/a.ts', 0]], viewed: marks(500) }, ...moved(place),
+    })]));
+    for (const part of Object.values(stored(serializePanelView('k', sites)))) {
+      expect(part.diff).toEqual({ wrap: true });
+      expect(part.place).toBeDefined();
+    }
+  });
+
+  it('17: takes the marks out of an entry that has no folds', () => {
+    const entry = serializePanelView('k', new Map([['', site({ diff: { viewed: marks(3) }, ...moved(place) })]]))!;
+    expect(stored(withoutFolds(entry))).toEqual({ '': { place: { key: 'c', index: 2, offset: -10, left: 4 } } });
+  });
+});

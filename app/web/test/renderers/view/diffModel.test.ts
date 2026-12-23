@@ -7,6 +7,7 @@ import {
   isLarge,
   type LineRow,
   parseDiff,
+  viewedMark,
 } from '../../../src/renderers/view/diffModel';
 
 const patchOf = (...lines: string[]): string => lines.map((line) => `${line}\n`).join('');
@@ -259,5 +260,45 @@ describe('the parser model', () => {
     expect(file.digits).toBe(5);
     expect(displayRows(file, 'one')).toHaveLength(28_000);
     expect(displayRows(file, 'two')).toHaveLength(14_000);
+  });
+});
+
+describe('the viewed mark', () => {
+  const node = (patch: string, more: object = {}) => ({ path: 'src/sum.ts', patch, ...more });
+  const mark = (...lines: string[]) => viewedMark(node(patchOf(...lines)));
+  const same = mark(...HEAD, ...HUNK);
+
+  it('1: is the same for other hunk text and for longer IDs of the same blobs', () => {
+    expect(same).toMatch(/^[0-9a-f]{8}$/);
+    expect(mark(...HEAD, '@@ -1,1 +1,1 @@', '-a', '+index 3333333..4444444')).toBe(same);
+    expect(mark('index 11111119abc..22222229abc 100644', ...HUNK)).toBe(same);
+    expect(viewedMark(node(patchOf(...HEAD, ...HUNK).replaceAll('\n', '\r\n')))).toBe(same);
+  });
+
+  it('2: is another for another ID, mode or path', () => {
+    const others = [
+      mark('index 1111112..2222222 100644', ...HUNK),
+      mark('index 1111111..2222223 100644', ...HUNK),
+      mark('index 1111111..2222222 100755', ...HUNK),
+      mark('old mode 100644', 'new mode 100755', 'index 1111111..2222222', ...HUNK),
+      viewedMark(node(patchOf(...HEAD, ...HUNK), { path: 'src/other.ts' })),
+    ];
+    expect(new Set([same, ...others]).size).toBe(6);
+  });
+
+  it('3: is another for a cut patch or a binary file with a new ID', () => {
+    const cut = (id: string) => viewedMark(node(`index 1111111..${id} 100644\n@@ -1,9 +1,9 @@\n a`, { truncated: true }));
+    expect(cut('2222222')).not.toBe(cut('3333333'));
+    const binary = (id: string) => mark(`index 1111111..${id} 100644`, 'Binary files a/x and b/x differ');
+    expect(binary('2222222')).not.toBe(binary('3333333'));
+  });
+
+  it('4: counts the whole patch, the status and the counts without an index line', () => {
+    const bare = (patch: string, more: object = {}) => viewedMark(node(patch, { status: 'Modified', additions: 1, ...more }));
+    const patch = patchOf('old mode 100644', 'new mode 100755', '@@ -1,1 +1,1 @@', '-a', '+b');
+    expect(bare(patch)).toBe(bare(patch));
+    const all = [bare(patch), bare(patch.replace('+b', '+c')), bare(patch, { additions: 2 }), bare(patch, { deletions: 1 }),
+      bare(patch, { status: 'Renamed' })];
+    expect(new Set(all).size).toBe(5);
   });
 });

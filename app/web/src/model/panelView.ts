@@ -13,6 +13,9 @@ export const ROW_KEY_MAX_CHARS = 512;
 /** A diff's stored folds; the oldest go first. */
 export const FOLDS_MAX_ENTRIES = 200;
 export const FOLDS_MAX_CHARS = 6_144;
+/** A diff's stored viewed marks; the oldest go first. */
+export const VIEWED_MAX_ENTRIES = 500;
+const VIEWED_MARK = /^[0-9a-f]{8}$/;
 const FILE_ID_MAX_CHARS = 300;
 /** The native records table's site; no View node path is this. */
 export const NATIVE_SITE = 'records';
@@ -52,6 +55,8 @@ export interface DiffView {
   all?: 'folded' | 'open';
   /** The steps open, by path, of files that differ from that; 0 is folded. Oldest first. */
   folds?: readonly (readonly [string, number])[];
+  /** The marks of the files viewed, which hold for one diff of a file each. Oldest first. */
+  viewed?: readonly string[];
 }
 
 /** What one table or list of a panel keeps. */
@@ -120,13 +125,16 @@ function boundedFolds(folds: DiffView['folds'] & {}): [string, number][] {
 
 function parseDiffView(value: unknown): DiffView | undefined {
   if (!isObject(value)) return undefined;
-  const { wrap, all, folds } = value;
+  const { wrap, all, folds, viewed } = value;
   const entries = Array.isArray(folds) ? folds.filter((entry): entry is [string, number] => Array.isArray(entry)
     && entry.length === 2 && typeof entry[0] === 'string' && entry[0] !== '' && whole(entry[1])) : [];
+  const marks = Array.isArray(viewed)
+    ? viewed.filter((mark): mark is string => typeof mark === 'string' && VIEWED_MARK.test(mark)) : [];
   const diff: DiffView = {
     ...(wrap === true ? { wrap: true as const } : {}),
     ...(all === 'folded' || all === 'open' ? { all } : {}),
     ...(entries.length > 0 ? { folds: boundedFolds(entries) } : {}),
+    ...(marks.length > 0 ? { viewed: marks.slice(-VIEWED_MAX_ENTRIES) } : {}),
   };
   return Object.keys(diff).length === 0 ? undefined : diff;
 }
@@ -207,7 +215,7 @@ export function serializePanelView(kind: string | null, sites: ReadonlyMap<strin
     value === null || JSON.stringify(value).length <= PANEL_VIEW_MAX_CHARS;
   let out = entry();
   if (fits(out)) return out;
-  // Folds go first, so they never push out a place.
+  // Folds and viewed marks go first, so they never push out a place.
   for (const part of Object.values(parts)) dropFolds(part);
   out = entry();
   if (fits(out)) return out;
@@ -229,14 +237,15 @@ export function serializePanelView(kind: string | null, sites: ReadonlyMap<strin
   return fits(out) ? out : null;
 }
 
+/** Drops the folds and the viewed marks. */
 function dropFolds(part: JsonObject): void {
   if (!isObject(part.diff)) return;
-  const { folds: _folds, ...diff } = part.diff;
+  const { folds: _folds, viewed: _viewed, ...diff } = part.diff;
   if (Object.keys(diff).length > 0) part.diff = diff;
   else delete part.diff;
 }
 
-/** A stored entry with no diff's folds; null if nothing else was in it, the same object if it had none. */
+/** A stored entry with no diff's folds or viewed marks; null if nothing else was in it, the same object if it had none. */
 export function withoutFolds(entry: JsonObject): JsonObject | null {
   if (!isObject(entry.sites)) return entry;
   const sites = emptyDict<JsonObject>();
@@ -244,7 +253,7 @@ export function withoutFolds(entry: JsonObject): JsonObject | null {
   for (const [path, raw] of Object.entries(entry.sites)) {
     if (!isObject(raw)) continue;
     const part = { ...raw };
-    changed ||= isObject(part.diff) && part.diff.folds !== undefined;
+    changed ||= isObject(part.diff) && (part.diff.folds !== undefined || part.diff.viewed !== undefined);
     dropFolds(part);
     if (Object.keys(part).length > 0) sites[path] = part;
   }
