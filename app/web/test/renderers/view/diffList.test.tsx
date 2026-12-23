@@ -195,6 +195,61 @@ it('9a: gives the focus back to the row from the sideways strip, and from lines 
   }
 });
 
+it('9a: takes no focus on the strip, which a press on its scrollbar focuses with no click', () => {
+  sizes();
+  render(show([file(0, 1, { patch: added(1, 'x'.repeat(300)) })]));
+  const strip = row(0).querySelector<HTMLElement>('.combine-view__diff-scroll')!;
+  fireEvent.mouseDown(strip);
+  act(() => strip.focus());
+  fireEvent.mouseUp(strip);
+  expect(document.activeElement).toBe(row(0));
+  key(row(0), 'ArrowLeft');
+  expect(header(0).getAttribute('aria-expanded')).toBe('false');
+});
+
+it('9a: hands the focus back to the row after a drag that leaves the lines', () => {
+  sizes();
+  render(show([file(0), file(1)]));
+  const region = row(0).querySelector<HTMLElement>('.combine-view__diff-body')!;
+  fireEvent.mouseDown(lineRows(row(0))[0]!);
+  act(() => region.focus());
+  fireEvent.mouseUp(document.body);
+  expect(document.activeElement).toBe(row(0));
+});
+
+it('30: runs no row click for a drag from a line that ends on its own header', () => {
+  sizes();
+  const send = vi.fn();
+  const copy = [{ type: 'copy', value: '/path' }];
+  render(show([file(0)], { node: 'list', item: FILE, on: { click: copy } }, { enabled: () => true, send }));
+  const text = row(0).querySelector('.combine-view__diff-text')!.firstChild!;
+  const file0 = row(0).querySelector<HTMLElement>('.combine-view__diff')!;
+  fireEvent.mouseDown(text.parentElement!);
+  select(text, row(0).querySelector('h3')!, 0, 0);
+  fireEvent.mouseUp(row(0).querySelector('h3')!);
+  // The click of a press and a release apart lands on what holds both.
+  fireEvent.click(file0, { detail: 1 });
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('31: selects and copies one side of a two-column diff, the side pressed', () => {
+  geometry({ height: HEIGHT, width: 1_000, size: (_index, item) => laidOut(item) });
+  render(show([file(0, 3, { patch: '@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n' })]));
+  const texts = (side: string) =>
+    [...row(0).querySelectorAll(`.combine-view__diff-code[data-side="${side}"] .combine-view__diff-text`)];
+  for (const [side, copied] of [['old', 'one\ntwo\nthree'], ['new', 'one\n2\nthree']] as const) {
+    const [first, , last] = texts(side);
+    fireEvent.mouseDown(first!);
+    expect(document.documentElement.dataset.diffSide).toBe(side);
+    select(first!.firstChild!, last!.firstChild!, 0, last!.textContent!.length);
+    let written = '';
+    fireEvent.copy(first!, { clipboardData: { setData: (_type: string, data: string) => { written = data; } } });
+    expect(written).toBe(copied);
+  }
+  fireEvent.mouseDown(header(0));
+  expect(document.documentElement.dataset.diffSide).toBeUndefined();
+});
+
 it('9a: folds by its keys on greyed content, which runs no action', () => {
   sizes();
   const send = vi.fn();

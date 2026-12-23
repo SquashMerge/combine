@@ -7,7 +7,7 @@ import { serializeTableView } from '../model/tableView';
 /** What this run wrote for one site, or has saved for it, in two parts. */
 interface Written {
   /** `table` is the entry to store for `view`, null for a site that has none. */
-  layout?: Pick<SiteView, 'view' | 'sort' | 'query'> & { table: JsonObject | null };
+  layout?: Pick<SiteView, 'view' | 'sort' | 'query' | 'diff'> & { table: JsonObject | null };
   /** A position the user has not moved is given back only within the `mount` that wrote it. */
   position?: Pick<SiteView, 'place' | 'moved'> & { mount: symbol };
 }
@@ -34,12 +34,13 @@ const siteKey = (kind: string | null, path: string): string => JSON.stringify([k
 /** Whether two places are the same as stored; `order` is not stored. */
 function samePlace(a: RowPlace | null, b: RowPlace | null): boolean {
   if (a === null || b === null) return a === b;
-  return a.key === b.key && a.index === b.index && a.offset === b.offset && a.left === b.left && a.top === b.top;
+  return a.key === b.key && a.index === b.index && a.offset === b.offset && a.left === b.left && a.top === b.top
+    && JSON.stringify(a.line) === JSON.stringify(b.line);
 }
 
 /** A native table's columns are stored apart, so its view is no part of its site. */
 const layoutText = (site: SiteView, columns: readonly Column[] | null): string =>
-  JSON.stringify([columns === null ? null : site.view, site.sort, site.query]);
+  JSON.stringify([columns === null ? null : site.view, site.sort, site.query, site.diff ?? null]);
 
 /** The sites of one mounted panel: what they keep, and which of them are returning to a place. */
 export class PanelSites {
@@ -156,7 +157,7 @@ export class PanelSites {
     if (this.stored?.kind !== panel.kind) return;
     for (const [path, { site, table }] of this.stored.sites) {
       const written: Written = { ...panel.sites.get(path) };
-      written.layout ??= { view: site.view, sort: site.sort, query: site.query, table };
+      written.layout ??= { view: site.view, sort: site.sort, query: site.query, diff: site.diff, table };
       if (site.moved && written.position?.moved !== true) {
         written.position = { place: site.place, moved: true, mount: this.mount };
       }
@@ -183,8 +184,11 @@ export class PanelSites {
       : undefined;
     const layout = run?.layout ?? kept;
     if (layout === undefined && position === undefined) return undefined;
-    const { view, sort, query } = layout ?? emptySite();
-    return { view, sort, query, place: position?.place ?? null, moved: position?.moved ?? false };
+    const { view, sort, query, diff } = layout ?? emptySite();
+    return {
+      view, sort, query, place: position?.place ?? null, moved: position?.moved ?? false,
+      ...(diff === undefined ? {} : { diff }),
+    };
   }
 
   private write(kind: string | null, path: string, next: SiteView, columns: readonly Column[] | null): void {
@@ -209,7 +213,7 @@ export class PanelSites {
     const written: Written = { ...panel.sites.get(path) };
     if (layout) {
       const table = columns === null ? null : serializeTableView(next.view, columns);
-      written.layout = { view: next.view, sort: next.sort, query: next.query, table };
+      written.layout = { view: next.view, sort: next.sort, query: next.query, diff: next.diff, table };
     }
     if (position) written.position = { place: next.place, moved: next.moved, mount: this.mount };
     panel.sites.set(path, written);

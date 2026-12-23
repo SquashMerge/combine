@@ -5,7 +5,39 @@ export const HEIGHT = 112;
 export const ROW = 28;
 
 /** jsdom lays nothing out: sizes for a View's scrollers, and boxes for list rows and diff chunks. */
-export function geometry({ observe = true, height = HEIGHT, width = 640, size = () => ROW, chunk, clamp = false }: {
+/**
+ * Where a diff's header, lines and chunks sit within their list row, stacked as the stylesheet
+ * stacks them: a 28px header, 24px fold lines, 18px rows unless `line` says otherwise.
+ */
+export function diffBox(element: HTMLElement, line: (row: HTMLElement) => number): { top: number; height: number } | null {
+  const file = element.closest<HTMLElement>('.combine-view__diff');
+  if (file === null) return null;
+  const header = file.querySelector('h3') === null ? 0 : 28;
+  if (element.tagName === 'H3') return { top: 0, height: header };
+  const rowHeight = (row: Element) => row.classList.contains('combine-view__diff-fold') ? 24 : line(row as HTMLElement);
+  let top = header;
+  const parts = [...file.querySelector('.combine-view__diff-lines')?.children ?? []];
+  if (element === file) {
+    const last = parts.at(-1) as HTMLElement | undefined;
+    const box = last === undefined ? null : diffBox(last, line);
+    const more = file.querySelector('.combine-view__diff-more') === null ? 0 : 36;
+    return { top: 0, height: (box === null ? header : box.top + box.height) + more };
+  }
+  for (const part of parts) {
+    const spacer = parseFloat((part as HTMLElement).style.height);
+    const rows = Number.isFinite(spacer) ? [] : [...part.children];
+    const height = Number.isFinite(spacer) ? spacer : rows.reduce((sum, row) => sum + rowHeight(row), 0);
+    if (part === element) return { top, height };
+    for (const row of rows) {
+      if (row === element) return { top, height: rowHeight(row) };
+      top += rowHeight(row);
+    }
+    if (rows.length === 0) top += height;
+  }
+  return null;
+}
+
+export function geometry({ observe = true, height = HEIGHT, width = 640, size = () => ROW, chunk, clamp = false, line }: {
   observe?: boolean;
   height?: number;
   width?: number;
@@ -13,6 +45,8 @@ export function geometry({ observe = true, height = HEIGHT, width = 640, size = 
   chunk?: (index: number, element: HTMLElement) => number;
   /** Keep a list's scroll within its rows, as a browser does when they shrink. */
   clamp?: boolean;
+  /** Lay out a list's diffs, giving each line row this height. */
+  line?: (row: HTMLElement) => number;
 } = {}) {
   const dimensions = { height, width };
   const observers = new Map<ResizeObserverCallback, Set<Element>>();
@@ -68,6 +102,14 @@ export function geometry({ observe = true, height = HEIGHT, width = 640, size = 
         const host = this.parentElement!.parentElement!;
         return new DOMRect(0, parseFloat(this.style.top) - host.scrollTop, dimensions.width,
           size(Number(this.dataset.viewIndex), this));
+      }
+      const item = line === undefined ? null : this.closest<HTMLElement>('li.combine-view__list-item');
+      if (line !== undefined && item !== null) {
+        const box = this === item ? null : diffBox(this, line);
+        if (box !== null) {
+          const host = item.parentElement!.parentElement!;
+          return new DOMRect(0, parseFloat(item.style.top) - host.scrollTop + box.top, dimensions.width, box.height);
+        }
       }
       if (chunk !== undefined && this.classList.contains('combine-view__diff-chunk')) {
         return new DOMRect(0, 0, dimensions.width, chunk(Number(this.dataset.chunk), this));

@@ -10,6 +10,7 @@ import { DetailModal } from '../../src/shell/DetailModal';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { HOST_A } from '../support/snapshots';
 import { FakeResizeObserver } from '../support/terminalDom';
+import { diffBox, geometry } from '../support/viewGeometry';
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -53,6 +54,39 @@ function result(source: DetailView, records: JsonObject[], extra: Record<string,
     result: parseResult({ schema: recordType, records, ...extra })!, appended: zero, linesDropped: zero,
   };
 }
+
+it('32b: keeps the line through wrap in the modal, and starts from the defaults when reopened', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const records = [{ path: 'src/config.ts', patch: widePatch, truncated: false }];
+  const lineHeight = (row: HTMLElement) => (row.closest('[data-wrap]') === null ? 18 : 36);
+  for (let opening = 0; opening < 2; opening += 1) {
+    const modal = renderModal([diff]);
+    const sized = geometry({
+      height: 160, width: 440, line: lineHeight, size: (_index, row) => {
+        const last = row.querySelector('.combine-view__diff-lines')?.lastElementChild as HTMLElement | null | undefined;
+        const box = last == null ? null : diffBox(last, lineHeight);
+        return box === null ? 28 : box.top + box.height;
+      },
+    });
+    await modal.draw(diff, 'diff', records);
+    const wrap = await screen.findByRole('button', { name: 'Wrap long lines' });
+    expect(wrap.getAttribute('aria-pressed')).toBe('false');
+    const list = screen.getByTestId<HTMLDivElement>('view-list');
+    const line = () => list.querySelector<HTMLElement>('.combine-view__diff-row[data-new-line="30"]')!;
+    const settle = () => { for (let pass = 0; pass < 3; pass += 1) sized.notify(); };
+    settle();
+    list.scrollTop = line().getBoundingClientRect().top - 28;
+    fireEvent.scroll(list);
+    settle();
+    expect(line().getBoundingClientRect().top).toBe(28);
+    fireEvent.click(wrap);
+    settle();
+    expect(wrap.getAttribute('aria-pressed')).toBe('true');
+    expect(line().getBoundingClientRect().top).toBe(28);
+    modal.unmount();
+    vi.restoreAllMocks();
+  }
+});
 
 function renderModal(views: readonly DetailView[]) {
   vi.stubGlobal('ResizeObserver', FakeResizeObserver);

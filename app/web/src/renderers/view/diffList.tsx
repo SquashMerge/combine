@@ -1,8 +1,10 @@
 /** What a list that draws diffs keeps for them, and what every diff on the page shares. */
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
+import type { LinePlace } from '../../model/panelView';
 import type { BoundDiff, BoundNode } from './binder';
-import { CHUNK_ROWS, isLarge, lineCount, STEP_ROWS } from './diffModel';
+import { CHUNK_ROWS, displayRows, isLarge, lineCount, parseDiff, STEP_ROWS } from './diffModel';
+import type { Columns, DiffFile, DisplayRow } from './diffModel';
 import { ViewSitesContext } from './viewSites';
 
 export const LINE_HEIGHT = 18;
@@ -32,7 +34,7 @@ export interface DiffRowValue {
   active: boolean;
   /** The row is a file the list folds by its keys, so its header button is no tab stop. */
   fileRow: boolean;
-  /** The list's width in a list that fills its panel; null where a diff measures its own box. */
+  /** The list's border-box width in a list that fills its panel; null where a diff measures its own box. */
   width: number | null;
   /** The part of this row near the viewport, or null while the list has no height. */
   near: Near | null;
@@ -40,6 +42,97 @@ export interface DiffRowValue {
   setSteps(key: string, steps: number, file: HTMLElement): void;
   /** How far each file is scrolled sideways, for as long as the list is mounted. */
   sideways: Map<string, number>;
+  wrap: boolean;
+  /** The line being read, whose chunk stays mounted. */
+  reading: RefObject<Reading | null>;
+  /** A strip was scrolled, which changes what is kept of the place. */
+  movedSideways(): void;
+}
+
+/** The line a list of diffs holds in place while heights change around it. */
+export interface Reading extends LinePlace {
+  /** The file's path, or its node's where it has none, and the row it was in. */
+  key: string;
+  index: number;
+  /** Where that row sat in the viewport. */
+  rowOffset: number;
+  /** The list's scroll when both offsets were taken. */
+  at: number;
+}
+
+/** A line row as read off the screen. */
+export type SeenLine = Omit<Reading, 'index' | 'rowOffset' | 'at'>;
+
+const parsed = new WeakMap<BoundDiff, DiffFile>();
+
+export function parsedFile(node: BoundDiff): DiffFile {
+  let file = parsed.get(node);
+  if (file === undefined) {
+    file = parseDiff(node.patch, node.truncated === true);
+    parsed.set(node, file);
+  }
+  return file;
+}
+
+/** The first row with the line, since a custom record's patch can repeat one. */
+export function lineIndex(rows: readonly DisplayRow[], line: LinePlace): number {
+  return rows.findIndex((row) => row.type === 'line' && row.section === line.section && row[line.side]?.n === line.n);
+}
+
+export function columnsAt(width: number): Columns {
+  return width >= WIDE_WIDTH ? 'two' : 'one';
+}
+
+/** The steps that draw the line, for a file in that many columns. */
+export function stepsFor(node: BoundDiff, line: LinePlace, columns: Columns): number {
+  const at = lineIndex(displayRows(parsedFile(node), columns), line);
+  return at < 0 ? 0 : Math.floor(at / STEP_ROWS) + 1;
+}
+
+const LINE_ROWS = '.combine-view__diff-row[data-old-line], .combine-view__diff-row[data-new-line]';
+
+function seenLine(file: HTMLElement, line: HTMLElement, hostTop: number): SeenLine | null {
+  const { id, key } = file.dataset;
+  if (!id || key === undefined) return null;
+  const side = line.dataset.newLine === undefined ? 'old' : 'new';
+  return {
+    key, id, side, n: Number(side === 'new' ? line.dataset.newLine : line.dataset.oldLine),
+    section: Number(line.dataset.section ?? 0), offset: line.getBoundingClientRect().top - hostTop,
+  };
+}
+
+/** The last line mounted of a file, which is the one above its button for more. */
+export function lastLine(file: HTMLElement, hostTop: number): SeenLine | null {
+  const lines = file.querySelectorAll<HTMLElement>(LINE_ROWS);
+  const line = lines[lines.length - 1];
+  return line === undefined ? null : seenLine(file, line, hostTop);
+}
+
+/** The first line of the row in sight under a file's header, if one is mounted. */
+export function lineOnScreen(row: Element, hostTop: number, hostBottom: number): SeenLine | null {
+  for (const file of row.querySelectorAll<HTMLElement>('.combine-view__diff')) {
+    const header = file.querySelector('h3');
+    const edge = hostTop + (header?.getBoundingClientRect().height ?? 0);
+    const lines = file.querySelectorAll<HTMLElement>(LINE_ROWS);
+    let low = 0;
+    let high = lines.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (lines[middle]!.getBoundingClientRect().bottom > edge + 0.5) high = middle;
+      else low = middle + 1;
+    }
+    const line = lines[low];
+    const seen = line === undefined ? null : seenLine(file, line, hostTop);
+    if (seen === null) continue;
+    return seen.offset >= hostBottom - hostTop ? null : seen;
+  }
+  return null;
+}
+
+export function findLine(row: Element, key: string, line: LinePlace): HTMLElement | null {
+  const file = [...row.querySelectorAll<HTMLElement>('.combine-view__diff')].find((each) => each.dataset.key === key);
+  const rows = file?.querySelectorAll<HTMLElement>(`.combine-view__diff-row[data-${line.side}-line="${line.n}"]`);
+  return [...rows ?? []].find((each) => Number(each.dataset.section ?? 0) === line.section) ?? null;
 }
 
 export const DiffRowContext = createContext<DiffRowValue | undefined>(undefined);
@@ -181,6 +274,18 @@ export function useSelectionEnds(
   return enabled ? held : NONE;
 }
 
+const sideOf = (node: Node | null): string | undefined =>
+  (node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>('[data-side]')?.dataset.side;
+
+/** A press on one side of a two-column diff makes the other unselectable until the next press. */
+function pressSide(event: Event): void {
+  const side = sideOf(event.target instanceof Node ? event.target : null);
+  const root = document.documentElement;
+  if (side === undefined) delete root.dataset.diffSide;
+  // Shift extends the selection there is.
+  else if (!(event instanceof MouseEvent && event.shiftKey)) root.dataset.diffSide = side;
+}
+
 /** The selected part of each code cell, one line each: never a number, a sign or a note. */
 function selectedCode(selection: Selection): string | null {
   // A selection that only passes over a diff, from outside it to outside it, is the browser's to copy.
@@ -190,8 +295,11 @@ function selectedCode(selection: Selection): string | null {
     || !(inDiff(selection.anchorNode) || inDiff(selection.focusNode))) return null;
   const selected = selection.getRangeAt(0);
   const lines: string[] = [];
-  for (const cell of document.querySelectorAll('.combine-view__diff-code')) {
-    if (!selected.intersectsNode(cell)) continue;
+  // In two columns, the side the selection began on.
+  const side = sideOf(selection.anchorNode) ?? sideOf(selection.focusNode);
+  for (const cell of document.querySelectorAll<HTMLElement>('.combine-view__diff-code')) {
+    if (!selected.intersectsNode(cell) || cell.dataset.filler !== undefined
+      || (side !== undefined && cell.dataset.side !== undefined && cell.dataset.side !== side)) continue;
     const part = document.createRange();
     part.selectNodeContents(cell);
     if (part.compareBoundaryPoints(Range.START_TO_START, selected) < 0) {
@@ -219,18 +327,25 @@ function copyCode(event: ClipboardEvent): void {
 
 let diffs = 0;
 
-/** One listener for every diff on the page, since a selection can span several. */
+/** One set of listeners for every diff on the page, since a selection can span several. */
 export function useDiffCopy(): void {
   useEffect(() => {
-    if (diffs === 0) document.addEventListener('copy', copyCode);
+    if (diffs === 0) {
+      document.addEventListener('copy', copyCode);
+      document.addEventListener('mousedown', pressSide, true);
+    }
     diffs += 1;
     return () => {
       diffs -= 1;
-      if (diffs === 0) document.removeEventListener('copy', copyCode);
+      if (diffs > 0) return;
+      document.removeEventListener('copy', copyCode);
+      document.removeEventListener('mousedown', pressSide, true);
+      delete document.documentElement.dataset.diffSide;
     };
   }, []);
 }
 
+const WRAP = 'M1.5 3h11M1.5 7h8.5a2 2 0 0 1 0 4H7.5M9 9.5L7.5 11 9 12.5';
 const FOLD_ALL = 'M1.5 7h11M4.5 1.75L7 4.25l2.5-2.5M4.5 12.25L7 9.75l2.5 2.5';
 const UNFOLD_ALL = 'M1.5 7h11M4.5 4.25L7 1.75l2.5 2.5M4.5 9.75L7 12.25l2.5-2.5';
 
@@ -244,11 +359,13 @@ export function DiffIcon({ d }: { d: string }) {
 }
 
 /** The line above a list that fills its panel. The panel's status, if it has one, sits on it. */
-export function DiffToolbar({ path, count, open, onFoldAll }: {
+export function DiffToolbar({ path, count, open, wrap, onWrap, onFoldAll }: {
   path: string;
   count: number;
   /** A file is open, so the button folds. */
   open: boolean;
+  wrap: boolean;
+  onWrap(): void;
   onFoldAll(): void;
 }) {
   const context = useContext(ViewSitesContext);
@@ -264,6 +381,10 @@ export function DiffToolbar({ path, count, open, onFoldAll }: {
         <span className="combine-view__diff-count">{count === 1 ? '1 file' : `${count} files`}</span>
         <span className="combine-view__diff-status" ref={slot} data-loaded-copy="More files can be loaded." />
       </span>
+      <button type="button" className="combine-view__diff-tool" aria-label="Wrap long lines" aria-pressed={wrap}
+        title={wrap ? 'Scroll long lines sideways' : 'Wrap long lines'} onClick={onWrap}>
+        <DiffIcon d={WRAP} />
+      </button>
       <button type="button" className="combine-view__diff-tool" aria-label={label} title={label} onClick={onFoldAll}>
         <DiffIcon d={open ? FOLD_ALL : UNFOLD_ALL} />
       </button>

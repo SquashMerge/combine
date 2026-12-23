@@ -173,6 +173,40 @@ it.each([
   expect(row.querySelector('.combine-view__diff-code')!.textContent).not.toContain(chip);
 });
 
+/** Each two-column row as its sides: number, sign and code, or nothing where the side is filler. */
+function sides(root: ParentNode): [string, string][] {
+  return all(root, '.combine-view__diff-row').map((row) => (['old', 'new'] as const).map((side) => {
+    const part = (name: string) => row.querySelector<HTMLElement>(`.combine-view__diff-${name}[data-side="${side}"]`)!;
+    if (part('code').dataset.filler !== undefined) return 'filler';
+    return `${part('num').dataset.n} ${part('sign').dataset.s ?? ' '} ${part('code').textContent}`;
+  }) as [string, string]);
+}
+
+it('2: keeps the pairs of an uneven block level in two columns, with filler opposite the rest', () => {
+  const { container } = draw({
+    path: 'x', patch: patch('@@ -12,3 +12,4 @@', ' sum', '-tax 0.2', '+tax rate', '+log', ' return', ''),
+  }, { width: 1_000 });
+  expect(container.querySelector<HTMLElement>('.combine-view__diff')!.dataset.layout).toBe('two');
+  expect(sides(container)).toEqual([
+    ['12   sum', '12   sum'],
+    ['13 ~ tax 0.2', '13 ~ tax rate'],
+    ['filler', '14 + log'],
+    ['14   return', '15   return'],
+  ]);
+  expect(screen.getByRole('group', { name: 'Changed, old line 13: tax 0.2, new line 13: tax rate' })).toBeTruthy();
+  expect(all(container, '.combine-view__diff-row[data-first]').map((row) => row.dataset.kind))
+    .toEqual(['context', 'changed', 'added', 'context']);
+});
+
+it('22b: keeps the missing final newline note on its side in two columns, with filler opposite', () => {
+  const { container } = draw(
+    { path: 'x', patch: patch('@@ -1 +1 @@', '-a', '\\ No newline at end of file', '+b', '') }, { width: 1_000 },
+  );
+  const note = container.querySelector<HTMLElement>('.combine-view__diff-note')!;
+  expect(note.querySelector<HTMLElement>('span[data-side="old"]')!.textContent).toBe('No newline at end of file');
+  expect(note.querySelector<HTMLElement>('.combine-view__diff-filler')!.dataset.side).toBe('new');
+});
+
 it('22a: notes a missing final newline under its line in one column', () => {
   const { container } = draw({ path: 'x', patch: patch('@@ -1 +1 @@', '-a', '\\ No newline at end of file', '+b', '') });
   expect(lines(container)).toEqual(['1 _ ~− a', 'note: No newline at end of file', '_ 1 ~+ b']);

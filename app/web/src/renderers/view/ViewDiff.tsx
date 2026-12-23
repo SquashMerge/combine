@@ -6,12 +6,12 @@ import { memo, useCallback, useContext, useLayoutEffect, useMemo, useRef, useSta
 import type { CSSProperties, ReactElement } from 'react';
 import type { BoundDiff } from './binder';
 import {
-  DiffIcon, DiffRowContext, fileLabel, isRename, LINE_HEIGHT, nearWindow, NO_FOLDS, offsetWithin, openSteps,
-  sizeOf, useDiffCopy, useSelectionEnds, WIDE_WIDTH,
+  columnsAt, DiffIcon, DiffRowContext, fileLabel, isRename, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS,
+  offsetWithin, openSteps, parsedFile, sizeOf, useDiffCopy, useSelectionEnds,
 } from './diffList';
 import type { DiffFolds } from './diffList';
 import { CHUNK_ROWS, displayRows, parseDiff, STEP_ROWS } from './diffModel';
-import type { DiffFile, DisplayRow, LineRow } from './diffModel';
+import type { Columns, DiffFile, DisplayRow, LineRow, Side } from './diffModel';
 import './diff.css';
 
 const FOLD_HEIGHT = 24;
@@ -49,18 +49,24 @@ function shortPath(path: string, columns: number): string {
 
 const rowHeight = (row: DisplayRow): number => (row.type === 'fold' ? FOLD_HEIGHT : LINE_HEIGHT);
 
-const rowText = (row: DisplayRow): string =>
-  row.type === 'line' ? (row.new ?? row.old)?.text ?? '' : row.type === 'plain' ? row.text : '';
+/** What a row's code cells hold: both sides of a pair in two columns. */
+const rowTexts = (row: DisplayRow): string[] =>
+  row.type === 'line' ? [row.old?.text ?? '', row.new?.text ?? ''] : row.type === 'plain' ? [row.text] : [];
 
 function lineLabel(row: LineRow): string {
   const line = row.new ?? row.old;
+  const chip = row.chip === null ? '' : `, ${row.chip}`;
+  const room = LABEL_LENGTH - chip.length;
+  if (row.kind === 'changed' && row.old && row.new) {
+    const half = Math.floor(room / 2);
+    const before = `Changed, old line ${row.old.n}: ${row.old.text}`.slice(0, half);
+    return `${before}, ${`new line ${row.new.n}: ${row.new.text}`.slice(0, half - 2)}${chip}`;
+  }
   const side = row.old && row.new ? '' : row.old ? 'old ' : 'new ';
   const what = row.kind === 'added' ? 'Added, line'
     : row.kind === 'removed' ? 'Removed, line'
     : row.kind === 'changed' ? `Changed, ${side}line`
     : 'Line';
-  const chip = row.chip === null ? '' : `, ${row.chip}`;
-  const room = LABEL_LENGTH - chip.length;
   return `${`${what} ${line?.n}: ${line?.text}`.slice(0, room)}${chip}`;
 }
 
@@ -80,7 +86,25 @@ function foldText(skipped: number | null, heading: string): { label: string; nam
   };
 }
 
-function Row({ row }: { row: DisplayRow }): ReactElement {
+/** One side of a two-column line, or its filler: code, sign and number, outward from the code. */
+function cells(row: LineRow, side: Side): ReactElement[] {
+  const line = row[side];
+  const filler = line === null ? true : undefined;
+  const code = (
+    <span key={`${side}-code`} className="combine-view__diff-code" data-side={side} data-filler={filler}>
+      <span className="combine-view__diff-text">{line?.text}</span>
+    </span>
+  );
+  const mark = !line || row.kind === 'context' ? undefined
+    : row.kind === 'changed' ? '~' : side === 'old' ? '−' : '+';
+  const signCell = <span key={`${side}-sign`} className="combine-view__diff-sign" data-side={side}
+    data-filler={filler} data-s={mark} aria-hidden="true" />;
+  const number = <span key={`${side}-num`} className="combine-view__diff-num" data-side={side} data-filler={filler}
+    data-n={line?.n ?? undefined} aria-hidden="true" />;
+  return side === 'old' ? [code, signCell, number] : [number, signCell, code];
+}
+
+function Row({ row, columns, first }: { row: DisplayRow; columns: Columns; first: boolean }): ReactElement {
   switch (row.type) {
     case 'line':
     case 'plain': {
@@ -94,13 +118,20 @@ function Row({ row }: { row: DisplayRow }): ReactElement {
           data-old-line={line?.old?.n ?? undefined}
           data-new-line={line?.new?.n ?? undefined}
           data-section={row.section === 0 ? undefined : row.section}
+          data-first={first ? 'true' : undefined}
         >
+          {columns === 'two' ? (line ? [...cells(line, 'old'), ...cells(line, 'new')] : (
+            <span className="combine-view__diff-code"><span className="combine-view__diff-text">{rowTexts(row)[0]}</span></span>
+          )) : (
+          <>
           <span className="combine-view__diff-num" data-n={line?.old?.n ?? undefined} aria-hidden="true" />
           <span className="combine-view__diff-num" data-n={line?.new?.n ?? undefined} aria-hidden="true" />
           <span className="combine-view__diff-sign" data-s={line ? sign(line) : undefined} aria-hidden="true" />
           <span className="combine-view__diff-code">
-            <span className="combine-view__diff-text">{rowText(row)}</span>
+            <span className="combine-view__diff-text">{line ? (line.new ?? line.old)?.text : rowTexts(row)[0]}</span>
           </span>
+          </>
+          )}
           {line?.chip != null && <span className="combine-view__diff-chip" aria-hidden="true">{line.chip}</span>}
         </div>
       );
@@ -114,7 +145,14 @@ function Row({ row }: { row: DisplayRow }): ReactElement {
       );
     }
     case 'note':
-      return <div className="combine-view__diff-note"><span>{row.text}</span></div>;
+      return (
+        <div className="combine-view__diff-note">
+          <span data-side={columns === 'two' ? row.side ?? undefined : undefined}>{row.text}</span>
+          {columns === 'two' && row.side !== null && (
+            <span className="combine-view__diff-filler" data-side={row.side === 'old' ? 'new' : 'old'} aria-hidden="true" />
+          )}
+        </div>
+      );
     case 'cut':
       return <div className="combine-view__diff-cut"><span>{row.text}</span></div>;
   }
@@ -157,17 +195,28 @@ function chunksOf(rows: DisplayRow[]): Chunk[] {
   return chunks;
 }
 
-const ChunkRows = memo(function ChunkRows({ rows, index }: { rows: DisplayRow[]; index: number }) {
+const kindOf = (row: DisplayRow | undefined): string | undefined => (row?.type === 'line' ? row.kind : undefined);
+
+const ChunkRows = memo(function ChunkRows({ rows, index, columns, before }: {
+  rows: DisplayRow[];
+  index: number;
+  columns: Columns;
+  /** The kind of the row above the chunk, which says whether a run starts at its first. */
+  before: string | undefined;
+}) {
   return (
     <div className="combine-view__diff-chunk" data-chunk={index}>
       {/* By position: a custom record's patch can repeat an address. */}
-      {rows.map((row, at) => <Row key={at} row={row} />)}
+      {rows.map((row, at) => (
+        <Row key={at} row={row} columns={columns}
+          first={kindOf(row) !== (at === 0 ? before : kindOf(rows[at - 1]))} />
+      ))}
     </div>
   );
 });
 
-function rowsOf(file: DiffFile, binary: boolean): DisplayRow[] {
-  const rows = displayRows(file, 'one');
+function rowsOf(file: DiffFile, binary: boolean, columns: Columns): DisplayRow[] {
+  const rows = displayRows(file, columns);
   if (binary && !file.sections.some((section) => section.binary)) {
     rows.unshift({ type: 'note', section: 0, side: null, text: BINARY_NOTE });
   }
@@ -189,6 +238,11 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const [box, setBox] = useState({ bodyTop: 0, width: 0, top: 0, height: 0 });
   const alone = listed === undefined;
   const width = listed?.width ?? box.width;
+  const columns = columnsAt(width);
+  const two = columns === 'two';
+  const wrap = listed?.wrap === true;
+  const reading = listed?.reading.current;
+  const read = reading?.key === key ? reading : null;
   const measure = useCallback(() => {
     const element = root.current;
     if (element === null) return;
@@ -220,22 +274,45 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   // Nothing is parsed until the file first comes near the viewport.
   const entered = useRef(false);
   if (!folded && near !== null && near.to > near.from && near.to > bodyTop) entered.current ||= near.from < bodyTop + estimate;
+  if (!folded && read !== null) entered.current = true;
   const parse = entered.current && !folded && node.patch !== '';
-  const file = useMemo(
-    () => (parse ? parseDiff(node.patch, node.truncated === true) : null),
-    [parse, node.patch, node.truncated],
+  const file = useMemo(() => (parse ? parsedFile(node) : null), [parse, node]);
+  const rows = useMemo(
+    () => (file === null ? null : rowsOf(file, node.binary === true, columns)), [file, node.binary, columns],
   );
-  const rows = useMemo(() => (file === null ? null : rowsOf(file, node.binary === true)), [file, node.binary]);
   const count = rows === null ? 0 : Math.min(rows.length, steps * STEP_ROWS);
   const shown = useMemo(() => rows?.slice(0, count) ?? null, [rows, count]);
-  const chunks = useMemo(() => (shown === null ? [] : chunksOf(shown)), [shown]);
+  const parts = useMemo(() => (shown === null ? [] : chunksOf(shown)), [shown]);
+  // Wrapped lines take what they take: a mounted chunk is measured, any other counts one line a row.
+  const [sizes, setSizes] = useState<{ of: unknown; width: number; heights: ReadonlyMap<number, number> }>(
+    { of: null, width: 0, heights: new Map() },
+  );
+  const heights = wrap && sizes.of === rows && sizes.width === width ? sizes.heights : undefined;
+  let below = 0;
+  const chunks = heights === undefined ? parts : parts.map((part, index) => {
+    const chunk = { ...part, top: below, height: heights.get(index) ?? part.height };
+    below += chunk.height;
+    return chunk;
+  });
+  useLayoutEffect(() => {
+    if (!wrap) return;
+    let next: Map<number, number> | undefined;
+    for (const element of lines.current?.querySelectorAll<HTMLElement>('.combine-view__diff-chunk') ?? []) {
+      const index = Number(element.dataset.chunk);
+      const height = element.getBoundingClientRect().height;
+      if (height > 0 && heights?.get(index) !== height) (next ??= new Map(heights)).set(index, height);
+    }
+    if (next !== undefined) setSizes({ of: rows, width, heights: next });
+  });
   const held = useSelectionEnds(lines, 'data-chunk', !folded);
   useDiffCopy();
+  const readAt = read !== null && shown !== null ? lineIndex(shown, read) : -1;
+  const readChunk = readAt < 0 ? -1 : Math.floor(readAt / CHUNK_ROWS);
 
   const content: ReactElement[] = [];
   let gap = 0;
   chunks.forEach((chunk, index) => {
-    const mounted = held.includes(index) || (near !== null && near.to > near.from
+    const mounted = index === readChunk || held.includes(index) || (near !== null && near.to > near.from
       && chunk.top < near.to - bodyTop && chunk.top + chunk.height > near.from - bodyTop);
     if (!mounted) {
       gap += chunk.height;
@@ -243,20 +320,25 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     }
     if (gap > 0) content.push(<div key={`gap-${index}`} style={{ height: gap }} />);
     gap = 0;
-    content.push(<ChunkRows key={index} index={index} rows={chunk.rows} />);
+    content.push(<ChunkRows key={index} index={index} rows={chunk.rows} columns={columns}
+      before={kindOf(shown?.[index * CHUNK_ROWS - 1])} />);
   });
   if (gap > 0) content.push(<div key="gap-end" style={{ height: gap }} />);
   const left = rows === null ? 0 : rows.length - count;
 
   // The longest line by its columns, raised by what has been measured of the mounted ones.
-  const columns = useMemo(() => shown?.reduce((most, row) => Math.max(most, columnsOf(rowText(row))), 0) ?? 0, [shown]);
+  const longest = useMemo(() => shown?.reduce(
+    (most, row) => rowTexts(row).reduce((longer, text) => Math.max(longer, columnsOf(text)), most), 0,
+  ) ?? 0, [shown]);
   // The widest mounted line seen of these rows.
   const [measured, setMeasured] = useState<{ rows: DisplayRow[] | null; width: number }>({ rows: null, width: 0 });
   const widest = measured.rows === rows ? measured.width : 0;
   const digits = file?.digits ?? 1;
-  const visible = width - 2 * (digits * CHARACTER + 8) - 2 * CHARACTER - 8;
-  const range = width > 0 && shown !== null
-    ? Math.max(0, Math.ceil(Math.max(columns * CHARACTER, widest) + 8 - visible)) : 0;
+  // The list's width counts its scrollbar; the lines have the file's own.
+  const room1 = (box.width || width) - 2 * (digits * CHARACTER + 8);
+  const visible = two ? (room1 - 4 * CHARACTER) / 2 - 8 : room1 - 2 * CHARACTER - 8;
+  const range = !wrap && width > 0 && shown !== null
+    ? Math.max(0, Math.ceil(Math.max(longest * CHARACTER, widest) + 8 - visible)) : 0;
 
   const scrolled = useCallback(() => {
     const offset = strip.current?.scrollLeft ?? 0;
@@ -264,12 +346,17 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     listed?.sideways.set(key, offset);
   }, [listed?.sideways, key]);
   useLayoutEffect(() => {
-    let longest = 0;
+    let seen = 0;
     for (const text of lines.current?.querySelectorAll<HTMLElement>('.combine-view__diff-text') ?? []) {
-      longest = Math.max(longest, text.scrollWidth);
+      seen = Math.max(seen, text.scrollWidth);
     }
-    if (measured.rows !== rows || longest > widest) setMeasured({ rows, width: Math.max(longest, widest) });
+    if (measured.rows !== rows || seen > widest) setMeasured({ rows, width: Math.max(seen, widest) });
   });
+  const stripScrolled = () => {
+    const moved = listed !== undefined && (strip.current?.scrollLeft ?? 0) !== (listed.sideways.get(key) ?? 0);
+    scrolled();
+    if (moved) listed.movedSideways();
+  };
   useLayoutEffect(() => {
     if (strip.current === null) {
       root.current?.style.removeProperty('--diff-x');
@@ -279,17 +366,25 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     scrolled();
   }, [range > 0, key]);
 
+  // A click that ends a selection of code is not a click on the row. A drag from a line to the
+  // header clicks the file itself, so the file listens.
+  useLayoutEffect(() => {
+    const element = root.current;
+    if (element === null) return;
+    const events = new AbortController();
+    element.addEventListener('click', (event) => {
+      const selection = document.getSelection();
+      if (lines.current !== null && selection !== null && !selection.isCollapsed && selection.rangeCount > 0
+        && selection.getRangeAt(0).intersectsNode(lines.current)) event.stopPropagation();
+    }, { signal: events.signal });
+    return () => events.abort();
+  }, []);
+
   const listen = useCallback((element: HTMLDivElement | null) => {
     lines.current = element;
     if (element === null) return;
     const events = new AbortController();
     const { signal } = events;
-    // A click that ends a selection of code is not a click on the row.
-    element.addEventListener('click', (event) => {
-      const selection = document.getSelection();
-      if (selection !== null && !selection.isCollapsed && selection.rangeCount > 0
-        && selection.getRangeAt(0).intersectsNode(element)) event.stopPropagation();
-    }, { signal });
     element.addEventListener('wheel', (event) => {
       if (strip.current === null || Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return;
       strip.current.scrollLeft += event.deltaX;
@@ -302,8 +397,26 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   }, []);
 
   const fileRow = listed?.fileRow === true;
-  const focusRow = () => {
-    root.current?.closest<HTMLElement>('li.combine-view__list-item')?.focus({ preventScroll: true });
+  const rowElement = () => root.current?.closest<HTMLElement>('li.combine-view__list-item');
+  const focusRow = () => rowElement()?.focus({ preventScroll: true });
+
+  // A press on the strip's scrollbar focuses it and sends no click, and it is hidden from readers.
+  const stripFocused = () => {
+    if (rowElement()) focusRow();
+    else strip.current?.blur();
+  };
+
+  // A drag out of the lines ends in no click here, and leaves the focus on the region.
+  const pressedRegion = () => {
+    if (!fileRow) return;
+    document.addEventListener('mouseup', () => {
+      const element = rowElement();
+      const selection = document.getSelection();
+      // Focusing the row would drop a selection that starts outside it.
+      const outside = selection !== null && !selection.isCollapsed && selection.rangeCount > 0
+        && element?.contains(selection.getRangeAt(0).startContainer) === false;
+      if (!outside && document.activeElement === body.current) focusRow();
+    }, { once: true });
   };
   // A press focuses what has a tabindex, where a file row's keys don't work, so the row takes it.
   useLayoutEffect(() => {
@@ -337,7 +450,6 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const headerTabIndex = listed?.fileRow ? -1 : tabIndex;
 
   const rename = isRename(node);
-  const wide = width >= WIDE_WIDTH;
   const counted = [
     node.status,
     node.additions === undefined ? undefined : `+${node.additions}`,
@@ -345,7 +457,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     node.truncated ? 'partly loaded' : undefined,
   ];
   const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), 38);
-  const room = width > 0 ? Math.floor((width - taken) / CHARACTER / (rename && wide ? 2 : 1)) : Infinity;
+  const room = width > 0 ? Math.floor((width - taken) / CHARACTER / (rename && two ? 2 : 1)) : Infinity;
   const [status, additions, deletions, partly] = counted;
   const section = file?.sections[0];
 
@@ -353,19 +465,22 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     <div
       className="combine-view__diff"
       ref={root}
-      data-layout="one"
+      data-layout={columns}
+      data-wrap={wrap ? 'true' : undefined}
+      data-key={key}
+      data-id={file?.id}
       data-path={node.path || undefined}
       data-old-id={section?.oldId ?? undefined}
       data-new-id={section?.newId ?? undefined}
     >
       {node.path && (
-        <h3 className="combine-view__diff-header" data-tall={rename && !wide ? 'true' : undefined}>
+        <h3 className="combine-view__diff-header" data-tall={rename && !two ? 'true' : undefined}>
           <button ref={toggle} type="button" aria-expanded={!folded} aria-label={fileLabel(node, false)}
             tabIndex={headerTabIndex}>
             <DiffIcon d={folded ? CHEVRON_FOLDED : CHEVRON_OPEN} />
             <span className="combine-view__diff-names">
               <span className="combine-view__diff-name">
-                {rename && wide && (
+                {rename && two && (
                   <>
                     <span className="combine-view__diff-path" title={node.old_path}>
                       {shortPath(node.old_path!, room)}
@@ -375,7 +490,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
                 )}
                 <span className="combine-view__diff-path" title={node.path}>{shortPath(node.path, room)}</span>
               </span>
-              {rename && !wide && <span className="combine-view__diff-renamed" title={node.old_path}>{`from ${node.old_path}`}</span>}
+              {rename && !two && <span className="combine-view__diff-renamed" title={node.old_path}>{`from ${node.old_path}`}</span>}
             </span>
             {status && <span className="combine-view__diff-type">{status}</span>}
             {additions && <span className="combine-view__diff-additions">{additions}</span>}
@@ -393,12 +508,15 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
           tabIndex={listed === undefined || listed.active ? 0 : -1}
           data-own={listed === undefined ? 'true' : undefined}
           onScroll={listed === undefined ? measure : undefined}
+          onMouseDown={pressedRegion}
         >
           {node.patch === '' ? (
             <>
               {node.binary ? <div className="combine-view__diff-note"><span>{BINARY_NOTE}</span></div>
                 : <p className="combine-view__empty">No patch text.</p>}
-              {node.truncated && displayRows(parseDiff('', true), 'one').map((row, i) => <Row key={i} row={row} />)}
+              {node.truncated && displayRows(parseDiff('', true), columns).map((row, i) => (
+                <Row key={i} row={row} columns={columns} first={false} />
+              ))}
             </>
           ) : (
             <div className="combine-view__diff-lines" ref={listen} style={{ '--diff-digits': digits } as CSSProperties}>
@@ -414,7 +532,8 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
         </div>
       )}
       {!folded && range > 0 && (
-        <div className="combine-view__diff-scroll" ref={strip} tabIndex={-1} aria-hidden="true" onScroll={scrolled}>
+        <div className="combine-view__diff-scroll" ref={strip} tabIndex={-1} aria-hidden="true" onScroll={stripScrolled}
+          onFocus={stripFocused}>
           <div style={{ width: `calc(100% + ${range}px)` }} />
         </div>
       )}

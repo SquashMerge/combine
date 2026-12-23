@@ -201,6 +201,95 @@
   user-select: none;
 }
 
+/* Two columns: the numbers of both sides meet in the middle. */
+.combine-view__diff[data-layout="two"] .combine-view__diff-row,
+.combine-view__diff[data-layout="two"] .combine-view__diff-note {
+  grid-template-columns:
+    minmax(0, 1fr) 2ch calc(var(--diff-digits) * 1ch + 8px) calc(var(--diff-digits) * 1ch + 8px) 2ch minmax(0, 1fr);
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row > * {
+  grid-row: 1;
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row > .combine-view__diff-chip {
+  grid-column: 6;
+  justify-self: end;
+  align-self: start;
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row > .combine-view__diff-code:only-child {
+  grid-column: 1 / -1;
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row > [data-side="new"].combine-view__diff-num {
+  box-shadow: inset 1px 0 0 var(--control-border);
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row[data-kind] > [data-filler] {
+  background: var(--ink);
+  box-shadow: none;
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row[data-first][data-kind="added"] > [data-filler] {
+  box-shadow: inset 0 2px 0 var(--success);
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row[data-first][data-kind="removed"] > [data-filler] {
+  box-shadow: inset 0 2px 0 var(--text-muted);
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row[data-kind="added"] > [data-side="new"].combine-view__diff-num {
+  box-shadow: inset 1px 0 0 var(--control-border), inset -3px 0 0 var(--success);
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row[data-kind="removed"] > [data-side="old"].combine-view__diff-num {
+  box-shadow: inset 3px 0 0 var(--text-muted);
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-row[data-kind="changed"] > [data-side="new"].combine-view__diff-num {
+  box-shadow: inset 1px 0 0 var(--control-border), inset -3px 0 0 var(--lavender);
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-note > span[data-side="old"] {
+  grid-area: 1 / 1;
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-note > span[data-side="new"] {
+  grid-area: 1 / 6;
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-note > span:not([data-side]) {
+  grid-column: 1 / -1;
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-note > .combine-view__diff-filler[data-side="old"] {
+  grid-area: 1 / 1 / 2 / 4;
+  background: var(--ink);
+}
+
+.combine-view__diff[data-layout="two"] .combine-view__diff-note > .combine-view__diff-filler[data-side="new"] {
+  grid-area: 1 / 4 / 2 / 7;
+  background: var(--ink);
+}
+
+:root[data-diff-side="old"] .combine-view__diff [data-side="new"],
+:root[data-diff-side="new"] .combine-view__diff [data-side="old"] {
+  user-select: none;
+}
+
+/* Wrapped: a row is as tall as its taller side, with numbers and signs on the first line. */
+.combine-view__diff[data-wrap] .combine-view__diff-row {
+  block-size: auto;
+  min-block-size: 18px;
+}
+
+.combine-view__diff[data-wrap] .combine-view__diff-text {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .combine-view__diff-fold {
   position: relative;
   display: flex;
@@ -306,6 +395,11 @@
   inline-size: 34px;
   block-size: 28px;
   padding: 0;
+}
+
+.combine-view__diff-tool[aria-pressed="true"] {
+  border-color: var(--lavender);
+  background: var(--raised);
 }
 
 /* A list of files takes the height its panel has left. */
