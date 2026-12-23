@@ -10,8 +10,9 @@ import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
 import type { RecordsTableFactory } from '../../../src/renderers/lazy';
 import type { Column, TableNode } from '../../../src/renderers/view/schema';
 import { View } from '../../../src/renderers/view/View';
-import type { RowAnchor, RowAnchorAccess } from '../../../src/renderers/view/rowAnchors';
-import type { ViewTableMemory } from '../../../src/model/tableSession';
+import { panelSites } from '../../support/siteAccess';
+import { TableSession } from '../../../src/model/tableSession';
+import { drawTable } from '../../../src/renderers/records/table';
 import { geometry } from '../../support/viewGeometry';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 
@@ -1915,26 +1916,19 @@ it('ignores a retired table-load rejection, including while a new table load is 
   expect(rowLabels()).toEqual(['Current']);
 });
 
-/** A table that each new draw replaces, keeping what a panel keeps: its memory and reading position. */
+/** A table that each new draw replaces, keeping what a panel keeps: its layout and position. */
 function replaceable(first: readonly number[], held: number) {
   geometry({ height: 112 });
-  let kept: RowAnchor | undefined;
-  let memory: ViewTableMemory | undefined;
-  const tables = { memory: () => ({ read: () => memory, write: (next: ViewTableMemory) => { memory = next; } }) };
+  const kept = panelSites();
   const interaction = gestures({ pointer: '/n', held, canClear: () => true });
   let draws = 0;
   const drawn = (numbers: readonly number[]) => {
     const records = numbers.map((n) => ({ n, name: `Item ${n}` }));
-    const rowAnchor: RowAnchorAccess = {
-      keyAt: (at) => records[Number(at.slice(1))]?.name ?? null,
-      read: () => kept,
-      write: (anchor) => { kept = anchor; },
-    };
     return (
       <>
         <button type="button">Elsewhere</button>
         <View key={draws} view={table([text('Name', '/name', { sort: '/n' })])} records={records} nowMs={0} zone={0}
-          interaction={interaction} tables={tables} rowAnchor={rowAnchor} />
+          interaction={interaction} sites={kept.view((at) => records[Number(at.slice(1))]?.name ?? null)} />
       </>
     );
   };
@@ -2006,4 +2000,110 @@ it('keeps a selected row that was in view at its offset', async () => {
   await site.replace([...range(0, 41), ...range(200, 205), ...range(41, 100)]);
 
   expect(offsetOf('Item 41')).toBe(28);
+});
+
+/** A stored entry as it arrives from the client state, after the table it is for was drawn. */
+const lateState = (path: string, table?: object) => ({
+  version: 1,
+  kind: null,
+  sites: {
+    [path]: {
+      ...(table === undefined ? {} : { table }),
+      sort: { id: path === '' ? 'view-column-0' : 'name', descending: true },
+      query: 'Item 0',
+      place: { key: 'Item 020', index: 0, offset: -10, left: 0 },
+    },
+  },
+});
+
+const numbered = range(1, 41).map((n) => ({ name: `Item ${String(n).padStart(3, '0')}` }));
+
+/** A drawn table of 40 rows over an empty memory, and how late state reaches it. */
+async function drawnBeforeState(kind: 'View' | 'native') {
+  geometry({ height: 112 });
+  const kept = panelSites();
+  if (kind === 'View') {
+    const keys = (at: string) => numbered[Number(at.slice(1))]?.name ?? null;
+    const drawn = (sites: ReturnType<typeof kept.view>) => (
+      <View view={table([text('Name', '/name', { sort: '/name' }), text('Other', '/name')])} records={numbered}
+        nowMs={0} zone={0} sites={sites} />
+    );
+    const view = render(drawn(kept.view(keys)));
+    await screen.findByRole('grid');
+    return (stored: unknown) => {
+      kept.panel.seed(stored);
+      view.rerender(drawn(kept.view(keys)));
+    };
+  }
+  const session = new TableSession<DocumentFragment>(() => undefined);
+  const live = drawTable(
+    [{ id: 'name', label: 'Name', kind: 'text' }],
+    numbered.map(({ name }) => ({ url: null, cells: [{ kind: 'text', text: name, time: null, state: null, detail: '' }] })),
+    {
+      keys: numbered.map(({ name }) => name), nowMs: 0, onOpen: () => undefined, session,
+      memory: kept.panel.site(null, 'records'),
+    },
+  );
+  const fragment = document.createDocumentFragment();
+  session.bind(fragment);
+  // The wrapper a View table has, for the helpers that find the scroller.
+  const host = document.body.appendChild(document.createElement('div'));
+  host.dataset.testid = 'view-table';
+  const wrapped = host.appendChild(document.createElement('div'));
+  wrapped.className = 'combine-records';
+  wrapped.append(live.root);
+  session.present(fragment);
+  session.settle();
+  return (stored: unknown) => {
+    kept.panel.seed(stored);
+    session.reseed();
+  };
+}
+
+it.each(['View', 'native'] as const)('a_drawn_table_takes_late_state_unless_changed (%s table)', async (kind) => {
+  const path = kind === 'View' ? '' : 'records';
+  const hidden = kind === 'View' ? { version: 1, hidden: ['view-column-1'] } : undefined;
+  const sorted = () => headers()[0]!.getAttribute('aria-sort');
+
+  const arrive = await drawnBeforeState(kind);
+  act(() => arrive(lateState(path, hidden)));
+  expect(sorted()).toBe('descending');
+  expect(search().value).toBe('Item 0');
+  expect(offsetOf('Item 020')).toBe(-10);
+  if (kind === 'View') expect(headerLabels()).toEqual(['Name']);
+  document.body.replaceChildren();
+});
+
+it.each(['View', 'native'] as const)('a_drawn_table_keeps_what_the_user_changed_under_late_state (%s table)', async (kind) => {
+  const path = kind === 'View' ? '' : 'records';
+  const arrive = await drawnBeforeState(kind);
+  type(search(), 'Item');
+  scroll(5 * 28);
+  act(() => arrive(lateState(path)));
+  expect(search().value).toBe('Item');
+  expect(headers()[0]!.getAttribute('aria-sort')).toBe('none');
+  expect(scroller().scrollTop).toBe(5 * 28);
+  document.body.replaceChildren();
+});
+
+it('a_native_table_taking_another_kinds_site_is_not_returning_to_its_place', () => {
+  geometry({ height: 112 });
+  const kept = panelSites({ ...lateState('records'), kind: 'other' });
+  const columns = [{ id: 'name', label: 'Name', kind: 'text' as const }];
+  const data = numbered.map(({ name }) => (
+    { url: null, cells: [{ kind: 'text' as const, text: name, time: null, state: null, detail: '' }] }
+  ));
+  const keys = numbered.map(({ name }) => name);
+  const live = drawTable(columns, data, { keys, nowMs: 0, onOpen: () => undefined, memory: kept.panel.site(null, 'records') });
+  document.body.append(live.root);
+  live.settle();
+  const other = kept.panel.site('other', 'records');
+  expect(other.returning()).toBe(true);
+
+  live.update({ columns, rows: data, keys, nowMs: 0, memory: other });
+
+  expect(other.returning()).toBe(false);
+  expect(live.scroller.scrollTop).toBe(0);
+  live.dispose();
+  live.root.remove();
 });

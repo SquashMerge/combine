@@ -11,7 +11,7 @@ import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
 import { PANELS_LOADING, PanelRequestError, parseDetailEvent, type DetailView, type PanelList, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
 import { App } from '../../src/shell/App';
-import { forgetViewTables } from '../../src/panels/viewTableMemory';
+import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import { DeferredClientStatePort } from '../support/deferredClientStatePort';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
@@ -363,7 +363,7 @@ const anotherRecord = { ...firstRecord, title: 'Alpha issue', ref: { ...firstRec
 describe('App placed GitHub followers', () => {
   afterEach(() => {
     for (const panel of ['pr-list', 'issue-list', 'pr-detail', 'checks', 'diff', 'issue-detail']) {
-      forgetViewTables(HOST_A, PATH, panel);
+      forgetPanelView(HOST_A, PATH, panel);
     }
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -621,7 +621,7 @@ async function detailSource({
 
 describe('App private detail from the committed row', () => {
   afterEach(() => {
-    forgetViewTables(HOST_A, PATH, 'a');
+    forgetPanelView(HOST_A, PATH, 'a');
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -1681,7 +1681,7 @@ function d2Offer(
 
 describe('D2 placed Jira detail follows GitHub PR rows', () => {
   afterEach(() => {
-    forgetViewTables(HOST_A, PATH, 'd2-github-prs');
+    forgetPanelView(HOST_A, PATH, 'd2-github-prs');
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });

@@ -50,7 +50,7 @@ export class PanelSites {
   private stored: ReturnType<typeof parsePanelView> = null;
   /** The client state has been seen, so there is a stored entry, or none. */
   private known = false;
-  private readonly drawn = new Map<string, { kind: string | null; path: string }>();
+  private readonly drawn = new Map<string, { kind: string | null; path: string; access: SiteAccess }>();
   private returningSites = new Set<string>();
   private wasReturning = new Set<string>();
 
@@ -69,10 +69,12 @@ export class PanelSites {
     this.reset();
   }
 
+  /** One object for each kind and path, so a drawing can tell another kind's site from its own. */
   site(kind: string | null, path: string): SiteAccess {
     const id = siteKey(kind, path);
-    this.drawn.set(id, { kind, path });
-    return {
+    const drawn = this.drawn.get(id);
+    if (drawn !== undefined) return drawn.access;
+    const access: SiteAccess = {
       read: () => this.read(kind, path),
       write: (next, columns) => this.write(kind, path, next, columns),
       returning: () => this.returningSites.has(id),
@@ -83,6 +85,8 @@ export class PanelSites {
       },
       pending: () => this.pending,
     };
+    this.drawn.set(id, { kind, path, access });
+    return access;
   }
 
   /**

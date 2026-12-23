@@ -6,7 +6,7 @@ import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { PanelContent, PanelEntry, PanelResultContent, ResultAnnouncement } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
-import { forgetViewTables } from '../../src/panels/viewTableMemory';
+import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import { ViewPanel } from '../../src/panels/ViewPanel';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
@@ -179,7 +179,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.body.replaceChildren();
-  forgetViewTables(HOST, '/work', 'p');
+  forgetPanelView(HOST, '/work', 'p');
 });
 
 describe('a kind View table refreshing on its interval', () => {
