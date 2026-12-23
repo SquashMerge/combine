@@ -64,11 +64,11 @@ impl Server {
 
     /// Ends the subscription of a terminal or session for a connection watching its space. A
     /// terminal ends a session linked to it too; a session another space holds, or none, is
-    /// answered `ended: false`. Nothing is sent to the backend: ending a subscription cancels a send in flight and nothing more. When one
-    /// ended (`ended: true`) and the connection watches terminals, the reply follows a
-    /// `terminals` listing built no earlier than the end, from which a terminal lost since is
-    /// simply absent; `ended: false` changes nothing and causes no listing (SPEC Version 15,
-    /// Order).
+    /// answered `ended: false`. Nothing is sent to the backend: ending a subscription cancels a
+    /// send in flight and nothing more. When one ended (`ended: true`) and the connection
+    /// watches terminals, the reply follows a `terminals` listing built no earlier than the end,
+    /// from which a terminal lost since is simply absent; `ended: false` changes nothing and
+    /// causes no listing (SPEC Version 15, Order).
     pub(super) fn end_subscription(&mut self, conn: ConnectionId, message: EndSubscription) {
         let EndSubscription {
             request,
@@ -112,8 +112,9 @@ impl Server {
     }
 
     /// Marks every watching connection's `terminals` list stale when the subscribed terminals or
-    /// the session rows differ from what the last push showed. One diff per settle pass covers every way a
-    /// subscription starts or ends, including the ones event delivery drops on its own.
+    /// the session rows differ from what the last push showed. One diff per settle pass covers
+    /// every way a subscription starts or ends, including the ones event delivery drops on its
+    /// own.
     pub(super) fn mark_subscription_changes(&mut self) {
         let sessions = self.delivery.session_rows();
         if sessions == self.sessions_pushed

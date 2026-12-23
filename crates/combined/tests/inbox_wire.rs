@@ -10,7 +10,8 @@ mod mcp_support;
 mod panel_support;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::thread;
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, EndSubscription, ErrorCode, McpCaller, RequestId, SendPrompt,
@@ -363,6 +364,30 @@ fn inbox_subscription_keeps_its_space() {
         server.delivery().subscriptions[0].space.0,
         subscribed["space"]
     );
+}
+
+#[test]
+fn a_silent_foreground_holds_up_nothing_else() {
+    let (mut server, inbox) = start();
+    let term = claude(&server);
+    let other = claude(&server);
+    let mut sub = subscriber(&server, &term);
+    subscribe(&mut sub);
+    let hold = server.control.hold_foreground();
+    let mut emit_wire = emitter(&server);
+    emit(&mut emit_wire, "agent/note");
+    server.wait_delivery(|view| view.sends_started == 1);
+
+    let mut second = McpWire::open(&server, terminal_caller(&server, &other), Era::Legacy);
+    emit(&mut second, "agent/more");
+    let view = server.delivery();
+    assert_eq!(view.slots.len(), 1, "the first send is still out");
+    assert!(inbox.deliveries().is_empty());
+
+    let (stopped, stop) = mpsc::channel();
+    thread::spawn(move || stopped.send(server.server.shutdown().is_none()));
+    assert_eq!(stop.recv_timeout(ANSWER_WAIT), Ok(true));
+    drop(hold);
 }
 
 #[test]
