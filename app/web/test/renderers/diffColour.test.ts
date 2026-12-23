@@ -3,7 +3,8 @@ import { createElement } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { colourFile, colourLines, languageOf } from '../../src/renderers/markdown/diffColour';
 import type { Colours } from '../../src/renderers/markdown/diffColour';
-import { parseDiff } from '../../src/renderers/view/diffModel';
+import { COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
+import type { DiffFile } from '../../src/renderers/view/diffModel';
 import { View } from '../../src/renderers/view/View';
 import * as highlight from '../../src/renderers/markdown/highlight';
 import { geometry } from '../support/viewGeometry';
@@ -23,14 +24,29 @@ const added = (lines: readonly string[]) => [`@@ -0,0 +1,${lines.length} @@`, ..
 const diff = (patch: string) => parseDiff(patch, false);
 const PATHS = { old: 'a.ts', new: 'a.ts' };
 
-/** Each publish, as the text of its coloured runs. */
+/** The lines of a file as they are drawn: each hunk's old side and new, in order. */
+const linesOf = (file: DiffFile) => file.sections.flatMap((section) => section.hunks).flatMap((hunk) => (
+  hunk.entries.flatMap((entry) => (entry.kind === 'context' ? [entry.old, entry.new]
+    : entry.kind === 'block' ? [...entry.old, ...entry.new] : []))));
+
+/** Each publish, as the text of its coloured runs, once every line has been asked for. */
 function watch(patch: string, paths = PATHS) {
   const published: string[][] = [];
   const file = diff(patch);
-  const stop = colourFile(file, paths, (colours: Colours) => {
+  const colourer = colourFile(file, paths, (colours: Colours) => {
     published.push([...colours.values()].flat().filter((run) => run.classes !== '').map((run) => run.text));
   });
-  return { published, stop };
+  colourer.near(linesOf(file));
+  return { published, colourer };
+}
+
+/** A new file whose lines each start with a keyword, and the coloured line numbers so far. */
+function grown(count: number, line: (at: number) => string = (at) => `const value${at} = "${'x'.repeat(20)}";`) {
+  const file = diff(added(Array.from({ length: count }, (_, at) => line(at))));
+  const lines = linesOf(file);
+  let colours: Colours = new Map();
+  const colourer = colourFile(file, PATHS, (next) => { colours = next; });
+  return { lines, colourer, coloured: () => lines.flatMap((each, at) => (colours.has(each) ? [at] : [])), colours: () => colours };
 }
 
 it('37: names the language of a path, and none for one it does not know', () => {
@@ -66,7 +82,7 @@ it('37: draws markup in a line as its own text', () => {
   expect(lines[0]!.map((run) => run.text).join('')).toBe(source);
 });
 
-it('37: colours one side of one hunk in each task', () => {
+it('37: colours one piece in each task, in the order its lines were asked for', () => {
   const patch = '@@ -1 +1 @@\n-const one = 1;\n+const two = 2;\n@@ -9 +9 @@\n-let three;\n+let four;\n';
   const { published } = watch(patch);
   expect(published).toEqual([]);
@@ -91,19 +107,64 @@ it('37: publishes what it remembers at once, without highlighting again', () => 
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it('37: colours nothing of an unknown language, or of a side over its limit', () => {
+it('37: colours nothing of an unknown language, and leaves a line over the limit plain', () => {
   expect(watch(added(['const a = 1;']), { old: 'a.txt', new: 'a.txt' }).published).toEqual([]);
-  const long = `const long = "${'x'.repeat(16_400)}";`;
-  expect(watch(added([long])).published).toEqual([]);
   expect(vi.getTimerCount()).toBe(0);
+  const long = `const long = "${'x'.repeat(COLOUR_PIECE_CHARACTERS)}";`;
+  const { coloured, colourer, lines } = grown(3, (at) => (at === 1 ? long : `let around${at};`));
+  colourer.near(lines);
+  vi.runAllTimers();
+  expect(coloured()).toEqual([0, 2]);
 });
 
-it('37: colours the sides of a file only up to its limit, in order', () => {
-  const hunks = Array.from({ length: 6 }, (_, at) => (
-    `@@ -0,0 +${at * 10 + 1} @@\n+const h${at} = "${'x'.repeat(15_000)}";\n`)).join('');
-  const { published } = watch(hunks);
+it('37: cuts a long side into pieces under the limit, and highlights only those asked for', () => {
+  const called = vi.spyOn(highlight, 'highlightCode');
+  const { lines, colourer, coloured } = grown(1_500);
+  colourer.near(lines.slice(-100));
   vi.runAllTimers();
-  expect(published).toHaveLength(4);
+  expect(coloured().at(-1)).toBe(1_499);
+  expect(coloured()[0]).toBeGreaterThan(1_100);
+  const end = coloured().length;
+  colourer.near(lines.slice(0, 100));
+  vi.runAllTimers();
+  expect(coloured()[0]).toBe(0);
+  expect(coloured()).toContain(99);
+  expect(coloured()).not.toContain(750);
+  expect(coloured().length).toBeGreaterThan(end);
+  for (const [code] of called.mock.calls) expect(code.length).toBeLessThanOrEqual(COLOUR_PIECE_CHARACTERS);
+});
+
+it('37: takes the pieces nearest the view first, and a later ask replaces what waits', () => {
+  const called = vi.spyOn(highlight, 'highlightCode');
+  const { lines, colourer } = grown(1_500, (at) => `const nearest${at} = ${at};`);
+  colourer.near([lines[1_499]!, lines[0]!]);
+  vi.advanceTimersToNextTimer();
+  expect(called.mock.calls[0]![0]).toContain('nearest1499 ');
+  colourer.near([lines[700]!]);
+  vi.runAllTimers();
+  expect(called).toHaveBeenCalledTimes(2);
+  expect(called.mock.calls[1]![0]).toContain('nearest700 ');
+  // A piece already done is not highlighted again, and one asked for late still is.
+  colourer.near([lines[1_499]!, lines[0]!]);
+  vi.runAllTimers();
+  expect(called).toHaveBeenCalledTimes(3);
+});
+
+it('37: cuts at a blank line near the end of a piece, and changes no text at a cut', () => {
+  const called = vi.spyOn(highlight, 'highlightCode');
+  // A comment opens before the cut and closes after it.
+  const text = (at: number) => (at === 190 ? '' : at === 195 ? `/* ${'o'.repeat(30)}` : at === 260 ? '*/ let after;'
+    : `const cut${at} = "${'y'.repeat(20)}";`);
+  const { lines, colourer, colours } = grown(400, text);
+  colourer.near(lines);
+  vi.runAllTimers();
+  const [first, second] = called.mock.calls.map(([code]) => code);
+  expect(first!.endsWith('\n')).toBe(true);
+  expect(second!.startsWith('const cut191 ')).toBe(true);
+  lines.forEach((line, at) => {
+    const runs = colours().get(line);
+    expect(runs?.map((run) => run.text).join('') ?? line.text).toBe(text(at));
+  });
 });
 
 const NODE = { node: 'diff', patch: '/patch', path: '/path' };
@@ -156,4 +217,39 @@ it('35a: never shows the colours of the lines a refresh replaced', async () => {
   rerender(view(record(added(['other words']))));
   expect(coloured()).toEqual([]);
   expect(document.querySelector('[data-new-line="1"]')!.textContent).toBe('other words');
+});
+
+it('35a: highlights nothing more of a side replaced while pieces were waiting', async () => {
+  const called = vi.spyOn(highlight, 'highlightCode');
+  const side = (name: string) => added(Array.from({ length: 450 }, (_, at) => `const ${name}${at} = "${'z'.repeat(150)}";`));
+  const { rerender } = render(view(record(side('earlier'))));
+  await loaded();
+  act(() => { vi.advanceTimersToNextTimer(); });
+  expect(called).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBeGreaterThan(0);
+  rerender(view(record(side('later'))));
+  run();
+  expect(called.mock.calls.slice(1).every(([code]) => code.includes('later') && !code.includes('earlier'))).toBe(true);
+  expect(called.mock.calls.length).toBeGreaterThan(1);
+});
+
+it('35a: colours both ends of a 1,500-line new file as each is scrolled to', async () => {
+  render(view(record(added(Array.from({ length: 1_500 }, (_, at) => `const whole${at} = "${'w'.repeat(20)}";`)))));
+  await loaded();
+  const click = async (selector: string) => {
+    fireEvent.click(document.querySelector<HTMLButtonElement>(selector)!);
+    await loaded();
+    run();
+  };
+  await click('h3 > button');
+  const keyword = (line: number) => document.querySelector(`[data-new-line="${line}"] .hljs-keyword`)?.textContent;
+  expect(keyword(1)).toBe('const');
+  await click('.combine-view__diff-more');
+  await click('.combine-view__diff-more');
+  const body = document.querySelector<HTMLElement>('.combine-view__diff-body')!;
+  body.scrollTop = 1_500 * 18;
+  fireEvent.scroll(body);
+  await loaded();
+  run();
+  expect(keyword(1_500)).toBe('const');
 });

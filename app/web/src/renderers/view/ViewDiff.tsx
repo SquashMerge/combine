@@ -5,7 +5,7 @@
 import { memo, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
 import { loadDiffColour } from '../lazy';
-import type { Colours, Run } from '../markdown/diffColour';
+import type { Colourer, Colours, Run } from '../markdown/diffColour';
 import type { BoundDiff } from './binder';
 import {
   columnsAt, DiffIcon, DiffRowContext, fileLabel, isRename, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS,
@@ -279,19 +279,24 @@ const ChunkRows = memo(function ChunkRows({ rows, index, columns, before, colour
 let colouring: typeof import('../markdown/diffColour').colourFile | undefined;
 
 /**
- * The colours of a file's lines, as they arrive. None is put on while the lines are pressed or
- * hold a selection, which new text nodes would drop.
+ * The colours of a file's lines, as they arrive, for the lines `wanted` gives after each draw. None
+ * is put on while the lines are pressed or hold a selection, which new text nodes would drop.
  */
 function useColours(
   file: DiffFile | null, path: string | undefined, oldPath: string | undefined,
-  lines: { current: HTMLDivElement | null },
+  lines: { current: HTMLDivElement | null }, wanted: () => DiffLine[],
 ): Colours | undefined {
   // Keyed by line, so what a replaced file left here matches none of the new one's.
   const [shown, setShown] = useState<Colours>();
+  const colourer = useRef<Colourer | undefined>(undefined);
+  const latest = useRef(wanted);
+  useLayoutEffect(() => {
+    latest.current = wanted;
+    colourer.current?.near(wanted());
+  });
   useLayoutEffect(() => {
     if (file === null || !path) return;
     let stopped = false;
-    let stop: (() => void) | undefined;
     let waiting: Colours | undefined;
     let pressed = false;
     const put = () => {
@@ -313,10 +318,12 @@ function useColours(
     document.addEventListener('mouseup', release, true);
     document.addEventListener('selectionchange', put);
     const start = (colourFile: NonNullable<typeof colouring>) => {
-      stop = colourFile(file, { old: oldPath || path, new: path }, (colours) => {
+      const started = colourFile(file, { old: oldPath || path, new: path }, (colours) => {
         waiting = colours;
         put();
       });
+      colourer.current = started;
+      started.near(latest.current());
     };
     if (colouring !== undefined) start(colouring);
     else {
@@ -329,7 +336,8 @@ function useColours(
     }
     return () => {
       stopped = true;
-      stop?.();
+      colourer.current?.stop();
+      colourer.current = undefined;
       document.removeEventListener('mousedown', press, true);
       document.removeEventListener('mouseup', release, true);
       document.removeEventListener('selectionchange', put);
@@ -429,7 +437,14 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   });
   const held = useSelectionEnds(lines, 'data-chunk', !folded);
   useDiffCopy();
-  const colours = useColours(folded ? null : file, node.path, node.old_path, lines);
+  // Filled in below, once the mounted chunks are known.
+  const mounts: Chunk[] = [];
+  const colours = useColours(folded ? null : file, node.path, node.old_path, lines, () => {
+    const middle = near === null ? 0 : (near.from + near.to) / 2 - bodyTop;
+    const away = (chunk: Chunk) => Math.abs(chunk.top + chunk.height / 2 - middle);
+    return [...mounts].sort((a, b) => away(a) - away(b)).flatMap((chunk) => chunk.rows)
+      .flatMap((row) => (row.type === 'line' ? [row.old, row.new].filter((line) => line !== null) : []));
+  });
   const keys = useLineKeys({
     lines, strip, shown: shown ?? [],
     // Outside a list the diff has no row, so its own box takes the focus back.
@@ -447,6 +462,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
       gap += chunk.height;
       return;
     }
+    mounts.push(chunk);
     if (gap > 0) content.push(<div key={`gap-${index}`} style={{ height: gap }} />);
     gap = 0;
     content.push(<ChunkRows key={index} index={index} rows={chunk.rows} columns={columns} colours={colours}

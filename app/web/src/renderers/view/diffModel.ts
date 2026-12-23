@@ -89,9 +89,8 @@ export const LARGE_LINES = 500;
 export const STEP_ROWS = 500;
 /** Display rows mounted or unmounted together. */
 export const CHUNK_ROWS = 100;
-/** The characters of one file that are coloured, and of one side of one hunk. */
-export const COLOUR_FILE_CHARACTERS = 65_536;
-export const COLOUR_SIDE_CHARACTERS = 16_384;
+/** The characters highlighted in one task: a longer side of a hunk is coloured in pieces. */
+export const COLOUR_PIECE_CHARACTERS = 8_192;
 
 const CUT_TEXT = "Patch cut here. The rest of this file wasn't loaded.";
 const NO_NEWLINE_NOTE = 'No newline at end of file';

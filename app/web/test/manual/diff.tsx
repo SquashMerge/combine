@@ -16,7 +16,7 @@ import '../../src/shell/shell.css';
 import '../../src/panels/dataPanel.css';
 import { colourLines } from '../../src/renderers/markdown/diffColour';
 import { View } from '../../src/renderers/view/View';
-import { COLOUR_SIDE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
+import { COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 
 interface Check {
   name: string;
@@ -631,12 +631,32 @@ async function shiftAcross(): Promise<Check> {
 const frame = () => new Promise<void>((done) => { requestAnimationFrame(() => setTimeout(done, 0)); });
 const round = (ms: number) => Math.round(ms * 10) / 10;
 
-/** The time of an act and of the layout it leaves. */
-function time(act: () => void): number {
+/** Runs after the frame now being drawn has been painted. */
+const afterPaint = () => new Promise<void>((done) => {
+  const channel = new MessageChannel();
+  channel.port1.onmessage = () => done();
+  channel.port2.postMessage(null);
+});
+const nextFrame = () => new Promise<void>((done) => { requestAnimationFrame(() => done()); });
+/** Lets what the last step left to do be done before the next is timed. */
+const settleFrame = () => nextFrame().then(afterPaint);
+
+/**
+ * From an act at the start of a frame, through React's render and the layout, to that frame's
+ * paint, or to the paint of the first frame that has what the act asked for. No wait for the first
+ * frame is counted.
+ */
+async function painted(act: () => void, there: () => boolean): Promise<{ ms: number; frames: number }> {
+  await nextFrame();
   const from = performance.now();
-  act();
-  void host.offsetHeight;
-  return round(performance.now() - from);
+  flushSync(act);
+  await afterPaint();
+  let frames = 1;
+  for (; !there() && frames < 30; frames += 1) {
+    await nextFrame();
+    await afterPaint();
+  }
+  return { ms: there() ? round(performance.now() - from) : Infinity, frames };
 }
 
 /** One file at about the loader's cap, one character to a line. */
@@ -654,10 +674,13 @@ const LONG = {
     .join('\n'),
 };
 
-function draw(records: readonly unknown[]): number {
+const lineNumbers = () => all(host, '.combine-view__diff-row[data-new-line]');
+const chunkIds = () => all(host, '.combine-view__diff-chunk').map((chunk) => chunk.dataset.chunk!);
+
+function draw(records: readonly unknown[]) {
   drawn += 1;
   flushSync(() => root.render(null));
-  return time(() => flushSync(() => root.render(
+  return painted(() => root.render(
     <div key={drawn} style={{ width: WIDE, height: 520, display: 'flex', flexDirection: 'column' }}>
       <section className="data-panel" data-fill="true">
         <div className="data-panel-content" data-fill="true">
@@ -665,21 +688,36 @@ function draw(records: readonly unknown[]): number {
         </div>
       </section>
     </div>,
-  )));
+  ), () => host.querySelector('h3') !== null);
 }
 
-/** Scrolls a file through, timing each scroll that mounted a chunk of 100 rows. */
-async function mounts(times: number[], steps: number) {
+/**
+ * Scrolls an opened file through by its scroll position, timing each step that mounts a chunk. React
+ * renders a scroll in a task of its own, not at once, so the work is timed to that task and the
+ * layout after it, and the next frame's paint is added: all of the work and none of the waiting.
+ */
+async function mounts(times: number[], step: number, steps: number) {
   const list = one(host, '.combine-view__list-scroll');
-  const there = () => new Set(all(host, '.combine-view__diff-chunk').map((chunk) => chunk.dataset.chunk));
-  for (let step = 0; step < steps; step += 1) {
-    const before = there();
-    const took = time(() => {
-      list.scrollTop += 600;
-      flushSync(() => list.dispatchEvent(new Event('scroll')));
-    });
-    if ([...there()].some((chunk) => !before.has(chunk))) times.push(took);
-    await frame();
+  for (let at = 0; at < steps; at += 1) {
+    const before = new Set(chunkIds());
+    await nextFrame();
+    const from = performance.now();
+    list.scrollTop += step;
+    list.dispatchEvent(new Event('scroll'));
+    // Task by task until the chunk is there; a step that mounts none gives up.
+    let added = 0;
+    while (added === 0 && performance.now() - from < 50) {
+      await afterPaint();
+      added = chunkIds().filter((id) => !before.has(id)).length;
+    }
+    void host.offsetHeight;
+    const rendered = performance.now() - from;
+    await nextFrame();
+    const painting = performance.now();
+    await afterPaint();
+    // A step that mounts more than one counts each as its share.
+    for (let chunk = 0; chunk < added; chunk += 1) times.push(round((rendered + performance.now() - painting) / added));
+    await settleFrame();
   }
 }
 
@@ -689,40 +727,61 @@ async function timing() {
     checks.push({ name, pass: ms <= target, measured: { ms, target, ...more } });
   };
   for (const [name, records] of [['the capped file', [CAPPED]], ['300 files', CROWD], ['long lines', [LONG]]] as const) {
-    add(`parse: ${name}`, time(() => { for (const each of records) parseDiff(each.patch, false); }), 100);
+    const from = performance.now();
+    for (const each of records) parseDiff(each.patch, false);
+    add(`parse: ${name}`, round(performance.now() - from), 100);
   }
-  add('first draw: 300 files', draw(CROWD), 100);
+  const crowd = await draw(CROWD);
+  add('first draw: 300 files', crowd.ms, 100, { frames: crowd.frames, lines: lineNumbers().length });
   await settleLayout();
   const chunkTimes: number[] = [];
   for (const [name, each] of [['the capped file', CAPPED], ['long lines', LONG]] as const) {
-    draw([each]);
+    const first = await draw([each]);
+    add(`first draw: ${name}`, first.ms, 100, { frames: first.frames });
     await settleLayout();
     const header = one(host, 'h3 > button');
-    if (header.getAttribute('aria-expanded') === 'false') add(`opening a step: ${name}`, time(() => header.click()), 100);
-    else add(`first draw: ${name}`, draw([{ ...each }]), 100);
-    await settleLayout();
+    if (header.getAttribute('aria-expanded') === 'false') {
+      const open = await painted(() => header.click(), () => lineNumbers().length > 0);
+      add(`opening a file: ${name}`, open.ms, 100, { frames: open.frames, lines: lineNumbers().length });
+      await settleLayout();
+    }
     const more = host.querySelector<HTMLElement>('.combine-view__diff-more');
-    if (more) add(`opening the next step: ${name}`, time(() => more.click()), 100);
+    if (more) {
+      const height = () => one(host, '.combine-view__diff-lines').getBoundingClientRect().height;
+      const before = height();
+      const next = await painted(() => more.click(), () => height() > before);
+      add(`opening a step: ${name}`, next.ms, 100, { frames: next.frames, height: [before, height()] });
+      // Every step the file has, up to ten, so the scroll goes through a large opened file.
+      for (let step = 0; step < 8; step += 1) {
+        flushSync(() => host.querySelector<HTMLElement>('.combine-view__diff-more')?.click());
+        await settle();
+      }
+    }
     await settleLayout();
-    await mounts(chunkTimes, 40);
+    one(host, '.combine-view__list-scroll').scrollTop = 0;
+    await settleLayout();
+    await mounts(chunkTimes, 900, 100);
   }
   const sorted = [...chunkTimes].sort((a, b) => a - b);
   const median = sorted[Math.floor(sorted.length / 2)] ?? Infinity;
   add('mounting a chunk, median', median, 16, { mounts: sorted.length });
   add('mounting a chunk, worst', sorted.at(-1) ?? Infinity, 50, { mounts: sorted.length });
 
-  // One task colours one side of one hunk: the densest sources of the size it may have.
-  const full = (line: string) => line.repeat(Math.ceil(COLOUR_SIDE_CHARACTERS / line.length))
-    .slice(0, COLOUR_SIDE_CHARACTERS);
+  // One task colours one piece: the densest sources of the size it may have.
+  const full = (line: string) => line.repeat(Math.ceil(COLOUR_PIECE_CHARACTERS / line.length))
+    .slice(0, COLOUR_PIECE_CHARACTERS - 1);
   const dense: [string, string][] = [
     ['typescript', 'const a = f("b", 1); // c\n'], ['typescript', 'x\n'], ['rust', 'let a: u8 = f("b", 1); // c\n'],
     ['json', '{"a": [1, true, "b"]},\n'], ['bash', 'a="$b" && echo ${c} # d\n'], ['python', 'def a(b="c"): return 1\n'],
     ['yaml', 'a: [1, "b"] # c\n'], ['javascript', 'const a = `b ${c}`;\n'], ['toml', 'a = "b" # c\n'],
   ];
-  const tasks = dense.map(([language, line], at) => ({
-    language, line: line.trim(), ms: time(() => { colourLines(`${full(line)}${at}`, language); }),
-  }));
-  add('one highlight task', Math.max(...tasks.map((task) => task.ms)), 50, { characters: COLOUR_SIDE_CHARACTERS, tasks });
+  const tasks = dense.map(([language, line], at) => {
+    const source = `${full(line)}${at % 10}`;
+    const from = performance.now();
+    colourLines(source, language);
+    return { language, line: line.trim(), ms: round(performance.now() - from) };
+  });
+  add('one highlight task', Math.max(...tasks.map((task) => task.ms)), 50, { characters: COLOUR_PIECE_CHARACTERS, tasks });
   flushSync(() => root.render(null));
   return checks;
 }

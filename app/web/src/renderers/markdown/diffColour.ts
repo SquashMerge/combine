@@ -1,9 +1,9 @@
 /**
- * Syntax colour for the lines of a diff. Each side of a hunk is highlighted as one text, one side
- * per timer task, and comes back as runs of text with classes, which the diff draws as text: the
- * highlighter's markup is never put on the page.
+ * Syntax colour for the lines of a diff. Each side of a hunk is highlighted in pieces of whole
+ * lines, one piece per timer task and only those with lines asked for, and comes back as runs of
+ * text with classes, which the diff draws as text: the highlighter's markup is never put on the page.
  */
-import { COLOUR_FILE_CHARACTERS, COLOUR_SIDE_CHARACTERS } from '../view/diffModel';
+import { COLOUR_PIECE_CHARACTERS } from '../view/diffModel';
 import type { DiffFile, DiffLine, Side } from '../view/diffModel';
 import { sanitize } from '../sanitize/sanitize';
 import { highlightCode } from './highlight';
@@ -60,7 +60,7 @@ export function colourLines(source: string, language: string): Run[][] | null {
   return lines;
 }
 
-/** Sides already coloured, by language and text, so a refresh doesn't flash plain. */
+/** Pieces already coloured, by language and text, so a refresh doesn't flash plain. */
 const cache = new Map<string, Run[][] | null>();
 const CACHE_ENTRIES = 64;
 
@@ -69,16 +69,41 @@ function remember(key: string, runs: Run[][] | null): void {
   if (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value!);
 }
 
-interface Job {
-  lines: DiffLine[];
+/** Lines of one side of one hunk that are highlighted together. */
+interface Piece {
+  lines: readonly DiffLine[];
   language: string;
-  source: string;
+  done: boolean;
 }
 
-/** Each hunk side to colour, in reading order, up to the limits. */
-function jobsOf(file: DiffFile, paths: Record<Side, string>): Job[] {
-  const jobs: Job[] = [];
-  let characters = 0;
+/**
+ * Cuts a side into texts of at most the limit, between lines, at a blank line near the end of the
+ * piece where there is one. A line over the limit by itself is in no piece.
+ */
+function cut(lines: readonly DiffLine[]): DiffLine[][] {
+  const pieces: DiffLine[][] = [];
+  for (let from = 0; from < lines.length;) {
+    let size = -1;
+    let end = from;
+    let blank = 0;
+    for (; end < lines.length && size + lines[end]!.text.length + 1 <= COLOUR_PIECE_CHARACTERS; end += 1) {
+      size += lines[end]!.text.length + 1;
+      if (size > COLOUR_PIECE_CHARACTERS * 0.75 && lines[end]!.text.trim() === '') blank = end + 1;
+    }
+    if (end === from) {
+      from += 1;
+      continue;
+    }
+    if (end < lines.length && blank > from) end = blank;
+    pieces.push(lines.slice(from, end));
+    from = end;
+  }
+  return pieces;
+}
+
+/** The piece of each line of a file in a language that is coloured. */
+function piecesOf(file: DiffFile, paths: Record<Side, string>): Map<DiffLine, Piece> {
+  const pieces = new Map<DiffLine, Piece>();
   for (const section of file.sections) {
     for (const hunk of section.hunks) {
       for (const side of ['old', 'new'] as const) {
@@ -86,56 +111,81 @@ function jobsOf(file: DiffFile, paths: Record<Side, string>): Job[] {
         if (language === '') continue;
         const lines = hunk.entries.flatMap((entry) => (
           entry.kind === 'context' ? [entry[side]] : entry.kind === 'block' ? entry[side] : []));
-        const source = lines.map((line) => line.text).join('\n');
-        if (source === '' || source.length > COLOUR_SIDE_CHARACTERS
-          || characters + source.length > COLOUR_FILE_CHARACTERS) continue;
-        characters += source.length;
-        jobs.push({ lines, language, source });
+        for (const part of cut(lines)) {
+          const piece = { lines: part, language, done: false };
+          for (const line of part) pieces.set(line, piece);
+        }
       }
     }
   }
-  return jobs;
+  return pieces;
+}
+
+export interface Colourer {
+  /** The lines to colour now, those nearest the view first; it may be called again at any time. */
+  near(lines: readonly DiffLine[]): void;
+  /** Nothing is highlighted or published after this. */
+  stop(): void;
 }
 
 /**
- * Colours a file's lines, publishing all coloured so far: at once what is remembered, then after
- * each further side. The returned function stops it, and nothing is published after that.
+ * Colours a file's lines as they are asked for, publishing all coloured so far: at once what is
+ * remembered, then after each further piece.
  */
-export function colourFile(file: DiffFile, paths: Record<Side, string>, publish: (colours: Colours) => void): () => void {
+export function colourFile(file: DiffFile, paths: Record<Side, string>, publish: (colours: Colours) => void): Colourer {
+  const pieces = piecesOf(file, paths);
   const colours = new Map<DiffLine, readonly Run[]>();
-  const add = ({ lines }: Job, runs: Run[][] | null) => {
+  let waiting: Piece[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  const add = (piece: Piece, runs: Run[][] | null) => {
+    piece.done = true;
     if (runs === null) return false;
-    lines.forEach((line, index) => colours.set(line, runs[index] ?? []));
+    piece.lines.forEach((line, index) => colours.set(line, runs[index] ?? []));
     return true;
   };
-  const waiting: Job[] = [];
-  let remembered = false;
-  for (const job of jobsOf(file, paths)) {
-    const key = `${job.language}\n${job.source}`;
-    if (!cache.has(key)) waiting.push(job);
-    else remembered = add(job, cache.get(key)!) || remembered;
-  }
-  if (remembered) publish(new Map(colours));
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let next = 0;
+  const keyOf = (piece: Piece) => `${piece.language}\n${piece.lines.map((line) => line.text).join('\n')}`;
+  const schedule = () => {
+    if (timer === undefined && waiting.length > 0) timer = setTimeout(step);
+  };
   const step = () => {
-    const job = waiting[next];
-    if (job === undefined) return;
-    next += 1;
+    timer = undefined;
+    const piece = waiting.shift();
+    if (piece === undefined) return;
+    const key = keyOf(piece);
     let runs: Run[][] | null = null;
     try {
-      runs = colourLines(job.source, job.language);
+      runs = colourLines(key.slice(piece.language.length + 1), piece.language);
     } catch {
-      // The side stays plain.
+      // The piece stays plain.
     }
-    remember(`${job.language}\n${job.source}`, runs);
+    remember(key, runs);
     // Scheduled first, so a publish that stops the work stops this too.
-    if (next < waiting.length) timer = setTimeout(step);
-    if (add(job, runs)) publish(new Map(colours));
+    schedule();
+    if (add(piece, runs)) publish(new Map(colours));
   };
-  if (waiting.length > 0) timer = setTimeout(step);
-  return () => {
-    clearTimeout(timer);
-    next = waiting.length;
+  return {
+    near(lines) {
+      if (stopped) return;
+      const wanted = new Set<Piece>();
+      for (const line of lines) {
+        const piece = pieces.get(line);
+        if (piece !== undefined && !piece.done) wanted.add(piece);
+      }
+      let remembered = false;
+      waiting = [...wanted].filter((piece) => {
+        const key = keyOf(piece);
+        if (!cache.has(key)) return true;
+        remembered = add(piece, cache.get(key)!) || remembered;
+        return false;
+      });
+      schedule();
+      if (remembered) publish(new Map(colours));
+    },
+    stop() {
+      stopped = true;
+      waiting = [];
+      clearTimeout(timer);
+    },
   };
 }
