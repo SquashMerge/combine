@@ -237,6 +237,11 @@ struct ConnState {
     plugins_sent: Option<SpacePlugins>,
     /// The panels of the watched space changed since the connection's last `panels` message.
     panels_stale: bool,
+    /// Why `panels_stale` is set: only the connection's own view of the space changed.
+    panels_view_only: bool,
+    /// The connection's last `panels`, without its request, so a push for its view alone that
+    /// says the same is not sent.
+    panels_sent: Option<Panels>,
     /// The connection's last `panels` message was the loading form, so it is owed another once
     /// the space has loaded.
     panels_loading_sent: bool,
@@ -3446,6 +3451,8 @@ impl Server {
                 plugins_stale: false,
                 plugins_sent: None,
                 panels_stale: false,
+                panels_view_only: false,
+                panels_sent: None,
                 panels_loading_sent: false,
                 result_offers: BTreeMap::new(),
                 view_emits: BTreeMap::new(),
@@ -3499,6 +3506,7 @@ impl Server {
                             state.watch_unanswered = None;
                             state.stream_appends.clear();
                             state.result_offers.clear();
+                            state.panels_sent = None;
                             state.view_emits.clear();
                         }
                     }
@@ -3670,6 +3678,7 @@ impl Server {
                 state.plugins_stale = false;
                 state.plugins_sent = None;
                 state.panels_stale = false;
+                state.panels_sent = None;
                 state.panels_loading_sent = false;
                 state.watch_unanswered = None;
                 state.mcp_out.clear();
@@ -6533,7 +6542,7 @@ impl Server {
         // A space whose announcements changed is pushed its panels: only a change in what a
         // client is shown, never a clock.
         for space in self.scheduler.take_wire_changes() {
-            self.mark_panel_watchers(&space);
+            self.mark_announced(&space);
             self.mark_page_asks(&space);
         }
         for space in self.scheduler.take_page_ends() {
@@ -7595,6 +7604,22 @@ impl Server {
         for conn in self.layouts.subscribers(space) {
             if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
                 state.panels_stale = true;
+                state.panels_view_only = false;
+            }
+        }
+    }
+
+    /// Marks who a space from `take_wire_changes` is owed to: every watcher, or only the
+    /// connections whose own view changed (#345).
+    fn mark_announced(&mut self, space: &SpaceId) {
+        let Some(conns) = self.scheduler.take_client_changes(space) else {
+            return self.mark_panel_watchers(space);
+        };
+        for conn in conns {
+            if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
+                if !std::mem::replace(&mut state.panels_stale, true) {
+                    state.panels_view_only = true;
+                }
             }
         }
     }
@@ -7621,6 +7646,7 @@ impl Server {
                         Err(PanelApiError::SpaceLoading | PanelApiError::UnknownSpace)
                     ) {
                         state.panels_stale = true;
+                        state.panels_view_only = false;
                     }
                 }
                 None => state.panels_loading_sent = false,
@@ -7861,7 +7887,8 @@ impl Server {
                 watched.is_some(),
             ) {
                 if let Some(space) = watched {
-                    batch.push(DaemonMessage::Panels(panels_for(
+                    let last = state.panels_sent.take();
+                    let push = panels_for(
                         panel_world,
                         &mut bodies,
                         &mut offered,
@@ -7869,7 +7896,13 @@ impl Server {
                         state,
                         space,
                         None,
-                    )));
+                    );
+                    // The view may have changed only in a panel trimmed from the frame (#345).
+                    // Every other push goes out even unchanged: the app retries a selection
+                    // refused while the space's bindings load on the next `panels`.
+                    if !state.panels_view_only || last.as_ref() != Some(&push) {
+                        batch.push(DaemonMessage::Panels(push));
+                    }
                 }
             }
             if state.plugins_stale && state.watch_unanswered.is_none() && !plugins_answered {
@@ -9005,6 +9038,7 @@ fn panels_for(
         .or_insert_with(|| panels_body(panels, scheduler, settings, space, conn, now));
     offered.push((conn, space.clone(), announced.clone()));
     state.panels_loading_sent = *loading;
+    state.panels_sent = Some(body.clone());
     state.result_offers = body
         .panels
         .iter()
@@ -10262,6 +10296,70 @@ mod tests {
             rig.server.reread_host_trust();
             rig.server.accept_selection_changes();
             rig.server.release_selection_changes();
+        }
+
+        /// #345: while a watcher's writer is full it keeps an older offer, so it differs on
+        /// every pass. The other watchers are sent nothing for it.
+        #[tokio::test]
+        async fn a_slow_watcher_pushes_no_unchanged_panels_to_the_others() {
+            fn pass(rig: &mut Rig) -> bool {
+                let marked = rig.server.scheduler.take_wire_changes();
+                for space in &marked {
+                    rig.server.mark_announced(space);
+                }
+                rig.server.flush(rig.server.clock.now());
+                !marked.is_empty()
+            }
+            fn panels(writer: &mut HeldWriter) -> usize {
+                let mut count = 0;
+                while let Ok(command) = writer.queue.try_recv() {
+                    if let WriterCmd::Batch { messages, .. } = command {
+                        count += messages
+                            .iter()
+                            .filter(|message| matches!(message, DaemonMessage::Panels(_)))
+                            .count();
+                    }
+                }
+                count
+            }
+
+            let (mut rig, slow, mut slow_writer, _) = detail_writer_draw().await;
+            let other = rig.connect();
+            let mut other_writer = HeldWriter::attach(&mut rig, other);
+            rig.watch(other, 1);
+            rig.server.queue_layouts();
+            rig.server.flush(rig.server.clock.now());
+            for _ in 0..8 {
+                panels(&mut slow_writer);
+                panels(&mut other_writer);
+                if !pass(&mut rig) {
+                    break;
+                }
+            }
+            panels(&mut slow_writer);
+            panels(&mut other_writer);
+
+            hold_writer(&mut rig, slow, 30);
+            // The selection itself sends every watcher its panels once.
+            rig.select(slow, "7", combine_protocol::SelectionReason::Gesture);
+            pass(&mut rig);
+            panels(&mut other_writer);
+            for _ in 0..3 {
+                // A turn that changes nothing compares the views again.
+                rig.server.scheduler_dirty.insert(rig.space.clone());
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                assert!(pass(&mut rig), "the slow watcher's view differs");
+                assert_eq!(panels(&mut other_writer), 0, "an unchanged list was pushed");
+            }
+
+            // Drained, the slow watcher is sent what it missed, once.
+            assert_eq!(panels(&mut slow_writer), 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(panels(&mut slow_writer), 1);
+            pass(&mut rig);
+            assert_eq!(panels(&mut slow_writer), 0);
+            assert_eq!(panels(&mut other_writer), 0);
         }
 
         fn hold_writer(rig: &mut Rig, owner: ConnectionId, id: u64) {
