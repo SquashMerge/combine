@@ -1,10 +1,14 @@
-# Combine — Spec (rev 160)
+# Combine — Spec (rev 161)
 
 Updated 2026-12-23
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 160 (#380: find in a Markdown panel):**
+
+- **Find.** Cmd+F (Ctrl+F on Linux) opens a find bar in the focused Markdown panel. There is one bar in the window, and terminals keep the key (View panel host, Keyboard shortcuts).
 
 **Changes from rev 159 (#302, #345, #389, #399, #432, #457: small daemon and tool fixes):**
 
