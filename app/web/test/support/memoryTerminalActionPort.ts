@@ -1,12 +1,13 @@
 import type { TerminalActionPort } from '../../src/ipc/port';
 import type { HostId, TermId } from '../../src/model/ids';
-import { type ActionSession, TerminalActionError } from '../../src/model/terminalActions';
+import { type ActionSession, type SubscriptionTarget, TerminalActionError } from '../../src/model/terminalActions';
 
 export interface TerminalActionCall {
   method: 'endTerminal' | 'removeTerminal' | 'endSubscription';
   hostId: HostId;
   space: string;
-  terminal: TermId;
+  /** The terminal named, or for `endSubscription` the session. */
+  terminal: SubscriptionTarget;
   expected: ActionSession;
 }
 
@@ -68,10 +69,10 @@ export class MemoryTerminalActionPort implements TerminalActionPort {
   endSubscription(
     hostId: HostId,
     space: string,
-    terminal: TermId,
+    target: SubscriptionTarget,
     expected: ActionSession,
   ): Promise<boolean> {
-    this.calls.push({ method: 'endSubscription', hostId, space, terminal, expected });
+    this.calls.push({ method: 'endSubscription', hostId, space, terminal: target, expected });
     return this.answer().then(() => this.ended);
   }
 

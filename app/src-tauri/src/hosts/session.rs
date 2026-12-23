@@ -800,6 +800,7 @@ mod tests {
                 kind: SpaceKind::Folder,
                 terminals: Vec::<TermId>::new(),
                 name: "work".to_string(),
+                sessions: Vec::new(),
             }],
             backend: BackendInfo {
                 id: "herdr-core".to_string(),
@@ -2391,6 +2392,7 @@ mod tests {
                 changed_ms: None,
             }),
             subscribed: None,
+            prompt_refusal: None,
             name: "claude".to_string(),
         };
         let terminals = Terminals {
@@ -2400,6 +2402,7 @@ mod tests {
                 kind: SpaceKind::Folder,
                 terminals: vec![TermId("t1".to_string())],
                 name: "work".to_string(),
+                sessions: Vec::new(),
             }],
             ..list()
         };

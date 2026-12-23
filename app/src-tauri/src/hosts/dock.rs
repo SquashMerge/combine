@@ -139,6 +139,7 @@ mod tests {
             state: TerminalState::Running,
             agent,
             subscribed: None,
+            prompt_refusal: None,
         }
     }
 
@@ -165,6 +166,7 @@ mod tests {
                 },
                 terminals,
                 name: "work".to_string(),
+                sessions: Vec::new(),
             }],
             spaces_live,
             connection_number: DecimalU64(1),

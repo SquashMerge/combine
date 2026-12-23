@@ -842,6 +842,21 @@ describe('App tile chooser Describe', () => {
     });
   });
 
+  it('a refusal that arrives before Send', async () => {
+    const { hostsPort, promptPort } = await setup();
+    clickAgentTile();
+    fireEvent.click(plus('t2'));
+    await toDescribe();
+    const reason = "Combine can't type a prompt into this agent yet.";
+    const refused = { ...CLAUDE, promptRefusal: reason };
+    act(() => hostsPort.push(hostsOf({ terminals: [refused, SHELL], revision: '2' })));
+    await act(async () => {});
+    await send();
+    expect(screen.getByRole('alert').textContent).toBe(reason);
+    expect(promptPort.calls).toHaveLength(0);
+    expect(isDisabled(within(chooser() as HTMLElement).getByRole('button', { name: 'Send' }))).toBe(true);
+  });
+
   it('an_unsubmitted_request_closes_the_chooser_and_says_so', async () => {
     const { promptPort } = await setup();
     promptPort.setOutcome('unsubmitted');

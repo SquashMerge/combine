@@ -58,6 +58,9 @@ export function actionSessionOf(host: HostView): ActionSession | null {
   return { connectionNumber: host.connectionNumber, instance: host.backend.instance };
 }
 
+/** The subscription to stop: a terminal's, or that of a session with no terminal. */
+export type SubscriptionTarget = TermId | { session: string };
+
 export type TerminalActionEvent =
   | { kind: 'ended'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
   | { kind: 'removed'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
@@ -68,7 +71,9 @@ export type TerminalActionEvent =
       hostId: string;
       request: DecimalU64;
       space: string;
-      terminal: TermId;
+      /** The terminal or the session the request named; the other is `null`. */
+      terminal: TermId | null;
+      session: string | null;
       ended: boolean;
     }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
@@ -109,12 +114,15 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
     case 'subscription_ended': {
       const ended = r['ended'];
       if (typeof ended !== 'boolean') throw new ModelError('terminal action event.ended must be a boolean');
+      const terminal = r['terminal'];
+      const session = r['session'];
       return {
         kind: 'subscription_ended',
         hostId,
         request: parseDecimalU64(r['request']),
         space: str(r['space'], 'terminal action event.space'),
-        terminal: parseTermId(r['terminal'], 'terminal action event.terminal'),
+        terminal: terminal === null ? null : parseTermId(terminal, 'terminal action event.terminal'),
+        session: session === null ? null : str(session, 'terminal action event.session'),
         ended,
       };
     }
