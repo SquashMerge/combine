@@ -1,7 +1,7 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { selectionReveal } from '../../model/panelView';
+import { selectionReveal, type PendingReveal } from '../../model/panelView';
 import type { SiteAccess } from '../../model/panelView';
 import type { Column, TableRow } from '../../model/records';
 import type { TableDraw, TableToolbarSlot } from '../../model/tableSession';
@@ -204,9 +204,8 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
     let invalidations: PendingInvalidations | undefined;
     let waitingForLayout = false;
     let site: SiteAccess | undefined;
-    // A new selection made while the table was returning, to reveal once a page brings its row. It
-    // goes with this drawing, so a newer draw forgets it.
-    let wanted = false;
+    // A new selection, to reveal once a page brings its row. A newer draw forgets it.
+    let owed: PendingReveal = { wanted: false, fresh: false };
     let disposed = false;
     let visibilityObserver: MutationObserver | null = null;
     const hasGeometry = () => disclosures.every((details) => details.open)
@@ -377,11 +376,10 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       const appeared = !sameSelectionValue(before?.held, selection?.held);
       const resent = selection?.resent === true;
       const chosen = appeared && !resent && before !== undefined && selection?.held !== undefined;
-      const rule = selectionReveal(wanted, {
+      const { quiet, ...rule } = selectionReveal(owed, {
         returning, returned, appeared, chosen, resent, shownAgain: waitingForLayout,
       });
-      wanted = rule.wanted;
-      const { quiet } = rule;
+      owed = rule;
       waitingForLayout = false;
       if (dataReplaced) typeAhead.reset();
       committed = snapshot;
@@ -408,11 +406,11 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
         invalidations = undefined;
         displayed = next;
         table.live.update(next.draw, retired, quiet);
-        if ((reveal || wanted) && table.live.syncSelection(true, quiet)) wanted = false;
+        if ((reveal || owed.wanted) && table.live.syncSelection(true, quiet, owed.fresh)) owed = { wanted: false, fresh: false };
       } else {
         if (repaint) table.live.setView(undefined, quiet);
-        if (hooked && (reveal || wanted || (!repaint && snapshot !== previous))
-          && table.live.syncSelection(reveal || wanted, quiet)) wanted = false;
+        if (hooked && (reveal || owed.wanted || (!repaint && snapshot !== previous))
+          && table.live.syncSelection(reveal || owed.wanted, quiet, owed.fresh)) owed = { wanted: false, fresh: false };
       }
       retireDropped(false);
       refreshViewTooltip(host);

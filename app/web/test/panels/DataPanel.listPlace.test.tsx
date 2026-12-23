@@ -35,21 +35,24 @@ interface Shown {
   held?: number;
   resent?: boolean;
   cleared?: boolean;
+  storedView?: unknown;
 }
 
 function mount(first: Shown = {}, kind = PAGED_KIND) {
   const port = new MemoryPanelPort();
+  let saved: unknown;
   let shown: Shown = { resultId: '10', later: [], session: 1, connected: true, ...first };
   const requestSelection = vi.fn((_request: ViewSelectionChange) => 'accepted' as const);
   const props = (): DataPanelProps => {
-    const { resultId = '10', later = [], session = 1, connected = true, held, resent, cleared } = shown;
+    const { resultId = '10', later = [], session = 1, connected = true, held, resent, cleared, storedView } = shown;
     const summary = pagedSummary(resultId, later);
     const entry: PanelEntry = { kind: 'listed', summary: {
       ...summary,
       plugin: { ...summary.plugin!, announcement: cleared === true ? null : pagedAnnouncement(resultId, later) },
     } };
     return {
-      hostId: HOST, space: SPACE, panelId: PANEL, focused: false, session, connected, port, entry,
+      hostId: HOST, space: SPACE, panelId: PANEL, focused: false, session, connected, port, entry, storedView,
+      onPanelView: (value) => { saved = value; },
       viewSelection: {
         scope: { hostId: HOST, space: SPACE, session },
         held: new Map(held === undefined ? [] : [['selected', held]]),
@@ -66,6 +69,8 @@ function mount(first: Shown = {}, kind = PAGED_KIND) {
     port,
     requestSelection,
     unmount: () => rendered.unmount(),
+    /** What was last given to the space state. */
+    saved: () => saved,
     show(next: Shown) {
       shown = { ...shown, ...next };
       rendered.rerender(<DataPanel {...props()} />);
@@ -740,6 +745,129 @@ describe('an unpaged list', () => {
     await panel.pull(range(1, 40));
     await waitFor(() => expect(list()).not.toBe(before));
 
+    expect(list().scrollTop).toBe(0);
+  });
+});
+
+describe('a list read at the very top shows the newest rows when it comes back', () => {
+  const newest = [...range(101, 103), ...range(1, 40)];
+  const KINDS = [{ list: 'paged', kind: PAGED_KIND }, { list: 'unpaged', kind: UNPAGED_KIND }];
+
+  /** Read at the very top, having scrolled away and back. */
+  async function atTop(kind: JsonObject, first: Shown = {}) {
+    const panel = mount(first, kind);
+    await panel.pull(range(1, 40));
+    await drawnList();
+    readFrom(12);
+    scroll(0);
+    return panel;
+  }
+
+  it.each(KINDS)('a_$list_list_at_the_very_top_returns_to_the_top', async ({ kind }) => {
+    (await atTop(kind)).unmount();
+    const back = mount({}, kind);
+    await back.pull(newest);
+    await drawnList();
+    expect(list().scrollTop).toBe(0);
+    expect(offsetOf(101)).toBe(0);
+  });
+
+  it.each(KINDS)('a_$list_list_at_the_very_top_returns_to_the_top_after_a_new_session', async ({ kind }) => {
+    const panel = await atTop(kind);
+    const before = list();
+    panel.show({ connected: false });
+    panel.show({ connected: true, session: 2, resultId: '20' });
+    await panel.pull(newest);
+    await waitFor(() => expect(list()).not.toBe(before));
+    expect(list().scrollTop).toBe(0);
+    expect(offsetOf(101)).toBe(0);
+  });
+
+  it('a_list_at_the_top_keeps_its_row_on_a_refresh_in_place', async () => {
+    const panel = await atTop(PAGED_KIND);
+    const before = list();
+    panel.show({ resultId: '20' });
+    await panel.pull(newest);
+    await waitFor(() => expect(list()).not.toBe(before));
+    expect(offsetOf(1)).toBe(0);
+  });
+
+  it('a_list_returned_to_the_top_stays_there_on_the_next_return', async () => {
+    (await atTop(PAGED_KIND)).unmount();
+    const second = mount();
+    await second.pull(newest);
+    await drawnList();
+    second.unmount();
+    const third = mount();
+    await third.pull([201, ...newest]);
+    await drawnList();
+    expect(list().scrollTop).toBe(0);
+    expect(offsetOf(201)).toBe(0);
+  });
+});
+
+describe('a list at the very top through a refresh in place', () => {
+  it('a_new_selection_revealed_after_the_refresh_is_where_the_panel_is_left', async () => {
+    const panel = mount();
+    await panel.pull(range(1, 40));
+    await drawnList();
+    readFrom(12);
+    scroll(0);
+    const before = list();
+    panel.show({ resultId: '20' });
+    await panel.pull([101, ...range(1, 40)]);
+    await waitFor(() => expect(list()).not.toBe(before));
+    panel.show({ held: 30 });
+    expect(inView(30)).toBe(true);
+    const top = list().scrollTop;
+    panel.unmount();
+
+    const back = mount();
+    await back.pull([101, ...range(1, 40)]);
+    await drawnList();
+    expect(list().scrollTop).toBe(top);
+  });
+});
+
+describe('a list at the very top and a selection a later page brings', () => {
+  /** At the very top, a row of a page not loaded yet is selected, and then the page arrives. */
+  async function selected(resent: boolean) {
+    const panel = mount({ storedView: null });
+    await panel.pull(range(1, 20), 'c2');
+    await drawnList();
+    readFrom(5);
+    scroll(0);
+    panel.show({ held: 30, resent });
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await act(async () => panel.port.pageRequests[0]!.resolve({ outcome: 'published', resultId: '11' as DecimalU64 }));
+    panel.show({ later: ['11'] });
+    await panel.pull(range(21, 40));
+    return panel;
+  }
+
+  /** Newer rows are above by the time it comes back. */
+  async function comeBack(way: string, saved: unknown) {
+    // An app restart leaves only what the space state holds.
+    const storedView = way === 'restart' ? saved : undefined;
+    if (way === 'restart') forgetPanelView(HOST, SPACE, PANEL);
+    const back = mount({ storedView });
+    await back.pull([101, ...range(1, 40)]);
+    await drawnList();
+  }
+
+  it.each(['remount', 'restart'])('a_new_one_is_where_it_comes_back_after_a_%s', async (way) => {
+    const panel = await selected(false);
+    expect(inView(30)).toBe(true);
+    const at = offsetOf(30);
+    panel.unmount();
+    await comeBack(way, panel.saved());
+    expect(offsetOf(30)).toBe(at);
+  });
+
+  it.each(['remount', 'restart'])('one_sent_again_stays_at_the_very_top_after_a_%s', async (way) => {
+    const panel = await selected(true);
+    panel.unmount();
+    await comeBack(way, panel.saved());
     expect(list().scrollTop).toBe(0);
   });
 });

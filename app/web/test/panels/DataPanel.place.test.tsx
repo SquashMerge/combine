@@ -80,15 +80,17 @@ interface Shown {
   held?: number;
   resent?: boolean;
   cleared?: boolean;
+  storedView?: unknown;
 }
 
 function mount(source: Source, first: Shown = {}) {
   const port = new MemoryPanelPort();
   let drawing = source;
+  let saved: unknown;
   let shown: Shown = { resultId: '10', later: [], session: 1, connected: true, ...first };
   const requestSelection = vi.fn((_request: ViewSelectionChange) => 'accepted' as const);
   const props = (): DataPanelProps => {
-    const { resultId = '10', later = [], session = 1, connected = true, held, resent, cleared } = shown;
+    const { resultId = '10', later = [], session = 1, connected = true, held, resent, cleared, storedView } = shown;
     const summary = pagedSummary(resultId, later);
     const plugin = summary.plugin!;
     const entry: PanelEntry = {
@@ -106,7 +108,8 @@ function mount(source: Source, first: Shown = {}) {
       },
     };
     return {
-      hostId: HOST, space: SPACE, panelId: PANEL, focused: false, session, connected, port, entry,
+      hostId: HOST, space: SPACE, panelId: PANEL, focused: false, session, connected, port, entry, storedView,
+      onPanelView: (value) => { saved = value; },
       viewSelection: {
         scope: { hostId: HOST, space: SPACE, session },
         held: new Map(held === undefined ? [] : [['selected', held]]),
@@ -124,6 +127,8 @@ function mount(source: Source, first: Shown = {}) {
     port,
     requestSelection,
     unmount: () => rendered.unmount(),
+    /** What was last given to the space state. */
+    saved: () => saved,
     section: () => rendered.container.querySelector('section.data-panel') as HTMLElement,
     show(next: Shown, as: Source = drawing) {
       drawing = as;
@@ -1017,5 +1022,148 @@ describe('what else a table keeps and counts', () => {
     expect(site.returning()).toBe(true);
     panel.show({ connected: true });
     expect(site.returning()).toBe(false);
+  });
+});
+
+describe('a table read at the very top shows the newest rows when it comes back', () => {
+  const firstRow = () => rows().find((row) => parseFloat(row.style.top) - scroller().scrollTop === 0)
+    ?.firstElementChild?.textContent;
+  const newest = [...range(101, 103), ...range(1, 40)];
+
+  /** Read at the very top, having scrolled away and back. */
+  async function atTop(source: Source, first: Shown = {}) {
+    const panel = mount(source, first);
+    await panel.pull(range(1, 40));
+    await grid();
+    readFrom(12);
+    scroll(0);
+    return panel;
+  }
+
+  it.each(TABLES)('a_$table_table_at_the_very_top_returns_to_the_top', async ({ source }) => {
+    (await atTop(source)).unmount();
+    const back = mount(source);
+    await back.pull(newest);
+    await grid();
+    expect(scroller().scrollTop).toBe(0);
+    expect(firstRow()).toBe(title(101));
+    back.unmount();
+  });
+
+  it.each(TABLES)('a_$table_table_at_the_very_top_returns_to_the_top_after_a_new_session', async ({ source }) => {
+    const panel = await atTop(source);
+    panel.show({ connected: false });
+    panel.show({ connected: true, session: 2, resultId: '20' });
+    await panel.pull(newest);
+    await waitFor(() => expect(firstRow()).toBe(title(101)));
+    expect(scroller().scrollTop).toBe(0);
+  });
+
+  it('a_view_table_at_the_top_with_a_row_selected_and_sorted_returns_to_the_top', async () => {
+    const panel = await atTop(view(), { held: 2, resent: true });
+    fireEvent.click(titleHeader());
+    fireEvent.click(titleHeader());
+    scroll(0);
+    panel.unmount();
+    const back = mount(view());
+    await back.pull(newest);
+    await grid();
+    expect(scroller().scrollTop).toBe(0);
+    expect(firstRow()).toBe(title(103));
+  });
+
+  it('a_view_table_at_the_top_keeps_its_row_on_a_refresh_in_place', async () => {
+    const panel = await atTop(view());
+    panel.show({ resultId: '20' });
+    await panel.pull(newest);
+    await waitFor(() => expect(rowOf(101) ?? rowOf(1)).toBeDefined());
+    await waitFor(() => expect(offsetOf(1)).toBe(0));
+  });
+});
+
+describe('a table at the very top through a refresh in place', () => {
+  it('more_rows_after_the_refresh_leave_it_at_the_very_top', async () => {
+    const panel = mount(view());
+    await panel.pull(range(1, 40));
+    await grid();
+    readFrom(12);
+    scroll(0);
+    panel.show({ resultId: '20' });
+    await panel.pull([101, ...range(1, 40)], 'more');
+    await waitFor(() => expect(offsetOf(1)).toBe(0));
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await act(async () => panel.port.pageRequests[0]!.resolve({ outcome: 'published', resultId: '21' as DecimalU64 }));
+    panel.show({ later: ['21'] });
+    await panel.pull(range(41, 60));
+    expect(offsetOf(1)).toBe(0);
+    panel.unmount();
+
+    const back = mount(view());
+    await back.pull([102, 101, ...range(1, 40)]);
+    await grid();
+    expect(scroller().scrollTop).toBe(0);
+  });
+
+  it('a_new_selection_revealed_after_the_refresh_is_where_the_panel_is_left', async () => {
+    const panel = mount(view());
+    await panel.pull(range(1, 40));
+    await grid();
+    readFrom(12);
+    scroll(0);
+    panel.show({ resultId: '20' });
+    await panel.pull([101, ...range(1, 40)]);
+    await waitFor(() => expect(offsetOf(1)).toBe(0));
+    panel.show({ held: 30 });
+    expect(inView(30)).toBe(true);
+    const top = scroller().scrollTop;
+    panel.unmount();
+
+    const back = mount(view());
+    await back.pull([101, ...range(1, 40)]);
+    await grid();
+    expect(scroller().scrollTop).toBe(top);
+  });
+});
+
+describe('a table at the very top and a selection a later page brings', () => {
+  /** At the very top, a row of a page not loaded yet is selected, and then the page arrives. */
+  async function selected(resent: boolean) {
+    const panel = mount(view(), { storedView: null });
+    await panel.pull(range(1, 20), 'c2');
+    await grid();
+    readFrom(5);
+    scroll(0);
+    panel.show({ held: 30, resent });
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await act(async () => panel.port.pageRequests[0]!.resolve({ outcome: 'published', resultId: '11' as DecimalU64 }));
+    panel.show({ later: ['11'] });
+    await panel.pull(range(21, 40));
+    return panel;
+  }
+
+  /** Newer rows are above by the time it comes back. */
+  async function comeBack(way: string, saved: unknown) {
+    // An app restart leaves only what the space state holds.
+    const storedView = way === 'restart' ? saved : undefined;
+    if (way === 'restart') forgetPanelView(HOST, SPACE, PANEL);
+    const back = mount(view(), { storedView });
+    await back.pull([101, ...range(1, 40)]);
+    await grid();
+  }
+
+  it.each(['remount', 'restart'])('a_new_one_is_where_it_comes_back_after_a_%s', async (way) => {
+    const panel = await selected(false);
+    expect(inView(30)).toBe(true);
+    const at = offsetOf(30);
+    panel.unmount();
+    await comeBack(way, panel.saved());
+    expect(offsetOf(30)).toBe(at);
+  });
+
+  it.each(['remount', 'restart'])('one_sent_again_stays_at_the_very_top_after_a_%s', async (way) => {
+    const panel = await selected(true);
+    panel.unmount();
+    await comeBack(way, panel.saved());
+    expect(scroller().scrollTop).toBe(0);
   });
 });

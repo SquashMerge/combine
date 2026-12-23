@@ -129,6 +129,13 @@ export interface DataPanelProps {
   storedTable?: unknown;
   /** Told the table view state to store, or null to remove it. Called 500 ms after the last change. */
   onTableView?: (value: JsonObject | null) => void;
+  /**
+   * The stored entry of how this panel was left: undefined while the client state is unknown, null
+   * when nothing is stored.
+   */
+  storedView?: unknown;
+  /** Told that entry to store, or null to remove it. Called 500 ms after the last change. */
+  onPanelView?: (value: JsonObject | null) => void;
   viewSelection?: {
     scope: Pick<ViewDrawIdentity, 'hostId' | 'space' | 'session'>;
     held?: ReadonlyMap<string, SelectionValue>;
@@ -230,6 +237,8 @@ function DataPanelInstance({
   onShownRevision,
   storedTable,
   onTableView,
+  storedView,
+  onPanelView,
   viewSelection,
   relatedDetail,
   onViewStateChange,
@@ -253,26 +262,34 @@ function DataPanelInstance({
   const resync = useRef<() => void>(() => undefined);
   const logPause = useRef<LogPause<DocumentFragment> | null>(null);
   if (logPause.current === null) logPause.current = new LogPause<DocumentFragment>(() => resync.current());
-  // A table's view state and live table outlive each drawing of it. Its changes are saved 500 ms after
-  // the last one, and a pending save is flushed when the panel unmounts.
+  // A table's view state and live table outlive each drawing of it. Its changes, and how each table
+  // and list was left, are saved 500 ms after the last one, and a pending save is flushed when the
+  // panel unmounts.
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSave = useRef<{ value: JsonObject | null } | null>(null);
   const flushSave = useRef<() => void>(() => undefined);
   const onTableViewRef = useRef(onTableView);
   onTableViewRef.current = onTableView;
+  const onPanelViewRef = useRef(onPanelView);
+  onPanelViewRef.current = onPanelView;
+  const restartSave = useCallback(() => {
+    if (saveTimer.current !== null) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => flushSave.current(), TABLE_VIEW_SAVE_MS);
+  }, []);
   flushSave.current = () => {
     if (saveTimer.current !== null) clearTimeout(saveTimer.current);
     saveTimer.current = null;
     const pending = pendingSave.current;
     pendingSave.current = null;
     if (pending !== null) onTableViewRef.current?.(pending.value);
+    const left = sites.current?.serialize();
+    if (left !== undefined) onPanelViewRef.current?.(left);
   };
   const tables = useRef<TableSession<DocumentFragment> | null>(null);
   if (tables.current === null) {
     tables.current = new TableSession<DocumentFragment>((value) => {
       pendingSave.current = { value };
-      if (saveTimer.current !== null) clearTimeout(saveTimer.current);
-      saveTimer.current = setTimeout(() => flushSave.current(), TABLE_VIEW_SAVE_MS);
+      restartSave();
     });
   }
   // A table panel's status sits on its table's toolbar line, right after the row count, whenever a
@@ -289,7 +306,8 @@ function DataPanelInstance({
   // How each table and list of this panel was left. A private View keeps nothing.
   const sites = useRef<PanelSites | null>(null);
   if (sites.current === null && !privateView) {
-    sites.current = new PanelSites(hostId, space, panelId, () => undefined);
+    // With the stored entry at once: a child's layout effects run before this panel's.
+    sites.current = new PanelSites(hostId, space, panelId, restartSave, storedView);
   }
   const viewSites = useRef(new Map<string, ViewSites>());
   /** The host session of the last draw on screen. */
@@ -661,6 +679,16 @@ function DataPanelInstance({
   useEffect(() => {
     if (storedTable !== undefined) tables.current?.seed(storedTable);
   }, [storedTable]);
+
+  // Client state that loads late reaches what is drawn: the native table here, before the effect
+  // below lays it out, and a View's tables and lists through a new sites object on the next render.
+  const [, reseeded] = useReducer((count: number) => count + 1, 0);
+  useLayoutEffect(() => {
+    if (sites.current?.seed(storedView) !== true) return;
+    viewSites.current.clear();
+    tables.current?.reseed();
+    reseeded();
+  }, [storedView]);
 
   // A Retry (#425) ends when the panel changes from how it read when Retry was pressed: a newer
   // result, another failure, a new session or a lost connection. Its refusal goes with it.

@@ -23,6 +23,8 @@ export interface RowPlace {
   offset: number;
   /** Horizontal pixels; 0 for a list. */
   left: number;
+  /** It was read with the scroll at the very top, which asks for whatever is newest there. */
+  top?: true;
   /** The keys of the rows as then shown. Kept in memory only, never stored. */
   order?: readonly (string | null)[];
 }
@@ -76,7 +78,10 @@ function parsePlace(value: unknown): RowPlace | null {
   if (!isObject(value)) return null;
   const { key, index, offset, left } = value;
   if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return null;
-  return { key: typeof key === 'string' ? key : null, index, offset: finite(offset), left: finite(left) };
+  return {
+    key: typeof key === 'string' ? key : null, index, offset: finite(offset), left: finite(left),
+    ...(value.top === true ? { top: true as const } : {}),
+  };
 }
 
 function parseSort(value: unknown): TableSort | null {
@@ -105,8 +110,8 @@ export function parsePanelView(stored: unknown): { kind: string | null; sites: M
   return { kind: typeof stored.kind === 'string' ? stored.kind : null, sites };
 }
 
-function storedPlace({ key, index, offset, left }: RowPlace): JsonObject {
-  const place: JsonObject = { index, offset: Math.round(offset), left: Math.round(left) };
+function storedPlace({ key, index, offset, left, top }: RowPlace): JsonObject {
+  const place: JsonObject = { index, offset: Math.round(offset), left: Math.round(left), ...(top ? { top } : {}) };
   return key === null || key.length > ROW_KEY_MAX_CHARS ? place : { key, ...place };
 }
 
@@ -154,13 +159,16 @@ export function serializePanelView(kind: string | null, sites: ReadonlyMap<strin
 /**
  * Which drawn row to put at the place's offset: its own, else the nearest surviving row below it in
  * the old order, else the nearest above, else the one at its index. Null means wait: the row may be
- * on a page that is not here yet.
+ * on a page that is not here yet. A drawing `returning` to a place read at the very top goes to the
+ * top (`top`), whatever row is first by now.
  */
 export function resolvePlace(
   place: RowPlace,
   keys: readonly (string | null)[],
   pending: Pending,
-): { index: number; by: 'key' | 'near' | 'index' } | null {
+  returning = false,
+): { index: number; by: 'key' | 'near' | 'index' | 'top' } | null {
+  if (returning && place.top && keys.length > 0) return { index: 0, by: 'top' };
   const own = place.key === null ? -1 : keys.indexOf(place.key);
   if (own >= 0) return { index: own, by: 'key' };
   if (keys.length === 0 || pending === 'arriving') return null;
@@ -180,19 +188,41 @@ export function resolvePlace(
 }
 
 /**
+ * A position read with no act of the user's is at the very top, or not, as the one the user made
+ * was: rows a refresh adds above the row being read don't take the user off the top.
+ */
+export function withKeptTop(next: RowPlace | null, kept: SiteView | undefined): RowPlace | null {
+  if (next === null || !kept?.moved || kept.place === null) return next;
+  const { top: _top, ...place } = next;
+  return kept.place.top ? { ...place, top: true } : place;
+}
+
+/** What a drawing still owes a selection whose row it has not shown. It goes with the drawing. */
+export interface PendingReveal {
+  /** A returning table or list reveals it once its row is drawn. */
+  wanted: boolean;
+  /** It is a new selection, so where it is revealed is where the user then reads. */
+  fresh: boolean;
+}
+
+/**
  * What a change of the held selection does to a table or list that keeps a position. One returning
  * to it reveals only a `chosen` value, a new one the app didn't send again, and keeps wanting it
  * until its row is drawn. `quiet` reveals nothing: so is one that is back, for the value sent again
  * or, with the value it had, when it is shown again.
  */
 export function selectionReveal(
-  wanted: boolean,
+  pending: PendingReveal,
   { returning, returned, appeared, chosen, resent, shownAgain }: {
     returning: boolean; returned: boolean; appeared: boolean; chosen: boolean; resent: boolean; shownAgain: boolean;
   },
-): { wanted: boolean; quiet: boolean } {
-  const next = appeared || !returning ? returning && chosen : wanted;
-  return { wanted: next, quiet: !next && (returning || (returned && (appeared ? resent : shownAgain))) };
+): PendingReveal & { quiet: boolean } {
+  const wanted = appeared || !returning ? returning && chosen : pending.wanted;
+  return {
+    wanted,
+    fresh: appeared ? chosen : pending.fresh,
+    quiet: !wanted && (returning || (returned && (appeared ? resent : shownAgain))),
+  };
 }
 
 /**

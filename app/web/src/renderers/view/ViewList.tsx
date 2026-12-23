@@ -1,6 +1,6 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
-import { emptySite, resolvePlace, scrollCause, selectionReveal } from '../../model/panelView';
+import { emptySite, resolvePlace, scrollCause, selectionReveal, withKeptTop } from '../../model/panelView';
 import type { RowPlace } from '../../model/panelView';
 import { resolvePointer } from './binder';
 import type { BoundItem, BoundNode } from './binder';
@@ -263,8 +263,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       placed: false,
       /** The rows or the scroll changed since the position was last recorded. */
       dirty: false,
-      /** A new selection made while the list was returning, to reveal once a page brings its row. */
-      wanted: false,
+      /** A new selection, to reveal once a page brings its row. */
+      reveal: { wanted: false, fresh: false },
     };
   });
   /** The row placed at a kept offset, held there until the user or a new input moves the list. */
@@ -317,6 +317,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const index = shownRows.find((at) => drawn.rowKeys[at] !== null) ?? shownRows[0] ?? first;
     return {
       key: drawn.rowKeys[index] ?? null, index, offset: drawn.offsets[index]! - top, left: 0, order: drawn.rowKeys,
+      ...(top < 1 ? { top: true as const } : {}),
     };
   }
 
@@ -475,16 +476,6 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const host = viewport.current;
     if (host === null) return;
     const before = previous.current;
-    // A replaced sites object brings stored state that arrived late. What the user moved is what the
-    // memory holds, so nothing of it is lost here.
-    if (position.seeded !== context?.sites) {
-      position.seeded = context?.sites;
-      const now = memory?.read();
-      if (now?.moved === true) {
-        position.spot = now.place;
-        position.moved = true;
-      }
-    }
     if (memory !== undefined && host.isConnected && host.clientHeight === 0 && position.sized) {
       memory.leave();
       position.sized = false;
@@ -492,6 +483,17 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     readScroll();
     const returning = memory?.returning() === true;
     const returned = memory?.returned() === true;
+    // What the user moved is what the memory holds, moved here or in the records modal. A list
+    // returning takes it, and one handed a new sites object, which brings stored state that arrived
+    // late.
+    if (returning || position.seeded !== context?.sites) {
+      position.seeded = context?.sites;
+      const now = memory?.read();
+      if (now?.moved === true) {
+        position.spot = now.place;
+        position.moved = true;
+      }
+    }
     const scrollTop = host.scrollTop;
     const keyboard = keyboardReveal.current;
     const destination = keyboard?.top === scrollTop ? positions.get(keyboard.at) : undefined;
@@ -515,11 +517,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const resent = selection?.resent === true;
     const chosen = appeared && !resent && before.selection !== undefined && selection?.held !== undefined;
     // A list has no wait for layout of its own: without a height it is returning again.
-    const { wanted, quiet } = selectionReveal(position.wanted, {
+    const { quiet, ...pending } = selectionReveal(position.reveal, {
       returning, returned, appeared, chosen, resent, shownAgain: false,
     });
-    position.wanted = wanted;
-    const seek = position.wanted && selected !== -1 && geometry.height > 0;
+    position.reveal = pending;
+    const seek = pending.wanted && selected !== -1 && geometry.height > 0;
     const laidOut = memory !== undefined && geometry.height > 0 && host.clientHeight > 0;
     position.dirty ||= before === null || (before.rowKeys !== rowKeys && (before.items.length !== items.length
       || items.some(({ at }, index) => before.items[index]?.at !== at || before.rowKeys[index] !== rowKeys[index])));
@@ -527,13 +529,13 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     let arrived: ReturnType<typeof resolvePlace> = null;
     if (laidOut && items.length > 0 && !seek && position.spot !== null && (returning || !position.placed)) {
       const pending = returning ? memory.pending() : null;
-      const found = resolvePlace(position.spot, rowKeys, pending);
+      const found = resolvePlace(position.spot, rowKeys, pending, returning);
       if (found === null) {
         hold.current = null;
         if (pending === 'more') nextTop = 0;
       } else if (returning || found.by !== 'index') {
         // A newer draw with only an index to go by starts as any new list does.
-        hold.current = { at: items[found.index]!.at, offset: position.spot.offset };
+        hold.current = { at: items[found.index]!.at, offset: found.by === 'top' ? 0 : position.spot.offset };
         if (returning && pending !== 'arriving') arrived = found;
       }
     }
@@ -575,17 +577,22 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       position.placed = false;
     } else if (laidOut) {
       position.placed = true;
+      const freshlyShown = pending.fresh && revealHeld;
+      if (revealHeld) pending.fresh = false;
       if (seek) {
-        position.wanted = false;
+        pending.wanted = false;
         // A new selection shown to a list still returning is where the user now reads.
         if (returning) act();
       }
       if (arrived !== null) {
         memory.back();
         // A row returned to keeps its own offset, which this height may not have let it reach.
-        record(arrived.by === 'index' || position.spot === null ? onScreen()
+        record(arrived.by === 'index' || arrived.by === 'top' || position.spot === null ? onScreen()
           : { ...position.spot, key: rowKeys[arrived.index] ?? null, index: arrived.index, order: rowKeys });
-      } else if (!returning && position.dirty) record(heldPlace() ?? onScreen());
+      } else if (!returning && position.dirty) {
+        // A new selection shown is where the user now reads.
+        record(freshlyShown ? onScreen() : withKeptTop(heldPlace() ?? onScreen(), memory.read()));
+      }
     }
     if (items.length > 0) adopt(activeIndex);
     const focused = lastFocus.current;

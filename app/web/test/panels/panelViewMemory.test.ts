@@ -292,3 +292,19 @@ describe('panel view memory', () => {
     expect(site.returning()).toBe(true);
   });
 });
+
+describe('a place the user did not make', () => {
+  it('never_replaces_one_the_user_did', () => {
+    const onChange = vi.fn();
+    const sites = mount(null, onChange);
+    const site = sites.site('k', 'records');
+    site.write(moved(8), null);
+    site.write(view({ place: place(2) }), null);
+    expect(site.read()).toMatchObject({ place: place(8), moved: true });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    // Its own layout is written all the same.
+    site.write(view({ query: 'bug', place: place(2) }), null);
+    expect(site.read()).toMatchObject({ query: 'bug', place: place(8), moved: true });
+    expect(sites.serialize()).toEqual(entry('k', { records: { query: 'bug', place: storedPlace(8) } }));
+  });
+});
