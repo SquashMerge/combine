@@ -293,6 +293,29 @@ describe('panel view memory', () => {
   });
 });
 
+describe('a diff list\'s state', () => {
+  const line = { id: 'a1b2..c3d4', side: 'new' as const, n: 4, section: 0, offset: 8 };
+  const diff = { wrap: true as const, folds: [['src/a.ts', 0] as const] };
+
+  it('28: carries wrap, folds and the line through reads, writes and what is stored', () => {
+    const at = { ...place(2), line };
+    const stored = entry('k', { '': { diff, place: { ...storedPlace(2), line } } });
+    const panel = mount(stored);
+    const site = panel.site('k', '');
+    expect(site.read()).toMatchObject({ diff, place: at });
+
+    // Another line at the same offset is another place.
+    site.write({ ...site.read()!, place: { ...at, line: { ...line, n: 5 } } }, null);
+    expect(panel.serialize()).toEqual(entry('k', {
+      '': { diff, place: { ...storedPlace(2), line: { ...line, n: 5 } } },
+    }));
+    const { diff: _diff, ...plain } = site.read()!;
+    site.write(plain, null);
+    expect(site.read()!.diff).toBeUndefined();
+    expect(mount(stored).site('k', '').read()!.diff).toBeUndefined();
+  });
+});
+
 describe('a place the user did not make', () => {
   it('never_replaces_one_the_user_did', () => {
     const onChange = vi.fn();
