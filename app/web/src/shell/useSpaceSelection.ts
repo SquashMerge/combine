@@ -68,6 +68,8 @@ interface SpaceSession {
   queue: Intent[];
   flight: { intent: Intent; mutation: string; authority: number; timer: ReturnType<typeof setTimeout> } | null;
   values: Map<string, string>;
+  /** The keys whose value the app itself sent again from the client state, not a gesture. */
+  resent: Set<string>;
   versions: Map<string, number>;
   clears: Map<string, number>;
   owners: Map<string, { panel: string; version: number }>;
@@ -132,7 +134,7 @@ class SpaceSelections implements SelectionLifecycle {
     if (state === undefined) {
       state = {
         space, nativeSession, authority: null, revision: 0, restored: false,
-        queue: [], flight: null, values: new Map(), versions: new Map(), clears: new Map(),
+        queue: [], flight: null, values: new Map(), resent: new Set(), versions: new Map(), clears: new Map(),
         owners: new Map(), paged: new Set(), consumed: new Set(),
       };
       this.spaces.set(id, state);
@@ -186,6 +188,7 @@ class SpaceSelections implements SelectionLifecycle {
       state.clears.set(event.key, (state.clears.get(event.key) ?? 0) + 1);
       state.versions.set(event.key, (state.versions.get(event.key) ?? 0) + 1);
       state.values.delete(event.key);
+      state.resent.delete(event.key);
       state.owners.delete(event.key);
       state.queue = state.queue.filter((intent) => {
         if (intent.reason === 'related' || intent.key !== event.key) return true;
@@ -307,6 +310,7 @@ class SpaceSelections implements SelectionLifecycle {
       if (intent.detail.watch()) {
         if ('valueJson' in reply && reply.valueJson !== null) {
           state.values.set(reply.key, reply.valueJson);
+          state.resent.delete(reply.key);
           // Even a same-Ref Gesture no longer belongs to a setting list's absence witness.
           state.owners.delete(reply.key);
           this.ports().save(state.space, reply.key, reply.valueJson);
@@ -343,11 +347,14 @@ class SpaceSelections implements SelectionLifecycle {
       // can make this restore's cleanup obsolete; an accepted gesture writes its own value later.
       if (stillApplicable && intent.reason === 'restore') {
         state.values.delete(intent.key);
+        state.resent.delete(intent.key);
         state.owners.delete(intent.key);
         this.ports().save(state.space, intent.key, null);
       }
     } else if ('valueJson' in reply && (state.clears.get(intent.key) ?? 0) === intent.clearEpoch) {
       const text = reply.valueJson;
+      if (text !== null && intent.reason === 'restore') state.resent.add(intent.key);
+      else state.resent.delete(intent.key);
       if (text === null) {
         state.values.delete(intent.key);
         state.owners.delete(intent.key);
@@ -510,7 +517,7 @@ class SpaceSelections implements SelectionLifecycle {
       } catch { /* Invalid saved text cannot be a parsed held value. */ }
     }
     return {
-      scope: { hostId: space.hostId, space: space.path, session }, held,
+      scope: { hostId: space.hostId, space: space.path, session }, held, resent: new Set(state?.resent),
       detailRows: armDetail !== undefined && this.ports().port?.beginDetail !== undefined,
       requestSelection: (request) => this.request(space, request, armDetail),
     };

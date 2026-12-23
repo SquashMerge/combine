@@ -1,10 +1,16 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { PanelContent, PanelSummary } from '../../src/model/panels';
+import type { PanelContent, PanelResultContent, PanelSummary } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
+import { DataPanel } from '../../src/panels/DataPanel';
+import { forgetPanelView } from '../../src/panels/panelViewMemory';
+// Loaded up front: under fake timers a test can't wait for the renderer's first import.
+import '../../src/renderers/records/render';
 import { RecordsModal } from '../../src/shell/RecordsModal';
+import { KIND_HASH, issue, pageContent, pagedSummary } from '../fixtures/paging';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { geometry, ROW } from '../support/viewGeometry';
 
 const HOST = 'host-1' as HostId;
 
@@ -83,5 +89,197 @@ describe('RecordsModal table view state', () => {
     await waitFor(() => expect(saved).toHaveLength(1), { timeout: 3000 });
     expect(saved[0]).toMatchObject({ version: 1, filters: { status: { values: ['Done'] } } });
     expect(saved[0]).toHaveProperty('widths');
+  });
+});
+
+const record = { type: 'object', properties: { id: { type: 'integer' }, title: { type: 'string' } } };
+const paging = { mode: 'append', key: '/id' };
+const KINDS: Record<string, JsonObject> = {
+  view: {
+    record, paging,
+    view: { node: 'table', columns: [{ label: 'Title', sort: '/title', filter: true, cell: { node: 'text', value: '/title' } }] },
+  },
+  list: { record, paging, view: { node: 'list', item: { node: 'text', value: '/title' } } },
+};
+/** `native` is a static scratch panel, drawn by the records table. */
+type Drawing = 'view' | 'native' | 'list';
+
+const title = (n: number) => `Item ${String(n).padStart(3, '0')}`;
+
+/** Answers every pull at once. */
+class Daemon extends MemoryPanelPort {
+  rows = Array.from({ length: 40 }, (_, i) => i + 1);
+
+  constructor(private readonly drawing: Drawing) {
+    super();
+    this.autoAnswer(() => ({
+      ...content,
+      result: parseResult({
+        type: 'combine/row@1', records: this.rows.map((n) => ({ key: `k${n}`, cells: { name: title(n) } })),
+      }),
+    }));
+  }
+
+  override fetchResult(_host: HostId, _space: string, _panel: string, resultId: DecimalU64): Promise<PanelResultContent> {
+    return Promise.resolve({
+      ...pageContent(resultId, this.rows.map((n) => issue(n, title(n))), null), space: '/work', panel: 'rec',
+    });
+  }
+
+  override fetchKind(): Promise<JsonObject> {
+    return Promise.resolve(KINDS[this.drawing]!);
+  }
+}
+
+const tick = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const flush = async () => {
+  for (let i = 0; i < 4; i += 1) await tick();
+};
+
+/** A tile and the records modal over one panel, sharing its stored state as the app does. */
+async function both(drawing: Drawing) {
+  const port = new Daemon(drawing);
+  const onClose = vi.fn();
+  let table: unknown = null;
+  let view: unknown = null;
+  const shown = { tile: true, modal: false, inert: false, hidden: false, resultId: '10' };
+  const panel = (): PanelSummary => drawing === 'native' ? summary
+    : { ...pagedSummary(shown.resultId), id: 'rec', title: 'Findings' };
+  const stored = () => ({
+    storedTable: table,
+    onTableView: (value: JsonObject | null) => { table = value; rerender(); },
+    storedView: view,
+    onPanelView: (value: JsonObject | null) => { view = value; rerender(); },
+  });
+  const tree = () => (
+    <>
+      <div data-where="tile" inert={shown.inert} data-hidden={shown.hidden ? '' : undefined}>
+        {shown.tile && (
+          <DataPanel hostId={HOST} space="/work" panelId="rec" focused={false}
+            entry={{ kind: 'listed', summary: panel() }} session={1} connected port={port} {...stored()} />
+        )}
+      </div>
+      <div data-where="modal">
+        {shown.modal && (
+          <RecordsModal hostId={HOST} space="/work" panel={panel()} waiting={0} session={1} connected port={port}
+            busy={false} pinBlocked={null} onClose={onClose} onPin={onClose} {...stored()} />
+        )}
+      </div>
+    </>
+  );
+  const rendered = render(tree());
+  function rerender() {
+    rendered.rerender(tree());
+  }
+  await flush();
+  return {
+    port,
+    storedView: () => view as { sites: Record<string, { place?: { index: number }; sort?: unknown }> } | null,
+    async show(next: Partial<typeof shown>) {
+      Object.assign(shown, next);
+      act(rerender);
+      await flush();
+    },
+  };
+}
+
+const scroller = (where: 'tile' | 'modal') =>
+  document.querySelector<HTMLElement>(`[data-where="${where}"] :is(.records-scroller, [data-testid="view-list"])`)!;
+/** The position of the row at the top of the rows' viewport. */
+const topRow = (where: 'tile' | 'modal') => Math.floor(scroller(where).scrollTop / ROW);
+const readFrom = async (where: 'tile' | 'modal', position: number) => {
+  scroller(where).scrollTop = position * ROW + 10;
+  fireEvent.scroll(scroller(where));
+  await flush();
+};
+
+describe('the records modal and a tile of one panel', () => {
+  let box: ReturnType<typeof geometry>;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    box = geometry();
+    const height = vi.mocked(Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')!.get!);
+    const sized = height.getMockImplementation()!;
+    // Only the tile is hidden.
+    height.mockImplementation(function (this: HTMLElement) {
+      return this.closest('[data-hidden]') === null ? sized.call(this) : 0;
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    forgetPanelView(HOST, '/work', 'rec');
+  });
+
+  const resize = async (height: number) => {
+    box.dimensions.height = height;
+    box.notify();
+    await flush();
+  };
+
+  it.each(['view', 'native'] as const)('the_modal_and_a_tile_share_one_view_state (%s)', async (drawing) => {
+    const app = await both(drawing);
+    const column = drawing === 'view' ? /^Title\b/ : /^Name\b/;
+    const header = (where: string) => within(document.querySelector<HTMLElement>(`[data-where="${where}"]`)!)
+      .getByRole('columnheader', { name: column });
+    await app.show({ modal: true });
+    fireEvent.click(header('modal'));
+    fireEvent.click(header('modal'));
+    await readFrom('modal', 25);
+    await tick(500);
+    await app.show({ modal: false });
+    // The idle tile writes neither its old order nor its old place over the modal's.
+    await resize(140);
+    await tick(500);
+    expect(app.storedView()!.sites[drawing === 'view' ? '' : 'records']).toMatchObject({
+      sort: { descending: true }, place: { index: 25 },
+    });
+    await app.show({ tile: false });
+    await app.show({ tile: true });
+    expect(header('tile').getAttribute('aria-sort')).toBe('descending');
+    expect(topRow('tile')).toBe(25);
+
+    // A newer draw with both open: both read where the panel was left.
+    await app.show({ modal: true });
+    expect(topRow('modal')).toBe(25);
+    app.port.rows = [...app.port.rows, 41];
+    await app.show({ resultId: '20' });
+    await tick(500);
+    // Sorted descending, the new row goes in on top: a View table keeps the row, a native one its pixels.
+    const top = drawing === 'view' ? 26 : 25;
+    expect([topRow('tile'), topRow('modal')]).toEqual([top, top]);
+  });
+
+  const CASES = (['view', 'native', 'list'] as const).flatMap((drawing) =>
+    (['moved', 'unmoved'] as const).flatMap((tile) =>
+      (['a resize', 'an inert shell becomes live'] as const).map((how) => ({ drawing, tile, how }))));
+
+  it.each(CASES)('an_idle_tile_does_not_overwrite_the_modals_place ($drawing, $tile, after $how)', async ({ drawing, tile, how }) => {
+    const app = await both(drawing);
+    if (tile === 'moved') await readFrom('tile', 10);
+    await app.show({ modal: true, inert: how !== 'a resize' });
+    await readFrom('modal', 25);
+    await tick(500);
+    await app.show({ modal: false, inert: false });
+    if (how === 'a resize') await resize(140);
+    await tick(500);
+    await app.show({ tile: false });
+    await app.show({ tile: true });
+    expect(topRow('tile')).toBe(25);
+    expect(app.storedView()!.sites[drawing === 'native' ? 'records' : '']!.place).toMatchObject({ index: 25 });
+  });
+
+  it.each(['view', 'native', 'list'] as const)('a hidden tile shown again goes to the modals newer place (%s)', async (drawing) => {
+    const app = await both(drawing);
+    await readFrom('tile', 10);
+    await app.show({ hidden: true });
+    await resize(112);
+    await app.show({ modal: true });
+    await readFrom('modal', 25);
+    await app.show({ modal: false, hidden: false });
+    await resize(112);
+    expect(topRow('tile')).toBe(25);
   });
 });

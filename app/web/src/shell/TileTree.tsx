@@ -93,6 +93,10 @@ interface TileTreeProps {
   storedTable?: (panel: string) => unknown;
   /** Stores a table panel's view state for the space, or removes it with null. */
   onTableView?: (space: SpaceKey, panel: string, value: JsonObject | null) => void;
+  /** The stored entry of how a panel was left: undefined while the client state is unknown, null when none. */
+  storedView?: (panel: string) => unknown;
+  /** Stores how a panel of the space was left, or removes it with null. */
+  onPanelView?: (space: SpaceKey, panel: string, value: JsonObject | null) => void;
   viewSelection?: DataPanelProps['viewSelection'];
   relatedDetail?: DataPanelProps['relatedDetail'];
   /** Panels with a close or pin in flight. */
@@ -319,6 +323,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onReviewSources,
     storedTable,
     onTableView,
+    storedView,
+    onPanelView,
     viewSelection,
     relatedDetail,
     busyPanels,
@@ -541,6 +547,10 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                 {...(onTableView === undefined
                   ? {}
                   : { onTableView: (value: JsonObject | null) => onTableView(space, active, value) })}
+                {...(storedView === undefined ? {} : { storedView: storedView(active) })}
+                {...(onPanelView === undefined
+                  ? {}
+                  : { onPanelView: (value: JsonObject | null) => onPanelView(space, active, value) })}
               />
             ) : (
               <ViewPanel key={key} {...common} />
