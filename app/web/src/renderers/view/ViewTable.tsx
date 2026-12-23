@@ -409,7 +409,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
         table.live.update(next.draw, retired, quiet);
         if ((reveal || wanted) && table.live.syncSelection(true, quiet)) wanted = false;
       } else {
-        if (repaint) table.live.setView();
+        if (repaint) table.live.setView(undefined, quiet);
         if (hooked && (reveal || wanted || (!repaint && snapshot !== previous))
           && table.live.syncSelection(reveal || wanted, quiet)) wanted = false;
       }

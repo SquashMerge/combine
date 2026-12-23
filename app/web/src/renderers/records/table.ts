@@ -143,8 +143,11 @@ export interface LiveTable extends TableHandle {
    * keeps the update from scrolling to the held row.
    */
   update(draw: TableDraw, invalidations?: TableInvalidations, quiet?: boolean): void;
-  /** Repaint using the current layout and controls, including after attachment. */
-  setView(view?: TableViewState): void;
+  /**
+   * Repaint using the current layout and controls, including after attachment. `quiet` keeps it
+   * from scrolling to the held row.
+   */
+  setView(view?: TableViewState, quiet?: boolean): void;
   /**
    * Update the hooked collection's held selection and retained cell interactions. `quiet` marks the
    * row without scrolling to it. Returns true when it scrolled to it, or it was already in view.
@@ -1432,10 +1435,10 @@ export function drawTable(
       return root.isConnected;
     },
     update,
-    setView: () => {
+    setView: (_view, quiet = false) => {
       if (inactive()) return;
       layout();
-      refresh('update');
+      refresh('update', quiet);
     },
     settle,
     reseed() {

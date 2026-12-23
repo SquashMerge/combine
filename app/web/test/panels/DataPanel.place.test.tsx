@@ -815,6 +815,15 @@ describe('a returned table when the shell is live again', () => {
     expect(inView(2)).toBe(false);
   });
 
+  it('stays_at_its_place_when_the_selection_is_sent_again_while_it_was_inert', async () => {
+    const panel = await returned();
+    await underModal(panel, async () => {
+      panel.show({ held: 2, resent: true });
+    });
+    expect(offsetOf(11)).toBe(-10);
+    expect(inView(2)).toBe(false);
+  });
+
   // A native table has no held row, so it has nothing to reveal.
   it('a_native_table_stays_at_its_place_whatever_is_held', async () => {
     const panel = await drawn(native());
