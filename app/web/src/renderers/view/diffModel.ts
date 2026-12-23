@@ -85,6 +85,10 @@ export type DisplayRow =
   | { type: 'cut'; text: string };
 
 export const LARGE_LINES = 500;
+/** Display rows a large file opens at a time. */
+export const STEP_ROWS = 500;
+/** Display rows mounted or unmounted together. */
+export const CHUNK_ROWS = 100;
 
 const CUT_TEXT = "Patch cut here. The rest of this file wasn't loaded.";
 const NO_NEWLINE_NOTE = 'No newline at end of file';
@@ -131,7 +135,8 @@ interface OpenHunk {
   new: Range;
 }
 
-function physicalLines(patch: string): number {
+/** The patch's physical lines, by newline count. */
+export function lineCount(patch: string): number {
   let count = 0;
   let start = 0;
   for (let lf = patch.indexOf('\n'); lf !== -1; lf = patch.indexOf('\n', start)) {
@@ -143,7 +148,7 @@ function physicalLines(patch: string): number {
 
 /** Whether the file starts folded. Counts lines and parses nothing. */
 export function isLarge(patch: string): boolean {
-  return physicalLines(patch) > LARGE_LINES;
+  return lineCount(patch) > LARGE_LINES;
 }
 
 function readRange(startText: string | undefined, countText = '1'): Range | null {
@@ -368,9 +373,10 @@ export function parseDiff(patch: string, truncated: boolean): DiffFile {
   for (let start = 0; start < patch.length;) {
     const lf = patch.indexOf('\n', start);
     const end = lf === -1 ? patch.length : lf;
-    const crlf = lf !== -1 && end > start && patch[end - 1] === '\r';
+    // A patch cut between CR and LF, or without a final LF, keeps the CR as its line ending.
+    const crlf = end > start && patch[end - 1] === '\r';
     const text = patch.slice(start, crlf ? end - 1 : end);
-    const eol: Eol = lf === -1 ? 'none' : crlf ? 'crlf' : 'lf';
+    const eol: Eol = crlf ? 'crlf' : lf === -1 ? 'none' : 'lf';
     start = end + 1;
     lines += 1;
 

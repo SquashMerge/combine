@@ -191,6 +191,12 @@ describe('the parser model', () => {
     expect(rows(parseDiff('@@ -1 +1 @@\n-same\n+same\r\n', false), 'two')).toEqual(['changed 1:same | 1:same [line ending: LF → CRLF]']);
   });
 
+  it('20a: reads a CR with no LF after it as a line ending, not an invisible character', () => {
+    const file = parseDiff('@@ -1 +1 @@\n-foo\r\n+foo\r', false);
+    expect(rows(file)).toEqual(['changed 1:foo | _', 'changed _ | 1:foo']);
+    expect(lineRows(file)[1]?.new?.eol).toBe('crlf');
+  });
+
   it('20a: chips a pair that differs only in invisible characters, not one that differs in a tab', () => {
     expect(rows(parse('@@ -1 +1 @@', '-ab', '+a\u200bb'), 'two')[0]).toContain('[invisible characters changed]');
     expect(rows(parse('@@ -1 +1 @@', '-ab', '+a\rb'), 'two')[0]).toContain('[invisible characters changed]');
