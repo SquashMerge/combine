@@ -20,6 +20,9 @@ use serde_json::{json, Value};
 /// Far longer than the adapter's own limit of 2 s, so only a hang passes it.
 const HUNG: Duration = Duration::from_secs(10);
 
+/// A broken session file: what it is, and what puts it there.
+type Case<'a> = (&'a str, Box<dyn Fn() + 'a>);
+
 struct StandIn {
     dir: ShortTempDir,
     listener: UnixListener,
@@ -163,7 +166,7 @@ async fn bad_session_files_are_unproven() {
         "64 KiB is allowed"
     );
 
-    let cases: [(&str, Box<dyn Fn() + '_>); 6] = [
+    let cases: [Case; 6] = [
         ("missing", Box::new(|| {})),
         (
             "a symlink",
