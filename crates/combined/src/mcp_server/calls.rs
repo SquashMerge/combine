@@ -25,10 +25,11 @@ use crate::core::{
     ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec, EmitRefusal, EventLimits,
     LastGoodStatus, LastRun, ListedAvailability, ListedKind, PanelApiError, PanelCreate,
     PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry,
-    RefreshRefusal, ResolvedParam, ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus,
-    SelectedStatusRefusal, SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal,
-    StatusSelector, SubscribeNote, SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus,
-    ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
+    RefreshRefusal, ResolvedCaller, ResolvedParam, ResultOutcome, RunFailure, RunOutcome,
+    RunReport, RunStatus, SelectedStatusRefusal, SelectionContext, SelectionReadRefusal,
+    SelectionRefreshRefusal, StatusSelector, SubscribeNote, SubscribeRefusal, TopicInfo,
+    TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES,
+    SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
     valid_param_name, AgentSession, ArgWord, EventCursor, KindRef, Lifetime, PanelBody,
@@ -79,9 +80,7 @@ const KIND_REFERENCE_RULE: &str = "kind must be <plugin>@<major>/<kind>, the for
 const SUBSCRIBE_ARGUMENTS: &str =
     "subscribe_events takes {topics}: topics an array of 1 to 16 strings, and no other field";
 const UNSUBSCRIBE_ARGUMENTS: &str = "unsubscribe_events takes no arguments";
-/// The `agent_program` of a caller that runs its own private OpenCode server, which Combine
-/// can't deliver to.
-pub(super) const STANDALONE: &str = "opencode --standalone";
+pub(super) const STANDALONE: &str = ResolvedCaller::STANDALONE;
 /// The `agent_program` of a caller that OpenCode's shared service runs.
 const SHARED_SERVICE: &str = "opencode";
 const REMOVE_CONFLICT: &str = "the panel's files changed outside Combine, so it wasn't removed";
@@ -1780,8 +1779,8 @@ impl McpServer {
     }
 
     /// Who a `subscribe_events` call subscribes. A call OpenCode stamped is its session, which
-    /// only the shared service can be posted to. Any other is its own terminal, with the inbox
-    /// its environment names.
+    /// only the shared service can be posted to. An unstamped one from an OpenCode server is
+    /// nobody's. Any other is its own terminal, with the inbox its environment names.
     fn subscriber(&self) -> Result<CallSource, ToolError> {
         if let Some(session) = &self.stamp {
             return match self.caller.agent_program.as_deref() {
@@ -1801,7 +1800,13 @@ impl McpServer {
         if self.codex {
             return Err(ToolError::not_supported(events_refusal(Some("codex"))));
         }
-        match (&self.caller.terminal, self.caller.by) {
+        // Whatever terminal an OpenCode server claims may be another agent's.
+        let claim = self
+            .caller
+            .terminal
+            .as_ref()
+            .filter(|_| self.caller.agent_program.is_none());
+        match (claim, self.caller.by) {
             (Some(terminal), CallerMatch::Terminal) => Ok(CallSource {
                 terminal: Some(terminal.clone()),
                 session: self
@@ -1845,13 +1850,11 @@ impl McpServer {
             Err(ToolError::invalid("arguments must be an object"))
         };
         let ended = parsed.and_then(|UnsubscribeArgs {}| {
-            // A stamped call ends its own session's, never the terminal's its channel claims.
+            // A stamped call ends its own session's, never the terminal's its channel claims,
+            // and an OpenCode server's unstamped call ends nothing.
+            let own_terminal = self.stamp.is_none() && self.caller.agent_program.is_none();
             let source = CallSource {
-                terminal: self
-                    .caller
-                    .terminal
-                    .clone()
-                    .filter(|_| self.stamp.is_none()),
+                terminal: self.caller.terminal.clone().filter(|_| own_terminal),
                 session: self.stamp.clone(),
             };
             if source == CallSource::default() {

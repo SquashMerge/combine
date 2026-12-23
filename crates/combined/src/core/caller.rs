@@ -21,11 +21,6 @@ pub struct CallSource {
     pub session: Option<AgentSession>,
 }
 
-/// The `agent_program` of a caller that runs its own private OpenCode server. Its claim to a
-/// terminal is its own, where the shared service carries the claim of whichever terminal first
-/// started it.
-const STANDALONE: &str = "opencode --standalone";
-
 /// The space an MCP caller resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCaller {
@@ -43,10 +38,18 @@ pub struct ResolvedCaller {
     pub agent_program: Option<String>,
 }
 
+impl ResolvedCaller {
+    /// The `agent_program` of a caller that runs its own private OpenCode server. Its claim to
+    /// a terminal is its own, where the shared service carries the claim of whichever terminal
+    /// first started it.
+    pub const STANDALONE: &str = "opencode --standalone";
+}
+
 /// Whether a call that OpenCode stamped ignores the terminal its channel was opened for. Such a
 /// call acts in the caller's folder and is credited to no terminal.
 pub fn ignores_claim(caller: &ResolvedCaller) -> bool {
-    caller.by == CallerMatch::Terminal && caller.agent_program.as_deref() != Some(STANDALONE)
+    caller.by == CallerMatch::Terminal
+        && caller.agent_program.as_deref() != Some(ResolvedCaller::STANDALONE)
 }
 
 /// The caller's terminal when the backend's identity accepts it and the terminal is listed in a

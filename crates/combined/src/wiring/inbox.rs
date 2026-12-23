@@ -17,9 +17,9 @@ const TEST_AGENT_HOME_VAR: &str = "COMBINE_TEST_AGENT_HOME";
 pub(super) fn build(env: &DaemonEnv) -> Arc<dyn AgentInbox> {
     #[cfg(feature = "test-support")]
     let env = &test_env(std::env::var_os(TEST_AGENT_HOME_VAR).map(PathBuf::from));
-    match claude_dir(env) {
-        Some(dir) => Arc::new(AgentInboxes::new(dir)),
-        None => Arc::new(NoAgentInbox),
+    match (claude_dir(env), state_dir(env)) {
+        (Some(claude), Some(state)) => Arc::new(AgentInboxes::new(claude, state)),
+        _ => Arc::new(NoAgentInbox),
     }
 }
 
@@ -32,6 +32,18 @@ fn claude_dir(env: &DaemonEnv) -> Option<PathBuf> {
         .or_else(|| {
             let home = env.home.as_ref().filter(|home| home.is_absolute())?;
             Some(home.join(".claude"))
+        })
+}
+
+/// The user's state folder, where OpenCode's service file is: an absolute `XDG_STATE_HOME`,
+/// else `.local/state` under an absolute `HOME`.
+fn state_dir(env: &DaemonEnv) -> Option<PathBuf> {
+    env.xdg_state_home
+        .clone()
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| {
+            let home = env.home.as_ref().filter(|home| home.is_absolute())?;
+            Some(home.join(".local/state"))
         })
 }
 
@@ -75,19 +87,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn state_dir_is_xdg_state_home_else_under_home() {
+        for (home, configured, expected) in [
+            (Some("/h"), None, Some("/h/.local/state")),
+            (Some("/h"), Some("/s"), Some("/s")),
+            (Some("/h"), Some("relative"), Some("/h/.local/state")),
+            (None, Some("/s"), Some("/s")),
+            (Some("relative"), None, None),
+            (None, None, None),
+        ] {
+            let env = DaemonEnv {
+                xdg_state_home: configured.map(PathBuf::from),
+                ..env(home, None)
+            };
+            assert_eq!(
+                state_dir(&env),
+                expected.map(PathBuf::from),
+                "{home:?} {configured:?}"
+            );
+        }
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     fn a_test_build_reads_only_under_its_agent_home() {
-        for (home, expected) in [
-            (None, None),
-            (Some("relative"), None),
-            (Some("/t"), Some("/t/.claude")),
+        for (home, claude, state) in [
+            (None, None, None),
+            (Some("relative"), None, None),
+            (Some("/t"), Some("/t/.claude"), Some("/t/.local/state")),
         ] {
-            assert_eq!(
-                claude_dir(&test_env(home.map(PathBuf::from))),
-                expected.map(PathBuf::from),
-                "{home:?}"
-            );
+            let env = test_env(home.map(PathBuf::from));
+            assert_eq!(claude_dir(&env), claude.map(PathBuf::from), "{home:?}");
+            assert_eq!(state_dir(&env), state.map(PathBuf::from), "{home:?}");
         }
     }
 }

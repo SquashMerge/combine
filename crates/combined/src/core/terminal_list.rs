@@ -375,9 +375,10 @@ impl TerminalList {
             .max_by_key(|space| Path::new(&space.0).components().count())
     }
 
-    /// A full snapshot with no terminal subscribed and no prompt refused: terminals in the backend's list order, and
-    /// the spaces that hold them sorted by ID. It is for reading spaces and for tests; what the
-    /// server sends goes through [`snapshot_subscribed`](Self::snapshot_subscribed).
+    /// A full snapshot with no terminal subscribed and no prompt refused: terminals in the
+    /// backend's list order, and the spaces that hold them sorted by ID. It is for reading
+    /// spaces and for tests; what the server sends goes through
+    /// [`snapshot_subscribed`](Self::snapshot_subscribed).
     pub fn snapshot(&self, request: Option<RequestId>) -> Terminals {
         self.snapshot_subscribed(request, |_| None, |_| None, |_| Vec::new())
     }

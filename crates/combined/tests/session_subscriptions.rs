@@ -16,7 +16,7 @@ use combine_protocol::{
     ClientMessage, DaemonMessage, McpCaller, RequestId, TermId, Terminals, WatchTerminals,
 };
 use combined::core::{events_refusal, unknown_session_refusal, DeliveryLimits, SubscriptionView};
-use combined::model::{AgentState, AgentStatus, Foreground};
+use combined::model::{AgentState, AgentStatus, Foreground, SpaceId};
 use combined::ports::{BackendError, InboxOutcome, NoInbox, SessionFacts};
 use combined::rpc::ServeOptions;
 use combined::testing::{
@@ -395,6 +395,59 @@ fn unstamped_opencode_is_refused() {
     let refused = wire.tool("subscribe_events", topics(&["agent/*"]));
     assert_refused(&refused, "caller_not_terminal", &unknown_session_refusal());
     assert_untouched(&rig);
+
+    // Another agent's terminal, borrowed: it is neither subscribed nor unsubscribed.
+    let claude = rig.terminal("claude-code", None);
+    let mut owner = McpWire::open(
+        &rig.server,
+        terminal_caller(&rig.server, &claude),
+        Era::Legacy,
+    );
+    for program in [SERVICE, STANDALONE] {
+        let mut wire = rig.open(Some(program), Some(&claude));
+        let refused = wire.tool("subscribe_events", topics(&["agent/*"]));
+        assert_refused(&refused, "caller_not_terminal", &unknown_session_refusal());
+        assert_untouched(&rig);
+    }
+    assert!(
+        !owner
+            .tool("subscribe_events", topics(&["agent/*"]))
+            .is_error
+    );
+    for program in [SERVICE, STANDALONE] {
+        let mut wire = rig.open(Some(program), Some(&claude));
+        let ended = wire.tool("unsubscribe_events", json!({}));
+        assert_eq!(ended.body, json!({"ended": false}), "{program}");
+    }
+    assert_eq!(rig.subscriptions().len(), 1);
+}
+
+#[test]
+fn an_ignored_claim_subscribes_in_the_callers_folder() {
+    let rig = rig();
+    let other = rig.server.dir.path().join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    let elsewhere = SpaceId(other.to_str().unwrap().to_owned());
+    let claimed = rig.server.spawn_terminal_in(&other);
+    rig.server.wait_terminal_in_space(&claimed, &elsewhere);
+
+    let mut wire = rig.open(Some(SERVICE), Some(&claimed));
+    let subscribed = rig.subscribe(&mut wire, SESSION, Some(TITLE), &["agent/*"]);
+    assert_eq!(subscribed["space"], rig.server.space.0);
+
+    let from_there = McpCaller {
+        terminal_id: None,
+        cwd: Some(elsewhere.0.clone()),
+        ..cwd_caller(&rig.server)
+    };
+    let mut there = McpWire::open(&rig.server, from_there, Era::Legacy);
+    assert_eq!(there.space, elsewhere.0);
+    let event = json!({"topic": "agent/elsewhere", "payload": {}});
+    assert!(!there.tool("emit_event", event).is_error);
+    rig.emit("here");
+    let deliveries = rig.wait_deliveries(1);
+    assert!(deliveries[0].text.contains("agent/here"));
+    assert!(!deliveries[0].text.contains("agent/elsewhere"));
 }
 
 #[test]
@@ -668,7 +721,11 @@ fn a_standalone_window_holds_the_batch() {
 
     // The link changes while the next read is out: that try still posts nothing.
     let hold = rig.server.control.hold_foreground();
-    rig.server.wait_delivery(|view| view.slots.len() == 1);
+    // A try started since the hold is one whose read is out.
+    let started = rig.server.delivery().sends_started;
+    rig.server
+        .wait_delivery(|view| view.sends_started > started && view.slots.len() == 1);
+    let checked = rig.inbox.checks().len();
     rig.server
         .control
         .set_title(&term, Some("OC | another session".to_owned()));
@@ -676,6 +733,8 @@ fn a_standalone_window_holds_the_batch() {
     assert_eq!(rig.inbox.deliveries(), []);
     drop(hold);
     let deliveries = rig.wait_deliveries(1);
+    // The held try looked the session up, as one that posts nothing does, before any post.
+    assert_eq!(rig.inbox.checks().len(), checked + 1);
     assert!(deliveries[0].text.contains("agent/first"));
     rig.assert_nothing_typed();
 }
