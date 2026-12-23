@@ -190,7 +190,7 @@ For an agent that subscribed to space events, the daemon reaches the agent's own
 
 The variables are the daemon's own, and only absolute paths count. A daemon run by launchd doesn't see those set in your shell, so set them in the plist's `EnvironmentVariables` if your agents use them. The password in OpenCode's service file is sent only to that service and is never logged.
 
-Each delivery writes a `combined: event delivery` line to the log with `route=inbox` or `route=typed` and a `result`. `queued` is OpenCode accepting the events. `written` means every byte reached Claude Code's socket, not that the agent read them. `not_delivered` has a `reason`, such as `session_file`, `connect` or `service_file`; `unknown` means the events may or may not have arrived, and they aren't sent again.
+Each delivery writes a `combined: event delivery` line to the log with `route=inbox` or `route=typed` and a `result`. `queued` is OpenCode accepting the events. `written` means every byte reached Claude Code's socket, not that the agent read them. `not_delivered` has a `reason`, such as `session_file`, `connect` or `service_file`; `unknown` means the events may or may not have arrived, and they aren't sent again. A `not_delivered` reason that lasts is logged once, until the result changes.
 
 ## Check that no network port is open
 
