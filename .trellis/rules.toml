@@ -87,6 +87,13 @@ order = 2
 paths = ["crates/combined/src/adapters/fs.rs", "crates/combined/src/adapters/fs/**"]
 external = [{ language = "rust", package = "notify", stdlib = false }]
 
+# Hands messages to agents' own inboxes. The only code that reads an agent's session or
+# service file or dials one.
+[layers.adapter-inbox]
+app = "combined"
+order = 2
+paths = ["crates/combined/src/adapters/inbox.rs", "crates/combined/src/adapters/inbox/**"]
+
 # Runs the `combine` installed beside the daemon for one plugin request. The only adapter that
 # starts Combine's own CLI; it interprets no trust or settings file.
 [layers.adapter-plugin-host]

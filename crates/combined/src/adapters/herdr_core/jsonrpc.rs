@@ -11,7 +11,7 @@ use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
 use super::PREFIX;
-use crate::model::{SpawnSpec, TermGroup, TermInfo, TermState, GROUP_KEY_MAX_BYTES};
+use crate::model::{Foreground, SpawnSpec, TermGroup, TermInfo, TermState, GROUP_KEY_MAX_BYTES};
 use crate::ports::{AttachEvent, BackendError};
 
 /// The protocol generation this client speaks.
@@ -364,6 +364,19 @@ pub(super) fn foreground_cwd(foreground: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The program a `foreground` value names. `None` unless it has a pid and every argument, so
+/// nothing is decided on part of a command line.
+fn foreground_program(foreground: &Value) -> Option<Foreground> {
+    let pid = u32::try_from(foreground.get("pid")?.as_u64()?).ok()?;
+    let argv = foreground
+        .get("argv")?
+        .as_array()?
+        .iter()
+        .map(|argument| argument.as_str().map(str::to_string))
+        .collect::<Option<Vec<String>>>()?;
+    (pid > 0 && !argv.is_empty()).then_some(Foreground { pid, argv })
+}
+
 /// `hc:<address>`.
 pub(super) fn term_id(address: &str) -> TermId {
     TermId(format!("{PREFIX}:{address}"))
@@ -435,19 +448,36 @@ pub(super) fn fidelity_of(screen: &str) -> Fidelity {
     }
 }
 
-/// The local terminals of a `terminal.list` result, in the core's order.
-pub(super) fn list_result(result: &Value) -> Result<Vec<TermInfo>, BackendError> {
+/// The terminals of a `terminal.list` result, as the core sent them.
+fn wire_terminals(result: &Value) -> Result<Vec<WireTerminal>, BackendError> {
     let terminals = result
         .get("terminals")
         .cloned()
         .ok_or_else(|| BackendError::Failed("terminal.list has no terminals".to_string()))?;
-    let terminals: Vec<WireTerminal> = serde_json::from_value(terminals)
-        .map_err(|error| BackendError::Failed(format!("unreadable terminal list: {error}")))?;
-    Ok(terminals
+    serde_json::from_value(terminals)
+        .map_err(|error| BackendError::Failed(format!("unreadable terminal list: {error}")))
+}
+
+/// The local terminals of a `terminal.list` result, in the core's order.
+pub(super) fn list_result(result: &Value) -> Result<Vec<TermInfo>, BackendError> {
+    Ok(wire_terminals(result)?
         .iter()
         .filter(|terminal| !is_remote(&terminal.address))
         .map(WireTerminal::to_info)
         .collect())
+}
+
+/// What runs in the foreground of the terminal at `address`, by a `terminal.list` result.
+/// `None` for a terminal the result doesn't list, or one with nothing running.
+pub(super) fn foreground_result(
+    result: &Value,
+    address: &str,
+) -> Result<Option<Foreground>, BackendError> {
+    Ok(wire_terminals(result)?
+        .iter()
+        .find(|terminal| terminal.address == address)
+        .and_then(|terminal| terminal.foreground.as_ref())
+        .and_then(foreground_program))
 }
 
 /// Parameters of `terminal.run`. Never `on`: the daemon starts terminals on its own machine
@@ -690,6 +720,39 @@ mod tests {
             info.group.and_then(|g| g.tab_name).as_deref(),
             Some("shell")
         );
+    }
+
+    #[test]
+    fn foreground_needs_a_pid_and_every_argument() {
+        let listed = |foreground: Value| {
+            let mut wire = terminal("t7", "live");
+            wire["foreground"] = foreground;
+            json!({ "terminals": [terminal("t6", "live"), wire] })
+        };
+        let claude = json!({"argv": ["claude", "-c"], "cwd": "/w", "name": "claude", "pid": 9});
+        assert_eq!(
+            foreground_result(&listed(claude.clone()), "t7"),
+            Ok(Some(Foreground {
+                pid: 9,
+                argv: vec!["claude".to_string(), "-c".to_string()]
+            }))
+        );
+        assert_eq!(foreground_result(&listed(claude), "t8"), Ok(None));
+        for odd in [
+            Value::Null,
+            json!({"argv": ["claude"]}),
+            json!({"argv": ["claude"], "pid": 0}),
+            json!({"argv": ["claude"], "pid": 4_294_967_296_u64}),
+            json!({"pid": 9}),
+            json!({"argv": [], "pid": 9}),
+            json!({"argv": ["claude", 7], "pid": 9}),
+        ] {
+            assert_eq!(
+                foreground_result(&listed(odd.clone()), "t7"),
+                Ok(None),
+                "{odd}"
+            );
+        }
     }
 
     #[test]
