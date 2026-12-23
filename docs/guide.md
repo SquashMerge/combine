@@ -345,7 +345,13 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | `settings.json` | Yes | Space settings (for example `github.repo`, `jira.site`, `linear.team`) |
 | `plugins.lock.json` | Yes | Pinned plugin `release` and `hash` expected by this project |
 
-Combine never writes a `.gitignore` file for `.workspace/`.
+Combine never writes a `.gitignore` file for `.workspace/`. When it creates the folder inside a git repository, it adds `.workspace/` to that repository's local exclude file (`.git/info/exclude`), which is never committed or shared, so the folder stays out of `git status`. To commit a file from it, such as `settings.json`, use `git add -f .workspace/settings.json`; git then tracks its changes as usual.
+
+For a space whose `.workspace/` was made before Combine did this, add this one line yourself, from anywhere in the repository:
+
+```sh
+printf '\n.workspace/\n' >> "$(git rev-parse --git-common-dir)/info/exclude"
+```
 
 ## Known limits
 

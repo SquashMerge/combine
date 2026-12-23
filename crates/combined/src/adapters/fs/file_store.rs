@@ -8,6 +8,8 @@
 //! `symlink_metadata`, the verified directory is canonicalized and must still lie under the
 //! canonical `.workspace`, and the read or the atomic write then uses that canonical path.
 //!
+//! The write that creates `.workspace` also has git ignore it ([`exclude_workspace`]).
+//!
 //! When the project can't be written (`PermissionDenied` or `ReadOnlyFilesystem`, whether from
 //! the folder check, from creating the folders or from the write itself) and the store has a fallback root, the bytes
 //! go to `<root>/<sha256(space) in hex>/<path>` and the write reports `read_only`. A refusal
@@ -39,6 +41,7 @@ use futures::stream::{self, BoxStream, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
+use super::git_exclude::exclude_workspace;
 use super::safe_write::write_atomic;
 use super::watcher::{ServedPanels, SpaceWatcher};
 use crate::model::{ContentHash, SpaceId};
@@ -239,7 +242,14 @@ fn checked_folder(
     let mut dir = workspace.clone();
     for step in std::iter::once(None).chain(folders.iter().map(Some)) {
         match step {
-            None if create => std::fs::create_dir_all(&dir).map_err(created)?,
+            None if create => {
+                let new = std::fs::symlink_metadata(&dir)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+                std::fs::create_dir_all(&dir).map_err(created)?;
+                if new {
+                    eprintln!("combined: {}", exclude_workspace(folder));
+                }
+            }
             None => {}
             Some(segment) => {
                 dir.push(segment);
