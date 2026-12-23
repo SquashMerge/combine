@@ -806,6 +806,8 @@ async function timing() {
     ['yaml', 'a: [1, "b"] # c\n'], ['javascript', 'const a = `b ${c}`;\n'], ['toml', 'a = "b" # c\n'],
     // Unbroken runs, as long as a coloured line may be.
     ['toml', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`], ['typescript', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`],
+    // A dotted key that runs on from line to line.
+    ['toml', `${'a.'.repeat(COLOUR_LINE_CHARACTERS / 2)}\n`],
   ];
   const tasks = dense.map(([language, line], at) => {
     const source = `${full(line)}${at % 10}`;

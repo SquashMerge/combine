@@ -156,14 +156,14 @@ it('37: takes the pieces nearest the view first, and a later ask replaces what w
 it('37: cuts at a blank line near the end of a piece, and changes no text at a cut', () => {
   const called = vi.spyOn(highlight, 'highlightCode');
   // A comment opens before the cut and closes after it.
-  const text = (at: number) => (at === 190 ? '' : at === 195 ? `/* ${'o'.repeat(30)}` : at === 260 ? '*/ let after;'
+  const text = (at: number) => (at === 95 ? '' : at === 100 ? `/* ${'o'.repeat(30)}` : at === 165 ? '*/ let after;'
     : `const cut${at} = "${'y'.repeat(20)}";`);
   const { lines, colourer, colours } = grown(400, text);
   colourer.near(lines);
   vi.runAllTimers();
   const [first, second] = called.mock.calls.map(([code]) => code);
   expect(first!.endsWith('\n')).toBe(true);
-  expect(second!.startsWith('const cut191 ')).toBe(true);
+  expect(second!.startsWith('const cut96 ')).toBe(true);
   lines.forEach((line, at) => {
     const runs = colours().get(line);
     expect(runs?.map((run) => run.text).join('') ?? line.text).toBe(text(at));
