@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import type { DecimalU64 } from '../../src/model/ids';
 import type { ResultAnnouncement } from '../../src/model/panels';
 import type { JsonObject } from '../../src/model/records';
-import { initialState, type Input } from '../../src/panels/dataPanelMachine';
-import { pagesOf } from '../../src/panels/laterPages';
+import { type DataState, type Effect, initialState, type Input } from '../../src/panels/dataPanelMachine';
+import { laterPagesOf, pagesOf } from '../../src/panels/laterPages';
 import {
-  PAGED_LIST_KIND, drawnFirstPage, drive, effectsOf, issue, pageContent, pagedEntry,
+  PAGED_LIST_KIND, drawnFirstPage, drive, effectsOf, issue, pageContent, pagedAnnouncement, pagedEntry,
 } from '../fixtures/paging';
 
 const first = () => pageContent('10', [issue(1), issue(2)], 'c2');
@@ -79,6 +79,40 @@ describe('later page pulls', () => {
     const done = drive(listed.state, { kind: 'pageFetchFailed', token, code: 'result_gone', message: 'gone' });
     expect(pagesOf(done.state.plugin).gone).toEqual(['11']);
     expect(effectsOf(done.effects, 'fetchPage').map((e) => e.resultId)).toEqual(['12']);
+  });
+
+  describe('a page refused under a target generation that has moved on', () => {
+    const moved = { targetGeneration: '2' as DecimalU64 };
+    const missing = (state: DataState) => laterPagesOf({
+      drawn: state.plugin.drawn, announcement: pagedAnnouncement('10', ['11']), pages: pagesOf(state.plugin),
+      session: 1, connected: true,
+    })!.missing;
+    const pull = () => {
+      const { state, effects } = withLater(['11']);
+      return { state, refusal: refusalOf(effects) };
+    };
+    const refusalOf = (effects: Effect[]): Input => ({
+      kind: 'pageFetchFailed', token: effectsOf(effects, 'fetchPage')[0]!.token, code: 'result_gone', message: 'gone',
+    });
+
+    it.each(['push first', 'refusal first'] as const)('is pulled again, not called gone: %s', (order) => {
+      const { state, refusal } = pull();
+      const push = sync('10', ['11'], moved);
+      const again = drive(state, ...(order === 'push first' ? [push, refusal] : [refusal, push]));
+      expect(missing(again.state)).toBe(false);
+      expect(effectsOf(again.effects, 'fetchPage').map((e) => e.resultId)).toEqual(['11']);
+      const token = effectsOf(again.effects, 'fetchPage')[0]!.token;
+      const held = drive(again.state, { kind: 'pageFetched', token, content: pageContent('11', [issue(3)], null) });
+      expect(pagesOf(held.state.plugin)).toMatchObject({ held: [{ resultId: '11' }], gone: [] });
+    });
+
+    it('is gone once it is refused under the generation still announced', () => {
+      const { state, refusal } = pull();
+      const again = drive(state, sync('10', ['11'], moved), refusal);
+      const gone = drive(again.state, refusalOf(again.effects), sync('10', ['11'], moved));
+      expect(missing(gone.state)).toBe(true);
+      expect(gone.effects).toEqual([]);
+    });
   });
 
   it('pulls a replaced pull again instead of calling the page gone', () => {
