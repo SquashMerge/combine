@@ -1525,6 +1525,8 @@ pub fn delivery_skips_blocked(
             terminal_id: Some(address),
             terminal_socket: Some(target.lane_socket().display().to_string()),
             cwd: Some(cwd.clone()),
+            agent_socket: None,
+            agent_program: None,
         },
     )?;
     let (failed, answer) = mcp_tool(
@@ -1545,6 +1547,8 @@ pub fn delivery_skips_blocked(
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(cwd),
+            agent_socket: None,
+            agent_program: None,
         },
     )?;
     let (failed, answer) = mcp_tool(

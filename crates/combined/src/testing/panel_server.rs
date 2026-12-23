@@ -344,6 +344,8 @@ impl PanelServer {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(cwd.to_str().unwrap().to_string()),
+            agent_socket: None,
+            agent_program: None,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

@@ -18,15 +18,21 @@ const UNKNOWN_SPACE: &str = "the host lists no such space";
 const NOT_WATCHED: &str = "the connection isn't watching that space";
 /// What an `end_subscription` for a terminal the space doesn't list says.
 const NOT_LISTED: &str = "the space lists no such terminal";
+/// What an `end_subscription` naming both a terminal and a session, or neither, says.
+const NOT_ONE: &str = "name one terminal or one session";
 
 /// The `terminals` message the server sends: every terminal carries the delivery of its
-/// subscription. Every `terminals` message goes through here.
+/// subscription and why Describe can't reach its agent. Every `terminals` message goes through here.
 pub(super) fn terminals_snapshot(
     terminals: &TerminalList,
     delivery: &EventDelivery,
     request: Option<RequestId>,
 ) -> Terminals {
-    terminals.snapshot_subscribed(request, |id| delivery.delivery_of(id))
+    terminals.snapshot_subscribed(
+        request,
+        |id| delivery.delivery_of(id),
+        |app| delivery.prompt_refusal(app),
+    )
 }
 
 impl Server {
@@ -47,7 +53,8 @@ impl Server {
         self.queue_terminal_out(conn, DaemonMessage::Error(error));
     }
 
-    /// Ends the terminal's subscription for a connection watching its space. Nothing is sent to
+    /// Ends the subscription of a terminal or session for a connection watching its space. No
+    /// session has one yet, so a session is answered `ended: false`. Nothing is sent to
     /// the backend: ending a subscription cancels a send in flight and nothing more. When one
     /// ended (`ended: true`) and the connection watches terminals, the reply follows a
     /// `terminals` listing built no earlier than the end, from which a terminal lost since is
@@ -58,6 +65,7 @@ impl Server {
             request,
             space,
             terminal,
+            session,
         } = message;
         let space = SpaceId(space);
         if !self.terminals.space_listed(&space) {
@@ -68,15 +76,27 @@ impl Server {
             self.refuse_end_subscription(conn, request, ErrorCode::InvalidRequest, NOT_WATCHED);
             return;
         }
-        if self.terminals.space_of_terminal(&terminal).as_ref() != Some(&space) {
-            self.refuse_end_subscription(conn, request, ErrorCode::UnknownTerminal, NOT_LISTED);
-            return;
-        }
-        let ended = self.delivery.unsubscribe(&terminal);
+        let ended = match (&terminal, &session) {
+            (Some(terminal), None) => {
+                if self.terminals.space_of_terminal(terminal).as_ref() != Some(&space) {
+                    let code = ErrorCode::UnknownTerminal;
+                    self.refuse_end_subscription(conn, request, code, NOT_LISTED);
+                    return;
+                }
+                self.delivery.unsubscribe(terminal)
+            }
+            (None, Some(_)) => false,
+            _ => {
+                let code = ErrorCode::InvalidRequest;
+                self.refuse_end_subscription(conn, request, code, NOT_ONE);
+                return;
+            }
+        };
         let reply = SubscriptionEnded {
             request,
             space: space.0,
             terminal,
+            session,
             ended,
         };
         self.queue_terminal_out(conn, DaemonMessage::SubscriptionEnded(reply));

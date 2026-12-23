@@ -364,26 +364,34 @@ impl TerminalList {
             .max_by_key(|space| Path::new(&space.0).components().count())
     }
 
-    /// A full snapshot with no terminal subscribed: terminals in the backend's list order, and
+    /// A full snapshot with no terminal subscribed and no prompt refused: terminals in the backend's list order, and
     /// the spaces that hold them sorted by ID. It is for reading spaces and for tests; what the
     /// server sends goes through [`snapshot_subscribed`](Self::snapshot_subscribed).
     pub fn snapshot(&self, request: Option<RequestId>) -> Terminals {
-        self.snapshot_subscribed(request, |_| None)
+        self.snapshot_subscribed(request, |_| None, |_| None)
     }
 
     /// A full snapshot like [`snapshot`](Self::snapshot), each terminal carrying the delivery
-    /// `subscribed` names for it.
+    /// `subscribed` names for it, and one with an agent status the refusal `prompt_refusal` gives
+    /// for the `app` it reports.
     pub fn snapshot_subscribed(
         &self,
         request: Option<RequestId>,
         subscribed: impl Fn(&TermId) -> Option<SubscriptionDelivery>,
+        prompt_refusal: impl Fn(Option<&str>) -> Option<String>,
     ) -> Terminals {
         Terminals {
             request,
             terminals: self
                 .terminals
                 .iter()
-                .map(|info| terminal_info(info, subscribed(&info.id)))
+                .map(|info| {
+                    let refusal = info
+                        .agent
+                        .as_ref()
+                        .and_then(|agent| prompt_refusal(agent.app.as_deref()));
+                    terminal_info(info, subscribed(&info.id), refusal)
+                })
                 .collect(),
             spaces: self.spaces.spaces().iter().map(space_info).collect(),
             backend: self.backend.clone(),
@@ -398,7 +406,11 @@ fn event_terminal(event: &TermEvent) -> &TermId {
     }
 }
 
-fn terminal_info(info: &TermInfo, subscribed: Option<SubscriptionDelivery>) -> TerminalInfo {
+fn terminal_info(
+    info: &TermInfo,
+    subscribed: Option<SubscriptionDelivery>,
+    prompt_refusal: Option<String>,
+) -> TerminalInfo {
     let (state, exit_code) = match info.state {
         TermState::Running => (TerminalState::Running, None),
         TermState::Exited { exit_code } => (TerminalState::Exited, exit_code),
@@ -415,6 +427,7 @@ fn terminal_info(info: &TermInfo, subscribed: Option<SubscriptionDelivery>) -> T
         title: info.title.clone(),
         agent: info.agent.as_ref().map(agent_info),
         subscribed,
+        prompt_refusal,
         name: terminal_name(info),
     }
 }
@@ -488,5 +501,6 @@ fn space_info(space: &Space) -> SpaceInfo {
         },
         terminals: space.terminals.clone(),
         name: space.name.clone(),
+        sessions: Vec::new(),
     }
 }

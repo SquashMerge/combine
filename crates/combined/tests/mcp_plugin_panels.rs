@@ -2775,6 +2775,8 @@ fn a_known_lockfile_change_that_matches_runs_the_withdrawn_runs_once_after_the_r
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(other.to_str().unwrap().to_string()),
+            agent_socket: None,
+            agent_program: None,
         },
         Era::Legacy,
     );

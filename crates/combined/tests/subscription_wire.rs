@@ -12,10 +12,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use combine_protocol::{
-    DaemonMessage, ErrorCode, RequestId, SubscriptionDelivery, TermId, Terminals, WatchLayout,
-    WatchTerminals,
+    ClientMessage, DaemonMessage, EndSubscription, ErrorCode, RequestId, SubscriptionDelivery,
+    TermId, Terminals, WatchLayout, WatchTerminals,
 };
-use combined::core::DeliveryLimits;
+use combined::core::{describe_refusal, DeliveryLimits};
 use combined::model::{AgentState, AgentStatus};
 use combined::rpc::ServeOptions;
 use combined::testing::{
@@ -185,7 +185,8 @@ fn expect_ended(client: &WireClient, request: u64, space: &str, term: &TermId, e
         if let DaemonMessage::SubscriptionEnded(reply) = client.recv() {
             if reply.request == RequestId(request) {
                 assert_eq!(reply.space, space);
-                assert_eq!(reply.terminal, *term);
+                assert_eq!(reply.terminal.as_ref(), Some(term));
+                assert_eq!(reply.session, None);
                 assert_eq!(reply.ended, ended);
                 return;
             }
@@ -331,6 +332,101 @@ fn end_subscription_without_one_answers_ended_false() {
             "ended false sends no error and no push: {message:?}"
         );
     }
+}
+
+/// No session has a subscription yet, so naming one ends nothing; the terminal's stays.
+#[test]
+fn end_subscription_of_a_session_answers_ended_false() {
+    let server = start();
+    let term = agent(&server, AgentState::Working);
+    let mut client = watcher(&server);
+    let mut sub = subscriber(&server, &term);
+    subscribe(&mut sub);
+    push_with(&client, &term, Some(SubscriptionDelivery::Prompt));
+
+    client.send(&stop(63, &server.space.0, None, Some("s1")));
+    loop {
+        if let DaemonMessage::SubscriptionEnded(reply) = client.recv() {
+            assert_eq!(reply.request, RequestId(63));
+            assert_eq!(reply.terminal, None);
+            assert_eq!(reply.session.as_deref(), Some("s1"));
+            assert!(!reply.ended);
+            break;
+        }
+    }
+    assert_eq!(server.delivery().subscriptions.len(), 1);
+}
+
+#[test]
+fn end_subscription_names_exactly_one_of_terminal_and_session() {
+    let server = start();
+    let term = agent(&server, AgentState::Working);
+    let mut client = watcher(&server);
+    let mut sub = subscriber(&server, &term);
+    subscribe(&mut sub);
+    let both = stop(64, &server.space.0, Some(&term), Some("s1"));
+    let neither = stop(65, &server.space.0, None, None);
+    for (request, message) in [(64, both), (65, neither)] {
+        client.send(&message);
+        expect_error(
+            &client,
+            request,
+            ErrorCode::InvalidRequest,
+            "name one terminal or one session",
+        );
+    }
+    assert_eq!(server.delivery().subscriptions.len(), 1);
+}
+
+/// Every terminal with an agent status Describe can't reach says why, and no other does.
+#[test]
+fn the_listing_carries_describes_refusal() {
+    let server = start();
+    let apps = ["claude-code", "opencode", "antigravity", "codex", APP];
+    let terms: Vec<TermId> = apps
+        .into_iter()
+        .map(|app| {
+            let term = agent(&server, AgentState::Idle);
+            server.control.set_agent(
+                &term,
+                Some(AgentStatus {
+                    app: Some(app.to_owned()),
+                    ..AgentStatus::new(AgentState::Working)
+                }),
+            );
+            term
+        })
+        .collect();
+    let shell = server.spawn_terminal();
+    server.wait_listed(Path::new(&server.space.0));
+    server.wait_events(&server.space, |events| {
+        terms.iter().all(|term| {
+            events.iter().any(|event| {
+                event.payload.contains(&term.0) && event.payload.contains(r#""state":"working""#)
+            })
+        })
+    });
+
+    let mut client = WireClient::open(&server.socket).0;
+    let listed = watch_terminals(&mut client);
+    let refusal_of = |term: &TermId| {
+        let info = listed.terminals.iter().find(|info| info.id == *term);
+        info.unwrap().prompt_refusal.clone()
+    };
+    for (term, app) in terms.iter().zip(apps) {
+        let want = (app == "codex").then(|| describe_refusal(Some("codex")));
+        assert_eq!(refusal_of(term), want, "{app}");
+    }
+    assert_eq!(refusal_of(&shell), None);
+}
+
+fn stop(request: u64, space: &str, term: Option<&TermId>, session: Option<&str>) -> ClientMessage {
+    ClientMessage::EndSubscription(EndSubscription {
+        request: RequestId(request),
+        space: space.to_owned(),
+        terminal: term.cloned(),
+        session: session.map(str::to_owned),
+    })
 }
 
 #[test]

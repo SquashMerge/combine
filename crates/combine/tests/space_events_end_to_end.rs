@@ -294,6 +294,8 @@ fn framed_caller(server: &PanelServer) -> WireClient {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(server.space.0.clone()),
+            agent_socket: None,
+            agent_program: None,
         },
     }));
     match client.recv() {

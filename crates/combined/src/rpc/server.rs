@@ -16299,6 +16299,8 @@ mod tests {
                             terminal_id: None,
                             terminal_socket: None,
                             cwd: Some(rig.space.0.clone()),
+                            agent_socket: None,
+                            agent_program: None,
                         },
                     }),
                 ));
@@ -17112,6 +17114,8 @@ mod tests {
                                     terminal_id: None,
                                     terminal_socket: None,
                                     cwd: Some(rig.space.0.clone()),
+                                    agent_socket: None,
+                                    agent_program: None,
                                 },
                             }),
                         ));

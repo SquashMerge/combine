@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use combine_protocol::{SubscriptionDelivery, TermId};
 use serde::Deserialize;
 
+use super::agent_programs::{agent_program, describe_refusal, events_refusal, AgentProgram};
 use super::effects::ConnectionId;
 use super::event_bus::{
     classify_topic, is_plugin_topic, AppendTime, EventBus, CUT_MARK, TOPIC_MAX_BYTES,
@@ -17,10 +18,6 @@ use crate::model::{
     AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Millis, SpaceId, TermState,
 };
 use crate::ports::{BackendError, BackendResult, Capabilities, PromptOutcome};
-
-/// The agent programs verified to submit a multi-line paste exactly once, by the `app` their
-/// status reports.
-pub const VERIFIED_APPS: &[&str] = &["claude-code"];
 
 /// The most patterns one subscription holds.
 pub const PATTERNS_MAX: usize = 16;
@@ -94,15 +91,15 @@ pub enum SubscribeRefusal {
     Unsupported,
     /// The terminal has no agent status.
     NoAgentStatus,
-    /// The terminal's agent isn't a verified one.
-    UnverifiedApp,
+    /// Events can't reach the terminal's agent: the refusal's text.
+    UnverifiedApp(String),
     /// The terminal has an `events/stream` open, and a terminal gets typed prompts or a push,
     /// not both.
     EventStreamOpen,
 }
 
 /// Why a client's prompt was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptRefusal {
     /// The host lists no such terminal.
     UnknownTerminal,
@@ -112,8 +109,8 @@ pub enum PromptRefusal {
     Unsupported,
     /// The terminal has no agent status.
     NoAgentStatus,
-    /// The terminal's agent isn't a verified one.
-    UnverifiedApp,
+    /// Describe can't reach the terminal's agent: the refusal's text.
+    UnverifiedApp(String),
     /// The terminal already has a send in flight.
     Busy,
 }
@@ -297,26 +294,6 @@ pub fn pattern_matches(pattern: &str, topic: &str) -> bool {
     } else {
         pattern == topic
     }
-}
-
-/// The text of a refusal for an agent that isn't verified. It never quotes the agent.
-pub fn unverified_app_message(apps: &[&str]) -> String {
-    if apps.is_empty() {
-        "event delivery is enabled for no agent yet: no agent has been verified to submit a multi-line paste once".to_owned()
-    } else {
-        format!(
-            "event delivery is enabled only for agents verified to submit a multi-line paste once ({}); this terminal's agent isn't one of them",
-            apps.join(", ")
-        )
-    }
-}
-
-/// The text of a refusal for a prompt typed into an agent that isn't verified.
-pub fn prompt_unverified_message() -> String {
-    format!(
-        "prompts can be typed only into agents verified to submit a multi-line paste once ({}); this terminal's agent isn't one of them",
-        VERIFIED_APPS.join(", ")
-    )
 }
 
 /// The text of the answer to a prompt whose send passed its slot's deadline.
@@ -760,10 +737,11 @@ pub fn event_from(event: &BusEvent) -> Option<String> {
     None
 }
 
-/// Whether a terminal whose agent reports `app` may be delivered to: an app on
-/// [`VERIFIED_APPS`] or one of `extra`.
-fn app_allowed(extra: &[String], app: Option<&str>) -> bool {
-    app.is_some_and(|app| VERIFIED_APPS.contains(&app) || extra.iter().any(|item| item == app))
+/// Whether `capability` has been verified for the agent that reports `app`. An app of `extra`,
+/// which only test builds name, has every one.
+fn app_allowed(extra: &[String], app: Option<&str>, capability: fn(&AgentProgram) -> bool) -> bool {
+    agent_program(app).is_some_and(capability)
+        || app.is_some_and(|app| extra.iter().any(|item| item == app))
 }
 
 fn pair_key(a: &str, b: &str) -> (String, String) {
@@ -845,7 +823,8 @@ impl EventDelivery {
         }
     }
 
-    /// Lets terminals whose agent reports `app` subscribe, besides [`VERIFIED_APPS`].
+    /// Lets terminals whose agent reports `app` be typed into, prompts and events both, besides
+    /// the programs verified in [`AGENT_PROGRAMS`](super::AGENT_PROGRAMS).
     pub fn allow_app(&mut self, app: String) {
         self.extra_apps.push(app);
     }
@@ -854,8 +833,14 @@ impl EventDelivery {
         &self.limits
     }
 
-    fn app_allowed(&self, app: Option<&str>) -> bool {
-        app_allowed(&self.extra_apps, app)
+    fn takes_events(&self, app: Option<&str>) -> bool {
+        app_allowed(&self.extra_apps, app, |program| program.typed_events)
+    }
+
+    /// Why Describe can't type a prompt into an agent that reports `app`, or `None` when it can.
+    pub fn prompt_refusal(&self, app: Option<&str>) -> Option<String> {
+        let allowed = app_allowed(&self.extra_apps, app, |program| program.describe);
+        (!allowed).then(|| describe_refusal(app))
     }
 
     /// Subscribes the request's terminal, replacing any subscription it has. The new one starts
@@ -875,8 +860,10 @@ impl EventDelivery {
         let Some(status) = facts.terminals.terminal_agent(&request.terminal) else {
             return Err(SubscribeRefusal::NoAgentStatus);
         };
-        if !self.app_allowed(status.app.as_deref()) {
-            return Err(SubscribeRefusal::UnverifiedApp);
+        if !self.takes_events(status.app.as_deref()) {
+            return Err(SubscribeRefusal::UnverifiedApp(events_refusal(
+                status.app.as_deref(),
+            )));
         }
         let cursor = bus.head_cursor(&request.space, at, ids);
         self.end_sub(&request.terminal.0);
@@ -927,8 +914,8 @@ impl EventDelivery {
         let Some(status) = facts.terminals.terminal_agent(terminal) else {
             return Err(PromptRefusal::NoAgentStatus);
         };
-        if !self.app_allowed(status.app.as_deref()) {
-            return Err(PromptRefusal::UnverifiedApp);
+        if let Some(refusal) = self.prompt_refusal(status.app.as_deref()) {
+            return Err(PromptRefusal::UnverifiedApp(refusal));
         }
         if self.slots.contains_key(&terminal.0) {
             return Err(PromptRefusal::Busy);
@@ -1117,7 +1104,7 @@ impl EventDelivery {
                     None | Some(TermState::Exited { .. })
                 ) || !terminals
                     .terminal_agent(&sub.terminal)
-                    .is_some_and(|status| self.app_allowed(status.app.as_deref()))
+                    .is_some_and(|status| self.takes_events(status.app.as_deref()))
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -1213,7 +1200,9 @@ impl EventDelivery {
         let Some(status) = terminals.terminal_agent(&sub.terminal) else {
             return;
         };
-        if !app_allowed(&self.extra_apps, status.app.as_deref()) {
+        if !app_allowed(&self.extra_apps, status.app.as_deref(), |program| {
+            program.typed_events
+        }) {
             return;
         }
         if status.state == AgentState::Blocked {

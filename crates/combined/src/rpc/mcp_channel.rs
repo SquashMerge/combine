@@ -648,6 +648,9 @@ mod tests {
                 slot: None,
                 by: CallerMatch::Cwd,
                 terminal: None,
+                folder: None,
+                agent_socket: None,
+                agent_program: None,
             },
             McpOptions {
                 wait: Duration::from_millis(50),
@@ -729,6 +732,9 @@ mod tests {
                 slot: None,
                 by: CallerMatch::Terminal,
                 terminal: Some(TermId("hc:t1".to_string())),
+                folder: None,
+                agent_socket: None,
+                agent_program: None,
             },
             McpOptions {
                 wait: Duration::from_millis(50),
