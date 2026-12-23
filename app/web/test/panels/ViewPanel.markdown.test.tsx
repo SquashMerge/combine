@@ -18,10 +18,12 @@ beforeEach(() => {
   vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(function (this: Element) {
     return this.isConnected ? VIEW : 0;
   });
+  vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(() => above() + all().length * LINE);
   vi.spyOn(Element.prototype, 'scrollTop', 'get').mockImplementation(() => (scrollTop = clamp(scrollTop)));
   vi.spyOn(Element.prototype, 'scrollTop', 'set').mockImplementation((value) => void (scrollTop = clamp(value)));
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
-    const top = this.matches('.view-panel') ? 0 : above() + all().indexOf(this) * LINE - scrollTop;
+    const block = Math.max(all().indexOf(this), 0);
+    const top = this.matches('.view-panel') ? 0 : above() + block * LINE - scrollTop;
     return { top, bottom: top + LINE, height: LINE } as DOMRect;
   });
 });
@@ -80,4 +82,16 @@ it('keeps the block being read through a revision, a failure line and a remount,
   await again.show('1');
   expect(at('line 9')).toBe(0);
   expect(again.content().querySelector('.combine-changed')).toBeNull();
+});
+
+it('keeps a scroll whose event has not come when it is drawn again with the same props', async () => {
+  const panel = mount({ 1: doc() });
+  await panel.show('1');
+  scrollTop = 3 * LINE;
+  panel.section().dispatchEvent(new Event('scroll'));
+  scrollTop = 9 * LINE;
+  panel.update({});
+  expect(at('line 10')).toBe(0);
+  panel.update({});
+  expect(at('line 10')).toBe(0);
 });

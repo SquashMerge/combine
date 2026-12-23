@@ -92,6 +92,52 @@ function picture(): string {
   return `![a picture](${canvas.toDataURL('image/png')})`;
 }
 
+/** Focus that scrolls to a link below the fold, with the re-render App makes for it on `focusin`. */
+async function focusBelow(): Promise<void> {
+  await show(`${doc()}\n\n[far](https://example.com/far)`);
+  for (const [name, soon] of [['at once', (run: () => void) => run()], ['in a microtask', queueMicrotask], ['in a task', setTimeout]] as const) {
+    await scroll(300);
+    const link = [...panel().querySelectorAll('a')].at(-1) as HTMLElement;
+    const again = () => soon(() => commit());
+    tile.addEventListener('focusin', again, { once: true });
+    link.focus();
+    await frame();
+    await frame();
+    const top = at('far');
+    checks[`focus below the fold, re-rendered ${name}`] = top >= 0 && top < panel().clientHeight ? 'ok' : `at ${top}`;
+    link.blur();
+  }
+}
+
+/**
+ * Wheel input while the panel re-renders on every frame. Scripted `wheel` events scroll nothing, so
+ * the checker sends real ones when it can: `window.webkit.messageHandlers.wheel` gets the count.
+ */
+async function wheel(): Promise<void> {
+  const native = (window as unknown as {
+    webkit?: { messageHandlers?: { wheel?: { postMessage: (steps: number) => void } } };
+  }).webkit?.messageHandlers?.wheel;
+  if (native === undefined) {
+    checks['wheel'] = 'not run: no native wheel here';
+    return;
+  }
+  await scroll(100);
+  let running = true;
+  let commits = 0;
+  const each = () => {
+    if (!running) return;
+    commit();
+    commits += 1;
+    setTimeout(each, 4);
+  };
+  each();
+  native.postMessage(40);
+  await wait(1_500);
+  running = false;
+  checks['40 wheel steps of 20 px while re-rendering'] =
+    Math.abs(panel().scrollTop - 900) <= 1 && commits > 50 ? 'ok' : `${panel().scrollTop - 100} px, ${commits} commits`;
+}
+
 async function run(): Promise<void> {
   await show(doc());
   checks['first draw at the top, unmarked'] = panel().scrollTop === 0 && marked().length === 0 ? 'ok' : 'no';
@@ -140,6 +186,21 @@ async function run(): Promise<void> {
   const end = panel().scrollTop;
   await show(doc(picture(), 'Before.', link) + `\n\n${words.repeat(9)}`);
   checks['at the bottom stays with its block'] = Math.abs(panel().scrollTop - end) <= 1 ? 'ok' : panel().scrollTop - end;
+
+  await scroll(1e6);
+  const bottom = panel().scrollTop;
+  tile.style.height = '600px';
+  await frame();
+  await frame();
+  const grown = panel().scrollTop;
+  tile.style.height = '300px';
+  await frame();
+  await frame();
+  checks['the tile grows at the bottom and shrinks back'] =
+    grown < bottom && Math.abs(panel().scrollTop - bottom) <= 1 ? 'ok' : [bottom, grown, panel().scrollTop];
+
+  await focusBelow();
+  await wheel();
 
   const items = (from: number) => Array.from({ length: 80 }, (_, i) => `- [${(i + from) % 2 ? 'x' : ' '}] item I${i}.${i === 40 ? '\n  - nested' : ''}`).join('\n');
   await show(items(0));

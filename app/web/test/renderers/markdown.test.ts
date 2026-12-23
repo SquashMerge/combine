@@ -187,6 +187,22 @@ describe('bare links', () => {
     expect(fragment.textContent).toContain(text);
   });
 
+  it.each([
+    ['a lookalike domain', 'https://xn--80ak6aa92e.com/'],
+    ['a direction override', 'https://example.com/%E2%80%AEgpj.exe'],
+    ['an escaped space', 'https://example.com/a%20b'],
+  ])('shows %s as written, bare or in angle brackets', async (_name, url) => {
+    const fragment = await rendered(`${url} <${url}>`);
+    expect([...fragment.querySelectorAll('a')].map((a) => a.textContent)).toEqual([url, url]);
+    expect(markers(fragment)).toEqual([url, url]);
+  });
+
+  it('leaves the text and target of a written link alone', async () => {
+    const fragment = await rendered('[a *b* %20](https://xn--80ak6aa92e.com/%20c) [https://example.com/%20](https://example.org/)');
+    expect([...fragment.querySelectorAll('a')].map((a) => a.textContent)).toEqual(['a b %20', 'https://example.com/%20']);
+    expect(markers(fragment)).toEqual(['https://xn--80ak6aa92e.com/%20c', 'https://example.org/']);
+  });
+
   it('leaves a URL in code alone, and one in a link to that link', async () => {
     const fragment = await rendered('`https://example.com/a`\n\n```\nhttps://example.com/b\n```\n\n[https://example.com/c](https://example.com/d)');
     expect(markers(fragment)).toEqual(['https://example.com/d']);

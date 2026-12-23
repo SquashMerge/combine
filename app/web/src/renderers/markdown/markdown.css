@@ -67,6 +67,11 @@
   box-shadow: -2px 0 0 var(--surface), -4px 0 0 var(--purple);
 }
 
+/* The item is marked for its own text, so its nested items cover the bar beside them. */
+.combine-markdown li.combine-changed > :is(ul, ol) {
+  box-shadow: -4px 0 0 var(--surface);
+}
+
 .combine-markdown tr.combine-changed {
   box-shadow: none;
 }

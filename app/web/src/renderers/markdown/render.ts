@@ -21,6 +21,10 @@ md.use(taskLists);
 md.linkify.set({ fuzzyLink: false, fuzzyEmail: false, fuzzyIP: false });
 for (const scheme of ['ftp:', 'mailto:', '//']) md.linkify.add(scheme, null);
 
+// A URL that is its own text reads as written: decoded, a lookalike domain or a direction override
+// would hide where it goes.
+md.normalizeLinkText = (url) => url;
+
 export const renderMarkdown: Renderer = async (source) => {
   try {
     const refused = refuseOversizedSource(source);

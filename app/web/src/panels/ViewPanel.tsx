@@ -121,7 +121,7 @@ export function ViewPanel({
 
   // A status or failure line above the document may have come or gone in this commit.
   useLayoutEffect(() => {
-    reader.current?.settle();
+    reader.current?.commit();
   });
 
   useEffect(() => {

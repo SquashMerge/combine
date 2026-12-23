@@ -43,6 +43,7 @@ function mount(panel = 'p'): MarkdownReader {
   host = document.querySelector('div') as HTMLElement;
   scrollTop = 0;
   Object.defineProperty(scroller, 'clientHeight', { get: () => height });
+  Object.defineProperty(scroller, 'scrollHeight', { get: () => Math.max(total(), height) });
   Object.defineProperty(scroller, 'scrollTop', {
     get: () => (scrollTop = clamp(scrollTop)),
     set: (value: number) => (scrollTop = clamp(value)),
@@ -76,7 +77,8 @@ beforeEach(() => {
   height = VIEW;
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
     if (this === scroller) return new DOMRect(0, 0, 100, height);
-    return new DOMRect(0, topOf(this) - scroller.scrollTop, 100, ownHeight(this));
+    const top = this.matches('.combine-markdown') ? above : topOf(this);
+    return new DOMRect(0, top - scroller.scrollTop, 100, ownHeight(this));
   });
   globalThis.DOMRect ??= class {
     constructor(readonly x: number, readonly y: number, readonly width: number, readonly height: number) {}
@@ -218,6 +220,70 @@ describe('a line above the document', () => {
     above = 28;
     reader.settle();
     expect(scroller.scrollTop).toBe(0);
+  });
+});
+
+describe('a commit', () => {
+  it('keeps a scroll whose event has not come yet, also when a line above came or went with it', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(5 * LINE);
+    scroll(10 * LINE, false);
+    reader.commit();
+    expect(at('line 11')).toBe(0);
+    scroll(6 * LINE, false);
+    above = 28;
+    reader.commit();
+    expect(at('line 7')).toBe(0);
+    scroll(28 + 9 * LINE, false);
+    above = 0;
+    reader.commit();
+    expect(at('line 10')).toBe(0);
+    scroll(0, false);
+    above = 28;
+    reader.commit();
+    expect(scroller.scrollTop).toBe(0);
+  });
+
+  it('is not a scroll when it takes the line above away near the end', async () => {
+    const reader = mount();
+    above = 28;
+    await draw(reader, lines(1, 20));
+    scroll(28 + 15 * LINE - 10);
+    expect(at('line 16')).toBe(10);
+    above = 0;
+    reader.commit();
+    expect(at('line 16')).toBe(10);
+  });
+});
+
+describe('a tile that changes height', () => {
+  it('comes back to the same place at the end of the document', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(10_000);
+    expect(at('line 16')).toBe(0);
+    for (const grown of [160, 240]) {
+      height = grown;
+      scroller.dispatchEvent(new Event('scroll'));
+      reader.settle();
+    }
+    expect(at('line 20')).toBe(240 - LINE);
+    height = VIEW;
+    reader.settle();
+    expect(at('line 16')).toBe(0);
+  });
+
+  it('stays where the user scrolled while it was taller', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(10_000);
+    height = 200;
+    reader.settle();
+    scroll(5 * LINE);
+    height = VIEW;
+    reader.settle();
+    expect(at('line 6')).toBe(0);
   });
 });
 

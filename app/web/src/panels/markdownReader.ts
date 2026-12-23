@@ -100,6 +100,8 @@ export class MarkdownReader {
   private place: Place | null = null;
   /** The scroll position `place` was read at, or that was set from it. */
   private top = 0;
+  /** Where the document starts in the scrolled area, below any line above it. */
+  private start = 0;
   /** Each marked block, and when its mark goes. */
   private marks = new Map<Element, number>();
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -135,6 +137,7 @@ export class MarkdownReader {
       this.wrapper = next;
       this.blocks = nextBlocks;
       this.resized?.observe(next);
+      this.start = this.startOf(next);
       this.place = null;
       if (kept !== undefined) this.carry(kept, keys, matchBlocks(kept.keys, keys));
       this.settle();
@@ -167,6 +170,24 @@ export class MarkdownReader {
     this.host.replaceChildren();
   }
 
+  /**
+   * Call after each commit, which may have put a line above the document or taken one away. A scroll
+   * whose event hasn't come yet is the user's, so it is taken before the block is put back.
+   */
+  commit(): void {
+    if (this.wrapper === null || this.scroller.clientHeight === 0) return;
+    const scrolled = this.scrolled();
+    const start = this.startOf(this.wrapper);
+    if (scrolled) {
+      // It was made over the document as it was before this commit moved it.
+      if (this.scroller.scrollTop > 0) this.scroller.scrollTop += start - this.start;
+      this.read();
+      this.save();
+    }
+    this.start = start;
+    this.settle();
+  }
+
   /** Puts the reader's block back where it was. False when the document is too short for it. */
   settle(): boolean {
     const block = this.place === null ? undefined : this.blocks[this.place.block];
@@ -185,12 +206,27 @@ export class MarkdownReader {
     clearTimeout(this.timer);
   }
 
-  /** Takes a scroll of the user's. One this class made, or one of a panel with no height, is not. */
+  /** Takes a scroll of the user's. */
   private readonly follow = (): void => {
-    if (this.wrapper === null || this.scroller.clientHeight === 0 || this.scroller.scrollTop === this.top) return;
+    if (!this.scrolled()) return;
     this.read();
     this.save();
   };
+
+  /**
+   * Whether the user scrolled since `top`. A scroll this class made, one of a panel with no height,
+   * and the browser's own when `top` went out of reach, as when the tile grew, are not the user's.
+   */
+  private scrolled(): boolean {
+    const { clientHeight, scrollHeight, scrollTop } = this.scroller;
+    if (this.wrapper === null || clientHeight === 0 || scrollTop === this.top) return false;
+    const end = scrollHeight - clientHeight;
+    return this.top <= end || scrollTop < end - 1;
+  }
+
+  private startOf(wrapper: Element): number {
+    return this.offsetOf(wrapper) + this.scroller.scrollTop;
+  }
 
   private offsetOf(block: Element): number {
     return block.getBoundingClientRect().top - this.scroller.getBoundingClientRect().top;
