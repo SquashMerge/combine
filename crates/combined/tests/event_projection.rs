@@ -44,6 +44,7 @@ fn event(topic: &str, payload: Value, time_ms: u64) -> BusEvent {
         payload: payload.to_string(),
         schema_digest: None,
         emitter: None,
+        program: None,
     }
 }
 

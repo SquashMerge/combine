@@ -53,8 +53,8 @@ pub fn ignores_claim(caller: &ResolvedCaller) -> bool {
 }
 
 /// The caller's terminal when the backend's identity accepts it and the terminal is listed in a
-/// space with an absolute root, else the nearest listed space holding the caller's working directory, else `None`. Empty
-/// strings count as absent.
+/// space with an absolute root, else the nearest listed space holding the caller's working
+/// directory, else `None`. Empty strings count as absent.
 pub fn resolve_caller(
     caller: &McpCaller,
     identity: Option<&dyn CallerIdentity>,

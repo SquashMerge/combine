@@ -13,10 +13,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, McpCaller, RequestId, TermId, Terminals, WatchTerminals,
+    ClientMessage, DaemonMessage, McpCaller, RequestId, TermId, Terminals, WatchLayout,
+    WatchTerminals,
 };
 use combined::core::{events_refusal, unknown_session_refusal, DeliveryLimits, SubscriptionView};
-use combined::model::{AgentState, AgentStatus, Foreground, SpaceId};
+use combined::model::{AgentState, AgentStatus, Foreground, SpaceId, TermGroup};
 use combined::ports::{BackendError, InboxOutcome, NoInbox, SessionFacts};
 use combined::rpc::ServeOptions;
 use combined::testing::{
@@ -1177,4 +1178,141 @@ fn own_emit_is_excluded() {
     assert!(!stamped(&mut wire, OTHER_SESSION, "emit_event", other).is_error);
     let text = pair.queued(1);
     assert!(text.contains("agent/theirs") && !text.contains("agent/own"));
+}
+
+/// A second space: a folder of its own with an OpenCode terminal showing `title`.
+fn elsewhere(rig: &Rig, title: &str) -> (SpaceId, TermId) {
+    let folder = rig.server.dir.path().join("elsewhere");
+    std::fs::create_dir_all(folder.join(".git")).unwrap();
+    let space = SpaceId(folder.to_str().unwrap().to_owned());
+    let term = rig.server.spawn_terminal_in(&folder);
+    rig.server.wait_terminal_in_space(&term, &space);
+    rig.server
+        .control
+        .set_title(&term, Some(format!("OC | {title}")));
+    rig.set_agent(&term, "opencode", AgentState::Working);
+    rig.server.wait_events(&space, |events| {
+        events
+            .iter()
+            .any(|event| event.topic == "agent.status" && event.payload.contains(&term.0))
+    });
+    (space, term)
+}
+
+#[test]
+fn a_title_in_both_spaces_matches_the_sessions_own() {
+    let rig = rig();
+    let own = rig.showing(TITLE);
+    elsewhere(&rig, TITLE);
+    let mut wire = rig.service();
+    let subscribed = rig.subscribe(&mut wire, SESSION, Some(TITLE), &["agent/*"]);
+    assert_eq!(subscribed["terminal"], own.0);
+    rig.wait_links(&[Some(&own)]);
+}
+
+#[test]
+fn another_spaces_terminal_is_never_matched_or_stops_the_session() {
+    let rig = rig();
+    let (space, other) = elsewhere(&rig, TITLE);
+    let mut wire = rig.service();
+    let subscribed = rig.subscribe(&mut wire, SESSION, Some(TITLE), &["agent/*"]);
+    assert_eq!(subscribed["terminal"], Value::Null);
+    rig.wait_links(&[None]);
+    assert_eq!(
+        listing(&rig.server)
+            .spaces
+            .iter()
+            .flat_map(|s| &s.sessions)
+            .count(),
+        1
+    );
+
+    let mut client = WireClient::open(&rig.server.socket).0;
+    client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request: RequestId(1),
+        space: space.0.clone(),
+    }));
+    client.end_subscription(RequestId(2), &space.0, other.clone());
+    loop {
+        if let DaemonMessage::SubscriptionEnded(reply) = client.recv() {
+            assert!(!reply.ended, "{reply:?}");
+            break;
+        }
+    }
+    rig.server.control.lose(&other);
+    rig.server.wait_events(&space, |events| {
+        events.iter().any(|event| event.topic == "terminal.lost")
+    });
+    assert_eq!(rig.subscriptions().len(), 1);
+}
+
+#[test]
+fn a_terminal_moved_to_another_space_gives_the_row_back() {
+    let rig = rig();
+    let term = rig.showing(TITLE);
+    rig.server.control.set_group(
+        &term,
+        Some(TermGroup {
+            key: "sp1".to_owned(),
+            space_name: Some("app".to_owned()),
+            tab_name: Some("agent".to_owned()),
+        }),
+    );
+    let mut wire = rig.service();
+    rig.subscribe(&mut wire, SESSION, Some(TITLE), &["agent/*"]);
+    rig.wait_links(&[Some(&term)]);
+    let (space, _) = elsewhere(&rig, "something else");
+    rig.server.control.set_foreground_cwd(&term, Some(&space.0));
+    rig.server.wait_terminal_in_space(&term, &space);
+    rig.wait_links(&[None]);
+    let rows: Vec<_> = listing(&rig.server)
+        .spaces
+        .into_iter()
+        .filter(|listed| !listed.sessions.is_empty())
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].id, rig.server.space.0);
+}
+
+/// A session matched to no terminal skips the news that an OpenCode terminal no session is
+/// matched to has closed, as it may be its own window.
+#[test]
+fn unlinked_never_hears_its_window_close() {
+    for way in ["terminal.finished", "terminal.lost"] {
+        let pair = Pair::new();
+        let theirs = pair.rig.terminal("opencode", Some("OC | not matched"));
+        let mut wire = pair.rig.service();
+        let patterns = ["agent.*", "terminal.*", "agent/*"];
+        pair.rig.subscribe(&mut wire, SESSION, None, &patterns);
+        match way {
+            "terminal.finished" => pair.rig.server.control.exit(&theirs, Some(0)),
+            _ => pair.rig.server.control.lose(&theirs),
+        }
+        pair.rig
+            .server
+            .wait_events(&pair.rig.server.space, |events| {
+                events.iter().any(|event| event.topic == way)
+            });
+        assert_eq!(pair.rig.subscriptions()[0].pending, 0, "{way}");
+        assert_eq!(pair.rig.inbox.deliveries(), [], "{way}");
+        pair.rig.emit("ping");
+        let text = pair.queued(1);
+        assert!(
+            !text.contains(way) && !text.contains("agent.status"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_standalone_window_ends_a_session_that_is_over() {
+    for why in [NoInbox::Gone, NoInbox::Subagent] {
+        let rig = rig_spaced(RETRY_MS);
+        let (_, _wire) = linked_to_a_window(&rig);
+        rig.inbox.answer_checks(Err(why));
+        rig.emit("first");
+        rig.wait_subscriptions(0);
+        assert_eq!(rig.inbox.deliveries(), []);
+        rig.assert_nothing_typed();
+    }
 }

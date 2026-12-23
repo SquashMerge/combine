@@ -66,7 +66,13 @@ async fn deliver_to_inbox(
     };
     match backend.foreground(linked).await {
         Ok(Some(foreground)) if foreground.argv.iter().any(|arg| arg == "--standalone") => {
-            DeliveryResult::StandaloneWindow(inbox.check(&target).await.ok())
+            match inbox.check(&target).await {
+                // An ended session or a subagent's ends the subscription, window or not.
+                Err(why @ (NoInbox::Gone | NoInbox::Subagent)) => {
+                    DeliveryResult::Inbox(InboxOutcome::NotDelivered(why))
+                }
+                checked => DeliveryResult::StandaloneWindow(checked.ok()),
+            }
         }
         Ok(Some(_)) => DeliveryResult::Inbox(inbox.deliver(&target, text).await),
         Ok(None) | Err(_) => DeliveryResult::Inbox(InboxOutcome::NotDelivered(NoInbox::Unproven(

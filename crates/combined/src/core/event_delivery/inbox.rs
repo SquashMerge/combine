@@ -143,8 +143,13 @@ impl EventDelivery {
         at: AppendTime,
     ) {
         let owner = self.slots.iter().find(|(_, slot)| slot.ticket == ticket);
-        if let (Some((key, _)), Some(facts)) = (owner, facts) {
-            if let Some(sub) = self.subs.get_mut(key) {
+        if let (Some((key, slot)), Some(facts)) = (owner, facts) {
+            // A cancelled send's answer is older than what a replacement was told.
+            let live = self
+                .subs
+                .get_mut(key)
+                .filter(|sub| slot.owner == Some(sub.id));
+            if let Some(sub) = live.filter(|_| !slot.cancelled) {
                 sub.title = facts.title;
             }
         }

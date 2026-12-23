@@ -574,3 +574,73 @@ fn a_batch_put_back_keeps_its_order_and_the_pending_limit() {
     let kept = text.find("agent/old2").unwrap();
     assert!(kept < text.find("agent/new0 ").unwrap(), "{text}");
 }
+
+#[test]
+fn a_replaced_sends_standalone_answer_keeps_the_newer_title() {
+    let mut rig = Rig::new();
+    rig.claude(AgentState::Working);
+    let opencode = AgentSession::OpenCode {
+        session: "ses_1".to_owned(),
+    };
+    let subscribe = |rig: &mut Rig, title: &str| {
+        let request = SubscribeRequest {
+            space: SpaceId(SPACE.to_owned()),
+            conn: ConnectionId(1),
+            source: CallSource {
+                terminal: None,
+                session: Some(opencode.clone()),
+            },
+            patterns: vec!["agent/*".to_owned()],
+        };
+        let facts = DeliveryFacts {
+            terminals: &rig.list,
+            capabilities: Capabilities {
+                ordered_attach: true,
+                byte_credit: true,
+                initial_credit: 0,
+                display_queries: true,
+                resync_signal: true,
+                agent_state: true,
+                prompt_delivery: true,
+                submit_guard: false,
+                file_put: false,
+                automatic_replies: false,
+            },
+        };
+        let checked = Ok(SessionFacts {
+            title: Some(title.to_owned()),
+        });
+        rig.d
+            .subscribe(
+                request,
+                Some(checked),
+                facts,
+                &mut rig.bus,
+                at(0),
+                &mut rig.ids,
+            )
+            .unwrap();
+    };
+    subscribe(&mut rig, "old");
+    rig.emit(None, "first", 1);
+    rig.d.pump(&rig.bus, &rig.list, at(1));
+    let ticket = rig
+        .d
+        .take_effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            DeliveryEffect::Send { ticket, .. } => Some(ticket),
+            _ => None,
+        })
+        .expect("a send");
+    subscribe(&mut rig, "new");
+
+    let stale = SessionFacts {
+        title: Some("old".to_owned()),
+    };
+    rig.d
+        .standalone_window(ticket, Some(stale), &rig.list, at(2));
+    let rows = rig.d.session_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1.title.as_deref(), Some("new"));
+}

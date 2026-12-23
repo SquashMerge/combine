@@ -111,8 +111,8 @@ export interface TerminalActionPort {
   ): Promise<void>;
   /**
    * Ends the event subscription of a terminal, or of a session with no terminal; resolves
-   * `ended`, false when there was none, and rejects with TerminalActionError. `expected` binds the call to a session as it does
-   * for `endTerminal`.
+   * `ended`, false when there was none, and rejects with TerminalActionError. `expected` binds
+   * the call to a session as it does for `endTerminal`.
    */
   endSubscription(
     hostId: HostId,

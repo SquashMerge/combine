@@ -2452,7 +2452,7 @@ fn subscribe_refusal(refusal: SubscribeRefusal) -> ToolError {
         SubscribeRefusal::UnverifiedApp(why) => ToolError::not_supported(why),
         SubscribeRefusal::EventStreamOpen => ToolError::new(
             "delivery_mode_active",
-            "this agent receives events through an events/stream push; a terminal gets events as typed prompts or by push, not both: cancel the stream (notifications/cancelled) first, then subscribe",
+            "this agent receives events through an events/stream push; an agent gets events through subscribe_events or by push, not both: cancel the stream (notifications/cancelled) first, then subscribe",
         ),
         SubscribeRefusal::OtherSession => ToolError::new(
             "caller_not_terminal",

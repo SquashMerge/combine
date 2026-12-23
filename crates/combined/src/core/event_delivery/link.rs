@@ -52,8 +52,8 @@ impl Parties {
 pub(super) struct Roster {
     /// The sessions linked to a terminal, by the terminal's ID.
     linked: BTreeMap<String, AgentSession>,
-    /// The sessions linked to none.
-    unlinked: Vec<AgentSession>,
+    /// The sessions linked to none, each with the space it subscribed in.
+    unlinked: Vec<(SpaceId, AgentSession)>,
     /// The terminals with a subscription of their own.
     own: BTreeSet<String>,
 }
@@ -71,8 +71,14 @@ struct StatusApp {
 /// Who `event` is from, which is what self-exclusion and the pair cool-down go by. The first
 /// that applies: the session stamped on the call that emitted it; the session linked to its
 /// terminal; for the daemon's news of a terminal no subscription is known to run in, every
-/// unlinked session of that terminal's program, any of which may run there; the terminal.
-pub(super) fn parties(event: &BusEvent, roster: &Roster, terminals: &TerminalList) -> Parties {
+/// unlinked session in `space`, the event's, of that terminal's program, any of which may run
+/// there; the terminal.
+pub(super) fn parties(
+    event: &BusEvent,
+    space: &SpaceId,
+    roster: &Roster,
+    terminals: &TerminalList,
+) -> Parties {
     if let Some(session) = &event.emitter {
         return Parties::one(SubKey::Session(session.clone()));
     }
@@ -85,16 +91,18 @@ pub(super) fn parties(event: &BusEvent, roster: &Roster, terminals: &TerminalLis
     let daemon_news = event.topic.starts_with("agent.") || event.topic.starts_with("terminal.");
     if daemon_news && !roster.own.contains(&from) && !roster.unlinked.is_empty() {
         let terminal = TermId(from.clone());
-        // The status an `agent.status` carries, else the terminal's of this moment.
+        // The status an `agent.status` carries, else the program the daemon last saw there,
+        // which a closed terminal no longer reports, else the terminal's of this moment.
         let app = serde_json::from_str::<StatusPayload>(&event.payload)
             .ok()
             .and_then(|payload| payload.status?.app)
+            .or_else(|| event.program.clone())
             .or_else(|| terminals.terminal_agent(&terminal)?.app.clone());
         let keys: Vec<SubKey> = roster
             .unlinked
             .iter()
-            .filter(|session| app.as_deref() == Some(session.app()))
-            .map(|session| SubKey::Session(session.clone()))
+            .filter(|(of, session)| of == space && app.as_deref() == Some(session.app()))
+            .map(|(_, session)| SubKey::Session(session.clone()))
             .collect();
         if !keys.is_empty() {
             return Parties { keys, unsure: true };
@@ -114,14 +122,16 @@ impl EventDelivery {
                 (SubKey::Session(session), Some(terminal)) => {
                     roster.linked.insert(terminal.0.clone(), session.clone());
                 }
-                (SubKey::Session(session), None) => roster.unlinked.push(session.clone()),
+                (SubKey::Session(session), None) => {
+                    roster.unlinked.push((sub.space.clone(), session.clone()));
+                }
             }
         }
         roster
     }
 
-    /// Links each session to the one running terminal of its program whose title shows the
-    /// session's. No such terminal, several, one with a subscription of its own, or one that
+    /// Links each session to the one running terminal of its program, in the space it
+    /// subscribed in, whose title shows the session's. No such terminal, several, one with a subscription of its own, or one that
     /// another session's title shows too, leaves the session unlinked.
     pub(super) fn relink(&mut self, terminals: &TerminalList) {
         let mut links: Vec<(SubKey, Option<TermId>)> = Vec::new();
@@ -132,7 +142,8 @@ impl EventDelivery {
             };
             let titles = sub.title.as_deref().map(shown_titles).unwrap_or_default();
             let mut matches = terminals.titled(session.app()).filter(|(id, title)| {
-                !self.subs.contains_key(&SubKey::Terminal(id.0.clone()))
+                terminals.space_of_terminal(id).as_ref() == Some(&sub.space)
+                    && !self.subs.contains_key(&SubKey::Terminal(id.0.clone()))
                     && titles.iter().any(|shown| shown == title)
             });
             let first = matches.next().map(|(id, _)| id.clone());

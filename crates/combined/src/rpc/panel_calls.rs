@@ -520,6 +520,7 @@ impl PanelHandle {
         self.call(|reply| PanelCall::Unsubscribe { source, reply })
     }
 
+    /// What the run scheduler knows of the space's plugin panels.
     pub fn plugin_panels(&self, space: &SpaceId) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
         self.call(|reply| PanelCall::PluginPanels {
             space: space.clone(),

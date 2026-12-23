@@ -224,8 +224,9 @@ export function sessionName({ agent, title }: SessionView): string {
 /**
  * The entries for the terminals of the space whose terminal actions are on: End terminal… for a
  * running one, Remove terminal for an exited one, and Stop events for one with an event
- * subscription, whatever its state, and for each session matched to no terminal. Nothing is offered while its host isn't connected, or while
- * its list is the last connection's, kept until this connection's first one arrives.
+ * subscription, whatever its state, and for each session matched to no terminal. Nothing is
+ * offered while its host isn't connected, or while its list is the last connection's, kept
+ * until this connection's first one arrives.
  */
 function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): PaletteEntry[] {
   const key = spaceKeyId(space);

@@ -1143,6 +1143,7 @@ fn event(topic: &str, source: EventSource, payload: &str) -> BusEvent {
         payload: payload.to_owned(),
         schema_digest: None,
         emitter: None,
+        program: None,
     }
 }
 

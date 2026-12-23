@@ -150,6 +150,9 @@ pub struct BusEvent {
     pub schema_digest: Option<ContentHash>,
     /// The session stamped on the call that emitted the event, never part of the envelope.
     pub emitter: Option<AgentSession>,
+    /// The program last seen in the terminal the daemon's news is about, which outlives the
+    /// terminal's status. Never part of the envelope.
+    pub program: Option<String>,
 }
 
 fn quoted(text: &str) -> String {

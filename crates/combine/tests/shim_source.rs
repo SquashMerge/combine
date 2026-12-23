@@ -44,7 +44,7 @@ fn tokens(text: &str) -> BTreeSet<String> {
 }
 
 #[test]
-fn the_shim_spawns_nothing_and_listens_on_nothing() {
+fn the_shim_spawns_only_ps_and_listens_on_nothing() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     sources(&src, &mut files);

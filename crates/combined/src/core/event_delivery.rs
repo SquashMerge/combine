@@ -1266,7 +1266,8 @@ impl EventDelivery {
         let limits = self.limits;
         let roster = self.roster();
         for (key, sub) in &mut self.subs {
-            let from = |event: &BusEvent| parties(event, &roster, terminals);
+            let space = sub.space.clone();
+            let from = |event: &BusEvent| parties(event, &space, &roster, terminals);
             Self::scan(key, sub, bus, from, &self.pauses, &limits, at.now);
         }
         let keys: Vec<SubKey> = self.subs.keys().cloned().collect();
@@ -1482,7 +1483,7 @@ impl EventDelivery {
         let from = events
             .iter()
             .take(rendered.included)
-            .flat_map(|event| parties(event, roster, terminals).keys)
+            .flat_map(|event| parties(event, &sub.space, roster, terminals).keys)
             .filter(|from| from != key)
             .collect();
         let included: Vec<u64> = events

@@ -460,7 +460,9 @@ fn each_of_two_untitled_sessions_has_a_row_and_stop_ends_only_its_own() {
     assert!(stop_session(&mut app, &rig.server, &second.id));
     assert_eq!(rows(&rig.server), std::slice::from_ref(&first));
     emit(&mut emitter, "one");
-    assert_eq!(service.prompt(1).0, FIRST);
+    let (session, text) = service.prompt(1);
+    assert_eq!(session, FIRST);
+    assert!(text.contains("agent/one"), "{text}");
 
     subscribe(&mut sub, SECOND);
     let second = rows(&rig.server)
@@ -470,11 +472,14 @@ fn each_of_two_untitled_sessions_has_a_row_and_stop_ends_only_its_own() {
     assert!(stop_session(&mut app, &rig.server, &first.id));
     assert_eq!(rows(&rig.server), std::slice::from_ref(&second));
     emit(&mut emitter, "two");
-    assert_eq!(service.prompt(2).0, SECOND);
+    let (session, text) = service.prompt(2);
+    assert_eq!(session, SECOND);
+    assert!(text.contains("agent/two"), "{text}");
 
     assert!(stop_session(&mut app, &rig.server, &second.id));
     assert_eq!(rows(&rig.server), []);
     assert_eq!(rig.server.delivery().subscriptions.len(), 0);
+    assert_eq!(service.posts().len(), 2);
 }
 
 #[test]

@@ -730,6 +730,8 @@ struct StatusSlot {
     bucket: TokenBucket,
     /// The latest status not yet appended.
     pending: Option<Option<AgentStatus>>,
+    /// The program of the last status that named one.
+    program: Option<String>,
 }
 
 struct SpaceBus {
@@ -1347,9 +1349,17 @@ impl EventBus {
         at: AppendTime,
         ids: &mut dyn IdSource,
     ) -> bool {
-        let Ok(append) = self.prepare_append(space, event.into(), at, |_| Ok(ids.take_id())) else {
+        let program = match event {
+            BuiltIn::TerminalFinished { terminal, .. } | BuiltIn::TerminalLost { terminal } => {
+                self.program_of(space, terminal)
+            }
+            _ => None,
+        };
+        let Ok(mut append) = self.prepare_append(space, event.into(), at, |_| Ok(ids.take_id()))
+        else {
             return false;
         };
+        append.event.program = program;
         append.commit();
         true
     }
@@ -1410,6 +1420,7 @@ impl EventBus {
                 payload: event.payload,
                 schema_digest: event.schema_digest,
                 emitter: None,
+                program: None,
             },
         })
     }
@@ -1444,6 +1455,11 @@ impl EventBus {
         }
     }
 
+    fn program_of(&self, space: &SpaceId, terminal: &TermId) -> Option<String> {
+        let slot = self.spaces.get(space)?.status.get(&terminal.0)?;
+        slot.program.clone()
+    }
+
     /// A terminal's `agent.status` changed, as core saw it.
     fn status_changed(
         &mut self,
@@ -1467,6 +1483,8 @@ impl EventBus {
             return;
         };
         let space_token = bus.bucket.available(at.now);
+        let app = |status: &Option<AgentStatus>| status.as_ref()?.app.clone();
+        let program = app(&status).or_else(|| app(&previous));
         let slot = bus
             .status
             .entry(terminal.0.clone())
@@ -1480,7 +1498,11 @@ impl EventBus {
                     at.now,
                 ),
                 pending: None,
+                program: None,
             });
+        if program.is_some() {
+            slot.program = program;
+        }
         if ending {
             slot.pending = None;
             if slot.recorded && slot.appended.is_some() {
@@ -1581,6 +1603,7 @@ impl EventBus {
             return;
         };
         let changed_state = state_change(&slot.appended, &status);
+        let program = slot.program.clone();
         let event = NewEvent {
             topic: "agent.status".to_owned(),
             source: EventSource::Daemon,
@@ -1592,11 +1615,12 @@ impl EventBus {
             }),
             schema_digest: None,
         };
-        let Ok(append) = self.prepare_append(space, event, at, |_| {
+        let Ok(mut append) = self.prepare_append(space, event, at, |_| {
             Err(RefreshAppendRefusal::EpochUnavailable)
         }) else {
             return;
         };
+        append.event.program = program;
         append.commit();
         if let Some(slot) = self
             .spaces
