@@ -6,8 +6,8 @@ use combined::core::PanelRead;
 use combined::core::{
     encode_scratch_meta, panel_reply_len, Core, CoreConfig, FileWrite, IdSource, PanelApiError,
     PanelCreate, PanelEffect, PanelEvent, PanelFolder, PanelStore, PanelTiming, PanelUpdate,
-    PanelView, PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket, SCRATCH_ID_OPEN,
-    SCRATCH_TTL_MS,
+    PanelView, PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket, PANELS_ENTRIES,
+    SCRATCH_ID_OPEN, SCRATCH_TTL_MS,
 };
 use combined::model::{
     ContentHash, Lifetime, Millis, PanelBody, PluginPanelFile, PluginRef, SpaceId,
@@ -864,6 +864,14 @@ fn changes_are_debounced_per_panel() {
     rig.set(t0 + 3_000);
     rig.store.tick(rig.t(), 0);
     assert_eq!(reads(&rig.fx()), [("p".to_owned(), "panel.json")]);
+}
+
+#[test]
+fn a_change_of_the_panels_entries_lists_again_and_reads_nothing() {
+    let mut rig = Rig::with_folders(&[("p", "1")]);
+    let fx = rig.outside(PANELS_ENTRIES);
+    assert_eq!(lists(&fx), 1, "{fx:?}");
+    assert!(reads(&fx).is_empty(), "{fx:?}");
 }
 
 #[test]

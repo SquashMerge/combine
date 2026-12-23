@@ -38,7 +38,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::file_store::read_listing;
 use super::file_watch::{Stamp, CHECK};
-use crate::core::{valid_panel_folder, MAX_PANELS, PANEL_LIST_MAX};
+use crate::core::{valid_panel_folder, MAX_PANELS, PANELS_ENTRIES, PANEL_LIST_MAX};
 use crate::model::SpaceId;
 use crate::ports::{EntryKind, FileChange, StoreError};
 
@@ -471,7 +471,9 @@ fn list_panels(panels: &Path) -> Result<Listing, StoreError> {
 /// `.workspace/` reports everything, as a re-arm does; another `panels/`, or a panel folder
 /// created, removed or replaced, reports `panels`, which re-reads every panel folder, so the
 /// panel files' own changes aren't reported with it. A folder whose name starts with `.` is no
-/// panel folder, so creating, renaming or removing one reports nothing.
+/// panel folder, so creating, renaming or removing one reports no `panels`. Any change of
+/// `panels/` that doesn't report `panels` reports [`PANELS_ENTRIES`]: the daemon may have listed
+/// it since the check before, and found what neither check did.
 fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
     if before.workspace.identity() != now.workspace.identity() {
         return space_changes(space).to_vec();
@@ -504,6 +506,12 @@ fn differences(space: &SpaceId, before: &Seen, now: &Seen) -> Vec<FileChange> {
     if !same_folders {
         changes.push(panels_change(space));
         return changes;
+    }
+    if before.panels != now.panels {
+        changes.push(FileChange {
+            space: space.clone(),
+            path: PANELS_ENTRIES.to_string(),
+        });
     }
     for now in &now.folders {
         let at = before
@@ -1514,11 +1522,14 @@ mod tests {
         let (mut rig, mut seen) = checked_rig();
         let panels = rig.workspace.join("panels");
         let fresh = panels.join(".new");
+        // Wait out Linux's coarse clock, so `panels/`'s times change.
+        std::thread::sleep(Duration::from_millis(20));
         std::fs::create_dir(&fresh).unwrap();
         std::fs::write(fresh.join("panel.json"), "{}").unwrap();
         std::fs::write(fresh.join("content.md"), "new").unwrap();
-        assert!(
-            polled(&mut rig, &mut seen).is_empty(),
+        assert_eq!(
+            polled(&mut rig, &mut seen),
+            ["panels/"],
             "a dot folder is not a panel"
         );
         std::fs::rename(panels.join("p"), panels.join(".old")).unwrap();
@@ -1780,6 +1791,33 @@ mod tests {
         assert!(paths(&whole, &same).is_empty());
     }
 
+    /// The daemon lists `panels/` for its own reasons, so it can find it cut short between two
+    /// checks that both find it whole (or the other way): the check must still have it listed
+    /// again.
+    #[test]
+    fn a_folder_cut_short_and_whole_again_between_two_checks_is_reported() {
+        let (mut rig, mut seen) = checked_rig();
+        let panels = rig.workspace.join("panels");
+        // With `p`, one entry short of a cut listing.
+        for n in 0..PANEL_LIST_MAX - 1 {
+            std::fs::write(panels.join(format!("f{n:03}")), "").unwrap();
+        }
+        polled(&mut rig, &mut seen);
+
+        // Linux takes a folder's times from a coarse clock, and a change within the tick of the
+        // last one keeps them. Wait out the tick.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(panels.join("last"), "").unwrap();
+        assert!(
+            list_panels(&panels).unwrap().truncated,
+            "as the daemon reads it"
+        );
+        std::fs::remove_file(panels.join("last")).unwrap();
+
+        assert_eq!(polled(&mut rig, &mut seen), ["panels/"]);
+        assert!(polled(&mut rig, &mut seen).is_empty(), "only once");
+    }
+
     #[test]
     fn a_listing_that_failed_is_tried_again_at_the_next_check() {
         let (rig, _) = checked_rig();
@@ -1804,10 +1842,11 @@ mod tests {
         assert_eq!(paths(&listed, &edited), ["panels/p/content.md"]);
 
         // A listing that fails after one that succeeded keeps what that one found, reports
-        // nothing for it, and is tried again.
+        // no `panels` for it, and is tried again.
+        std::thread::sleep(Duration::from_millis(20));
         std::fs::create_dir(rig.workspace.join("panels/q")).unwrap();
         let failed = look_with(&rig.space, Some(&edited), &[], &failing);
-        assert!(paths(&edited, &failed).is_empty());
+        assert_eq!(paths(&edited, &failed), ["panels/"]);
         std::fs::write(&content, "six").unwrap();
         let listed = look(&rig.space, Some(&failed), &[]);
         assert_eq!(paths(&failed, &listed), ["panels"]);
