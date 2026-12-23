@@ -964,15 +964,19 @@ pub struct RemoveTerminal {
     pub terminal: TermId,
 }
 
-/// Ends the event subscription of a terminal in the space the connection
-/// watches. The daemon answers `subscription_ended` carrying this `request`,
-/// or an `error` with `unknown_space`, `invalid_request` or
-/// `unknown_terminal`.
+/// Ends the event subscription of a terminal, or of a session with no
+/// terminal, in the space the connection watches. Exactly one of the two is
+/// named; both are always present on the wire (version 24). The daemon answers
+/// `subscription_ended` carrying this `request`, or an `error` with
+/// `unknown_space`, `invalid_request` or `unknown_terminal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndSubscription {
     pub request: RequestId,
     pub space: String,
-    pub terminal: TermId,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub terminal: Option<TermId>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub session: Option<String>,
 }
 
 /// Opens the MCP channel on this connection for the agent `caller`
