@@ -44,8 +44,8 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 ### Starting, ending and pasting
 
 - **Add a terminal to the space:** click `+` on the selected space in the rail (or run **Add terminal** from the command palette) to start a plain shell or a project terminal template from `.workspace/panels/<id>/panel.json`. The menu shows the exact `env`, `argv` and `cwd`; picking an entry approves and runs that exact definition.
-- **Ask an agent from a tile:** click a tile's `+` (or split) and pick **Describe…** to send a panel request directly to the last-focused running agent in that space.
-- **End or remove terminals:** open the command palette (`Cmd+K` on macOS, `Ctrl+K` on Linux) to run **End terminal…** on a running terminal, **Remove terminal** on an exited one, or **Stop events** on a terminal subscribed to space events.
+- **Ask an agent from a tile:** click a tile's `+` (or split) and pick **Describe…** to send a panel request directly to the last-focused running agent in that space. Combine types it into the terminal of Claude Code, OpenCode (`--standalone` too) or Antigravity; not Codex yet. For an agent it can't reach, **Describe…** is disabled and says why.
+- **End or remove terminals:** open the command palette (`Cmd+K` on macOS, `Ctrl+K` on Linux) to run **End terminal…** on a running terminal, **Remove terminal** on an exited one, or **Stop events** on a terminal or agent session subscribed to space events in the selected space.
 - **Image paste (macOS):** pasting an image with no plain text (`Cmd+V`, or `Ctrl+V` when the clipboard holds only an image) uploads it to that terminal's host folder and types the path into the terminal. On Linux there is no image paste and `Ctrl+V` always sends `^V`.
 - **Modified keys:** while a TUI enables kitty keyboard protocol flag 1, modified `Enter` (`Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`), modified `Tab`/`Backspace`, and `Escape` are sent in disambiguated form so agent TUIs can tell them apart from plain keys.
 
@@ -278,14 +278,33 @@ Register `combine mcp` per project (never user-global) as shown in [install.md](
 | **Panels** | `show_diagram`, `create_panel`, `update_panel`, `panel_status`, `list_panels`, `remove_panel`, `refresh_panel` | Draw and fix Mermaid diagrams, write Markdown notes, pop up scratch records tables/logs/charts, place or refresh plugin panels, and remove panels |
 | **Loaders & sources** | `run_loader`, `list_sources` | Test a loader in the sandbox against approved CLI sources and inspect which CLI and MCP sources exist on the host |
 | **Kinds** | `list_kinds`, `get_kind` | Discover built-in and installed kinds available in the space and read their definitions |
-| **Space events** | `emit_event`, `list_event_topics`, `subscribe_events`, `unsubscribe_events` | Coordinate across agents and panels on `agent/<name>` or plugin topics, and opt in to receiving matching events as terminal prompts |
+| **Space events** | `emit_event`, `list_event_topics`, `subscribe_events`, `unsubscribe_events` | Coordinate across agents and panels on `agent/<name>` or plugin topics, and opt in to receiving matching events (see [Events sent to agents](#events-sent-to-agents)) |
 
 Modern MCP clients (protocol `2026-07-28`) also receive:
 
 - **Built-in skills:** `skill://combine/panels/SKILL.md`, `skill://combine/loaders/SKILL.md`, `skill://combine/space-events/SKILL.md` and `skill://combine/plugins/SKILL.md` (with `references/view-language.md` and the record JSON schemas).
 - **Events extension:** `events/list`, `events/poll` and `events/stream` for polling or streaming space events without typing prompts into the terminal.
 
+A shared OpenCode or Codex service runs the agents of many terminals, so `combine mcp` doesn't trust the terminal ID it inherits from one, and matches that agent by its folder instead. An MCP server inside a Claude Code, Antigravity or `opencode --standalone` terminal is matched to the terminal.
+
 No MCP tool can approve CLI entries, MCP servers or tools, plugin installs, repo panels, or space settings, or uninstall a plugin.
+
+### Events sent to agents
+
+An agent asks for a space's events with `subscribe_events`. What happens depends on the agent:
+
+| Agent | Events |
+| --- | --- |
+| Claude Code | Go to its session's inbox (macOS). When Combine can't use the inbox, or the session bypasses permission prompts, they are typed into its terminal. |
+| OpenCode | Queued in its session's inbox, when it runs OpenCode's shared service. Never typed. |
+| `opencode --standalone`, Antigravity | Refused. |
+| Codex | Refused for now. |
+
+You have nothing to set up for Claude Code, or for an OpenCode that runs its shared service. Combine adds no hook or plugin to either. For OpenCode, Combine reads OpenCode's own local service file and sends its password only to that service on the same machine.
+
+Claude Code doesn't answer when Combine writes to its inbox, so Combine can't tell that the agent read the events; Claude Code may hold them for your approval. It shows them as a message from another Claude session, labelled `[combine events]`. The agent doesn't need to reply to them.
+
+A terminal with a subscription has a mark in the rail that says which way events go. An OpenCode session that Combine can't match to a terminal has its own row under the space's terminals. To stop events, select the space and run **Stop events** from the command palette, or have the agent call `unsubscribe_events`. Subscriptions don't survive a daemon restart.
 
 ## Keyboard basics
 
