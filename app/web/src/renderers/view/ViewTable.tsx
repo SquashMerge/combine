@@ -378,9 +378,9 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       if (appeared || !returning) {
         wanted = returning && appeared && !resent && before !== undefined && selection?.held !== undefined;
       }
-      // A table returning to a position reveals only a new selection, and one that came back to it
-      // isn't moved by getting its height again or by the selection the app sends again.
-      const quiet = !wanted && (returning || (returned && (waitingForLayout || (appeared && resent))));
+      // A table returning to a position reveals only a new selection. One that came back to it isn't
+      // moved by the selection the app sends again, or by showing again with the value it had.
+      const quiet = !wanted && (returning || (returned && (appeared ? resent : waitingForLayout)));
       waitingForLayout = false;
       if (dataReplaced) typeAhead.reset();
       committed = snapshot;
@@ -454,11 +454,6 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       retireDropped(true);
     };
   }, [factory, hooked, path]);
-
-  // Every commit of the panel lays the position out again, as pages may have arrived or stopped.
-  useLayoutEffect(() => {
-    drawnTable.current?.settle();
-  });
 
   return (
     <div className="combine-view__table" data-testid="view-table" data-view-rows="" ref={hostRef}>

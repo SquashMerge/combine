@@ -922,6 +922,9 @@ export function drawTable(
     else if (top + ROW_HEIGHT > scroller.scrollTop + room) scrollTo(top + ROW_HEIGHT - room);
   }
 
+  /** A scroll position held to the content; a rubber-band bounce reads past either end of it. */
+  const within = (value: number, max: number): number => Math.max(0, Math.min(value, max));
+
   /** Every scroll the table makes goes through here, so it isn't taken for the user's. */
   function scrollTo(top: number, left = scroller.scrollLeft): void {
     if (scroller.scrollTop !== top) {
@@ -1029,7 +1032,7 @@ export function drawTable(
   function onScreen(): RowPlace | null {
     if (order.length === 0) return null;
     const height = scroller.clientHeight;
-    const top = scroller.scrollTop;
+    const top = within(scroller.scrollTop, scroller.scrollHeight - height);
     // The sticky header covers the first row's height of the scroller.
     const inView = (position: number) =>
       (position + 1) * ROW_HEIGHT > top && position * ROW_HEIGHT - top < height - ROW_HEIGHT;
@@ -1041,7 +1044,7 @@ export function drawTable(
       key: shownKeys[index] ?? null,
       index,
       offset: index * ROW_HEIGHT - top,
-      left: scroller.scrollLeft,
+      left: within(scroller.scrollLeft, scroller.scrollWidth - scroller.clientWidth),
       order: shownKeys,
     };
   }
@@ -1102,9 +1105,10 @@ export function drawTable(
       paint(false);
       return;
     }
-    const top = Math.min(found.index * ROW_HEIGHT - target.offset, scroller.scrollHeight - scroller.clientHeight);
-    const left = Math.min(target.left, scroller.scrollWidth - scroller.clientWidth);
-    scrollTo(Math.max(0, top), Math.max(0, left));
+    scrollTo(
+      within(found.index * ROW_HEIGHT - target.offset, scroller.scrollHeight - scroller.clientHeight),
+      within(target.left, scroller.scrollWidth - scroller.clientWidth),
+    );
     // This height is now laid out, so the next draw doesn't take it as new and reveal the held row.
     // A newer draw that only has an index to go by reveals it as any draw does.
     if (returning || found.by !== 'index') viewportHeight = scroller.clientHeight;
@@ -1148,7 +1152,6 @@ export function drawTable(
   function refresh(cause: 'user' | 'update', quiet = false): void {
     if (inactive()) return;
     readScroll();
-    if (inactive()) return;
     const v = view();
     const { columns: cols, rows: all } = draw;
     const sorted = sort === null ? undefined : shown.find((column) => column.id === sort?.id);

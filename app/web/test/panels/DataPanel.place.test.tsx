@@ -1,8 +1,9 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { flushSync } from 'react-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import { PanelRequestError, type PanelEntry, type PanelResultContent } from '../../src/model/panels';
-import { NATIVE_SITE } from '../../src/model/panelView';
+import { NATIVE_SITE, type SiteAccess } from '../../src/model/panelView';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 import { DataPanel, type DataPanelProps, type ViewSelectionChange } from '../../src/panels/DataPanel';
 import { forgetPanelView, PanelSites } from '../../src/panels/panelViewMemory';
@@ -21,6 +22,11 @@ const TABLE_KIND: JsonObject = {
   paging: { mode: 'append', key: '/id' },
   selection: { sets: 'selected', value: '/id' },
   view: { node: 'table', columns: [{ label: 'Title', sort: '/title', filter: true, cell: { node: 'text', value: '/title' } }] },
+};
+/** The same table, with rows that select on a click. */
+const SELECTING_KIND: JsonObject = {
+  ...TABLE_KIND,
+  view: { ...(TABLE_KIND.view as JsonObject), on: { click: [{ type: 'select', value: '/id' }] } },
 };
 /** A kind with an empty View, so its records draw in the native table. */
 const PLAIN_KIND: JsonObject = { record: 'combine/row@1', view: {} };
@@ -42,6 +48,9 @@ const view = (hash = KIND_HASH): Source => ({
   hash,
   content: (resultId, numbers, cursor = null) => ({ ...pageContent(resultId, items(numbers), cursor), kindHash: hash }),
 });
+
+/** A View table whose rows select on a click. */
+const selecting = (): Source => ({ ...view(), kind: SELECTING_KIND });
 
 /** A native records table: kindless, or with a kind that has no View. */
 const native = (hash: string | null = null, columns = ['name', 'status']): Source => ({
@@ -91,7 +100,7 @@ function mount(source: Source, first: Shown = {}) {
           kind: drawing.hash === null ? null : { id: 'gh/issues', hash: drawing.hash },
           announcement: cleared === true ? null : {
             ...pagedAnnouncement(resultId, later),
-            ...(drawing.kind === TABLE_KIND ? {} : { recordType: 'combine/row@1' }),
+            ...(drawing.kind?.paging === undefined ? { recordType: 'combine/row@1' } : {}),
           },
         },
       },
@@ -752,5 +761,166 @@ describe('what a table does not keep', () => {
     expect(kept(NATIVE_SITE, null)).toMatchObject({ sort: null, query: 'Item' });
     expect(search().value).toBe('Item');
     expect(scroller().scrollTop).toBeGreaterThan(0);
+  });
+});
+
+const TABLES = [
+  { table: 'view', source: view(), path: '', hash: KIND_HASH },
+  { table: 'native', source: native(), path: NATIVE_SITE, hash: null },
+];
+
+/** A panel of 40 rows, drawn and at its top. */
+async function drawn(source: Source, first: Shown = {}) {
+  const panel = mount(source, first);
+  await panel.pull(range(1, 40));
+  await grid();
+  return panel;
+}
+
+/** Something over the shell, such as a modal, makes it inert until it is closed. */
+async function underModal(panel: Panel, meanwhile: () => Promise<void>) {
+  const shell = panel.section().parentElement!;
+  shell.setAttribute('inert', '');
+  await meanwhile();
+  await act(async () => shell.removeAttribute('inert'));
+}
+
+describe('a returned table when the shell is live again', () => {
+  const returned = async (first: Shown = {}) => {
+    await left(10, [range(1, 20), range(21, 40)]);
+    const panel = mount(view(), first);
+    await panel.pull(range(1, 20), 'c2');
+    await grid();
+    expect(offsetOf(11)).toBe(-10);
+    return panel;
+  };
+
+  it('reveals_a_new_selection_made_while_it_was_inert', async () => {
+    const panel = await returned();
+    await underModal(panel, async () => {
+      panel.show({ held: 2 });
+      panel.show({ later: ['11'] });
+      await panel.pull(range(21, 40));
+    });
+    expect(inView(2)).toBe(true);
+  });
+
+  it('stays_at_its_place_with_the_held_row_unchanged', async () => {
+    const panel = await returned({ held: 2 });
+    await underModal(panel, async () => {
+      panel.show({ later: ['11'] });
+      await panel.pull(range(21, 40));
+    });
+    expect(offsetOf(11)).toBe(-10);
+    expect(inView(2)).toBe(false);
+  });
+
+  // A native table has no held row, so it has nothing to reveal.
+  it('a_native_table_stays_at_its_place_whatever_is_held', async () => {
+    const panel = await drawn(native());
+    readFrom(10);
+    await underModal(panel, async () => {
+      panel.show({ held: 2, resultId: '20' });
+      await panel.pull(range(1, 40).concat(range(41, 45)));
+    });
+    expect(offsetOf(11)).toBe(-10);
+  });
+});
+
+describe('a scroll past an end of the rows', () => {
+  it.each(TABLES)('a_bounce_above_the_first_row_is_not_a_place ($table table)', async ({ source }) => {
+    const panel = await drawn(source);
+    for (const top of [-20, -8, -1, 0]) scroll(top);
+    panel.unmount();
+
+    await drawn(source);
+    expect(scroller().scrollTop).toBe(0);
+  });
+
+  it.each(TABLES)('a_bounce_left_of_or_below_the_rows_records_the_edge ($table table)', async ({ source, path, hash }) => {
+    vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(1_000);
+    await drawn(source);
+    const end = 40 * ROW + ROW - HEIGHT;
+    scroll(end);
+    const atEnd = kept(path, hash)?.place;
+
+    scroller().scrollLeft = -20;
+    scroll(end + 20);
+    scroll(end);
+    expect(kept(path, hash)?.place).toEqual(atEnd);
+  });
+});
+
+describe('what else a table keeps and counts', () => {
+  it.each(TABLES)('returns_to_its_horizontal_position ($table table)', async ({ source }) => {
+    vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(1_000);
+    const panel = await drawn(source);
+    scroller().scrollLeft = 120;
+    fireEvent.scroll(scroller());
+    panel.unmount();
+
+    await drawn(source);
+    expect(scroller().scrollLeft).toBe(120);
+  });
+
+  it.each([
+    { what: 'Enter', source: view(), path: '', hash: KIND_HASH, run: () => fireEvent.keyDown(rows()[0]!, { key: 'Enter' }) },
+    { what: 'Escape', source: view(), path: '', hash: KIND_HASH, run: () => fireEvent.keyDown(rows()[0]!, { key: 'Escape' }) },
+    {
+      what: 'native Enter', source: native(), path: NATIVE_SITE, hash: null,
+      run: () => fireEvent.keyDown(rows()[0]!, { key: 'Enter' }),
+    },
+  ])('counts_as_the_users_act ($what)', async ({ source, path, hash, run }) => {
+    await drawn(source);
+    expect(kept(path, hash)?.moved ?? false).toBe(false);
+    run();
+    expect(kept(path, hash)?.moved).toBe(true);
+  });
+
+  // The selection the click makes scrolls to the row first, so the click itself reads as a focus
+  // change to the table.
+  it('counts_a_click_whose_selection_reveals_at_once', async () => {
+    const panel = await drawn(selecting());
+    panel.requestSelection.mockImplementation((request) => {
+      if (request.reason === 'gesture') flushSync(() => panel.show({ held: 1 }));
+      return 'accepted' as const;
+    });
+    fireEvent.click(rows()[0]!);
+    expect(panel.requestSelection).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'gesture' }));
+    expect(kept()?.moved).toBe(true);
+  });
+
+  // The row is here, but its index is only written again once the table is back.
+  it('is_back_once_a_page_cannot_be_pulled', async () => {
+    await left(10);
+    const panel = mount(view(), { later: ['11'] });
+    await panel.pull([101, 102].concat(range(1, 18)), 'c2');
+    await grid();
+    expect(kept()?.place?.index).toBe(10);
+    await panel.fail();
+    expect(kept()?.place?.index).toBe(12);
+  });
+
+  it('keeps_the_place_when_a_listed_page_is_gone_and_no_cursor_is_left', async () => {
+    await left(29, [range(1, 20), range(21, 60)]);
+    const panel = mount(view(), { later: ['11'] });
+    await panel.pull(range(1, 20));
+    await grid();
+    await panel.fail();
+    expect(scroller().scrollTop).toBe(0);
+    expect(keptKey()).toBe('30');
+  });
+
+  it('a_disconnect_keeps_a_native_table_returning', async () => {
+    const sites = vi.spyOn(PanelSites.prototype, 'site');
+    const panel = await drawn(native());
+    readFrom(20);
+    const site = sites.mock.results.at(-1)!.value as SiteAccess;
+
+    // The panel hears of it from its props before its own state does.
+    panel.show({ connected: false });
+    expect(site.returning()).toBe(true);
+    panel.show({ connected: true });
+    expect(site.returning()).toBe(false);
   });
 });
