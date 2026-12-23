@@ -63,6 +63,13 @@ function TileActionIcon({ action }: { action: keyof typeof TILE_ACTION_PATHS }) 
   );
 }
 
+/** The title of a terminal tab's ×: it says the terminal keeps running only where the list shows that it is. */
+function removeTabTitle(entry: TerminalTabEntry): string {
+  const terminal = entry.kind === 'pinned' || entry.kind === 'follow-active' ? entry.terminal : null;
+  const running = terminal !== null && terminal.state !== 'exited' && terminal.state !== 'unknown';
+  return running ? 'Remove tab (the terminal keeps running)' : 'Remove tab';
+}
+
 const NO_ACTIVE_TERMINAL = 'No active terminal. Pick one in the rail.';
 const PENDING_TERMINALS = "Waiting for the host's terminal list…";
 const ALREADY_OPEN_TITLE = 'Already open in this layout';
@@ -422,7 +429,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                       type="button"
                       className="tab-close"
                       aria-label={`Close panel ${label}`}
-                      title={tabLockTitle ?? (pending ? 'Loading…' : 'Remove tab (the terminal keeps running)')}
+                      title={tabLockTitle ?? (pending ? 'Loading…' : removeTabTitle(terminalTab))}
                       disabled={tabLocked || pending}
                       onClick={(event) => onCloseTab(node.id, panel, closeOpener(event.detail))}
                     >
