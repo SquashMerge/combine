@@ -131,8 +131,9 @@ impl EventDelivery {
     }
 
     /// Links each session to the one running terminal of its program, in the space it
-    /// subscribed in, whose title shows the session's. No such terminal, several, one with a subscription of its own, or one that
-    /// another session's title shows too, leaves the session unlinked.
+    /// subscribed in, whose title shows the session's. No such terminal, several, one with a
+    /// subscription of its own, or one that another session's title shows too, leaves the
+    /// session unlinked.
     pub(super) fn relink(&mut self, terminals: &TerminalList) {
         let mut links: Vec<(SubKey, Option<TermId>)> = Vec::new();
         let mut claims: BTreeMap<String, usize> = BTreeMap::new();

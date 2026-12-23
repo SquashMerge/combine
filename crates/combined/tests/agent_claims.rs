@@ -376,9 +376,11 @@ fn the_folder_space_is_enrolled_while_the_panel_lane_is_held() {
 }
 
 /// Once the folder's last terminal is gone and no client watches it, only the channel's stamped
-/// calls use it.
+/// calls use it: from the first one, until the channel closes. An agent that stamps nothing never
+/// acts there, so its channel uses its terminal's space alone.
 #[test]
-fn the_folder_space_stays_in_use_while_its_channel_is_open() {
+fn the_folder_space_is_in_use_once_a_stamped_call_acted_there() {
+    let era = Era::Legacy;
     let server = PanelServer::start(PanelServerConfig {
         options: wire_options(),
         ..PanelServerConfig::default()
@@ -396,11 +398,18 @@ fn the_folder_space_stays_in_use_while_its_channel_is_open() {
         agent_program: Some("opencode".to_owned()),
         ..terminal_caller(&server, &home)
     };
-    let wire = McpWire::open(&server, caller, Era::Legacy);
+    let mut wire = McpWire::open(&server, caller, era);
     server.control.lose(&project);
     // Listed after the loss, so the daemon has heard of both.
     let next = server.spawn_terminal_in(&other);
     server.wait_terminal_in_space(&next, &claimed);
+    ok(wire.tool("list_panels", json!({})));
+    assert!(inactive(), "a channel that never acted there uses it");
+    let listed = stamped(&mut wire, era, json!(SESSION), "list_panels", json!({}));
+    ok(listed);
+    assert!(!inactive(), "a stamped call didn't use the folder's space");
+    // An unstamped call acts in the terminal's space, and the folder's stays in use.
+    ok(wire.tool("list_panels", json!({})));
     assert!(!inactive(), "the folder's space went out of use");
     drop(wire);
     assert!(
