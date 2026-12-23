@@ -1,0 +1,324 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { HostId } from '../../src/model/ids';
+import { CHANGED_CLASS, CHANGED_MS, keepMarkdownPlaces, MarkdownReader } from '../../src/panels/markdownReader';
+import { renderMarkdown } from '../../src/renderers/markdown/render';
+
+const HOST = 'host-1' as HostId;
+const LINE = 20;
+const VIEW = 100;
+
+/**
+ * jsdom has no layout, so this gives the document one: each block is 20 px high, or 20 times the
+ * `×<n>` in its text, one under the other. test/manual/markdown-scroll.html checks the real thing.
+ */
+const LEAVES = 'h1, h2, p, pre, tr, li';
+const ownText = (el: Element) => [...el.childNodes].filter((n) => !/^[UO]L$/.test(n.nodeName)).map((n) => n.textContent).join('');
+const ownHeight = (el: Element) => Number(/×(\d+)/.exec(ownText(el))?.[1] ?? 1) * LINE;
+
+let scroller: HTMLElement;
+let host: HTMLElement;
+/** The height of a status line above the document. */
+let above = 0;
+let height = VIEW;
+let scrollTop = 0;
+
+const leaves = () => [...host.querySelectorAll(LEAVES)].filter((el) => el.parentElement?.closest('li') === null || el.nodeName === 'LI');
+const total = () => above + leaves().reduce((sum, el) => sum + ownHeight(el), 0);
+const clamp = (value: number) => Math.max(0, Math.min(value, total() - height));
+function topOf(el: Element): number {
+  let y = above;
+  for (const leaf of leaves()) {
+    if (leaf === el) return y;
+    y += ownHeight(leaf);
+  }
+  throw new Error(`no such block: ${el.outerHTML}`);
+}
+
+const readers: MarkdownReader[] = [];
+
+function mount(panel = 'p'): MarkdownReader {
+  for (const old of readers.splice(0)) old.dispose();
+  document.body.innerHTML = '<section><div></div></section>';
+  scroller = document.querySelector('section') as HTMLElement;
+  host = document.querySelector('div') as HTMLElement;
+  scrollTop = 0;
+  Object.defineProperty(scroller, 'clientHeight', { get: () => height });
+  Object.defineProperty(scroller, 'scrollTop', {
+    get: () => (scrollTop = clamp(scrollTop)),
+    set: (value: number) => (scrollTop = clamp(value)),
+  });
+  const reader = new MarkdownReader(scroller, host, HOST, '/work', panel);
+  readers.push(reader);
+  return reader;
+}
+
+async function draw(reader: MarkdownReader, source: string | string[]): Promise<void> {
+  const outcome = await renderMarkdown(typeof source === 'string' ? source : source.join('\n\n'));
+  if (!outcome.ok) throw new Error(outcome.error.message);
+  reader.draw(outcome.fragment);
+}
+
+const scroll = (to: number, event = true) => {
+  scroller.scrollTop = to;
+  if (event) scroller.dispatchEvent(new Event('scroll'));
+};
+/** Where the block that says `text` is, from the top edge of the view. */
+const at = (text: string) => {
+  const block = leaves().find((el) => ownText(el).trim() === text);
+  if (block === undefined) throw new Error(`no block says ${text}`);
+  return topOf(block) - scroller.scrollTop;
+};
+const marked = () => [...host.querySelectorAll(`.${CHANGED_CLASS}`)].map((el) => ownText(el).trim());
+const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}`);
+
+beforeEach(() => {
+  above = 0;
+  height = VIEW;
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    if (this === scroller) return new DOMRect(0, 0, 100, height);
+    return new DOMRect(0, topOf(this) - scroller.scrollTop, 100, ownHeight(this));
+  });
+  globalThis.DOMRect ??= class {
+    constructor(readonly x: number, readonly y: number, readonly width: number, readonly height: number) {}
+    get top() { return this.y; }
+    get bottom() { return this.y + this.height; }
+  } as unknown as typeof DOMRect;
+});
+
+afterEach(() => {
+  for (const reader of readers.splice(0)) reader.dispose();
+  keepMarkdownPlaces(HOST, '/work', new Set());
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('a newer revision', () => {
+  it('leaves the block being read where it was, whatever was added above it', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(5 * LINE + 7);
+    expect(at('line 6')).toBe(-7);
+    await draw(reader, ['new ×4', ...lines(1, 3), 'more', ...lines(4, 20)]);
+    expect(at('line 6')).toBe(-7);
+    await draw(reader, lines(3, 20));
+    expect(at('line 6')).toBe(-7);
+  });
+
+  it('takes a scroll whose event has not come yet', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(8 * LINE, false);
+    await draw(reader, ['new', ...lines(1, 20)]);
+    expect(at('line 9')).toBe(0);
+  });
+
+  it('stays at the very top when it was there', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    await draw(reader, ['new', ...lines(1, 20)]);
+    expect(scroller.scrollTop).toBe(0);
+    scroll(60);
+    scroll(0);
+    await draw(reader, ['newer', 'new', ...lines(1, 20)]);
+    expect(scroller.scrollTop).toBe(0);
+  });
+
+  it('stays with the block being read at the very bottom, and does not follow the end', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(10_000);
+    const top = scroller.scrollTop;
+    await draw(reader, lines(1, 30));
+    expect(scroller.scrollTop).toBe(top);
+  });
+
+  it('stays with a block that was edited, and with the next when it was removed', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(5 * LINE + 7);
+    await draw(reader, ['new', ...lines(1, 5), 'line 6, edited', ...lines(7, 20)]);
+    expect(at('line 6, edited')).toBe(-7);
+    await draw(reader, ['new', ...lines(1, 5), ...lines(7, 20)]);
+    expect(at('line 7')).toBe(0);
+  });
+
+  it('does not leave the reader past a long block cut short', async () => {
+    const reader = mount();
+    await draw(reader, [...lines(1, 3), 'a long one ×30', ...lines(5, 20)]);
+    scroll(3 * LINE + 400);
+    await draw(reader, [...lines(1, 3), 'a long one', ...lines(5, 20)]);
+    expect(at('line 5')).toBe(0);
+  });
+
+  it('starts at the top when nothing of the old one is left', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(200);
+    await draw(reader, Array.from({ length: 30 }, (_, i) => `${i * 7919} other words`));
+    expect(scroller.scrollTop).toBe(0);
+  });
+
+  it('keeps the place it was clamped to when the document got shorter and longer again', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 30));
+    scroll(20 * LINE);
+    await draw(reader, lines(1, 22));
+    expect(at('line 18')).toBe(0);
+    await draw(reader, lines(1, 30));
+    expect(at('line 18')).toBe(0);
+  });
+
+  it('reads a list by its items, nested ones too, and a table by its rows', async () => {
+    const list = (...added: string[]) => [...added, ...lines(1, 8), '  - nested', ...lines(9, 20)]
+      .map((text) => (text.startsWith(' ') ? text : `- ${text}`)).join('\n');
+    const reader = mount();
+    await draw(reader, list());
+    scroll(8 * LINE + 3);
+    expect(at('nested')).toBe(-3);
+    await draw(reader, list('new', 'newer'));
+    expect(at('nested')).toBe(-3);
+    expect(marked()).toEqual(['new', 'newer']);
+
+    const table = (...rows: string[]) => ['| a |', '| - |', ...rows.map((row) => `| ${row} |`)].join('\n');
+    const other = mount('q');
+    await draw(other, table(...lines(1, 20)));
+    scroll(10 * LINE);
+    await draw(other, table('new', ...lines(1, 20)));
+    expect(at('line 10')).toBe(0);
+    expect(marked()).toEqual(['new']);
+  });
+
+  it('keeps the nodes of the blocks that did not change, and what is focused or selected in them', async () => {
+    const reader = mount();
+    await draw(reader, ['one', '[two](https://example.com/)', 'three']);
+    const link = host.querySelector('a') as HTMLElement;
+    const kept = [...host.querySelectorAll('p')];
+    link.focus();
+    await draw(reader, ['new', 'one', '[two](https://example.com/)', 'three, edited', 'four']);
+    expect(document.activeElement).toBe(link);
+    const now = [...host.querySelectorAll('p')];
+    expect(now.map((p) => p.textContent)).toEqual(['new', 'one', 'two', 'three, edited', 'four']);
+    expect(now.slice(1, 3)).toEqual(kept.slice(0, 2));
+    expect(host.children).toHaveLength(1);
+  });
+});
+
+describe('a line above the document', () => {
+  it('moves the document only for a reader at the top', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(5 * LINE);
+    above = 28;
+    reader.settle();
+    expect(at('line 6')).toBe(0);
+    above = 0;
+    reader.settle();
+    expect(at('line 6')).toBe(0);
+    scroll(0);
+    above = 28;
+    reader.settle();
+    expect(scroller.scrollTop).toBe(0);
+  });
+});
+
+describe('a panel shown again', () => {
+  it('comes back to where it was left', async () => {
+    await draw(mount(), lines(1, 20));
+    scroll(5 * LINE + 7);
+    await draw(mount(), lines(1, 20));
+    expect(at('line 6')).toBe(-7);
+  });
+
+  it('comes back to its block when the document changed meanwhile, and marks nothing', async () => {
+    await draw(mount(), lines(1, 20));
+    scroll(5 * LINE + 7, false);
+    await draw(mount(), ['new', 'newer', ...lines(1, 20)]);
+    expect(at('line 6')).toBe(-7);
+    expect(marked()).toEqual([]);
+  });
+
+  it('starts at the top when it was left there, or when another panel or a removed one was scrolled', async () => {
+    await draw(mount(), lines(1, 20));
+    scroll(100);
+    await draw(mount('q'), lines(1, 20));
+    expect(scroller.scrollTop).toBe(0);
+    await draw(mount(), lines(1, 20));
+    expect(scroller.scrollTop).toBe(100);
+    scroll(0);
+    await draw(mount(), lines(1, 20));
+    expect(scroller.scrollTop).toBe(0);
+    scroll(100);
+    mount('q');
+    keepMarkdownPlaces(HOST, '/work', new Set(['q']));
+    await draw(mount(), lines(1, 20));
+    expect(scroller.scrollTop).toBe(0);
+  });
+
+  it('comes back after the document was taken away for a while', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(100);
+    reader.clear();
+    scroller.dispatchEvent(new Event('scroll'));
+    await draw(reader, lines(1, 20));
+    expect(at('line 6')).toBe(0);
+  });
+
+  it('takes no scroll while it has no height, and is back in place once it has', async () => {
+    const reader = mount();
+    await draw(reader, lines(1, 20));
+    scroll(100);
+    height = 0;
+    scroll(0);
+    height = VIEW;
+    reader.settle();
+    expect(at('line 6')).toBe(0);
+  });
+});
+
+describe('the marks of changed blocks', () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }));
+
+  it('marks none on the first draw, then the new and changed ones for a moment', async () => {
+    const reader = mount();
+    await draw(reader, ['one', 'two', 'three']);
+    expect(marked()).toEqual([]);
+    await draw(reader, ['one', 'two, edited', 'three', 'four']);
+    expect(marked()).toEqual(['two, edited', 'four']);
+    vi.advanceTimersByTime(CHANGED_MS - 1);
+    expect(marked()).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(marked()).toEqual([]);
+  });
+
+  it('gives each change its own time, across quick revisions and a redrawn list', async () => {
+    const reader = mount();
+    await draw(reader, '- one');
+    await draw(reader, '- one\n- two');
+    vi.advanceTimersByTime(CHANGED_MS / 2);
+    await draw(reader, '- one\n- two\n- three');
+    expect(marked()).toEqual(['two', 'three']);
+    vi.advanceTimersByTime(CHANGED_MS / 2);
+    expect(marked()).toEqual(['three']);
+    vi.advanceTimersByTime(CHANGED_MS / 2);
+    expect(marked()).toEqual([]);
+  });
+
+  it('marks an item for its own text, not for its nested items', async () => {
+    const reader = mount();
+    await draw(reader, '- one\n- two');
+    await draw(reader, '- one\n  - nested\n- two');
+    expect(marked()).toEqual(['nested']);
+    vi.advanceTimersByTime(CHANGED_MS);
+    await draw(reader, '- one\n  - nested\n\n- two');
+    expect(marked()).toEqual([]);
+  });
+
+  it('leaves no timer behind', async () => {
+    const reader = mount();
+    await draw(reader, 'one');
+    await draw(reader, 'two');
+    reader.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

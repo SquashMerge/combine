@@ -57,6 +57,24 @@
   max-width: 100%;
 }
 
+/* A block a newer revision changed, for a moment. A bar and no more: it moves nothing and fades nothing. */
+.combine-markdown .combine-changed {
+  box-shadow: -3px 0 0 var(--surface), -6px 0 0 var(--purple);
+}
+
+/* Closer in, clear of the item's number. */
+.combine-markdown li.combine-changed {
+  box-shadow: -2px 0 0 var(--surface), -4px 0 0 var(--purple);
+}
+
+.combine-markdown tr.combine-changed {
+  box-shadow: none;
+}
+
+.combine-markdown tr.combine-changed > :first-child {
+  box-shadow: inset 3px 0 0 var(--purple);
+}
+
 .combine-markdown [data-combine-open-url] {
   color: var(--lavender);
   text-decoration: underline;
