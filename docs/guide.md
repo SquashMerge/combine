@@ -51,7 +51,7 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 
 ## Panels
 
-Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar to split right, split down, close a tile, or add a panel. Drag split dividers to resize (double-click resets to 50/50).
+Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar's icon buttons to add a panel (`+`), split right, split down or close a tile (hover one for its name). A tab's × appears when you point at the tab or give it keyboard focus. Drag split dividers to resize (double-click resets to 50/50).
 
 To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto another spot. Drop it on a tile's edge to make a new tile on that side, on the middle of a tile to add it there, or among the tabs to put it at that place. A tile that a move leaves empty closes, and `Escape` cancels a drag. From the keyboard, use **Move panel to…** (the focused tab) or **Move tile to…** (the focused tile) in the command palette.
 

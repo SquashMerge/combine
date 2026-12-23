@@ -12,6 +12,12 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 - **Committed files.** `settings.json` and `plugins.lock.json` are now added with `git add -f`.
 - **Wire.** No change.
 
+**Changes from rev 154 (#385: a lighter tile header):**
+
+- **Icon buttons.** Split right, Split down and Close tile are icon buttons with those words as tooltip and accessible name. With the `+` they wrap as one group (Panel tabs).
+- **No selection from a bar drag.** While the primary button is held from a press on the empty part of a tile's bar, no text is selected, whether or not that press can drag the tile; the window losing the focus or a press of another pointer ends that.
+- **A tab's ×.** It shows only while its tab is pointed at, the tab has the keyboard focus or the × has the focus, and always where there is no hover. A terminal tab's × is titled "Remove tab", with "(the terminal keeps running)" while its terminal is running.
+
 **Changes from rev 153 (#249: panels keep how they were left):**
 
 - **What is kept.** A kind View table keeps its column state, sort, free-text box and position, a records table its sort, free-text box and position beside its column state, and a View list its position. They come back after a space or tab switch, a tab move, a split, a reconnect, a daemon restart and an app restart (Data panels in the app, How a panel was left).
@@ -2133,6 +2139,7 @@ One left column, the rail, lists spaces grouped by host, with each space's termi
 
 **Panel tabs**
 
+- A tab's × shows only while the pointer is over that tab, the tab has the keyboard focus or the × has the focus, however it got it; where there is no hover (touch) it always shows. Hidden, it keeps its space, stays reachable with Tab and takes no click. A panel tab's × is titled "Close panel".
 - Every tab of a listed panel has a × control; a tab that names no listed panel (missing or skipped) has it too. It is disabled while the panel list is still loading. A scratch panel's tab also has a Pin control; a persistent panel's tab doesn't.
 - × on a listed panel, and the palette's Close panel for one, ask a question first; neither sends `close_panel` at once. The two questions:
   - **A persistent panel:** "Close panel?" with "Closing <label> takes it off the screen. Its files stay in the project, and you can reopen it from ⌘K." (Ctrl+K in place of ⌘K off macOS) and the buttons Cancel and Close, in the plain style, not the danger style.
@@ -2143,7 +2150,8 @@ One left column, the rail, lists spaces grouped by host, with each space's termi
   - × on a missing or skipped panel sends the layout op `remove_panel` and no `close_panel`, since the daemon holds no panel to close.
 - Pin sends `pin_panel` with no question.
 - Each tile's bar has a `+` button after its tabs (accessible name "Add panel") that opens the tile chooser for that tile. It is disabled while the layout is offline or read-only, with a title saying why (see The tile chooser (#194)).
-- A terminal tab has a × too, sending the layout op `remove_panel`, never `close_panel`, `end_terminal` or `remove_terminal`. A loading panel list never disables it, but it is disabled while the tab waits for the host's terminal list. It has no Pin. Labels: `Active: <name>` (or `Active terminal`), the terminal's name, or the `TermId` when the tab is gone or waiting.
+- After the `+` the bar has Split right, Split down and Close tile as icon buttons (a box in two columns, a box in two rows and a boxed ×), each with those words as its tooltip and accessible name. The four buttons wrap as one group, never one by one unless the tile is narrower than the group. Offline, all three are disabled and titled with the reason; the only tile's Close tile is disabled.
+- A terminal tab has a × too, titled "Remove tab (the terminal keeps running)" while the list shows its terminal `running`, `waiting` or `idle`, and "Remove tab" otherwise (exited, `unknown`, gone or no active terminal), sending the layout op `remove_panel`, never `close_panel`, `end_terminal` or `remove_terminal`. A loading panel list never disables it, but it is disabled while the tab waits for the host's terminal list. It has no Pin. Labels: `Active: <name>` (or `Active terminal`), the terminal's name, or the `TermId` when the tab is gone or waiting.
 - While the layout is read-only, every tab's × and Pin are disabled, titled "This layout is read-only", as the palette has no layout-editing panel actions then. An offline layout's own title wins.
 - The client makes no local edit: it waits for the reply, and the tab changes when the daemon's `layout` and `panels` pushes arrive. While a call for a panel is out, its × and Pin are disabled; the × stays focusable (`aria-disabled`, a click does nothing), so a Close confirmed from the keyboard returns the focus to it. A failed call shows `Couldn't close <label>: <error text>`, `Couldn't pin <label>: <error text>` or `Couldn't reopen <label>: <error text>` in the layout area until the next call or a space change.
 
