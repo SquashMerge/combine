@@ -824,6 +824,23 @@ button[aria-current="true"] .read-only {
   color: var(--text-muted);
 }
 
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 4px 13px;
+  font-size: 14px;
+}
+
+.session-row .name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .agent-badge[data-attention="true"] {
   color: var(--text);
 }
