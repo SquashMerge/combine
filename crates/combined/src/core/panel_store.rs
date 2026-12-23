@@ -1724,6 +1724,8 @@ impl SpaceState {
             if rec.lifetime == Lifetime::Persistent {
                 if rec.busy.is_some() || rec.delete_wanted {
                     self.deferred.insert(id.to_owned());
+                } else if self.folders.get(id) == Some(&FolderState::Symlink) {
+                    self.drop_persistent(out, id);
                 } else {
                     self.emit_read(out, id, PANEL_FILE);
                 }
@@ -1958,6 +1960,11 @@ impl SpaceState {
         if stale {
             return;
         }
+        if self.folders.get(id) == Some(&FolderState::Symlink) {
+            // Asked for before the listing that found the symlink, or by a write's conflict.
+            self.drop_persistent(out, id);
+            return;
+        }
         let (got, fallback) = split_read(read);
         if file == PANEL_FILE {
             self.on_json(out, id, got, fallback, now, ids);
@@ -2026,29 +2033,33 @@ impl SpaceState {
         }
     }
 
-    fn json_missing(&mut self, out: &mut Out, id: &str) {
+    /// The folder no longer offers a panel: a record of it leaves the space, remembered as
+    /// removed. Whether there was one.
+    fn drop_persistent(&mut self, out: &mut Out, id: &str) -> bool {
         self.reading.remove(id);
         self.debounce.remove(id);
         self.reread_at.remove(id);
         self.deferred.remove(id);
-        self.skipped.remove(id);
-        match self.records.remove(id) {
-            Some(rec) => {
-                self.selection_symlinks.remove(id);
-                let listed = rec.live() || rec.closed;
-                self.remember(id, rec.lifetime, rec.file.clone(), rec.revision);
-                if listed {
-                    out.events.push(self.dropped_event(id, &rec));
-                }
-                self.folders.insert(id.to_owned(), FolderState::Empty);
-                out.effects.push(PanelEffect::ListWorkspace {
-                    space: self.id.clone(),
-                });
-            }
-            None => {
-                self.folders.insert(id.to_owned(), FolderState::Empty);
-            }
+        let Some(rec) = self.records.remove(id) else {
+            return false;
+        };
+        let listed = rec.live() || rec.closed;
+        self.remember(id, rec.lifetime, rec.file.clone(), rec.revision);
+        if listed {
+            out.events.push(self.dropped_event(id, &rec));
         }
+        true
+    }
+
+    fn json_missing(&mut self, out: &mut Out, id: &str) {
+        self.skipped.remove(id);
+        if self.drop_persistent(out, id) {
+            self.selection_symlinks.remove(id);
+            out.effects.push(PanelEffect::ListWorkspace {
+                space: self.id.clone(),
+            });
+        }
+        self.folders.insert(id.to_owned(), FolderState::Empty);
     }
 
     /// `panel.json` can't be used: invalid, or too large.
@@ -2447,11 +2458,19 @@ impl SpaceState {
                 self.folders.insert(name.clone(), FolderState::Symlink);
                 self.skipped
                     .insert(name.clone(), PanelSkip::Symlink.reason());
+                if self.records.contains_key(name) {
+                    // The panel leaves the space now, or once its save or delete ends.
+                    self.request_read(out, name);
+                }
                 continue;
             }
             if self.folders.get(name) == Some(&FolderState::Symlink) {
-                self.folders.remove(name);
                 self.skipped.remove(name);
+                if self.records.contains_key(name) {
+                    self.folders.insert(name.clone(), FolderState::Panel);
+                } else {
+                    self.folders.remove(name);
+                }
             }
             let known = self.records.contains_key(name)
                 || self

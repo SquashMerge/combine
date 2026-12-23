@@ -4,10 +4,10 @@
 use combine_protocol::{PanelState, Renderer};
 use combined::core::PanelRead;
 use combined::core::{
-    encode_scratch_meta, panel_reply_len, Core, CoreConfig, FileWrite, IdSource, PanelApiError,
-    PanelCreate, PanelEffect, PanelEvent, PanelFolder, PanelStore, PanelTiming, PanelUpdate,
-    PanelView, PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket, PANELS_ENTRIES,
-    SCRATCH_ID_OPEN, SCRATCH_TTL_MS,
+    encode_scratch_meta, panel_reply_len, BuiltIn, Core, CoreConfig, FileWrite, IdSource,
+    PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelFolder, PanelStore, PanelTiming,
+    PanelUpdate, PanelView, PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket,
+    PANELS_ENTRIES, SCRATCH_ID_OPEN, SCRATCH_TTL_MS,
 };
 use combined::model::{
     ContentHash, Lifetime, Millis, PanelBody, PluginPanelFile, PluginRef, SpaceId,
@@ -1591,6 +1591,128 @@ fn a_remove_conflict_restores_the_panel_and_forgets_the_removal() {
     assert_eq!((after.state, after.error), (before.state, before.error));
     assert_eq!(reads(&rig.fx()), [("d".to_owned(), "panel.json")]);
     assert_eq!(changed(&rig.ev()).last().unwrap().2, PanelState::Failed);
+}
+
+const SYMLINK_REASON: &str = "the panel folder is a symlink; Combine doesn't follow it";
+
+fn apply_kind(rig: &mut Rig, id: &str, kind: EntryKind) {
+    let listing = DirListing {
+        entries: vec![entry(id, kind)],
+        truncated: false,
+    };
+    rig.store
+        .apply_listing(&space(), Ok(Some(listing)), rig.t());
+}
+
+fn write_failed() -> SaveReport {
+    SaveReport {
+        written: Vec::new(),
+        end: SaveEnd::Failed {
+            file: "panel.json",
+            error: StoreError::InvalidPath,
+        },
+    }
+}
+
+// #302: the store kept a live panel after its folder became a symlink.
+#[test]
+fn a_live_plugin_panel_leaves_when_its_folder_becomes_a_symlink_and_a_fresh_read_brings_it_back() {
+    let json = br#"{"version":1,"plugin":"example@1/list"}"#;
+    let mut rig = Rig::new();
+    apply_kind(&mut rig, "p", EntryKind::Directory);
+    rig.store
+        .apply_read(&at("p"), "panel.json", found(json), rig.t(), &mut rig.ids);
+    let before = rig.store.plugin_panels(&space());
+    assert_eq!(before.len(), 1);
+    // A read asked for before the listing answers after it.
+    rig.outside("panels");
+    rig.fx();
+    rig.ev();
+
+    apply_kind(&mut rig, "p", EntryKind::Symlink);
+    let left = |rig: &Rig| {
+        assert!(rig.store.plugin_panels(&space()).is_empty());
+        let list = rig.store.list(&space()).unwrap();
+        assert!(list.panels.is_empty() && list.closed.is_empty());
+        assert_eq!(
+            skipped_of(rig),
+            [("p".to_owned(), SYMLINK_REASON.to_owned())]
+        );
+    };
+    left(&rig);
+    assert!(rig
+        .ev()
+        .iter()
+        .any(|event| matches!(event, PanelEvent::PluginChanged { panel, .. } if panel == "p")));
+    for late in [PanelRead::Failed("a symlink".to_owned()), found(json)] {
+        rig.store
+            .apply_read(&at("p"), "panel.json", late, rig.t(), &mut rig.ids);
+        left(&rig);
+    }
+    rig.tick(60_000);
+    assert!(reads(&rig.fx()).is_empty(), "a symlink is never read");
+
+    apply_kind(&mut rig, "p", EntryKind::Directory);
+    assert_eq!(reads(&rig.fx()), [("p".to_owned(), "panel.json")]);
+    assert!(rig.store.plugin_panels(&space()).is_empty());
+    rig.store
+        .apply_read(&at("p"), "panel.json", found(json), rig.t(), &mut rig.ids);
+    let after = rig.store.plugin_panels(&space());
+    assert_eq!(after.len(), 1);
+    assert!(after[0].revision > before[0].revision);
+    assert!(skipped_of(&rig).is_empty());
+}
+
+#[test]
+fn a_static_panel_whose_folder_becomes_a_symlink_is_noted_as_removed() {
+    let mut rig = Rig::new();
+    let revision = rig.saved("p", "one").revision;
+    rig.store.take_events_and_notes();
+    apply_kind(&mut rig, "p", EntryKind::Symlink);
+    let (events, notes) = rig.store.take_events_and_notes();
+    assert_eq!(
+        changed(&events),
+        [("p".to_owned(), revision, PanelState::Removed)]
+    );
+    assert_eq!(notes.len(), 1);
+    assert!(
+        matches!(&notes[0].event, BuiltIn::PanelRemoved { panel, .. } if panel == "p"),
+        "{notes:?}"
+    );
+    apply_kind(&mut rig, "p", EntryKind::Directory);
+    rig.pair("p", PanelRead::Missing, PanelRead::Missing);
+    assert!(rig.store.list(&space()).unwrap().panels.is_empty());
+}
+
+#[test]
+fn a_closed_panel_whose_folder_becomes_a_symlink_leaves_the_closed_list() {
+    let mut rig = Rig::new();
+    rig.saved("p", "one");
+    rig.store.close(&space(), "p", rig.t()).unwrap();
+    assert_eq!(rig.store.list(&space()).unwrap().closed.len(), 1);
+    apply_kind(&mut rig, "p", EntryKind::Symlink);
+    assert!(rig.store.list(&space()).unwrap().closed.is_empty());
+}
+
+#[test]
+fn a_symlinked_folder_drops_its_panel_only_once_a_running_save_ends() {
+    for returned in [false, true] {
+        let mut rig = Rig::new();
+        rig.saved("p", "one");
+        rig.update("p", content_update("two")).unwrap();
+        let (ticket, _) = saves(&rig.fx()).remove(0);
+        apply_kind(&mut rig, "p", EntryKind::Symlink);
+        assert_eq!(rig.store.list(&space()).unwrap().panels.len(), 1);
+        if returned {
+            apply_kind(&mut rig, "p", EntryKind::Directory);
+        }
+        rig.fx();
+        rig.store.apply_saved(ticket, write_failed(), rig.t());
+        let panels = rig.store.list(&space()).unwrap().panels.len();
+        assert_eq!(panels, usize::from(returned));
+        assert_eq!(reads(&rig.fx()).len(), usize::from(returned));
+        assert_eq!(skipped_of(&rig).is_empty(), returned);
+    }
 }
 
 fn conflicted(rig: &mut Rig) -> u64 {
