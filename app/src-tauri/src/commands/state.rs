@@ -308,6 +308,20 @@ mod tests {
         })
     }
 
+    fn panel_view() -> Value {
+        serde_json::json!({
+            "version": 1,
+            "kind": "k1",
+            "sites": {
+                "/children/0": {
+                    "sort": { "id": "view-column-1", "descending": true },
+                    "query": "bug",
+                    "place": { "key": "\"ISS-41\"", "index": 40, "offset": -10, "left": 120 }
+                }
+            }
+        })
+    }
+
     #[test]
     fn dto_with_view_state_matches_fixture() {
         let fixture = view_state_fixture();
@@ -319,7 +333,10 @@ mod tests {
             selection_state: BTreeMap::new(),
             view_state: BTreeMap::from([(
                 "p1".to_string(),
-                BTreeMap::from([("table".to_string(), table_view())]),
+                BTreeMap::from([
+                    ("table".to_string(), table_view()),
+                    ("view".to_string(), panel_view()),
+                ]),
             )]),
         };
         let dto = ClientStateDto {
