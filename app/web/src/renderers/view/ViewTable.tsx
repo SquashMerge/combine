@@ -1,6 +1,7 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { selectionReveal } from '../../model/panelView';
 import type { SiteAccess } from '../../model/panelView';
 import type { Column, TableRow } from '../../model/records';
 import type { TableDraw, TableToolbarSlot } from '../../model/tableSession';
@@ -375,12 +376,12 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
       const returned = site?.returned() === true;
       const appeared = !sameSelectionValue(before?.held, selection?.held);
       const resent = selection?.resent === true;
-      if (appeared || !returning) {
-        wanted = returning && appeared && !resent && before !== undefined && selection?.held !== undefined;
-      }
-      // A table returning to a position reveals only a new selection. One that came back to it isn't
-      // moved by the selection the app sends again, or by showing again with the value it had.
-      const quiet = !wanted && (returning || (returned && (appeared ? resent : waitingForLayout)));
+      const chosen = appeared && !resent && before !== undefined && selection?.held !== undefined;
+      const rule = selectionReveal(wanted, {
+        returning, returned, appeared, chosen, resent, shownAgain: waitingForLayout,
+      });
+      wanted = rule.wanted;
+      const { quiet } = rule;
       waitingForLayout = false;
       if (dataReplaced) typeAhead.reset();
       committed = snapshot;
@@ -409,7 +410,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
         table.live.update(next.draw, retired, quiet);
         if ((reveal || wanted) && table.live.syncSelection(true, quiet)) wanted = false;
       } else {
-        if (repaint) table.live.setView();
+        if (repaint) table.live.setView(undefined, quiet);
         if (hooked && (reveal || wanted || (!repaint && snapshot !== previous))
           && table.live.syncSelection(reveal || wanted, quiet)) wanted = false;
       }

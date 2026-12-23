@@ -213,6 +213,11 @@ async function waiting(first: Shown = {}) {
   return panel;
 }
 
+const TABLES = [
+  { table: 'view', source: view(), path: '', hash: KIND_HASH },
+  { table: 'native', source: native(), path: NATIVE_SITE, hash: null },
+];
+
 describe('a table comes back as it was left', () => {
   it('view_table_returns_after_a_remount', async () => {
     const panel = mount(view());
@@ -538,6 +543,91 @@ describe('a table comes back as it was left', () => {
   });
 });
 
+describe('a table nobody moved, after a new session', () => {
+  const rowsAbove = () => range(101, 105).concat(range(1, 40));
+
+  it.each(TABLES)('starts_at_the_top ($table table)', async ({ source }) => {
+    const panel = mount(source);
+    await panel.pull(range(1, 40));
+    await grid();
+
+    panel.show({ connected: false });
+    panel.show({ connected: true, session: 2, resultId: '20' });
+    await panel.pull(rowsAbove());
+    await waitFor(() => expect(rowOf(101)).toBeDefined());
+
+    expect(scroller().scrollTop).toBe(0);
+  });
+
+  it('reveals_the_held_row_from_the_top', async () => {
+    const panel = mount(view(), { held: 15 });
+    await panel.pull(range(1, 40));
+    await grid();
+    const before = scroller();
+
+    panel.show({ connected: false });
+    panel.show({ connected: true, session: 2, resultId: '20', resent: true });
+    await panel.pull(rowsAbove());
+    await waitFor(() => expect(scroller()).not.toBe(before));
+
+    // Row 15 is now the twentieth: just far enough down to show it under the header.
+    expect(scroller().scrollTop).toBe(20 * ROW - (HEIGHT - ROW));
+  });
+});
+
+describe('a native table created again after nothing was drawn', () => {
+  const rowsAbove = () => range(101, 105).concat(range(1, 40));
+  const CLEARS = [
+    { session: 'the same', next: 1 },
+    { session: 'a new', next: 2 },
+  ];
+
+  /** The panel is cleared, in a new session if `next` says so, and drawn again with rows above. */
+  async function clearedAndDrawnAgain(panel: Panel, next: number) {
+    if (next !== 1) panel.show({ connected: false });
+    panel.show({ connected: true, session: next, cleared: true });
+    await waitFor(() => expect(screen.queryByRole('grid')).toBeNull());
+    panel.show({ cleared: false, resultId: '20' });
+    await panel.pull(rowsAbove());
+    await grid();
+  }
+
+  it.each(CLEARS)('starts_at_the_top_if_nobody_moved_it ($session session)', async ({ next }) => {
+    const panel = await drawn(native());
+
+    await clearedAndDrawnAgain(panel, next);
+
+    expect(scroller().scrollTop).toBe(0);
+  });
+
+  it.each(CLEARS)('returns_to_its_row_if_the_user_moved_it ($session session)', async ({ next }) => {
+    const panel = await drawn(native());
+    readFrom(10);
+
+    await clearedAndDrawnAgain(panel, next);
+
+    expect(offsetOf(11)).toBe(-10);
+  });
+
+  it('a_tile_nobody_moved_returns_to_where_the_modal_was_moved', async () => {
+    const tile = await drawn(native());
+    const modal = mount(native());
+    await modal.pull(range(1, 40));
+    await waitFor(() => expect(document.querySelectorAll('.records-scroller')).toHaveLength(2));
+    const [of, over] = [...document.querySelectorAll<HTMLElement>('.records-scroller')];
+    over!.scrollTop = 10 * ROW + 10;
+    fireEvent.scroll(over!);
+
+    tile.show({ connected: false });
+    tile.show({ connected: true, session: 2, resultId: '20' });
+    await tile.pull(rowsAbove());
+
+    // Row 11 is now the sixteenth.
+    await waitFor(() => expect(of!.scrollTop).toBe(15 * ROW + 10));
+    expect(kept(NATIVE_SITE, null)).toMatchObject({ moved: true, place: { key: expect.any(String) } });
+  });
+});
+
 const ACTS: [act: string, run: (panel: Panel) => void][] = [
   ['scroll', () => scroll(2 * ROW)],
   ['key', () => {
@@ -764,10 +854,6 @@ describe('what a table does not keep', () => {
   });
 });
 
-const TABLES = [
-  { table: 'view', source: view(), path: '', hash: KIND_HASH },
-  { table: 'native', source: native(), path: NATIVE_SITE, hash: null },
-];
 
 /** A panel of 40 rows, drawn and at its top. */
 async function drawn(source: Source, first: Shown = {}) {
@@ -810,6 +896,15 @@ describe('a returned table when the shell is live again', () => {
     await underModal(panel, async () => {
       panel.show({ later: ['11'] });
       await panel.pull(range(21, 40));
+    });
+    expect(offsetOf(11)).toBe(-10);
+    expect(inView(2)).toBe(false);
+  });
+
+  it('stays_at_its_place_when_the_selection_is_sent_again_while_it_was_inert', async () => {
+    const panel = await returned();
+    await underModal(panel, async () => {
+      panel.show({ held: 2, resent: true });
     });
     expect(offsetOf(11)).toBe(-10);
     expect(inView(2)).toBe(false);

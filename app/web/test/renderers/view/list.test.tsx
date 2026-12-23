@@ -6,8 +6,8 @@ import { flushSync } from 'react-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createViewActionDispatcher } from '../../../src/panels/viewActionDispatcher';
 import { View } from '../../../src/renderers/view/View';
-import type { RowAnchor, RowAnchorAccess } from '../../../src/renderers/view/rowAnchors';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
+import { panelSites } from '../../support/siteAccess';
 import { geometry, HEIGHT, ROW } from '../../support/viewGeometry';
 
 const text = (value: string) => ({ node: 'text', value });
@@ -683,16 +683,6 @@ it('reveals a remeasured selection only when it was in view, without moving acti
   expect(interaction.send).not.toHaveBeenCalled();
 });
 
-/** The panel's side of the reading position: one anchor, and each draw's row keys. */
-function readingPosition() {
-  let kept: RowAnchor | undefined;
-  return (rows: readonly { name: string }[]): RowAnchorAccess => ({
-    keyAt: (at) => rows[Number(at.slice(1))]?.name ?? null,
-    read: () => kept,
-    write: (anchor) => { kept = anchor; },
-  });
-}
-
 const named = (...numbers: number[]) => numbers.map((n) => ({ name: `Item ${n}` }));
 const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
 const rowNamed = (name: string) => items().find((item) => item.textContent === name);
@@ -704,16 +694,17 @@ function replaceable(first: readonly number[], held?: string, {
   size = () => 40, on, detailRows = false,
 }: { size?: (index: number) => number; on?: unknown; detailRows?: boolean } = {}) {
   const sizes = geometry({ size });
-  const access = readingPosition();
+  let rows = named();
+  const sites = panelSites().view((at) => rows[Number(at.slice(1))]?.name ?? null);
   let draws = 0;
   const interaction = { ...gestures(held === undefined ? undefined : holding(held)), detailRows };
   const drawn = (numbers: readonly number[], selection = interaction.selection, key = draws) => {
-    const rows = named(...numbers);
+    rows = named(...numbers);
     return (
       <>
         <button type="button">Elsewhere</button>
         <View key={key} view={list(text('/name'), on)} records={rows} nowMs={0} zone={0}
-          interaction={{ ...interaction, selection }} rowAnchor={access(rows)} />
+          interaction={{ ...interaction, selection }} sites={sites} />
       </>
     );
   };
@@ -864,4 +855,65 @@ it.each([
 
   // The first visible row stays where it is, as it does with no replacement behind it.
   expect([offsetOf('Item 40'), offsetOf('Item 41')]).toEqual([-10, 32]);
+});
+
+/** A list drawn and placed before its stored state is known, and a way to bring that state late. */
+function drawnBeforeState(held?: string) {
+  geometry();
+  const rows = named(...range(0, 100));
+  const kept = panelSites();
+  const keys = (at: string) => rows[Number(at.slice(1))]?.name ?? null;
+  const interaction = gestures(held === undefined ? undefined : holding(held));
+  const drawn = () => (
+    <View view={list(text('/name'))} records={rows} nowMs={0} zone={0} interaction={interaction} sites={kept.view(keys)} />
+  );
+  const view = render(drawn());
+  return (key = 'Item 30', pending: 'more' | null = null) => {
+    kept.panel.pending = pending;
+    kept.panel.seed({ version: 1, kind: null, sites: { '': { place: { key, index: 30, offset: -10, left: 0 } } } });
+    view.rerender(drawn());
+  };
+}
+
+it('a_placed_list_goes_to_a_place_that_arrives_late', () => {
+  const arrive = drawnBeforeState();
+  expect(viewport().scrollTop).toBe(0);
+
+  act(() => arrive());
+
+  expect(offsetOf('Item 30')).toBe(-10);
+});
+
+it('a_moved_list_ignores_a_place_that_arrives_late', () => {
+  const arrive = drawnBeforeState();
+  scroll(5 * ROW);
+
+  act(() => arrive());
+
+  expect(viewport().scrollTop).toBe(5 * ROW);
+});
+
+it('a_late_place_on_an_unloaded_page_is_waited_for_at_the_top', () => {
+  const arrive = drawnBeforeState('Item 50');
+  expect(viewport().scrollTop).toBeGreaterThan(0);
+
+  act(() => arrive('Item 300', 'more'));
+
+  expect(viewport().scrollTop).toBe(0);
+});
+
+it('a_list_inside_a_list_item_keeps_nothing', () => {
+  geometry();
+  const kept = panelSites();
+  const nested = { node: 'list', item: { node: 'list', items: '/inner', item: text('/name') } };
+  const rows = [{ inner: named(...range(0, 30)) }];
+  render(<View view={nested} records={rows} nowMs={0} zone={0} sites={kept.view()} />);
+  const [outer, inner] = screen.getAllByTestId('view-list');
+  for (const scroller of [inner!, outer!]) {
+    scroller.scrollTop = 2 * ROW;
+    fireEvent.scroll(scroller);
+  }
+
+  expect(kept.panel.site(null, '').read()?.moved).toBe(true);
+  expect(kept.panel.site(null, '/items/0/item').read()).toBeUndefined();
 });
