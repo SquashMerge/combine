@@ -5,7 +5,7 @@
 mod common;
 
 use combine_protocol::McpCaller;
-use combined::core::{resolve_caller, CallerMatch, ResolvedCaller, TerminalList};
+use combined::core::{ignores_claim, resolve_caller, CallerMatch, ResolvedCaller, TerminalList};
 use combined::model::{SpaceId, TermGroup, TermInfo, TermState};
 use combined::testing::FakeCallerIdentity;
 use common::{fake_backend_info, FakeGitProbe};
@@ -279,4 +279,30 @@ fn a_herdr_tab_resolves_to_the_space_the_app_shows_it_in() {
         .find(|space| space.terminals.iter().any(|t| t.0 == "fake:t1"))
         .map(|space| space.id.as_str());
     assert_eq!(holding, Some("/work/combine"));
+}
+
+/// The claim of a stamped call holds only for a caller that runs its own OpenCode server. A
+/// caller matched by its folder claims nothing.
+#[test]
+fn only_a_standalone_server_keeps_its_claim() {
+    let terminal = resolved_terminal("/work/a", "t1").unwrap();
+    let with = |program: Option<&str>, by| ResolvedCaller {
+        by,
+        agent_program: program.map(str::to_owned),
+        ..terminal.clone()
+    };
+    for (program, ignored) in [
+        (Some("opencode --standalone"), false),
+        (Some("opencode"), true),
+        (Some("opencode --standalone "), true),
+        (Some("codex"), true),
+        (None, true),
+    ] {
+        assert_eq!(
+            ignores_claim(&with(program, CallerMatch::Terminal)),
+            ignored,
+            "{program:?}"
+        );
+        assert!(!ignores_claim(&with(program, CallerMatch::Cwd)));
+    }
 }
