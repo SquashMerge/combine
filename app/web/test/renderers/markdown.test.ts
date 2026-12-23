@@ -137,6 +137,50 @@ describe('renderMarkdown', () => {
       expect(block.textContent).toBe(`${code}\n`);
     });
 
+    describe('of a block that would take too long', () => {
+      const fence = (code: string, lang = 'rust') => `\`\`\`${lang}\n${code}\n\`\`\`\n`;
+      const coloured = async (markdown: string) =>
+        [...(await rendered(markdown)).querySelectorAll('pre code')].map((block) => block.querySelector('span') !== null);
+      const commentOf = (length: number) => `// ${'ab '.repeat(length)}`.slice(0, length);
+
+      it('leaves a block with a line over 2,000 characters plain, with its text whole', async () => {
+        expect(await coloured(fence(`let x = 1;\n${commentOf(2_000)}`))).toEqual([true]);
+        const code = `let x = 1;\n${commentOf(2_001)}`;
+        const fragment = await rendered(fence(code) + fence('let y = 2;'));
+        const [long, next] = fragment.querySelectorAll('pre code');
+        expect(long!.querySelector('span')).toBeNull();
+        expect(long!.textContent).toBe(`${code}\n`);
+        expect(next!.querySelector('span')).not.toBeNull();
+      });
+
+      it('leaves a block of many long words plain, counting the blank lines after each', async () => {
+        const words = (count: number) => `let x = 1;\n${`${'a'.repeat(1_000)}\n`.repeat(count)}`;
+        expect(await coloured(fence(words(9)))).toEqual([true]);
+        expect(await coloured(fence(words(10)))).toEqual([false]);
+        expect(await coloured(fence(`let x = 1;\n${'a'.repeat(1_000)}${'\n'.repeat(10_000)}`))).toEqual([false]);
+      });
+
+      it('shares one word budget among the blocks of a document, and starts each document afresh', async () => {
+        const half = fence(`let x = 1;\n${`${'a'.repeat(1_000)}\n`.repeat(6)}`);
+        const document = half + half + fence('let y = 2;');
+        expect(await coloured(document)).toEqual([true, false, true]);
+        expect(await coloured(document)).toEqual([true, false, true]);
+      });
+
+      it('keeps the colours of a long block of ordinary code', async () => {
+        const line = '    let total_of_the_items = items.iter().map(|item| item.quantity).sum::<u64>(); // running total\n';
+        expect(await coloured(fence(line.repeat(2_000)))).toEqual([true]);
+      });
+
+      it('matches a toml key on one line only', async () => {
+        const keys = async (code: string) =>
+          [...(await rendered(fence(code, 'toml'))).querySelectorAll('.hljs-attr')].map((key) => key.textContent);
+        expect(await keys('a.\nb = 1')).toEqual(['b']);
+        expect(await keys('"a\nb" = 1')).toEqual([]);
+        expect(await keys('a.b-c = 1\n"x \\" y" . \'z\' = "v"\n  k=1')).toEqual(['a.b-c', '"x \\" y" . \'z\'', 'k']);
+      });
+    });
+
     it('keeps the alignment style of a table cell', async () => {
       const fragment = await rendered('| a |\n| ---: |\n| 1 |');
       expect(fragment.querySelector('th')?.getAttribute('style')).toBe('text-align:right');

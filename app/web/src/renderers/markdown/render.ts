@@ -2,9 +2,12 @@ import MarkdownIt from 'markdown-it';
 import type { Renderer } from '../../model/render';
 import { failureFrom, refuseOversizedSource, wrapFragment } from '../outcome';
 import { sanitize } from '../sanitize/sanitize';
-import { highlightCode } from './highlight';
+import { highlightBudget, highlightCode } from './highlight';
 import { labelTasks, taskLists } from './tasks';
 import './markdown.css';
+
+// One document's: `md.render` doesn't yield, so no other document spends it.
+let budget = highlightBudget();
 
 const md = new MarkdownIt('default', {
   html: false,
@@ -13,7 +16,7 @@ const md = new MarkdownIt('default', {
   linkify: true,
   typographer: false,
   langPrefix: 'language-',
-  highlight: (code, lang) => highlightCode(code, lang),
+  highlight: (code, lang) => highlightCode(code, lang, budget),
 });
 md.use(taskLists);
 
@@ -29,6 +32,7 @@ export const renderMarkdown: Renderer = async (source) => {
   try {
     const refused = refuseOversizedSource(source);
     if (refused) return refused;
+    budget = highlightBudget();
     return {
       ok: true,
       fragment: wrapFragment('combine-markdown', labelTasks(sanitize(md.render(source), 'html'))),
