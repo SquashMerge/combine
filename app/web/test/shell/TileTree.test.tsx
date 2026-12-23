@@ -275,14 +275,18 @@ describe('TileTree panel controls', () => {
     expect(onPinPanel).toHaveBeenCalledWith('p1');
   });
 
-  it('a tab × is hidden until its tab is hovered or it or the tab has the keyboard focus', () => {
+  it('a tab × is hidden until its tab is hovered, its tab has the keyboard focus or it has the focus', () => {
     mountPanels();
     const css = stripComments(readFileSync(join(import.meta.dirname, '../../src/shell/shell.css'), 'utf8'));
     const found = /@media \(hover: hover\) \{\s*([^{}]+?)\s*\{([^{}]*)\}\s*\}/.exec(css);
     const [, selector = '', body = ''] = found ?? [];
-    expect(body).toContain('opacity: 0;');
-    expect(body).toContain('pointer-events: none;');
+    // Nothing that would take away its space or its place in the Tab order.
+    const declared = body.split(';').map((line) => line.trim()).filter((line) => line !== '');
+    expect(declared).toEqual(['opacity: 0', 'pointer-events: none']);
     expect(selector).toContain(':not(:hover)');
+    expect(selector).toContain('> [role="tab"]:focus-visible');
+    // :focus, not :focus-visible: a × given the focus back after a click must show.
+    expect(selector).toContain('> .tab-close:focus)');
     const hidden = () => [...document.querySelectorAll(selector)].map((x) => x.getAttribute('aria-label'));
     expect(hidden()).toEqual(['Close panel p1', 'Close panel p2']);
     act(() => tile('t1').getByRole('tab', { name: 'p1' }).focus());

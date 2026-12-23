@@ -158,18 +158,73 @@ describe('drag sources', () => {
     expect(onMove.mock.calls).toEqual([[{ kind: 'tile', tile: 'S', shown: 'a' }, { tile: 'T', zone: 'center' }]]);
   });
 
-  it('a press on the empty bar or a tab selects no text until it ends', () => {
+  const selects = () => fireEvent(document.body, new Event('selectstart', { bubbles: true, cancelable: true }));
+
+  it('a press on the empty bar selects no text until it ends', () => {
     mount();
-    const selects = () => fireEvent(document.body, new Event('selectstart', { bubbles: true, cancelable: true }));
-    for (const source of [barOf('S'), tabOf('a')]) {
-      expect(selects()).toBe(true);
-      press(source, emptyBar(0));
-      expect(selects()).toBe(false);
-      move(source, center(1));
-      expect(selects()).toBe(false);
-      lift(source, center(1));
-      expect(selects()).toBe(true);
-    }
+    expect(selects()).toBe(true);
+    press(barOf('S'), emptyBar(0));
+    expect(selects()).toBe(false);
+    move(barOf('S'), center(1));
+    expect(selects()).toBe(false);
+    lift(barOf('S'), center(1));
+    expect(selects()).toBe(true);
+  });
+
+  it.each([
+    ['a read-only layout', { layout: layoutOf(undefined, true) }],
+    ['an offline layout', { offline: 'disconnected' as const }],
+    ['an empty tile', { layout: layoutOf(tile('S', [])) }],
+  ])('a press on the empty bar of %s selects no text and drags nothing', (_, options) => {
+    const { onMove } = mount(options);
+    drag(barOf('S'), emptyBar(0), center(1));
+    expect(selects()).toBe(false);
+    expect(shield()).toBeNull();
+    lift(barOf('S'), center(1));
+    expect(selects()).toBe(true);
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the same pointer', 1],
+    ['another pointer', 2],
+  ])('selects text again once a drag loses the window focus, though %s comes back', (_, pointerId) => {
+    mount();
+    drag(barOf('S'), emptyBar(0), center(1));
+    fireEvent.blur(window);
+    expect(selects()).toBe(true);
+    fireEvent.pointerMove(document.body, { pointerId, buttons: 1, clientX: 0, clientY: 0 });
+    expect(selects()).toBe(true);
+  });
+
+  it('a new press of any pointer ends the block on selection', () => {
+    mount();
+    drag(barOf('S'), emptyBar(0), center(1));
+    fireEvent.pointerDown(document.body, { pointerId: 2, button: 0, buttons: 1 });
+    expect(selects()).toBe(true);
+  });
+
+  it('a drag cancelled by Escape, or turned off, selects nothing until its release', () => {
+    const { rerender } = mount();
+    drag(barOf('S'), emptyBar(0), center(1));
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    rerender({ draggable: false });
+    expect(selects()).toBe(false);
+    lift(barOf('S'), center(1));
+    expect(selects()).toBe(true);
+  });
+
+  it.each([
+    ['a release outside the window', () => fireEvent.pointerUp(window, { pointerId: 1, button: 0, buttons: 0 })],
+    ['a move with no button held', () => fireEvent.pointerMove(window, { pointerId: 1, buttons: 0 })],
+    ['a pointer cancel', () => fireEvent.pointerCancel(window, { pointerId: 1 })],
+    ['the tree unmounting', (view: ReturnType<typeof mount>) => view.view.unmount()],
+  ])('%s leaves selection free', (_, end) => {
+    const mounted = mount();
+    drag(barOf('S'), emptyBar(0), center(1));
+    expect(selects()).toBe(false);
+    end(mounted);
+    expect(selects()).toBe(true);
   });
 
   it('the bar controls start no drag, and only the primary button does', () => {

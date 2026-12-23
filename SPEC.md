@@ -9,8 +9,8 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 **Changes from rev 154 (#385: a lighter tile header):**
 
 - **Icon buttons.** Split right, Split down and Close tile are icon buttons with those words as tooltip and accessible name. With the `+` they wrap as one group (Panel tabs).
-- **No selection from a drag.** While a press on a tab or on the empty part of a tile's bar lasts, no text is selected.
-- **A tab's ×.** It shows only while its tab is pointed at or the tab or the × has the keyboard focus, and always where there is no hover. A terminal tab's × is titled "Remove tab", with "(the terminal keeps running)" while its terminal is running.
+- **No selection from a bar drag.** While the primary button is held from a press on the empty part of a tile's bar, no text is selected, whether or not that press can drag the tile; the window losing the focus or another press ends that.
+- **A tab's ×.** It shows only while its tab is pointed at, the tab has the keyboard focus or the × has the focus, and always where there is no hover. A terminal tab's × is titled "Remove tab", with "(the terminal keeps running)" while its terminal is running.
 
 **Changes from rev 153 (#249: panels keep how they were left):**
 
@@ -2127,7 +2127,7 @@ One left column, the rail, lists spaces grouped by host, with each space's termi
 
 **Panel tabs**
 
-- A tab's × shows only while the pointer is over that tab, or the tab or the × has the keyboard focus; where there is no hover (touch) it always shows. Hidden, it keeps its space, stays reachable with Tab and takes no click. A panel tab's × is titled "Close panel".
+- A tab's × shows only while the pointer is over that tab, the tab has the keyboard focus or the × has the focus, however it got it; where there is no hover (touch) it always shows. Hidden, it keeps its space, stays reachable with Tab and takes no click. A panel tab's × is titled "Close panel".
 - Every tab of a listed panel has a × control; a tab that names no listed panel (missing or skipped) has it too. It is disabled while the panel list is still loading. A scratch panel's tab also has a Pin control; a persistent panel's tab doesn't.
 - × on a listed panel, and the palette's Close panel for one, ask a question first; neither sends `close_panel` at once. The two questions:
   - **A persistent panel:** "Close panel?" with "Closing <label> takes it off the screen. Its files stay in the project, and you can reopen it from ⌘K." (Ctrl+K in place of ⌘K off macOS) and the buttons Cancel and Close, in the plain style, not the danger style.

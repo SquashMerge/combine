@@ -132,8 +132,11 @@ describe('fonts', () => {
 describe('source', () => {
   it('has no nested at-rules and no global box-sizing', () => {
     for (const { file, css } of sources) {
-      // The one query allowed: a tab's × hides only where a pointer can hover to bring it back.
-      const flat = stripComments(css).replace(/@media \(hover: hover\)/g, '');
+      // The one query allowed, once, in shell.css: a tab's × hides only where a pointer can hover to
+      // bring it back.
+      const hoverRule = /@media \(hover: hover\) \{\s*\.tab-wrap:not\(:hover\)[^{}]*> \.tab-close \{[^{}]*\}\s*\}/;
+      const stripped = stripComments(css);
+      const flat = file === 'src/shell/shell.css' ? stripped.replace(hoverRule, '') : stripped;
       expect(flat, file).not.toMatch(/@(?:media|supports|layer|container)/);
     }
     expect(rules.some((r) => r.declarations['box-sizing'] !== undefined && /^(?:\*|html|body)$/.test(r.selector))).toBe(
@@ -409,7 +412,7 @@ describe('focus and opacity', () => {
     expect(used).toEqual(
       [
         '.data-panel-content[data-greyed] = var(--disabled-opacity)',
-        '.tab-wrap:not(:hover):not(:has(> [role="tab"]:focus-visible, > .tab-close:focus-visible)) > .tab-close = 0',
+        '.tab-wrap:not(:hover):not(:has(> [role="tab"]:focus-visible, > .tab-close:focus)) > .tab-close = 0',
         '.layout[data-offline] .tile = 0.85',
         '.terminal-view[data-held="true"] .terminal-view__viewport = 0',
         '.terminal-view__viewport[data-dimmed="true"] = 0.4',
