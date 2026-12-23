@@ -985,13 +985,17 @@ pub struct ImagePasted {
     pub path: String,
 }
 
-/// The terminal's subscription is ended, answering an `end_subscription` with
-/// that `request`. `ended` is false when it had none. It is control traffic.
+/// The subscription is ended, answering an `end_subscription` with that
+/// `request` and naming the terminal or session as it did (version 24).
+/// `ended` is false when it had none. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionEnded {
     pub request: RequestId,
     pub space: String,
-    pub terminal: TermId,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub terminal: Option<TermId>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub session: Option<String>,
     pub ended: bool,
 }
 

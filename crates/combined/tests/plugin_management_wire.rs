@@ -888,6 +888,8 @@ fn a_connection_that_became_an_mcp_channel_gets_no_reply() {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(server.space.0.clone()),
+            agent_socket: None,
+            agent_program: None,
         },
     }));
     assert!(matches!(client.recv(), DaemonMessage::McpOpened(_)));

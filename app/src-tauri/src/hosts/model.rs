@@ -212,6 +212,17 @@ pub struct SpaceView {
     /// What the rail calls the space: the daemon's `name` for it.
     pub name: String,
     pub terminals: Vec<TerminalSummary>,
+    /// The space's subscribed sessions that are matched to no terminal.
+    pub sessions: Vec<SessionView>,
+}
+
+/// A subscribed agent session with no terminal, as the daemon names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionView {
+    pub id: String,
+    pub agent: String,
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,9 +241,12 @@ pub struct TerminalSummary {
     pub state: TerminalState,
     /// The program's own status report, `null` when it has made none. Always serialized.
     pub agent: Option<AgentView>,
-    /// The delivery of the event subscription typing into the terminal, `null` when none does.
+    /// The delivery of the event subscription of the terminal's agent, `null` when it has none.
     /// Always serialized.
     pub subscribed: Option<SubscriptionDelivery>,
+    /// The daemon's reason Describe can't reach the terminal's agent, `null` when it can or
+    /// there is no agent. Always serialized.
+    pub prompt_refusal: Option<String>,
 }
 
 /// A terminal program's self-reported status. The titles, `app` and `changed_ms` of the wire's
@@ -460,6 +474,7 @@ mod tests {
             state,
             agent,
             subscribed,
+            prompt_refusal: None,
         }
     }
 
@@ -492,6 +507,7 @@ mod tests {
                             }), Some(SubscriptionDelivery::Prompt)),
                             terminal("hc:t9", "prime-1", "prime-agent run", TerminalState::Running, None, None),
                         ],
+                        sessions: Vec::new(),
                     }],
                     true,
                     1,
@@ -512,6 +528,10 @@ mod tests {
                         key: SpaceKey { host_id: id(mini), path: "/Users/example/src/mimir".to_string() },
                         name: "mimir".to_string(),
                         terminals: Vec::new(),
+                        sessions: vec![
+                            SessionView { id: "s12".to_string(), agent: "OpenCode".to_string(), title: Some("Fix the build".to_string()) },
+                            SessionView { id: "s13".to_string(), agent: "OpenCode".to_string(), title: None },
+                        ],
                     }],
                     false,
                     0,

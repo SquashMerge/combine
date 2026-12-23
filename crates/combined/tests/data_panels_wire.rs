@@ -619,7 +619,8 @@ fn kind_controls_follow_terminal_commands_and_precede_data_and_the_exact_pull() 
         ClientMessage::EndSubscription(combine_protocol::EndSubscription {
             request: RequestId(22),
             space: world.space.0.clone(),
-            terminal: world.term.clone(),
+            terminal: Some(world.term.clone()),
+            session: None,
         }),
         ClientMessage::GetPanelResult(GetPanelResult {
             request: RequestId(23),

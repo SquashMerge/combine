@@ -19,14 +19,14 @@ use super::jsonrpc::{
 use super::{tool_error_code, McpServer};
 use crate::core::{
     canonical_json, check_mcp_emit, check_patterns, finish_lines_run, finish_run, records_file,
-    topics_dts_typed, unverified_app_message, CallerMatch, ClientRender, ColumnSpec, Descriptor,
-    DescriptorRefusal, DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun,
-    ListedAvailability, ListedKind, PanelApiError, PanelCreate, PanelUpdate, PanelView,
-    PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal, ResolvedParam,
-    ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal,
-    SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector,
-    SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS,
-    PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
+    topics_dts_typed, CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal,
+    DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun, ListedAvailability,
+    ListedKind, PanelApiError, PanelCreate, PanelUpdate, PanelView, PatternRefusal,
+    PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal, ResolvedParam, ResultOutcome,
+    RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal, SelectionContext,
+    SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, TopicInfo,
+    TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES,
+    SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
     valid_param_name, ArgWord, EventCursor, KindRef, Lifetime, PanelBody, PluginPanelFile,
@@ -2347,7 +2347,7 @@ fn pattern_refusal(refusal: PatternRefusal) -> ToolError {
     })
 }
 
-/// The tool error of a refused subscription. The text is fixed: never a pattern or an app.
+/// The tool error of a refused subscription. The text never quotes a pattern or an app.
 fn subscribe_refusal(refusal: SubscribeRefusal) -> ToolError {
     match refusal {
         SubscribeRefusal::Invalid(refusal) => pattern_refusal(refusal),
@@ -2358,9 +2358,7 @@ fn subscribe_refusal(refusal: SubscribeRefusal) -> ToolError {
             "no_agent_status",
             "this terminal reports no agent status, so Combine can't tell when it is blocked; subscribe again once it reports status",
         ),
-        SubscribeRefusal::UnverifiedApp => {
-            ToolError::not_supported(unverified_app_message(VERIFIED_APPS))
-        }
+        SubscribeRefusal::UnverifiedApp(why) => ToolError::not_supported(why),
         SubscribeRefusal::EventStreamOpen => ToolError::new(
             "delivery_mode_active",
             "this terminal receives events through an events/stream push; a terminal gets events as typed prompts or by push, not both: cancel the stream (notifications/cancelled) first, then subscribe",

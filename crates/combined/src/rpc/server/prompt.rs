@@ -10,8 +10,7 @@ use futures::future::Aborted;
 
 use super::{ConnectionId, Server, PROMPT_REQUESTS_MAX};
 use crate::core::{
-    check_prompt_text, prompt_timeout_message, prompt_unverified_message, DeliveryFacts,
-    PromptRefusal, PromptStart,
+    check_prompt_text, prompt_timeout_message, DeliveryFacts, PromptRefusal, PromptStart,
 };
 use crate::ports::{BackendError, BackendResult, PromptOutcome};
 
@@ -93,9 +92,7 @@ impl Server {
                         ErrorCode::NoAgentStatus,
                         "the terminal reports no agent status".to_owned(),
                     ),
-                    PromptRefusal::UnverifiedApp => {
-                        (ErrorCode::NotSupported, prompt_unverified_message())
-                    }
+                    PromptRefusal::UnverifiedApp(why) => (ErrorCode::NotSupported, why),
                     PromptRefusal::Busy => (
                         ErrorCode::TerminalBusy,
                         "a prompt is already being typed into this terminal; try again shortly"

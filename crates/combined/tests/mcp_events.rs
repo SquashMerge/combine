@@ -16,10 +16,10 @@ mod panel_support;
 
 use combine_protocol::{HostId, TermId};
 use combined::core::{
-    format_rfc3339_ms, topic_list, unverified_app_message, AppendTime, BuiltIn, BuiltInNote,
-    CallerMatch, EmitRefusal, EventBus, EventLimits, EventPoll, EventType, IdSource, ListenedTopic,
-    Listeners, PanelApiError, PatternRefusal, ResolvedCaller, SubscribeRefusal, Subscribed,
-    TopicList, TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES, VERIFIED_APPS,
+    events_refusal, format_rfc3339_ms, topic_list, AppendTime, BuiltIn, BuiltInNote, CallerMatch,
+    EmitRefusal, EventBus, EventLimits, EventPoll, EventType, IdSource, ListenedTopic, Listeners,
+    PanelApiError, PatternRefusal, ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
+    TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{EventCursor, Millis, SpaceId};
@@ -1245,6 +1245,9 @@ fn caller(terminal: Option<&str>) -> ResolvedCaller {
         slot: None,
         by: CallerMatch::Terminal,
         terminal: terminal.map(|term| TermId(format!("fake:{term}"))),
+        folder: None,
+        agent_socket: None,
+        agent_program: None,
     }
 }
 
@@ -2218,9 +2221,9 @@ fn subscribe_refusals_map_to_their_codes(era: Era) {
             "this terminal reports no agent status, so Combine can't tell when it is blocked; subscribe again once it reports status".to_owned(),
         ),
         (
-            SubscribeRefusal::UnverifiedApp,
+            SubscribeRefusal::UnverifiedApp(events_refusal(None)),
             "not_supported",
-            unverified_app_message(VERIFIED_APPS),
+            events_refusal(None),
         ),
         (
             SubscribeRefusal::Invalid(PatternRefusal::Grammar),
@@ -2248,7 +2251,7 @@ fn no_subscribe_message_quotes_a_pattern_or_app(era: Era) {
     for refusal in [
         SubscribeRefusal::Unsupported,
         SubscribeRefusal::NoAgentStatus,
-        SubscribeRefusal::UnverifiedApp,
+        SubscribeRefusal::UnverifiedApp(events_refusal(Some("combinetest"))),
     ] {
         let api = EventsApi::subscribing(Ok(Err(refusal)));
         let answered = subscribe(era, &server, &api, &arguments);
@@ -2319,7 +2322,10 @@ fn subscribe_and_unsubscribe_write_one_audit_line_each(era: Era) {
     for (refusal, code) in [
         (SubscribeRefusal::Unsupported, "not_supported"),
         (SubscribeRefusal::NoAgentStatus, "no_agent_status"),
-        (SubscribeRefusal::UnverifiedApp, "not_supported"),
+        (
+            SubscribeRefusal::UnverifiedApp(events_refusal(None)),
+            "not_supported",
+        ),
     ] {
         let api = EventsApi::subscribing(Ok(Err(refusal)));
         assert_eq!(

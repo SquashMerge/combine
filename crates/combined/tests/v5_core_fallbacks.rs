@@ -253,6 +253,8 @@ fn core_leaves_the_mcp_channel_to_the_server() {
                 terminal_id: Some("t8".to_string()),
                 terminal_socket: None,
                 cwd: None,
+                agent_socket: None,
+                agent_program: None,
             },
         }),
         wire::ClientMessage::Mcp(wire::Mcp {
@@ -316,7 +318,8 @@ fn v15_end_subscription_gets_invalid_request_from_core() {
     let end = wire::ClientMessage::EndSubscription(wire::EndSubscription {
         request: wire::RequestId(51),
         space: "/work/repo".to_string(),
-        terminal: wire::TermId("fake:t1".to_string()),
+        terminal: Some(wire::TermId("fake:t1".to_string())),
+        session: None,
     });
     let mut core = core();
     let connection = core.connect();

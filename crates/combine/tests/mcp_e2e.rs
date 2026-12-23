@@ -492,6 +492,8 @@ fn created_by_is_agent_with_null_slot_and_no_terminal_id_is_written() {
                 terminal_id: Some(id.clone()),
                 terminal_socket: Some(socket.clone()),
                 cwd: Some(outside.to_str().unwrap().to_string()),
+                agent_socket: None,
+                agent_program: None,
             },
         }));
         matches!(client.recv(), DaemonMessage::McpOpened(_))

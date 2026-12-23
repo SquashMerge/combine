@@ -152,6 +152,8 @@ impl Channel {
             terminal_id: None,
             terminal_socket: None,
             cwd: Some(space.to_owned()),
+            agent_socket: None,
+            agent_program: None,
         };
         match relay::open_channel(&stream, &mut reader, caller) {
             Ok(opened) if opened == space => {}

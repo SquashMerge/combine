@@ -3,8 +3,8 @@
 
 use combine_protocol::*;
 
-const END: &str = r#"{"type":"end_subscription","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#;
-const ENDED: &str = r#"{"type":"subscription_ended","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8","ended":true}"#;
+const END: &str = r#"{"type":"end_subscription","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8","session":null}"#;
+const ENDED: &str = r#"{"type":"subscription_ended","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8","session":null,"ended":true}"#;
 const UNKNOWN: &str = r#"{"type":"error","code":"unknown_terminal","message":"the space lists no such terminal","request":51,"attachment":null}"#;
 const SPAWNED: &str = r#"{"type":"spawned","request":11,"space":"/Users/me/src/trellis","terminal":"t12","instance":"4bcff4a58f4d97d505396e5a43a807e6"}"#;
 const SPAWNED_NO_INSTANCE: &str = r#"{"type":"spawned","request":12,"space":"/Users/me/src/trellis","terminal":"t13","instance":null}"#;
@@ -19,7 +19,7 @@ fn framed(json: &str) -> Vec<u8> {
 
 fn terminals_json(entry_tail: &str) -> Vec<u8> {
     framed(&format!(
-        r#"{{"type":"terminals","request":null,"terminals":[{ENTRY_HEAD}{entry_tail},"name":"t"}}],"spaces":[],"backend":{{"id":"b","instance":null}}}}"#
+        r#"{{"type":"terminals","request":null,"terminals":[{ENTRY_HEAD}{entry_tail},"prompt_refusal":null,"name":"t"}}],"spaces":[],"backend":{{"id":"b","instance":null}}}}"#
     ))
 }
 
@@ -39,7 +39,8 @@ fn round_trips_the_spec_examples() {
     let end = ClientMessage::EndSubscription(EndSubscription {
         request: RequestId(51),
         space: "/Users/me/src/trellis".into(),
-        terminal: TermId("hc:t8".into()),
+        terminal: Some(TermId("hc:t8".into())),
+        session: None,
     });
     let bytes = end.encode().unwrap();
     assert_eq!(&bytes[5..], END.as_bytes());
@@ -48,7 +49,8 @@ fn round_trips_the_spec_examples() {
     let ended = DaemonMessage::SubscriptionEnded(SubscriptionEnded {
         request: RequestId(51),
         space: "/Users/me/src/trellis".into(),
-        terminal: TermId("hc:t8".into()),
+        terminal: Some(TermId("hc:t8".into())),
+        session: None,
         ended: true,
     });
     let bytes = ended.encode().unwrap();
@@ -124,8 +126,8 @@ fn a_missing_or_unknown_subscribed_is_malformed() {
 fn a_missing_instance_ended_or_terminal_is_malformed() {
     for json in [
         r#"{"type":"spawned","request":12,"space":"/Users/me/src/trellis","terminal":"t13"}"#,
-        r#"{"type":"subscription_ended","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#,
-        r#"{"type":"subscription_ended","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8","ended":"yes"}"#,
+        r#"{"type":"subscription_ended","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8","session":null}"#,
+        r#"{"type":"subscription_ended","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8","session":null,"ended":"yes"}"#,
     ] {
         assert!(is_bad_json(DaemonMessage::decode(&framed(json))), "{json}");
     }
@@ -138,13 +140,15 @@ fn type_names_spell_as_in_spec() {
     let end = ClientMessage::EndSubscription(EndSubscription {
         request: RequestId(1),
         space: String::new(),
-        terminal: TermId(String::new()),
+        terminal: Some(TermId(String::new())),
+        session: None,
     });
     assert_eq!(end.type_name(), "end_subscription");
     let ended = DaemonMessage::SubscriptionEnded(SubscriptionEnded {
         request: RequestId(1),
         space: String::new(),
-        terminal: TermId(String::new()),
+        terminal: Some(TermId(String::new())),
+        session: None,
         ended: false,
     });
     assert_eq!(ended.type_name(), "subscription_ended");

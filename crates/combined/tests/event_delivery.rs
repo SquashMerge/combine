@@ -8,12 +8,11 @@ use std::collections::BTreeMap;
 
 use combine_protocol::{HostId, SubscriptionDelivery, TermId};
 use combined::core::{
-    check_emit, check_patterns, check_prompt_text, classify_topic, escape_text, event_line,
-    one_line_json, pattern_matches, prompt_header, unverified_app_message, AppendTime, BuiltIn,
+    check_emit, check_patterns, check_prompt_text, classify_topic, describe_refusal, escape_text,
+    event_line, events_refusal, one_line_json, pattern_matches, prompt_header, AppendTime, BuiltIn,
     BuiltInNote, ConnectionId, DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport,
     EventBus, EventDelivery, EventLimits, IdSource, PatternRefusal, PromptRefusal, PromptStart,
     SendTicket, StatusChange, SubscribeRefusal, SubscribeRequest, TerminalList, UNREADABLE_PAYLOAD,
-    VERIFIED_APPS,
 };
 use combined::model::{
     AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Millis, Provenance, SpaceId,
@@ -424,31 +423,30 @@ fn an_app_not_on_the_list_is_not_supported() {
     };
     assert_eq!(
         subscribe(Some("other-agent"), &mut d),
-        Err(SubscribeRefusal::UnverifiedApp)
+        Err(SubscribeRefusal::UnverifiedApp(events_refusal(Some(
+            "other-agent"
+        ))))
     );
     assert_eq!(
         subscribe(None, &mut d),
-        Err(SubscribeRefusal::UnverifiedApp)
+        Err(SubscribeRefusal::UnverifiedApp(events_refusal(None)))
     );
     assert_eq!(
         subscribe(Some("combinetest"), &mut d),
-        Err(SubscribeRefusal::UnverifiedApp)
+        Err(SubscribeRefusal::UnverifiedApp(events_refusal(Some(
+            "combinetest"
+        ))))
     );
-    for app in VERIFIED_APPS {
-        assert_eq!(subscribe(Some(app), &mut d), Ok(()));
+    assert_eq!(subscribe(Some("claude-code"), &mut d), Ok(()));
+    // Describe reaches these, and events don't yet.
+    for app in ["opencode", "antigravity", "codex"] {
+        assert_eq!(
+            subscribe(Some(app), &mut d),
+            Err(SubscribeRefusal::UnverifiedApp(events_refusal(Some(app))))
+        );
     }
     d.allow_app("combinetest".to_owned());
     assert_eq!(subscribe(Some("combinetest"), &mut d), Ok(()));
-}
-
-#[test]
-fn unverified_app_message_has_a_fixed_text_for_an_empty_list() {
-    assert_eq!(
-        unverified_app_message(&[]),
-        "event delivery is enabled for no agent yet: no agent has been verified to submit a multi-line paste once"
-    );
-    let text = unverified_app_message(&["a", "b"]);
-    assert!(text.contains("(a, b)"), "{text}");
 }
 
 #[test]
@@ -713,7 +711,9 @@ fn an_app_that_leaves_the_verified_list_cancels_the_send_out() {
     assert!(rig.d.take_reports().is_empty());
     assert_eq!(
         rig.try_sub("a", 1, &["agent/x"], 3),
-        Err(SubscribeRefusal::UnverifiedApp)
+        Err(SubscribeRefusal::UnverifiedApp(events_refusal(Some(
+            "unverified"
+        ))))
     );
 }
 
@@ -1648,9 +1648,10 @@ fn start_prompt_checks_in_order() {
     assert_eq!(rig.prompt("b", 0), Err(PromptRefusal::NoAgentStatus));
 
     rig.app("a", Some("other"));
-    assert_eq!(rig.prompt("a", 0), Err(PromptRefusal::UnverifiedApp));
+    let refused = |app| Err(PromptRefusal::UnverifiedApp(describe_refusal(app)));
+    assert_eq!(rig.prompt("a", 0), refused(Some("other")));
     rig.app("a", None);
-    assert_eq!(rig.prompt("a", 0), Err(PromptRefusal::UnverifiedApp));
+    assert_eq!(rig.prompt("a", 0), refused(None));
     rig.app("a", Some("combinetest"));
 
     rig.status("a", Some(AgentState::Blocked));

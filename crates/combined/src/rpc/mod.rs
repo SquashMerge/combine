@@ -86,8 +86,8 @@ pub struct ServeOptions {
     pub events: EventLimits,
     /// Event delivery's bounds: starting values (SPEC, Space events).
     pub delivery: DeliveryLimits,
-    /// Test builds only: further agent `app` values event delivery accepts besides
-    /// `VERIFIED_APPS`.
+    /// Test builds only: further agent `app` values Describe and typed events accept, besides
+    /// the programs `core::AGENT_PROGRAMS` verifies.
     #[cfg(feature = "test-support")]
     pub extra_verified_apps: Vec<String>,
     /// Test builds only: counts each `events/stream` a channel's tool thread hands to the server

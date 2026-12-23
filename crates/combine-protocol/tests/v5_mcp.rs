@@ -56,6 +56,8 @@ fn caller_fields_are_each_optional() {
                     .then(|| full.terminal_socket.clone())
                     .flatten(),
                 cwd: (field != "cwd").then(|| full.cwd.clone()).flatten(),
+                agent_socket: None,
+                agent_program: None,
             };
             assert_eq!(caller, expected, "{field}");
         }
@@ -67,6 +69,8 @@ fn caller_fields_are_each_optional() {
             terminal_id: None,
             terminal_socket: None,
             cwd: None,
+            agent_socket: None,
+            agent_program: None,
         }
     );
 }
