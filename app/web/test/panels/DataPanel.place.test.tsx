@@ -1169,3 +1169,41 @@ describe('a table at the very top and a selection a later page brings', () => {
     expect(scroller().scrollTop).toBe(0);
   });
 });
+
+describe('a table shown larger in between', () => {
+  /** Shows the panel once at this size, with nothing done in it, and goes back to the first size. */
+  async function shownLarger(source: Source, size: { width?: number; height?: number }) {
+    const first = { ...box.dimensions };
+    Object.assign(box.dimensions, size);
+    (await drawn(source)).unmount();
+    Object.assign(box.dimensions, first);
+    await drawn(source);
+  }
+
+  it.each(TABLES)('a_larger_size_in_between_keeps_the_horizontal_position_at_the_very_top ($table table)', async ({ source, path, hash }) => {
+    vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(1_000);
+    const panel = await drawn(source);
+    scroller().scrollLeft = 200;
+    fireEvent.scroll(scroller());
+    panel.unmount();
+
+    await shownLarger(source, { width: 1_200 });
+    expect(scroller().scrollLeft).toBe(200);
+    expect(scroller().scrollTop).toBe(0);
+    expect(kept(path, hash)?.place).toMatchObject({ left: 200, top: true });
+  });
+
+  it('a_larger_size_in_between_keeps_the_place_of_a_row_without_a_key', async () => {
+    vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(1_000);
+    const unpaged: Source = { ...view(), kind: { record, view: TABLE_KIND.view as JsonObject } };
+    const panel = await drawn(unpaged);
+    scroller().scrollLeft = 200;
+    readFrom(35);
+    panel.unmount();
+
+    await shownLarger(unpaged, { height: 5 * HEIGHT });
+    expect(offsetOf(36)).toBe(-10);
+    expect(scroller().scrollLeft).toBe(200);
+    expect(kept()?.place).toMatchObject({ key: null, index: 35, offset: -10, left: 200 });
+  });
+});
