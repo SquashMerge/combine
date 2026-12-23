@@ -1243,6 +1243,9 @@ fn another_spaces_terminal_is_never_matched_or_stops_the_session() {
     rig.server.wait_events(&space, |events| {
         events.iter().any(|event| event.topic == "terminal.lost")
     });
+    // An event emitted after the loss reaches the session, so the loss didn't end it.
+    rig.emit("after");
+    assert!(rig.wait_deliveries(1)[0].text.contains("agent/after"));
     assert_eq!(rig.subscriptions().len(), 1);
 }
 
@@ -1302,6 +1305,45 @@ fn unlinked_never_hears_its_window_close() {
             "{text}"
         );
     }
+}
+
+/// So does a session in the space its window moved to before it closed, though the window's
+/// status was cleared before the move, so that space never saw one.
+#[test]
+fn unlinked_never_hears_a_window_moved_into_its_space_close() {
+    let pair = Pair::new();
+    let server = &pair.rig.server;
+    let (space, theirs) = elsewhere(&pair.rig, "not matched");
+    // A terminal alone in its group moves with its program's folder.
+    server.control.set_group(
+        &theirs,
+        Some(TermGroup {
+            key: "sp1".to_owned(),
+            space_name: Some("app".to_owned()),
+            tab_name: Some("agent".to_owned()),
+        }),
+    );
+    server.control.set_agent(&theirs, None);
+    server.wait_events(&space, |events| {
+        events.iter().any(|event| {
+            event.topic == "agent.status" && event.payload.contains(r#""status":null"#)
+        })
+    });
+    server
+        .control
+        .set_foreground_cwd(&theirs, Some(&server.space.0));
+    server.wait_terminal_in_space(&theirs, &server.space);
+    let mut wire = pair.rig.service();
+    let patterns = ["terminal.*", "agent/*"];
+    pair.rig.subscribe(&mut wire, SESSION, None, &patterns);
+    server.control.lose(&theirs);
+    server.wait_events(&server.space, |events| {
+        events.iter().any(|event| event.topic == "terminal.lost")
+    });
+    pair.rig.emit("ping");
+    let text = pair.queued(1);
+    assert!(text.contains("agent/ping"), "{text}");
+    assert!(!text.contains("terminal.lost"), "{text}");
 }
 
 #[test]

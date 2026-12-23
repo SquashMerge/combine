@@ -767,7 +767,15 @@ class ReleaseTargetsTest(unittest.TestCase):
         self.assertEqual(self.gen.RUST_TARGETS, TARGETS)
 
     def test_the_generator_mirrors_the_release_builds(self):
-        self.assertIn('cargo build --release --locked --target "$target" --bin combined --bin combine', self.build)
+        # The packages cargo selects are the ones the generator gives `cargo tree`: without them
+        # cargo would resolve features across the whole workspace, combine-app's included.
+        builds = [line.split() for line in self.build.splitlines() if re.match(r"\s*cargo build\b", line)]
+        self.assertEqual(len(builds), 1, builds)
+        packages = [builds[0][i + 1].strip('"') for i, word in enumerate(builds[0]) if word == "-p"]
+        daemon = [spec.format(version="$version") for spec in self.gen.RUST_BUILDS[0][1]]
+        self.assertEqual(packages, daemon)
+        self.assertNotIn("--workspace", builds[0])
+        self.assertIn('--bin combined --bin combine </dev/null', " ".join(builds[0]))
         self.assertIn('tauri build --target "$target"', self.build)
         self.assertEqual(
             self.gen.RUST_BUILDS,

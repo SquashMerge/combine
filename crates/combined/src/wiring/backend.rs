@@ -95,7 +95,13 @@ fn check_herdr_core_socket(socket: &Path, source: &HerdrCoreSource) -> Result<()
 fn fake_backend() -> Result<Arc<dyn TerminalBackend>, StartError> {
     use crate::testing::{FakeBackend, FakeConfig};
 
-    let (backend, _control) = FakeBackend::new(FakeConfig::default());
+    let mut config = FakeConfig::default();
+    // A test that stands in for the agents wants a backend their events can be delivered on.
+    if std::env::var_os(super::inbox::TEST_AGENT_HOME_VAR).is_some() {
+        config.capabilities.agent_state = true;
+        config.capabilities.prompt_delivery = true;
+    }
+    let (backend, _control) = FakeBackend::new(config);
     Ok(backend)
 }
 

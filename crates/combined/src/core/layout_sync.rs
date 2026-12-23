@@ -1332,6 +1332,13 @@ impl Layouts {
             .map(SpaceState::status)
     }
 
+    /// A read of the space's file is all that keeps [`Layouts::authoritative`] from its tree.
+    pub fn rereading(&self, space: &SpaceId) -> bool {
+        self.spaces
+            .get(space)
+            .is_some_and(|state| state.usable() && state.pending_reads > 0)
+    }
+
     /// The current tree only when it is backed by a usable read. A write error alone
     /// doesn't invalidate a known tree.
     pub fn authoritative(&self, space: &SpaceId) -> Option<&SpaceLayout> {

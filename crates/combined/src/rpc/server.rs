@@ -122,6 +122,8 @@ const RESULT_REQUESTS_MAX: usize = 4;
 const APPROVALS_MAX: usize = 4;
 /// The time from manifest intake allowed for a known settings or lockfile reread.
 const MANIFEST_HOLD_MAX: Millis = Millis(5_000);
+/// How long a related link waits for its space's layout to be read again.
+const RELATED_HOLD_MAX: Millis = Millis(5_000);
 /// How long a private approval waits for its space's panel input to settle before it is
 /// withdrawn: a stream of panel changes can't hold it forever.
 const DETAIL_APPROVAL_HOLD_MAX: Millis = Millis(10_000);
@@ -237,6 +239,11 @@ struct ConnState {
     plugins_sent: Option<SpacePlugins>,
     /// The panels of the watched space changed since the connection's last `panels` message.
     panels_stale: bool,
+    /// Why `panels_stale` is set: only the connection's own view of the space changed.
+    panels_view_only: bool,
+    /// The connection's last `panels`, without its request, so a push for its view alone that
+    /// says the same is not sent.
+    panels_sent: Option<Panels>,
     /// The connection's last `panels` message was the loading form, so it is owed another once
     /// the space has loaded.
     panels_loading_sent: bool,
@@ -819,7 +826,10 @@ const DETAIL_HANDLES_MAX: usize = 64;
 
 /// Panel control replies a connection is owed, whether ordered or parked for readiness.
 fn panel_replies(state: &ConnState) -> usize {
-    state.panel_out.len() + state.detail.kinds.len() + state.held_manifests.len()
+    state.panel_out.len()
+        + state.detail.kinds.len()
+        + state.held_manifests.len()
+        + state.detail.related.len()
 }
 
 /// Admitted `request_page` asks, ordinary and private. [`PAGE_REQUESTS_MAX`] bounds them together.
@@ -839,6 +849,14 @@ struct DetailConnection {
     /// the page ask limit with the ordinary lanes; only their order is separate.
     kinds: VecDeque<DetailKindAsk>,
     pages: Vec<DetailPageAsk>,
+    /// Related links chosen while the watched space's layout was being read again, oldest
+    /// first. They count against the panel control reply limit.
+    related: VecDeque<HeldRelated>,
+}
+
+struct HeldRelated {
+    request: SelectRelatedDetail,
+    deadline: Millis,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -999,6 +1017,24 @@ fn displace_detail(state: &mut ConnState) {
             );
         }
     }
+}
+
+/// Answers the related links still waiting for a layout reread as refused, before the newer
+/// gesture or the end of the watch that overtook them.
+fn refuse_held_related(state: &mut ConnState) {
+    for held in std::mem::take(&mut state.detail.related) {
+        state
+            .selection_out
+            .push_back(related_refusal(held.request.request));
+    }
+}
+
+fn related_refusal(request: RequestId) -> DaemonMessage {
+    detail_error(
+        request,
+        ErrorCode::InvalidRequest,
+        "the related link is not a supported Ref in the current detail draw",
+    )
 }
 
 fn same_selection(
@@ -2488,6 +2524,11 @@ impl Server {
     }
 
     fn set_selection(&mut self, conn: ConnectionId, set: SetSelection) {
+        if set.reason == combine_protocol::SelectionReason::Gesture {
+            if let Some(state) = self.conns.get_mut(&conn) {
+                refuse_held_related(state);
+            }
+        }
         if let Some(reply) = self.apply_selection(conn, set) {
             self.queue_selection(conn, reply);
         }
@@ -2633,6 +2674,7 @@ impl Server {
             return;
         }
         if let Some(state) = self.conns.get_mut(&conn) {
+            refuse_held_related(state);
             displace_detail(state);
         }
         let set = SetSelection {
@@ -2652,15 +2694,60 @@ impl Server {
         if !self.begin_detail_selection(conn, request.request, &space) {
             return;
         }
+        // The daemon's own layout write comes back as a change to read again, so a good link
+        // chosen just after any layout change would fail its proof.
+        let deadline = self.clock.now().saturating_add(RELATED_HOLD_MAX);
+        let rereading = self.layouts.rereading(&space);
+        if let Some(state) = self.conns.get_mut(&conn).filter(|state| {
+            state.watch_unanswered.is_none()
+                && state.mcp.is_none()
+                && (rereading || !state.detail.related.is_empty())
+        }) {
+            let held = HeldRelated { request, deadline };
+            return state.detail.related.push_back(held);
+        }
+        self.apply_related_detail(conn, request);
+    }
+
+    /// Applies, in order, the related links whose layout has been read again, each against the
+    /// watch, draw and link of now, and refuses those that waited too long. Whether it answered
+    /// any.
+    fn settle_held_related(&mut self, now: Millis) -> bool {
+        let mut answered = false;
+        let waiting: Vec<ConnectionId> = self
+            .conns
+            .iter()
+            .filter(|(_, state)| !state.detail.related.is_empty())
+            .map(|(conn, _)| *conn)
+            .collect();
+        for conn in waiting {
+            while let Some(held) = self
+                .conns
+                .get_mut(&conn)
+                .and_then(|state| state.detail.related.pop_front())
+            {
+                let space = SpaceId(held.request.space.clone());
+                if now >= held.deadline {
+                    self.queue_selection(conn, related_refusal(held.request.request));
+                } else if self.layouts.rereading(&space) {
+                    let state = self.conns.get_mut(&conn).expect("holding connection");
+                    state.detail.related.push_front(held);
+                    break;
+                } else if let Some((code, message)) = self.selection_refusal(conn, &space) {
+                    self.queue_selection(conn, detail_error(held.request.request, code, message));
+                } else {
+                    self.apply_related_detail(conn, held.request);
+                }
+                answered = true;
+            }
+        }
+        answered
+    }
+
+    fn apply_related_detail(&mut self, conn: ConnectionId, request: SelectRelatedDetail) {
+        let space = SpaceId(request.space.clone());
         let Some(destination) = self.prove_related_detail(conn, &space, &request) else {
-            return self.queue_selection(
-                conn,
-                detail_error(
-                    request.request,
-                    ErrorCode::InvalidRequest,
-                    "the related link is not a supported Ref in the current detail draw",
-                ),
-            );
+            return self.queue_selection(conn, related_refusal(request.request));
         };
         // A refused source must not displace even an opening still waiting for the writer.
         displace_detail(self.conns.get_mut(&conn).expect("checked connection"));
@@ -2875,6 +2962,15 @@ impl Server {
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
         };
+        let is_retired = |held: &HeldRelated| {
+            held.request.request == retire.activation && held.request.space == retire.space
+        };
+        if state.detail.related.iter().any(is_retired) {
+            state.detail.related.retain(|held| !is_retired(held));
+            state
+                .selection_out
+                .push_back(related_refusal(retire.activation));
+        }
         if state.detail.proposal.as_ref().is_some_and(|proposal| {
             proposal.selection.request == retire.activation
                 && proposal.selection.space == retire.space
@@ -2912,6 +3008,7 @@ impl Server {
     fn end_detail_watch(&mut self, conn: ConnectionId) {
         self.withdraw_detail(conn, false);
         if let Some(state) = self.conns.get_mut(&conn) {
+            refuse_held_related(state);
             displace_detail(state);
             state.detail.retired = None;
             if let Some(next) = state.detail.epoch.checked_add(1) {
@@ -3446,6 +3543,8 @@ impl Server {
                 plugins_stale: false,
                 plugins_sent: None,
                 panels_stale: false,
+                panels_view_only: false,
+                panels_sent: None,
                 panels_loading_sent: false,
                 result_offers: BTreeMap::new(),
                 view_emits: BTreeMap::new(),
@@ -3499,6 +3598,7 @@ impl Server {
                             state.watch_unanswered = None;
                             state.stream_appends.clear();
                             state.result_offers.clear();
+                            state.panels_sent = None;
                             state.view_emits.clear();
                         }
                     }
@@ -3663,6 +3763,7 @@ impl Server {
                 state.selection_out.clear();
                 state.detail.kinds.clear();
                 state.detail.pages.clear();
+                state.detail.related.clear();
                 state.page_asks.clear();
                 state.page_asks_due = false;
                 state.result_out.clear();
@@ -3670,6 +3771,7 @@ impl Server {
                 state.plugins_stale = false;
                 state.plugins_sent = None;
                 state.panels_stale = false;
+                state.panels_sent = None;
                 state.panels_loading_sent = false;
                 state.watch_unanswered = None;
                 state.mcp_out.clear();
@@ -5176,13 +5278,15 @@ impl Server {
     }
 
     /// Brings the scheduler's timer forward to the earliest deadline of a parked manifest
-    /// read, which no I/O may ever wake.
+    /// read or related link, which no I/O may ever wake.
     fn arm_manifest_expiry(&mut self) {
         let Some(deadline) = self
             .conns
             .values()
-            .flat_map(|state| &state.held_manifests)
-            .map(|ask| ask.deadline)
+            .flat_map(|state| {
+                let manifests = state.held_manifests.iter().map(|ask| ask.deadline);
+                manifests.chain(state.detail.related.iter().map(|held| held.deadline))
+            })
             .min()
         else {
             return;
@@ -5792,11 +5896,10 @@ impl Server {
 
     /// Appends the built-in events core derived, each to its own space.
     /// Tells the scheduler which spaces are in use: listed, watched by a client (its layout and
-    /// panels), the space of an open MCP channel and the folder its stamped calls act in, the
-    /// space of an event subscription, or the
-    /// space an open event stream was opened in (which it keeps when its channel follows its
-    /// terminal elsewhere). Every other space's interval and event-triggered runs wait until it
-    /// is used again.
+    /// panels), the space of an open MCP channel and the folder a stamped call of it acted in,
+    /// the space of an event subscription, or the space an open event stream was opened in
+    /// (which it keeps when its channel follows its terminal elsewhere). Every other space's
+    /// interval and event-triggered runs wait until it is used again.
     fn mark_active_spaces(&mut self) {
         let mut active: BTreeSet<SpaceId> = self.terminals.space_ids().into_iter().collect();
         active.extend(self.layouts.watched_spaces().cloned());
@@ -5810,7 +5913,7 @@ impl Server {
             self.conns
                 .values()
                 .filter_map(|state| state.mcp.as_ref())
-                .filter_map(McpLink::stamped_folder),
+                .filter_map(McpLink::visited),
         );
         active.extend(self.delivery.subscribed_spaces().cloned());
         active.extend(self.event_streams.spaces());
@@ -6533,7 +6636,7 @@ impl Server {
         // A space whose announcements changed is pushed its panels: only a change in what a
         // client is shown, never a clock.
         for space in self.scheduler.take_wire_changes() {
-            self.mark_panel_watchers(&space);
+            self.mark_announced(&space);
             self.mark_page_asks(&space);
         }
         for space in self.scheduler.take_page_ends() {
@@ -7595,6 +7698,22 @@ impl Server {
         for conn in self.layouts.subscribers(space) {
             if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
                 state.panels_stale = true;
+                state.panels_view_only = false;
+            }
+        }
+    }
+
+    /// Marks who a space from `take_wire_changes` is owed to: every watcher, or only the
+    /// connections whose own view changed (#345).
+    fn mark_announced(&mut self, space: &SpaceId) {
+        let Some(conns) = self.scheduler.take_client_changes(space) else {
+            return self.mark_panel_watchers(space);
+        };
+        for conn in conns {
+            if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
+                if !std::mem::replace(&mut state.panels_stale, true) {
+                    state.panels_view_only = true;
+                }
             }
         }
     }
@@ -7621,6 +7740,7 @@ impl Server {
                         Err(PanelApiError::SpaceLoading | PanelApiError::UnknownSpace)
                     ) {
                         state.panels_stale = true;
+                        state.panels_view_only = false;
                     }
                 }
                 None => state.panels_loading_sent = false,
@@ -7689,6 +7809,10 @@ impl Server {
                 self.pump_scheduler();
             }
             self.arm_streams();
+            // A link's selection has to be released and its runs dispatched in this pass too.
+            if self.settle_held_related(self.clock.now()) {
+                continue;
+            }
             // Panel calls and answers place and unplace panels, and an unwatch flushes. Run that
             // layout work in this pass, so it is read and written without waiting for another
             // wake.
@@ -7861,7 +7985,8 @@ impl Server {
                 watched.is_some(),
             ) {
                 if let Some(space) = watched {
-                    batch.push(DaemonMessage::Panels(panels_for(
+                    let last = state.panels_sent.take();
+                    let push = panels_for(
                         panel_world,
                         &mut bodies,
                         &mut offered,
@@ -7869,7 +7994,13 @@ impl Server {
                         state,
                         space,
                         None,
-                    )));
+                    );
+                    // The view may have changed only in a panel trimmed from the frame (#345).
+                    // Every other push goes out even unchanged: the app retries a selection
+                    // refused while the space's bindings load on the next `panels`.
+                    if !state.panels_view_only || last.as_ref() != Some(&push) {
+                        batch.push(DaemonMessage::Panels(push));
+                    }
                 }
             }
             if state.plugins_stale && state.watch_unanswered.is_none() && !plugins_answered {
@@ -9005,6 +9136,7 @@ fn panels_for(
         .or_insert_with(|| panels_body(panels, scheduler, settings, space, conn, now));
     offered.push((conn, space.clone(), announced.clone()));
     state.panels_loading_sent = *loading;
+    state.panels_sent = Some(body.clone());
     state.result_offers = body
         .panels
         .iter()
@@ -10262,6 +10394,70 @@ mod tests {
             rig.server.reread_host_trust();
             rig.server.accept_selection_changes();
             rig.server.release_selection_changes();
+        }
+
+        /// #345: while a watcher's writer is full it keeps an older offer, so it differs on
+        /// every pass. The other watchers are sent nothing for it.
+        #[tokio::test]
+        async fn a_slow_watcher_pushes_no_unchanged_panels_to_the_others() {
+            fn pass(rig: &mut Rig) -> bool {
+                let marked = rig.server.scheduler.take_wire_changes();
+                for space in &marked {
+                    rig.server.mark_announced(space);
+                }
+                rig.server.flush(rig.server.clock.now());
+                !marked.is_empty()
+            }
+            fn panels(writer: &mut HeldWriter) -> usize {
+                let mut count = 0;
+                while let Ok(command) = writer.queue.try_recv() {
+                    if let WriterCmd::Batch { messages, .. } = command {
+                        count += messages
+                            .iter()
+                            .filter(|message| matches!(message, DaemonMessage::Panels(_)))
+                            .count();
+                    }
+                }
+                count
+            }
+
+            let (mut rig, slow, mut slow_writer, _) = detail_writer_draw().await;
+            let other = rig.connect();
+            let mut other_writer = HeldWriter::attach(&mut rig, other);
+            rig.watch(other, 1);
+            rig.server.queue_layouts();
+            rig.server.flush(rig.server.clock.now());
+            for _ in 0..8 {
+                panels(&mut slow_writer);
+                panels(&mut other_writer);
+                if !pass(&mut rig) {
+                    break;
+                }
+            }
+            panels(&mut slow_writer);
+            panels(&mut other_writer);
+
+            hold_writer(&mut rig, slow, 30);
+            // The selection itself sends every watcher its panels once.
+            rig.select(slow, "7", combine_protocol::SelectionReason::Gesture);
+            pass(&mut rig);
+            panels(&mut other_writer);
+            for _ in 0..3 {
+                // A turn that changes nothing compares the views again.
+                rig.server.scheduler_dirty.insert(rig.space.clone());
+                rig.server.accept_selection_changes();
+                rig.server.release_selection_changes();
+                assert!(pass(&mut rig), "the slow watcher's view differs");
+                assert_eq!(panels(&mut other_writer), 0, "an unchanged list was pushed");
+            }
+
+            // Drained, the slow watcher is sent what it missed, once.
+            assert_eq!(panels(&mut slow_writer), 0);
+            rig.server.flush(rig.server.clock.now());
+            assert_eq!(panels(&mut slow_writer), 1);
+            pass(&mut rig);
+            assert_eq!(panels(&mut slow_writer), 0);
+            assert_eq!(panels(&mut other_writer), 0);
         }
 
         fn hold_writer(rig: &mut Rig, owner: ConnectionId, id: u64) {
@@ -11751,6 +11947,133 @@ mod tests {
             rig.server.flush(now);
             assert_writer_error(&writer.batch(), 12, ErrorCode::InvalidRequest);
             assert_eq!(related_held(&rig, owner), accepted);
+        }
+
+        /// Starts a layout reread, as the daemon's own layout write does when it comes back
+        /// through the watcher, then chooses `source` as request 3: it waits, unanswered.
+        async fn hold_related(
+            rig: &mut Rig,
+            owner: ConnectionId,
+            writer: &mut HeldWriter,
+            source: &SelectRelatedDetail,
+        ) {
+            settle_writer_idle(rig, writer).await;
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: LAYOUT_FILE.to_owned(),
+            });
+            assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+            let before = related_held(rig, owner);
+            writer_related(rig, owner, source, 3);
+            rig.server.settle().await.unwrap();
+            assert_eq!(related_held(rig, owner), before);
+            assert_eq!(rig.server.conns[&owner].detail.related.len(), 1);
+            let answers = drain_writer(writer);
+            assert!(
+                answers.iter().all(|message| !answers_related(message, 3)),
+                "{answers:?}"
+            );
+        }
+
+        fn answers_related(message: &DaemonMessage, request: u64) -> bool {
+            match message {
+                DaemonMessage::DetailRowSelected(reply) => reply.request == RequestId(request),
+                DaemonMessage::Error(error) => error.request == Some(RequestId(request)),
+                _ => false,
+            }
+        }
+
+        #[tokio::test]
+        async fn related_link_waits_for_a_layout_reread() {
+            let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+            hold_related(&mut rig, owner, &mut writer, &source).await;
+            // A second link, wrong whatever the layout says, keeps its place behind the first.
+            let mut absent = source.clone();
+            absent.related.index = 1;
+            writer_related(&mut rig, owner, &absent, 4);
+            finish_writer_reread(&mut rig).await;
+            let messages = drain_writer(&mut writer);
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Opened);
+            assert_writer_error(&messages, 4, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "8");
+            let detail = &rig.server.conns[&owner].detail;
+            assert_eq!(
+                detail.active.as_ref().unwrap().selection.request,
+                RequestId(3)
+            );
+            assert!(detail.related.is_empty());
+        }
+
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_is_checked_against_what_it_finds() {
+            for case in ["unplaced", "unreadable", "rewatched", "retired", "too long"] {
+                let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+                hold_related(&mut rig, owner, &mut writer, &source).await;
+                let before = related_held(&rig, owner);
+                let now = rig.server.clock.now();
+                match case {
+                    "unplaced" => {
+                        let status = rig.server.layouts.status(&rig.space).unwrap();
+                        let panel = PanelId::new("linked").unwrap();
+                        rig.server
+                            .layouts
+                            .mutate(
+                                owner,
+                                &rig.space,
+                                9,
+                                status.layout_revision,
+                                vec![LayoutOp::RemovePanel { panel }],
+                                now,
+                            )
+                            .unwrap();
+                        finish_writer_reread(&mut rig).await;
+                    }
+                    "unreadable" => {
+                        let failed = crate::core::LayoutRead::Failed("transient".to_owned());
+                        rig.server.layouts.apply_read(&rig.space, failed, now);
+                    }
+                    "rewatched" => rig.watch(owner, 9),
+                    "retired" => rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::RetireDetailModal(RetireDetailModal {
+                            space: rig.space.0.clone(),
+                            activation: RequestId(3),
+                        }),
+                    )),
+                    _ => {
+                        let state = rig.server.conns.get_mut(&owner).unwrap();
+                        state.detail.related[0].deadline = now;
+                    }
+                }
+                rig.server.settle().await.unwrap();
+                let messages = drain_writer(&mut writer);
+                assert_writer_error(&messages, 3, ErrorCode::InvalidRequest);
+                assert_eq!(related_held(&rig, owner), before, "{case}");
+                let detail = &rig.server.conns[&owner].detail;
+                assert!(detail.related.is_empty(), "{case}");
+                assert!(detail.active.is_none(), "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_gives_way_to_a_newer_gesture() {
+            let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+            hold_related(&mut rig, owner, &mut writer, &source).await;
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::SetSelection(SetSelection {
+                    request: RequestId(4),
+                    space: rig.space.0.clone(),
+                    key: "selected_issue".to_owned(),
+                    value: combine_protocol::SelectionJson::new(issue_row(9)["ref"].to_string())
+                        .unwrap(),
+                    reason: combine_protocol::SelectionReason::Gesture,
+                    expected: None,
+                }),
+            ));
+            finish_writer_reread(&mut rig).await;
+            assert_writer_error(&drain_writer(&mut writer), 3, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "9");
         }
 
         #[tokio::test]
