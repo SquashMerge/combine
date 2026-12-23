@@ -202,6 +202,42 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
     setDrag(null);
   };
 
+  /** Ends the block on text selection of the press on a bar that is held. */
+  const releaseSelection = useRef<() => void>(() => undefined);
+
+  /**
+   * A bar isn't selectable, but a pointer dragged from its empty part would still select the panel
+   * text it passes, whether or not that press can drag the tile. Selection is blocked only while the
+   * press is held: a release can go unseen once the window loses the focus, so that ends the block,
+   * and so does any new press.
+   */
+  const blockSelection = (pointer: number): void => {
+    releaseSelection.current();
+    const onSelectStart = (selection: Event): void => selection.preventDefault();
+    const end = (): void => {
+      window.removeEventListener('selectstart', onSelectStart, true);
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onEnd, true);
+      window.removeEventListener('pointercancel', onEnd, true);
+      window.removeEventListener('pointerdown', end, true);
+      window.removeEventListener('blur', end);
+    };
+    const onEnd = (event: globalThis.PointerEvent): void => {
+      if (event.pointerId === pointer) end();
+    };
+    // A move without the primary button: it was released somewhere that didn't say so.
+    const onMove = (event: globalThis.PointerEvent): void => {
+      if ((event.buttons & PRIMARY_HELD) === 0) onEnd(event);
+    };
+    window.addEventListener('selectstart', onSelectStart, true);
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onEnd, true);
+    window.addEventListener('pointercancel', onEnd, true);
+    window.addEventListener('pointerdown', end, true);
+    window.addEventListener('blur', end);
+    releaseSelection.current = end;
+  };
+
   const finishRef = useRef(finish);
   finishRef.current = finish;
   useEffect(() => {
@@ -210,6 +246,7 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
   useEffect(
     () => () => {
       if (gesture.current !== null) finishRef.current(gesture.current);
+      releaseSelection.current();
     },
     [],
   );
@@ -309,8 +346,9 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
 
   const barHandle: TileDrag['barHandle'] = (tile, shown, tabCount) => ({
     onPointerDown: (event) => {
-      if (!enabled || event.button !== 0 || shown === null || tabCount === 0) return;
-      if ((event.target as Element).closest(BAR_CONTROLS) !== null) return;
+      if (event.button !== 0 || (event.target as Element).closest(BAR_CONTROLS) !== null) return;
+      blockSelection(event.pointerId);
+      if (!enabled || shown === null || tabCount === 0) return;
       start({ kind: 'tile', tile, shown }, event);
     },
   });

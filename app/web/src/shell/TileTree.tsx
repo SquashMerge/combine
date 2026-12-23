@@ -37,6 +37,39 @@ function closeOpener(detail: number): CloseOpener {
   return detail === 0 ? 'key' : 'pointer';
 }
 
+const TILE_ACTION_PATHS = {
+  'split-right': 'M7 1.5v11',
+  'split-down': 'M1.5 7h11',
+  // Boxed, so it doesn't read as a tab's ×.
+  close: 'M4.75 4.75l4.5 4.5M9.25 4.75l-4.5 4.5',
+} as const;
+
+function TileActionIcon({ action }: { action: keyof typeof TILE_ACTION_PATHS }) {
+  return (
+    <svg
+      aria-hidden="true"
+      focusable="false"
+      width="14"
+      height="14"
+      viewBox="0 0 14 14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+    >
+      <rect x="1.5" y="1.5" width="11" height="11" rx="1.5" />
+      <path d={TILE_ACTION_PATHS[action]} />
+    </svg>
+  );
+}
+
+/** The title of a terminal tab's ×: it says the terminal keeps running only where the list shows that it is. */
+function removeTabTitle(entry: TerminalTabEntry): string {
+  const terminal = entry.kind === 'pinned' || entry.kind === 'follow-active' ? entry.terminal : null;
+  const running = terminal !== null && terminal.state !== 'exited' && terminal.state !== 'unknown';
+  return running ? 'Remove tab (the terminal keeps running)' : 'Remove tab';
+}
+
 const NO_ACTIVE_TERMINAL = 'No active terminal. Pick one in the rail.';
 const PENDING_TERMINALS = "Waiting for the host's terminal list…";
 const ALREADY_OPEN_TITLE = 'Already open in this layout';
@@ -396,7 +429,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                       type="button"
                       className="tab-close"
                       aria-label={`Close panel ${label}`}
-                      title={tabLockTitle ?? (pending ? 'Loading…' : 'Close panel')}
+                      title={tabLockTitle ?? (pending ? 'Loading…' : removeTabTitle(terminalTab))}
                       disabled={tabLocked || pending}
                       onClick={(event) => onCloseTab(node.id, panel, closeOpener(event.detail))}
                     >
@@ -464,32 +497,47 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
             );
           })}
         </div>
-        {panelPort !== undefined && onAddPanel !== undefined && (
+        <div className="tile-actions">
+          {panelPort !== undefined && onAddPanel !== undefined && (
+            <button
+              type="button"
+              className="tile-add"
+              aria-label="Add panel"
+              title={tabLockTitle ?? 'Add panel'}
+              disabled={tabLocked}
+              onClick={() => onAddPanel(node.id)}
+            >
+              +
+            </button>
+          )}
           <button
             type="button"
-            className="tile-add"
-            aria-label="Add panel"
-            title={tabLockTitle ?? 'Add panel'}
-            disabled={tabLocked}
-            onClick={() => onAddPanel(node.id)}
+            aria-label="Split right"
+            title={offlineTitle ?? 'Split right'}
+            disabled={offline !== null}
+            onClick={() => onSplit(node.id, 'h')}
           >
-            +
+            <TileActionIcon action="split-right" />
           </button>
-        )}
-        <button type="button" disabled={offline !== null} title={offlineTitle} onClick={() => onSplit(node.id, 'h')}>
-          Split right
-        </button>
-        <button type="button" disabled={offline !== null} title={offlineTitle} onClick={() => onSplit(node.id, 'v')}>
-          Split down
-        </button>
-        <button
-          type="button"
-          disabled={!closable || offline !== null}
-          title={offlineTitle}
-          onClick={() => onClose(node.id)}
-        >
-          Close tile
-        </button>
+          <button
+            type="button"
+            aria-label="Split down"
+            title={offlineTitle ?? 'Split down'}
+            disabled={offline !== null}
+            onClick={() => onSplit(node.id, 'v')}
+          >
+            <TileActionIcon action="split-down" />
+          </button>
+          <button
+            type="button"
+            aria-label="Close tile"
+            title={offlineTitle ?? 'Close tile'}
+            disabled={!closable || offline !== null}
+            onClick={() => onClose(node.id)}
+          >
+            <TileActionIcon action="close" />
+          </button>
+        </div>
       </div>
       <div className="tile-body" role="tabpanel">
         {active === null ? (

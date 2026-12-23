@@ -700,14 +700,28 @@ button[aria-current="true"] .read-only {
   min-width: 0;
 }
 
-.tile-bar > button,
+.tile-actions > button,
 .tile-bar .tab-wrap {
   flex: none;
   white-space: nowrap;
 }
 
-.tile-bar > button {
-  font-size: 12px;
+/* The bar's own buttons wrap as one group; they wrap among themselves only in a tile narrower than
+   the group. */
+.tile-actions {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* The buttons are all icons, so they are one size. The + and a tab's × are text glyphs, drawn larger
+   to weigh as much as the drawn icons beside them. */
+.tile-actions > button {
+  width: 34px;
+  padding: 0;
+  font-size: 16px;
 }
 
 .tile-bar [role="tab"] {
@@ -886,12 +900,24 @@ li[data-dimmed="true"] > .terminal-entry .name {
   width: 24px;
   height: 24px;
   padding: 0;
+  font-size: 16px;
 }
 
 .tab-close:hover:not(:disabled):not([aria-disabled="true"]),
 .tab-pin:hover:not(:disabled) {
   color: var(--text);
   background: var(--raised);
+}
+
+/* A tab's × shows while its tab is pointed at, the tab has the keyboard focus or the × has the focus,
+   however it got it: a dialog can hand it back after a click, and Enter would act on it. Hidden, it
+   keeps its space and its place in the Tab order and takes no click. Without hover (touch) it always
+   shows. */
+@media (hover: hover) {
+  .tab-wrap:not(:hover):not(:has(> [role="tab"]:focus-visible, > .tab-close:focus)) > .tab-close {
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
 .layout-offline {
