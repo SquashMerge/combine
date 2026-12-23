@@ -228,6 +228,10 @@ export function drawTable(
   let sort: TableSort | null = kept?.sort ?? null;
   if (kept !== undefined) filter.value = kept.query;
   let moved = kept?.moved ?? false;
+  /** A native table's columns are its session's, so its own layout is its sort and free text. */
+  const layoutNow = () => JSON.stringify([presentation === undefined ? null : ownView, sort, filter.value]);
+  /** The layout this table last took from its memory or wrote there. */
+  let ownLayout = layoutNow();
   // A native table keeps its own scroll while it lives: one created anew starts at a place only if
   // the user moved it there.
   let spot: RowPlace | null = presentation === undefined && !moved ? null : kept?.place ?? null;
@@ -1051,6 +1055,7 @@ export function drawTable(
       offset: index * ROW_HEIGHT - top,
       left: within(scroller.scrollLeft, scroller.scrollWidth - scroller.clientWidth),
       order: shownKeys,
+      ...(top < 1 ? { top: true as const } : {}),
     };
   }
 
@@ -1061,17 +1066,29 @@ export function drawTable(
     moved = true;
   }
 
-  /** Writes the layout and the position as they now are. A detached table writes nothing. */
-  function remember(): void {
+  /**
+   * Writes what this table changed. What it didn't stays as the memory holds it, which the records
+   * modal may have written since: the layout, and the position unless it was just read (`read`).
+   * A detached table writes nothing.
+   */
+  function remember(read = false): void {
     if (memory === undefined || inactive() || !root.isConnected) return;
     const columns = presentation === undefined ? null : draw.columns;
-    memory.write({ view: ownView, sort, query: filter.value, place: spot, moved }, columns);
+    const now = memory.read();
+    const text = layoutNow();
+    const layout = now === undefined || text !== ownLayout ? { view: ownView, sort, query: filter.value } : now;
+    ownLayout = text;
+    const position = now === undefined || read ? { place: spot, moved } : now;
+    memory.write(
+      { view: layout.view, sort: layout.sort, query: layout.query, place: position.place, moved: position.moved },
+      columns,
+    );
   }
 
   function record(next: RowPlace | null): void {
     spot = next;
     dirty = false;
-    remember();
+    remember(true);
   }
 
   /**
@@ -1111,14 +1128,15 @@ export function drawTable(
   function restore(target: RowPlace, returning: boolean): void {
     if (memory === undefined) return;
     const pending = returning ? memory.pending() : null;
-    const found = resolvePlace(target, shownKeys, pending);
+    const found = resolvePlace(target, shownKeys, pending, returning);
     if (found === null) {
       if (pending === 'more') scrollTo(0);
       paint(false);
       return;
     }
     scrollTo(
-      within(found.index * ROW_HEIGHT - target.offset, scroller.scrollHeight - scroller.clientHeight),
+      found.by === 'top' ? 0
+        : within(found.index * ROW_HEIGHT - target.offset, scroller.scrollHeight - scroller.clientHeight),
       within(target.left, scroller.scrollWidth - scroller.clientWidth),
     );
     // This height is now laid out, so the next draw doesn't take it as new and reveal the held row.
@@ -1130,7 +1148,7 @@ export function drawTable(
     if (returning) memory.back();
     // A row returned to keeps its own offset, which this height may not have let it reach. A newer
     // draw records what it shows.
-    record(!returning || found.by === 'index' ? onScreen()
+    record(!returning || found.by === 'index' || found.by === 'top' ? onScreen()
       : { ...target, key: shownKeys[found.index] ?? null, index: found.index, order: shownKeys });
   }
 
@@ -1410,6 +1428,7 @@ export function drawTable(
       // Drawn with another kind: what is on screen stays, so there is nothing to return to.
       memory = next.memory;
       memory.back();
+      ownLayout = '';
       dirty = true;
     }
     draw = next;
@@ -1458,6 +1477,7 @@ export function drawTable(
       sort = now.sort;
       filter.value = now.query;
       if (presentation !== undefined) ownView = now.view;
+      ownLayout = layoutNow();
       takeMoved(now);
       // After the state is taken, so a scroll not yet told keeps the late layout under it.
       readScroll();

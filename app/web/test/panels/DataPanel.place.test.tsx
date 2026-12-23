@@ -1019,3 +1019,59 @@ describe('what else a table keeps and counts', () => {
     expect(site.returning()).toBe(false);
   });
 });
+
+describe('a table read at the very top shows the newest rows when it comes back', () => {
+  const firstRow = () => rows().find((row) => parseFloat(row.style.top) - scroller().scrollTop === 0)
+    ?.firstElementChild?.textContent;
+  const newest = [...range(101, 103), ...range(1, 40)];
+
+  /** Read at the very top, having scrolled away and back. */
+  async function atTop(source: Source, first: Shown = {}) {
+    const panel = mount(source, first);
+    await panel.pull(range(1, 40));
+    await grid();
+    readFrom(12);
+    scroll(0);
+    return panel;
+  }
+
+  it.each(TABLES)('a_$table_table_at_the_very_top_returns_to_the_top', async ({ source }) => {
+    (await atTop(source)).unmount();
+    const back = mount(source);
+    await back.pull(newest);
+    await grid();
+    expect(scroller().scrollTop).toBe(0);
+    expect(firstRow()).toBe(title(101));
+    back.unmount();
+  });
+
+  it.each(TABLES)('a_$table_table_at_the_very_top_returns_to_the_top_after_a_new_session', async ({ source }) => {
+    const panel = await atTop(source);
+    panel.show({ connected: false });
+    panel.show({ connected: true, session: 2, resultId: '20' });
+    await panel.pull(newest);
+    await waitFor(() => expect(firstRow()).toBe(title(101)));
+    expect(scroller().scrollTop).toBe(0);
+  });
+
+  it('a_view_table_at_the_top_with_a_row_selected_and_sorted_returns_to_the_top', async () => {
+    const panel = await atTop(view(), { held: 2, resent: true });
+    fireEvent.click(titleHeader());
+    fireEvent.click(titleHeader());
+    scroll(0);
+    panel.unmount();
+    const back = mount(view());
+    await back.pull(newest);
+    await grid();
+    expect(scroller().scrollTop).toBe(0);
+    expect(firstRow()).toBe(title(103));
+  });
+
+  it('a_view_table_at_the_top_keeps_its_row_on_a_refresh_in_place', async () => {
+    const panel = await atTop(view());
+    panel.show({ resultId: '20' });
+    await panel.pull(newest);
+    await waitFor(() => expect(rowOf(101) ?? rowOf(1)).toBeDefined());
+    await waitFor(() => expect(offsetOf(1)).toBe(0));
+  });
+});

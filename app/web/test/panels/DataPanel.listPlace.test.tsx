@@ -743,3 +743,60 @@ describe('an unpaged list', () => {
     expect(list().scrollTop).toBe(0);
   });
 });
+
+describe('a list read at the very top shows the newest rows when it comes back', () => {
+  const newest = [...range(101, 103), ...range(1, 40)];
+  const KINDS = [{ list: 'paged', kind: PAGED_KIND }, { list: 'unpaged', kind: UNPAGED_KIND }];
+
+  /** Read at the very top, having scrolled away and back. */
+  async function atTop(kind: JsonObject, first: Shown = {}) {
+    const panel = mount(first, kind);
+    await panel.pull(range(1, 40));
+    await drawnList();
+    readFrom(12);
+    scroll(0);
+    return panel;
+  }
+
+  it.each(KINDS)('a_$list_list_at_the_very_top_returns_to_the_top', async ({ kind }) => {
+    (await atTop(kind)).unmount();
+    const back = mount({}, kind);
+    await back.pull(newest);
+    await drawnList();
+    expect(list().scrollTop).toBe(0);
+    expect(offsetOf(101)).toBe(0);
+  });
+
+  it.each(KINDS)('a_$list_list_at_the_very_top_returns_to_the_top_after_a_new_session', async ({ kind }) => {
+    const panel = await atTop(kind);
+    const before = list();
+    panel.show({ connected: false });
+    panel.show({ connected: true, session: 2, resultId: '20' });
+    await panel.pull(newest);
+    await waitFor(() => expect(list()).not.toBe(before));
+    expect(list().scrollTop).toBe(0);
+    expect(offsetOf(101)).toBe(0);
+  });
+
+  it('a_list_at_the_top_keeps_its_row_on_a_refresh_in_place', async () => {
+    const panel = await atTop(PAGED_KIND);
+    const before = list();
+    panel.show({ resultId: '20' });
+    await panel.pull(newest);
+    await waitFor(() => expect(list()).not.toBe(before));
+    expect(offsetOf(1)).toBe(0);
+  });
+
+  it('a_list_returned_to_the_top_stays_there_on_the_next_return', async () => {
+    (await atTop(PAGED_KIND)).unmount();
+    const second = mount();
+    await second.pull(newest);
+    await drawnList();
+    second.unmount();
+    const third = mount();
+    await third.pull([201, ...newest]);
+    await drawnList();
+    expect(list().scrollTop).toBe(0);
+    expect(offsetOf(201)).toBe(0);
+  });
+});

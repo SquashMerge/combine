@@ -34,7 +34,7 @@ const siteKey = (kind: string | null, path: string): string => JSON.stringify([k
 /** Whether two places are the same as stored; `order` is not stored. */
 function samePlace(a: RowPlace | null, b: RowPlace | null): boolean {
   if (a === null || b === null) return a === b;
-  return a.key === b.key && a.index === b.index && a.offset === b.offset && a.left === b.left;
+  return a.key === b.key && a.index === b.index && a.offset === b.offset && a.left === b.left && a.top === b.top;
 }
 
 /** A native table's columns are stored apart, so its view is no part of its site. */
@@ -190,8 +190,9 @@ export class PanelSites {
   private write(kind: string | null, path: string, next: SiteView, columns: readonly Column[] | null): void {
     const now = this.read(kind, path) ?? emptySite();
     const layout = layoutText(next, columns) !== layoutText(now, columns);
-    const position = next.moved !== now.moved || !samePlace(next.place, now.place)
-      || next.place?.order !== now.place?.order;
+    // A drawing the user never moved doesn't replace a place the user did, in another drawing.
+    const position = (next.moved || !now.moved) && (next.moved !== now.moved || !samePlace(next.place, now.place)
+      || next.place?.order !== now.place?.order);
     if (!layout && !position) return;
 
     const key = spaceKey(this.hostId, this.space);
@@ -213,7 +214,7 @@ export class PanelSites {
     if (position) written.position = { place: next.place, moved: next.moved, mount: this.mount };
     panel.sites.set(path, written);
 
-    const changed = layout || !samePlace(next.moved ? next.place : null, now.moved ? now.place : null);
+    const changed = layout || (position && !samePlace(next.moved ? next.place : null, now.moved ? now.place : null));
     // A site inside a list item is never stored.
     if (!changed || path.includes('/items/')) return;
     panel.unsent = true;

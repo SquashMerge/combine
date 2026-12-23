@@ -152,3 +152,24 @@ describe('the stored entry', () => {
     expect(Object.keys(both.sites as JsonObject)).toEqual(['']);
   });
 });
+
+describe('a place read at the very top', () => {
+  const place = { key: 'a', index: 0, offset: 0, left: 12, top: true as const };
+
+  it('goes_to_the_top_only_for_a_drawing_that_returns_to_it', () => {
+    const keys = ['new', 'a'];
+    expect(resolvePlace(place, keys, null, true)).toEqual({ index: 0, by: 'top' });
+    for (const pending of ['arriving', 'more'] as const) {
+      expect(resolvePlace(place, keys, pending, true)).toEqual({ index: 0, by: 'top' });
+    }
+    expect(resolvePlace(place, [], 'arriving', true)).toBeNull();
+    expect(resolvePlace(place, keys, null)).toEqual({ index: 1, by: 'key' });
+  });
+
+  it('is_stored_and_read_back', () => {
+    const site = { ...emptySite(), place, moved: true };
+    const stored = serializePanelView(null, new Map([['', { site, table: null }]]));
+    expect(stored).toMatchObject({ sites: { '': { place: { top: true } } } });
+    expect(parsePanelView(stored)!.sites.get('')!.site.place).toEqual(place);
+  });
+});
