@@ -19,11 +19,11 @@ use tokio::sync::mpsc::Sender;
 use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
-    sample_lines_json, CallerMatch, ClientRender, ConnectionId, EmitRefusal, EventLimits,
-    EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType, Kind, ListedKind,
-    PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginEventTopics,
-    PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller, SubscribeRefusal, Subscribed,
-    TokenBucket, TopicList,
+    sample_lines_json, CallSource, CallerMatch, ClientRender, ConnectionId, EmitRefusal,
+    EventLimits, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, EventType,
+    Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller,
+    SubscribeRefusal, Subscribed, TokenBucket, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
 use crate::model::{AgentSession, ContentHash, EventCursor, KindRef, Millis, SpaceId};
@@ -465,15 +465,10 @@ impl PanelApi for SpacePanels {
         &self,
         topic: &str,
         payload: &str,
-        terminal: Option<&TermId>,
+        source: &CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
-        self.handle.emit_from_mcp(
-            self.conn,
-            self.space.get(),
-            topic,
-            payload,
-            terminal.cloned(),
-        )
+        self.handle
+            .emit_from_mcp(self.conn, self.space.get(), topic, payload, source.clone())
     }
 
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
@@ -707,7 +702,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: Option<&TermId>,
+            _: &CallSource,
         ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
             self.note(Ok(Ok(EventCursor { epoch: 7, seq: 1 })))
         }

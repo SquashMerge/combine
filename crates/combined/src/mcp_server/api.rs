@@ -6,11 +6,11 @@ use combine_protocol::{DroppedNotice, TermId};
 
 use super::CancelKey;
 use crate::core::{
-    ClientRender, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
-    EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus,
-    SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal, StatusSelector,
-    SubscribeRefusal, Subscribed, TopicList,
+    CallSource, ClientRender, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal,
+    EventStreamSpec, EventType, Kind, ListedKind, PanelApiError, PanelCreate, PanelList,
+    PanelUpdate, PanelView, PluginEventTopics, PluginPanelStatus, RefreshRefusal, Refreshed,
+    SelectedPanelStatus, SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal,
+    StatusSelector, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::model::{AgentSession, EventCursor, KindRef};
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
@@ -69,7 +69,7 @@ pub trait PanelApi {
         &self,
         _topic: &str,
         _payload: &str,
-        _terminal: Option<&TermId>,
+        _source: &CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
