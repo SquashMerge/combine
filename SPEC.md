@@ -1,10 +1,18 @@
-# Combine — Spec (rev 159)
+# Combine — Spec (rev 160)
 
 Updated 2026-12-23
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 159 (#302, #345, #389, #399, #432, #457: small daemon and tool fixes):**
+
+- **Panel folders.** A live panel whose folder is replaced by a symlink is dropped, as a deleted folder's panel is. A push caused only by one connection's own view goes to that connection alone, and is skipped when it repeats the last one.
+- **Related links.** A link clicked while the daemon rereads the layout waits up to 5 seconds and is checked again, instead of being refused.
+- **Agent inboxes.** The terminal's space always counts as in use; the caller's folder counts once a stamped call has acted there. The program of a terminal that moved to another space is remembered.
+- **The herdr-core run.** A keeper process owns each isolated core. It stops the core and removes the scratch folder when the run ends or is killed.
+- **Release builds.** The daemon is built from the packages its third-party notices list.
 
 **Changes from rev 158 (#380, first part: reading Markdown):**
 
