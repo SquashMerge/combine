@@ -1,10 +1,15 @@
-# Combine — Spec (rev 161)
+# Combine — Spec (rev 162)
 
 Updated 2026-12-23
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 161 (#447, #461: later pages and long code lines):**
+
+- **Later pages.** A refused page pull counts only under the target generation it was sent under; after that the page is pulled again.
+- **Code left plain.** A code block with a line over 2,000 characters, or with words too costly to highlight, is drawn without colours, so it can't freeze the window.
 
 **Changes from rev 160 (#380: find in a Markdown panel):**
 
@@ -2573,7 +2578,7 @@ A panel is a loader (optional JS, run in the daemon) that produces data, plus a 
   - **Bare links.** Only an `http://` or `https://` URL written out becomes a link, without its closing punctuation. linkify-it's `fuzzyLink`, `fuzzyEmail` and `fuzzyIP` are off and its `ftp:`, `mailto:` and `//` schemes removed, so `SPEC.md`, `example.com` and an email address stay text. A bare link, and one in angle brackets, shows its URL as written: punycode and percent escapes aren't decoded, so a lookalike domain or a direction override can't hide where it goes. It passes the sanitizer's link rule below like any other.
   - **Task lists.** A list item whose text starts with `[ ]`, `[x]` or `[X]` and a space is drawn with a box, `☐` or `☑`, in place of the marker, and in a bulleted list in place of the bullet too. The box is a `span`, not an `input`, which the sanitizer still removes: it is read-only and takes no focus. After sanitizing it gets `role="img"` and the label `Done` or `Not done`. An escaped marker, or one in code, stays as written.
   - **Code.** Fenced code is highlighted by highlight.js core with bash, c, cpp, css, diff, dockerfile, go, java, javascript, json, markdown, python, rust, sql, swift, toml (the `ini` grammar), typescript, xml (HTML too) and yaml, under those names and the aliases each grammar brings (`js`, `ts`, `py`, `rs`, `sh`, `yml`, `golang`, `c++`, `html`, `md`, `docker` and so on), plus `shell` and `console` for bash. Any other language, and any block that fails to highlight, is escaped.
-  - **Code left plain.** Highlighting runs on the app's only thread, and some grammars take time that grows with the square of a line's or a word's length. So a block is escaped without colours when one of its lines is over 2,000 UTF-16 units, or when its words would take the document over its word budget of 10,000,000. A word is a run of letters, digits, `_`, `$`, `.`, `-` and non-ASCII characters, and costs its length times its length with the blank space after it; a block that doesn't fit spends nothing, so a later block can still have colours. Ordinary code stays well under both limits up to the source limit. A `toml` key is matched on one line only, as TOML requires: the `ini` grammar's own pattern runs on across lines.
+  - **Code left plain.** Highlighting runs on the app's only thread, and some grammars take time that grows with the square of a line's or a word's length. So a block is escaped without colours when one of its lines is over 2,000 UTF-16 units, or when its words would take the document over its word budget of 10,000,000. A word is a run of letters, digits, `_`, `$`, `.`, `-` and non-ASCII characters, and costs its length times its length with the blank space after it; a block that doesn't fit spends nothing, so a later block can still have colours. Ordinary code stays well under the word budget up to the source limit; a file with one very long line goes plain. A `toml` key is matched on one line only, as TOML requires: the `ini` grammar's own pattern runs on across lines.
 - **Sanitizing.** Both outputs go through DOMPurify with an SVG profile and an HTML profile, and the hooks below apply to both.
   - The SVG profile is `USE_PROFILES: { svg: true }` with no filter primitives and `ADD_ATTR: ['role']`. The HTML profile is an allowlist of text, list, table, `a` and `img` elements.
   - `foreignObject`, `style` and `script` are forbidden. `data-*` attributes are dropped.
