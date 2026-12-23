@@ -111,3 +111,46 @@ lane_hc_socket() {
     XDG_CONFIG_HOME="$LANE_ROOT/config" XDG_RUNTIME_DIR="$LANE_ROOT/run" \
     SHELL=/bin/zsh ZDOTDIR="$LANE_ROOT/zdot" HC_SOCKET="$LANE_SOCKET" "$LANE_HC" "$@"
 }
+
+# The keeper (tools/herdr-core-keeper/keeper.py) owns a lane's core: it starts it, pins its id,
+# and stops it and removes the root when the lane asks or is gone, however the lane ended.
+#
+# lane_keeper_start REPO PYTHON DEFAULT_IDS: starts the keeper on LANE_ROOT, LANE_SESSION and
+# LANE_SOCKET as this script's own child, and waits for the pin. Sets lane_keeper_pid and
+# lane_pin; lane_pin stays empty when the keeper gave up. Holds the write end of LANE_ROOT/alive
+# on descriptor 9, which the test binary inherits, until lane_keeper_stop. The caller's INT and
+# TERM traps must be `exit 130` and `exit 143`, as restored here.
+lane_keeper_start() {
+  lane_pin=
+  mkfifo -m 600 "$LANE_ROOT/alive" || return 1
+  exec 9<>"$LANE_ROOT/alive"
+  # Held until lane_keeper_pid names the keeper, so teardown always knows it.
+  lane_interrupted=
+  trap 'lane_interrupted=130' INT
+  trap 'lane_interrupted=143' TERM
+  "$2" -I -B "$1/tools/herdr-core-keeper/keeper.py" "$1/tools/herdr-core-lane.sh" "$$" \
+    "$LANE_ROOT" "$LANE_SESSION" "$LANE_SOCKET" "$LANE_HC" "$3" 9>&- </dev/null &
+  lane_keeper_pid=$!
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [ -z "$lane_interrupted" ] || exit "$lane_interrupted"
+  # The keeper's own deadlines bound this.
+  while [ ! -f "$LANE_ROOT/pin" ] && lane_keeper_running; do sleep 0.1; done
+  if [ -f "$LANE_ROOT/pin" ]; then lane_pin=$(cat "$LANE_ROOT/pin"); fi
+}
+
+lane_keeper_running() {
+  case $(ps -o stat= -p "$lane_keeper_pid" 2>/dev/null | tr -d ' ') in
+    '' | Z*) return 1 ;;
+  esac
+}
+
+# lane_keeper_stop [REASON]: asks the keeper to stop the core and remove the root, or with a
+# REASON to keep the root, and waits for it. Succeeds only when the root is gone; the keeper has
+# said why otherwise. Safe to call again after an interrupt.
+lane_keeper_stop() {
+  exec 9>&-
+  { printf '%s' "${1:-}" >"$LANE_ROOT/stop.new" && mv "$LANE_ROOT/stop.new" "$LANE_ROOT/stop"; } 2>/dev/null || true
+  wait "$lane_keeper_pid" 2>/dev/null || true
+  [ ! -e "$LANE_ROOT" ]
+}
