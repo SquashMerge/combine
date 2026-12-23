@@ -5887,11 +5887,10 @@ impl Server {
 
     /// Appends the built-in events core derived, each to its own space.
     /// Tells the scheduler which spaces are in use: listed, watched by a client (its layout and
-    /// panels), the space of an open MCP channel and the folder its stamped calls act in, the
-    /// space of an event subscription, or the
-    /// space an open event stream was opened in (which it keeps when its channel follows its
-    /// terminal elsewhere). Every other space's interval and event-triggered runs wait until it
-    /// is used again.
+    /// panels), the space of an open MCP channel and the folder a stamped call of it acted in,
+    /// the space of an event subscription, or the space an open event stream was opened in
+    /// (which it keeps when its channel follows its terminal elsewhere). Every other space's
+    /// interval and event-triggered runs wait until it is used again.
     fn mark_active_spaces(&mut self) {
         let mut active: BTreeSet<SpaceId> = self.terminals.space_ids().into_iter().collect();
         active.extend(self.layouts.watched_spaces().cloned());
@@ -5905,7 +5904,7 @@ impl Server {
             self.conns
                 .values()
                 .filter_map(|state| state.mcp.as_ref())
-                .filter_map(McpLink::stamped_folder),
+                .filter_map(McpLink::visited),
         );
         active.extend(self.delivery.subscribed_spaces().cloned());
         active.extend(self.event_streams.spaces());
