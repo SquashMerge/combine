@@ -538,14 +538,14 @@ impl SelectionStore {
         &self,
         space: &SpaceId,
         key: &str,
-        root: &crate::model::SplitNode,
+        layout: &crate::model::SpaceLayout,
         panels: &PanelStore,
         compatible: impl Fn(&str) -> Option<bool>,
     ) -> Option<bool> {
         use crate::model::SplitNode;
         let state = self.spaces.get(space)?;
         let mut unknown = false;
-        let mut nodes = vec![root];
+        let mut nodes: Vec<&SplitNode> = layout.tabs.iter().map(|tab| &tab.root).collect();
         while let Some(node) = nodes.pop() {
             match node {
                 SplitNode::Split(split) => nodes.extend([split.a.as_ref(), split.b.as_ref()]),

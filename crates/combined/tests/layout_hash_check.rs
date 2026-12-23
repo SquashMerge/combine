@@ -134,7 +134,9 @@ impl Env {
         let bytes = self.memory.bytes(&self.space, LAYOUT_FILE).unwrap();
         match parse_layout(&serde_json::from_slice(&bytes).unwrap())
             .unwrap()
+            .tabs[0]
             .root
+            .clone()
         {
             SplitNode::Split(split) => split.ratio,
             SplitNode::Tile(_) => panic!("the root is a tile"),

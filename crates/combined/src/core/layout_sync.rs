@@ -16,10 +16,12 @@ use combine_protocol as wire;
 use crate::core::effects::ConnectionId;
 use crate::core::layout::{
     apply_ops, default_layout, diff_fields, encode_layout, identity_origins, parse_layout,
-    tile_holding, validate_layout, FieldPath, LayoutError, LayoutOp, Origins, LAYOUT_MAX_BYTES,
+    tile_holding, validate_layout, AppliedOps, FieldPath, LayoutError, LayoutOp, OpReach, Origins,
+    LAYOUT_MAX_BYTES,
 };
 use crate::model::{
-    ContentHash, LayoutRevision, Millis, PanelId, SpaceId, SpaceLayout, SplitDir, SplitNode, TileId,
+    ContentHash, LayoutRevision, LayoutTabId, Millis, PanelId, SpaceId, SpaceLayout, SplitDir,
+    SplitNode, TileId,
 };
 use crate::ports::{StoreError, StoredFile, WriteOutcome};
 
@@ -201,8 +203,9 @@ pub const MAX_WIRE_OPS: usize = 32;
 /// The file a space's layout lives in, relative to `<space>/.workspace/`.
 pub const LAYOUT_FILE: &str = "layout.json";
 
-/// The wire form of a space's layout for its clients. Only the tile tree is projected, without
-/// unknown keys. It fails only on a ratio the wire can't carry, which a validated layout never holds.
+/// The wire form of a space's layout for its clients. Only the first tab's tile tree is
+/// projected, without unknown keys. It fails only on a layout without tabs or a ratio the wire
+/// can't carry, which a validated layout never holds.
 pub fn layout_snapshot(
     space: &SpaceId,
     status: &SpaceLayoutStatus,
@@ -210,7 +213,7 @@ pub fn layout_snapshot(
     Ok(wire::LayoutSnapshot {
         space: space.0.clone(),
         layout_revision: status.layout_revision.0,
-        root: wire_node(&status.layout.root)?,
+        root: wire_node(&status.layout.tabs.first().ok_or(LayoutError::NoTabs)?.root)?,
         read_only: status.read_only,
         error: status.error.clone(),
         dropped: status.dropped.as_ref().map(dropped_notice),
@@ -281,6 +284,7 @@ fn op_from_wire(op: wire::LayoutOp) -> Result<LayoutOp, String> {
             index,
         } => LayoutOp::MovePanel {
             panel: panel(p)?,
+            from: None,
             to_tile: tile(to_tile)?,
             index: usize::try_from(index).unwrap_or(usize::MAX),
         },
@@ -308,7 +312,10 @@ fn op_from_wire(op: wire::LayoutOp) -> Result<LayoutOp, String> {
             tile: t.map(tile).transpose()?,
             activate: true,
         },
-        wire::LayoutOp::RemovePanel { panel: p } => LayoutOp::RemovePanel { panel: panel(p)? },
+        wire::LayoutOp::RemovePanel { panel: p } => LayoutOp::RemovePanel {
+            panel: panel(p)?,
+            tile: None,
+        },
     })
 }
 
@@ -355,20 +362,16 @@ struct SpaceError {
 struct TimedOp {
     op: LayoutOp,
     at: Millis,
+    /// What the op reached when last applied, its fields in the coordinates of `disk`.
+    reach: OpReach,
 }
 
 #[derive(Debug, Clone)]
 struct Pending {
     ops: Vec<TimedOp>,
-    /// Fields the ops touch, in the coordinates of `disk`.
-    touched: BTreeSet<FieldPath>,
 }
 
 impl Pending {
-    fn plain_ops(&self) -> Vec<LayoutOp> {
-        self.ops.iter().map(|timed| timed.op.clone()).collect()
-    }
-
     fn first_at(&self) -> Option<Millis> {
         self.ops.first().map(|timed| timed.at)
     }
@@ -457,12 +460,11 @@ impl SpaceState {
 
     /// Both the file as last read or written and the held tree hold `panel`.
     fn settled(&self, panel: &PanelId) -> bool {
-        tile_holding(&self.disk.root, panel).is_some()
-            && tile_holding(&self.current.root, panel).is_some()
+        tile_holding(&self.disk, panel).is_some() && self.holds(panel)
     }
 
     fn holds(&self, panel: &PanelId) -> bool {
-        tile_holding(&self.current.root, panel).is_some()
+        tile_holding(&self.current, panel).is_some()
     }
 
     /// Applies one daemon op to the held tree and queues it like a client change, but never
@@ -473,20 +475,24 @@ impl SpaceState {
         };
         self.current = applied.layout;
         self.origins = applied.origins;
-        let timed = TimedOp { op, at: now };
+        self.queue(vec![op], applied.reach, now);
+        true
+    }
+
+    /// Appends ops that were just applied to the held tree to the pending batch.
+    fn queue(&mut self, ops: Vec<LayoutOp>, reach: Vec<OpReach>, at: Millis) {
+        let timed = ops
+            .into_iter()
+            .zip(reach)
+            .map(|(op, reach)| TimedOp { op, at, reach });
         match &mut self.pending {
-            Some(pending) => {
-                pending.ops.push(timed);
-                pending.touched.extend(applied.touched);
-            }
+            Some(pending) => pending.ops.extend(timed),
             None => {
                 self.pending = Some(Pending {
-                    ops: vec![timed],
-                    touched: applied.touched,
+                    ops: timed.collect(),
                 });
             }
         }
-        true
     }
 
     /// Removals first, then placements in creation order. Applies nothing unless the layout is
@@ -498,7 +504,7 @@ impl SpaceState {
         let mut applied = false;
         for panel in std::mem::take(&mut self.unplacing) {
             if self.holds(&panel) {
-                applied |= self.apply_daemon_op(LayoutOp::RemovePanel { panel }, now);
+                applied |= self.apply_daemon_op(LayoutOp::RemovePanel { panel, tile: None }, now);
             }
         }
         for mut placement in std::mem::take(&mut self.placements) {
@@ -671,7 +677,8 @@ impl SpaceState {
         }
     }
 
-    /// Moves the pending ops onto an outside edit, or drops them when they conflict with it.
+    /// Moves the pending ops onto an outside edit. When they don't all survive it, the ones
+    /// that share no layout tab with a conflicting op are kept, and the rest are dropped.
     fn rebase(&mut self, new: SpaceLayout) {
         let Some(pending) = self.pending.take() else {
             self.origins = identity_origins(&new);
@@ -680,35 +687,61 @@ impl SpaceState {
             return;
         };
         let changed = diff_fields(&self.disk, &new);
-        let overlap: BTreeSet<FieldPath> =
-            pending.touched.intersection(&changed).cloned().collect();
-        let replay = if overlap.is_empty() {
-            apply_ops(&new, &identity_origins(&new), &pending.plain_ops()).ok()
-        } else {
-            None
-        };
-        match replay {
-            Some(applied) => {
+        let overlap: BTreeSet<FieldPath> = pending
+            .ops
+            .iter()
+            .flat_map(|timed| &timed.reach.touched)
+            .filter(|field| changed.contains(field))
+            .cloned()
+            .collect();
+        let total = pending.ops.len();
+        let mut keep = vec![true; total];
+        let mut replayed = None;
+        if overlap.is_empty() {
+            replayed = replay(&new, &pending.ops, &keep);
+        }
+        if replayed.is_none() {
+            keep = surviving(&new, &changed, &pending.ops);
+            replayed = replay(&new, &pending.ops, &keep);
+        }
+        if replayed.is_none() {
+            keep = vec![false; total];
+        }
+        let survivors = keep.iter().filter(|kept| **kept).count();
+        if let Some(writing) = &mut self.writing {
+            writing.op_count = keep
+                .iter()
+                .take(writing.op_count)
+                .filter(|kept| **kept)
+                .count();
+            writing.cut_off |= survivors == 0;
+        }
+        if survivors < total {
+            self.dropped = Some(DroppedBatch {
+                op_count: total - survivors,
+                fields: if overlap.is_empty() { changed } else { overlap },
+            });
+        }
+        match replayed {
+            Some(applied) if survivors > 0 => {
+                let ops = pending
+                    .ops
+                    .into_iter()
+                    .zip(keep)
+                    .filter_map(|(timed, kept)| kept.then_some(timed))
+                    .zip(applied.reach)
+                    .map(|(timed, reach)| TimedOp { reach, ..timed })
+                    .collect();
                 self.disk = new;
                 self.current = applied.layout;
                 self.origins = applied.origins;
-                self.pending = Some(Pending {
-                    ops: pending.ops,
-                    touched: applied.touched,
-                });
+                self.pending = Some(Pending { ops });
             }
-            None => {
-                self.dropped = Some(DroppedBatch {
-                    op_count: pending.ops.len(),
-                    fields: if overlap.is_empty() { changed } else { overlap },
-                });
+            _ => {
                 self.origins = identity_origins(&new);
                 self.disk = new.clone();
                 self.current = new;
                 self.deadline = None;
-                if let Some(writing) = &mut self.writing {
-                    writing.cut_off = true;
-                }
             }
         }
     }
@@ -794,10 +827,12 @@ impl SpaceState {
             Ok(applied) => {
                 self.current = applied.layout;
                 self.origins = applied.origins;
-                self.pending = Some(Pending {
-                    ops: remaining,
-                    touched: applied.touched,
-                });
+                let ops = remaining
+                    .into_iter()
+                    .zip(applied.reach)
+                    .map(|(timed, reach)| TimedOp { reach, ..timed })
+                    .collect();
+                self.pending = Some(Pending { ops });
                 self.arm_deadline(now, timing);
             }
             Err(_) => {
@@ -809,6 +844,64 @@ impl SpaceState {
         }
         self.current != before
     }
+}
+
+/// The ops `keep` marks, replayed in their original order on `new`.
+fn replay(new: &SpaceLayout, ops: &[TimedOp], keep: &[bool]) -> Option<AppliedOps> {
+    let kept: Vec<LayoutOp> = ops
+        .iter()
+        .zip(keep)
+        .filter(|(_, kept)| **kept)
+        .map(|(timed, _)| timed.op.clone())
+        .collect();
+    apply_ops(new, &identity_origins(new), &kept).ok()
+}
+
+/// Which ops survive an outside edit, group by group: a group is dropped when one of its ops
+/// touches a changed field, or when its ops don't apply on top of the groups kept before it.
+fn surviving(new: &SpaceLayout, changed: &BTreeSet<FieldPath>, ops: &[TimedOp]) -> Vec<bool> {
+    let mut keep = vec![false; ops.len()];
+    let mut layout = new.clone();
+    let mut origins = identity_origins(new);
+    for group in tab_groups(ops) {
+        if group
+            .iter()
+            .any(|&index| !ops[index].reach.touched.is_disjoint(changed))
+        {
+            continue;
+        }
+        let plain: Vec<LayoutOp> = group.iter().map(|&index| ops[index].op.clone()).collect();
+        let Ok(applied) = apply_ops(&layout, &origins, &plain) else {
+            continue;
+        };
+        layout = applied.layout;
+        origins = applied.origins;
+        group.into_iter().for_each(|index| keep[index] = true);
+    }
+    keep
+}
+
+/// The positions of the ops, grouped so that ops naming the same layout tab, directly or
+/// through another op, are together. Each group is in order, and so are their first ops.
+fn tab_groups(ops: &[TimedOp]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(BTreeSet<&LayoutTabId>, Vec<usize>)> = Vec::new();
+    for (index, timed) in ops.iter().enumerate() {
+        let mut tabs: BTreeSet<&LayoutTabId> = timed.reach.tabs.iter().collect();
+        let mut members = vec![index];
+        groups.retain_mut(|(named, held)| {
+            let apart = named.is_disjoint(&tabs);
+            if !apart {
+                tabs.append(named);
+                members.append(held);
+            }
+            apart
+        });
+        members.sort_unstable();
+        groups.push((tabs, members));
+    }
+    let mut groups: Vec<Vec<usize>> = groups.into_iter().map(|(_, members)| members).collect();
+    groups.sort_unstable();
+    groups
 }
 
 fn parse_bytes(bytes: &[u8]) -> Result<SpaceLayout, LayoutError> {
@@ -938,6 +1031,7 @@ impl Layouts {
                 applied = state.apply_daemon_op(
                     LayoutOp::RemovePanel {
                         panel: panel.clone(),
+                        tile: None,
                     },
                     now,
                 );
@@ -951,6 +1045,7 @@ impl Layouts {
                 applied = state.apply_daemon_op(
                     LayoutOp::RemovePanel {
                         panel: panel.clone(),
+                        tile: None,
                     },
                     now,
                 );
@@ -1113,19 +1208,7 @@ impl Layouts {
             .collect();
         state.current = applied.layout;
         state.origins = applied.origins;
-        let timed = ops.into_iter().map(|op| TimedOp { op, at: now });
-        match &mut state.pending {
-            Some(pending) => {
-                pending.ops.extend(timed);
-                pending.touched.extend(applied.touched);
-            }
-            None => {
-                state.pending = Some(Pending {
-                    ops: timed.collect(),
-                    touched: applied.touched,
-                });
-            }
-        }
+        state.queue(ops, applied.reach, now);
         state.dropped = None;
         let ended: Vec<PanelId> = held_before
             .into_iter()

@@ -107,8 +107,9 @@ pub use kinds::{
 };
 pub use layout::{
     apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,
-    parse_layout, target_tile, tile_holding, touched_with_origins, validate_layout, AppliedOps,
-    FieldPath, LayoutError, LayoutOp, Origins, SplitKey, LAYOUT_MAX_BYTES, LAYOUT_MAX_DEPTH,
+    parse_layout, tab_tile_holding, target_tile, tile_holding, touched_with_origins,
+    validate_layout, AppliedOps, FieldPath, LayoutError, LayoutOp, OpReach, Origins, SplitKey,
+    LAYOUT_MAX_BYTES, LAYOUT_MAX_DEPTH, LAYOUT_MAX_TABS, LAYOUT_TAB_NAME_MAX_BYTES,
 };
 pub use layout_sync::{
     dropped_notice, layout_snapshot, ops_from_wire, DroppedBatch, LayoutEffect, LayoutRead,

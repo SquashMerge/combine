@@ -122,6 +122,7 @@ fn every_wire_op_converts() {
     assert_eq!(
         ops[2],
         LayoutOp::MovePanel {
+            from: None,
             panel: p("p1"),
             to_tile: t("b"),
             index: 2,
@@ -245,7 +246,10 @@ fn add_panel_and_remove_panel_convert() {
                 tile: None,
                 activate: true,
             },
-            LayoutOp::RemovePanel { panel: p("p") },
+            LayoutOp::RemovePanel {
+                panel: p("p"),
+                tile: None
+            },
         ]
     );
     let bad = ops_from_wire(vec![wire::LayoutOp::AddPanel {
