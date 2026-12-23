@@ -44,8 +44,8 @@ function laidOut(row: HTMLElement): number {
   return title + header + height + (row.querySelector('.combine-view__diff-more') === null ? 0 : 36);
 }
 
-function sizes(height = HEIGHT) {
-  return geometry({ height, size: (_index, row) => laidOut(row) });
+function sizes(height = HEIGHT, clamp = false) {
+  return geometry({ height, clamp, size: (_index, row) => laidOut(row) });
 }
 
 function show(records: readonly unknown[], view: unknown = LIST, interaction?: ViewInteraction) {
@@ -147,6 +147,48 @@ it('9a: leaves a key or a click the View gave an action to that action', () => {
   ]);
 });
 
+it('9a: folds by its keys on greyed content, which runs no action', () => {
+  sizes();
+  const send = vi.fn();
+  render(show([file(0)], { node: 'list', item: FILE, on: { key: { x: [{ type: 'copy', value: '/path' }] } } },
+    { enabled: () => false, send }));
+  act(() => row(0).focus());
+  key(row(0), 'ArrowLeft');
+  expect(header(0).getAttribute('aria-expanded')).toBe('false');
+  key(row(0), 'Enter');
+  expect(header(0).getAttribute('aria-expanded')).toBe('true');
+  key(row(0), 'x');
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('9a: makes the header a tab stop of the active row where the row is not a lone file', () => {
+  sizes();
+  const view = { node: 'list', item: { node: 'stack', children: [{ node: 'text', value: '/path' }, FILE] } };
+  render(show([file(0, 600), file(1, 600)], view));
+  expect([header(0).tabIndex, header(1).tabIndex]).toEqual([0, -1]);
+  expect(header(0).getAttribute('aria-expanded')).toBe('false');
+  act(() => header(0).focus());
+  // A button's Enter and Space reach it as a click, and leave the focus on it.
+  fireEvent.click(header(0));
+  expect(header(0).getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement).toBe(header(0));
+});
+
+it('11: measures the sideways range anew when a file\'s lines change', () => {
+  sizes();
+  vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockImplementation(function (this: Element) {
+    return this.classList.contains('combine-view__diff-text') ? this.textContent!.length * 20 : 0;
+  });
+  const { rerender } = render(show([file(0, 1, { patch: added(1, 'x'.repeat(150)) })]));
+  const range = () => parseFloat(
+    /\+ (\d+)px/.exec(row(0).querySelector<HTMLElement>('.combine-view__diff-scroll > div')?.style.width ?? '')?.[1] ?? '0',
+  );
+  expect(range()).toBeGreaterThan(2_000);
+  rerender(show([file(0, 1, { patch: added(1, 'x'.repeat(60)) })]));
+  expect(range()).toBeGreaterThan(0);
+  expect(range()).toBeLessThan(1_000);
+});
+
 it('10: leaves a large file folded and never parses it', () => {
   sizes();
   render(show([file(0), file(1, 501), file(2, 499)]));
@@ -215,6 +257,35 @@ it('12: folds and unfolds all files mid-file, with the scroll range right at onc
   expect(screen.getByText('30 files')).toBeTruthy();
 });
 
+/** 100 files, far more than fill the panel folded, with the reader taken to the 41st's header. */
+function atFortieth() {
+  sizes(HEIGHT, true);
+  render(show(Array.from({ length: 100 }, (_, i) => file(i, 100))));
+  // Twice: the first move mounts and measures the rows that place the file.
+  for (let pass = 0; pass < 2; pass += 1) scroll(40 * fileHeight);
+  scroll(top(row(40)));
+}
+
+const foldAll = () => fireEvent.click(screen.getByRole('button', { name: 'Fold all files' }));
+
+it('12: folds one file from under its header, then all, and keeps that file at the top', () => {
+  atFortieth();
+  scroll(top(row(40)) + 900);
+  fireEvent.click(header(40));
+  expect(viewport().scrollTop).toBe(top(row(40)));
+  foldAll();
+  expect(viewport().scrollTop).toBe(40 * 28);
+  expect(top(row(40))).toBe(40 * 28);
+});
+
+it('12: folds all with a file\'s header exactly at the top, and keeps that file there', () => {
+  atFortieth();
+  expect(viewport().scrollTop).toBe(top(row(40)));
+  foldAll();
+  expect(viewport().scrollTop).toBe(40 * 28);
+  expect(top(row(40))).toBe(40 * 28);
+});
+
 it('16: says at once that a cut file is partly loaded, and draws the cut row after the last step', () => {
   sizes();
   render(show([file(0, 700, { truncated: true })]));
@@ -270,8 +341,24 @@ it('30: copies the code of a selection, never its numbers, signs or notes', () =
   expect(copied(code(rows[0]!))).toBe('ne\ntwo\n2\nthr');
   act(() => document.getSelection()!.removeAllRanges());
   expect(copied(code(rows[0]!))).toBeUndefined();
+});
+
+it('30: copies as the browser does when neither end of the selection is inside a diff', () => {
+  sizes();
+  const outside = [document.createElement('p'), document.createElement('p')] as const;
+  outside[0].textContent = 'above the panel';
+  outside[1].textContent = 'below the panel';
+  document.body.prepend(outside[0]);
+  render(show([file(0, 2)]));
+  document.body.append(outside[1]);
+  select(outside[0].firstChild!, outside[1].firstChild!);
+  expect(copied(outside[0])).toBeUndefined();
   act(() => document.getSelection()!.selectAllChildren(document.body));
-  expect(copied(document.body)).toBe('one\ntwo\n2\nthree');
+  expect(copied(document.body)).toBeUndefined();
+  // One end inside is enough.
+  select(code(lineRows()[1]!), outside[1].firstChild!);
+  expect(copied(code(lineRows()[1]!))).toBe('line 2');
+  for (const element of outside) element.remove();
 });
 
 it('30: keeps the rows and chunks at a selection\'s ends mounted, and lets the buttons work', () => {

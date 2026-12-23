@@ -30,6 +30,8 @@ export interface Near {
 export interface DiffRowValue {
   /** The row is the list's active one, whose controls are tab stops. */
   active: boolean;
+  /** The row is a file the list folds by its keys, so its header button is no tab stop. */
+  fileRow: boolean;
   /** The list's width in a list that fills its panel; null where a diff measures its own box. */
   width: number | null;
   /** The part of this row near the viewport, or null while the list has no height. */
@@ -181,7 +183,11 @@ export function useSelectionEnds(
 
 /** The selected part of each code cell, one line each: never a number, a sign or a note. */
 function selectedCode(selection: Selection): string | null {
-  if (selection.isCollapsed || selection.rangeCount === 0) return null;
+  // A selection that only passes over a diff, from outside it to outside it, is the browser's to copy.
+  const inDiff = (node: Node | null) => (node instanceof Element ? node : node?.parentElement)
+    ?.closest('.combine-view__diff') != null;
+  if (selection.isCollapsed || selection.rangeCount === 0
+    || !(inDiff(selection.anchorNode) || inDiff(selection.focusNode))) return null;
   const selected = selection.getRangeAt(0);
   const lines: string[] = [];
   for (const cell of document.querySelectorAll('.combine-view__diff-code')) {

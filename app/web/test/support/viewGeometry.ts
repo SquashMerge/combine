@@ -5,12 +5,14 @@ export const HEIGHT = 112;
 export const ROW = 28;
 
 /** jsdom lays nothing out: sizes for a View's scrollers, and boxes for list rows and diff chunks. */
-export function geometry({ observe = true, height = HEIGHT, width = 640, size = () => ROW, chunk }: {
+export function geometry({ observe = true, height = HEIGHT, width = 640, size = () => ROW, chunk, clamp = false }: {
   observe?: boolean;
   height?: number;
   width?: number;
   size?: (index: number, row: HTMLElement) => number;
   chunk?: (index: number, element: HTMLElement) => number;
+  /** Keep a list's scroll within its rows, as a browser does when they shrink. */
+  clamp?: boolean;
 } = {}) {
   const dimensions = { height, width };
   const observers = new Map<ResizeObserverCallback, Set<Element>>();
@@ -43,6 +45,19 @@ export function geometry({ observe = true, height = HEIGHT, width = 640, size = 
     const rows = this.classList.contains('records-scroller') ? this.querySelector<HTMLElement>('.records-body') : null;
     return rows === null ? scrollHeight.get!.call(this) : parseFloat(rows.style.height) + ROW;
   });
+  if (clamp) {
+    // One spy, on the reader: two on one property aren't restored in order.
+    const scrollTop = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')!;
+    vi.spyOn(Element.prototype, 'scrollTop', 'get').mockImplementation(function (this: Element) {
+      const top = scrollTop.get!.call(this) as number;
+      const rows = this.classList.contains('combine-view__list-scroll')
+        ? this.firstElementChild as HTMLElement | null : null;
+      if (rows === null) return top;
+      const kept = Math.max(0, Math.min(top, parseFloat(rows.style.height) - dimensions.height));
+      if (kept !== top) scrollTop.set!.call(this, kept);
+      return kept;
+    });
+  }
   const rect = HTMLElement.prototype.getBoundingClientRect;
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     if (this.isConnected) {

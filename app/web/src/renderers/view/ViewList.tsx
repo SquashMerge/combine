@@ -186,13 +186,14 @@ function ListRow({ item, record, index, count, active, selected, top, diffs, fil
   const { width, near, folds, setSteps, sideways } = diffs ?? {};
   const from = near?.from;
   const to = near?.to;
+  const fileRow = file !== undefined;
   // Replaced only when something a diff draws from changes, so most scrolling redraws no file.
   const context = useMemo((): DiffRowValue | undefined => (
     width === undefined || folds === undefined || setSteps === undefined || sideways === undefined ? undefined : {
-      active, width, folds, setSteps, sideways,
+      active, fileRow, width, folds, setSteps, sideways,
       near: from === undefined || to === undefined ? null : { from, to },
     }
-  ), [active, width, from, to, folds, setSteps, sideways]);
+  ), [active, fileRow, width, from, to, folds, setSteps, sideways]);
   return (
     <li
       ref={row}
@@ -332,14 +333,14 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     (key, steps, file) => changeSteps.current(key, steps, file), [],
   );
 
-  /** A file folded from under its stuck header keeps that header at the top. */
+  /** A file folded with its header at the top edge, stuck there or not, keeps it there. */
   function pinStuck(index: number, file: HTMLElement): void {
     const host = viewport.current;
     const row = file.closest('li');
     const at = items[index]?.at;
     if (host === null || row === null || at === undefined) return;
     const delta = offsetWithin(file, row);
-    if (host.scrollTop > offsets[index]! + delta) pinned.current = { at, delta };
+    if (host.scrollTop >= offsets[index]! + delta) pinned.current = { at, delta };
   }
 
   function folding(): void {
@@ -354,9 +355,14 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const host = viewport.current;
     if (host === null) return;
     folding();
+    // The first visible file stays: its header at the top, or as much of its title as was in view.
     const first = rowAt(offsets, host.scrollTop);
-    const file = host.querySelector<HTMLElement>(`:scope > ul > li[data-view-index="${first}"] .combine-view__diff`);
-    if (file !== null) pinStuck(first, file);
+    const row = host.querySelector<HTMLElement>(`:scope > ul > li[data-view-index="${first}"]`);
+    const file = row?.querySelector<HTMLElement>('.combine-view__diff');
+    const at = items[first]?.at;
+    if (row && file && at !== undefined) {
+      pinned.current = { at, delta: Math.min(offsetWithin(file, row), Math.max(0, host.scrollTop - offsets[first]!)) };
+    }
     setFolds({ all: anyOpen ? 'folded' : 'open', files: new Map() });
   }
 
@@ -510,12 +516,16 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
 
   const track = useViewEvents<HTMLUListElement>((event) => {
     const list = viewport.current?.firstElementChild;
-    if (!(list instanceof HTMLElement) || interaction?.enabled() === false) return;
+    if (!(list instanceof HTMLElement)) return;
     const row = directRow(list, event.target);
     if (row === null) return;
     const index = Number(row.dataset.viewIndex);
     const item = items[index];
     if (item === undefined || item.at !== row.dataset.viewAt) return;
+    // Folding changes only what is shown, so it works on greyed content too, as the header button does.
+    if (event instanceof KeyboardEvent && event.target === row && plainViewKey(event)
+      && fileKey(event, index, row)) return;
+    if (interaction?.enabled() === false) return;
     if (event instanceof MouseEvent) {
       const trigger = viewPointerTrigger(event);
       if (trigger === null) return;
@@ -549,7 +559,6 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     if (event.isComposing) return;
     const onRow = event.target === row;
     if (plainViewKey(event)) {
-      if (onRow && fileKey(event, index, row)) return;
       let next: number | undefined;
       switch (event.key) {
         case 'ArrowUp': next = index - 1; break;

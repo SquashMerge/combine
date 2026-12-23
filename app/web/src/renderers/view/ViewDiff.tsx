@@ -250,11 +250,13 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
 
   // The longest line by its columns, raised by what has been measured of the mounted ones.
   const columns = useMemo(() => shown?.reduce((most, row) => Math.max(most, columnsOf(rowText(row))), 0) ?? 0, [shown]);
-  const [measured, setMeasured] = useState(0);
+  // The widest mounted line seen of these rows.
+  const [measured, setMeasured] = useState<{ rows: DisplayRow[] | null; width: number }>({ rows: null, width: 0 });
+  const widest = measured.rows === rows ? measured.width : 0;
   const digits = file?.digits ?? 1;
   const visible = width - 2 * (digits * CHARACTER + 8) - 2 * CHARACTER - 8;
   const range = width > 0 && shown !== null
-    ? Math.max(0, Math.ceil(Math.max(columns * CHARACTER, measured) + 8 - visible)) : 0;
+    ? Math.max(0, Math.ceil(Math.max(columns * CHARACTER, widest) + 8 - visible)) : 0;
 
   const scrolled = useCallback(() => {
     const offset = strip.current?.scrollLeft ?? 0;
@@ -266,7 +268,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     for (const text of lines.current?.querySelectorAll<HTMLElement>('.combine-view__diff-text') ?? []) {
       longest = Math.max(longest, text.scrollWidth);
     }
-    if (longest > measured) setMeasured(longest);
+    if (measured.rows !== rows || longest > widest) setMeasured({ rows, width: Math.max(longest, widest) });
   });
   useLayoutEffect(() => {
     if (strip.current === null) {
@@ -302,8 +304,11 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const toggle = useControl(() => {
     const next = folded ? 1 : 0;
     if (listed !== undefined && root.current !== null) {
-      // WebKit doesn't focus a button on a click, so the row is focused here.
-      root.current.closest<HTMLElement>('li.combine-view__list-item')?.focus({ preventScroll: true });
+      // WebKit doesn't focus a button on a click, so the row is focused here. A button pressed by
+      // its keys has the focus already, and keeps it.
+      if (document.activeElement !== root.current.querySelector('h3 > button')) {
+        root.current.closest<HTMLElement>('li.combine-view__list-item')?.focus({ preventScroll: true });
+      }
       listed.setSteps(key, next, root.current);
     } else setOwn({ files: new Map([[key, next]]) });
   });
@@ -312,6 +317,8 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     else setOwn({ files: new Map([[key, steps + 1]]) });
   });
   const tabIndex = listed === undefined || listed.active ? undefined : -1;
+  // A file row is folded by its own keys; elsewhere in a list only the button can do it.
+  const headerTabIndex = listed?.fileRow ? -1 : tabIndex;
 
   const rename = isRename(node);
   const wide = width >= WIDE_WIDTH;
@@ -338,7 +345,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
       {node.path && (
         <h3 className="combine-view__diff-header" data-tall={rename && !wide ? 'true' : undefined}>
           <button ref={toggle} type="button" aria-expanded={!folded} aria-label={fileLabel(node, false)}
-            tabIndex={listed === undefined ? undefined : -1}>
+            tabIndex={headerTabIndex}>
             <DiffIcon d={folded ? CHEVRON_FOLDED : CHEVRON_OPEN} />
             <span className="combine-view__diff-names">
               <span className="combine-view__diff-name">
@@ -352,7 +359,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
                 )}
                 <span className="combine-view__diff-path" title={node.path}>{shortPath(node.path, room)}</span>
               </span>
-              {rename && !wide && <span className="combine-view__diff-renamed">{`from ${node.old_path}`}</span>}
+              {rename && !wide && <span className="combine-view__diff-renamed" title={node.old_path}>{`from ${node.old_path}`}</span>}
             </span>
             {status && <span className="combine-view__diff-type">{status}</span>}
             {additions && <span className="combine-view__diff-additions">{additions}</span>}

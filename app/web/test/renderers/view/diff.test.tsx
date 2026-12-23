@@ -138,7 +138,7 @@ it('18: draws the old and new path on one line when wide, and the old one under 
 
   const narrow = draw(RENAMED, { width: 640 });
   expect(texts(narrow.container, '.combine-view__diff-path')).toEqual([RENAMED.path]);
-  expect(screen.getByText(`from ${RENAMED.old_path}`)).toBeTruthy();
+  expect(screen.getByText(`from ${RENAMED.old_path}`).title).toBe(RENAMED.old_path);
   expect(narrow.container.querySelector('h3')!.dataset.tall).toBe('true');
   expect(lines(narrow.container)).toEqual(['_ 1 + x']);
 });

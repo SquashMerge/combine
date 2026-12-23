@@ -198,6 +198,36 @@ async function fold(): Promise<Check> {
   };
 }
 
+/** Enough files that the folded list is still taller than the panel. */
+const MANY = Array.from({ length: 60 }, (_, file) => record(file + 1, 150));
+
+async function foldAllFromHeader(name: string, foldOne: boolean): Promise<Check> {
+  const stage = await show(BARE, MANY);
+  const list = scroller(stage);
+  const at = 10;
+  // The first moves mount the rows whose heights place the file.
+  for (let pass = 0; pass < 2; pass += 1) await scrollTo(list, at * 2_900);
+  for (let pass = 0; pass < 6 && !stage.querySelector(`li[data-view-index="${at}"]`); pass += 1) {
+    await scrollTo(list, at * (2_900 - pass * 50));
+  }
+  for (let pass = 0; pass < 2; pass += 1) await scrollTo(list, parseFloat(fileRow(stage, at).style.top));
+  if (foldOne) {
+    await scrollTo(list, list.scrollTop + 900);
+    one(fileRow(stage, at), 'h3 > button').click();
+    await settle();
+  }
+  one(stage, '.combine-view__diff-tool').click();
+  await settle();
+  const row = stage.querySelector<HTMLElement>(`li[data-view-index="${at}"]`);
+  const headerTop = row === null ? null : one(row, 'h3').getBoundingClientRect().top;
+  const scrollerTop = list.getBoundingClientRect().top;
+  return {
+    name,
+    pass: headerTop !== null && near(headerTop, scrollerTop),
+    measured: { headerTop, scrollerTop, scrollTop: list.scrollTop },
+  };
+}
+
 async function modal(): Promise<Check> {
   const stage = await show(BARE, RECORDS, true);
   const scrollers = all(stage, '*').filter((element) =>
@@ -219,6 +249,8 @@ async function run() {
     () => sticky('the header is at the top of the scroller mid-file', BARE),
     () => sticky('the header is at the top of the scroller mid-file, with a section', SECTIONS),
     ancestors, columns, heights, copy, sideways, fold, modal,
+    () => foldAllFromHeader('fold one file from under its header, then all: the file stays at the top', true),
+    () => foldAllFromHeader('fold all with a header exactly at the top: the file stays at the top', false),
   ]) {
     try {
       checks.push(await check());
