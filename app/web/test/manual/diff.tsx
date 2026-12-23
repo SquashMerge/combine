@@ -439,6 +439,49 @@ async function pixels(): Promise<Check> {
   };
 }
 
+/** One long line in three, so a file's height unwrapped says little of it wrapped. */
+const UNEVEN = Array.from({ length: 20 }, (_, file) => ({
+  path: `src/example/uneven/file-${file}.ts`,
+  patch: ['@@ -1,60 +1,60 @@', ...Array.from({ length: 60 }, (_, at) => (at % 3 === 0
+    ? ` const long_${at + 1} = add(items); // ${'round the figure '.repeat(12)}`
+    : ` const short_${at + 1} = ${at};`)), ''].join('\n'),
+}));
+
+/** Scrolls up into files not yet measured: what is in sight moves by the step and no more. */
+async function upWrapped(width: number): Promise<Check> {
+  const stage = await show(BARE, UNEVEN, false, width);
+  await toggleWrap(stage);
+  const list = scroller(stage);
+  await scrollTo(list, list.scrollHeight / 2);
+  await settleLayout();
+  const inSight = () => {
+    const box = list.getBoundingClientRect();
+    return all(stage, '.combine-view__diff-row')
+      .map((row) => ({
+        row, top: row.getBoundingClientRect().top - box.top,
+        file: row.closest('li')!.dataset.viewIndex!, line: row.dataset.newLine!,
+      }))
+      .filter(({ top }) => top >= 28 && top < box.height - 80)
+      .sort((a, b) => a.top - b.top)[0]!;
+  };
+  const files = new Set<string>();
+  const off: unknown[] = [];
+  for (let step = 0; step < 120; step += 1) {
+    const seen = inSight();
+    files.add(seen.file);
+    list.scrollTop -= 40;
+    await settle();
+    const now = one(fileRow(stage, Number(seen.file)), `.combine-view__diff-row[data-new-line="${seen.line}"]`);
+    const moved = now === null ? null : now.getBoundingClientRect().top - list.getBoundingClientRect().top - seen.top;
+    if (moved === null || Math.abs(moved - 40) > 1.5) off.push({ step, at: `${seen.file}:${seen.line}`, moved });
+  }
+  return {
+    name: `up through unmeasured wrapped files at ${width}px, each step moves what is in sight by itself`,
+    pass: off.length === 0 && files.size > 2,
+    measured: { layout: layouts(stage), files: [...files], off: off.slice(0, 4) },
+  };
+}
+
 async function run() {
   await document.fonts.load('12px "JetBrains Mono"');
   const checks: Check[] = [];
@@ -452,6 +495,7 @@ async function run() {
     () => together(WIDE), () => together(NARROW), stripFocus, windowWidth,
     () => openAbove(4, 0, 'press'), () => openAbove(2, 36, 'press'),
     () => openAbove(4, 0, 'Right'), () => openAbove(2, 36, 'Right'), moreAtTheButton, pixels,
+    () => upWrapped(NARROW), () => upWrapped(WIDE),
   ]) {
     try {
       checks.push(await check());

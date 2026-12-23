@@ -28,8 +28,13 @@ function patch(lines: number, id = 'a1a1a1a..b1b1b1b') {
 const file = (index: number, lines = 100, id?: string) => ({ path: `src/file-${index}.ts`, patch: patch(lines, id) });
 const files = (count: number, lines?: number) => Array.from({ length: count }, (_, i) => file(i, lines));
 
-/** A wrapped row takes two lines. */
-const lineHeight = (row: HTMLElement) => (row.closest('[data-wrap]') === null ? 18 : 36);
+/** A wrapped row takes two lines; in the uneven shape a short one takes one, a long one five. */
+const lineHeight = (row: HTMLElement) => {
+  if (row.closest('[data-wrap]') === null) return 18;
+  const text = row.textContent ?? '';
+  if (text.includes('short')) return 18;
+  return text.includes('long') ? 90 : 36;
+};
 
 function laidOut(row: HTMLElement): number {
   const lines = row.querySelector<HTMLElement>('.combine-view__diff-lines');
@@ -350,4 +355,39 @@ it('13: raises the steps to a stored line in step 3, and shows it', () => {
   draw();
   settle(sized);
   expect(offsetOf(lineAt(0, 1_100))).toBe(at);
+});
+
+/** One long line in three, so a file's height unwrapped says little of it wrapped. */
+const uneven = (index: number) => ({
+  path: `src/file-${index}.ts`,
+  patch: [`index a1a1a1a..b1b1b1b 100644`, '@@ -1,60 +1,60 @@',
+    ...Array.from({ length: 60 }, (_, i) => (i % 3 === 0 ? ` long ${i + 1} ${'x'.repeat(120)}` : ` short ${i + 1}`)),
+    ''].join('\n'),
+});
+
+it('7: moves what is in sight by exactly each step up through files not yet measured, wrapped', () => {
+  const sized = sizes();
+  render(show(Array.from({ length: 20 }, (_, i) => uneven(i))));
+  settle(sized);
+  wrap();
+  settle(sized);
+  // Twelve files of sixty lines, none of those above measured wrapped.
+  scroll(12 * 1_110);
+  settle(sized);
+  const inSight = () => [...viewport().querySelectorAll<HTMLElement>('.combine-view__diff-row')]
+    .map((element) => ({
+      file: Number(element.closest('li')!.dataset.viewIndex), n: Number(element.dataset.newLine),
+      top: offsetOf(element),
+    }))
+    .filter(({ top }) => top >= 28 && top < HEIGHT - 80)
+    .sort((a, b) => a.top - b.top);
+  const files = new Set<number>();
+  for (let step = 0; step < 80; step += 1) {
+    const [seen] = inSight();
+    files.add(seen!.file);
+    scroll(viewport().scrollTop - 40);
+    settle(sized);
+    expect(offsetOf(lineAt(seen!.file, seen!.n)) - seen!.top, `step ${step}, ${seen!.file}:${seen!.n}`).toBe(40);
+  }
+  expect(files.size).toBeGreaterThan(2);
 });

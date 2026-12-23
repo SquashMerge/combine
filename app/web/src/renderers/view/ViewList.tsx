@@ -448,10 +448,26 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
 
   const contentHeight = (host: HTMLElement) => Math.max(total, host.scrollHeight);
 
+  /**
+   * A drawn row of a list of diffs isn't the height it is placed by: it has just mounted more, and
+   * may overlap the next until it is measured. No line is read off the screen then.
+   */
+  function unmeasured(): boolean {
+    const host = viewport.current;
+    const drawn = previous.current;
+    if (!drawsDiffs || host === null || drawn === null || typeof ResizeObserver === 'undefined') return false;
+    return [...host.querySelectorAll<HTMLElement>(':scope > ul > li')].some((row) => {
+      const index = Number(row.dataset.viewIndex);
+      const height = row.getBoundingClientRect().height;
+      return height > 0 && index < items.length
+        && Math.abs(Math.max(ESTIMATE, height) - (offsets[index + 1]! - offsets[index]!)) > 0.5;
+    });
+  }
+
   /** The first line in sight and the row it is in. None at the very top, which stays the top. */
   function lineInSight(): Reading | null {
     const host = viewport.current;
-    if (!drawsDiffs || host === null || previous.current === null || host.scrollTop < 1) return null;
+    if (!drawsDiffs || host === null || previous.current === null || host.scrollTop < 1 || unmeasured()) return null;
     const { top, height } = host.getBoundingClientRect();
     for (const row of host.querySelectorAll<HTMLElement>(':scope > ul > li')) {
       const box = row.getBoundingClientRect();
@@ -515,8 +531,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     if (host === null || !host.isConnected || host.clientHeight === 0) return;
     // Kept by the list itself, so a list with nothing to store, as in the records modal, has it too.
     const line = reading.current;
-    if (!keepLine || line === null || Math.abs(host.scrollTop - line.at) >= host.clientHeight) {
-      reading.current = lineInSight();
+    const far = line !== null && Math.abs(host.scrollTop - line.at) >= host.clientHeight;
+    if (!keepLine || line === null || far) {
+      // Unmeasured rows give no line: the one read before them stays, unless it was left behind.
+      if (!unmeasured()) reading.current = lineInSight();
+      else if (far) reading.current = null;
     }
     if (memory === undefined) return;
     position.moved = true;
@@ -796,7 +815,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     /** Rows, their heights or the panel changed; any other draw is a scroll, or nothing. */
     const changed = refreshed
       || (before !== null && (before.offsets !== offsets || before.height !== geometry.height));
-    readScroll(changed);
+    const loose = unmeasured();
+    readScroll(changed || loose);
     const returning = memory?.returning() === true;
     const returned = memory?.returned() === true;
     /** The folds to restore a line by: late stored ones aren't drawn yet. */
@@ -906,7 +926,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     // A selection just shown, a key's move and a pinned header each say where the list is.
     if (pin !== null || revealHeld || destination !== undefined) reading.current = null;
     // Held only when something moved under it: a scroll the list didn't make is never undone.
-    const holding = changed || restored || owed.current || hold.current?.line !== undefined;
+    const holding = changed || loose || restored || owed.current || hold.current?.line !== undefined;
     if (holding) nextTop = holdLine(host, nextTop, refreshed);
     const pinnedIndex = pin === null ? undefined : positions.get(pin.at);
     if (pin !== null && pinnedIndex !== undefined) nextTop = offsets[pinnedIndex]! + pin.delta;
@@ -933,14 +953,14 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
         // A row returned to keeps its own offset, which this height may not have let it reach.
         record(arrived.by === 'top' || position.spot === null ? onScreen()
           : { ...position.spot, key: rowKeys[arrived.index] ?? null, index: arrived.index, order: rowKeys });
-      } else if (!returning && position.dirty) {
+      } else if (!returning && position.dirty && !loose) {
         // A new selection shown is where the user now reads.
         record(freshlyShown ? onScreen() : withKeptTop(heldPlace() ?? onScreen(), memory.read()));
       }
     }
     // The line is read again after any other draw, but not while a place is being held: its rows
     // may not have settled.
-    if (hold.current === null) {
+    if (hold.current === null && !loose) {
       if (holding) reading.current ??= lineInSight();
       else reading.current = lineInSight();
     }
