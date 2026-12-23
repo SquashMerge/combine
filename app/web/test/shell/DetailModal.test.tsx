@@ -218,6 +218,24 @@ it('32a: folds a file in the modal, and names and reaches its Patch region', asy
   expect(within(body).getByRole('region', { name: 'Patch' }).tabIndex).toBe(0);
 });
 
+it('32c: Escape from a line returns to its file, and the next Escape closes the modal', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const modal = renderModal([diff]);
+  geometry({ height: 160, width: 440, line: () => 18 });
+  await modal.draw(diff, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: false }]);
+  const region = await screen.findByRole('region', { name: 'Patch' });
+  act(() => region.focus());
+  fireEvent.keyDown(region, { key: 'ArrowDown' });
+  const line = document.activeElement!;
+  expect(line.getAttribute('aria-label')).toMatch(/^Added, line 1:/);
+  expect(fireEvent.keyDown(line, { key: 'Escape' })).toBe(false);
+  expect(modal.close).not.toHaveBeenCalled();
+  const file = region.closest('li')!;
+  expect(document.activeElement).toBe(file);
+  fireEvent.keyDown(file, { key: 'Escape' });
+  expect(modal.close).toHaveBeenCalledTimes(1);
+});
+
 it('shows ordinary loading, empty and failed-without-result states without approving', async () => {
   const source = view(0, 'issue-detail', 'combine/issue_detail@1');
   const modal = renderModal([{ ...source, state: 'fetching', plugin: { ...source.plugin, announcement: null } }]);

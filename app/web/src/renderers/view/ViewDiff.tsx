@@ -3,15 +3,19 @@
  * CSS from attributes, so the text of a diff is only its code.
  */
 import { memo, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, ReactElement } from 'react';
+import type { CSSProperties, ReactElement, ReactNode } from 'react';
+import { loadDiffColour } from '../lazy';
+import type { Colours, Run } from '../markdown/diffColour';
 import type { BoundDiff } from './binder';
 import {
   columnsAt, DiffIcon, DiffRowContext, fileLabel, isRename, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS,
-  offsetWithin, openSteps, parsedFile, sizeOf, useDiffCopy, useSelectionEnds,
+  offsetWithin, openSteps, parsedFile, sizeOf, useDiffCopy, useLineKeys, useSelectionEnds,
 } from './diffList';
 import type { DiffFolds } from './diffList';
 import { CHUNK_ROWS, displayRows, parseDiff, STEP_ROWS } from './diffModel';
-import type { Columns, DiffFile, DisplayRow, LineRow, Side } from './diffModel';
+import type { Columns, DiffFile, DiffLine, DisplayRow, LineRow, Side } from './diffModel';
+import { wordMarks } from './diffWords';
+import type { Mark, WordMarks } from './diffWords';
 import './diff.css';
 
 const FOLD_HEIGHT = 24;
@@ -86,13 +90,49 @@ function foldText(skipped: number | null, heading: string): { label: string; nam
   };
 }
 
+/** By the old line, which every row of a pair shares. */
+const marked = new WeakMap<DiffLine, WordMarks>();
+const NO_MARKS: readonly Mark[] = [];
+
+function marksOf(row: LineRow, side: Side): readonly Mark[] {
+  if (row.pair === null) return NO_MARKS;
+  let marks = marked.get(row.pair.old);
+  if (marks === undefined) {
+    marks = wordMarks(row.pair.old.text, row.pair.new.text);
+    marked.set(row.pair.old, marks);
+  }
+  return marks[side];
+}
+
+/** A line's text, cut where its colour or its marks change. Plain text stays one string. */
+function code(line: DiffLine, marks: readonly Mark[], runs: readonly Run[] | undefined): ReactNode {
+  if (marks.length === 0 && (runs === undefined || runs.every((run) => run.classes === ''))) return line.text;
+  const parts: ReactElement[] = [];
+  let from = 0;
+  let mark = 0;
+  for (const run of runs ?? [{ text: line.text, classes: '' }]) {
+    const end = from + run.text.length;
+    for (let at = from; at < end;) {
+      while (mark < marks.length && marks[mark]!.end <= at) mark += 1;
+      const next = marks[mark];
+      const inside = next !== undefined && next.start <= at;
+      const to = next === undefined ? end : Math.min(end, inside ? next.end : next.start);
+      const classes = [inside ? 'combine-view__diff-mark' : '', run.classes].filter(Boolean).join(' ');
+      parts.push(<span key={at} className={classes || undefined}>{line.text.slice(at, to)}</span>);
+      at = to;
+    }
+    from = end;
+  }
+  return parts;
+}
+
 /** One side of a two-column line, or its filler: code, sign and number, outward from the code. */
-function cells(row: LineRow, side: Side): ReactElement[] {
+function cells(row: LineRow, side: Side, colours: Colours | undefined): ReactElement[] {
   const line = row[side];
   const filler = line === null ? true : undefined;
-  const code = (
+  const cell = (
     <span key={`${side}-code`} className="combine-view__diff-code" data-side={side} data-filler={filler}>
-      <span className="combine-view__diff-text">{line?.text}</span>
+      <span className="combine-view__diff-text">{line && code(line, marksOf(row, side), colours?.get(line))}</span>
     </span>
   );
   const mark = !line || row.kind === 'context' ? undefined
@@ -101,18 +141,25 @@ function cells(row: LineRow, side: Side): ReactElement[] {
     data-filler={filler} data-s={mark} aria-hidden="true" />;
   const number = <span key={`${side}-num`} className="combine-view__diff-num" data-side={side} data-filler={filler}
     data-n={line?.n ?? undefined} aria-hidden="true" />;
-  return side === 'old' ? [code, signCell, number] : [number, signCell, code];
+  return side === 'old' ? [cell, signCell, number] : [number, signCell, cell];
 }
 
-function Row({ row, columns, first }: { row: DisplayRow; columns: Columns; first: boolean }): ReactElement {
+function Row({ row, columns, first, colours }: {
+  row: DisplayRow;
+  columns: Columns;
+  first: boolean;
+  colours?: Colours | undefined;
+}): ReactElement {
   switch (row.type) {
     case 'line':
     case 'plain': {
       const line = row.type === 'line' ? row : null;
+      const drawn = line === null ? null : line.new ?? line.old;
       return (
         <div
           className="combine-view__diff-row"
           role={line ? 'group' : undefined}
+          tabIndex={line ? -1 : undefined}
           aria-label={line ? lineLabel(line) : undefined}
           data-kind={line ? line.kind : 'plain'}
           data-old-line={line?.old?.n ?? undefined}
@@ -120,7 +167,7 @@ function Row({ row, columns, first }: { row: DisplayRow; columns: Columns; first
           data-section={row.section === 0 ? undefined : row.section}
           data-first={first ? 'true' : undefined}
         >
-          {columns === 'two' ? (line ? [...cells(line, 'old'), ...cells(line, 'new')] : (
+          {columns === 'two' ? (line ? [...cells(line, 'old', colours), ...cells(line, 'new', colours)] : (
             <span className="combine-view__diff-code"><span className="combine-view__diff-text">{rowTexts(row)[0]}</span></span>
           )) : (
           <>
@@ -128,7 +175,9 @@ function Row({ row, columns, first }: { row: DisplayRow; columns: Columns; first
           <span className="combine-view__diff-num" data-n={line?.new?.n ?? undefined} aria-hidden="true" />
           <span className="combine-view__diff-sign" data-s={line ? sign(line) : undefined} aria-hidden="true" />
           <span className="combine-view__diff-code">
-            <span className="combine-view__diff-text">{line ? (line.new ?? line.old)?.text : rowTexts(row)[0]}</span>
+            <span className="combine-view__diff-text">
+              {line && drawn ? code(drawn, marksOf(line, line.new ? 'new' : 'old'), colours?.get(drawn)) : rowTexts(row)[0]}
+            </span>
           </span>
           </>
           )}
@@ -197,23 +246,97 @@ function chunksOf(rows: DisplayRow[]): Chunk[] {
 
 const kindOf = (row: DisplayRow | undefined): string | undefined => (row?.type === 'line' ? row.kind : undefined);
 
-const ChunkRows = memo(function ChunkRows({ rows, index, columns, before }: {
+interface ChunkProps {
   rows: DisplayRow[];
   index: number;
   columns: Columns;
   /** The kind of the row above the chunk, which says whether a run starts at its first. */
   before: string | undefined;
-}) {
+  colours: Colours | undefined;
+}
+
+/** Colour arrives a side at a time, so only a chunk whose own lines got some is drawn again. */
+function sameChunk(before: ChunkProps, after: ChunkProps): boolean {
+  const same = (line: DiffLine | null) => line === null || before.colours?.get(line) === after.colours?.get(line);
+  return before.rows === after.rows && before.index === after.index && before.columns === after.columns
+    && before.before === after.before && (before.colours === after.colours
+      || after.rows.every((row) => row.type !== 'line' || (same(row.old) && same(row.new))));
+}
+
+const ChunkRows = memo(function ChunkRows({ rows, index, columns, before, colours }: ChunkProps) {
   return (
     <div className="combine-view__diff-chunk" data-chunk={index}>
       {/* By position: a custom record's patch can repeat an address. */}
       {rows.map((row, at) => (
-        <Row key={at} row={row} columns={columns}
+        <Row key={at} row={row} columns={columns} colours={colours}
           first={kindOf(row) !== (at === 0 ? before : kindOf(rows[at - 1]))} />
       ))}
     </div>
   );
-});
+}, sameChunk);
+
+/** Kept once loaded, so a refreshed file's remembered colours are on its first paint. */
+let colouring: typeof import('../markdown/diffColour').colourFile | undefined;
+
+/**
+ * The colours of a file's lines, as they arrive. None is put on while the lines are pressed or
+ * hold a selection, which new text nodes would drop.
+ */
+function useColours(
+  file: DiffFile | null, path: string | undefined, oldPath: string | undefined,
+  lines: { current: HTMLDivElement | null },
+): Colours | undefined {
+  // Keyed by line, so what a replaced file left here matches none of the new one's.
+  const [shown, setShown] = useState<Colours>();
+  useLayoutEffect(() => {
+    if (file === null || !path) return;
+    let stopped = false;
+    let stop: (() => void) | undefined;
+    let waiting: Colours | undefined;
+    let pressed = false;
+    const put = () => {
+      const element = lines.current;
+      const selection = document.getSelection();
+      if (waiting === undefined || pressed || (element !== null && selection !== null && !selection.isCollapsed
+        && selection.rangeCount > 0 && selection.getRangeAt(0).intersectsNode(element))) return;
+      setShown(waiting);
+      waiting = undefined;
+    };
+    const press = (event: Event) => {
+      pressed = event.target instanceof Node && lines.current?.contains(event.target) === true;
+    };
+    const release = () => {
+      pressed = false;
+      put();
+    };
+    document.addEventListener('mousedown', press, true);
+    document.addEventListener('mouseup', release, true);
+    document.addEventListener('selectionchange', put);
+    const start = (colourFile: NonNullable<typeof colouring>) => {
+      stop = colourFile(file, { old: oldPath || path, new: path }, (colours) => {
+        waiting = colours;
+        put();
+      });
+    };
+    if (colouring !== undefined) start(colouring);
+    else {
+      loadDiffColour().then(({ colourFile }) => {
+        colouring = colourFile;
+        if (!stopped) start(colourFile);
+      }, () => {
+        // Without the highlighter the diff stays plain.
+      });
+    }
+    return () => {
+      stopped = true;
+      stop?.();
+      document.removeEventListener('mousedown', press, true);
+      document.removeEventListener('mouseup', release, true);
+      document.removeEventListener('selectionchange', put);
+    };
+  }, [file, path, oldPath, lines]);
+  return shown;
+}
 
 function rowsOf(file: DiffFile, binary: boolean, columns: Columns): DisplayRow[] {
   const rows = displayRows(file, columns);
@@ -306,13 +429,19 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   });
   const held = useSelectionEnds(lines, 'data-chunk', !folded);
   useDiffCopy();
+  const colours = useColours(folded ? null : file, node.path, node.old_path, lines);
+  const keys = useLineKeys({
+    lines, strip, shown: shown ?? [],
+    // Outside a list the diff has no row, so its own box takes the focus back.
+    toRow: () => (alone ? body.current?.focus({ preventScroll: true }) : focusRow()),
+  });
   const readAt = read !== null && shown !== null ? lineIndex(shown, read) : -1;
   const readChunk = readAt < 0 ? -1 : Math.floor(readAt / CHUNK_ROWS);
 
   const content: ReactElement[] = [];
   let gap = 0;
   chunks.forEach((chunk, index) => {
-    const mounted = index === readChunk || held.includes(index) || (near !== null && near.to > near.from
+    const mounted = index === readChunk || keys.chunks.includes(index) || held.includes(index) || (near !== null && near.to > near.from
       && chunk.top < near.to - bodyTop && chunk.top + chunk.height > near.from - bodyTop);
     if (!mounted) {
       gap += chunk.height;
@@ -320,7 +449,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     }
     if (gap > 0) content.push(<div key={`gap-${index}`} style={{ height: gap }} />);
     gap = 0;
-    content.push(<ChunkRows key={index} index={index} rows={chunk.rows} columns={columns}
+    content.push(<ChunkRows key={index} index={index} rows={chunk.rows} columns={columns} colours={colours}
       before={kindOf(shown?.[index * CHUNK_ROWS - 1])} />);
   });
   if (gap > 0) content.push(<div key="gap-end" style={{ height: gap }} />);
@@ -415,7 +544,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
       // Focusing the row would drop a selection that starts outside it.
       const outside = selection !== null && !selection.isCollapsed && selection.rangeCount > 0
         && element?.contains(selection.getRangeAt(0).startContainer) === false;
-      if (!outside && document.activeElement === body.current) focusRow();
+      if (!outside && body.current?.contains(document.activeElement)) focusRow();
     }, { once: true });
   };
   // A press focuses what has a tabindex, where a file row's keys don't work, so the row takes it.
@@ -509,6 +638,9 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
           data-own={listed === undefined ? 'true' : undefined}
           onScroll={listed === undefined ? measure : undefined}
           onMouseDown={pressedRegion}
+          onKeyDown={keys.onKeyDown}
+          onFocus={keys.onFocus}
+          onBlur={keys.onBlur}
         >
           {node.patch === '' ? (
             <>

@@ -161,6 +161,58 @@
   transform: translateX(var(--diff-x));
 }
 
+/* A focused line stays clear of the header above and the sideways strip below. */
+.combine-view__diff-row {
+  scroll-margin-block: 28px 10px;
+}
+
+.combine-view__diff-header[data-tall] + .combine-view__diff-body .combine-view__diff-row {
+  scroll-margin-block-start: 46px;
+}
+
+.combine-view__diff-row:focus-visible {
+  outline: 2px solid var(--lavender);
+  outline-offset: -2px;
+}
+
+.combine-view__diff-text .hljs-comment,
+.combine-view__diff-text .hljs-quote,
+.combine-view__diff-text .hljs-meta {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.combine-view__diff-row:is([data-kind="added"], [data-kind="removed"], [data-kind="changed"])
+  .combine-view__diff-text :is(.hljs-comment, .hljs-quote, .hljs-meta) {
+  color: var(--diff-muted);
+}
+
+.combine-view__diff-text .hljs-keyword,
+.combine-view__diff-text .hljs-built_in,
+.combine-view__diff-text .hljs-type,
+.combine-view__diff-text .hljs-literal,
+.combine-view__diff-text .hljs-selector-tag,
+.combine-view__diff-text .hljs-section {
+  font-weight: 600;
+}
+
+.combine-view__diff-text .hljs-string,
+.combine-view__diff-text .hljs-number,
+.combine-view__diff-text .hljs-regexp,
+.combine-view__diff-text .hljs-symbol,
+.combine-view__diff-text .hljs-attr,
+.combine-view__diff-text .hljs-attribute,
+.combine-view__diff-text .hljs-title {
+  color: var(--lavender);
+}
+
+/* The characters that changed. The bar is a shadow, so no text moves. */
+.combine-view__diff-row .combine-view__diff-text > .combine-view__diff-mark {
+  background: var(--diff-mark);
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--lavender);
+}
+
 .combine-view__diff-chip {
   margin-inline: 4px;
   padding-inline: 4px;
