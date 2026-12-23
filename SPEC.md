@@ -1,10 +1,15 @@
-# Combine — Spec (rev 158)
+# Combine — Spec (rev 159)
 
 Updated 2026-12-23
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 158 (#380, first part: reading Markdown):**
+
+- **Every Markdown drawing.** Task lists are drawn as read-only boxes, an `http(s)` URL written out is a link, and ten more languages are highlighted (Renderer contract).
+- **Markdown panels.** A newer revision keeps the block being read where it is and marks the blocks that changed for 2 seconds; the position is kept while the app runs (Renderer contract, A newer Markdown revision). A panel that follows a project file isn't built yet.
 
 **Changes from rev 157 (#377: events go to the agent's own inbox):**
 
