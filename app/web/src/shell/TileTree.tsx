@@ -497,45 +497,47 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
             );
           })}
         </div>
-        {panelPort !== undefined && onAddPanel !== undefined && (
+        <div className="tile-actions">
+          {panelPort !== undefined && onAddPanel !== undefined && (
+            <button
+              type="button"
+              className="tile-add"
+              aria-label="Add panel"
+              title={tabLockTitle ?? 'Add panel'}
+              disabled={tabLocked}
+              onClick={() => onAddPanel(node.id)}
+            >
+              +
+            </button>
+          )}
           <button
             type="button"
-            className="tile-add"
-            aria-label="Add panel"
-            title={tabLockTitle ?? 'Add panel'}
-            disabled={tabLocked}
-            onClick={() => onAddPanel(node.id)}
+            aria-label="Split right"
+            title={offlineTitle ?? 'Split right'}
+            disabled={offline !== null}
+            onClick={() => onSplit(node.id, 'h')}
           >
-            +
+            <TileActionIcon action="split-right" />
           </button>
-        )}
-        <button
-          type="button"
-          aria-label="Split right"
-          title={offlineTitle ?? 'Split right'}
-          disabled={offline !== null}
-          onClick={() => onSplit(node.id, 'h')}
-        >
-          <TileActionIcon action="split-right" />
-        </button>
-        <button
-          type="button"
-          aria-label="Split down"
-          title={offlineTitle ?? 'Split down'}
-          disabled={offline !== null}
-          onClick={() => onSplit(node.id, 'v')}
-        >
-          <TileActionIcon action="split-down" />
-        </button>
-        <button
-          type="button"
-          aria-label="Close tile"
-          title={offlineTitle ?? 'Close tile'}
-          disabled={!closable || offline !== null}
-          onClick={() => onClose(node.id)}
-        >
-          <TileActionIcon action="close" />
-        </button>
+          <button
+            type="button"
+            aria-label="Split down"
+            title={offlineTitle ?? 'Split down'}
+            disabled={offline !== null}
+            onClick={() => onSplit(node.id, 'v')}
+          >
+            <TileActionIcon action="split-down" />
+          </button>
+          <button
+            type="button"
+            aria-label="Close tile"
+            title={offlineTitle ?? 'Close tile'}
+            disabled={!closable || offline !== null}
+            onClick={() => onClose(node.id)}
+          >
+            <TileActionIcon action="close" />
+          </button>
+        </div>
       </div>
       <div className="tile-body" role="tabpanel">
         {active === null ? (

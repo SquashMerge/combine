@@ -8,7 +8,8 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 
 **Changes from rev 154 (#385: a lighter tile header):**
 
-- **Icon buttons.** Split right, Split down and Close tile are icon buttons with those words as tooltip and accessible name (Panel tabs).
+- **Icon buttons.** Split right, Split down and Close tile are icon buttons with those words as tooltip and accessible name. With the `+` they wrap as one group (Panel tabs).
+- **No selection from a drag.** While a press on a tab or on the empty part of a tile's bar lasts, no text is selected.
 - **A tab's ×.** It shows only while its tab is pointed at or the tab or the × has the keyboard focus, and always where there is no hover. A terminal tab's × is titled "Remove tab", with "(the terminal keeps running)" while its terminal is running.
 
 **Changes from rev 153 (#249: panels keep how they were left):**
@@ -2137,7 +2138,7 @@ One left column, the rail, lists spaces grouped by host, with each space's termi
   - × on a missing or skipped panel sends the layout op `remove_panel` and no `close_panel`, since the daemon holds no panel to close.
 - Pin sends `pin_panel` with no question.
 - Each tile's bar has a `+` button after its tabs (accessible name "Add panel") that opens the tile chooser for that tile. It is disabled while the layout is offline or read-only, with a title saying why (see The tile chooser (#194)).
-- After the `+` the bar has Split right, Split down and Close tile as icon buttons (a box in two columns, a box in two rows and a boxed ×), each with those words as its tooltip and accessible name. Offline, all three are disabled and titled with the reason; the only tile's Close tile is disabled.
+- After the `+` the bar has Split right, Split down and Close tile as icon buttons (a box in two columns, a box in two rows and a boxed ×), each with those words as its tooltip and accessible name. The four buttons wrap as one group, never one by one unless the tile is narrower than the group. Offline, all three are disabled and titled with the reason; the only tile's Close tile is disabled.
 - A terminal tab has a × too, titled "Remove tab (the terminal keeps running)" while the list shows its terminal `running`, `waiting` or `idle`, and "Remove tab" otherwise (exited, `unknown`, gone or no active terminal), sending the layout op `remove_panel`, never `close_panel`, `end_terminal` or `remove_terminal`. A loading panel list never disables it, but it is disabled while the tab waits for the host's terminal list. It has no Pin. Labels: `Active: <name>` (or `Active terminal`), the terminal's name, or the `TermId` when the tab is gone or waiting.
 - While the layout is read-only, every tab's × and Pin are disabled, titled "This layout is read-only", as the palette has no layout-editing panel actions then. An offline layout's own title wins.
 - The client makes no local edit: it waits for the reply, and the tab changes when the daemon's `layout` and `panels` pushes arrive. While a call for a panel is out, its × and Pin are disabled; the × stays focusable (`aria-disabled`, a click does nothing), so a Close confirmed from the keyboard returns the focus to it. A failed call shows `Couldn't close <label>: <error text>`, `Couldn't pin <label>: <error text>` or `Couldn't reopen <label>: <error text>` in the layout area until the next call or a space change.

@@ -700,15 +700,25 @@ button[aria-current="true"] .read-only {
   min-width: 0;
 }
 
-.tile-bar > button,
+.tile-actions > button,
 .tile-bar .tab-wrap {
   flex: none;
   white-space: nowrap;
 }
 
-/* The bar's own buttons are all icons, so they are one size. The + and a tab's × are text glyphs,
-   drawn larger to weigh as much as the drawn icons beside them. */
-.tile-bar > button {
+/* The bar's own buttons wrap as one group; they wrap among themselves only in a tile narrower than
+   the group. */
+.tile-actions {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* The buttons are all icons, so they are one size. The + and a tab's × are text glyphs, drawn larger
+   to weigh as much as the drawn icons beside them. */
+.tile-actions > button {
   width: 34px;
   padding: 0;
   font-size: 16px;

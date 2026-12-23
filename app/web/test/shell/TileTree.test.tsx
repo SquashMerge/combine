@@ -210,7 +210,13 @@ describe('TileTree panel controls', () => {
   });
 
   function mountPanels(
-    options: { offline?: OfflineReason | null; actionError?: string | null; busy?: string[]; readOnly?: boolean } = {},
+    options: {
+      offline?: OfflineReason | null;
+      actionError?: string | null;
+      busy?: string[];
+      readOnly?: boolean;
+      onAddPanel?: boolean;
+    } = {},
   ) {
     const handlers = { onCloseTab: vi.fn(), onPinPanel: vi.fn() };
     const onSplit = vi.fn();
@@ -244,6 +250,7 @@ describe('TileTree panel controls', () => {
         offline={options.offline ?? null}
         actionError={options.actionError ?? null}
         busyPanels={new Set(options.busy ?? [])}
+        {...(options.onAddPanel === true ? { onAddPanel: vi.fn() } : {})}
         {...handlers}
       />,
     );
@@ -284,6 +291,18 @@ describe('TileTree panel controls', () => {
     expect(hidden()).toEqual(['Close panel p1']);
     act(() => control('Pin panel p1').focus());
     expect(hidden()).toEqual(['Close panel p1', 'Close panel p2']);
+  });
+
+  it('keeps the bar buttons in one group, in keyboard order', () => {
+    mountPanels({ onAddPanel: true });
+    const group = document.querySelector('[data-tile-id="t1"] .tile-actions') as HTMLElement;
+    expect(group.parentElement?.className).toBe('tile-bar');
+    expect([...group.querySelectorAll('button')].map((button) => button.getAttribute('aria-label'))).toEqual([
+      'Add panel',
+      'Split right',
+      'Split down',
+      'Close tile',
+    ]);
   });
 
   it('disables a tab control while its panel is busy, and the × stays focusable', () => {
@@ -375,7 +394,7 @@ describe('tile bar containment (shell.css)', () => {
   });
 
   it('keeps tile buttons and tab controls at their natural size', () => {
-    expect(declarations('.tile-bar > button,\n.tile-bar .tab-wrap')).toEqual(
+    expect(declarations('.tile-actions > button,\n.tile-bar .tab-wrap')).toEqual(
       expect.arrayContaining(['flex: none', 'white-space: nowrap']),
     );
   });

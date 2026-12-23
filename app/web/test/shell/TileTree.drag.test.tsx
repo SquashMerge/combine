@@ -152,6 +152,26 @@ describe('drag sources', () => {
     expect(onFocus).not.toHaveBeenCalled();
   });
 
+  it('the gaps between the bar buttons drag the tile too', () => {
+    const { onMove } = mount();
+    dropOn(barOf('S').querySelector('.tile-actions') as HTMLElement, emptyBar(0), center(1));
+    expect(onMove.mock.calls).toEqual([[{ kind: 'tile', tile: 'S', shown: 'a' }, { tile: 'T', zone: 'center' }]]);
+  });
+
+  it('a press on the empty bar or a tab selects no text until it ends', () => {
+    mount();
+    const selects = () => fireEvent(document.body, new Event('selectstart', { bubbles: true, cancelable: true }));
+    for (const source of [barOf('S'), tabOf('a')]) {
+      expect(selects()).toBe(true);
+      press(source, emptyBar(0));
+      expect(selects()).toBe(false);
+      move(source, center(1));
+      expect(selects()).toBe(false);
+      lift(source, center(1));
+      expect(selects()).toBe(true);
+    }
+  });
+
   it('the bar controls start no drag, and only the primary button does', () => {
     const { onMove } = mount();
     const controls = [

@@ -285,17 +285,21 @@ export function useTileDrag({ layout, enabled, kindOf, onDrop }: Options): TileD
       cancel(current);
     };
     const onBlur = (): void => cancel(current);
+    // The bar isn't selectable, but a pointer dragged from it would still select the panel text it passes.
+    const onSelectStart = (selection: Event): void => selection.preventDefault();
     window.addEventListener('pointermove', onMove, true);
     window.addEventListener('pointerup', onUp, true);
     window.addEventListener('pointercancel', onCancel, true);
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('blur', onBlur);
+    window.addEventListener('selectstart', onSelectStart, true);
     current.detach = () => {
       window.removeEventListener('pointermove', onMove, true);
       window.removeEventListener('pointerup', onUp, true);
       window.removeEventListener('pointercancel', onCancel, true);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('blur', onBlur);
+      window.removeEventListener('selectstart', onSelectStart, true);
     };
     gesture.current = current;
   };
