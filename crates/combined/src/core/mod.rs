@@ -50,7 +50,7 @@ pub use crate::model::SelectionContext;
 pub use agent_programs::{
     agent_program, describe_refusal, events_refusal, AgentProgram, AGENT_PROGRAMS,
 };
-pub use caller::{resolve_caller, CallerMatch, ResolvedCaller};
+pub use caller::{ignores_claim, resolve_caller, CallSource, CallerMatch, ResolvedCaller};
 pub use canonical::{canonical_json, sha256_hex};
 pub use config::{ConfigError, CoreConfig, EVENT_OVERHEAD};
 pub use driver::{Driver, MAX_QUEUED_COMMANDS};

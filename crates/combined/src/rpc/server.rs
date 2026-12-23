@@ -55,15 +55,15 @@ use crate::core::{
     panels_loading, panels_message_with_settings, parse_rfc3339_ms, payload_type, pin_answer,
     render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
     ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience,
-    AutomaticClear, BuiltIn, BuiltInNote, CheckedPluginEvent, ClearReason, ClientRender,
-    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryResult, Departure, Driver,
-    EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams, LastGood, LayoutEffect,
-    LayoutOp, Layouts, ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError,
-    NonNullSelectionValue, PageRefusal, PageRunState, PanelAnnouncement, PanelApiError,
-    PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends,
-    PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry,
-    RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome, ResultShape,
-    RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
+    AutomaticClear, BuiltIn, BuiltInNote, CallSource, CheckedPluginEvent, ClearReason,
+    ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryResult,
+    Departure, Driver, EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams,
+    LastGood, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
+    ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
+    PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
+    PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
+    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
+    ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
     ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
     SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefreshRefusal,
     SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
@@ -4027,6 +4027,7 @@ impl Server {
             );
         };
         let space = caller.space.clone();
+        let folder = caller.folder.clone();
         let started = mcp_channel::start(ChannelStart {
             conn,
             caller,
@@ -4062,6 +4063,11 @@ impl Server {
         self.mcp_slots += 1;
         self.stats.mcp_started();
         self.ensure_mcp_space(&space);
+        // A call that ignores its terminal claim acts in the folder's space, which no client
+        // may have opened.
+        if let Some(folder) = folder.filter(|folder| *folder != space) {
+            self.ensure_mcp_space(&folder);
+        }
         self.queue_mcp_out(
             conn,
             DaemonMessage::McpOpened(McpOpened {
@@ -6668,7 +6674,7 @@ impl Server {
         space: &SpaceId,
         topic: &str,
         payload: &str,
-        terminal: Option<TermId>,
+        source: CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         // Don't consult request cancellation here. A started tool still executes;
         // only a closed channel loses authority to append.
@@ -6706,7 +6712,8 @@ impl Server {
             }
             if let Some(declaration) = declaration {
                 let event = CheckedPluginEvent::check(declaration, payload, self.bus.limits())?;
-                return self.bus.emit_plugin(
+                let CallSource { terminal, session } = source;
+                let append = self.bus.prepare_plugin(
                     space,
                     event,
                     EventAttribution {
@@ -6716,14 +6723,15 @@ impl Server {
                     },
                     at,
                     self.driver.core_mut(),
-                );
+                )?;
+                return Ok(append.with_session(session).commit());
             }
             self.sync_scheduler_space(space);
             self.scheduler
                 .check_payload(space, topic, payload)
                 .map_err(|rejection| EmitRefusal::Rejected(Box::new(rejection)))?;
             self.bus
-                .emit(space, topic, payload, terminal, at, self.driver.core_mut())
+                .emit_from(space, topic, payload, source, at, self.driver.core_mut())
         })();
         Ok(result)
     }
@@ -6829,13 +6837,13 @@ impl Server {
             PanelCall::Emit {
                 conn,
                 space,
-                terminal,
+                source,
                 topic,
                 payload,
                 reply,
             } => PanelAnswer::Emitted(
                 reply,
-                self.emit_event(conn, &space, &topic, &payload, terminal),
+                self.emit_event(conn, &space, &topic, &payload, source),
             ),
             PanelCall::ListTopics { space, reply } => {
                 self.sync_scheduler_space(&space);

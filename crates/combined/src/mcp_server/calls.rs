@@ -21,14 +21,14 @@ use super::jsonrpc::{
 use super::{tool_error_code, McpServer};
 use crate::core::{
     canonical_json, check_mcp_emit, check_patterns, finish_lines_run, finish_run, records_file,
-    topics_dts_typed, CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal,
-    DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun, ListedAvailability,
-    ListedKind, PanelApiError, PanelCreate, PanelUpdate, PanelView, PatternRefusal,
-    PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal, ResolvedParam, ResultOutcome,
-    RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal, SelectionContext,
-    SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote, SubscribeRefusal,
-    TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES,
-    SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
+    topics_dts_typed, CallSource, CallerMatch, ClientRender, ColumnSpec, Descriptor,
+    DescriptorRefusal, DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun,
+    ListedAvailability, ListedKind, PanelApiError, PanelCreate, PanelUpdate, PanelView,
+    PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal, ResolvedParam,
+    ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal,
+    SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote,
+    SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS,
+    PANEL_ID_MAX_BYTES, SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
     valid_param_name, AgentSession, ArgWord, EventCursor, KindRef, Lifetime, PanelBody,
@@ -120,6 +120,14 @@ impl Tool {
             "get_kind" => Some(Tool::GetKind),
             _ => None,
         }
+    }
+
+    /// Whether the tool's calls write audit lines ([`McpAudit`](super::McpAudit)).
+    fn audited(self) -> bool {
+        !matches!(
+            self,
+            Tool::Status | Tool::List | Tool::ListTopics | Tool::ListKinds | Tool::GetKind
+        )
     }
 
     fn name(self) -> &'static str {
@@ -1149,6 +1157,20 @@ impl McpServer {
         reply.map(|reply| answer(reply.result(era)))
     }
 
+    /// Answers `unknown_space` to a call that ignores its terminal claim and whose folder is in
+    /// no space. A tool that writes audit lines gets one.
+    pub(super) fn refuse_no_folder(&self, tool: Tool, id: &str, era: Era) -> JsonRpcMessage {
+        let error = ToolError::api(&PanelApiError::UnknownSpace);
+        if tool.audited() {
+            self.audit.record(&format!(
+                "mcp {} space=null error={}",
+                tool.name(),
+                error.code
+            ));
+        }
+        result_reply(Some(id), &error.reply().result(era))
+    }
+
     fn audit_call(&self, tool: Tool, entry: &Entry) {
         let slot = self
             .caller
@@ -1644,7 +1666,11 @@ impl McpServer {
         if let Err(refusal) = check_mcp_emit(named, payload, &self.events) {
             return self.emit_refused(topic, emit_refusal(refusal, &self.events), era);
         }
-        match api.emit(named, payload, self.caller.terminal.as_ref()) {
+        let source = CallSource {
+            terminal: self.caller.terminal.clone(),
+            session: self.stamp.clone(),
+        };
+        match api.emit(named, payload, &source) {
             Ok(Ok(cursor)) => {
                 self.audit_emit(topic, Ok(cursor.seq));
                 Reply {

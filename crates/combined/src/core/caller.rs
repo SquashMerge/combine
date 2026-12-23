@@ -3,7 +3,7 @@
 use combine_protocol::{McpCaller, TermId};
 
 use super::terminal_list::TerminalList;
-use crate::model::SpaceId;
+use crate::model::{AgentSession, SpaceId};
 use crate::ports::CallerIdentity;
 
 /// What put the caller in its space.
@@ -12,6 +12,19 @@ pub enum CallerMatch {
     Terminal,
     Cwd,
 }
+
+/// Who a call is from: the terminal it is credited to and acts in, and the session its harness
+/// stamped on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallSource {
+    pub terminal: Option<TermId>,
+    pub session: Option<AgentSession>,
+}
+
+/// The `agent_program` of a caller that runs its own private OpenCode server. Its claim to a
+/// terminal is its own, where the shared service carries the claim of whichever terminal first
+/// started it.
+const STANDALONE: &str = "opencode --standalone";
 
 /// The space an MCP caller resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +41,12 @@ pub struct ResolvedCaller {
     pub agent_socket: Option<String>,
     /// The OpenCode server the shim saw running the caller.
     pub agent_program: Option<String>,
+}
+
+/// Whether a call that OpenCode stamped ignores the terminal its channel was opened for. Such a
+/// call acts in the caller's folder and is credited to no terminal.
+pub fn ignores_claim(caller: &ResolvedCaller) -> bool {
+    caller.by == CallerMatch::Terminal && caller.agent_program.as_deref() != Some(STANDALONE)
 }
 
 /// The caller's terminal when the backend's identity accepts it and the terminal is listed in a

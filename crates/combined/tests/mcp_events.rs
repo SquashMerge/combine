@@ -16,10 +16,10 @@ mod panel_support;
 
 use combine_protocol::{HostId, SubscriptionDelivery, TermId};
 use combined::core::{
-    events_refusal, format_rfc3339_ms, topic_list, AppendTime, BuiltIn, BuiltInNote, CallerMatch,
-    EmitRefusal, EventBus, EventLimits, EventPoll, EventType, IdSource, ListenedTopic, Listeners,
-    PanelApiError, PatternRefusal, ResolvedCaller, SubscribeNote, SubscribeRefusal, Subscribed,
-    TopicList, TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES,
+    events_refusal, format_rfc3339_ms, topic_list, AppendTime, BuiltIn, BuiltInNote, CallSource,
+    CallerMatch, EmitRefusal, EventBus, EventLimits, EventPoll, EventType, IdSource, ListenedTopic,
+    Listeners, PanelApiError, PatternRefusal, ResolvedCaller, SubscribeNote, SubscribeRefusal,
+    Subscribed, TopicList, TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{AgentSession, EventCursor, Millis, SpaceId};
@@ -1195,12 +1195,13 @@ impl PanelApi for EventsApi {
         &self,
         topic: &str,
         payload: &str,
-        terminal: Option<&TermId>,
+        source: &CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
-        self.emits
-            .lock()
-            .unwrap()
-            .push((topic.to_owned(), payload.to_owned(), terminal.cloned()));
+        self.emits.lock().unwrap().push((
+            topic.to_owned(),
+            payload.to_owned(),
+            source.terminal.clone(),
+        ));
         self.emit.lock().unwrap().clone()
     }
 
@@ -2501,13 +2502,13 @@ impl PanelApi for BusApi {
         &self,
         topic: &str,
         payload: &str,
-        terminal: Option<&TermId>,
+        source: &CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         Ok(self.bus.lock().unwrap().emit(
             &SpaceId(SPACE.to_owned()),
             topic,
             payload,
-            terminal.cloned(),
+            source.terminal.clone(),
             self.at(),
             &mut *self.ids.lock().unwrap(),
         ))
