@@ -38,7 +38,7 @@ use self::attachment::Fidelities;
 use self::connection::{CallError, Connection, Opened};
 use self::jsonrpc::{address_of, is_remote, term_id, Hello};
 use self::pair::{OpenError, OpenParams};
-use crate::model::{SpawnSpec, TermEvent, TermInfo};
+use crate::model::{Foreground, SpawnSpec, TermEvent, TermInfo};
 use crate::ports::{
     AttachOptions, Attachment, BackendError, BackendResult, Capabilities, PromptOutcome, PutResult,
     ReadHostDirectory, SpaceManagementAnswer, SpaceManagementWork, TerminalBackend,
@@ -55,6 +55,9 @@ pub const PREFIX: &str = "hc";
 
 /// Data bytes a new display stream may send before any credit (herdr-core's own allowance).
 const INITIAL_CREDIT: u32 = 262_144;
+
+/// The longest `foreground` takes, connecting included: a subscribe and a send wait for it.
+const FOREGROUND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Where the daemon finds herdr-core, and how hard the adapter tries to keep a pair.
 #[derive(Debug, Clone)]
@@ -424,6 +427,16 @@ impl TerminalBackend for HerdrCoreBackend {
         )
     }
 
+    async fn foreground(&self, id: &TermId) -> BackendResult<Option<Foreground>> {
+        let address = self.resolve(id)?;
+        let listed =
+            tokio::time::timeout(FOREGROUND_TIMEOUT, self.call("terminal.list", json!({})))
+                .await
+                .map_err(|_| BackendError::Failed("terminal.list timed out".to_string()))?
+                .map_err(|error| error.to_failure())?;
+        jsonrpc::foreground_result(&listed, &address)
+    }
+
     async fn put_file(&self, id: &TermId, name: &str, bytes: &[u8]) -> BackendResult<PutResult> {
         if !self.env.file_put {
             return Err(BackendError::InvalidRequest(
@@ -625,6 +638,8 @@ mod tests {
         requests: Arc<Mutex<Vec<Value>>>,
         /// `terminal.send` is never answered.
         silent_send: Arc<AtomicBool>,
+        /// `terminal.list` is never answered.
+        silent_list: Arc<AtomicBool>,
     }
 
     impl ScriptedCore {
@@ -636,11 +651,13 @@ mod tests {
             let connections = Arc::new(Mutex::new(Vec::new()));
             let requests = Arc::new(Mutex::new(Vec::new()));
             let silent_send = Arc::new(AtomicBool::new(false));
+            let silent_list = Arc::new(AtomicBool::new(false));
             let accept = tokio::spawn({
                 let core_id = Arc::clone(&core_id);
                 let connections = Arc::clone(&connections);
                 let requests = Arc::clone(&requests);
                 let silent_send = Arc::clone(&silent_send);
+                let silent_list = Arc::clone(&silent_list);
                 async move {
                     while let Ok((stream, _)) = listener.accept().await {
                         let id = core_id.lock().expect("core id").clone();
@@ -649,6 +666,7 @@ mod tests {
                             id,
                             Arc::clone(&requests),
                             Arc::clone(&silent_send),
+                            Arc::clone(&silent_list),
                         ));
                         connections.lock().expect("connections").push(connection);
                     }
@@ -662,6 +680,7 @@ mod tests {
                 accept,
                 requests,
                 silent_send,
+                silent_list,
             }
         }
 
@@ -695,6 +714,7 @@ mod tests {
         core_id: String,
         requests: Arc<Mutex<Vec<Value>>>,
         silent_send: Arc<AtomicBool>,
+        silent_list: Arc<AtomicBool>,
     ) {
         let mut byte = [0u8; 1];
         while stream.read_exact(&mut byte).await.is_ok() && byte[0] != b'\n' {}
@@ -734,6 +754,7 @@ mod tests {
             requests.lock().expect("requests").push(request.clone());
             let result = match request["method"].as_str() {
                 Some("terminal.send") if silent_send.load(Ordering::SeqCst) => continue,
+                Some("terminal.list") if silent_list.load(Ordering::SeqCst) => continue,
                 Some("terminal.send") => json!({"turn": 4, "status": "idle", "started": true}),
                 Some("terminal.put") => json!({"path": "/scratch/files/t7/a.png", "bytes": 3}),
                 Some("terminal.list") => json!({"terminals": []}),
@@ -934,6 +955,27 @@ mod tests {
             .send_prompt(&TermId("hc:t7".to_string()), "hi")
             .await;
         assert!(matches!(result, Err(BackendError::Failed(_))), "{result:?}");
+    }
+
+    #[test]
+    fn foreground_gives_up_after_its_limit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let core = ScriptedCore::start("core-a");
+            core.silent_list.store(true, Ordering::SeqCst);
+            let backend = connected(&core).await;
+            let started = Instant::now();
+            let result = backend.foreground(&TermId("hc:t7".to_string())).await;
+            let waited = started.elapsed();
+            assert!(matches!(result, Err(BackendError::Failed(_))), "{result:?}");
+            assert!(
+                (FOREGROUND_TIMEOUT..2 * FOREGROUND_TIMEOUT).contains(&waited),
+                "{waited:?}"
+            );
+        });
     }
 
     #[tokio::test]
