@@ -1,9 +1,14 @@
 import { blockedTerminals } from '../model/agent';
-import type { HostView, HostsSnapshot, SpaceView } from '../model/hosts';
+import type { HostView, HostsSnapshot, SessionView, SpaceView } from '../model/hosts';
 import type { HostId, TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
 import type { ClosedPanel, PanelSummary } from '../model/panels';
-import { type ActionSession, actionSessionOf, sessionKey } from '../model/terminalActions';
+import {
+  type ActionSession,
+  type SubscriptionTarget,
+  actionSessionOf,
+  sessionKey,
+} from '../model/terminalActions';
 import { ACTIVE_TERMINAL_TAB } from '../model/terminalTabs';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
@@ -26,7 +31,7 @@ export type PaletteAction =
   | { kind: 'add-terminal'; space: SpaceKey }
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
-  | { kind: 'stop-events'; space: SpaceKey; terminalId: TermId; session: ActionSession }
+  | { kind: 'stop-events'; space: SpaceKey; target: SubscriptionTarget; session: ActionSession }
   | { kind: 'open-settings' };
 
 export interface PaletteEntry extends Searchable {
@@ -62,7 +67,7 @@ export interface PaletteHandlers {
     origin: ActionSession,
   ) => void;
   onRemoveTerminal?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
-  onStopEvents?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
+  onStopEvents?: (space: SpaceKey, target: SubscriptionTarget, origin: ActionSession) => void;
   onOpenSettings?: () => void;
 }
 
@@ -211,10 +216,15 @@ function closedPanelEntries(panels: PalettePanels): PaletteEntry[] {
   }));
 }
 
+/** What the palette and its errors call a session matched to no terminal; never its ID. */
+export function sessionName({ agent, title }: SessionView): string {
+  return title === null ? `${agent} session` : `${title} (${agent})`;
+}
+
 /**
  * The entries for the terminals of the space whose terminal actions are on: End terminal… for a
  * running one, Remove terminal for an exited one, and Stop events for one with an event
- * subscription, whatever its state. Nothing is offered while its host isn't connected, or while
+ * subscription, whatever its state, and for each session matched to no terminal. Nothing is offered while its host isn't connected, or while
  * its list is the last connection's, kept until this connection's first one arrives.
  */
 function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): PaletteEntry[] {
@@ -249,9 +259,18 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
             group: GROUP_TERMINAL,
             label: `Stop events: ${terminal.name}`,
             ...detail,
-            action: { kind: 'stop-events', space, terminalId: terminal.id, session },
+            action: { kind: 'stop-events', space, target: terminal.id, session },
           });
         }
+      }
+      for (const agentSession of listed.sessions) {
+        entries.push({
+          id: `stop-events:${key}:session:${agentSession.id}:${sessionKey(session)}`,
+          group: GROUP_TERMINAL,
+          label: `Stop events: ${sessionName(agentSession)}`,
+          ...described([`${host.name} `, { code: listed.name }]),
+          action: { kind: 'stop-events', space, target: { session: agentSession.id }, session },
+        });
       }
     }
   }
@@ -393,7 +412,7 @@ export function runPaletteAction(
       handlers.onRemoveTerminal?.(action.space, action.terminalId, action.session);
       return;
     case 'stop-events':
-      handlers.onStopEvents?.(action.space, action.terminalId, action.session);
+      handlers.onStopEvents?.(action.space, action.target, action.session);
       return;
     case 'open-settings':
       handlers.onOpenSettings?.();

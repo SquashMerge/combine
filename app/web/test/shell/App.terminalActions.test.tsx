@@ -12,7 +12,7 @@ import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort, defaultLayoutSnapshot } from '../support/memoryLayoutPort';
 import { MemoryTerminalActionPort } from '../support/memoryTerminalActionPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
-import { HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
+import { HOST_A, host, session, snapshot, space, terminal } from '../support/snapshots';
 import { installTerminalDom } from '../support/terminalDom';
 
 const PATH = '/src/alpha';
@@ -172,6 +172,68 @@ describe('App stop events', () => {
         expected: { connectionNumber: '2', instance: 'core-b' },
       },
     ]);
+  });
+});
+
+describe('App stop events for a session with no terminal', () => {
+  const withSessions = (sessions: ReturnType<typeof session>[], revision: string) =>
+    snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH, TERMINALS, 'alpha', sessions)], BACKEND)], revision);
+  const stopEntry = () =>
+    screen
+      .queryAllByRole('option')
+      .find((option) => option.querySelector('.label')?.textContent === 'Stop events: Fix the build (OpenCode)');
+  const row = () => screen.queryByText('OpenCode: Fix the build');
+
+  async function mountWithSession() {
+    const mounted = await mountApp();
+    act(() => mounted.hostsPort.push(withSessions([session('s12', 'Fix the build')], '2')));
+    await act(async () => {});
+    return mounted;
+  }
+
+  it('sends end_subscription with the session, and the row goes on the push', async () => {
+    const { hostsPort, actions } = await mountWithSession();
+    expect(row()).not.toBeNull();
+    openPalette();
+    fireEvent.click(stopEntry() as Element);
+    await act(async () => {});
+    expect(actions.calls).toEqual([
+      {
+        method: 'endSubscription',
+        hostId: HOST_A,
+        space: PATH,
+        terminal: { session: 's12' },
+        expected: { connectionNumber: '1', instance: INSTANCE },
+      },
+    ]);
+    expect(row()).not.toBeNull();
+    const focused = document.activeElement;
+    act(() => hostsPort.push(withSessions([], '3')));
+    await act(async () => {});
+    expect(row()).toBeNull();
+    expect(document.activeElement).toBe(focused);
+  });
+
+  it('a refusal names the session and not its ID', async () => {
+    const { actions } = await mountWithSession();
+    actions.fail('the space lists no such session');
+    openPalette();
+    fireEvent.click(stopEntry() as Element);
+    expect(
+      await screen.findByText("Couldn't stop events for Fix the build (OpenCode): the space lists no such session"),
+    ).toBeTruthy();
+  });
+
+  it('sends nothing for a session that left the list under the press', async () => {
+    const { hostsPort, actions } = await mountWithSession();
+    openPalette();
+    const option = stopEntry() as HTMLElement;
+    fireEvent.pointerDown(option);
+    act(() => hostsPort.push(withSessions([], '3')));
+    await act(async () => {});
+    fireEvent.click(option, { detail: 1 });
+    await act(async () => {});
+    expect(actions.calls).toEqual([]);
   });
 });
 
