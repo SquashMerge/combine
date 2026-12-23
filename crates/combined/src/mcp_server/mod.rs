@@ -20,6 +20,7 @@ mod events;
 mod jsonrpc;
 mod resources;
 mod skills;
+mod stamp;
 mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,8 +31,11 @@ use combine_protocol::JsonRpcMessage;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::core::{EventLimits, PanelApiError, ResolvedCaller};
-use crate::model::SpaceId;
+use crate::core::{
+    ignores_claim, CallSource, CallerMatch, EventLimits, PanelApiError, ResolvedCaller,
+};
+use crate::model::{AgentSession, SpaceId};
+use audit::IgnoredClaimAudit;
 use era::{Caching, Era, EraRead};
 use jsonrpc::{
     clip, echoable_id, error_reply, nests_deeper_than, result_reply, salvage_id, Envelope,
@@ -133,8 +137,13 @@ impl ChannelSpace {
     /// Pins the latest space for the request that starts now, and returns it.
     pub fn pin(&self) -> SpaceId {
         let latest = self.latest();
-        *self.pinned.write().unwrap_or_else(PoisonError::into_inner) = latest.clone();
+        self.pin_to(latest.clone());
         latest
+    }
+
+    /// Pins `space` for the request running now, wherever the channel is.
+    pub fn pin_to(&self, space: SpaceId) {
+        *self.pinned.write().unwrap_or_else(PoisonError::into_inner) = space;
     }
 }
 
@@ -143,6 +152,7 @@ fn read(space: &RwLock<SpaceId>) -> SpaceId {
 }
 
 /// The MCP server of one channel: it answers for one caller's space.
+#[derive(Clone)]
 pub struct McpServer {
     caller: ResolvedCaller,
     /// The caller's space now; see [`ChannelSpace`].
@@ -150,6 +160,10 @@ pub struct McpServer {
     options: McpOptions,
     audit: Arc<dyn McpAudit>,
     events: EventLimits,
+    /// The session stamped on the call being answered, in the copy made to answer it.
+    stamp: Option<AgentSession>,
+    /// Whether Codex stamped that call.
+    codex: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -175,6 +189,8 @@ impl McpServer {
             options,
             audit,
             events,
+            stamp: None,
+            codex: false,
         }
     }
 
@@ -404,7 +420,51 @@ impl McpServer {
                 &format!("Unknown tool: {}", clip(&name, NAME_TEXT_MAX)),
             ));
         };
-        self.run_tool(tool, call.arguments, api, closed, id, era)
+        let Some(stamp) = stamp::read(params) else {
+            if stamp::codex(params) {
+                let server = McpServer {
+                    codex: true,
+                    ..self.clone()
+                };
+                return server.run_tool(tool, call.arguments, api, closed, id, era);
+            }
+            return self.run_tool(tool, call.arguments, api, closed, id, era);
+        };
+        // The harness says the session now runs in a window of its own, where a turn Combine
+        // started for it elsewhere wouldn't show: whatever it was subscribed as ends first. A
+        // loop that is stopping ends it anyway.
+        if self.caller.agent_program.as_deref() == Some(calls::STANDALONE) {
+            drop(api.unsubscribe(&CallSource {
+                terminal: None,
+                session: Some(stamp.clone()),
+            }));
+        }
+        match self.for_stamped_call(stamp) {
+            Ok(server) => server.run_tool(tool, call.arguments, api, closed, id, era),
+            Err(server) => Some(server.refuse_no_folder(tool, id, era)),
+        }
+    }
+
+    /// The server that answers one call carrying `stamp`. A call that ignores its channel's
+    /// terminal claim acts, for this request, in the caller's folder with no terminal; `Err`
+    /// when no space holds that folder.
+    fn for_stamped_call(&self, stamp: AgentSession) -> Result<McpServer, Box<McpServer>> {
+        let mut server = McpServer {
+            stamp: Some(stamp),
+            ..self.clone()
+        };
+        if !ignores_claim(&self.caller) {
+            return Ok(server);
+        }
+        server.audit = Arc::new(IgnoredClaimAudit(Arc::clone(&self.audit)));
+        let Some(folder) = self.caller.folder.clone() else {
+            return Err(Box::new(server));
+        };
+        server.space.pin_to(folder.clone());
+        server.caller.space = folder;
+        server.caller.by = CallerMatch::Cwd;
+        server.caller.terminal = None;
+        Ok(server)
     }
 }
 

@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use combine_protocol::{HostId, TermId, TerminalInfo, TerminalState as WireState, Terminals};
 
 use super::model::{
-    AgentView, BackendView, DecimalU64, SpaceKey, SpaceView, TerminalState, TerminalSummary,
+    AgentView, BackendView, DecimalU64, SessionView, SpaceKey, SpaceView, TerminalState,
+    TerminalSummary,
 };
 use super::text::is_blank;
 
@@ -26,6 +27,15 @@ pub fn space_views(host_id: &HostId, terminals: &Terminals) -> Vec<SpaceView> {
                 .terminals
                 .iter()
                 .filter_map(|id| by_id.get(id).map(|info| summary(info)))
+                .collect(),
+            sessions: space
+                .sessions
+                .iter()
+                .map(|session| SessionView {
+                    id: session.id.clone(),
+                    agent: session.agent.clone(),
+                    title: session.title.clone(),
+                })
                 .collect(),
         })
         .collect()
@@ -57,6 +67,7 @@ fn summary(info: &TerminalInfo) -> TerminalSummary {
             turn: DecimalU64(a.turn),
         }),
         subscribed: info.subscribed,
+        prompt_refusal: info.prompt_refusal.clone(),
     }
 }
 
@@ -101,6 +112,7 @@ mod tests {
             title: None,
             agent: None,
             subscribed: None,
+            prompt_refusal: None,
             name,
         }
     }
@@ -118,6 +130,7 @@ mod tests {
             kind: SpaceKind::Folder,
             terminals: terminals.iter().map(|t| TermId(t.to_string())).collect(),
             name: format!("name of {id}"),
+            sessions: Vec::new(),
         }
     }
 
@@ -191,6 +204,7 @@ mod tests {
                         state: TerminalState::Running,
                         agent: None,
                         subscribed: None,
+                        prompt_refusal: None,
                     },
                     TerminalSummary {
                         id: TermId("t2".to_string()),
@@ -199,8 +213,10 @@ mod tests {
                         state: TerminalState::Exited,
                         agent: None,
                         subscribed: None,
+                        prompt_refusal: None,
                     },
                 ],
+                sessions: Vec::new(),
             }]
         );
     }

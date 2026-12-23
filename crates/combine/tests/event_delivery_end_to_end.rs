@@ -179,7 +179,7 @@ fn subscribe_events_then_an_event_is_delivered_as_one_framed_prompt() {
     assert_eq!(
         line,
         format!(
-            "event delivery space={:?} terminal={:?} events=1 dropped=0 result=ok",
+            "event delivery space={:?} terminal={:?} events=1 dropped=0 route=typed result=ok",
             space.0, term.0
         )
     );
@@ -436,9 +436,11 @@ fn an_unverified_app_gets_not_supported_and_the_verified_list_is_accepted() {
     assert!(server.delivery().subscriptions.is_empty());
 
     // A second terminal reports the verified app from its first status, a presence change.
-    let verified = combined::core::VERIFIED_APPS
-        .first()
-        .expect("VERIFIED_APPS lists at least one app");
+    let verified = combined::core::AGENT_PROGRAMS
+        .iter()
+        .find(|program| program.typed_events)
+        .expect("events can be typed into one program")
+        .app;
     let second = server.spawn_terminal();
     server.wait_listed(&work);
     set_status(&server, &space, &second, verified, "working");

@@ -36,7 +36,7 @@ const HIDDEN_TOOLS: [&str; 3] = ["list_groups", "create_group", "push_panel_data
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 59] = [
+const NOT_TOOLS: [&str; 60] = [
     "approve_panel",
     "as_of",
     "auth_required",
@@ -51,6 +51,7 @@ const NOT_TOOLS: [&str; 59] = [
     "id_taken",
     "invalid_arguments",
     "idempotency_key",
+    "inbox_unavailable",
     "interval_secs",
     "invalid_field",
     "invalid_output",
@@ -140,6 +141,9 @@ fn server() -> (McpServer, Arc<Recorder>) {
         slot: None,
         by: CallerMatch::Terminal,
         terminal: None,
+        folder: None,
+        agent_socket: None,
+        agent_program: None,
     };
     let options = McpOptions {
         wait: Duration::from_millis(100),

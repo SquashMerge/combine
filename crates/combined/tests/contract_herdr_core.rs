@@ -370,6 +370,28 @@ fn event_delivery_skips_blocked_on_herdr_core() {
     );
 }
 
+#[test]
+fn foreground_names_the_running_program_on_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    daemon_lane::run(
+        "foreground_names_the_running_program_on_herdr_core",
+        daemon_lane::foreground_names_the_program,
+    );
+}
+
+#[test]
+fn events_reach_a_stand_in_inbox_on_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    daemon_lane::run(
+        "events_reach_a_stand_in_inbox_on_herdr_core",
+        daemon_lane::events_reach_an_inbox,
+    );
+}
+
 /// The edge `hc send` shares: a program that turns blocked between the paste check and the
 /// submit key can still receive the key. Only a core with `submit_guard` can close it, and none
 /// does yet, so the case is a recorded skip, and a tripwire on a core that has the feature.

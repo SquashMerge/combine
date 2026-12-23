@@ -35,6 +35,8 @@ pub fn cwd_caller(server: &PanelServer) -> McpCaller {
         terminal_id: None,
         terminal_socket: None,
         cwd: Some(server.space.0.clone()),
+        agent_socket: None,
+        agent_program: None,
     }
 }
 
@@ -47,6 +49,8 @@ pub fn terminal_caller(server: &PanelServer, term: &TermId) -> McpCaller {
         terminal_id: Some(term.0.strip_prefix("fake:").unwrap().to_string()),
         terminal_socket: Some(socket),
         cwd: Some(server.space.0.clone()),
+        agent_socket: None,
+        agent_program: None,
     }
 }
 

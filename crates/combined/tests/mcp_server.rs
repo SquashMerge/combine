@@ -162,6 +162,9 @@ fn server_with(wait_ms: u64) -> (McpServer, Arc<Recorder>) {
         slot: None,
         by: CallerMatch::Terminal,
         terminal: None,
+        folder: None,
+        agent_socket: None,
+        agent_program: None,
     };
     let options = McpOptions {
         wait: Duration::from_millis(wait_ms),

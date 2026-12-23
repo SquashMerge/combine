@@ -24,15 +24,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, JsonRpcMessage, Mcp, McpOpen, RequestId, TermId, WatchTerminals,
+    ClientMessage, DaemonMessage, JsonRpcMessage, Mcp, McpCaller, McpOpen, RequestId, TermId,
+    WatchTerminals,
 };
 use combined::core::{EventLimits, PanelUpdate};
 use combined::model::EventCursor;
 use combined::model::{AgentState, AgentStatus, Scope, SpaceId, TermGroup};
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeConfig, FixedHostTrust};
+use combined::testing::{FakeAgentInbox, FakeConfig, FixedHostTrust};
 use daemon_support::{wait_until, WireClient, BEFORE_WRITE_TIMEOUT};
-use mcp_era::{params_in, Era};
+use mcp_era::{modern_meta, params_in, Era};
 use mcp_support::{cwd_caller, terminal_caller, wire_options, HeldBytes, McpWire, RawMcp};
 use panel_support::{
     markdown, named, settled_read_count, PanelRig, PanelServer, PanelServerConfig, Stall,
@@ -1399,4 +1400,120 @@ fn a_flush_budget_cut_loses_and_repeats_no_event() {
         .map(event_seq)
         .collect();
     assert_eq!(seqs, (last - 5..=last).collect::<Vec<_>>(), "{frames:?}");
+}
+
+/// Sends a `subscribe_events` call OpenCode stamped, under `id`.
+fn send_session_subscribe(wire: &mut McpWire, id: &str) {
+    let mut meta = modern_meta();
+    meta["ai.opencode/sessionID"] = json!("ses_PUSH-377");
+    let params = json!({
+        "name": "subscribe_events",
+        "arguments": {"topics": ["agent/*"]},
+        "_meta": meta,
+    });
+    wire.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}));
+}
+
+#[test]
+fn sessions_exclude_push() {
+    let inbox = Arc::new(FakeAgentInbox::new());
+    let server = PanelServer::start_with_backend(
+        PanelServerConfig {
+            agent_inbox: Some(Arc::clone(&inbox) as _),
+            ..config()
+        },
+        backend(),
+    );
+    server.spawn_terminal();
+    server.wait_listed(Path::new(&server.space.0));
+    let caller = McpCaller {
+        agent_program: Some("opencode".to_owned()),
+        ..cwd_caller(&server)
+    };
+    let mut wire = McpWire::open(&server, caller, Era::Modern);
+    wire.wait_loaded();
+    let code = |reply: &Value| reply["result"]["structuredContent"]["error"]["code"].clone();
+
+    // A stream open on the channel refuses the session.
+    open(&mut wire, &json!("s-1"), agent_stream(QUIET));
+    send_session_subscribe(&mut wire, "c-1");
+    let refused = wire.recv();
+    assert!(
+        refused.to_string().contains("delivery_mode_active"),
+        "{refused}"
+    );
+    assert!(
+        server.delivery().subscriptions.is_empty(),
+        "{}",
+        code(&refused)
+    );
+    wire.cancel(json!("s-1"));
+    wire.sync_streaming();
+
+    // A stream asked for while the check is out is refused once the subscription is made.
+    let hold = inbox.hold_checks();
+    send_session_subscribe(&mut wire, "c-2");
+    assert!(wait_until(ANSWER_WAIT, || inbox.checks().len() == 1));
+    wire.send_with_id(json!("s-2"), "events/stream", agent_stream(QUIET));
+    drop(hold);
+    let subscribed = wire.recv();
+    assert_eq!(subscribed["id"], "c-2", "{subscribed}");
+    assert_eq!(subscribed["result"]["isError"], false, "{subscribed}");
+    let refused = wire.recv();
+    assert_eq!(refused["error"]["code"], -32030, "{refused}");
+    assert_eq!(refused["error"]["data"], json!({"mode": "prompt"}));
+    assert_eq!(server.delivery().subscriptions.len(), 1);
+}
+
+#[test]
+fn inbox_and_push_exclude() {
+    let server = PanelServer::start_with_backend(
+        PanelServerConfig {
+            agent_inbox: Some(Arc::new(FakeAgentInbox::new())),
+            ..config()
+        },
+        backend(),
+    );
+    server.spawn_terminal();
+    let term = agent_terminal(&server);
+    server.control.set_agent(
+        &term,
+        Some(AgentStatus {
+            app: Some("claude-code".to_owned()),
+            ..AgentStatus::new(AgentState::Idle)
+        }),
+    );
+    server.wait_events(&server.space, |events| {
+        events
+            .iter()
+            .any(|event| event.topic == "agent.status" && event.payload.contains("claude-code"))
+    });
+    let caller = McpCaller {
+        agent_socket: Some("/scratch/claude.sock".to_owned()),
+        ..terminal_caller(&server, &term)
+    };
+    let mut wire = McpWire::open(&server, caller, Era::Modern);
+    wire.wait_loaded();
+    let subscribed = wire.tool("subscribe_events", json!({"topics": ["agent/*"]}));
+    assert_eq!(subscribed.body["delivery"], "inbox", "{subscribed:?}");
+
+    let (reply, _) = wire.call_with_id(json!("s-x"), "events/stream", agent_stream(QUIET));
+    assert_eq!(reply["error"]["code"], -32030, "{reply}");
+    assert_eq!(
+        reply["error"]["message"],
+        "Delivery mode conflict: this agent already receives events through subscribe_events; call unsubscribe_events first"
+    );
+    assert_eq!(reply["error"]["data"], json!({"mode": "prompt"}), "{reply}");
+
+    assert!(!wire.tool("unsubscribe_events", json!({})).is_error);
+    open(&mut wire, &json!("s-y"), agent_stream(QUIET));
+    let (refused, _) = wire.tool_streaming("subscribe_events", json!({"topics": ["agent/*"]}));
+    assert_eq!(refused.code(), "delivery_mode_active", "{refused:?}");
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("this agent receives events through an events/stream push;"),
+        "{refused:?}"
+    );
 }

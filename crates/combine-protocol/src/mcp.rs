@@ -11,11 +11,18 @@ use crate::error::DecodeError;
 /// terminal ID and the backend socket it names, and the working directory of
 /// the process that opened the channel. Each is `None` when unknown. The codec
 /// checks none of them.
+///
+/// `agent_socket` and `agent_program` are Version 24's (#377), and an absent
+/// one counts as `null`. The first is the message socket Claude Code names in
+/// its environment. The second is `opencode` or `opencode --standalone`, the
+/// OpenCode server that runs the caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpCaller {
     pub terminal_id: Option<String>,
     pub terminal_socket: Option<String>,
     pub cwd: Option<String>,
+    pub agent_socket: Option<String>,
+    pub agent_program: Option<String>,
 }
 
 const NOT_AN_OBJECT: &str = "a JSON-RPC message must be a JSON object";

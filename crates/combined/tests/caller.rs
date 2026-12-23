@@ -5,7 +5,7 @@
 mod common;
 
 use combine_protocol::McpCaller;
-use combined::core::{resolve_caller, CallerMatch, ResolvedCaller, TerminalList};
+use combined::core::{ignores_claim, resolve_caller, CallerMatch, ResolvedCaller, TerminalList};
 use combined::model::{SpaceId, TermGroup, TermInfo, TermState};
 use combined::testing::FakeCallerIdentity;
 use common::{fake_backend_info, FakeGitProbe};
@@ -43,6 +43,8 @@ fn caller(id: Option<&str>, socket: Option<&str>, cwd: Option<&str>) -> McpCalle
         terminal_id: id.map(str::to_owned),
         terminal_socket: socket.map(str::to_owned),
         cwd: cwd.map(str::to_owned),
+        agent_socket: None,
+        agent_program: None,
     }
 }
 
@@ -52,6 +54,9 @@ fn resolved(space: &str, by: CallerMatch) -> Option<ResolvedCaller> {
         slot: None,
         by,
         terminal: None,
+        folder: (by == CallerMatch::Cwd).then(|| SpaceId(space.to_owned())),
+        agent_socket: None,
+        agent_program: None,
     })
 }
 
@@ -68,8 +73,25 @@ fn an_accepted_terminal_gives_its_space() {
     let caller = caller(Some("t3"), Some(SOCKET), Some("/work/a"));
     assert_eq!(
         resolve_caller(&caller, Some(&identity), &terminals()),
-        resolved_terminal("/other", "t3")
+        Some(ResolvedCaller {
+            folder: Some(SpaceId("/work/a".to_owned())),
+            ..resolved_terminal("/other", "t3").unwrap()
+        })
     );
+}
+
+#[test]
+fn what_the_shim_saw_is_kept_and_an_empty_value_is_not() {
+    let mut named = caller(None, None, Some("/work/a"));
+    named.agent_socket = Some("/tmp/claude/9.sock".to_owned());
+    named.agent_program = Some("opencode".to_owned());
+    let found = resolve_caller(&named, None, &terminals()).unwrap();
+    assert_eq!(found.agent_socket.as_deref(), Some("/tmp/claude/9.sock"));
+    assert_eq!(found.agent_program.as_deref(), Some("opencode"));
+    named.agent_socket = Some(String::new());
+    named.agent_program = Some(String::new());
+    let found = resolve_caller(&named, None, &terminals()).unwrap();
+    assert_eq!((found.agent_socket, found.agent_program), (None, None));
 }
 
 #[test]
@@ -245,7 +267,10 @@ fn a_herdr_tab_resolves_to_the_space_the_app_shows_it_in() {
     let agent = caller(Some("t1"), Some(SOCKET), Some("/work/trellis"));
     assert_eq!(
         resolve_caller(&agent, Some(&identity), &list),
-        resolved_terminal("/work/combine", "t1")
+        Some(ResolvedCaller {
+            folder: Some(SpaceId("/work/trellis".to_owned())),
+            ..resolved_terminal("/work/combine", "t1").unwrap()
+        })
     );
     let shown = list.snapshot(None);
     let holding = shown
@@ -254,4 +279,30 @@ fn a_herdr_tab_resolves_to_the_space_the_app_shows_it_in() {
         .find(|space| space.terminals.iter().any(|t| t.0 == "fake:t1"))
         .map(|space| space.id.as_str());
     assert_eq!(holding, Some("/work/combine"));
+}
+
+/// The claim of a stamped call holds only for a caller that runs its own OpenCode server. A
+/// caller matched by its folder claims nothing.
+#[test]
+fn only_a_standalone_server_keeps_its_claim() {
+    let terminal = resolved_terminal("/work/a", "t1").unwrap();
+    let with = |program: Option<&str>, by| ResolvedCaller {
+        by,
+        agent_program: program.map(str::to_owned),
+        ..terminal.clone()
+    };
+    for (program, ignored) in [
+        (Some("opencode --standalone"), false),
+        (Some("opencode"), true),
+        (Some("opencode --standalone "), true),
+        (Some("codex"), true),
+        (None, true),
+    ] {
+        assert_eq!(
+            ignores_claim(&with(program, CallerMatch::Terminal)),
+            ignored,
+            "{program:?}"
+        );
+        assert!(!ignores_claim(&with(program, CallerMatch::Cwd)));
+    }
 }

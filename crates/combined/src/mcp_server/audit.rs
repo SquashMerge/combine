@@ -1,5 +1,7 @@
 //! Where the audit line of a mutating tool call goes.
 
+use std::sync::Arc;
+
 /// Takes one audit line per create, update, show, remove, emit_event, run_loader, list_sources,
 /// subscribe_events, unsubscribe_events or refresh_panel call, and the server loop's event
 /// delivery lines. The line never holds the source, the title, an event payload, params, a
@@ -19,5 +21,14 @@ pub struct StderrAudit;
 impl McpAudit for StderrAudit {
     fn record(&self, line: &str) {
         eprintln!("combined: {line}");
+    }
+}
+
+/// The audit of one call whose terminal claim was ignored: its line says so.
+pub(super) struct IgnoredClaimAudit(pub Arc<dyn McpAudit>);
+
+impl McpAudit for IgnoredClaimAudit {
+    fn record(&self, line: &str) {
+        self.0.record(&format!("{line} claim=ignored"));
     }
 }

@@ -12,8 +12,8 @@ use combined::model::{
     STATUS_TITLE_MAX_BYTES, TERMINAL_TITLE_MAX_BYTES, WORD_MAX_BYTES,
 };
 use combined::ports::{
-    AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck, FileMark,
-    FileStore, GitEntry, GitProbe, HostDirectories, HostTrust, LoaderEngine, Monotonic,
+    AgentInbox, AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck,
+    FileMark, FileStore, GitEntry, GitProbe, HostDirectories, HostTrust, LoaderEngine, Monotonic,
     NoCliSources, PluginHost, RunningCommand, ScratchStore, SettingsState, SettingsWatch,
     SourceCatalog, SourceRunner, StoreError, StoreRevision, StoredFile, StreamRunner, StreamSink,
     TerminalBackend, ViewCheck, WallClock,
@@ -358,6 +358,7 @@ fn traits_are_object_safe() {
     fn _trust(_: &dyn HostTrust) {}
     fn _monotonic(_: &dyn Monotonic) {}
     fn _plugin_host(_: &dyn PluginHost) {}
+    fn _agent_inbox(_: &dyn AgentInbox) {}
 }
 
 fn read_of(bytes: &[u8], read_only: bool) -> Result<Option<StoredFile>, StoreError> {

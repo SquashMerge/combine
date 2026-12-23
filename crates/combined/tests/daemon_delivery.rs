@@ -11,12 +11,15 @@ mod panel_support;
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
-use combine_protocol::{DaemonMessage, ErrorCode, TermId};
-use combined::core::{prompt_header, ConnectionId, DeliveryLimits, DeliveryView};
+use combine_protocol::{DaemonMessage, ErrorCode, McpCaller, TermId};
+use combined::core::{prompt_header, CallSource, ConnectionId, DeliveryLimits, DeliveryView};
 use combined::model::{AgentState, AgentStatus, BusEvent, SpaceId};
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeConfig, FakePromptEnd, FakeSendAnswer, WireClient, ANSWER_WAIT};
+use combined::testing::{
+    FakeAgentInbox, FakeConfig, FakePromptEnd, FakeSendAnswer, WireClient, ANSWER_WAIT,
+};
 use daemon_support::{
     combined_command, wait_until, write_daemon_config, DaemonPaths, ShortTempDir,
 };
@@ -143,7 +146,7 @@ fn result_of(code: &'static str) -> impl Fn(&str) -> bool {
 fn has_slot(view: &DeliveryView, term: &TermId, cancelled: bool) -> bool {
     view.slots
         .iter()
-        .any(|slot| slot.terminal == *term && slot.cancelled == cancelled)
+        .any(|slot| slot.terminal.as_ref() == Some(term) && slot.cancelled == cancelled)
 }
 
 // AC15
@@ -207,7 +210,7 @@ fn a_working_agent_gets_its_batch_at_once() {
     assert_eq!(
         line,
         format!(
-            "event delivery space={:?} terminal={:?} events=1 dropped=0 result=ok",
+            "event delivery space={:?} terminal={:?} events=1 dropped=0 route=typed result=ok",
             server.space.0, term.0
         )
     );
@@ -296,6 +299,52 @@ fn an_agent_that_stops_being_a_verified_one_ends_the_subscription_and_its_send()
     emit(&mut emit_wire, "agent/two", json!({"n": 2}));
     assert_eq!(server.delivery().sends_started, 1);
     assert_eq!(server.control.prompts().len(), 1);
+    drop(hold);
+}
+
+#[test]
+fn an_inbox_agent_that_becomes_another_program_ends_the_subscription() {
+    let inbox = Arc::new(FakeAgentInbox::new());
+    let server = PanelServer::start_with_backend(
+        PanelServerConfig {
+            options: ServeOptions {
+                delivery: limits(),
+                extra_verified_apps: vec![APP.to_owned()],
+                ..wire_options()
+            },
+            agent_inbox: Some(inbox.clone()),
+            ..PanelServerConfig::default()
+        },
+        backend(true, false),
+    );
+    drop(WireClient::open(&server.socket));
+    let term = agent(&server, AgentState::Working);
+    server.control.set_agent(
+        &term,
+        Some(AgentStatus {
+            app: Some("claude-code".to_owned()),
+            ..AgentStatus::new(AgentState::Working)
+        }),
+    );
+    let hold = inbox.hold_deliveries();
+    let caller = McpCaller {
+        agent_socket: Some("/scratch/claude.sock".to_owned()),
+        ..terminal_caller(&server, &term)
+    };
+    let mut sub = McpWire::open(&server, caller, Era::Legacy);
+    assert_eq!(subscribe(&mut sub, json!(["agent/*"]))["delivery"], "inbox");
+    let mut emit_wire = emitter(&server);
+    emit(&mut emit_wire, "agent/one", json!({"n": 1}));
+    assert!(wait_until(ANSWER_WAIT, || inbox.deliveries().len() == 1));
+
+    // The new program takes typed events, so only the session's own rule ends this.
+    set_state(&server, &term, AgentState::Working);
+    server.wait_delivery(|view| view.subscriptions.is_empty());
+    server.wait_audit(|line| result_of("cancelled")(line) && line.contains("route=inbox"));
+    assert!(wait_until(ANSWER_WAIT, || {
+        inbox.deliveries()[0].end == FakePromptEnd::Cancelled
+    }));
+    assert!(server.control.prompts().is_empty());
     drop(hold);
 }
 
@@ -550,7 +599,10 @@ fn a_subscribe_from_a_closed_connection_creates_nothing() {
         .subscribe(
             &space,
             ConnectionId(u64::MAX),
-            term,
+            CallSource {
+                terminal: Some(term),
+                session: None,
+            },
             vec!["agent/*".to_owned()],
         )
         .unwrap_err();

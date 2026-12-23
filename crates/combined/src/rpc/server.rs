@@ -27,11 +27,11 @@ use combine_protocol::{
     PanelRefreshProvenance, PanelRefreshRequested, PanelRefreshRequestedOutcome, PanelReopened,
     PanelResultAppend, PanelState, Panels, PinPanel, PluginManagement, PluginManagementResult,
     PluginOutcome, PluginRefusalCode, RecordsJson, RemoveTerminal, RenderStatus, Renderer,
-    ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh, SpaceManagement,
-    SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult,
-    SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
+    ReopenPanel, ReportRender, RequestId, RequestPage, RequestPanelRefresh, SessionInfo,
+    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode,
+    SpaceManagementResult, SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
 };
-use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
+use futures::future::{AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
 use futures::StreamExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -55,15 +55,15 @@ use crate::core::{
     panels_loading, panels_message_with_settings, parse_rfc3339_ms, payload_type, pin_answer,
     render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
     ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience,
-    AutomaticClear, BuiltIn, BuiltInNote, CheckedPluginEvent, ClearReason, ClientRender,
-    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver,
-    EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams, LastGood, LayoutEffect,
-    LayoutOp, Layouts, ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError,
-    NonNullSelectionValue, PageRefusal, PageRunState, PanelAnnouncement, PanelApiError,
-    PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends,
-    PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry,
-    RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome, ResultShape,
-    RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
+    AutomaticClear, BuiltIn, BuiltInNote, CallSource, CheckedPluginEvent, ClearReason,
+    ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryResult,
+    Departure, Driver, EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams,
+    LastGood, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
+    ManifestRefusal, MutateError, NonNullSelectionValue, PageRefusal, PageRunState,
+    PanelAnnouncement, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
+    PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
+    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
+    ResultShape, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
     ScheduledPreparation, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
     SelectionOperation, SelectionOutcome, SelectionReadRefusal, SelectionRefreshRefusal,
     SelectionRefusal, SelectionStore, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
@@ -80,13 +80,14 @@ use crate::model::{
     TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
-    space_management_refused, BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError,
-    DiagramVerdict, FileChange, FileMark, HostDirectories, HostTrust, HostTrustSnapshot,
-    LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
-    LoaderPreflight, LoaderRequest, LoaderRun, LoaderView, LoaderViewKey, LoaderViewReceipt,
-    LoaderViewVerdict, PromptOutcome, ReadHostDirectory, RunFence, ScheduledLoaderRequest,
-    ScheduledViewOutcome, SpaceManagementAnswer, SpaceManagementProof, SpaceManagementWork,
-    StoreError, TerminalBackend, Trace, TrustState, TrustWriteError, WallClock,
+    space_management_refused, AgentInbox, BackendResult, CallerIdentity, DiagramCheck,
+    DiagramCheckError, DiagramVerdict, FileChange, FileMark, HostDirectories, HostTrust,
+    HostTrustSnapshot, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError,
+    LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
+    LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, ReadHostDirectory, RunFence,
+    ScheduledLoaderRequest, ScheduledViewOutcome, SpaceManagementAnswer, SpaceManagementProof,
+    SpaceManagementWork, StoreError, TerminalBackend, Trace, TrustState, TrustWriteError,
+    WallClock,
 };
 #[cfg(feature = "test-support")]
 use crate::ports::{LoaderEmitProbe, LoaderMailbox};
@@ -99,6 +100,7 @@ use prompt::PromptCall;
 use streams::{StreamHost, StreamWake};
 
 mod image_paste;
+mod inbox;
 mod mcp_events;
 mod picker;
 mod prompt;
@@ -1196,7 +1198,8 @@ enum Wake {
     Spawned(SpawnTicket, BackendResult<TermId>),
     TerminalAction(ActionTicket, BackendResult<()>),
     /// A prompt send ended: with its outcome, or `Aborted` when delivery cancelled it.
-    Delivered(SendTicket, Result<BackendResult<PromptOutcome>, Aborted>),
+    Delivered(SendTicket, Result<DeliveryResult, Aborted>),
+    SubscribeChecked(inbox::CheckedSubscribe),
     /// An image paste's write ended.
     ImagePut(ImagePutDone),
     /// A scheduled loader run ended, or the engine had no place for it.
@@ -1488,9 +1491,9 @@ type Watch = BoxStream<'static, TermEvent>;
 type Changes = BoxStream<'static, FileChange>;
 type Spawning = FuturesUnordered<BoxFuture<'static, (SpawnTicket, BackendResult<TermId>)>>;
 type TerminalCalls = FuturesUnordered<BoxFuture<'static, (ActionTicket, BackendResult<()>)>>;
-type Delivering = FuturesUnordered<
-    BoxFuture<'static, (SendTicket, Result<BackendResult<PromptOutcome>, Aborted>)>,
->;
+type Delivering =
+    FuturesUnordered<BoxFuture<'static, (SendTicket, Result<DeliveryResult, Aborted>)>>;
+type Subscribing = FuturesUnordered<BoxFuture<'static, inbox::CheckedSubscribe>>;
 type Checking = FuturesUnordered<BoxFuture<'static, CheckDone>>;
 
 struct Server {
@@ -1533,10 +1536,16 @@ struct Server {
     event_streams: EventStreams<CancelKey>,
     /// The subscribed terminals as the last `terminals` push showed them.
     subscribed_pushed: BTreeMap<String, SubscriptionDelivery>,
+    /// The session rows the last push showed.
+    sessions_pushed: Vec<(SpaceId, SessionInfo)>,
     /// The prompt sends running beside the loop, each abortable.
     delivering: Delivering,
     /// How to cancel each send in `delivering`.
     send_aborts: BTreeMap<SendTicket, AbortHandle>,
+    /// The agents' own inboxes.
+    agent_inbox: Arc<dyn AgentInbox>,
+    /// The subscriptions whose inbox is being checked beside the loop.
+    subscribing: Subscribing,
     /// The `send_prompt` requests whose send is running, to answer when it ends.
     prompt_calls: BTreeMap<SendTicket, PromptCall>,
     /// The image pastes whose write is running, answered when each ends.
@@ -1725,6 +1734,7 @@ pub async fn serve_watched(
         scheduler: scheduler_settings,
         streams,
         plugin_host,
+        agent_inbox,
     } = parts;
     let Watched { watch, list } = watched;
     let file_store_for_lane = Arc::clone(&file_store);
@@ -1818,7 +1828,10 @@ pub async fn serve_watched(
         delivery,
         event_streams: EventStreams::new(event_limits.streams_per_channel),
         subscribed_pushed: BTreeMap::new(),
+        sessions_pushed: Vec::new(),
         delivering: FuturesUnordered::new(),
+        agent_inbox,
+        subscribing: FuturesUnordered::new(),
         send_aborts: BTreeMap::new(),
         prompt_calls: BTreeMap::new(),
         image_puts: FuturesUnordered::new(),
@@ -3100,6 +3113,7 @@ impl Server {
                 Some((ticket, result)) = self.spawning.next(), if !self.spawning.is_empty() => Wake::Spawned(ticket, result),
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
+                Some(done) = self.subscribing.next(), if !self.subscribing.is_empty() => Wake::SubscribeChecked(done),
                 Some(done) = self.image_puts.next(), if !self.image_puts.is_empty() => Wake::ImagePut(done),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
                 Some(intent) = async { self.loader_emits.as_mut()?.recv().await }, if loader_mailbox_ready => Wake::LoaderEmit(intent),
@@ -3188,16 +3202,8 @@ impl Server {
                 Wake::TerminalAction(ticket, result) => {
                     self.terminal_actions.apply_result(ticket, result)
                 }
-                Wake::Delivered(ticket, result) => {
-                    self.send_aborts.remove(&ticket);
-                    if let Some(call) = self.prompt_calls.remove(&ticket) {
-                        self.prompt_outcome(call, &result);
-                    }
-                    if let Ok(result) = result {
-                        let at = self.append_time();
-                        self.delivery.outcome(ticket, result, at);
-                    }
-                }
+                Wake::Delivered(ticket, result) => self.delivered(ticket, result),
+                Wake::SubscribeChecked(done) => self.subscribe_checked(done),
                 Wake::ImagePut(done) => self.image_put_done(done),
                 Wake::LoaderEmit(intent) => self.loader_emit(intent),
                 Wake::RunDone(done) => {
@@ -4024,6 +4030,7 @@ impl Server {
             );
         };
         let space = caller.space.clone();
+        let folder = caller.folder.clone();
         let started = mcp_channel::start(ChannelStart {
             conn,
             caller,
@@ -4059,6 +4066,11 @@ impl Server {
         self.mcp_slots += 1;
         self.stats.mcp_started();
         self.ensure_mcp_space(&space);
+        // A call that ignores its terminal claim acts in the folder's space, which no client
+        // may have opened.
+        if let Some(folder) = folder.filter(|folder| *folder != space) {
+            self.ensure_mcp_space(&folder);
+        }
         self.queue_mcp_out(
             conn,
             DaemonMessage::McpOpened(McpOpened {
@@ -5780,7 +5792,8 @@ impl Server {
 
     /// Appends the built-in events core derived, each to its own space.
     /// Tells the scheduler which spaces are in use: listed, watched by a client (its layout and
-    /// panels), the space of an open MCP channel, the space of an event subscription, or the
+    /// panels), the space of an open MCP channel and the folder its stamped calls act in, the
+    /// space of an event subscription, or the
     /// space an open event stream was opened in (which it keeps when its channel follows its
     /// terminal elsewhere). Every other space's interval and event-triggered runs wait until it
     /// is used again.
@@ -5792,6 +5805,12 @@ impl Server {
                 .values()
                 .filter_map(|state| state.mcp.as_ref())
                 .map(McpLink::space),
+        );
+        active.extend(
+            self.conns
+                .values()
+                .filter_map(|state| state.mcp.as_ref())
+                .filter_map(McpLink::stamped_folder),
         );
         active.extend(self.delivery.subscribed_spaces().cloned());
         active.extend(self.event_streams.spaces());
@@ -6369,18 +6388,7 @@ impl Server {
         self.delivery.pump(&self.bus, &self.terminals, at);
         for effect in self.delivery.take_effects() {
             match effect {
-                DeliveryEffect::Send {
-                    ticket,
-                    terminal,
-                    text,
-                } => {
-                    let backend = Arc::clone(self.driver.backend());
-                    let (send, abort) =
-                        abortable(async move { backend.send_prompt(&terminal, &text).await });
-                    self.send_aborts.insert(ticket, abort);
-                    self.delivering
-                        .push(Box::pin(async move { (ticket, send.await) }));
-                }
+                DeliveryEffect::Send { ticket, to, text } => self.start_delivery(ticket, to, text),
                 DeliveryEffect::Cancel { ticket } => {
                     if let Some(abort) = self.send_aborts.remove(&ticket) {
                         abort.abort();
@@ -6676,7 +6684,7 @@ impl Server {
         space: &SpaceId,
         topic: &str,
         payload: &str,
-        terminal: Option<TermId>,
+        source: CallSource,
     ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
         // Don't consult request cancellation here. A started tool still executes;
         // only a closed channel loses authority to append.
@@ -6714,7 +6722,8 @@ impl Server {
             }
             if let Some(declaration) = declaration {
                 let event = CheckedPluginEvent::check(declaration, payload, self.bus.limits())?;
-                return self.bus.emit_plugin(
+                let CallSource { terminal, session } = source;
+                let append = self.bus.prepare_plugin(
                     space,
                     event,
                     EventAttribution {
@@ -6724,14 +6733,15 @@ impl Server {
                     },
                     at,
                     self.driver.core_mut(),
-                );
+                )?;
+                return Ok(append.with_session(session).commit());
             }
             self.sync_scheduler_space(space);
             self.scheduler
                 .check_payload(space, topic, payload)
                 .map_err(|rejection| EmitRefusal::Rejected(Box::new(rejection)))?;
             self.bus
-                .emit(space, topic, payload, terminal, at, self.driver.core_mut())
+                .emit_from(space, topic, payload, source, at, self.driver.core_mut())
         })();
         Ok(result)
     }
@@ -6837,13 +6847,13 @@ impl Server {
             PanelCall::Emit {
                 conn,
                 space,
-                terminal,
+                source,
                 topic,
                 payload,
                 reply,
             } => PanelAnswer::Emitted(
                 reply,
-                self.emit_event(conn, &space, &topic, &payload, terminal),
+                self.emit_event(conn, &space, &topic, &payload, source),
             ),
             PanelCall::ListTopics { space, reply } => {
                 self.sync_scheduler_space(&space);
@@ -6897,35 +6907,20 @@ impl Server {
             PanelCall::Subscribe {
                 space,
                 conn,
-                terminal,
+                source,
                 patterns,
                 reply,
             } => {
-                let result = if !self.channel_open(conn) {
-                    Err(PanelApiError::Stopped)
-                } else if self.event_streams.has_terminal(&terminal) {
-                    Ok(Err(SubscribeRefusal::EventStreamOpen))
-                } else {
-                    let at = self.append_time();
-                    let facts = DeliveryFacts {
-                        terminals: &self.terminals,
-                        capabilities: self.driver.backend().capabilities(),
-                    };
-                    let request = SubscribeRequest {
-                        space,
-                        conn,
-                        terminal,
-                        patterns,
-                    };
-                    Ok(self.delivery.subscribe(
-                        request,
-                        facts,
-                        &mut self.bus,
-                        at,
-                        self.driver.core_mut(),
-                    ))
+                let request = SubscribeRequest {
+                    space,
+                    conn,
+                    source,
+                    patterns,
                 };
-                PanelAnswer::Subscribed(reply, result)
+                match self.subscribe_call(request, reply) {
+                    Some(answer) => answer,
+                    None => return,
+                }
             }
             PanelCall::OpenEventStream {
                 space,
@@ -6939,8 +6934,8 @@ impl Server {
                 drop(reply.send(result));
                 return;
             }
-            PanelCall::Unsubscribe { terminal, reply } => {
-                PanelAnswer::Unsubscribed(reply, Ok(self.delivery.unsubscribe(&terminal)))
+            PanelCall::Unsubscribe { source, reply } => {
+                PanelAnswer::Unsubscribed(reply, Ok(self.delivery.end_caller(&source)))
             }
             PanelCall::PluginPanels { space, reply } => {
                 self.sync_scheduler_space(&space);
@@ -16299,6 +16294,8 @@ mod tests {
                             terminal_id: None,
                             terminal_socket: None,
                             cwd: Some(rig.space.0.clone()),
+                            agent_socket: None,
+                            agent_program: None,
                         },
                     }),
                 ));
@@ -17112,6 +17109,8 @@ mod tests {
                                     terminal_id: None,
                                     terminal_socket: None,
                                     cwd: Some(rig.space.0.clone()),
+                                    agent_socket: None,
+                                    agent_program: None,
                                 },
                             }),
                         ));

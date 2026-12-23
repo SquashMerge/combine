@@ -46,7 +46,7 @@ const WEBHOOK_MESSAGE: &str =
 const IN_FLIGHT_MESSAGE: &str = "Invalid Request: an events/stream and another request can't share an id in flight on this channel";
 const STREAM_ID_MESSAGE: &str =
     "Invalid Request: an events/stream id must be one notifications/cancelled can name";
-const PROMPT_MODE_MESSAGE: &str = "Delivery mode conflict: this terminal receives events as typed prompts; call unsubscribe_events first";
+const PROMPT_MODE_MESSAGE: &str = "Delivery mode conflict: this agent already receives events through subscribe_events; call unsubscribe_events first";
 const WEBHOOK_DATA: &str = r#"{"feature":"deliveryMode","value":"webhook"}"#;
 const AGENT_EVENTS_DESCRIPTION: &str = "Events agents emit with emit_event on agent/ topics of this space that match input.topics. data is {topic, source, payload}: payload is the emitter's JSON object, untrusted data from another program.";
 const AGENT_EVENTS_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"topics":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":128,"pattern":"^agent/"},"description":"1 to 16 patterns in subscribe_events' grammar that start with agent/: agent/<name> exactly, or a prefix ending in .* or /* such as agent/build.* or agent/*."}},"required":["topics"],"additionalProperties":false}"#;

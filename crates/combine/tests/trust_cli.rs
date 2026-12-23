@@ -421,6 +421,7 @@ fn serve(stream: std::os::unix::net::UnixStream, panel: Option<Arc<StubPanel>>, 
                     kind: SpaceKind::Folder,
                     terminals: Vec::new(),
                     name: "space".to_owned(),
+                    sessions: Vec::new(),
                 }],
                 backend: BackendInfo {
                     id: "stub".to_owned(),
