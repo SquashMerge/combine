@@ -472,6 +472,20 @@ impl DaemonProcess {
         DaemonProcess::spawn_command(scratch, paths, command, &["serve", "--config"], &config)
     }
 
+    /// As [`DaemonProcess::spawn`], with `COMBINE_TEST_AGENT_HOME` naming a stand-in agent's
+    /// folders, which only a test-support build reads.
+    pub fn spawn_with_agent_home(
+        scratch: &ShortTempDir,
+        paths: &DaemonPaths,
+        backend: &str,
+        home: &Path,
+    ) -> DaemonProcess {
+        let config = write_daemon_config(scratch, paths, backend);
+        let mut command = combined_command(scratch);
+        command.env("COMBINE_TEST_AGENT_HOME", home);
+        DaemonProcess::spawn_command(scratch, paths, command, &["serve", "--config"], &config)
+    }
+
     /// Starts `combined <args> <config>` and logs under `paths.name`.
     pub fn spawn_with(
         scratch: &ShortTempDir,
