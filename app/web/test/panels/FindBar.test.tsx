@@ -20,34 +20,70 @@ class FakeHighlight extends Set<Range> {
 let marks: Map<string, FakeHighlight>;
 const marked = (name: string) => [...(marks.get(name) ?? [])];
 
+/** Where the view starts in the window, below the tile's bar. */
+const TOP = 49;
+const COLUMN = 10;
+
+/** The rows of the drawing down the page, and how many 20 px lines each has. */
+const rowsDrawn = () => [...document.querySelectorAll('.combine-markdown :is(p, li, pre, tr)')];
+const wrapped = (cell: Element) => Math.ceil((cell.textContent ?? '').length / COLUMN);
+function linesOf(row: Element): number {
+  if (row.nodeName === 'PRE') return (row.textContent ?? '').trimEnd().split('\n').length;
+  return row.nodeName === 'TR' ? Math.max(...[...row.children].map(wrapped)) : 1;
+}
+/** How many lines are above `row`, and in all without one. */
+function above(row: Element | null): number {
+  let lines = 0;
+  for (const other of rowsDrawn()) {
+    if (other === row) break;
+    lines += linesOf(other);
+  }
+  return lines;
+}
+
 /**
- * Every block is one 20 px line of 10 px characters, in a view 100 px high and 500 px wide. The bar
- * covers the right-hand 200 px of its first line and a half.
+ * Lines are 20 px high and characters 10 px wide, in a view 100 px high and 500 px wide that starts
+ * 49 px down the window. The bar covers the right-hand 200 px of its first line and a half. A table
+ * cell wraps at 10 characters and is in the middle of its row. White space alone has no box.
  */
 beforeEach(() => {
   scrollTop = 0;
   marks = new Map();
   vi.stubGlobal('CSS', { ...globalThis.CSS, highlights: marks });
   vi.stubGlobal('Highlight', FakeHighlight);
-  const all = () => [...document.querySelectorAll('.combine-markdown :is(p, li)')];
-  const clamp = (value: number) => Math.max(0, Math.min(value, all().length * LINE - VIEW));
+  const clamp = (value: number) => Math.max(0, Math.min(value, above(null) * LINE - VIEW));
   const rect = (left: number, top: number, width: number, height: number) =>
     ({ left, top, width, height, right: left + width, bottom: top + height }) as DOMRect;
-  const lineTop = (block: Element | null) => Math.max(all().indexOf(block as Element), 0) * LINE - scrollTop;
   vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(function (this: Element) {
     return this.isConnected ? VIEW : 0;
   });
-  vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(() => all().length * LINE);
+  vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(() => above(null) * LINE);
   vi.spyOn(Element.prototype, 'scrollTop', 'get').mockImplementation(() => (scrollTop = clamp(scrollTop)));
   vi.spyOn(Element.prototype, 'scrollTop', 'set').mockImplementation((value) => void (scrollTop = clamp(value)));
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
-    if (this.matches('.view-panel')) return rect(0, 0, 500, VIEW);
-    if (this.matches('.view-panel-find-bar')) return rect(300, 0, 200, 30);
-    return rect(0, lineTop(this), 500, LINE);
+    if (this.matches('.view-panel')) return rect(0, TOP, 500, VIEW);
+    if (this.matches('.view-panel-find-bar')) return rect(300, TOP, 200, 30);
+    const inside = rowsDrawn().filter((row) => this.contains(row));
+    const first = inside[0] ?? this.closest('tr');
+    if (first === null || first === undefined) return rect(0, TOP - scrollTop, 500, 0);
+    const lines = (inside.length === 0 ? [first] : inside).reduce((sum, row) => sum + linesOf(row), 0);
+    return rect(0, TOP + above(first) * LINE - scrollTop, 500, lines * LINE);
   });
   // jsdom has no layout of ranges.
   Range.prototype.getBoundingClientRect = function (this: Range) {
-    return rect(this.startOffset * 10, lineTop(this.startContainer.parentElement?.closest('p, li') ?? null), 10, LINE);
+    if (this.toString().trim() === '') return rect(0, 0, 0, 0);
+    const parent = this.startContainer.parentElement as Element;
+    const row = parent.closest('p, li, pre, tr') as Element;
+    const cell = parent.closest('td, th');
+    let line = 0;
+    if (cell !== null) line = (linesOf(row) - wrapped(cell)) / 2 + Math.floor(this.startOffset / COLUMN);
+    else if (row.nodeName === 'PRE') {
+      const before = document.createRange();
+      before.setStart(row, 0);
+      before.setEnd(this.startContainer, this.startOffset);
+      line = before.toString().split('\n').length - 1;
+    }
+    return rect((cell === null ? this.startOffset : this.startOffset % COLUMN) * 10, TOP + (above(row) + line) * LINE - scrollTop, 10, LINE);
   };
 });
 
@@ -131,7 +167,7 @@ describe('opening', () => {
     tile.append(terminal);
     document.body.append(tile);
     terminal.focus();
-    press();
+    expect(press()).toBe(true);
     expect(input()).toBeNull();
     expect(document.activeElement).toBe(terminal);
   });
@@ -141,7 +177,7 @@ describe('opening', () => {
     const dialog = document.createElement('div');
     dialog.setAttribute('role', role);
     document.body.append(dialog);
-    press();
+    expect(press()).toBe(true);
     expect(input()).toBeNull();
     dialog.remove();
     press();
@@ -205,6 +241,48 @@ describe('finding', () => {
     expect([current(), scrollTop]).toEqual(['word third', 27 * LINE - 40]);
     key('Enter');
     expect([current(), scrollTop]).toEqual(['word first', 0]);
+  });
+
+  it('starts from the first match in view past text with no box, such as line breaks in highlighted code', async () => {
+    const code = ['```diff', ...Array.from({ length: 60 }, (_, i) => `+added ${i}`), '```'].join('\n');
+    const panel = await mount({ 1: doc('word first', '- **word** list\n  - nested', code, 'word last') });
+    expect([...panel.content().querySelectorAll('code')][0]?.childNodes[1]?.textContent).toBe('\n');
+    press();
+    type('word');
+    expect([said(), current(), scrollTop]).toEqual(['1 of 3', 'word first', 0]);
+    type('added');
+    scroll(40 * LINE);
+    type('adde');
+    expect(said()).toBe('38 of 60');
+  });
+
+  it('starts from the first match in view in a table row taller than the view, whichever cell it is in', async () => {
+    // Ten lines of `n word ...`, beside a cell of one line, which is drawn in the middle.
+    const long = Array.from({ length: 20 }, (_, i) => `${String(i).padStart(2, '0')} word .`).join(' ').replaceAll('. ', '..');
+    for (const [cells, order] of [[`| ${long} | word |`, 'long first'], [`| word | ${long} |`, 'short first']] as const) {
+      const panel = await mount({ 1: doc('| a | b |\n| - | - |\n' + cells, 'word after', ...lines(1, 20)) });
+      const top = () => (marked('combine-find-current')[0] as Range).getBoundingClientRect().top - TOP;
+      for (const line of [0, 4, 8, 14, 18]) {
+        // The row is below the head's line.
+        scroll((1 + line) * LINE);
+        press();
+        type('word');
+        expect([order, line, top(), scrollTop]).toEqual([order, line, 0, (1 + line) * LINE]);
+        key('Escape');
+      }
+      panel.view.unmount();
+    }
+  });
+
+  it('looks again from the top edge when the current match no longer matches what is typed', async () => {
+    // The short cell is drawn in the middle of the row, so its match is the highest from there on.
+    await mount({ 1: doc(`| a | b |\n| - | - |\n| ${'x'.repeat(100)} want | wax |`, 'want after', ...lines(1, 20)) });
+    scroll(5 * LINE);
+    press();
+    type('wa');
+    expect(marked('combine-find-current')[0]?.startContainer.textContent).toBe('wax');
+    type('wan');
+    expect(said()).toBe('1 of 2');
   });
 
   it('brings a match out from under the bar', async () => {

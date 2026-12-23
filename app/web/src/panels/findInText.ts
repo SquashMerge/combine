@@ -24,6 +24,8 @@ export interface DrawnText {
   /** In order, and where each starts. */
   segments: readonly Segment[];
   starts: readonly number[];
+  /** Where each block's text starts and ends, the blocks inside it included. */
+  blocks: ReadonlyMap<Node, readonly [start: number, end: number]>;
 }
 
 /** Everything the sanitizer lets through for Markdown that starts a line of its own. */
@@ -31,7 +33,7 @@ const BLOCKS = new Set([
   'BLOCKQUOTE', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR', 'LI', 'OL', 'P', 'PRE',
   'TABLE', 'TBODY', 'TD', 'TH', 'THEAD', 'TR', 'UL',
 ]);
-const isBlock = (node: Node | null): boolean => node !== null && BLOCKS.has(node.nodeName);
+export const isBlock = (node: Node | null): boolean => node !== null && BLOCKS.has(node.nodeName);
 
 /** Lower case with every offset kept: a character whose lower case has another length stays as it is. */
 export function fold(text: string): string {
@@ -59,6 +61,7 @@ const COLLAPSED_AFTER_SPACE = /^[ \t\n\r\f]+|[ \t\n\r\f]{2,}/g;
 export function drawnText(root: Element): DrawnText {
   const segments: Segment[] = [];
   const starts: number[] = [];
+  const blocks = new Map<Node, readonly [number, number]>();
   const parts: string[] = [];
   let length = 0;
   let broken = true;
@@ -119,14 +122,17 @@ export function drawnText(root: Element): DrawnText {
         breakLine();
         // Markdown puts no block inside a code block.
         pre = node.nodeName === 'PRE';
+        const start = length;
         visit(node);
+        blocks.set(node, [start, length]);
         pre = false;
         breakLine();
       } else visit(node);
     }
   };
   visit(root);
-  return { text: fold(parts.join('')), segments, starts };
+  blocks.set(root, [0, length]);
+  return { text: fold(parts.join('')), segments, starts, blocks };
 }
 
 /** How many of `sorted` are at or below `value`. */
@@ -180,7 +186,8 @@ function window(text: string, query: string, around: number): number[] {
   let next = text.indexOf(query, around);
   // A negative position would be read as 0, and find the match there again.
   const back = (from: number): number => (from < 0 ? -1 : text.lastIndexOf(query, from));
-  let previous = back(around - size);
+  // One that starts before `around` and runs past it is the last before it.
+  let previous = back(next >= 0 ? Math.min(around - 1, next - size) : around - 1);
   while (before.length + after.length < MATCH_LIMIT && (next >= 0 || previous >= 0)) {
     if (next >= 0 && (after.length <= before.length || previous < 0)) {
       after.push(next);

@@ -72,6 +72,11 @@ describe('useGlobalShortcut', () => {
     expect(onTrigger).not.toHaveBeenCalled();
   });
 
+  it('leaves the key alone when the trigger declines it', () => {
+    render(<Probe onTrigger={() => false} />);
+    expect(fireEvent.keyDown(window, { key: 'k', metaKey: true })).toBe(true);
+  });
+
   it('unbinds on unmount', () => {
     const onTrigger = vi.fn();
     const { unmount } = render(<Probe onTrigger={onTrigger} />);

@@ -9,12 +9,16 @@ import {
   drawnText,
   findMatches,
   foldQuery,
+  isBlock,
   matchFrom,
   rangeOf,
 } from './findInText';
 
-/** Runs `run` on the platform's primary modifier and `key`, until the function it returns is called. */
-export type ListenForShortcut = (key: string, run: () => void) => () => void;
+/**
+ * Runs `run` on the platform's primary modifier and `key`, until the function it returns is called.
+ * `run` returns false to leave the key alone.
+ */
+export type ListenForShortcut = (key: string, run: () => boolean) => () => void;
 
 /** The names `viewPanel.css` styles. One bar is open in the window, so it owns both. */
 const MATCH = 'combine-find';
@@ -51,15 +55,15 @@ class Finder {
     return `${count(this.at + 1)} of ${count(this.matches.starts.length)}`;
   }
 
-  /** Looks for another text: from the current match on when that is in view, else from the top edge of the view. */
+  /** Looks for another text: the current match stays when it still matches and is in view, else the search starts at the top edge of the view. */
   search(typed: string): void {
     const query = foldQuery(typed);
     if (query === this.query) return;
     const current = this.current();
     this.drawn ??= drawnText(this.root);
-    const from = current !== null && this.inView(current.range) ? current.start : this.topEdge();
+    const stays = current !== null && this.drawn.text.startsWith(query, current.start) && this.inView(current.range);
     this.query = query;
-    this.find(from);
+    this.find(query === '' ? 0 : stays ? current.start : this.topEdge());
     this.mark();
     this.reveal();
   }
@@ -137,28 +141,60 @@ class Finder {
     }
   }
 
-  /** Where the text at the top edge of the view starts. */
+  /** The first match that ends below the top edge of the view, or the end of the text when none does. */
   private topEdge(): number {
-    const drawn = this.drawn as DrawnText;
-    const { segments, text } = drawn;
-    const edge = this.scroller.getBoundingClientRect().top;
-    /** The first of `length` pieces, in order down the page, that ends below the edge. */
-    const first = (length: number, piece: (i: number) => Range): number => {
-      let low = 0;
-      let high = length;
-      while (low < high) {
-        const middle = (low + high) >> 1;
-        if (piece(middle).getBoundingClientRect().bottom <= edge) low = middle + 1;
-        else high = middle;
+    return this.belowEdge(this.root) ?? (this.drawn as DrawnText).text.length;
+  }
+
+  /**
+   * The first match in `block` that ends below the top edge of the view. Only boxes that are in order
+   * down the page are compared: those of the blocks in a block, and of the matches in one's own lines.
+   * The cells of a table row are side by side, so each is looked in on its own and the highest match is taken.
+   */
+  private belowEdge(block: Element): number | null {
+    const { text, blocks } = this.drawn as DrawnText;
+    const [start, end] = blocks.get(block) as readonly [number, number];
+    const inner = [...block.children].filter(isBlock);
+    if (block.nodeName === 'TR') {
+      let highest: { at: number; top: number } | null = null;
+      for (const cell of inner) {
+        const at = this.belowEdge(cell);
+        if (at === null) continue;
+        const { top } = this.rangeAt(at).getBoundingClientRect();
+        if (highest === null || top < highest.top) highest = { at, top };
       }
-      return low;
-    };
-    const whole = segments[first(segments.length, (i) => {
-      const { start, length } = segments[i] as (typeof segments)[number];
-      return rangeOf(drawn, start, start + length);
-    })];
-    if (whole === undefined) return text.length;
-    return whole.start + first(whole.length - 1, (i) => rangeOf(drawn, whole.start + i, whole.start + i + 1));
+      return highest?.at ?? null;
+    }
+    const i = this.firstBelow(inner);
+    if (i === 0 || inner.length === 0) {
+      // Its own lines come before any block in it, as in a list item with a list.
+      const until = inner.length === 0 ? end : (blocks.get(inner[0] as Element) as readonly [number, number])[0];
+      const own: number[] = [];
+      const size = this.query.length;
+      for (let at = text.indexOf(this.query, start); at >= 0 && at + size <= until; at = text.indexOf(this.query, at + size)) own.push(at);
+      const first = own[this.firstBelow({ length: own.length, at: (n) => this.rangeAt(own[n] as number) })];
+      if (first !== undefined) return first;
+    }
+    const edge = inner[i];
+    if (edge === undefined) return null;
+    const within = this.belowEdge(edge);
+    if (within !== null) return within;
+    // Everything after that block is below the edge.
+    const next = text.indexOf(this.query, (blocks.get(edge) as readonly [number, number])[1]);
+    return next >= 0 && next < end ? next : null;
+  }
+
+  /** The first of `boxes`, in order down the page, that ends below the top edge of the view, or how many there are. */
+  private firstBelow(boxes: { length: number; at: (i: number) => Element | Range | undefined }): number {
+    const edge = this.scroller.getBoundingClientRect().top;
+    let low = 0;
+    let high = boxes.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if ((boxes.at(middle) as Element | Range).getBoundingClientRect().bottom <= edge) low = middle + 1;
+      else high = middle;
+    }
+    return low;
   }
 
   private inView(range: Range): boolean {
@@ -218,15 +254,16 @@ export function FindBar({ document: root, revision, scroller, listenForShortcut 
   useLayoutEffect(
     () =>
       listenForShortcut('f', () => {
-        if (document.querySelector(DIALOG) !== null) return;
+        if (document.querySelector(DIALOG) !== null) return false;
         const active = document.activeElement;
         // The keyboard can be in another tile, as after Tab, before that tile is the focused one.
         const tile = tileOf(active);
-        if (tile !== null && tile !== tileOf(scroller.current)) return;
+        if (tile !== null && tile !== tileOf(scroller.current)) return false;
         if (bar.current?.contains(active) !== true) cameFrom.current = active;
         input.current?.focus({ preventScroll: true });
         input.current?.select();
         setOpen(true);
+        return true;
       }),
     [listenForShortcut, scroller],
   );

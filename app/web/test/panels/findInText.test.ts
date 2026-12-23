@@ -105,6 +105,12 @@ describe('the limit', () => {
     expect(at(5_000)).toEqual([4_000, 5_998]);
     expect(at(text.length)).toEqual([8_000, 9_998]);
   });
+
+  it('holds the match that the place asked for is inside', () => {
+    const { starts } = findMatches('word '.repeat(1_200), 'word', 102);
+    expect(starts.slice(19, 23)).toEqual([95, 100, 105, 110]);
+    expect(findMatches('word '.repeat(1_200), 'word', 5_997).starts.at(-1)).toBe(5_995);
+  });
 });
 
 it('starts from a place, and over from the first when nothing is left', () => {

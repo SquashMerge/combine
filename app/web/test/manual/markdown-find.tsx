@@ -148,6 +148,61 @@ async function run(): Promise<void> {
   await frame();
   check('Escape closes it with the focus nowhere', !input(), 'open');
 
+  // Below here the view starts well down the window, as it does under a tile's bar: a range with no box is at 0.
+  tile.style.marginTop = '60px';
+  const skipped: unknown[] = [];
+  // Whether a line break is in the middle of the document, where a binary search looks first, depends on the count.
+  for (const count of [60, 61, 62, 63]) {
+    const highlighted = ['```diff', ...Array.from({ length: count }, (_, i) => `+added ${i}`), '```'].join('\n');
+    await show(['word first \u{1F600}', '- **parent**\n  - child', highlighted, 'word last'].join('\n\n'));
+    open();
+    await frame();
+    await type('word');
+    if (said() !== '1 of 2' || panel().scrollTop !== 0) skipped.push([count, said(), panel().scrollTop]);
+    key('Escape');
+    await frame();
+  }
+  check('a search at the top starts at the first match, over line breaks with no box', skipped.length === 0, skipped);
+
+  /** The number of the highest match whose box ends below the view's top edge, and of two on one line the first. */
+  const expected = (text: string): number => {
+    const walker = document.createTreeWalker(panel().querySelector('.combine-markdown') as Element, NodeFilter.SHOW_TEXT);
+    let n = 0;
+    let best = { n: 1, top: Infinity };
+    for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+      const { data } = node as Text;
+      for (let i = data.toLowerCase().indexOf(text); i >= 0; i = data.toLowerCase().indexOf(text, i + text.length)) {
+        n += 1;
+        const range = document.createRange();
+        range.setStart(node, i);
+        range.setEnd(node, i + text.length);
+        const { top, bottom } = box(range);
+        // Code on a line sits a little higher or lower than the text beside it.
+        if (bottom > box(panel()).top && top < best.top - 8) best = { n, top };
+      }
+    }
+    return best.n;
+  };
+  const wrong: unknown[] = [];
+  const cell = `${words.repeat(12)}`;
+  for (const row of [`| ${cell} | dolor |`, `| dolor | ${cell} |`]) {
+    await show(`${words.repeat(9)}\n\n| a | b |\n| - | - |\n${row}\n${row}\n\n${words.repeat(40)}`);
+    const tall = panel().querySelector('tbody tr') as Element;
+    const start = panel().scrollTop + box(tall).top - box(panel()).top;
+    for (const part of [0.1, 0.3, 0.5, 0.6, 0.9]) {
+      panel().scrollTop = start + part * box(tall).height;
+      await frame();
+      const right = expected('dolor');
+      open();
+      await frame();
+      document.execCommand('insertText', false, 'dolor');
+      if (!said()?.startsWith(`${right} of`)) wrong.push([row.slice(0, 9), part, said(), right]);
+      key('Escape');
+      await frame();
+    }
+  }
+  check('a search inside a tall table row starts at the first match in view', wrong.length === 0, wrong);
+
   const url = new URLSearchParams(location.search).get('doc');
   const long = url !== null ? await (await fetch(url)).text()
     : Array.from({ length: 5_000 }, (_, i) => `${i % 50 === 0 ? `# Part ${i}\n\n` : ''}- item ${i} with \`code\`. ${words.repeat(2)}`).join('\n');
@@ -161,6 +216,25 @@ async function run(): Promise<void> {
   checks['found'] = said();
   checks['ms for the slowest letter, again'] = await type('dolor');
   checks['ms for the slowest letter, one letter'] = await type('e');
+  key('Escape');
+  await frame();
+  const off: unknown[] = [];
+  for (let i = 0; i < 60; i += 1) {
+    panel().scrollTop = (panel().scrollHeight * (i + 0.5)) / 61;
+    await frame();
+    const right = expected('layout');
+    open();
+    await frame();
+    document.execCommand('insertText', false, 'layout');
+    const n = Number(said()?.split(' of ')[0]?.replace(',', ''));
+    if (!Number.isNaN(n) && n !== right) off.push([i, n, right]);
+    key('Escape');
+    await frame();
+  }
+  check('60 places in it start at the first match in view', off.length === 0, off);
+  open();
+  await frame();
+  await type('e');
   const started = performance.now();
   for (let i = 0; i < 20; i += 1) key('Enter');
   checks['ms for 20 steps'] = Math.round(performance.now() - started);
