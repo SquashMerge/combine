@@ -32,7 +32,8 @@ const STDIN_BUFFER: usize = 64 * 1024;
 const OPEN_REQUEST: RequestId = RequestId(1);
 
 /// The caller's environment, read once: empty values count as unset. Under a shared service the
-/// terminal it names is another agent's, so it is left out.
+/// terminal it names is another agent's, so it is left out. Of Claude Code's messaging variables
+/// only the socket's path is sent, never the token or the session ID.
 pub fn caller_from_env() -> McpCaller {
     let var = |name: &str| {
         std::env::var_os(name)
@@ -40,14 +41,16 @@ pub fn caller_from_env() -> McpCaller {
             .and_then(|value| value.into_string().ok())
     };
     let pwd = std::env::var_os("PWD").filter(|value| !value.is_empty());
-    let shared = ancestry::drops_claim();
-    let claim = |name: &str| var(name).filter(|_| !shared);
+    let found = ancestry::ancestry();
+    let claim = |name: &str| var(name).filter(|_| !found.drops_claim);
     McpCaller {
         terminal_id: claim("HC_TERMINAL_ID"),
         terminal_socket: claim("HC_TERMINAL_SOCKET"),
         cwd: std::env::current_dir()
             .ok()
             .and_then(|current| caller_cwd(pwd.as_deref(), &current)),
+        agent_socket: var("CLAUDE_CODE_MESSAGING_SOCKET"),
+        agent_program: found.agent_program.map(str::to_owned),
     }
 }
 
