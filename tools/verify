@@ -106,6 +106,10 @@ python3 -I -B tools/ci-verify/test_ci_verify.py
 step "tools: run-each.sh"
 python3 -I -B tools/run-each/test_run_each.py
 
+# The herdr-core run's cleanup when it is interrupted, with a stand-in hc and core (macOS only).
+step "tools: herdr-core keeper"
+python3 -I -B tools/herdr-core-keeper/test_keeper.py
+
 # The third-party notices tools: the generator, the artifact check and the license text. The real
 # artifact check runs in tools/release/build.
 step "tools: notices"
