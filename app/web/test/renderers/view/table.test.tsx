@@ -2024,9 +2024,11 @@ async function drawnBeforeState(kind: 'View' | 'native') {
   const kept = panelSites();
   if (kind === 'View') {
     const keys = (at: string) => numbered[Number(at.slice(1))]?.name ?? null;
+    // With an interaction, as the app's tables have, a commit also syncs the selection.
+    const interaction = gestures({ pointer: '/name', canClear: () => true });
     const drawn = (sites: ReturnType<typeof kept.view>) => (
       <View view={table([text('Name', '/name', { sort: '/name' }), text('Other', '/name')])} records={numbered}
-        nowMs={0} zone={0} sites={sites} />
+        nowMs={0} zone={0} interaction={interaction} sites={sites} />
     );
     const view = render(drawn(kept.view(keys)));
     await screen.findByRole('grid');
@@ -2088,7 +2090,10 @@ it.each(['View', 'native'] as const)('a_drawn_table_keeps_what_the_user_changed_
 
 it('a_native_table_taking_another_kinds_site_is_not_returning_to_its_place', () => {
   geometry({ height: 112 });
-  const kept = panelSites({ ...lateState('records'), kind: 'other' });
+  const late = lateState('records');
+  const kept = panelSites({ ...late, kind: 'other' });
+  // While rows arrive, finding a row doesn't end a return: only the adoption does here.
+  kept.panel.pending = 'arriving';
   const columns = [{ id: 'name', label: 'Name', kind: 'text' as const }];
   const data = numbered.map(({ name }) => (
     { url: null, cells: [{ kind: 'text' as const, text: name, time: null, state: null, detail: '' }] }
@@ -2106,4 +2111,29 @@ it('a_native_table_taking_another_kinds_site_is_not_returning_to_its_place', () 
   expect(live.scroller.scrollTop).toBe(0);
   live.dispose();
   live.root.remove();
+});
+
+it('late_state_that_resorts_a_waiting_table_does_not_scroll_to_the_held_row', async () => {
+  geometry({ height: 112 });
+  const kept = panelSites();
+  kept.panel.pending = 'arriving';
+  const interaction = gestures({ pointer: '/name', held: 'Item 015', canClear: () => true });
+  const drawn = () => (
+    <View view={table([text('Name', '/name', { sort: '/name' })])} records={numbered} nowMs={0} zone={0}
+      interaction={interaction} sites={kept.view((at) => numbered[Number(at.slice(1))]?.name ?? null)} />
+  );
+  const view = render(drawn());
+  await screen.findByRole('grid');
+  // The untouched table shows the held row, unsorted.
+  const revealed = scroller().scrollTop;
+  expect(revealed).toBeGreaterThan(0);
+  const late = lateState('');
+  late.sites['']!.place.key = 'Item 999';
+  late.sites['']!.query = '';
+  act(() => {
+    kept.panel.seed(late);
+    view.rerender(drawn());
+  });
+  expect(headers()[0]!.getAttribute('aria-sort')).toBe('descending');
+  expect(scroller().scrollTop).toBe(revealed);
 });

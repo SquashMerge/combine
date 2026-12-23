@@ -598,6 +598,20 @@ describe('the user and the selection', () => {
     await grid();
     expect(offsetOf(11)).toBe(-10);
     expect(inView(2)).toBe(false);
+    back.unmount();
+    forgetPanelView(HOST, SPACE, PANEL);
+
+    // Still waiting for its row, with the held row drawn out of view: at the first height, and as a
+    // page arrives that doesn't bring it.
+    await left(49, [range(1, 20), range(21, 40), range(41, 60)]);
+    const waits = mount(view(), { later: ['11', '12'], held: 15 });
+    await waits.pull(range(1, 20), 'c2');
+    await grid();
+    expect(scroller().scrollTop).toBe(0);
+    await waits.pull(range(21, 40), 'c3');
+    expect(scroller().scrollTop).toBe(0);
+    await waits.pull(range(41, 60));
+    expect(offsetOf(50)).toBe(-10);
   });
 
   it('a_resent_selection_does_not_scroll', async () => {

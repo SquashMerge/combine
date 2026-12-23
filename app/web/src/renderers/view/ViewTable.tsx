@@ -178,6 +178,14 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
   const pending = useRef(snapshot);
   const sync = useRef<((repaint: boolean) => void) | null>(null);
 
+  // A replaced sites object brings stored state that arrived late. The table takes it before any
+  // other effect lays it out, or it would write what it shows over it.
+  useLayoutEffect(() => {
+    if (seeded.current === context?.sites) return;
+    seeded.current = context?.sites;
+    drawnTable.current?.reseed();
+  });
+
   useLayoutEffect(() => {
     pending.current = snapshot;
     sync.current?.(false);
@@ -449,13 +457,7 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
 
   // Every commit of the panel lays the position out again, as pages may have arrived or stopped.
   useLayoutEffect(() => {
-    const live = drawnTable.current;
-    if (live === null) return;
-    if (seeded.current === context?.sites) live.settle();
-    else {
-      seeded.current = context?.sites;
-      live.reseed();
-    }
+    drawnTable.current?.settle();
   });
 
   return (

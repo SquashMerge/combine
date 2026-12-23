@@ -1438,7 +1438,6 @@ export function drawTable(
     reseed() {
       const now = memory?.read();
       if (inactive() || now === undefined) return;
-      readScroll();
       // What the user changed or moved is what the memory holds, so nothing of it is lost here.
       sort = now.sort;
       filter.value = now.query;
@@ -1447,6 +1446,8 @@ export function drawTable(
         spot = now.place;
         moved = true;
       }
+      // After the state is taken, so a scroll not yet told keeps the late layout under it.
+      readScroll();
       layout();
       refresh('update');
     },
