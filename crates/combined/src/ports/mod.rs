@@ -1,5 +1,6 @@
-//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust, the plugin helper and the monotonic clock.
+//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram and View checks, the loader engine, the CLI sources, the source runner, the stream runner, the settings watch, the host trust, the plugin helper, the agent inbox and the monotonic clock.
 
+mod agent_inbox;
 mod backend;
 mod caller_identity;
 mod change_signal;
@@ -20,6 +21,7 @@ mod stream_runner;
 mod view_check;
 mod wall_clock;
 
+pub use agent_inbox::{AgentInbox, InboxOutcome, NoAgentInbox, NoInbox, SessionFacts};
 #[cfg(feature = "test-support")]
 pub use backend::Half;
 pub use backend::{

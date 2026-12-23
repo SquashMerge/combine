@@ -18,7 +18,7 @@ use super::{
     FakePutAnswer, FakeSendAnswer, Mutation, ResyncMode, FAKE_PAINT_END, FAKE_PAINT_START,
     LATE_DATA, LATE_RESIZED,
 };
-use crate::model::{AgentStatus, SpawnSpec, TermEvent, TermGroup, TermInfo, TermState};
+use crate::model::{AgentStatus, Foreground, SpawnSpec, TermEvent, TermGroup, TermInfo, TermState};
 use crate::ports::{AttachEvent, AttachOptions, BackendError, BackendResult, Capabilities, Half};
 
 pub(crate) const ID_PREFIX: &str = "fake";
@@ -204,6 +204,8 @@ pub(crate) struct World {
     prompts: Vec<FakePrompt>,
     send_answers: VecDeque<FakeSendAnswer>,
     send_hold: Option<watch::Receiver<bool>>,
+    foregrounds: BTreeMap<String, BackendResult<Option<Foreground>>>,
+    foreground_hold: Option<watch::Receiver<bool>>,
     puts: Vec<FakePut>,
     put_answers: VecDeque<FakePutAnswer>,
     put_hold: Option<watch::Receiver<bool>>,
@@ -242,6 +244,8 @@ impl World {
             prompts: Vec::new(),
             send_answers: VecDeque::new(),
             send_hold: None,
+            foregrounds: BTreeMap::new(),
+            foreground_hold: None,
             puts: Vec::new(),
             put_answers: VecDeque::new(),
             put_hold: None,
@@ -1322,6 +1326,33 @@ impl World {
 
     pub(crate) fn prompts(&self) -> Vec<FakePrompt> {
         self.prompts.clone()
+    }
+
+    pub(crate) fn script_foreground(
+        &mut self,
+        term: &TermId,
+        answer: BackendResult<Option<Foreground>>,
+    ) {
+        let address = self.terminals[self.index_of(term)].address.clone();
+        self.foregrounds.insert(address, answer);
+    }
+
+    pub(crate) fn hold_foreground(&mut self) -> FakeHold {
+        let (hold, receiver) = FakeHold::pair();
+        self.foreground_hold = Some(receiver);
+        hold
+    }
+
+    /// The scripted foreground program of `address`, none by default, and the current hold.
+    pub(crate) fn foreground(
+        &self,
+        address: &str,
+    ) -> (
+        BackendResult<Option<Foreground>>,
+        Option<watch::Receiver<bool>>,
+    ) {
+        let answer = self.foregrounds.get(address).cloned().unwrap_or(Ok(None));
+        (answer, self.foreground_hold.clone())
     }
 
     /// Records a put as waiting, and takes the next scripted answer and the current hold.
