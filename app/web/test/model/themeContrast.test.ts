@@ -49,6 +49,22 @@ const IN_USE: readonly Pair[] = [
   { kind: 'ui', fg: '--lavender', bg: '--chrome' },
   { kind: 'ui', fg: '--amber', bg: '--chrome' },
   { kind: 'ui', fg: '--success', bg: '--chrome' },
+  { kind: 'text', fg: '--text', bg: '--diff-added' },
+  { kind: 'text', fg: '--text', bg: '--diff-removed' },
+  { kind: 'text', fg: '--text', bg: '--diff-changed' },
+  { kind: 'text', fg: '--text', bg: '--diff-mark' },
+  { kind: 'text', fg: '--diff-muted', bg: '--diff-added' },
+  { kind: 'text', fg: '--diff-muted', bg: '--diff-removed' },
+  { kind: 'text', fg: '--diff-muted', bg: '--diff-changed' },
+  { kind: 'text', fg: '--lavender', bg: '--diff-added' },
+  { kind: 'text', fg: '--lavender', bg: '--diff-removed' },
+  { kind: 'text', fg: '--lavender', bg: '--diff-changed' },
+  { kind: 'text', fg: '--success', bg: '--raised' },
+  { kind: 'text', fg: '--amber', bg: '--surface' },
+  { kind: 'ui', fg: '--success', bg: '--diff-added' },
+  { kind: 'ui', fg: '--text-muted', bg: '--diff-removed' },
+  { kind: 'ui', fg: '--lavender', bg: '--diff-changed' },
+  { kind: 'ui', fg: '--lavender', bg: '--diff-mark' },
 ];
 
 const EXTRA: readonly Pair[] = [
