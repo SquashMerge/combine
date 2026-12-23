@@ -12,6 +12,9 @@ use crate::model::{ContentHash, PanelId, SpaceId, SpawnSpec};
 use crate::ports::DirRefusal;
 
 pub const PANELS_DIR: &str = "panels";
+/// The [`crate::ports::FileChange`] path for entries of `panels/` that may have come or gone with
+/// no panel folder changing: only the listing is read again.
+pub const PANELS_ENTRIES: &str = "panels/";
 pub const PANEL_FILE: &str = "panel.json";
 pub const PANEL_MAX_BYTES: u64 = 8_192;
 pub const MAX_PANELS: usize = 100;

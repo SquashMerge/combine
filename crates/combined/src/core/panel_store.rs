@@ -24,8 +24,8 @@ use crate::core::panel_file::{
     KEY_RULE, PANEL_ERROR_TEXT_MAX, PLACEMENT_RULE, SCRATCH_FILE, SOURCE_MAX_BYTES, TITLE_RULE,
 };
 use crate::core::panels::{
-    panel_folder_refusal, valid_panel_folder, PanelSkip, MAX_PANELS, PANELS_DIR, PANEL_FILE,
-    PANEL_LIST_MAX, PANEL_MAX_BYTES,
+    panel_folder_refusal, valid_panel_folder, PanelSkip, MAX_PANELS, PANELS_DIR, PANELS_ENTRIES,
+    PANEL_FILE, PANEL_LIST_MAX, PANEL_MAX_BYTES,
 };
 use crate::core::records::RecordTypeRegistry;
 use crate::core::records_panel::check_records_file;
@@ -2315,6 +2315,10 @@ impl SpaceState {
     // ---- outside changes
 
     fn on_change(&mut self, path: &str, now: Millis) {
+        if path == PANELS_ENTRIES {
+            bump_range(&mut self.relist_debounce, now);
+            return;
+        }
         if path == PANELS_DIR {
             bump_range(&mut self.relist_debounce, now);
             let known: Vec<String> = self
