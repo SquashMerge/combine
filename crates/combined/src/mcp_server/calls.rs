@@ -7,7 +7,9 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use combine_protocol::{CreatedBy, JsonRpcMessage, PanelError, PanelState, RenderStatus, Renderer};
+use combine_protocol::{
+    CreatedBy, JsonRpcMessage, PanelError, PanelState, RenderStatus, Renderer, SubscriptionDelivery,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -24,13 +26,13 @@ use crate::core::{
     ListedKind, PanelApiError, PanelCreate, PanelUpdate, PanelView, PatternRefusal,
     PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal, ResolvedParam, ResultOutcome,
     RunFailure, RunOutcome, RunReport, RunStatus, SelectedStatusRefusal, SelectionContext,
-    SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, TopicInfo,
-    TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES,
+    SelectionReadRefusal, SelectionRefreshRefusal, StatusSelector, SubscribeNote, SubscribeRefusal,
+    TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES,
     SELECTION_VALUE_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::{
-    valid_param_name, ArgWord, EventCursor, KindRef, Lifetime, PanelBody, PluginPanelFile,
-    PluginRef, RefreshPolicy, Slot, SourceMode, PARAMS_MAX,
+    valid_param_name, AgentSession, ArgWord, EventCursor, KindRef, Lifetime, PanelBody,
+    PluginPanelFile, PluginRef, RefreshPolicy, Slot, SourceMode, PARAMS_MAX,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, McpAccess,
@@ -1725,18 +1727,25 @@ impl McpServer {
                 return self.subscribe_refused(Some(&patterns), error, era);
             }
         };
-        match api.subscribe(terminal, &patterns) {
+        let session = self
+            .caller
+            .agent_socket
+            .clone()
+            .map(|socket| AgentSession::ClaudeCode { socket });
+        match api.subscribe(terminal, session.as_ref(), &patterns) {
             Ok(Ok(subscribed)) => {
                 self.audit_subscribe(Some(&patterns), None);
                 let topics: Vec<String> = subscribed.topics.iter().map(|t| quoted(t)).collect();
                 Reply {
                     text: format!(
-                        r#"{{"space":{},"terminal":{},"topics":[{}],"cursor":{{"epoch":{},"seq":{}}}}}"#,
+                        r#"{{"space":{},"terminal":{},"topics":[{}],"cursor":{{"epoch":{},"seq":{}}},"delivery":{},"note":{}}}"#,
                         quoted(&subscribed.space.0),
                         quoted(&subscribed.terminal.0),
                         topics.join(","),
                         subscribed.cursor.epoch,
-                        subscribed.cursor.seq
+                        subscribed.cursor.seq,
+                        quoted(delivery_word(subscribed.delivery)),
+                        quoted(subscribe_note(subscribed.note))
                     ),
                     is_error: false,
                 }
@@ -2361,8 +2370,30 @@ fn subscribe_refusal(refusal: SubscribeRefusal) -> ToolError {
         SubscribeRefusal::UnverifiedApp(why) => ToolError::not_supported(why),
         SubscribeRefusal::EventStreamOpen => ToolError::new(
             "delivery_mode_active",
-            "this terminal receives events through an events/stream push; a terminal gets events as typed prompts or by push, not both: cancel the stream (notifications/cancelled) first, then subscribe",
+            "this agent receives events through an events/stream push; a terminal gets events as typed prompts or by push, not both: cancel the stream (notifications/cancelled) first, then subscribe",
         ),
+        SubscribeRefusal::OtherSession => ToolError::new(
+            "caller_not_terminal",
+            "This Claude Code session isn't the one in its terminal, so Combine can't deliver events to it.",
+        ),
+    }
+}
+
+/// `delivery` in the reply of `subscribe_events`.
+fn delivery_word(delivery: SubscriptionDelivery) -> &'static str {
+    match delivery {
+        SubscriptionDelivery::Inbox => "inbox",
+        SubscriptionDelivery::Prompt | SubscriptionDelivery::Stream => "prompt",
+    }
+}
+
+/// `note` in the reply of `subscribe_events`: how events reach the agent.
+fn subscribe_note(note: SubscribeNote) -> &'static str {
+    match note {
+        SubscribeNote::Inbox => "Events are written to this session's inbox. Combine can't confirm that a delivery was read.",
+        SubscribeNote::Bypass => "This session bypasses permission prompts, so its inbox would hold the events. They are typed into the terminal instead.",
+        SubscribeNote::Unproven => "This session's inbox couldn't be confirmed, so events are typed into the terminal instead.",
+        SubscribeNote::Typed => "Events are typed into this terminal as prompts.",
     }
 }
 

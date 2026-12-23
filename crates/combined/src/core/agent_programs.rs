@@ -23,7 +23,7 @@ pub const AGENT_PROGRAMS: [AgentProgram; 4] = [
         name: "Claude Code",
         describe: true,
         typed_events: true,
-        inbox: false,
+        inbox: true,
     },
     AgentProgram {
         app: "codex",

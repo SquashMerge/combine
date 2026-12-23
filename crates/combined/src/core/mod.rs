@@ -64,10 +64,10 @@ pub(crate) use event_bus::{check_mcp_emit, CheckedPluginEvent, EventAttribution}
 pub use event_delivery::{
     check_patterns, check_prompt_text, escape_text, event_from, event_line, one_line_json,
     pattern_matches, prompt_header, prompt_timeout_message, DeliveryEffect, DeliveryFacts,
-    DeliveryLimits, DeliveryReport, DeliveryView, EventDelivery, PatternRefusal, PromptRefusal,
-    PromptStart, SendTicket, SlotView, SubscribeRefusal, SubscribeRequest, Subscribed,
-    SubscriptionView, PATTERNS_MAX, PATTERN_MAX_BYTES, SPACE_SHOWN_MAX_BYTES,
-    TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD,
+    DeliveryLimits, DeliveryReport, DeliveryResult, DeliveryView, EventDelivery, PatternRefusal,
+    PromptRefusal, PromptStart, SendTicket, SendTo, SlotView, SubscribeNote, SubscribeRefusal,
+    SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX, PATTERN_MAX_BYTES,
+    SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD,
 };
 pub use event_projection::{
     parse_topics_param, projection_line, render, select, Projection, ProjectionInput,

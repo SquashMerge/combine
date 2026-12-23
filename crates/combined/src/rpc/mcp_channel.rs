@@ -26,7 +26,7 @@ use crate::core::{
     TokenBucket, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
-use crate::model::{ContentHash, EventCursor, KindRef, Millis, SpaceId};
+use crate::model::{AgentSession, ContentHash, EventCursor, KindRef, Millis, SpaceId};
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
 };
@@ -526,12 +526,14 @@ impl PanelApi for SpacePanels {
     fn subscribe(
         &self,
         terminal: &TermId,
+        session: Option<&AgentSession>,
         patterns: &[String],
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         self.handle.subscribe(
             &self.space.get(),
             self.conn,
             terminal.clone(),
+            session.cloned(),
             patterns.to_vec(),
         )
     }

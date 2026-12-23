@@ -24,13 +24,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, JsonRpcMessage, Mcp, McpOpen, RequestId, TermId, WatchTerminals,
+    ClientMessage, DaemonMessage, JsonRpcMessage, Mcp, McpCaller, McpOpen, RequestId, TermId,
+    WatchTerminals,
 };
 use combined::core::{EventLimits, PanelUpdate};
 use combined::model::EventCursor;
 use combined::model::{AgentState, AgentStatus, Scope, SpaceId, TermGroup};
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeConfig, FixedHostTrust};
+use combined::testing::{FakeAgentInbox, FakeConfig, FixedHostTrust};
 use daemon_support::{wait_until, WireClient, BEFORE_WRITE_TIMEOUT};
 use mcp_era::{params_in, Era};
 use mcp_support::{cwd_caller, terminal_caller, wire_options, HeldBytes, McpWire, RawMcp};
@@ -1399,4 +1400,57 @@ fn a_flush_budget_cut_loses_and_repeats_no_event() {
         .map(event_seq)
         .collect();
     assert_eq!(seqs, (last - 5..=last).collect::<Vec<_>>(), "{frames:?}");
+}
+
+#[test]
+fn inbox_and_push_exclude() {
+    let server = PanelServer::start_with_backend(
+        PanelServerConfig {
+            agent_inbox: Some(Arc::new(FakeAgentInbox::new())),
+            ..config()
+        },
+        backend(),
+    );
+    server.spawn_terminal();
+    let term = agent_terminal(&server);
+    server.control.set_agent(
+        &term,
+        Some(AgentStatus {
+            app: Some("claude-code".to_owned()),
+            ..AgentStatus::new(AgentState::Idle)
+        }),
+    );
+    server.wait_events(&server.space, |events| {
+        events
+            .iter()
+            .any(|event| event.topic == "agent.status" && event.payload.contains("claude-code"))
+    });
+    let caller = McpCaller {
+        agent_socket: Some("/scratch/claude.sock".to_owned()),
+        ..terminal_caller(&server, &term)
+    };
+    let mut wire = McpWire::open(&server, caller, Era::Modern);
+    wire.wait_loaded();
+    let subscribed = wire.tool("subscribe_events", json!({"topics": ["agent/*"]}));
+    assert_eq!(subscribed.body["delivery"], "inbox", "{subscribed:?}");
+
+    let (reply, _) = wire.call_with_id(json!("s-x"), "events/stream", agent_stream(QUIET));
+    assert_eq!(reply["error"]["code"], -32030, "{reply}");
+    assert_eq!(
+        reply["error"]["message"],
+        "Delivery mode conflict: this agent already receives events through subscribe_events; call unsubscribe_events first"
+    );
+    assert_eq!(reply["error"]["data"], json!({"mode": "prompt"}), "{reply}");
+
+    assert!(!wire.tool("unsubscribe_events", json!({})).is_error);
+    open(&mut wire, &json!("s-y"), agent_stream(QUIET));
+    let (refused, _) = wire.tool_streaming("subscribe_events", json!({"topics": ["agent/*"]}));
+    assert_eq!(refused.code(), "delivery_mode_active", "{refused:?}");
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("this agent receives events through an events/stream push;"),
+        "{refused:?}"
+    );
 }

@@ -25,7 +25,8 @@ use crate::core::{
 };
 use crate::mcp_server::StderrAudit;
 use crate::ports::{
-    FileStore, McpProcessSpawner, NoHostTrust, NoPluginHost, TerminalBackend, ViewCheck, WallClock,
+    FileStore, McpProcessSpawner, NoAgentInbox, NoHostTrust, NoPluginHost, TerminalBackend,
+    ViewCheck, WallClock,
 };
 use crate::rpc::socket::{self, BindError};
 use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats, StreamParts};
@@ -261,6 +262,7 @@ pub fn server_parts_with_panels(
         scheduler: SchedulerSettings::production(),
         streams: None,
         plugin_host: Arc::new(NoPluginHost),
+        agent_inbox: Arc::new(NoAgentInbox),
     })
 }
 

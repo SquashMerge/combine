@@ -118,7 +118,7 @@ impl Server {
     pub(super) fn prompt_outcome(
         &mut self,
         call: PromptCall,
-        result: &Result<BackendResult<PromptOutcome>, Aborted>,
+        result: Result<&BackendResult<PromptOutcome>, Aborted>,
     ) {
         let PromptCall { conn, request } = call;
         let Some(state) = self.conns.get_mut(&conn) else {

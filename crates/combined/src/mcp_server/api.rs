@@ -12,7 +12,7 @@ use crate::core::{
     SelectedStatusRefusal, SelectionContext, SelectionRefreshRefusal, StatusSelector,
     SubscribeRefusal, Subscribed, TopicList,
 };
-use crate::model::{EventCursor, KindRef};
+use crate::model::{AgentSession, EventCursor, KindRef};
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
 
 /// One space's panel API as the tools call it. Each call blocks until the server loop answers.
@@ -110,12 +110,13 @@ pub trait PanelApi {
     ) -> Result<Result<EventStreamOpened, EventStreamRefusal>, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
-    /// Subscribes `terminal` to the space's events as prompts typed into it, replacing any
-    /// subscription it has. The outer error is the call failing, the inner one delivery
-    /// refusing the subscription.
+    /// Subscribes `terminal` to the space's events, replacing any subscription it has: to the
+    /// inbox of `session` when the terminal's agent has one, else as prompts typed into it.
+    /// The outer error is the call failing, the inner one delivery refusing the subscription.
     fn subscribe(
         &self,
         _terminal: &TermId,
+        _session: Option<&AgentSession>,
         _patterns: &[String],
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         Err(PanelApiError::Stopped)
