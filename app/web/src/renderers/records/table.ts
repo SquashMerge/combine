@@ -1147,10 +1147,11 @@ export function drawTable(
     paint(false);
     if (pending === 'arriving') return;
     if (returning) memory.back();
-    // A row returned to keeps its own offset, which this height may not have let it reach. A newer
-    // draw records what it shows.
-    record(withKeptTop(!returning || found.by === 'index' || found.by === 'top' ? onScreen()
-      : { ...target, key: shownKeys[found.index] ?? null, index: found.index, order: shownKeys }, memory.read()));
+    // A row returned to keeps its own offset and `left`, which this size may not have let it reach,
+    // and so does the very top its `left`. A newer draw records what it shows.
+    record(withKeptTop(!returning ? onScreen()
+      : found.by === 'top' ? { ...onScreen()!, left: target.left }
+        : { ...target, key: shownKeys[found.index] ?? null, index: found.index, order: shownKeys }, memory.read()));
   }
 
   /** Lays the position out: returns to it, applies it to a new drawing, or records what is shown. */

@@ -871,3 +871,24 @@ describe('a list at the very top and a selection a later page brings', () => {
     expect(list().scrollTop).toBe(0);
   });
 });
+
+describe('a list shown larger in between', () => {
+  it('a_larger_size_in_between_keeps_the_place_of_a_row_without_a_key', async () => {
+    /** A new mount of the panel, at this height. */
+    const shownAt = async (height: number) => {
+      box.dimensions.height = height;
+      const panel = mount({}, UNPAGED_KIND);
+      await panel.pull(range(1, 40));
+      await drawnList();
+      return panel;
+    };
+    const panel = await shownAt(HEIGHT);
+    readFrom(35);
+    panel.unmount();
+
+    (await shownAt(5 * HEIGHT)).unmount();
+    await shownAt(HEIGHT);
+    expect(offsetOf(36)).toBe(-10);
+    expect(kept()?.place).toMatchObject({ key: null, index: 35, offset: -10 });
+  });
+});

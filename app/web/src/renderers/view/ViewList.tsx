@@ -587,7 +587,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       if (arrived !== null) {
         memory.back();
         // A row returned to keeps its own offset, which this height may not have let it reach.
-        record(arrived.by === 'index' || arrived.by === 'top' || position.spot === null ? onScreen()
+        record(arrived.by === 'top' || position.spot === null ? onScreen()
           : { ...position.spot, key: rowKeys[arrived.index] ?? null, index: arrived.index, order: rowKeys });
       } else if (!returning && position.dirty) {
         // A new selection shown is where the user now reads.
