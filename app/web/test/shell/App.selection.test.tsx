@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -6,12 +6,14 @@ import d2Fixture from '../../../../crates/combined/tests/fixtures/d2-pr-jira.jso
 import d2PrSchema from '../../../../crates/combined/src/core/records/schemas/pull_request.json';
 import d2IssueDetailSchema from '../../../../crates/combined/src/core/records/schemas/issue_detail.json';
 import { defaultClientState, emptySpaceState, type ClientState } from '../../src/model/clientState';
+import type { RelatedRefChange } from '../../src/panels/DataPanel';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
 import { PANELS_LOADING, PanelRequestError, parseDetailEvent, type DetailView, type PanelList, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
 import { App } from '../../src/shell/App';
-import { forgetViewTables } from '../../src/panels/viewTableMemory';
+import { useSpaceSelection } from '../../src/shell/useSpaceSelection';
+import { forgetPanelView } from '../../src/panels/panelViewMemory';
 import { DeferredClientStatePort } from '../support/deferredClientStatePort';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
@@ -363,7 +365,7 @@ const anotherRecord = { ...firstRecord, title: 'Alpha issue', ref: { ...firstRec
 describe('App placed GitHub followers', () => {
   afterEach(() => {
     for (const panel of ['pr-list', 'issue-list', 'pr-detail', 'checks', 'diff', 'issue-detail']) {
-      forgetViewTables(HOST_A, PATH, panel);
+      forgetPanelView(HOST_A, PATH, panel);
     }
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -621,7 +623,7 @@ async function detailSource({
 
 describe('App private detail from the committed row', () => {
   afterEach(() => {
-    forgetViewTables(HOST_A, PATH, 'a');
+    forgetPanelView(HOST_A, PATH, 'a');
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -1681,7 +1683,7 @@ function d2Offer(
 
 describe('D2 placed Jira detail follows GitHub PR rows', () => {
   afterEach(() => {
-    forgetViewTables(HOST_A, PATH, 'd2-github-prs');
+    forgetPanelView(HOST_A, PATH, 'd2-github-prs');
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -1829,5 +1831,56 @@ describe('D2 placed Jira detail follows GitHub PR rows', () => {
     Reflect.deleteProperty(detailWithoutUpdatedAt.issue, 'updated_at');
     expect(() => d2CheckFields(d2IssueDetailSchema, detailWithoutUpdatedAt, 'jira_detail.records[0]'))
       .toThrow('jira_detail.records[0].issue.updated_at is required');
+  });
+});
+
+describe('which held values the app sent again', () => {
+  const space = { hostId: HOST_A, path: PATH };
+
+  /** The selections of one watched space, its saved value restored and accepted. */
+  function restored() {
+    const panels = new MemoryPanelPort();
+    const states = new Map([[HOST_A, saved()]]);
+    const statesRef = { current: states };
+    const { result } = renderHook(() => useSpaceSelection(panels, states, statesRef, () => {}));
+    act(() => {
+      result.current.onWatch(space);
+      result.current.onAuthority(space, NATIVE, list());
+    });
+    const mutation = panels.selections[0]!;
+    act(() => result.current.onEvent({ ...mutation, kind: 'selection_reply', outcome: 'applied', valueJson: VALUE }));
+    const resent = () => result.current.view(space, 1).resent!.has('selected_issue');
+    expect(resent()).toBe(true);
+    return { selections: result, resent };
+  }
+
+  it('not_one_cleared', () => {
+    const { selections, resent } = restored();
+    act(() => selections.current.onEvent({
+      kind: 'selection_cleared', hostId: HOST_A, nativeSession: NATIVE, space: PATH, key: 'selected_issue', reason: 'no_setter',
+    }));
+    expect(resent()).toBe(false);
+  });
+
+  it('not_one_a_related_record_committed', () => {
+    const { selections, resent } = restored();
+    let mutation = '';
+    const request = { hostId: HOST_A, space: PATH, detail: { current: () => true } } as unknown as RelatedRefChange;
+    act(() => void selections.current.related(space, request, () => ({
+      owner: {
+        enqueue: (sent: { mutation: string }) => {
+          mutation = sent.mutation;
+          return Promise.resolve('1' as DecimalU64);
+        },
+        receipt: () => {},
+      } as unknown as HeldDetail,
+      current: () => true, cancel: () => {}, watch: () => true, admit: () => true, refuse: () => {},
+    })));
+    expect(resent()).toBe(true);
+    act(() => selections.current.onEvent({
+      kind: 'selection_reply', outcome: 'applied', hostId: HOST_A, nativeSession: NATIVE, space: PATH, mutation,
+      key: 'selected_issue', valueJson: VALUE,
+    }));
+    expect(resent()).toBe(false);
   });
 });

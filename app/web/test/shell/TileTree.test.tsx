@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { dictWith, emptyDict } from '../../src/model/dict';
 import { type LayoutNode, type LayoutSnapshot, parseLayoutEvent } from '../../src/model/layout';
@@ -130,6 +130,20 @@ describe('TileTree', () => {
     mount(fixtureLayout({ root: { type: 'tile', id: 't1', panels: [], active: null }, error: null }));
     expect((screen.getByRole('button', { name: 'Close tile' }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it('the tile actions are icon buttons that keep their words as name and tooltip', () => {
+    mount(fixtureLayout({ error: null, dropped: null }));
+    const drawings = ['Split right', 'Split down', 'Close tile'].map((name) => {
+      const button = tile('t1').getByRole('button', { name });
+      expect(button.title).toBe(name);
+      expect(button.getAttribute('aria-label')).toBe(name);
+      expect(button.textContent).toBe('');
+      const icon = button.querySelector('svg');
+      expect(icon?.getAttribute('aria-hidden')).toBe('true');
+      return icon?.innerHTML;
+    });
+    expect(new Set(drawings).size).toBe(3);
+  });
 });
 
 describe('TileTree with tile IDs that name inherited properties', () => {
@@ -196,7 +210,13 @@ describe('TileTree panel controls', () => {
   });
 
   function mountPanels(
-    options: { offline?: OfflineReason | null; actionError?: string | null; busy?: string[]; readOnly?: boolean } = {},
+    options: {
+      offline?: OfflineReason | null;
+      actionError?: string | null;
+      busy?: string[];
+      readOnly?: boolean;
+      onAddPanel?: boolean;
+    } = {},
   ) {
     const handlers = { onCloseTab: vi.fn(), onPinPanel: vi.fn() };
     const onSplit = vi.fn();
@@ -230,6 +250,7 @@ describe('TileTree panel controls', () => {
         offline={options.offline ?? null}
         actionError={options.actionError ?? null}
         busyPanels={new Set(options.busy ?? [])}
+        {...(options.onAddPanel === true ? { onAddPanel: vi.fn() } : {})}
         {...handlers}
       />,
     );
@@ -252,6 +273,40 @@ describe('TileTree panel controls', () => {
     fireEvent.click(control('Close panel p2'), { detail: 0 });
     expect(onCloseTab).toHaveBeenLastCalledWith('t1', 'p2', 'key');
     expect(onPinPanel).toHaveBeenCalledWith('p1');
+  });
+
+  it('a tab × is hidden until its tab is hovered, its tab has the keyboard focus or it has the focus', () => {
+    mountPanels();
+    const css = stripComments(readFileSync(join(import.meta.dirname, '../../src/shell/shell.css'), 'utf8'));
+    const found = /@media \(hover: hover\) \{\s*([^{}]+?)\s*\{([^{}]*)\}\s*\}/.exec(css);
+    const [, selector = '', body = ''] = found ?? [];
+    // Nothing that would take away its space or its place in the Tab order.
+    const declared = body.split(';').map((line) => line.trim()).filter((line) => line !== '');
+    expect(declared).toEqual(['opacity: 0', 'pointer-events: none']);
+    expect(selector).toContain(':not(:hover)');
+    expect(selector).toContain('> [role="tab"]:focus-visible');
+    // :focus, not :focus-visible: a × given the focus back after a click must show.
+    expect(selector).toContain('> .tab-close:focus)');
+    const hidden = () => [...document.querySelectorAll(selector)].map((x) => x.getAttribute('aria-label'));
+    expect(hidden()).toEqual(['Close panel p1', 'Close panel p2']);
+    act(() => tile('t1').getByRole('tab', { name: 'p1' }).focus());
+    expect(hidden()).toEqual(['Close panel p2']);
+    act(() => control('Close panel p2').focus());
+    expect(hidden()).toEqual(['Close panel p1']);
+    act(() => control('Pin panel p1').focus());
+    expect(hidden()).toEqual(['Close panel p1', 'Close panel p2']);
+  });
+
+  it('keeps the bar buttons in one group, in keyboard order', () => {
+    mountPanels({ onAddPanel: true });
+    const group = document.querySelector('[data-tile-id="t1"] .tile-actions') as HTMLElement;
+    expect(group.parentElement?.className).toBe('tile-bar');
+    expect([...group.querySelectorAll('button')].map((button) => button.getAttribute('aria-label'))).toEqual([
+      'Add panel',
+      'Split right',
+      'Split down',
+      'Close tile',
+    ]);
   });
 
   it('disables a tab control while its panel is busy, and the × stays focusable', () => {
@@ -343,7 +398,7 @@ describe('tile bar containment (shell.css)', () => {
   });
 
   it('keeps tile buttons and tab controls at their natural size', () => {
-    expect(declarations('.tile-bar > button,\n.tile-bar .tab-wrap')).toEqual(
+    expect(declarations('.tile-actions > button,\n.tile-bar .tab-wrap')).toEqual(
       expect.arrayContaining(['flex: none', 'white-space: nowrap']),
     );
   });

@@ -144,8 +144,8 @@ pub use panel_wire::{
 pub use panels::{
     normalize_cwd, panel_folder_refusal, parse_terminal_panel, shell_spec, template_info,
     template_spec, valid_panel_folder, CwdRefusal, PanelSkip, TerminalTemplate, DEFAULT_COLS,
-    DEFAULT_ROWS, MAX_PANELS, PANELS_DIR, PANEL_FILE, PANEL_ID_MAX_BYTES, PANEL_LIST_MAX,
-    PANEL_MAX_BYTES, REASON_MAX_BYTES,
+    DEFAULT_ROWS, MAX_PANELS, PANELS_DIR, PANELS_ENTRIES, PANEL_FILE, PANEL_ID_MAX_BYTES,
+    PANEL_LIST_MAX, PANEL_MAX_BYTES, REASON_MAX_BYTES,
 };
 pub use params::{
     check_panel_params, check_value, resolve_params, ParamLevel, ParamResolution, ParamsProblem,

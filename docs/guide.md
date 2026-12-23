@@ -51,7 +51,7 @@ Several windows or `hc attach` sessions can watch the same terminal, but only on
 
 ## Panels
 
-Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar to split right, split down, close a tile, or add a panel. Drag split dividers to resize (double-click resets to 50/50).
+Beside terminals, tiles can hold panels created by you or by agents in that space. Each tile is a tab stack; use the tile bar's icon buttons to add a panel (`+`), split right, split down or close a tile (hover one for its name). A tab's × appears when you point at the tab or give it keyboard focus. Drag split dividers to resize (double-click resets to 50/50).
 
 To rearrange, drag a tab, or a whole tile by the empty part of its bar, onto another spot. Drop it on a tile's edge to make a new tile on that side, on the middle of a tile to add it there, or among the tabs to put it at that place. A tile that a move leaves empty closes, and `Escape` cancels a drag. From the keyboard, use **Move panel to…** (the focused tab) or **Move tile to…** (the focused tile) in the command palette.
 
@@ -345,7 +345,13 @@ On Linux, a focused terminal keeps `Ctrl+K` for its program (in a shell it delet
 | `settings.json` | Yes | Space settings (for example `github.repo`, `jira.site`, `linear.team`) |
 | `plugins.lock.json` | Yes | Pinned plugin `release` and `hash` expected by this project |
 
-Combine never writes a `.gitignore` file for `.workspace/`.
+Combine never writes a `.gitignore` file for `.workspace/`. When it creates the folder inside a git repository, it adds `.workspace/` to that repository's local exclude file (`.git/info/exclude`), which is never committed or shared, so the folder stays out of `git status`. To commit a file from it, such as `settings.json`, use `git add -f .workspace/settings.json`; once committed, its changes show in `git status`, and are staged with `git add -f <path>` or `git add -u`.
+
+Combine adds the line only when it creates the folder. For a space whose `.workspace/` was made before Combine did this, or a clone that arrives with a committed `.workspace/settings.json`, add it yourself, from anywhere in the repository:
+
+```sh
+d="$(git rev-parse --git-common-dir)" && mkdir -p "$d/info" && printf '\n.workspace/\n' >> "$d/info/exclude"
+```
 
 ## Known limits
 

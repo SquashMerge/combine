@@ -1,3 +1,4 @@
+import type { SiteAccess } from '../model/panelView';
 import type { LogPause } from '../model/logPause';
 import type { TableSession, TableToolbarSlot } from '../model/tableSession';
 import type { RenderOutcome, Renderer, RendererName } from '../model/render';
@@ -43,6 +44,7 @@ interface RecordsOptions {
   nowMs: number;
   logPause?: LogPause<DocumentFragment>;
   table?: TableSession<DocumentFragment>;
+  memory?: SiteAccess;
   status?: TableToolbarSlot;
 }
 

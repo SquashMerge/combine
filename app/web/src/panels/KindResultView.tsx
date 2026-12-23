@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
 import type { ViewPaging } from '../renderers/view/LoadMore';
-import type { RowAnchorAccess } from '../renderers/view/rowAnchors';
 import { View, type ViewReadiness } from '../renderers/view/View';
-import type { ViewTables } from '../renderers/view/ViewTable';
 import type { ViewInteraction, ViewVisibilityActions } from '../renderers/view/viewInteraction';
+import type { ViewSites } from '../renderers/view/viewSites';
 import type { KindDraw, PreparedView } from './dataPanelMachine';
 import { attachRenderedLinks } from './renderedLinks';
 import { createViewActionDispatcher } from './viewActionDispatcher';
@@ -22,7 +21,7 @@ export interface KindViewActions {
 }
 
 export function KindResultView({
-  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, tables, privateView, rowAnchor,
+  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites, privateView,
 }: {
   draw: KindDraw;
   preparing: boolean;
@@ -34,10 +33,9 @@ export function KindResultView({
   /** The records to draw and click on, when they aren't the draw's own first page. */
   records?: readonly unknown[];
   paging?: ViewPaging;
-  /** What the panel keeps for the View's tables across its draws. */
-  tables?: ViewTables;
+  /** What the panel keeps for the View's tables and lists across its draws. */
+  sites?: ViewSites;
   privateView?: boolean;
-  rowAnchor?: RowAnchorAccess;
 }) {
   const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -139,8 +137,7 @@ export function KindResultView({
         onRelativeBoundary={preparing ? undefined : setBoundary}
         interaction={interaction}
         paging={paging}
-        tables={tables}
-        rowAnchor={rowAnchor}
+        sites={sites}
       />
     </div>
   );

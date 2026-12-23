@@ -1,3 +1,4 @@
+import type { SiteAccess } from './panelView';
 import type { Column, JsonObject, TableRow } from './records';
 import { emptyTableView, parseTableView, serializeTableView } from './tableView';
 import type { TableViewState } from './tableView';
@@ -12,6 +13,8 @@ export interface TableDraw {
   /** Each row's identity (`rowIdentities`). */
   keys: readonly string[];
   nowMs: number;
+  /** Where the table keeps how it was left, for the kind this was drawn with. */
+  memory?: SiteAccess;
 }
 
 /** A drawn table, as the session holds it. */
@@ -20,6 +23,10 @@ export interface TableHandle {
   readonly attached: boolean;
   update(draw: TableDraw): void;
   setView(view: TableViewState): void;
+  /** Lays its position out again: on every commit of its panel, and when it gets its height. */
+  settle(): void;
+  /** Takes what its memory holds now, after stored state arrived under it. */
+  reseed(): void;
   dispose(): void;
 }
 
@@ -27,30 +34,6 @@ export interface TableHandle {
 export interface TableSort {
   id: string;
   descending: boolean;
-}
-
-/** Where a table's scroller is scrolled to, in CSS pixels. */
-export interface TableScroll {
-  top: number;
-  left: number;
-}
-
-/**
- * What a View table keeps across the draws of one panel, outside the drawn table: its view state
- * (column filters, order, hidden columns, widths and names), its sort, its free-text box and its
- * scroll position (null until it is scrolled).
- */
-export interface ViewTableMemory {
-  view: TableViewState;
-  sort: TableSort | null;
-  query: string;
-  scroll: TableScroll | null;
-}
-
-/** Where a View table reads what it keeps when it is drawn, and writes each change to it. */
-export interface ViewTableMemoryAccess {
-  read(): ViewTableMemory | undefined;
-  write(memory: ViewTableMemory): void;
 }
 
 /**
@@ -105,6 +88,14 @@ export class TableSession<T> {
     this.changed = true;
     this.state = view;
     this.onChange(serializeTableView(view, columns));
+  }
+
+  settle(): void {
+    this.live?.settle();
+  }
+
+  reseed(): void {
+    this.live?.reseed();
   }
 
   /** A table was drawn from `draw`; `bind` ties it to what it is shown as. */
