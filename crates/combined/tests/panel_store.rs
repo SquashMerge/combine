@@ -1715,6 +1715,29 @@ fn a_symlinked_folder_drops_its_panel_only_once_a_running_save_ends() {
     }
 }
 
+#[test]
+fn a_symlink_made_and_deleted_during_a_failing_save_leaves_the_id_free() {
+    let mut rig = Rig::new();
+    rig.saved("p", "one");
+    rig.update("p", content_update("two")).unwrap();
+    let (ticket, _) = saves(&rig.fx()).remove(0);
+    apply_kind(&mut rig, "p", EntryKind::Symlink);
+    rig.store.apply_listing(&space(), listing(&[]), rig.t());
+    rig.fx();
+    rig.store.apply_saved(ticket, write_failed(), rig.t());
+    assert_eq!(reads(&rig.fx()), [("p".to_owned(), "panel.json")]);
+    rig.store.apply_read(
+        &at("p"),
+        "panel.json",
+        PanelRead::Missing,
+        rig.t(),
+        &mut rig.ids,
+    );
+    assert!(rig.store.list(&space()).unwrap().panels.is_empty());
+    assert!(skipped_of(&rig).is_empty());
+    assert!(rig.create("p", Renderer::Markdown, "again").is_ok());
+}
+
 fn conflicted(rig: &mut Rig) -> u64 {
     let r = rig.md("x", "ours").revision;
     let (ticket, _) = saves(&rig.fx()).remove(0);

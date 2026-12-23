@@ -2447,6 +2447,11 @@ impl SpaceState {
                 .get(&name)
                 .is_some_and(|rec| rec.lifetime == Lifetime::Persistent);
             if persistent {
+                if self.folders.get(&name) == Some(&FolderState::Symlink) {
+                    // The link went while a save or delete ran: the read after it decides.
+                    self.folders.insert(name.clone(), FolderState::Panel);
+                    self.skipped.remove(&name);
+                }
                 self.request_read(out, &name);
             } else {
                 self.folders.remove(&name);
