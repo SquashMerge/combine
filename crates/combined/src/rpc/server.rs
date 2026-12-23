@@ -122,6 +122,8 @@ const RESULT_REQUESTS_MAX: usize = 4;
 const APPROVALS_MAX: usize = 4;
 /// The time from manifest intake allowed for a known settings or lockfile reread.
 const MANIFEST_HOLD_MAX: Millis = Millis(5_000);
+/// How long a related link waits for its space's layout to be read again.
+const RELATED_HOLD_MAX: Millis = Millis(5_000);
 /// How long a private approval waits for its space's panel input to settle before it is
 /// withdrawn: a stream of panel changes can't hold it forever.
 const DETAIL_APPROVAL_HOLD_MAX: Millis = Millis(10_000);
@@ -819,7 +821,10 @@ const DETAIL_HANDLES_MAX: usize = 64;
 
 /// Panel control replies a connection is owed, whether ordered or parked for readiness.
 fn panel_replies(state: &ConnState) -> usize {
-    state.panel_out.len() + state.detail.kinds.len() + state.held_manifests.len()
+    state.panel_out.len()
+        + state.detail.kinds.len()
+        + state.held_manifests.len()
+        + state.detail.related.len()
 }
 
 /// Admitted `request_page` asks, ordinary and private. [`PAGE_REQUESTS_MAX`] bounds them together.
@@ -839,6 +844,14 @@ struct DetailConnection {
     /// the page ask limit with the ordinary lanes; only their order is separate.
     kinds: VecDeque<DetailKindAsk>,
     pages: Vec<DetailPageAsk>,
+    /// Related links chosen while the watched space's layout was being read again, oldest
+    /// first. They count against the panel control reply limit.
+    related: VecDeque<HeldRelated>,
+}
+
+struct HeldRelated {
+    request: SelectRelatedDetail,
+    deadline: Millis,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -999,6 +1012,24 @@ fn displace_detail(state: &mut ConnState) {
             );
         }
     }
+}
+
+/// Answers the related links still waiting for a layout reread as refused, before the newer
+/// gesture or the end of the watch that overtook them.
+fn refuse_held_related(state: &mut ConnState) {
+    for held in std::mem::take(&mut state.detail.related) {
+        state
+            .selection_out
+            .push_back(related_refusal(held.request.request));
+    }
+}
+
+fn related_refusal(request: RequestId) -> DaemonMessage {
+    detail_error(
+        request,
+        ErrorCode::InvalidRequest,
+        "the related link is not a supported Ref in the current detail draw",
+    )
 }
 
 fn same_selection(
@@ -2488,6 +2519,11 @@ impl Server {
     }
 
     fn set_selection(&mut self, conn: ConnectionId, set: SetSelection) {
+        if set.reason == combine_protocol::SelectionReason::Gesture {
+            if let Some(state) = self.conns.get_mut(&conn) {
+                refuse_held_related(state);
+            }
+        }
         if let Some(reply) = self.apply_selection(conn, set) {
             self.queue_selection(conn, reply);
         }
@@ -2633,6 +2669,7 @@ impl Server {
             return;
         }
         if let Some(state) = self.conns.get_mut(&conn) {
+            refuse_held_related(state);
             displace_detail(state);
         }
         let set = SetSelection {
@@ -2652,15 +2689,60 @@ impl Server {
         if !self.begin_detail_selection(conn, request.request, &space) {
             return;
         }
+        // The daemon's own layout write comes back as a change to read again, so a good link
+        // chosen just after any layout change would fail its proof.
+        let deadline = self.clock.now().saturating_add(RELATED_HOLD_MAX);
+        let rereading = self.layouts.rereading(&space);
+        if let Some(state) = self.conns.get_mut(&conn).filter(|state| {
+            state.watch_unanswered.is_none()
+                && state.mcp.is_none()
+                && (rereading || !state.detail.related.is_empty())
+        }) {
+            let held = HeldRelated { request, deadline };
+            return state.detail.related.push_back(held);
+        }
+        self.apply_related_detail(conn, request);
+    }
+
+    /// Applies, in order, the related links whose layout has been read again, each against the
+    /// watch, draw and link of now, and refuses those that waited too long. Whether it answered
+    /// any.
+    fn settle_held_related(&mut self, now: Millis) -> bool {
+        let mut answered = false;
+        let waiting: Vec<ConnectionId> = self
+            .conns
+            .iter()
+            .filter(|(_, state)| !state.detail.related.is_empty())
+            .map(|(conn, _)| *conn)
+            .collect();
+        for conn in waiting {
+            while let Some(held) = self
+                .conns
+                .get_mut(&conn)
+                .and_then(|state| state.detail.related.pop_front())
+            {
+                let space = SpaceId(held.request.space.clone());
+                if now >= held.deadline {
+                    self.queue_selection(conn, related_refusal(held.request.request));
+                } else if self.layouts.rereading(&space) {
+                    let state = self.conns.get_mut(&conn).expect("holding connection");
+                    state.detail.related.push_front(held);
+                    break;
+                } else if let Some((code, message)) = self.selection_refusal(conn, &space) {
+                    self.queue_selection(conn, detail_error(held.request.request, code, message));
+                } else {
+                    self.apply_related_detail(conn, held.request);
+                }
+                answered = true;
+            }
+        }
+        answered
+    }
+
+    fn apply_related_detail(&mut self, conn: ConnectionId, request: SelectRelatedDetail) {
+        let space = SpaceId(request.space.clone());
         let Some(destination) = self.prove_related_detail(conn, &space, &request) else {
-            return self.queue_selection(
-                conn,
-                detail_error(
-                    request.request,
-                    ErrorCode::InvalidRequest,
-                    "the related link is not a supported Ref in the current detail draw",
-                ),
-            );
+            return self.queue_selection(conn, related_refusal(request.request));
         };
         // A refused source must not displace even an opening still waiting for the writer.
         displace_detail(self.conns.get_mut(&conn).expect("checked connection"));
@@ -2875,6 +2957,15 @@ impl Server {
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
         };
+        let is_retired = |held: &HeldRelated| {
+            held.request.request == retire.activation && held.request.space == retire.space
+        };
+        if state.detail.related.iter().any(is_retired) {
+            state.detail.related.retain(|held| !is_retired(held));
+            state
+                .selection_out
+                .push_back(related_refusal(retire.activation));
+        }
         if state.detail.proposal.as_ref().is_some_and(|proposal| {
             proposal.selection.request == retire.activation
                 && proposal.selection.space == retire.space
@@ -2912,6 +3003,7 @@ impl Server {
     fn end_detail_watch(&mut self, conn: ConnectionId) {
         self.withdraw_detail(conn, false);
         if let Some(state) = self.conns.get_mut(&conn) {
+            refuse_held_related(state);
             displace_detail(state);
             state.detail.retired = None;
             if let Some(next) = state.detail.epoch.checked_add(1) {
@@ -3663,6 +3755,7 @@ impl Server {
                 state.selection_out.clear();
                 state.detail.kinds.clear();
                 state.detail.pages.clear();
+                state.detail.related.clear();
                 state.page_asks.clear();
                 state.page_asks_due = false;
                 state.result_out.clear();
@@ -5176,13 +5269,15 @@ impl Server {
     }
 
     /// Brings the scheduler's timer forward to the earliest deadline of a parked manifest
-    /// read, which no I/O may ever wake.
+    /// read or related link, which no I/O may ever wake.
     fn arm_manifest_expiry(&mut self) {
         let Some(deadline) = self
             .conns
             .values()
-            .flat_map(|state| &state.held_manifests)
-            .map(|ask| ask.deadline)
+            .flat_map(|state| {
+                let manifests = state.held_manifests.iter().map(|ask| ask.deadline);
+                manifests.chain(state.detail.related.iter().map(|held| held.deadline))
+            })
             .min()
         else {
             return;
@@ -7689,6 +7784,10 @@ impl Server {
                 self.pump_scheduler();
             }
             self.arm_streams();
+            // A link's selection has to be released and its runs dispatched in this pass too.
+            if self.settle_held_related(self.clock.now()) {
+                continue;
+            }
             // Panel calls and answers place and unplace panels, and an unwatch flushes. Run that
             // layout work in this pass, so it is read and written without waiting for another
             // wake.
@@ -11751,6 +11850,133 @@ mod tests {
             rig.server.flush(now);
             assert_writer_error(&writer.batch(), 12, ErrorCode::InvalidRequest);
             assert_eq!(related_held(&rig, owner), accepted);
+        }
+
+        /// Starts a layout reread, as the daemon's own layout write does when it comes back
+        /// through the watcher, then chooses `source` as request 3: it waits, unanswered.
+        async fn hold_related(
+            rig: &mut Rig,
+            owner: ConnectionId,
+            writer: &mut HeldWriter,
+            source: &SelectRelatedDetail,
+        ) {
+            settle_writer_idle(rig, writer).await;
+            rig.server.file_changed(FileChange {
+                space: rig.space.clone(),
+                path: LAYOUT_FILE.to_owned(),
+            });
+            assert!(rig.server.layouts.authoritative(&rig.space).is_none());
+            let before = related_held(rig, owner);
+            writer_related(rig, owner, source, 3);
+            rig.server.settle().await.unwrap();
+            assert_eq!(related_held(rig, owner), before);
+            assert_eq!(rig.server.conns[&owner].detail.related.len(), 1);
+            let answers = drain_writer(writer);
+            assert!(
+                answers.iter().all(|message| !answers_related(message, 3)),
+                "{answers:?}"
+            );
+        }
+
+        fn answers_related(message: &DaemonMessage, request: u64) -> bool {
+            match message {
+                DaemonMessage::DetailRowSelected(reply) => reply.request == RequestId(request),
+                DaemonMessage::Error(error) => error.request == Some(RequestId(request)),
+                _ => false,
+            }
+        }
+
+        #[tokio::test]
+        async fn related_link_waits_for_a_layout_reread() {
+            let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+            hold_related(&mut rig, owner, &mut writer, &source).await;
+            // A second link, wrong whatever the layout says, keeps its place behind the first.
+            let mut absent = source.clone();
+            absent.related.index = 1;
+            writer_related(&mut rig, owner, &absent, 4);
+            finish_writer_reread(&mut rig).await;
+            let messages = drain_writer(&mut writer);
+            assert_eq!(writer_receipt(&messages, 3).0, DetailOutcome::Opened);
+            assert_writer_error(&messages, 4, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "8");
+            let detail = &rig.server.conns[&owner].detail;
+            assert_eq!(
+                detail.active.as_ref().unwrap().selection.request,
+                RequestId(3)
+            );
+            assert!(detail.related.is_empty());
+        }
+
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_is_checked_against_what_it_finds() {
+            for case in ["unplaced", "unreadable", "rewatched", "retired", "too long"] {
+                let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+                hold_related(&mut rig, owner, &mut writer, &source).await;
+                let before = related_held(&rig, owner);
+                let now = rig.server.clock.now();
+                match case {
+                    "unplaced" => {
+                        let status = rig.server.layouts.status(&rig.space).unwrap();
+                        let panel = PanelId::new("linked").unwrap();
+                        rig.server
+                            .layouts
+                            .mutate(
+                                owner,
+                                &rig.space,
+                                9,
+                                status.layout_revision,
+                                vec![LayoutOp::RemovePanel { panel }],
+                                now,
+                            )
+                            .unwrap();
+                        finish_writer_reread(&mut rig).await;
+                    }
+                    "unreadable" => {
+                        let failed = crate::core::LayoutRead::Failed("transient".to_owned());
+                        rig.server.layouts.apply_read(&rig.space, failed, now);
+                    }
+                    "rewatched" => rig.watch(owner, 9),
+                    "retired" => rig.server.handle_event(ConnEvent::Message(
+                        owner,
+                        ClientMessage::RetireDetailModal(RetireDetailModal {
+                            space: rig.space.0.clone(),
+                            activation: RequestId(3),
+                        }),
+                    )),
+                    _ => {
+                        let state = rig.server.conns.get_mut(&owner).unwrap();
+                        state.detail.related[0].deadline = now;
+                    }
+                }
+                rig.server.settle().await.unwrap();
+                let messages = drain_writer(&mut writer);
+                assert_writer_error(&messages, 3, ErrorCode::InvalidRequest);
+                assert_eq!(related_held(&rig, owner), before, "{case}");
+                let detail = &rig.server.conns[&owner].detail;
+                assert!(detail.related.is_empty(), "{case}");
+                assert!(detail.active.is_none(), "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn related_link_held_by_a_reread_gives_way_to_a_newer_gesture() {
+            let (mut rig, owner, mut writer, source) = related_writer_draw().await;
+            hold_related(&mut rig, owner, &mut writer, &source).await;
+            rig.server.handle_event(ConnEvent::Message(
+                owner,
+                ClientMessage::SetSelection(SetSelection {
+                    request: RequestId(4),
+                    space: rig.space.0.clone(),
+                    key: "selected_issue".to_owned(),
+                    value: combine_protocol::SelectionJson::new(issue_row(9)["ref"].to_string())
+                        .unwrap(),
+                    reason: combine_protocol::SelectionReason::Gesture,
+                    expected: None,
+                }),
+            ));
+            finish_writer_reread(&mut rig).await;
+            assert_writer_error(&drain_writer(&mut writer), 3, ErrorCode::InvalidRequest);
+            assert_eq!(related_held(&rig, owner).state["selected_issue"]["id"], "9");
         }
 
         #[tokio::test]
