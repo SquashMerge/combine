@@ -131,7 +131,7 @@ const RENAMED = {
 it('18: draws the old and new path on one line when wide, and the old one under it when narrow', () => {
   const wide = draw(RENAMED, { width: 896 });
   expect(texts(wide.container, '.combine-view__diff-path')).toEqual([RENAMED.old_path, RENAMED.path]);
-  expect(wide.container.querySelector('.combine-view__diff-from')).toBeNull();
+  expect(wide.container.querySelector('.combine-view__diff-renamed')).toBeNull();
   expect(wide.container.querySelector('h3')!.hasAttribute('data-tall')).toBe(false);
   wide.unmount();
   vi.restoreAllMocks();

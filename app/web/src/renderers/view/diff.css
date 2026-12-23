@@ -77,7 +77,7 @@
   unicode-bidi: isolate;
 }
 
-.combine-view__diff-from {
+.combine-view__diff-renamed {
   overflow: hidden;
   color: var(--text-muted);
   text-overflow: ellipsis;

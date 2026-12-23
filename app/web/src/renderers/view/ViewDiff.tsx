@@ -352,7 +352,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
                 )}
                 <span className="combine-view__diff-path" title={node.path}>{shortPath(node.path, room)}</span>
               </span>
-              {rename && !wide && <span className="combine-view__diff-from">{`from ${node.old_path}`}</span>}
+              {rename && !wide && <span className="combine-view__diff-renamed">{`from ${node.old_path}`}</span>}
             </span>
             {status && <span className="combine-view__diff-type">{status}</span>}
             {additions && <span className="combine-view__diff-additions">{additions}</span>}

@@ -348,6 +348,19 @@ it('34: fills the panel under a toolbar for a root list of files in sections', (
   expect(container.querySelector('[data-own]')).toBeNull();
 });
 
+it('34: puts the panel\'s status on the toolbar, with words for files still to load', () => {
+  sizes();
+  const detach = vi.fn();
+  const attach = vi.fn((_slot: HTMLElement) => detach);
+  const sites = { site: () => undefined, keyAt: () => null, status: { attach } };
+  const { unmount } = render(<View view={LIST} records={[file(0)]} nowMs={0} zone={0} sites={sites} />);
+  const slot = attach.mock.calls[0]![0];
+  expect(slot.closest('.combine-view__diff-toolbar')!.textContent).toBe('1 file');
+  expect(slot.dataset.loadedCopy).toBe('More files can be loaded.');
+  unmount();
+  expect(detach).toHaveBeenCalled();
+});
+
 it('34: gives the same list below the root its cap, no toolbar and no scroller inside a row', () => {
   sizes();
   const inner = { node: 'list', item: { node: 'section', title: '/path', collapsible: false, children: [FILE] } };
