@@ -17,6 +17,7 @@ use combine_protocol::{
     SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode, SpawnSource,
     SpawnTerminal, TermId, Terminals, WatchLayout, WatchTerminals, MAX_IMAGE_CHUNK,
 };
+use combined::model::Foreground;
 use combined::ports::{Blocked, PromptOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -1643,12 +1644,15 @@ struct StandIn {
     term: TermId,
     pid: u32,
     argv: Vec<String>,
+    /// What the core lists as its terminal's foreground program.
+    foreground: Foreground,
     /// Its control directory.
     ctl: PathBuf,
 }
 
 /// Starts the stand-in in a terminal at `cwd`, with a session and an inbox under `home` when
-/// one is given, and waits until it listens.
+/// one is given. It waits until the stand-in listens and the core lists it as the terminal's
+/// foreground program, which the core does a moment after the program starts.
 fn spawn_stand_in(
     target: &mut HerdrCoreTarget,
     cwd: &str,
@@ -1666,21 +1670,30 @@ fn spawn_stand_in(
     }
     let ctl = PathBuf::from(&spec.env["COMBINE_HC_CTL"]);
     let argv = spec.argv.clone();
-    let term = HerdrCoreTarget::block_on(target.backend().spawn(spec))
+    let backend = target.backend();
+    let term = HerdrCoreTarget::block_on(backend.spawn(spec))
         .map_err(|error| format!("spawn: {error}"))?;
     let mut pid = None;
+    let mut foreground = Ok(None);
     if !wait_until(MESSAGE_WAIT, || {
         pid = std::fs::read_to_string(ctl.join("pid"))
             .ok()
             .and_then(|text| text.parse().ok());
-        pid.is_some()
+        foreground = HerdrCoreTarget::block_on(backend.foreground(&term));
+        pid.is_some() && matches!(foreground, Ok(Some(_)))
     }) {
-        return Err("the stand-in never started".to_string());
+        return Err(format!(
+            "the stand-in's pid is {pid:?}, its terminal's foreground {foreground:?}"
+        ));
     }
     Ok(StandIn {
         term,
         pid: pid.ok_or("the stand-in has no pid")?,
         argv,
+        foreground: foreground
+            .ok()
+            .flatten()
+            .ok_or("the terminal has no foreground program")?,
         ctl,
     })
 }
@@ -1692,10 +1705,7 @@ pub fn foreground_names_the_program(
 ) -> Result<(), String> {
     let cwd = target.scratch_dir("foreground");
     let stand_in = spawn_stand_in(target, &cwd, None)?;
-    let backend = target.backend();
-    let foreground = HerdrCoreTarget::block_on(backend.foreground(&stand_in.term))
-        .map_err(|error| format!("foreground: {error}"))?
-        .ok_or("the core named no foreground program")?;
+    let foreground = &stand_in.foreground;
     if foreground.pid != stand_in.pid {
         return Err(format!(
             "the foreground pid is {}, the program's is {}",
@@ -1709,7 +1719,7 @@ pub fn foreground_names_the_program(
             foreground.argv, stand_in.argv
         ));
     }
-    HerdrCoreTarget::block_on(backend.kill(&stand_in.term))
+    HerdrCoreTarget::block_on(target.backend().kill(&stand_in.term))
         .map_err(|error| format!("kill: {error}"))
 }
 
