@@ -1,0 +1,386 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { DiffView } from '../../../src/model/panelView';
+import { forgetPanelView } from '../../../src/panels/panelViewMemory';
+import { writeUnstoredMarks } from '../../../src/renderers/view/diffList';
+import type { HostId } from '../../../src/model/ids';
+import {
+  file, type FileRecord, files, foldButton, header, HEIGHT, isOpen, type Layout, layOut, lineAt, offsetOf, patch, placeOf,
+  read, remembered, row, scroll, settle, show, toTop, viewport,
+} from '../../support/diffPanel';
+
+let layout: Layout;
+afterEach(() => {
+  forgetPanelView('host' as HostId, '/work', 'panel');
+  writeUnstoredMarks(new Set());
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const tree = () => screen.queryByRole('tree', { name: 'Changed files' });
+const button = () => screen.queryByRole('button', { name: 'Changed files' });
+const nodes = () => screen.getAllByRole('treeitem');
+const names = () => nodes().map((node) => node.querySelector('.combine-view__diff-tree-name')!.textContent);
+/** The row, scrolled to where it is drawn: a long tree draws only what is near its view. */
+function node(name: string): HTMLElement {
+  for (let top = 0; !names().includes(name) && top <= 4_000; top += HEIGHT) scrollTree(top);
+  return nodes()[names().indexOf(name)]!;
+}
+function scrollTree(top: number) {
+  tree()!.scrollTop = top;
+  fireEvent.scroll(tree()!);
+}
+const current = () => nodes().filter((each) => each.getAttribute('aria-current') === 'true')
+  .map((each) => each.querySelector('.combine-view__diff-tree-name')!.textContent);
+const control = (name: string) => node(name).querySelector<HTMLButtonElement>('button')!;
+const viewed = (name: string) => control(name).getAttribute('aria-pressed') === 'true';
+const width = () => layout.dimensions.width;
+
+/** A list in a panel `box` wide. */
+function draw(records: readonly unknown[], box = 1_200) {
+  vi.restoreAllMocks();
+  layout = layOut({ box });
+  const drawn = render(show(records));
+  settle(layout);
+  return (next: readonly unknown[]) => {
+    drawn.rerender(show(next));
+    settle(layout);
+  };
+}
+
+/** The same with a panel's memory, that already holds `diff`. */
+function drawKept(records: readonly FileRecord[], box: number, diff?: DiffView) {
+  vi.restoreAllMocks();
+  layout = layOut({ box });
+  const stored = diff === undefined ? null : { version: 1, kind: 'kind', sites: { '': { diff } } };
+  const panel = remembered(records, stored);
+  const drawn = panel.draw();
+  settle(layout);
+  return { ...panel, ...drawn };
+}
+
+function resize(box: number) {
+  layout.dimensions.box = box;
+  settle(layout);
+}
+
+function click(element: Element) {
+  fireEvent.click(element);
+  settle(layout);
+}
+
+function key(name: string) {
+  fireEvent.keyDown(document.activeElement!, { key: name });
+  settle(layout);
+}
+
+it('24: draws the diff and no tree until the panel has a width', () => {
+  draw(files(3), 0);
+  expect([tree(), button()]).toEqual([null, null]);
+  expect(header(0)).not.toBeNull();
+  const scroller = viewport();
+  resize(1_200);
+  expect(names()).toEqual(['src', 'file-0.ts', 'file-1.ts', 'file-2.ts']);
+  // The list is the same element, or it would lose its measurements.
+  expect(viewport()).toBe(scroller);
+});
+
+it('24: keeps the same scroller when a list with no rows gets its files', () => {
+  const fill = draw([]);
+  const scroller = viewport();
+  fill(files(2));
+  expect(tree()).not.toBeNull();
+  expect(viewport()).toBe(scroller);
+});
+
+it('25: opens by itself only where two columns still fit beside it', () => {
+  draw(files(3), 1_149);
+  expect(tree()).not.toBeNull();
+  expect(button()!.getAttribute('aria-pressed')).toBe('true');
+  expect(width()).toBeGreaterThanOrEqual(896);
+  expect(row(0).querySelector<HTMLElement>('.combine-view__diff')!.dataset.layout).toBe('two');
+  resize(1_148);
+  expect(tree()).toBeNull();
+  expect(button()!.getAttribute('aria-pressed')).toBe('false');
+});
+
+it('26: shows or hides it as last chosen, whatever the width has by default', () => {
+  const narrow = drawKept(files(3), 720, { tree: 'shown' });
+  expect(tree()).not.toBeNull();
+  narrow.unmount();
+  forgetPanelView('host' as HostId, '/work', 'panel');
+  drawKept(files(3), 1_149, { tree: 'hidden' });
+  expect(tree()).toBeNull();
+  click(button()!);
+  expect(tree()).not.toBeNull();
+  expect(document.activeElement).toBe(button());
+});
+
+it('27: has neither the tree nor its button under 720px', () => {
+  for (const choice of ['shown', 'hidden'] as const) {
+    const drawn = drawKept(files(3), 719, { tree: choice });
+    expect([tree(), button()]).toEqual([null, null]);
+    drawn.unmount();
+    forgetPanelView('host' as HostId, '/work', 'panel');
+  }
+});
+
+it('28: goes under 720px, handing its focus to the file\'s row, and comes back without taking it', () => {
+  const panel = drawKept(files(4), 900);
+  click(button()!);
+  click(node('file-2.ts'));
+  expect(document.activeElement).toBe(node('file-2.ts'));
+  resize(700);
+  expect([tree(), button()]).toEqual([null, null]);
+  expect(document.activeElement).toBe(row(2));
+  expect(panel.site().read()!.diff).toEqual({ tree: 'shown' });
+  resize(900);
+  expect(tree()).not.toBeNull();
+  expect(document.activeElement).toBe(row(2));
+});
+
+it('30: shows the file chosen with its header at the top, opened if it was folded, and still viewed', () => {
+  draw(files(8));
+  for (const index of [2, 3]) click(control(`file-${index}.ts`));
+  click(foldButton(1));
+  expect([1, 2, 3].map(isOpen)).toEqual([false, false, false]);
+  for (const index of [5, 1, 3]) {
+    click(node(`file-${index}.ts`));
+    expect(offsetOf(header(index)), `file ${index}`).toBe(0);
+    expect(isOpen(index)).toBe(true);
+    expect(current()).toEqual([`file-${index}.ts`]);
+    expect(row(index).tabIndex).toBe(0);
+  }
+  expect([2, 3].map((index) => viewed(`file-${index}.ts`))).toEqual([true, true]);
+});
+
+it('31: holds a file far off at the top while the heights around it are measured', () => {
+  // Wrapped, every file is taller than its estimate. The estimates of the last two don't fill the
+  // panel, so file 38 can't reach the top until they are measured.
+  draw(files(40, 8));
+  click(screen.getByRole('button', { name: 'Wrap long lines' }));
+  for (const index of [30, 5, 38]) {
+    click(node(`file-${index}.ts`));
+    expect(offsetOf(header(index))).toBe(0);
+    expect(viewport().scrollTop).toBe(placeOf(index));
+    expect(current()).toEqual([`file-${index}.ts`]);
+  }
+});
+
+it('34: marks a short last file while it is held, then the one at the top once the user scrolls', () => {
+  const panel = drawKept([...files(4), file(4, 5)], 1_200);
+  click(node('file-4.ts'));
+  expect(offsetOf(header(4))).toBeGreaterThan(0);
+  expect(current()).toEqual(['file-4.ts']);
+  expect(panel.site().read()!.place).toMatchObject({ key: 'src/file-4.ts', offset: 0 });
+  scroll(viewport().scrollTop - 20);
+  settle(layout);
+  expect(current()).toEqual(['file-3.ts']);
+});
+
+it('34: marks and stores a short last file chosen again after wrap ended its hold', () => {
+  const panel = drawKept([...files(4), file(4, 5)], 1_200);
+  click(node('file-4.ts'));
+  for (let toggle = 0; toggle < 2; toggle += 1) click(screen.getByRole('button', { name: 'Wrap long lines' }));
+  expect(viewport().scrollTop).toBe(placeOf(4) + 28 + 5 * 18 - HEIGHT);
+  expect(row(4).tabIndex).toBe(0);
+  expect(current()).toEqual(['file-3.ts']);
+  click(node('file-4.ts'));
+  expect(current()).toEqual(['file-4.ts']);
+  expect(panel.site().read()!.place).toMatchObject({ key: 'src/file-4.ts', offset: 0 });
+});
+
+it('34: ends the hold with a click on the file\'s own row, which draws nothing else', () => {
+  draw([...files(4), file(4, 5)]);
+  click(node('file-4.ts'));
+  click(row(4));
+  expect(current()).toEqual(['file-3.ts']);
+});
+
+it('35: changes no row while one file is scrolled, and follows into the next, in view', async () => {
+  draw(files(80, 60));
+  click(node('file-29.ts'));
+  const changes: MutationRecord[] = [];
+  const watch = new MutationObserver((records) => changes.push(...records));
+  watch.observe(tree()!, { attributes: true, childList: true, subtree: true, characterData: true });
+  for (let step = 0; step < 5; step += 1) scroll(viewport().scrollTop + 100);
+  settle(layout);
+  await act(async () => { await Promise.resolve(); });
+  expect(changes).toEqual([]);
+  const before = tree()!.scrollTop;
+  scroll(placeOf(30));
+  settle(layout);
+  expect(current()).toEqual(['file-30.ts']);
+  // The folder's row and thirty files come before it: it is the last row in view.
+  expect(tree()!.scrollTop).toBe(32 * 24 - HEIGHT);
+  expect(tree()!.scrollTop).toBe(before + 24);
+  watch.disconnect();
+});
+
+it('36: leaves the diff alone as the tree is scrolled, and the focus as the diff is', () => {
+  draw(files(80, 60));
+  const at = read(layout, 2, 30);
+  const top = viewport().scrollTop;
+  tree()!.scrollTop = 300;
+  fireEvent.scroll(tree()!);
+  settle(layout);
+  expect([viewport().scrollTop, offsetOf(lineAt(2, 30))]).toEqual([top, at]);
+  expect(tree()!.scrollTop).toBe(300);
+  act(() => node('file-2.ts').focus());
+  scroll(placeOf(4));
+  settle(layout);
+  expect(current()).toEqual(['file-4.ts']);
+  expect(document.activeElement).toBe(node('file-2.ts'));
+});
+
+const NESTED = ['a.md', 'src/lib/one.ts', 'src/lib/two.ts', 'src/main.ts']
+  .map((path, i) => ({ path, status: 'Modified', additions: i + 10, deletions: 3, patch: patch(100, `a1a1a1${i}..b1b1b1b`) }));
+
+it('37: marks a collapsed folder that holds the file being read, and leaves it collapsed', () => {
+  draw(NESTED);
+  click(node('lib'));
+  expect(names()).toEqual(['a.md', 'src', 'lib', 'main.ts']);
+  scroll(placeOf(1));
+  settle(layout);
+  expect(current()).toEqual(['lib']);
+  scroll(placeOf(2));
+  settle(layout);
+  expect(current()).toEqual(['lib']);
+  expect(node('lib').getAttribute('aria-expanded')).toBe('false');
+  // Hidden and shown again, it is still collapsed.
+  click(button()!);
+  click(button()!);
+  expect(names()).toEqual(['a.md', 'src', 'lib', 'main.ts']);
+  // A dot while it hides a file not viewed.
+  const dot = () => node('lib').querySelector('[data-unviewed]');
+  expect(dot()).not.toBeNull();
+  for (const index of [1, 2]) {
+    toTop(layout, index);
+    click(header(index).querySelector('button[aria-pressed]')!);
+  }
+  expect(dot()).toBeNull();
+});
+
+it('38: keeps the line being read as the tree opens and closes, across the change of columns', () => {
+  draw(files(6), 1_000);
+  const layoutOf = () => row(1).querySelector<HTMLElement>('.combine-view__diff')!.dataset.layout;
+  const at = read(layout, 1, 62);
+  expect(layoutOf()).toBe('two');
+  for (const columns of ['one', 'two']) {
+    click(button()!);
+    expect(layoutOf()).toBe(columns);
+    expect(offsetOf(lineAt(1, 62))).toBe(at);
+  }
+});
+
+it('39: folds a file marked in the tree, mounted or not, and the line being read stays', () => {
+  draw(files(60));
+  const at = read(layout, 4, 50);
+  for (const index of [3, 5, 40]) {
+    expect(row(index) === null).toBe(index === 40);
+    expect(viewed(`file-${index}.ts`)).toBe(false);
+    click(control(`file-${index}.ts`));
+    expect(viewed(`file-${index}.ts`)).toBe(true);
+    expect(offsetOf(lineAt(4, 50)), `file ${index}`).toBe(at);
+  }
+  expect(current()).toEqual(['file-4.ts']);
+  expect([3, 5].map(isOpen)).toEqual([false, false]);
+  for (let pass = 0; pass < 6 && row(40) === null; pass += 1) {
+    scroll(viewport().scrollTop + 34 * 2_000);
+    settle(layout);
+  }
+  expect(isOpen(40)).toBe(false);
+});
+
+it('40: folds the file being read, marked in the tree, with its header at the top', () => {
+  draw(files(6));
+  read(layout, 2, 50);
+  click(control('file-2.ts'));
+  expect(isOpen(2)).toBe(false);
+  expect(offsetOf(header(2))).toBe(0);
+  expect(current()).toEqual(['file-2.ts']);
+  expect(document.activeElement).toBe(node('file-2.ts'));
+});
+
+it('41: moves, opens, closes, shows and marks by its keys, with one tab stop', () => {
+  draw(NESTED);
+  const stop = () => nodes().filter((each) => each.tabIndex === 0);
+  const at = () => document.activeElement!.querySelector('.combine-view__diff-tree-name')?.textContent;
+  expect(stop()).toEqual([node('a.md')]);
+  expect(node('one.ts').getAttribute('aria-label')).toBe('one.ts, modified, 11 added, 3 removed');
+  expect(node('one.ts').title).toBe('src/lib/one.ts\nModified');
+  expect(['aria-level', 'aria-posinset', 'aria-setsize'].map((name) => node('one.ts').getAttribute(name))).toEqual(['3', '1', '2']);
+  act(() => node('a.md').focus());
+  const steps: [string, string][] = [
+    ['ArrowUp', 'a.md'], ['ArrowDown', 'src'], ['ArrowRight', 'lib'], ['ArrowRight', 'one.ts'], ['ArrowRight', 'one.ts'],
+    ['End', 'main.ts'], ['ArrowDown', 'main.ts'], ['Home', 'a.md'], ['ArrowLeft', 'a.md'], ['End', 'main.ts'], ['ArrowUp', 'two.ts'],
+    ['ArrowLeft', 'lib'],
+  ];
+  for (const [name, then] of steps) {
+    key(name);
+    expect(at(), name).toBe(then);
+    expect(stop()).toEqual([document.activeElement]);
+  }
+  const open = () => node('lib').getAttribute('aria-expanded');
+  for (const [name, then] of [
+    ['ArrowLeft', 'false'], ['ArrowRight', 'true'], ['Enter', 'false'], [' ', 'true'], ['v', 'true'],
+  ] as const) {
+    key(name);
+    expect([at(), open()], name).toEqual(['lib', then]);
+  }
+  for (const [name, index, file] of [['Enter', 2, 'two.ts'], [' ', 1, 'one.ts']] as const) {
+    act(() => node(file).focus());
+    key(name);
+    expect(offsetOf(header(index)), file).toBe(0);
+    expect(at()).toBe(file);
+  }
+  key('v');
+  expect(viewed('one.ts')).toBe(true);
+  expect(node('one.ts').getAttribute('aria-label')).toBe('one.ts, modified, 11 added, 3 removed, viewed');
+  key('v');
+  expect(viewed('one.ts')).toBe(false);
+  // Left again, Tab comes back to the file being read.
+  act(() => node('a.md').focus());
+  act(() => node('a.md').blur());
+  expect(stop()).toEqual([node('one.ts')]);
+  expect(current()).toEqual(['one.ts']);
+});
+
+it('41: keeps the keys it uses to itself, and leaves the rest', () => {
+  draw(NESTED);
+  const outside = vi.fn();
+  const { body } = document;
+  body.addEventListener('keydown', outside);
+  act(() => node('a.md').focus());
+  for (const name of ['ArrowDown', 'v', 'Enter', 'ArrowRight']) key(name);
+  expect(outside).not.toHaveBeenCalled();
+  key('Escape');
+  fireEvent.keyDown(document.activeElement!, { key: 'v', metaKey: true });
+  expect(outside).toHaveBeenCalledTimes(2);
+  body.removeEventListener('keydown', outside);
+});
+
+it('41: draws the rows near the view, and moves by key to one far off', () => {
+  draw(files(1_000, 4));
+  expect(nodes().length).toBeLessThan(80);
+  act(() => node('src').focus());
+  key('End');
+  expect(document.activeElement!.getAttribute('aria-label')).toBe('file-999.ts');
+  expect(tree()!.scrollTop).toBe(1_001 * 24 - HEIGHT);
+  // Still focused, and still drawn, once it is scrolled out of view.
+  scrollTree(0);
+  settle(layout);
+  expect(document.activeElement!.getAttribute('aria-label')).toBe('file-999.ts');
+  key('Home');
+  expect(document.activeElement).toBe(node('src'));
+  expect(tree()!.scrollTop).toBe(0);
+});
+
+it('42: has no button for one file, and adds the files of later pages', () => {
+  const refresh = draw(files(1));
+  expect([tree(), button()]).toEqual([null, null]);
+  refresh(files(2));
+  expect(names()).toEqual(['src', 'file-0.ts', 'file-1.ts']);
+  refresh([...files(2), { path: 'z.md', patch: patch(4) }]);
+  expect(names()).toEqual(['src', 'file-0.ts', 'file-1.ts', 'z.md']);
+});

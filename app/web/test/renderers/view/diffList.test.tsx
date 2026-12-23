@@ -530,7 +530,8 @@ it('34: fills the panel under a toolbar for a root list of files in sections', (
   const view = { node: 'list', item: { node: 'section', title: '/path', collapsible: false, children: [FILE] } };
   const { container } = render(show([file(0), file(1)], view));
   expect(viewport().dataset.fill).toBe('true');
-  expect(viewport().previousElementSibling!.className).toBe('combine-view__diff-toolbar');
+  expect(viewport().parentElement!.className).toBe('combine-view__diff-frame');
+  expect(viewport().parentElement!.previousElementSibling!.className).toBe('combine-view__diff-toolbar');
   expect(viewport().firstElementChild).toBe(track());
   expect(screen.getByText('2 files')).toBeTruthy();
   expect(container.querySelectorAll('h2.combine-view__title')).toHaveLength(2);

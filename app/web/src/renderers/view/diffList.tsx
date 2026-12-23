@@ -525,7 +525,10 @@ export function useLineKeys({ lines, strip, shown, toRow }: {
   return { chunks, onKeyDown, onFocus, onBlur };
 }
 
-const NOT_VIEWED = 'M7 6a1 1 0 1 1 0 2a1 1 0 1 1 0-2';
+export const CHEVRON_FOLDED = 'M5 3.5L8.5 7 5 10.5';
+export const CHEVRON_OPEN = 'M3.5 5L7 8.5 10.5 5';
+const TREE = 'M1.5 2.5h5M4.5 7h8M4.5 11.5h8M2 2.5v9M2 7h2.5M2 11.5h2.5';
+const NOT_VIEWED = 'M7 7h.01M7 5.5a1.5 1.5 0 1 1 0 3a1.5 1.5 0 1 1 0-3';
 const VIEWED = 'M2.5 7.5L5.5 10.5 11.5 4';
 const WRAP = 'M1.5 3h11M1.5 7h8.5a2 2 0 0 1 0 4H7.5M9 9.5L7.5 11 9 12.5';
 const FOLD_ALL = 'M1.5 7h11M4.5 1.75L7 4.25l2.5-2.5M4.5 12.25L7 9.75l2.5 2.5';
@@ -544,12 +547,15 @@ export function DiffIcon({ d }: { d: string }) {
 export const ViewedIcon = ({ viewed }: { viewed: boolean }) => <DiffIcon d={viewed ? VIEWED : NOT_VIEWED} />;
 
 /** The line above a list that fills its panel. The panel's status, if it has one, sits on it. */
-export function DiffToolbar({ path, count, open, wrap, onWrap, onFoldAll }: {
+export function DiffToolbar({ path, count, open, wrap, tree, onTree, onWrap, onFoldAll }: {
   path: string;
   count: number;
   /** A file is open, so the button folds. */
   open: boolean;
   wrap: boolean;
+  /** Whether the tree of files is shown; undefined where there is none to show. */
+  tree: boolean | undefined;
+  onTree(): void;
   onWrap(): void;
   onFoldAll(): void;
 }) {
@@ -562,6 +568,16 @@ export function DiffToolbar({ path, count, open, wrap, onWrap, onFoldAll }: {
   const label = open ? 'Fold all files' : 'Unfold all files';
   return (
     <div className="combine-view__diff-toolbar">
+      {tree !== undefined && (
+        <button type="button" className="combine-view__diff-tool" aria-label="Changed files" aria-pressed={tree}
+          title={tree ? 'Hide the changed files' : 'Show the changed files'} onClick={(event) => {
+            // WebKit gives a pressed button no focus, and the tree may be about to take its own away.
+            event.currentTarget.focus({ preventScroll: true });
+            onTree();
+          }}>
+          <DiffIcon d={TREE} />
+        </button>
+      )}
       <span className="combine-view__diff-tally">
         <span className="combine-view__diff-count">{count === 1 ? '1 file' : `${count} files`}</span>
         <span className="combine-view__diff-status" ref={slot} data-loaded-copy="More files can be loaded." />

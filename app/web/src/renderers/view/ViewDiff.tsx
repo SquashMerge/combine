@@ -8,7 +8,7 @@ import { loadDiffColour } from '../lazy';
 import type { Colourer, Colours, Run } from '../markdown/diffColour';
 import type { BoundDiff } from './binder';
 import {
-  columnsAt, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS,
+  CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS,
   offsetWithin, openSteps, parsedFile, sizeOf, useDiffCopy, useLineKeys, useSelectionEnds, ViewedIcon,
 } from './diffList';
 import type { DiffFolds } from './diffList';
@@ -22,8 +22,6 @@ const FOLD_HEIGHT = 24;
 /** The advance of the 12px mono face, for what is sized before it is laid out. */
 const CHARACTER = 7.2;
 const LABEL_LENGTH = 300;
-const CHEVRON_FOLDED = 'M5 3.5L8.5 7 5 10.5';
-const CHEVRON_OPEN = 'M3.5 5L7 8.5 10.5 5';
 const BINARY_NOTE = 'Binary file, contents not shown.';
 const WIDE_CHARACTER =
   /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]/u;

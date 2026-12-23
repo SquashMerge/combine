@@ -269,6 +269,16 @@ describe('viewed marks', () => {
     }
   });
 
+  it('29: stores whether the tree was shown or hidden, which goes with no fold or mark', () => {
+    for (const tree of ['shown', 'hidden'] as const) {
+      const entry = serializePanelView('k', new Map([['', site({ diff: { tree, viewed: marks(1) } })]]))!;
+      expect(parsePanelView(entry)!.sites.get('')!.site.diff).toEqual({ tree, viewed: marks(1) });
+      expect(stored(withoutFolds(entry))['']!.diff).toEqual({ tree });
+    }
+    const junk = { version: 1, kind: 'k', sites: { '': { query: 'q', diff: { tree: 'open' } } } };
+    expect(parsePanelView(junk)!.sites.get('')!.site.diff).toBeUndefined();
+  });
+
   it('17: takes the marks out of an entry that has no folds', () => {
     const entry = serializePanelView('k', new Map([['', site({ diff: { viewed: marks(3) }, ...moved(place) })]]))!;
     expect(stored(withoutFolds(entry))).toEqual({ '': { place: { key: 'c', index: 2, offset: -10, left: 4 } } });

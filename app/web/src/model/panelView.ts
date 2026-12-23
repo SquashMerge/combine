@@ -57,6 +57,8 @@ export interface DiffView {
   folds?: readonly (readonly [string, number])[];
   /** The marks of the files viewed, which hold for one diff of a file each. Oldest first. */
   viewed?: readonly string[];
+  /** Whether the tree of files was last shown or hidden by hand. */
+  tree?: 'shown' | 'hidden';
 }
 
 /** What one table or list of a panel keeps. */
@@ -125,7 +127,7 @@ function boundedFolds(folds: DiffView['folds'] & {}): [string, number][] {
 
 function parseDiffView(value: unknown): DiffView | undefined {
   if (!isObject(value)) return undefined;
-  const { wrap, all, folds, viewed } = value;
+  const { wrap, all, folds, viewed, tree } = value;
   const entries = Array.isArray(folds) ? folds.filter((entry): entry is [string, number] => Array.isArray(entry)
     && entry.length === 2 && typeof entry[0] === 'string' && entry[0] !== '' && whole(entry[1])) : [];
   const marks = Array.isArray(viewed)
@@ -135,6 +137,7 @@ function parseDiffView(value: unknown): DiffView | undefined {
     ...(all === 'folded' || all === 'open' ? { all } : {}),
     ...(entries.length > 0 ? { folds: boundedFolds(entries) } : {}),
     ...(marks.length > 0 ? { viewed: marks.slice(-VIEWED_MAX_ENTRIES) } : {}),
+    ...(tree === 'shown' || tree === 'hidden' ? { tree } : {}),
   };
   return Object.keys(diff).length === 0 ? undefined : diff;
 }

@@ -474,11 +474,91 @@
   background: var(--raised);
 }
 
-/* A list of files takes the height its panel has left. */
-.combine-view__list-scroll[data-fill] {
+.combine-view__diff-frame {
+  display: contents;
+}
+
+/* A list of files, with its tree, takes the height its panel has left. */
+.combine-view__diff-frame[data-fill] {
+  display: flex;
   flex: 1 1 auto;
-  max-block-size: none;
   min-block-size: 7rem;
+  min-inline-size: 0;
+}
+
+.combine-view__list-scroll[data-fill] {
+  flex: 1 1 0;
+  max-block-size: none;
+}
+
+/* DiffTree.tsx opens the tree by itself where this leaves the list 896px. */
+.combine-view__diff-tree {
+  box-sizing: border-box;
+  flex: none;
+  inline-size: clamp(240px, 22%, 360px);
+  overflow: hidden auto;
+  overflow-anchor: none;
+  border-inline-end: 1px solid var(--control-border);
+  font-size: 12px;
+  line-height: 18px;
+  user-select: none;
+}
+
+.combine-view__diff-tree-rows {
+  position: relative;
+}
+
+/* DiffTree.tsx places the rows and scrolls by their height. */
+.combine-view__diff-tree-row {
+  position: absolute;
+  inset-inline: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  block-size: 24px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.combine-view__diff-tree-row:hover {
+  background: var(--raised);
+}
+
+.combine-view__diff-tree-row[aria-current="true"] {
+  background: var(--selection);
+}
+
+.combine-view__diff-tree-row:focus-visible {
+  outline: 2px solid var(--lavender);
+  outline-offset: -2px;
+}
+
+.combine-view__diff-tree-fold {
+  display: flex;
+  flex: none;
+  inline-size: 14px;
+  color: var(--text-muted);
+}
+
+.combine-view__diff-tree-name {
+  flex: 1 1 0;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+}
+
+.combine-view__diff-tree-row > .combine-view__diff-viewed {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+}
+
+.combine-view__diff-tree-row[aria-current="true"] > .combine-view__diff-viewed,
+.combine-view__diff-tree-row[aria-current="true"] > span {
+  color: var(--text);
 }
 
 /* The active file is marked on its header: the list's fill would cover the tints. */

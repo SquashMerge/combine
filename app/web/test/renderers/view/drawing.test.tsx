@@ -110,8 +110,11 @@ function verify(node: BoundNode, root: Element, covered: Set<string>): void {
       if (filesList(node)) {
         expect(root.previousElementSibling?.className).toBe('combine-view__diff-toolbar');
       }
-      expect(root.className).toBe('combine-view__list-scroll');
-      const track = root.firstElementChild!;
+      // A root list has a box around its scroller, for the tree of files.
+      const framed = root.className === 'combine-view__diff-frame';
+      const scroller = framed ? root.lastElementChild! : root;
+      expect(scroller.className).toBe('combine-view__list-scroll');
+      const track = scroller.firstElementChild!;
       expect(track.localName).toBe('ul');
       expect(track.getAttribute('role')).toBe('list');
       expect(track.children).toHaveLength(node.items.length);

@@ -37,7 +37,7 @@ export function diffBox(element: HTMLElement, line: (row: HTMLElement) => number
   return null;
 }
 
-export function geometry({ observe = true, height = HEIGHT, width = 640, size = () => ROW, chunk, clamp = false, line }: {
+export function geometry({ observe = true, height = HEIGHT, width = 640, size = () => ROW, chunk, clamp = false, line, box }: {
   observe?: boolean;
   height?: number;
   width?: number;
@@ -47,8 +47,19 @@ export function geometry({ observe = true, height = HEIGHT, width = 640, size = 
   clamp?: boolean;
   /** Lay out a list's diffs, giving each line row this height. */
   line?: (row: HTMLElement) => number;
+  /** The width of the box around a list that fills its panel. The list has what a tree beside it leaves. */
+  box?: number;
 } = {}) {
-  const dimensions = { height, width };
+  let panel = box;
+  const treeWidth = (all: number) => (document.querySelector('.combine-view__diff-tree') === null ? 0
+    : Math.min(360, Math.max(240, all * 0.22)));
+  const dimensions = {
+    height,
+    get width() { return panel === undefined ? width : Math.round(panel - treeWidth(panel)); },
+    set width(value: number) { width = value; },
+    get box() { return panel ?? width; },
+    set box(value: number) { panel = value; },
+  };
   const observers = new Map<ResizeObserverCallback, Set<Element>>();
   const disconnect = vi.fn();
   vi.stubGlobal('ResizeObserver', observe ? class {
@@ -61,11 +72,13 @@ export function geometry({ observe = true, height = HEIGHT, width = 640, size = 
 
   const sized = (element: HTMLElement) => element.classList.contains('combine-view__list-scroll')
     || element.classList.contains('combine-view__table') || element.classList.contains('records-scroller')
+    || element.classList.contains('combine-view__diff-tree')
     || (element.classList.contains('combine-view__diff-body') && element.dataset.own === 'true');
   const clientSize = (name: 'clientHeight' | 'clientWidth', dimension: 'height' | 'width') => {
     const fallback = Object.getOwnPropertyDescriptor(HTMLElement.prototype, name)
       ?? Object.getOwnPropertyDescriptor(Element.prototype, name);
     vi.spyOn(HTMLElement.prototype, name, 'get').mockImplementation(function (this: HTMLElement) {
+      if (dimension === 'width' && this.isConnected && this.matches('.combine-view__diff-frame[data-fill]')) return dimensions.box;
       // A diff measures its own width where no list gives it one.
       const measured = sized(this) || (dimension === 'width' && this.classList.contains('combine-view__diff'));
       return this.isConnected && measured ? dimensions[dimension] : fallback?.get?.call(this);

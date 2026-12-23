@@ -314,3 +314,82 @@ it('14: brings the marks back after a tab switch, a restart and stored state tha
   await back({ storedView: stored });
   await back({ storedView: undefined }, { storedView: stored });
 });
+
+const treeRow = (index: number) => screen.queryAllByRole('treeitem')
+  .find((node) => node.getAttribute('aria-label')!.startsWith(`file-${index}.ts`));
+const currentNames = () => screen.getAllByRole('treeitem').filter((node) => node.hasAttribute('aria-current'))
+  .map((node) => node.getAttribute('aria-label'));
+const choose = (index: number) => {
+  fireEvent.click(treeRow(index)!);
+  settle();
+};
+const short = (index: number) => ({ path: `src/file-${index}.ts`, patch: patch(5, 'a1a1a1a..b1b1b1b') });
+
+it.each([
+  { box: 900, before: null, after: 'shown' }, { box: 1_200, before: 'shown', after: null },
+])('29: brings the tree back as it was left after a restart, at $box px', async ({ box, before, after }) => {
+  sized.dimensions.box = box;
+  const panel = mount();
+  await panel.pull(range(0, 3));
+  expect(treeRow(0) === undefined ? null : 'shown').toBe(before);
+  press('Changed files');
+  expect(treeRow(0) === undefined ? null : 'shown').toBe(after);
+  panel.unmount();
+  const stored = panel.saved()!;
+  expect(stored.sites['']!.diff).toEqual({ tree: after ?? 'hidden' });
+  for (const first of [{ storedView: stored }, { storedView: undefined }]) {
+    forgetPanelView(HOST, SPACE, PANEL);
+    const back = mount(first);
+    await back.pull(range(0, 3));
+    back.show({ storedView: stored });
+    settle();
+    expect(treeRow(0) === undefined ? null : 'shown').toBe(after);
+    back.unmount();
+  }
+});
+
+it.each([
+  ['an unloaded page', false], ['a page still arriving', true],
+])('32: shows the file chosen while the list is returning to one on %s, and stays there', async (_name, arriving) => {
+  sized.dimensions.box = 1_200;
+  const panel = mount({ later: ['11'] });
+  await panel.pull(range(0, 2), 'c2');
+  await panel.pull(range(3, 5));
+  read(4, 40);
+  panel.unmount();
+  // Its page isn't here: the list waits for it, at the top.
+  const back = mount({ later: arriving ? ['11'] : [] });
+  // While a page arrives, even a file too short to reach the top yet is the one kept.
+  await back.pull([...range(0, 1), arriving ? short(2) : file(2)], 'c2');
+  expect(viewport().scrollTop).toBe(0);
+  choose(2);
+  expect(currentNames()).toEqual(['file-2.ts']);
+  expect(kept().place).toMatchObject({ key: JSON.stringify('src/file-2.ts'), offset: 0 });
+  back.show({ later: ['11'] });
+  await back.pull(range(3, 5));
+  expect(treeRow(5)).toBeDefined();
+  expect(currentNames()).toEqual(['file-2.ts']);
+  expect(rowNamed(2).getBoundingClientRect().top).toBe(0);
+});
+
+it('33: comes back at the file chosen in the tree, after a tab switch and a restart', async () => {
+  sized.dimensions.box = 1_200;
+  const records = [...range(0, 4), short(5)];
+  for (const [index, top] of [[3, true], [5, false]] as const) {
+    const panel = mount();
+    await panel.pull(records);
+    choose(index);
+    panel.unmount();
+    const stored = panel.saved()!;
+    for (const restart of [false, true]) {
+      if (restart) forgetPanelView(HOST, SPACE, PANEL);
+      const back = mount({ storedView: restart ? stored : null });
+      await back.pull(records);
+      expect(currentNames(), `file ${index}, restart ${restart}`).toEqual([`file-${index}.ts`]);
+      if (top) expect(rowNamed(index).getBoundingClientRect().top).toBe(0);
+      expect(rowNamed(index).tabIndex).toBe(0);
+      back.unmount();
+    }
+    forgetPanelView(HOST, SPACE, PANEL);
+  }
+});
