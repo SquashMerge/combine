@@ -147,6 +147,54 @@ it('9a: leaves a key or a click the View gave an action to that action', () => {
   ]);
 });
 
+/** A real press: the button takes the focus before its click, as WebKit and Chrome give it. */
+function press(button: HTMLButtonElement) {
+  act(() => button.focus());
+  expect(document.activeElement).toBe(button);
+  fireEvent.click(button, { detail: 1 });
+}
+
+it('9a: hands a pressed header\'s focus to its file row, whose keys then work', () => {
+  sizes();
+  render(show([file(0), file(1)]));
+  press(header(1));
+  expect(header(1).getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(row(1));
+  key(row(1), 'ArrowRight');
+  expect(header(1).getAttribute('aria-expanded')).toBe('true');
+  key(row(1), 'ArrowLeft');
+  expect(header(1).getAttribute('aria-expanded')).toBe('false');
+  key(row(1), 'ArrowUp');
+  expect(document.activeElement).toBe(row(0));
+});
+
+it('9a: hands a pressed more button\'s focus to its file row, and leaves it there for its keys', () => {
+  sizes();
+  render(show([file(0, 1_600)]));
+  press(header(0));
+  press(more(0)!);
+  expect(document.activeElement).toBe(row(0));
+  // Pressed by Enter or Space, a click counts no presses: the button keeps the focus.
+  act(() => more(0)!.focus());
+  fireEvent.click(more(0)!);
+  expect(document.activeElement).toBe(more(0));
+  // The last step takes the button away.
+  fireEvent.click(more(0)!);
+  expect(more(0)).toBeNull();
+  expect(document.activeElement).toBe(row(0));
+});
+
+it('9a: gives the focus back to the row from the sideways strip, and from lines pressed on greyed content', () => {
+  sizes();
+  render(show([file(0, 1, { patch: added(1, 'x'.repeat(300)) })], LIST, { enabled: () => false, send: vi.fn() }));
+  for (const selector of ['.combine-view__diff-scroll', '.combine-view__diff-body']) {
+    const target = row(0).querySelector<HTMLElement>(selector)!;
+    act(() => target.focus());
+    fireEvent.click(selector.endsWith('body') ? lineRows()[0]! : target, { detail: 1 });
+    expect(document.activeElement, selector).toBe(row(0));
+  }
+});
+
 it('9a: folds by its keys on greyed content, which runs no action', () => {
   sizes();
   const send = vi.fn();

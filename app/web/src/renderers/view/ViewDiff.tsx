@@ -301,20 +301,36 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
     };
   }, []);
 
+  const fileRow = listed?.fileRow === true;
+  const focusRow = () => {
+    root.current?.closest<HTMLElement>('li.combine-view__list-item')?.focus({ preventScroll: true });
+  };
+  // A press focuses what has a tabindex, where a file row's keys don't work, so the row takes it.
+  useLayoutEffect(() => {
+    const element = root.current;
+    if (element === null || !fileRow) return;
+    const events = new AbortController();
+    // In capture, as the buttons stop their clicks. A click made by keys counts no presses.
+    element.addEventListener('click', (event) => {
+      if (event.detail > 0 && element.contains(document.activeElement)) focusRow();
+    }, { capture: true, signal: events.signal });
+    return () => events.abort();
+  }, [fileRow]);
+
   const toggle = useControl(() => {
     const next = folded ? 1 : 0;
     if (listed !== undefined && root.current !== null) {
-      // WebKit doesn't focus a button on a click, so the row is focused here. A button pressed by
-      // its keys has the focus already, and keeps it.
-      if (document.activeElement !== root.current.querySelector('h3 > button')) {
-        root.current.closest<HTMLElement>('li.combine-view__list-item')?.focus({ preventScroll: true });
-      }
+      // Elsewhere the focus stays on a button that has it, or WebKit would have none after a click.
+      if (fileRow || document.activeElement !== root.current.querySelector('h3 > button')) focusRow();
       listed.setSteps(key, next, root.current);
     } else setOwn({ files: new Map([[key, next]]) });
   });
   const showMore = useControl(() => {
-    if (listed !== undefined && root.current !== null) listed.setSteps(key, steps + 1, root.current);
-    else setOwn({ files: new Map([[key, steps + 1]]) });
+    if (listed !== undefined && root.current !== null) {
+      // The last step takes the button away, and the focus with it.
+      if (fileRow && left <= STEP_ROWS) focusRow();
+      listed.setSteps(key, steps + 1, root.current);
+    } else setOwn({ files: new Map([[key, steps + 1]]) });
   });
   const tabIndex = listed === undefined || listed.active ? undefined : -1;
   // A file row is folded by its own keys; elsewhere in a list only the button can do it.
