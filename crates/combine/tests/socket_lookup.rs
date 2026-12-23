@@ -95,6 +95,7 @@ fn daemon_side(row: &Row, config: &Path) -> Result<PathBuf, String> {
         hc_session: None,
         xdg_runtime_dir: None,
         xdg_state_home: None,
+        claude_config_dir: None,
     };
     connect_socket(row.flag.map(PathBuf::from), file.as_ref(), &env).map_err(|e| e.to_string())
 }
