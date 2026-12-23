@@ -1,17 +1,18 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
+import { emptySite, resolvePlace, scrollCause } from '../../model/panelView';
+import type { RowPlace } from '../../model/panelView';
 import { resolvePointer } from './binder';
 import type { BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { isPiece, pieceKey } from './pieces';
-import { resolveAnchor } from './rowAnchors';
-import type { RowAnchorAccess } from './rowAnchors';
 import { useViewTooltipOn } from './tooltip';
 import {
   claimViewEvent, dispatchViewEvent, offersRowDetail, plainViewKey, registerViewRows, updateViewVisibility, useViewBoundary, useViewEvents,
   useVisibilitySite, viewElementIsLive, viewPointerTrigger, ViewBindingContext, ViewInteractionContext,
 } from './viewEvents';
 import type { SelectionValue } from './viewInteraction';
+import { ViewSitesContext } from './viewSites';
 
 const ESTIMATE = 28;
 const OVERSCAN = 10;
@@ -181,15 +182,15 @@ function ListRow({ item, record, index, count, active, selected, top, children }
   );
 }
 
-export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor }: {
+export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd }: {
+  /** The list's node path in the View, which names what the panel keeps for it. */
+  path?: string;
   items: readonly BoundItem[];
   records: readonly unknown[];
   tooltip?: string | undefined;
   /** The View's DrawNode for an item, carrying its authored path through the bound tree. */
   drawItem(item: BoundNode, index: number): ReactElement<{ path: string }>;
   pageEnd?: ReactNode;
-  /** Keeps the reading position by row when this list replaces an earlier draw of it. */
-  rowAnchor?: RowAnchorAccess | undefined;
 }) {
   const interaction = useContext(ViewInteractionContext);
   const selection = interaction?.selection;
@@ -240,15 +241,36 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
   } | null>(null);
   const finishRestore = useRef(() => {});
   const heldReveals = useRef(0);
+  const context = useContext(ViewSitesContext);
+  // A list inside a list item keeps nothing: its path names a row by its position.
+  const memory = path.includes('/items/') ? undefined : context?.sites.site(path);
   const rowKeys = useMemo(
-    () => rowAnchor === undefined ? [] : items.map(({ at }) => rowAnchor.keyAt(at)), [items, rowAnchor],
+    () => items.map(({ at }) => context?.root === path ? context.sites.keyAt(at) : null), [items, context, path],
   );
-  // Nothing is written before the earlier draw's anchor has been read.
-  const placed = useRef(false);
-  /** The row placed at the anchor's offset, kept there until the user or a new input moves the list. */
-  const hold = useRef<{ at: string; offset: number; top: number } | null>(null);
+  /** What the list knows of its position, in the words a table uses. */
+  const [position] = useState(() => {
+    const kept = memory?.read();
+    return {
+      spot: kept?.place ?? null,
+      moved: kept?.moved ?? false,
+      /** The sites object the list last took its state from. */
+      seeded: context?.sites,
+      /** Where this list last put or accepted its scroll, which tells the user's scrolls from its own. */
+      seen: 0,
+      /** It has a height, so its scroll can be compared with `seen`. */
+      sized: false,
+      /** It has been laid out with rows, so its kept position has been applied. */
+      placed: false,
+      /** The rows or the scroll changed since the position was last recorded. */
+      dirty: false,
+      /** A new selection made while the list was returning, to reveal once a page brings its row. */
+      wanted: false,
+    };
+  });
+  /** The row placed at a kept offset, held there until the user or a new input moves the list. */
+  const hold = useRef<{ at: string; offset: number } | null>(null);
   const previous = useRef<{
-    offsets: number[]; items: readonly BoundItem[]; height: number;
+    offsets: number[]; items: readonly BoundItem[]; height: number; rowKeys: readonly (string | null)[];
     selected: number; selection: typeof selection; records: typeof records;
   } | null>(null);
 
@@ -269,25 +291,87 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
       && matchesViewSelection(records, { ...selection, held }, at));
   }
 
-  function writeAnchor(top: number, height: number): void {
-    if (rowAnchor === undefined || !placed.current || height === 0) return;
-    const shows = (index: number) => rowKeys[index] != null
-      && offsets[index]! < top + height && offsets[index + 1]! > top;
-    const kept = hold.current;
-    let index = kept === null ? selected : positions.get(kept.at) ?? -1;
-    if (kept === null && (index === -1 || !shows(index))) {
-      index = rowAt(offsets, top);
-      while (index < items.length && !shows(index)) index += 1;
+  /** Every scroll the list makes goes through here, so it isn't taken for the user's. */
+  function scrollTo(host: HTMLElement, top: number): void {
+    if (host.scrollTop !== top) {
+      host.scrollTop = top;
+      position.dirty = true;
     }
-    const key = rowKeys[index];
-    if (key == null) return;
-    rowAnchor.write({ key, offset: kept?.offset ?? offsets[index]! - top, order: rowKeys, index });
+    position.seen = host.scrollTop;
+  }
+
+  const contentHeight = (host: HTMLElement) => Math.max(total, host.scrollHeight);
+
+  /** The row being read, as last laid out: the selected row if it is in view, else the first with a key. */
+  function onScreen(): RowPlace | null {
+    const host = viewport.current;
+    const drawn = previous.current;
+    if (host === null || drawn === null || drawn.items.length === 0) return null;
+    const height = host.clientHeight;
+    // A rubber-band bounce reads past either end of the content.
+    const top = Math.max(0, Math.min(host.scrollTop, contentHeight(host) - height));
+    const inView = (at: number) => drawn.offsets[at]! < top + height && drawn.offsets[at + 1]! > top;
+    const shownRows = drawn.selected !== -1 && inView(drawn.selected) ? [drawn.selected] : [];
+    const first = rowAt(drawn.offsets, top);
+    for (let at = first; at < drawn.items.length && inView(at); at += 1) shownRows.push(at);
+    const index = shownRows.find((at) => drawn.rowKeys[at] !== null) ?? shownRows[0] ?? first;
+    return {
+      key: drawn.rowKeys[index] ?? null, index, offset: drawn.offsets[index]! - top, left: 0, order: drawn.rowKeys,
+    };
+  }
+
+  /** The held row at the offset it is held at, which a short list may not have let it reach. */
+  function heldPlace(): RowPlace | null {
+    const held = hold.current;
+    const index = held === null ? undefined : positions.get(held.at);
+    if (held === null || index === undefined) return null;
+    return { key: rowKeys[index] ?? null, index, offset: held.offset, left: 0, order: rowKeys };
+  }
+
+  function record(place: RowPlace | null): void {
+    position.spot = place;
+    position.dirty = false;
+    memory?.write({ ...emptySite(), place, moved: position.moved }, null);
+  }
+
+  /**
+   * The user scrolled, pressed or clicked: what is on screen is now the position. A list returning
+   * to one is back, unless rows are still arriving around the user's row.
+   */
+  function act(): void {
+    const host = viewport.current;
+    if (memory === undefined || host === null || !host.isConnected || host.clientHeight === 0) return;
+    position.moved = true;
+    position.placed = true;
+    if (memory.returning() && !(memory.pending() === 'arriving' && previous.current?.items.length !== 0)) memory.back();
+    record(onScreen());
+  }
+
+  /** Compares the scroll with where this list left it: a scroll of the user's ends a hold and is an act. */
+  function readScroll(): void {
+    const host = viewport.current;
+    if (memory === undefined || host === null || !host.isConnected || host.clientHeight === 0) return;
+    const top = host.scrollTop;
+    // A browser may drop the scroll of a hidden list: what it has when it shows is no one's act.
+    const cause = !position.sized ? 'clamp' : scrollCause(
+      { top: position.seen, left: 0 },
+      { top, left: 0, maxTop: Math.max(0, contentHeight(host) - host.clientHeight), maxLeft: 0 },
+    );
+    position.sized = true;
+    if (cause === 'same') return;
+    position.seen = top;
+    if (cause === 'user') {
+      hold.current = null;
+      act();
+    }
   }
 
   function revealRow(host: HTMLElement, index: number): void {
     hold.current = null;
     adopt(index);
-    host.scrollTop = reveal(offsets, index, host.scrollTop, host.clientHeight);
+    scrollTo(host, reveal(offsets, index, host.scrollTop, host.clientHeight));
+    // Focus given back to a row counts as a key on it.
+    act();
     readViewport();
   }
 
@@ -299,8 +383,9 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
     if (item === undefined) return;
     hold.current = null;
     if (origin === 'keyboard') adopt(next);
-    host.scrollTop = reveal(offsets, next, host.scrollTop, host.clientHeight);
+    scrollTo(host, reveal(offsets, next, host.scrollTop, host.clientHeight));
     keyboardReveal.current = origin === 'keyboard' ? { at: item.at, top: host.scrollTop } : null;
+    if (origin === 'keyboard') act();
     readViewport();
     focusPending.current = !focusRow(next);
   }
@@ -329,7 +414,7 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
         if (focusFirst) {
           if (heldReveals.current === before && viewport.current !== null) {
             const host = viewport.current;
-            host.scrollTop = reveal(offsets, index, host.scrollTop, host.clientHeight);
+            scrollTo(host, reveal(offsets, index, host.scrollTop, host.clientHeight));
             readViewport();
           }
         } else if (heldReveals.current === before) move(index, 'pointer');
@@ -339,6 +424,8 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
           row.focus(NO_SCROLL);
         }
       }
+      // After any reveal, so the position is the row as the click left it.
+      if (trigger.kind === 'click') act();
       return;
     }
     if (event.isComposing) return;
@@ -362,6 +449,7 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
         case 'Escape':
           if (onRow && !event.repeat) {
             typeAhead.reset();
+            act();
             dispatchViewEvent(interaction, item.on, event, event.key === 'Enter' ? 'activate' : 'clear',
               { at: item.at, element: row, record: resolvePointer(records, item.at) });
           }
@@ -387,11 +475,27 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
     const host = viewport.current;
     if (host === null) return;
     const before = previous.current;
+    // A replaced sites object brings stored state that arrived late. What the user moved is what the
+    // memory holds, so nothing of it is lost here.
+    if (position.seeded !== context?.sites) {
+      position.seeded = context?.sites;
+      const now = memory?.read();
+      if (now?.moved === true) {
+        position.spot = now.place;
+        position.moved = true;
+      }
+    }
+    if (memory !== undefined && host.isConnected && host.clientHeight === 0 && position.sized) {
+      memory.leave();
+      position.sized = false;
+    }
+    readScroll();
+    const returning = memory?.returning() === true;
+    const returned = memory?.returned() === true;
     const scrollTop = host.scrollTop;
     const keyboard = keyboardReveal.current;
     const destination = keyboard?.top === scrollTop ? positions.get(keyboard.at) : undefined;
     if (destination === undefined) keyboardReveal.current = null;
-    if (hold.current !== null && hold.current.top !== scrollTop) hold.current = null;
     let nextTop = scrollTop;
     // Keep the same first visible item at the same point in the viewport as estimates settle.
     if (before !== null && before.offsets !== offsets && before.height > 0) {
@@ -405,16 +509,37 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
         before.items[index]?.at !== at
         || !sameSelectionValue(resolvePointer(before.records, at), resolvePointer(records, at)),
       ));
-    if (changedData || !sameSelectionValue(before?.selection?.held, selection?.held)) hold.current = null;
-    if (rowAnchor !== undefined && !placed.current && geometry.height > 0) {
-      placed.current = true;
-      const anchor = rowAnchor.read();
-      const target = anchor === undefined ? null : resolveAnchor(anchor, rowKeys);
-      if (target !== null) hold.current = { at: items[target.index]!.at, offset: target.offset, top: scrollTop };
+    const heldChanged = !sameSelectionValue(before?.selection?.held, selection?.held);
+    if (changedData || heldChanged) hold.current = null;
+    // A list returning to a position reveals only a new selection. One that came back to it isn't
+    // moved by the selection the app sends again.
+    const appeared = before !== null && heldChanged;
+    const resent = selection?.resent === true;
+    if (appeared || !returning) {
+      position.wanted = returning && appeared && !resent && before.selection !== undefined
+        && selection?.held !== undefined;
+    }
+    const quiet = !position.wanted && (returning || (returned && appeared && resent));
+    const seek = position.wanted && selected !== -1 && geometry.height > 0;
+    const laidOut = memory !== undefined && geometry.height > 0 && host.clientHeight > 0;
+    position.dirty ||= before === null || (before.rowKeys !== rowKeys && (before.items.length !== items.length
+      || items.some(({ at }, index) => before.items[index]?.at !== at || before.rowKeys[index] !== rowKeys[index])));
+    /** The row a returning list is back at, once no more rows are arriving. */
+    let arrived: ReturnType<typeof resolvePlace> = null;
+    if (laidOut && items.length > 0 && !seek && position.spot !== null && (returning || !position.placed)) {
+      const pending = returning ? memory.pending() : null;
+      const found = resolvePlace(position.spot, rowKeys, pending);
+      if (found === null) {
+        hold.current = null;
+        if (pending === 'more') nextTop = 0;
+      } else if (returning || found.by !== 'index') {
+        // A newer draw with only an index to go by starts as any new list does.
+        hold.current = { at: items[found.index]!.at, offset: position.spot.offset };
+        if (returning && pending !== 'arriving') arrived = found;
+      }
     }
     let revealHeld = false;
-    if (selected !== -1) {
-      const heldChanged = !sameSelectionValue(before?.selection?.held, selection?.held);
+    if (selected !== -1 && !quiet) {
       if (heldChanged) heldReveals.current += 1;
       const boxChanged = before?.offsets[selected] !== offsets[selected]
         || before?.offsets[selected + 1] !== offsets[selected + 1] || before?.height !== geometry.height;
@@ -422,10 +547,11 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
         && before.offsets[selected + 1]! > scrollTop;
       // An ordinary scroll may measure more rows. Treat that as a selection reveal only if the
       // selected row was already visible and its geometry changed.
-      revealHeld = before?.selected !== selected || before.selection?.pointer !== selection?.pointer
+      revealHeld = seek || before?.selected !== selected || before.selection?.pointer !== selection?.pointer
         || heldChanged || changedData
         || (destination === undefined && boxChanged && (wasVisible || before?.height === 0));
     }
+    if (seek) hold.current = null;
     const held = hold.current;
     if (held !== null) {
       // Rows measured above it move the held row; follow it instead of revealing the selection.
@@ -441,10 +567,27 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
     }
     const scrollHeight = pageEnd == null ? total : Math.max(total, host.scrollHeight);
     nextTop = Math.max(0, Math.min(nextTop, scrollHeight - geometry.height));
-    if (nextTop !== scrollTop) host.scrollTop = nextTop;
+    if (nextTop !== scrollTop) scrollTo(host, nextTop);
     if (keyboardReveal.current !== null) keyboardReveal.current.top = host.scrollTop;
-    if (held !== null) held.top = host.scrollTop;
-    previous.current = { offsets, items, height: geometry.height, selected, selection, records };
+    previous.current = { offsets, items, height: geometry.height, rowKeys, selected, selection, records };
+    if (revealHeld) position.dirty = true;
+    if (laidOut && items.length === 0) {
+      // The rows that come back get the position again.
+      position.placed = false;
+    } else if (laidOut) {
+      position.placed = true;
+      if (seek) {
+        position.wanted = false;
+        // A new selection shown to a list still returning is where the user now reads.
+        if (returning) act();
+      }
+      if (arrived !== null) {
+        memory.back();
+        // A row returned to keeps its own offset, which this height may not have let it reach.
+        record(arrived.by === 'index' || position.spot === null ? onScreen()
+          : { ...position.spot, key: rowKeys[arrived.index] ?? null, index: arrived.index, order: rowKeys });
+      } else if (!returning && position.dirty) record(heldPlace() ?? onScreen());
+    }
     if (items.length > 0) adopt(activeIndex);
     const focused = lastFocus.current;
     if (focused !== null && !host.contains(focused)) {
@@ -467,7 +610,6 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
       }
     };
     finishRestore.current();
-    writeAnchor(host.scrollTop, host.clientHeight);
     measureAttached();
   });
 
@@ -505,9 +647,8 @@ export function ViewList({ items, records, tooltip, drawItem, pageEnd, rowAnchor
   return (
     <div className="combine-view__list-scroll" data-testid="view-list" data-view-rows="" ref={viewport} onScroll={(event) => {
       if (event.target !== event.currentTarget) return;
+      readScroll();
       if (keyboardReveal.current?.top !== event.currentTarget.scrollTop) keyboardReveal.current = null;
-      if (hold.current?.top !== event.currentTarget.scrollTop) hold.current = null;
-      writeAnchor(event.currentTarget.scrollTop, event.currentTarget.clientHeight);
       readViewport();
     }}>
       <ul

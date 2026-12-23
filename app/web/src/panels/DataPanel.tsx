@@ -15,7 +15,6 @@ import { TABLE_VIEW_SAVE_MS, TableSession, type TableToolbarSlot } from '../mode
 import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
 import { recordCollection, type PageSentinelBinding } from '../renderers/view/LoadMore';
-import type { RowAnchor, RowAnchorAccess } from '../renderers/view/rowAnchors';
 import { STATE_KEY } from '../renderers/view/schema';
 import { viewElementIsLive } from '../renderers/view/viewEvents';
 import { isViewGesture, type SelectionValue, type ViewTrigger } from '../renderers/view/viewInteraction';
@@ -287,14 +286,12 @@ function DataPanelInstance({
     });
     statusHost.current = host;
   }
-  // How each table of this panel was left. A private View keeps nothing.
+  // How each table and list of this panel was left. A private View keeps nothing.
   const sites = useRef<PanelSites | null>(null);
   if (sites.current === null && !privateView) {
     sites.current = new PanelSites(hostId, space, panelId, () => undefined);
   }
   const viewSites = useRef(new Map<string, ViewSites>());
-  // Where the drawn paged list was read, for the draw that replaces it. It goes with this panel.
-  const readAt = useRef<{ session: number; kindHash: string; anchor: RowAnchor } | null>(null);
   const rowKeys = useRef<readonly (string | null)[]>([]);
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
@@ -817,27 +814,12 @@ function DataPanelInstance({
     : (invoker: HTMLButtonElement) => onReviewSources(sourceApproval, invoker);
   const shown = drawn?.view;
   rowKeys.current = pages?.keys ?? [];
-  // Whether a table returning to a row may still have it arrive.
+  // Whether a table or list returning to a row may still have it arrive.
   if (sites.current !== null) {
     const arriving = !connected || !state.connected || (drawn !== null && drawn.session !== session)
       || pages?.waiting === true;
     sites.current.pending = arriving ? 'arriving' : pages?.more === true || pages?.missing === true ? 'more' : null;
   }
-  const anchorSession = privateView || pages === null ? undefined : drawn?.session;
-  const anchorKind = shown?.kind.hash;
-  const anchorToken = shown?.token;
-  // One per draw: its list or table reads the anchor once, when it is first laid out.
-  const rowAnchor = useMemo((): RowAnchorAccess | undefined => {
-    if (anchorSession === undefined || anchorKind === undefined || anchorToken === undefined) return undefined;
-    return {
-      keyAt: (at) => rowKeys.current[Number(at.slice(1))] ?? null,
-      read: () => readAt.current?.session === anchorSession && readAt.current.kindHash === anchorKind
-        ? readAt.current.anchor : undefined,
-      write(anchor) {
-        readAt.current = { session: anchorSession, kindHash: anchorKind, anchor };
-      },
-    };
-  }, [anchorSession, anchorKind, anchorToken]);
   const host = statusHost.current;
   shownSlot.current = host.shown;
   const onTable = view.content && shownSlot.current;
@@ -1211,7 +1193,6 @@ function DataPanelInstance({
             ? { state: pages.control, onLoadMore: loadMore, sentinel: view.content ? armed : undefined } : undefined}
           sites={sitesOf(draw.kind.hash)}
           privateView={privateView}
-          rowAnchor={draw === shown ? rowAnchor : undefined}
         />
       ))}
       <div
