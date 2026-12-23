@@ -40,14 +40,15 @@ fn base_name(word: &str) -> &str {
 }
 
 /// Where herdr-core's program is when installed as an app, whose path holds a space, so that the
-/// arguments split at spaces don't name it.
+/// arguments split at spaces don't name it. With ` /` before it, it is an argument to another
+/// program.
 const CORE_IN_APP: &str = ".app/Contents/MacOS/herdr-core";
 
 fn step(args: &str) -> Step {
     let core_app = args.starts_with('/')
-        && args
-            .split_once(CORE_IN_APP)
-            .is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with(' '));
+        && args.split_once(CORE_IN_APP).is_some_and(|(before, rest)| {
+            !before.contains(" /") && (rest.is_empty() || rest.starts_with(' '))
+        });
     if core_app {
         return Step::Core;
     }
@@ -185,4 +186,17 @@ pub fn ancestry() -> Ancestry {
     let mut ps = Command::new("/bin/ps");
     ps.args(["-A", "-ww", "-o", "pid=,ppid=,args="]);
     ancestry_listed_by(ps, std::os::unix::process::parent_id(), PS_LIMIT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_installed_core_is_named_by_the_program_and_not_by_an_argument() {
+        let core = "/Applications/Herdr Core.app/Contents/MacOS/herdr-core";
+        assert!(matches!(step(&format!("{core} server")), Step::Core));
+        let service = format!("/x/bin/codex app-server --cd {core}");
+        assert!(matches!(step(&service), Step::CodexService));
+    }
 }

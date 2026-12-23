@@ -106,6 +106,15 @@ impl FakeAgentInbox {
         hold
     }
 
+    /// As [`FakeAgentInbox::hold_checks`], with the number of checks asked for before the hold:
+    /// any check after those waits on it.
+    pub fn hold_checks_counted(&self) -> (FakeHold, usize) {
+        let (hold, receiver) = FakeHold::pair();
+        let mut script = self.script();
+        script.check_hold = Some(receiver);
+        (hold, script.checks.len())
+    }
+
     /// Every later delivery waits until the hold is released or dropped.
     pub fn hold_deliveries(&self) -> FakeHold {
         let (hold, receiver) = FakeHold::pair();

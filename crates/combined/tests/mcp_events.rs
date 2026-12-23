@@ -2095,7 +2095,7 @@ fn the_delivery_tool_descriptions_state_their_limits_framing_and_untrusted_data(
         "32",
         "10 s per subscription",
         "one send in flight",
-        "no longer a verified one",
+        "can no longer take events",
         "[combine event]",
         "caller_not_terminal",
         "not_supported",
