@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type Event } from '@tauri-apps/api/event';
+import { createTauriPluginManagementPort } from '../../src/ipc/pluginManagement';
 import { createTauriSpaceManagementPort } from '../../src/ipc/spaceManagement';
 import { createTauriTerminalActionPort } from '../../src/ipc/terminalActions';
 import { defaultClientState, type ClientState } from '../../src/model/clientState';
@@ -74,7 +75,8 @@ async function mount(selected: HostId | null = HOST_A, hosts = [local, remote], 
   }
   render(<App port={hostsPort} clientStatePort={new MemoryClientStatePort(state)}
     layoutPort={layout} terminalPort={new MemoryTerminalPort()} createAdapter={fakeXtermFactory().factory}
-    spaceManagementPort={createTauriSpaceManagementPort()} terminalActionPort={createTauriTerminalActionPort()}
+    spaceManagementPort={createTauriSpaceManagementPort()} pluginManagementPort={createTauriPluginManagementPort()}
+    terminalActionPort={createTauriTerminalActionPort()}
     {...(panelPort === undefined ? {} : { panelPort })} />);
   await screen.findByTestId('space-new');
   if (selected !== null) await waitFor(() => expect(layout.calls[0]).toMatchObject({ kind: 'watch', hostId: selected }));
@@ -785,7 +787,7 @@ it.each(['removed', 'exited'] as const)('discards a watched End offer when the l
 });
 
 it.each(['current', 'cancel', 'replaced before question', 'new dependent', 'lost watch', 'changed pin', 'moved again',
-  'move picker opened meanwhile'] as const)(
+  'move picker opened meanwhile', 'Plugins opened meanwhile'] as const)(
   'incomplete_close_uses_watched_end: %s', async (caseName) => {
     const panelPort = caseName === 'move picker opened meanwhile' ? new MemoryPanelPort() : undefined;
     const { hostsPort, layout } = await mount(HOST_A, [local, remote], panelPort);
@@ -855,6 +857,24 @@ it.each(['current', 'cancel', 'replaced before question', 'new dependent', 'lost
       await result(pending, { type: 'end_recovery_preview', terminal: 'hc:live', offer: OFFER, dependents: [dependent] });
       expect(screen.queryByRole('alertdialog', { name: 'End terminal?' })).toBeNull();
       expect(picker.isConnected).toBe(true);
+      return;
+    }
+    if (caseName === 'Plugins opened meanwhile') {
+      click('Done');
+      click('Check sessions');
+      for (const [index, session] of remaining.entries()) {
+        const op = { terminal: session.id, created_ms: session.created_ms };
+        await result(await call(9 + index, { type: 'check_end_recovery', ...op }), {
+          type: 'end_recovery', ...op, current: session.id !== 'hc:gone',
+        });
+      }
+      click('End terminal…');
+      const pending = await call(13, { type: 'preview_end_recovery', terminal: 'hc:live', created_ms: INCARNATION });
+      fireEvent.click(screen.getByTestId('plugins-open'), { detail: 1 });
+      const plugins = screen.getByRole('dialog', { name: 'Plugins' });
+      await result(pending, { type: 'end_recovery_preview', terminal: 'hc:live', offer: OFFER, dependents: [dependent] });
+      expect(screen.queryByRole('alertdialog', { name: 'End terminal?' })).toBeNull();
+      expect(plugins.isConnected).toBe(true);
       return;
     }
     click('End terminal…');

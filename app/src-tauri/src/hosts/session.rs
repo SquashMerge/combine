@@ -92,6 +92,13 @@ impl LivePhase {
     }
 }
 
+/// Which requests a management reply can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagementKind {
+    Space,
+    Plugin,
+}
+
 /// Keep the JSON payload of a control frame until the wire decoder has accepted it. A rejected
 /// management body can still have an unambiguous request header. The normal codec owns frame
 /// lengths, allocation bounds and decoding for both control and terminal traffic.
@@ -112,9 +119,9 @@ impl<'a> ControlCapture<'a> {
         }
     }
 
-    /// `None` means this is not recognizably a management receipt. `Some(None)` is a
-    /// management receipt with no usable correlation (including a duplicate request field).
-    fn malformed_management(&self) -> Option<Option<RequestId>> {
+    /// `None` means this is not recognizably a management receipt. A receipt's request is
+    /// `None` when it has no usable correlation (including a duplicate request field).
+    fn malformed_management(&self) -> Option<(ManagementKind, Option<RequestId>)> {
         #[derive(Deserialize)]
         struct Tag {
             #[serde(rename = "type")]
@@ -133,11 +140,13 @@ impl<'a> ControlCapture<'a> {
             return None;
         }
         let tag: Tag = serde_json::from_slice(&self.payload).ok()?;
-        (tag.kind == "space_management_result").then(|| {
-            serde_json::from_slice::<Header>(&self.payload)
-                .ok()
-                .map(|h| h.request)
-        })
+        let kind = match tag.kind.as_str() {
+            "space_management_result" => ManagementKind::Space,
+            "plugin_management_result" => ManagementKind::Plugin,
+            _ => return None,
+        };
+        let header = serde_json::from_slice::<Header>(&self.payload).ok();
+        Some((kind, header.map(|header| header.request)))
     }
 }
 
@@ -217,6 +226,7 @@ impl SessionPhase for LivePhase {
         let mut session: Option<u64> = None;
         let native_session = registration.generation();
         let management_reply = |reply| events.management_reply(reply);
+        let plugin_reply = |reply| events.plugin_management_reply(reply);
         let panel_reply = |reply| {
             registration.notify(|| {
                 events.session_panels(host_id, native_session, SessionPanels::Reply(reply));
@@ -257,15 +267,23 @@ impl SessionPhase for LivePhase {
                         Ok(Some(message)) => message,
                         Err(ReadError::Io(e)) => break SessionEnd::Io(e.to_string()),
                         Err(ReadError::Decode(e @ DecodeError::BadJson { .. })) => {
-                            let Some(request) = frame.malformed_management() else {
+                            let Some((kind, request)) = frame.malformed_management() else {
                                 break SessionEnd::Protocol(e.to_string());
                             };
-                            if let Some(request) = request {
-                                registration.management_reply(
-                                    request,
-                                    || Err(ManagementFailure::MalformedReply),
-                                    management_reply,
-                                );
+                            match (kind, request) {
+                                (ManagementKind::Space, Some(request)) => {
+                                    let failed = || Err(ManagementFailure::MalformedReply);
+                                    registration.management_reply(
+                                        request,
+                                        failed,
+                                        management_reply,
+                                    );
+                                }
+                                (ManagementKind::Plugin, Some(request)) => {
+                                    let failed = || Err(ManagementFailure::MalformedReply);
+                                    registration.plugin_reply(request, failed, plugin_reply);
+                                }
+                                (_, None) => {}
                             }
                             continue;
                         }
@@ -280,17 +298,20 @@ impl SessionPhase for LivePhase {
                     };
                     if let DaemonMessage::Error(error) = &message {
                         if error.request.is_some_and(|request| {
+                            let failed = || ManagementFailure::Daemon {
+                                code: error.code,
+                                message: display_text(error.trimmed_message()),
+                            };
                             error.attachment.is_none()
-                                && registration.management_reply(
+                                && (registration.management_reply(
                                     request,
-                                    || {
-                                        Err(ManagementFailure::Daemon {
-                                            code: error.code,
-                                            message: display_text(error.trimmed_message()),
-                                        })
-                                    },
+                                    || Err(failed()),
                                     management_reply,
-                                )
+                                ) || registration.plugin_reply(
+                                    request,
+                                    || Err(failed()),
+                                    plugin_reply,
+                                ))
                         }) {
                             continue;
                         }
@@ -355,6 +376,13 @@ impl SessionPhase for LivePhase {
                                 receipt.request,
                                 || Ok(receipt.result),
                                 management_reply,
+                            );
+                        }
+                        DaemonMessage::PluginManagementResult(receipt) => {
+                            registration.plugin_reply(
+                                receipt.request,
+                                || Ok(receipt.result),
+                                plugin_reply,
                             );
                         }
                         DaemonMessage::Panel(panel) => {
@@ -606,7 +634,7 @@ impl SessionPhase for LivePhase {
             if let Some(session) = session {
                 self.attachments.session_ended_by(host_id, session);
             }
-            registration.retire(
+            registration.retire_session(
                 || {
                     events.layout_disconnected(host_id);
                     events.session_panels(
@@ -616,6 +644,7 @@ impl SessionPhase for LivePhase {
                     );
                 },
                 management_reply,
+                plugin_reply,
             );
             events.spawn_reply(host_id, SpawnReply::Disconnected);
             events.terminal_action_reply(host_id, TerminalActionReply::Disconnected);
@@ -1570,6 +1599,7 @@ mod tests {
                     announcement: None,
                     selection_empty: false,
                     failed_generation: None,
+                    source_approval: None,
                 },
             }],
         })

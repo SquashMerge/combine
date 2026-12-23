@@ -27,6 +27,7 @@ import type {
 } from '../model/panels';
 import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
+import type { PluginHostTarget, PluginOp, PluginOutcome } from '../model/pluginManagement';
 import type { ManagementOp, ManagementResult, ManagementTarget } from '../model/spaceManagement';
 import type { ActionSession, PromptOutcome } from '../model/terminalActions';
 
@@ -76,6 +77,21 @@ export interface SpaceManagementPort {
     op: ManagementOp,
     options?: { signal?: AbortSignal; isCurrent?: () => boolean },
   ): Promise<ManagementResult>;
+  hostsChanged(snapshot: HostsSnapshot): void;
+}
+
+export interface PluginManagementPort {
+  /**
+   * Sends one request at a time to each host connection. A list or preview asked for meanwhile
+   * waits, and a newer one replaces it (`superseded`). The signal gives up a list or preview at
+   * any time, and a confirm only until it is sent. Failures are ManagementFailure; one with the
+   * effect `unknown` on a confirm may have changed the host, and is never sent again here.
+   */
+  request(
+    target: PluginHostTarget,
+    op: PluginOp,
+    options?: { signal?: AbortSignal; isCurrent?: () => boolean },
+  ): Promise<PluginOutcome>;
   hostsChanged(snapshot: HostsSnapshot): void;
 }
 

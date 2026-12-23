@@ -3,6 +3,7 @@ import { noteRecordBytes } from './logRetention';
 import { type JsonObject, type RecordsDescriptor, type RecordsResult, parseDescriptor, parseResult } from './records';
 import type { RendererName } from './render';
 import type { MarkedText } from './markedText';
+import { type PluginTarget, parsePluginTarget } from './pluginManagement';
 import type { SkippedPanel } from './spawn';
 
 export type PanelState =
@@ -76,6 +77,8 @@ export interface PluginPanel {
    * protocol 23). A Retry names it, so it reruns only that failure.
    */
   failedGeneration?: DecimalU64;
+  /** The plugin with a source not approved on the host, while the panel has failed. */
+  sourceApproval?: PluginTarget;
 }
 
 /** The currently resolved fill, which need not have produced the last good result. */
@@ -790,6 +793,7 @@ function parsePlugin(value: unknown, what: string): PluginPanel | null {
   if (failedGeneration !== undefined && r['announcement'] !== null) {
     throw new ModelError(`${what}.failedGeneration needs a null announcement`);
   }
+  const sourceApproval = r['sourceApproval'];
   return {
     reference: str(r['reference'], `${what}.reference`),
     kind: parsePanelKind(r['kind'], `${what}.kind`),
@@ -798,6 +802,7 @@ function parsePlugin(value: unknown, what: string): PluginPanel | null {
     announcement: parseAnnouncement(r['announcement'], `${what}.announcement`),
     selectionEmpty,
     ...(failedGeneration === undefined ? {} : { failedGeneration: parseDecimalU64(failedGeneration) }),
+    ...(sourceApproval === undefined ? {} : { sourceApproval: parsePluginTarget(sourceApproval) }),
   };
 }
 

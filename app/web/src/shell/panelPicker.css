@@ -34,6 +34,10 @@
   gap: 4px;
 }
 
+.panel-picker-plugins {
+  align-self: flex-start;
+}
+
 .panel-picker-option {
   display: flex;
   flex-direction: column;

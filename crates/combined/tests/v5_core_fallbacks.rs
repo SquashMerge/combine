@@ -1,8 +1,9 @@
 //! Core's fallbacks for messages the server handles: `list_templates` and `spawn_terminal`, and
 //! the version 5 messages `mcp_open` and `mcp`, `get_panel`, `close_panel`, `pin_panel` and
 //! `report_render`, version 8's `reopen_panel`, and version 10's `end_terminal` and
-//! `remove_terminal`, and version 11's `get_panel_result`, `get_execution_manifest` and
-//! `approve_panel`. A real connection never reaches them.
+//! `remove_terminal`, version 11's `get_panel_result`, `get_execution_manifest` and
+//! `approve_panel`, and `space_management` and `plugin_management`. A real connection never reaches
+//! them.
 
 use combine_protocol as wire;
 use combined::core::{Core, CoreConfig};
@@ -196,6 +197,48 @@ fn space_management_reaching_core_is_correlated_and_effect_free() {
                 })] if *received == request
             ),
             "{replies:?}"
+        );
+        assert!(core.take_effects().is_empty());
+    }
+}
+
+#[test]
+fn plugin_management_reaching_core_is_correlated_and_effect_free() {
+    let mut core = core();
+    let connection = core.connect();
+    for (i, op) in [
+        wire::PluginOp::List {},
+        wire::PluginOp::Preview {
+            of: wire::PluginPreview::Folder {
+                folder: "/work/plugin".into(),
+            },
+        },
+        wire::PluginOp::Confirm { offer: 1 },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = wire::RequestId(i as u64 + 1);
+        core.client_message(
+            connection,
+            wire::ClientMessage::PluginManagement(wire::PluginManagement {
+                request,
+                host_id: wire::HostId("host".into()),
+                op,
+            }),
+            Millis(0),
+        );
+        assert_eq!(
+            core.pull(connection, usize::MAX, Millis(0)),
+            vec![wire::DaemonMessage::PluginManagementResult(
+                wire::PluginManagementResult {
+                    request,
+                    result: wire::PluginOutcome::Refused {
+                        code: wire::PluginRefusalCode::Unavailable,
+                        message: None,
+                    },
+                }
+            )]
         );
         assert!(core.take_effects().is_empty());
     }

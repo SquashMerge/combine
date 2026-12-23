@@ -26,7 +26,7 @@ use crate::strict_json::parse_strict;
 use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
 
 const INVENTORY: &str = include_str!("starter_resources.json");
-const RESOURCE_DIR: &str = "combine-starters";
+pub(super) const RESOURCE_DIR: &str = "combine-starters";
 const SETTINGS_FILE: &str = "settings.json";
 const REVIEW_MAX: usize = 1024 * 1024;
 const SAME_CONFIG: &str = "If you passed --config to setup, reuse the same --config argument (from the same directory if relative).";
@@ -39,13 +39,13 @@ pub enum Starter {
 }
 
 impl Starter {
-    const ALL: [Self; 3] = [Self::Github, Self::Jira, Self::Linear];
+    pub(super) const ALL: [Self; 3] = [Self::Github, Self::Jira, Self::Linear];
 
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|starter| starter.name() == name)
     }
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Github => "github",
             Self::Jira => "jira",
@@ -53,7 +53,7 @@ impl Starter {
         }
     }
 
-    fn guidance(self) -> &'static str {
+    pub(super) fn guidance(self) -> &'static str {
         match self {
             Self::Github => "Sign in with gh auth login on this host. Set github.repo if needed; jira.site and jira.project are optional for Jira links.",
             Self::Jira => "Sign in with acli jira auth login and gh auth login on this host. Set jira.site and jira.project in the space.",
@@ -183,10 +183,10 @@ fn flat_tree(root: &Path, expected: &[String]) -> Step<Tree> {
     })
 }
 
-struct Resource {
-    tree: Tree,
-    checked: Checked,
-    declarations: Declarations,
+pub(super) struct Resource {
+    pub(super) tree: Tree,
+    pub(super) checked: Checked,
+    pub(super) declarations: Declarations,
 }
 
 impl Resource {
@@ -200,7 +200,7 @@ impl Resource {
         })
     }
 
-    fn read_at(starter: Starter, root: &Path) -> Step<Self> {
+    pub(super) fn read_at(starter: Starter, root: &Path) -> Step<Self> {
         let inventory = inventory(INVENTORY)
             .ok_or_else(|| Stop::Failed("invalid compiled starter inventory".to_owned()))?;
         let entry = &inventory[starter.name()];
@@ -259,7 +259,7 @@ fn platform_dirs(
     }
 }
 
-fn host_dirs() -> Step<&'static [&'static str]> {
+pub(super) fn host_dirs() -> Step<&'static [&'static str]> {
     let platform = if cfg!(target_os = "linux") {
         Platform::Linux
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -277,7 +277,16 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-fn resolve_programs(programs: BTreeSet<Program>, dirs: &[&str]) -> Step<BTreeMap<Program, String>> {
+/// A program no directory holds, and the paths looked at for it.
+pub(super) struct Absent {
+    pub(super) program: Program,
+    pub(super) checked: Vec<String>,
+}
+
+pub(super) fn find_programs(
+    programs: BTreeSet<Program>,
+    dirs: &[&str],
+) -> Result<BTreeMap<Program, String>, Vec<Absent>> {
     let mut missing = Vec::new();
     let mut found = BTreeMap::new();
     for program in programs {
@@ -291,21 +300,36 @@ fn resolve_programs(programs: BTreeSet<Program>, dirs: &[&str]) -> Step<BTreeMap
         {
             found.insert(program, path.clone());
         } else {
-            missing.push(format!(
-                "install {} (checked {}), then sign in with {}",
-                program.name(),
-                candidates.join(", "),
-                program.sign_in()
-            ));
+            missing.push(Absent {
+                program,
+                checked: candidates,
+            });
         }
     }
     if !missing.is_empty() {
-        return refused(format!(
-            "missing executable prerequisites: {}",
-            missing.join("; ")
-        ));
+        return Err(missing);
     }
     Ok(found)
+}
+
+fn resolve_programs(programs: BTreeSet<Program>, dirs: &[&str]) -> Step<BTreeMap<Program, String>> {
+    find_programs(programs, dirs).or_else(|missing| {
+        let missing: Vec<String> = missing
+            .iter()
+            .map(|absent| {
+                format!(
+                    "install {} (checked {}), then sign in with {}",
+                    absent.program.name(),
+                    absent.checked.join(", "),
+                    absent.program.sign_in()
+                )
+            })
+            .collect();
+        refused(format!(
+            "missing executable prerequisites: {}",
+            missing.join("; ")
+        ))
+    })
 }
 
 fn path_problem(action: &str, path: &Path, error: io::Error) -> Stop {
@@ -372,7 +396,7 @@ impl Definition {
     }
 }
 
-fn put_definition(array: &mut Value, index: Option<usize>, raw: Value) {
+pub(super) fn put_definition(array: &mut Value, index: Option<usize>, raw: Value) {
     if array.is_null() {
         *array = json!([]);
     }
@@ -384,10 +408,10 @@ fn put_definition(array: &mut Value, index: Option<usize>, raw: Value) {
     }
 }
 
-struct SourcePlan {
-    replacement: Option<Vec<u8>>,
-    review: String,
-    manual: String,
+pub(super) struct SourcePlan {
+    pub(super) replacement: Option<Vec<u8>>,
+    pub(super) review: String,
+    pub(super) manual: String,
 }
 
 impl SourcePlan {
@@ -565,10 +589,10 @@ fn state_text(state: Option<EntryState>, has_approval: bool) -> &'static str {
     }
 }
 
-struct Host {
-    config: Config,
-    trust: Option<Snapshot>,
-    settings: Option<Snapshot>,
+pub(super) struct Host {
+    pub(super) config: Config,
+    pub(super) trust: Option<Snapshot>,
+    pub(super) settings: Option<Snapshot>,
 }
 
 fn read_doc(dir: &Path, name: &str, max: usize) -> Step<Option<Snapshot>> {
@@ -577,7 +601,7 @@ fn read_doc(dir: &Path, name: &str, max: usize) -> Step<Option<Snapshot>> {
 }
 
 impl Host {
-    fn read(selected: &Path) -> Step<Self> {
+    pub(super) fn read(selected: &Path) -> Step<Self> {
         let config = Config::pin(selected)
             .map_err(|e| path_problem("resolve config directory", selected, e))?;
         let dir = config.path();
@@ -678,16 +702,88 @@ fn verify_target(dir: &Path, record: &PluginInstall, tree: &Tree) -> Step<bool> 
     Ok(true)
 }
 
-struct Proposal {
-    starter: Starter,
-    host: Host,
-    record: PluginInstall,
-    previous: Option<PluginInstall>,
-    tree: Tree,
-    executables: BTreeMap<Program, String>,
-    trust: Option<Vec<u8>>,
-    sources: SourcePlan,
-    review: String,
+/// What installing a starter over the host's files writes of the plugin itself.
+pub(super) struct Admission {
+    pub(super) record: PluginInstall,
+    pub(super) previous: Option<PluginInstall>,
+    /// The new trust.json, when the record changes.
+    pub(super) trust: Option<Vec<u8>>,
+    /// The installed copy's files, when it was read and verified.
+    installed: Option<Vec<(String, Vec<u8>)>>,
+}
+
+/// Admits `tree` for `scope` over what `host` holds. With `replace_unusable`, an older
+/// installed copy isn't verified, so an update can replace one that can't be read. It writes
+/// nothing.
+pub(super) fn admit(
+    host: &Host,
+    scope: Scope,
+    tree: &Tree,
+    checked: &Checked,
+    replace_unusable: bool,
+) -> Step<Admission> {
+    let original = host.parse_trust()?;
+    let dir = host.config.path();
+    let record = PluginInstall {
+        scope,
+        name: checked.manifest.name.clone(),
+        release: checked.manifest.release,
+        hash: checked.hash.clone(),
+        at_ms: now_ms(),
+    };
+    let previous = find_install(&original, &record.scope, &record.name).cloned();
+    let mut installed = None;
+    if let Some(previous) = &previous {
+        if previous.release > record.release {
+            return refused(format!(
+                "installed {} {} is newer than shipped {}; not downgrading",
+                record.name, previous.release, record.release
+            ));
+        }
+        if previous.release == record.release && previous.hash != record.hash {
+            return refused(format!("installed {} {} has a different hash; review the intended files with combine plugin install. {SAME_CONFIG}", record.name, record.release));
+        }
+        if !(replace_unusable && previous.release < record.release) {
+            installed = Some(verify_existing(dir, previous)?.files);
+        }
+    }
+    let install = previous
+        .as_ref()
+        .is_none_or(|old| old.release < record.release);
+    if !verify_target(dir, &record, tree)? && !install {
+        return Err(store_repair("the currently installed starter is missing"));
+    }
+    let trust = if install {
+        let trust = original
+            .with_install(record.clone())
+            .map_err(|e| Stop::Failed(e.to_string()))?
+            .encode();
+        parse_trust_file(trust.as_bytes())
+            .map_err(|e| Stop::Failed(format!("proposed trust.json cannot be used ({e})")))?;
+        Some(trust.into_bytes())
+    } else {
+        None
+    };
+    Ok(Admission {
+        record,
+        previous,
+        trust,
+        installed,
+    })
+}
+
+pub(super) struct Proposal {
+    pub(super) starter: Starter,
+    pub(super) host: Host,
+    pub(super) record: PluginInstall,
+    pub(super) previous: Option<PluginInstall>,
+    /// Whether the previous install's copy must still verify at the commit.
+    pub(super) verify_previous: bool,
+    pub(super) tree: Tree,
+    pub(super) executables: BTreeMap<Program, String>,
+    pub(super) trust: Option<Vec<u8>>,
+    pub(super) sources: SourcePlan,
+    pub(super) review: String,
 }
 
 impl Proposal {
@@ -707,49 +803,16 @@ impl Proposal {
             .resolve(&executables)
             .map_err(|e| resource_problem(starter, e))?;
         let host = Host::read(host_dir)?;
-        let original = host.parse_trust()?;
+        let Admission {
+            record,
+            previous,
+            trust,
+            installed,
+        } = admit(&host, Scope::Host, &tree, &checked, false)?;
+        let install = trust.is_some();
+        let current_files = installed.filter(|_| show_files);
         let dir = host.config.path();
         let manifest = &checked.manifest;
-        let record = PluginInstall {
-            scope: Scope::Host,
-            name: manifest.name.clone(),
-            release: manifest.release,
-            hash: checked.hash,
-            at_ms: now_ms(),
-        };
-        let previous = find_install(&original, &Scope::Host, &record.name).cloned();
-        let current_files = if let Some(previous) = &previous {
-            if previous.release > record.release {
-                return refused(format!(
-                    "installed {} {} is newer than shipped {}; not downgrading",
-                    record.name, previous.release, record.release
-                ));
-            }
-            if previous.release == record.release && previous.hash != record.hash {
-                return refused(format!("installed {} {} has a different hash; review the intended files with combine plugin install. {SAME_CONFIG}", record.name, record.release));
-            }
-            let stored = verify_existing(dir, previous)?;
-            show_files.then_some(stored.files)
-        } else {
-            None
-        };
-        let install = previous
-            .as_ref()
-            .is_none_or(|old| old.release < record.release);
-        if !verify_target(dir, &record, &tree)? && !install {
-            return Err(store_repair("the currently installed starter is missing"));
-        }
-        let trust = if install {
-            let trust = original
-                .with_install(record.clone())
-                .map_err(|e| Stop::Failed(e.to_string()))?
-                .encode();
-            parse_trust_file(trust.as_bytes())
-                .map_err(|e| Stop::Failed(format!("proposed trust.json cannot be used ({e})")))?;
-            Some(trust.into_bytes())
-        } else {
-            None
-        };
         let sources = SourcePlan::build(host.settings.as_ref(), sources)?;
         let current = previous
             .as_ref()
@@ -803,6 +866,7 @@ impl Proposal {
             host,
             record,
             previous,
+            verify_previous: true,
             tree,
             executables,
             trust,
@@ -852,7 +916,7 @@ impl Proposal {
         Ok(())
     }
 
-    fn commit(&self, progress: &mut Progress) -> Step<()> {
+    pub(super) fn commit(&self, progress: &mut Progress) -> Step<()> {
         let config =
             self.host.config.materialize().map_err(|e| {
                 path_problem("prepare config directory", self.host.config.path(), e)
@@ -863,8 +927,12 @@ impl Proposal {
             .map_err(|e| path_problem("open config directory", dir, e))?;
         let trust_path = dir.join(TRUST_FILE);
         let settings_path = dir.join(SETTINGS_FILE);
-        let take =
-            |path: PathBuf| Lock::take(path.clone()).map_err(|e| path_problem("lock", &path, e));
+        let mut take = |path: PathBuf| {
+            Lock::take(path.clone()).map_err(|e| {
+                progress.busy = files::is_held(&e);
+                path_problem("lock", &path, e)
+            })
+        };
         let trust_lock = take(dir.join(TRUST_LOCK))?;
         config
             .check()
@@ -908,7 +976,7 @@ impl Proposal {
         )?;
         let mut published_trust = None;
         if let Some(trust_stage) = trust_stage {
-            if let Some(previous) = &self.previous {
+            if let Some(previous) = self.previous.as_ref().filter(|_| self.verify_previous) {
                 verify_existing(dir, previous)?;
             }
             self.publish_store(dir, &parent, progress)?;
@@ -1073,8 +1141,8 @@ impl Drop for StoreStage {
     }
 }
 
-#[derive(Default)]
-enum Visibility {
+#[derive(Default, Clone, Copy, Eq, PartialEq)]
+pub(super) enum Visibility {
     #[default]
     Original,
     Visible,
@@ -1082,10 +1150,12 @@ enum Visibility {
 }
 
 #[derive(Default)]
-struct Progress {
+pub(super) struct Progress {
     store_published: bool,
-    trust: Visibility,
-    settings: Visibility,
+    pub(super) trust: Visibility,
+    pub(super) settings: Visibility,
+    /// Another writer held a lock, so nothing was written.
+    pub(super) busy: bool,
 }
 
 impl Progress {
@@ -2578,6 +2648,93 @@ mod tests {
         assert_eq!(
             settings.state(settings.entry("jira-pr-view").unwrap()),
             EntryState::Approved
+        );
+    }
+
+    /// What the app's helper answers for `action`, with the shipped starters.
+    fn helper_outcome(config: &Path, action: Value) -> Value {
+        let request = json!({ "version": combine_protocol::PROTOCOL_VERSION, "action": action });
+        let paths = super::super::helper::Paths {
+            trust_dir: config,
+            starters: &shipped(),
+            program_dirs: &[],
+        };
+        let reply = super::super::helper::answer(request.to_string().as_bytes(), &paths).unwrap();
+        serde_json::from_slice(&reply).unwrap()
+    }
+
+    #[test]
+    fn helper_reports_a_partial_commit() {
+        let of = json!({ "type": "starter", "target": { "name": "linear", "scope": { "type": "host" } } });
+        for (at, plugin, sources, message) in [
+            (Phase::TrustRename, false, false, "couldn't write its files"),
+            (
+                Phase::TrustSync,
+                true,
+                false,
+                "couldn't confirm it is saved to disk",
+            ),
+            (
+                Phase::SettingsRename,
+                true,
+                false,
+                "but its sources weren't approved.",
+            ),
+            (
+                Phase::SettingsSync,
+                true,
+                true,
+                "linear 1.0.1 was installed. The sources were saved and may already be approved",
+            ),
+        ] {
+            let scene = Scene::new(Starter::Linear);
+            let preview = helper_outcome(&scene.config, json!({ "type": "preview", "of": of }));
+            let digest = preview["digest"].clone();
+            let _fault = fault(at);
+            let reply = helper_outcome(
+                &scene.config,
+                json!({ "type": "commit", "of": of, "digest": digest }),
+            );
+            let outcome = &reply["outcome"];
+            assert!(
+                outcome["message"].as_str().unwrap().contains(message),
+                "{at:?}: {outcome}"
+            );
+            assert_eq!(scene.config.join(TRUST_FILE).exists(), plugin, "{at:?}");
+            assert_eq!(scene.config.join(SETTINGS_FILE).exists(), sources, "{at:?}");
+            if plugin {
+                assert_eq!(outcome["type"], "partial", "{at:?}: {outcome}");
+                assert_eq!(outcome["plugin_changed"], true, "{at:?}");
+                assert_eq!(outcome["sources_changed"], sources, "{at:?}");
+            } else {
+                assert_eq!(outcome["type"], "refused", "{at:?}: {outcome}");
+                assert_eq!(outcome["code"], "refused", "{at:?}");
+            }
+        }
+    }
+
+    /// With the plugin installed already, only the sources are written.
+    #[test]
+    fn helper_claims_no_install_when_only_the_sources_were_written() {
+        let of = json!({ "type": "starter", "target": { "name": "linear", "scope": { "type": "host" } } });
+        let scene = Scene::new(Starter::Linear);
+        let commit = || {
+            let preview = helper_outcome(&scene.config, json!({ "type": "preview", "of": of }));
+            let digest = preview["digest"].clone();
+            let commit = json!({ "type": "commit", "of": of, "digest": digest });
+            helper_outcome(&scene.config, commit)["outcome"].clone()
+        };
+        assert_eq!(commit()["type"], "done");
+        fs::remove_file(scene.config.join(SETTINGS_FILE)).unwrap();
+        let _fault = fault(Phase::SettingsSync);
+        let outcome = commit();
+        assert_eq!(outcome["plugin_changed"], false, "{outcome}");
+        assert!(
+            outcome["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("The sources were saved"),
+            "{outcome}"
         );
     }
 }

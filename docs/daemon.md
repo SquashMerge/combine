@@ -49,8 +49,8 @@ Optional. With no file at `~/.config/combine/daemon.json`, every default applies
 From the repository root:
 
 ```sh
-cargo build --release -p combined
-install -m 0755 target/release/combined /opt/homebrew/bin/combined
+cargo build --release -p combined -p combine@0.1.0
+install -m 0755 target/release/combined target/release/combine /opt/homebrew/bin/
 mkdir -p /opt/homebrew/share/doc/combined
 install -m 0644 LICENSE THIRD-PARTY-NOTICES.txt /opt/homebrew/share/doc/combined/
 mkdir -p ~/Library/Logs
@@ -61,6 +61,8 @@ launchctl print gui/$(id -u)/com.squashmerge.combined
 ```
 
 The plist runs `/opt/homebrew/bin/combined serve` at load and keeps it running (`RunAtLoad`, `KeepAlive`, `ThrottleInterval` 10). Change the path in the installed copy if you put the binary elsewhere.
+
+The app's Plugins screen runs `combine` from the folder that holds the real `combined` file (after symlinks are followed), so install both there. A build from source like this has no `combine-starters/` folder beside them, so the screen can't offer the starter plugins; [install.md](install.md) installs them.
 
 `combined` has third-party code compiled in (Pele, under its MIT notice and Lucide's ISC notice), so keep `LICENSE` and `THIRD-PARTY-NOTICES.txt` with it. If the binary goes elsewhere, put both files in that prefix's `share/doc/combined/`.
 
@@ -139,16 +141,30 @@ Host mini
 
 ## Plugins and panel approvals
 
-Three commands manage plugins and the approvals of plugin panels. All three take `--config <path of daemon.json>` to name the directory of `trust.json` (default `~/.config/combine/`), and none has a flag that skips its question.
+The app's **Plugins** screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0.
+
+In the app, **Plugins…** installs, updates, uninstalls and approves sources for plugins on a host (see [guide.md](guide.md#the-plugins-screen)). On the host, these commands manage plugins and the approvals of plugin panels. All of them take `--config <path of daemon.json>` to name the directory of `trust.json` (default `~/.config/combine/`), and none has a flag that skips its question.
 
 ```
-combine plugin install <dir> [--project <path>] [--config <path>]
+combine plugin install <dir> [--project <path>] [--config <path>] [--show-files]
+combine plugin uninstall <name> [--project <dir>] [--config <path>]
 combine trust list [--project <path>] [--socket <path>] [--config <path>]
 combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
 ```
 
 - **Files.** `<daemon config>/trust.json` holds the installs and the approvals (mode 0600), `<daemon config>/.trust.json.lock` is held while it is written, and `<daemon config>/plugins/<plugin hash>/` holds each installed plugin's files. A project holds `.workspace/settings.json` (space settings) and `.workspace/plugins.lock.json`, both meant to be committed.
-- **`plugin install`** shows the plugin and asks on `/dev/tty` before it records anything. It doesn't need the daemon.
+- **`plugin install`** shows a summary of the plugin (`--show-files` adds the files, panel types, kinds and events) and asks on `/dev/tty` before it records anything. It doesn't need the daemon.
+- **`plugin uninstall`** shows what is removed and what stays, then asks on `/dev/tty`. It removes the install record and, unless another install uses it, the installed copy. Sources, approvals and placed panels stay. It works for a project whose folder is gone, and doesn't need the daemon.
+- **The Plugins screen.** For each request the daemon runs the `combine` next to it, so `combine` must be installed beside the real `combined` file. The daemon's log has one line for each part of a confirmed change:
+
+  ```
+  combined: plugin install name=github release=2.2.1 scope=host hash=<hash> outcome=done origin=user
+  combined: plugin uninstall name=github release=2.2.1 scope=project:"/path" outcome=done origin=user
+  combined: source approve kind=cli label=<label> plugin=github outcome=done origin=user
+  combined: source approve kind=mcp label=linear tools=list_issues,get_issue plugin=linear outcome=done origin=user
+  ```
+
+  `outcome` is `done`, `partial`, `unknown` or `refused`. When only part of a change happened, each line describes its own part, and `refused` means that part was not changed. No command, environment name or value is logged.
 - **`trust list` and `trust approve` need the daemon running.** They ask it over the same socket `combine mcp` uses (`--socket`, else the `socket` or `data_dir` of the `daemon.json` in use), one space at a time. With no daemon they exit 2 (`can't reach the Combine daemon`). Without `--project` they cover every space the daemon's terminal list names, so a space with no terminal in it can't be reached until one runs there.
 - **`trust approve <hash>`** shows the execution manifest the daemon hashed, checks that its SHA-256 is the hash, and asks `Approve? [y/N] ` on `/dev/tty`. It exits 2 when no terminal is attached.
 - **Exit codes.** 0 done or already done; 1 refused, declined or not found; 2 usage, config or IO, no terminal, no daemon, or a refused channel.

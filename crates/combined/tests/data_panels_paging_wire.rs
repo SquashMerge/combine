@@ -12,9 +12,9 @@ mod plugin_support;
 
 use combine_protocol::{
     write_message, ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetPanelResult,
-    PageRefusalCode, PageRequested, PageRequestedOutcome, PanelResult, Panels, RequestId,
-    RequestPage, ResultAnnouncement, ResultMark, SelectionJson, SelectionReason,
-    SelectionSetOutcome, SetSelection, WatchLayout,
+    PageRefusalCode, PageRequested, PageRequestedOutcome, PanelResult, PanelState, Panels,
+    RequestId, RequestPage, ResultAnnouncement, ResultMark, SelectionJson, SelectionReason,
+    SelectionSetOutcome, SetSelection, UnwatchLayout, WatchLayout,
 };
 use combined::model::{Scope, SpaceId};
 use combined::ports::PageContext;
@@ -37,6 +37,8 @@ const PAGER: &str = r#"{"version":1,"name":"pager","release":"1.0.0",
  "pages-5":{"title":"Pages 5","kind":"pager@1/bare","loader":"l.js"},
  "snaps":{"title":"Snaps","kind":"pager@1/snap","loader":"l.js"},
  "followed":{"title":"Followed","kind":"pager@1/detail","reads":["pager@1/list"],"loader":"l.js"},
+ "heard":{"title":"Heard","kind":"pager@1/list","loader":"l.js",
+  "refresh":{"on_event":[{"topic":"agent/update","schema":{"type":"object"}}]}},
  "plain":{"title":"Plain","produces":"combine/issue@1","loader":"l.js"}}}"#;
 const LIST: &str = r#"{"version":1,"title":"List","record":"combine/issue@1","paging":{"mode":"append","key":"/ref"},"selection":{"sets":"selected_issue","value":"/ref","schema":{"type":"object"}},"view":{}}"#;
 const SNAP: &str = r#"{"version":1,"title":"Snap","record":"combine/issue@1","paging":{"mode":"snapshot","key":"/ref"},"view":{}}"#;
@@ -76,11 +78,16 @@ fn pager(panels: &[&str]) -> World {
 }
 
 /// [`pager`] in `world`.
-fn pager_in(mut world: World, panels: &[&str]) -> World {
+fn pager_in(world: World, panels: &[&str]) -> World {
+    pager_as(world, PAGER, panels)
+}
+
+/// [`pager_in`] with `manifest` as the plugin's.
+fn pager_as(mut world: World, manifest: &str, panels: &[&str]) -> World {
     world.trust.install(
         Scope::Host,
         &[
-            ("plugin.json", PAGER),
+            ("plugin.json", manifest),
             ("l.js", LOADER),
             ("kinds/list.json", LIST),
             ("kinds/snap.json", SNAP),
@@ -915,4 +922,306 @@ fn an_evicted_page_stays_listed_and_answers_result_gone() {
         ErrorCode::ResultGone
     );
     assert!(pull(&world, &mut client, 301, "pages", pages[44]).is_ok());
+}
+
+/// The pages [`load_two_pages`] loads under `heard`'s first page, at `c2` and `c3`.
+const LOADED: [&[&str]; 2] = [&["c", "d"], &["e"]];
+
+/// Loads two later pages of `heard`, which leaves `c4` on offer, and returns their IDs.
+fn load_two_pages(world: &World, client: &mut WireClient) -> Vec<u64> {
+    let mut pages = Vec::new();
+    for (run, ids) in LOADED.iter().enumerate() {
+        let (cursor, next) = (format!("c{}", run + 2), format!("c{}", run + 3));
+        let request = 200 + run as u64;
+        send_page(client, &world.space, request, "heard", &cursor);
+        assert!(world.engine.wait_for_runs(run + 2));
+        world.finish(run + 1, &page_text(ids, Some(&next)));
+        pages.push(published(page_answer(world, client, request)));
+    }
+    pages
+}
+
+/// Emits the event `heard` refreshes on and waits for the first page's run, run 3.
+fn start_refresh(world: &World) {
+    world
+        .rig
+        .panels
+        .emit(&world.space, "agent/update", "{}", None)
+        .unwrap()
+        .unwrap();
+    assert!(world.engine.wait_for_runs(4));
+}
+
+/// The text the refresh's run `run` returns: the first page, then the pages at `d2` and `d3`.
+fn fresh_text(run: usize) -> String {
+    match run {
+        3 => page_text(&["a", "b"], Some("d2")),
+        4 => page_text(&["c", "d"], Some("d3")),
+        _ => page_text(&["e", "f"], Some("d4")),
+    }
+}
+
+/// Answers the refresh's run `run` and waits for the catch-up run it leads to, at `cursor`.
+fn answer_and_follow(world: &World, run: usize, cursor: &str) {
+    world.finish(run, &fresh_text(run));
+    assert!(world.engine.wait_for_runs(run + 2));
+    assert_eq!(
+        page_of(world, run + 1),
+        Some(PageContext {
+            cursor: Some(cursor.to_owned())
+        })
+    );
+}
+
+/// The next pushed announcement of `heard` that names another first page than `old`.
+fn pushed_replacement(world: &World, client: &WireClient, old: u64) -> ResultAnnouncement {
+    world
+        .next(client, ANSWER_WAIT, |message| match message {
+            DaemonMessage::Panels(panels) if panels.request.is_none() => {
+                Some(announced_in(panels, "heard")).filter(|a| a.result_id != old)
+            }
+            _ => None,
+        })
+        .expect("the replacement is pushed")
+}
+
+fn assert_pulls(
+    world: &World,
+    client: &mut WireClient,
+    request: u64,
+    result_ids: &[u64],
+    texts: &[String],
+) {
+    assert_eq!(result_ids.len(), texts.len());
+    for (i, (result_id, text)) in result_ids.iter().zip(texts).enumerate() {
+        let pulled = pull(world, client, request + i as u64, "heard", *result_id).unwrap();
+        assert_eq!(pulled.result.as_str(), text);
+    }
+}
+
+fn old_texts() -> Vec<String> {
+    vec![
+        page_text(&["a", "b"], Some("c2")),
+        page_text(LOADED[0], Some("c3")),
+        page_text(LOADED[1], Some("c4")),
+    ]
+}
+
+/// The first page's ID followed by the later pages'.
+fn assembly(announcement: &ResultAnnouncement) -> Vec<u64> {
+    let mut ids = vec![announcement.result_id];
+    ids.extend(&announcement.later_pages);
+    ids
+}
+
+#[test]
+fn an_event_refresh_replaces_every_page_in_one_announcement() {
+    let world = pager(&["heard"]);
+    let mut client = world.rig.client();
+    let first = announced_in(&watch(&world, &mut client, 1), "heard");
+    let pages = load_two_pages(&world, &mut client);
+    let old = vec![first.result_id, pages[0], pages[1]];
+
+    start_refresh(&world);
+    answer_and_follow(&world, 3, "d2");
+    answer_and_follow(&world, 4, "d3");
+    let during = announced_in(&watch(&world, &mut client, 2), "heard");
+    assert_eq!(assembly(&during), old);
+    assert_pulls(&world, &mut client, 300, &old, &old_texts());
+
+    world.finish(5, &fresh_text(5));
+    let replaced = pushed_replacement(&world, &client, first.result_id);
+    assert_eq!(
+        replaced.later_pages.len(),
+        2,
+        "no partial list is announced"
+    );
+    assert!(replaced
+        .later_pages
+        .iter()
+        .all(|id| *id > replaced.result_id));
+    assert_eq!(replaced.mark, ResultMark::Current);
+    assert!(
+        world
+            .next(&client, QUIET, |message| match message {
+                DaemonMessage::Panels(panels) =>
+                    (assembly(&announced_in(panels, "heard")) != assembly(&replaced)).then_some(()),
+                _ => None,
+            })
+            .is_none(),
+        "one announcement replaces the list"
+    );
+    let texts = [fresh_text(3), fresh_text(4), fresh_text(5)];
+    assert_pulls(&world, &mut client, 310, &assembly(&replaced), &texts);
+    assert_eq!(
+        error_code(pull(&world, &mut client, 320, "heard", pages[0])),
+        ErrorCode::ResultGone
+    );
+}
+
+#[test]
+fn a_failed_catch_up_keeps_the_offer_current() {
+    let world = pager(&["heard"]);
+    let mut client = world.rig.client();
+    let first = announced_in(&watch(&world, &mut client, 1), "heard");
+    let pages = load_two_pages(&world, &mut client);
+    let old = vec![first.result_id, pages[0], pages[1]];
+
+    start_refresh(&world);
+    answer_and_follow(&world, 3, "d2");
+    answer_and_follow(&world, 4, "d3");
+    world.finish(5, &page_text(&["e", "e"], None));
+
+    let failed = world
+        .next(&client, ANSWER_WAIT, |message| match message {
+            DaemonMessage::Panels(panels) if entry(panels, "heard").state == PanelState::Failed => {
+                Some(entry(panels, "heard").clone())
+            }
+            _ => None,
+        })
+        .expect("the failure is pushed");
+    let error = failed.error.expect("a failed panel has an error");
+    assert_eq!(error.code, "later_page_failed");
+    assert!(!error.message.is_empty());
+    let kept = failed
+        .plugin
+        .and_then(|plugin| plugin.announcement)
+        .unwrap();
+    assert_eq!(kept.mark, ResultMark::Current);
+    assert_eq!(assembly(&kept), old);
+    assert_pulls(&world, &mut client, 300, &old, &old_texts());
+
+    send_page(&mut client, &world.space, 320, "heard", "c4");
+    assert!(world.engine.wait_for_runs(7), "c4 is still on offer");
+    world.finish(6, &page_text(&["g"], None));
+    published(page_answer(&world, &client, 320));
+}
+
+/// A list a catch-up left drawn still names its plugin while a declared source isn't approved:
+/// the panel is `failed`, though its draw isn't. The app shows no link for it (SPEC.md).
+#[test]
+fn a_failed_catch_up_still_names_a_plugin_with_an_unapproved_source() {
+    let manifest = PAGER.replacen(
+        r#""release":"1.0.0","#,
+        r#""release":"1.0.0","capabilities":{"cli":["list"]},"#,
+        1,
+    );
+    // This world's settings hold no source, so the declared one is never approved.
+    let world = pager_as(World::start(), &manifest, &["heard"]);
+    let mut client = world.rig.client();
+    let first = watch(&world, &mut client, 1);
+    let link = |panel: &combine_protocol::PanelSummary| {
+        panel.plugin.as_ref().unwrap().source_approval.clone()
+    };
+    assert_eq!(link(entry(&first, "heard")), None, "only a failed panel");
+    load_two_pages(&world, &mut client);
+
+    start_refresh(&world);
+    answer_and_follow(&world, 3, "d2");
+    answer_and_follow(&world, 4, "d3");
+    world.finish(5, &page_text(&["e", "e"], None));
+
+    let failed = world
+        .next(&client, ANSWER_WAIT, |message| match message {
+            DaemonMessage::Panels(panels) if entry(panels, "heard").state == PanelState::Failed => {
+                Some(entry(panels, "heard").clone())
+            }
+            _ => None,
+        })
+        .expect("the failure is pushed");
+    assert_eq!(failed.error.as_ref().unwrap().code, "later_page_failed");
+    assert_eq!(
+        link(&failed),
+        Some(combine_protocol::PluginTarget {
+            name: "pager".into(),
+            scope: combine_protocol::PluginHome::Host {},
+        })
+    );
+}
+
+#[test]
+fn both_watchers_get_the_same_replacement() {
+    let world = pager(&["heard"]);
+    let mut a = world.rig.client();
+    let mut b = world.rig.client();
+    let first = announced_in(&watch(&world, &mut a, 1), "heard");
+    watch(&world, &mut b, 2);
+    for (client, request, id) in [(&mut a, 3, "c"), (&mut b, 4, "e")] {
+        assert!(matches!(
+            set_selection(
+                &world,
+                client,
+                request,
+                selection_ref(id),
+                SelectionReason::Gesture,
+                None
+            ),
+            SelectionSetOutcome::Applied { .. }
+        ));
+    }
+    load_two_pages(&world, &mut a);
+
+    start_refresh(&world);
+    answer_and_follow(&world, 3, "d2");
+    answer_and_follow(&world, 4, "d3");
+    world.finish(5, &fresh_text(5));
+
+    let replaced_a = pushed_replacement(&world, &a, first.result_id);
+    let replaced_b = pushed_replacement(&world, &b, first.result_id);
+    assert_eq!(replaced_a, replaced_b);
+    assert_eq!(replaced_a.later_pages.len(), 2);
+    let texts = [fresh_text(3), fresh_text(4), fresh_text(5)];
+    let ids = assembly(&replaced_a);
+    assert_pulls(&world, &mut a, 300, &ids, &texts);
+    assert_pulls(&world, &mut b, 310, &ids, &texts);
+
+    // A clear that expects a value applies only while the connection still holds it.
+    for (client, request, id) in [(&mut a, 5, "c"), (&mut b, 6, "e")] {
+        assert_eq!(
+            set_selection(
+                &world,
+                client,
+                request,
+                Value::Null,
+                SelectionReason::Cleared,
+                Some(selection_ref(id))
+            ),
+            SelectionSetOutcome::Applied {
+                value: SelectionJson::new("null".to_owned()).unwrap()
+            }
+        );
+    }
+}
+
+#[test]
+fn leaving_and_returning_to_a_space_keeps_every_page() {
+    let mut world = pager(&["heard"]);
+    let mut client = world.rig.client();
+    let first = announced_in(&watch(&world, &mut client, 1), "heard");
+    load_two_pages(&world, &mut client);
+
+    let leave = ClientMessage::UnwatchLayout(UnwatchLayout {});
+    client.send(&leave);
+    world.client.send(&leave);
+    // `unwatch_layout` has no reply; a refused request behind it shows it was taken.
+    assert_eq!(
+        error_code(ask(&world, &mut client, 2, "heard", "c4")),
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(
+        error_code(world.result("heard", first.result_id)),
+        ErrorCode::InvalidRequest
+    );
+
+    start_refresh(&world);
+    answer_and_follow(&world, 3, "d2");
+    answer_and_follow(&world, 4, "d3");
+    world.finish(5, &fresh_text(5));
+
+    let returned = announcement_until(&world, &mut client, "heard", |a| {
+        a.result_id != first.result_id
+    });
+    assert_eq!(returned.later_pages.len(), 2);
+    let texts = [fresh_text(3), fresh_text(4), fresh_text(5)];
+    assert_pulls(&world, &mut client, 300, &assembly(&returned), &texts);
 }

@@ -173,9 +173,9 @@ class ScriptedBridge:
 class Handshake(unittest.TestCase):
     def test_older_welcome_is_refused(self):
         args, _ = el.parse_args(["--terminal", "hc:t1", "--", "mock"])
-        bridge = ScriptedBridge([{"type": "welcome", "protocol_version": 22, "host_id": "h"}])
+        bridge = ScriptedBridge([{"type": "welcome", "protocol_version": 23, "host_id": "h"}])
         session = el.Session(bridge, args, lambda _: None)
-        with self.assertRaisesRegex(el.HarnessError, "harness 24, daemon 22"):
+        with self.assertRaisesRegex(el.HarnessError, "harness 24, daemon 23"):
             session.handshake()
         self.assertEqual(bridge.sent, [el.encode_control({"type": "hello", "protocol_version": 24})])
 

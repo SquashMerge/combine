@@ -232,6 +232,17 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             ),
         ),
         (
+            "plugin_management",
+            ClientMessage::PluginManagement(PluginManagement {
+                request: RequestId(9),
+                host_id: HostId(s("host")),
+                op: PluginOp::List {},
+            }),
+            control_frame(
+                r#"{"type":"plugin_management","request":9,"host_id":"host","op":{"type":"list"}}"#,
+            ),
+        ),
+        (
             "attach",
             ClientMessage::Attach(Attach {
                 request: RequestId(1),
@@ -598,6 +609,35 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"space_management_result","request":8,"result":{"type":"inventory","spaces":[{"id":"sp1","name":"Working space","folder":"/work"}]}}"#,
+            ),
+        ),
+        (
+            "plugin_management_result",
+            DaemonMessage::PluginManagementResult(PluginManagementResult {
+                request: RequestId(9),
+                result: PluginOutcome::Listed {
+                    installed: vec![InstalledPlugin {
+                        target: PluginTarget {
+                            name: s("github"),
+                            scope: PluginHome::Host {},
+                        },
+                        release: s("2.2.1"),
+                        project: ProjectState::NotProject,
+                        copy: CopyState::Good {},
+                        update: None,
+                        needs_approval: vec![s("gh")],
+                        needs_approval_count: 1,
+                    }],
+                    starters: vec![StarterRow {
+                        name: s("jira"),
+                        release: s("2.1.1"),
+                    }],
+                    starters_missing: false,
+                    settings_unusable: false,
+                },
+            }),
+            control_frame(
+                r#"{"type":"plugin_management_result","request":9,"result":{"type":"listed","installed":[{"target":{"name":"github","scope":{"type":"host"}},"release":"2.2.1","project":"not_project","copy":{"type":"good"},"update":null,"needs_approval":["gh"],"needs_approval_count":1}],"starters":[{"name":"jira","release":"2.1.1"}],"starters_missing":false,"settings_unusable":false}}"#,
             ),
         ),
         (

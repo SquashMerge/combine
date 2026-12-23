@@ -172,7 +172,7 @@ Rules for `kinds/<name>.json`:
   - Combine's schema subset accepts 18 keywords: `type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `default`, `title`, `description`, `minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format` (`date-time` or `uri`), `items`, `minItems`, `maxItems`. No `$ref`.
   - For a kind-defined record schema, loaders return envelope `type` as `"<plugin>/<kind>@<major>"`.
 - **`selection`**: optional. Set `{ "sets": "<key>", "value": "<pointer>", "schema": {...} }` for a setter, or `{ "reads": "<key>" }` for a default reader. The example's `selected_work_item` from `/id` works for panels that follow `tracker@1/work-item`, but it can't be a detail popup source, which must set its key from `/ref` with the shared Ref schema.
-- **`paging`**: optional `{ "mode": "append" | "snapshot", "key": "<pointer>" }`.
+- **`paging`**: optional `{ "mode": "append" | "snapshot", "key": "<pointer>" }`. A `snapshot` cursor must stay valid across refreshes (see [`ctx.page`](#what-ctx-provides)).
 - **`view`**: a declarative View tree (see [Views](#views)), or `{}` to fall back to the record type's default renderer if one exists.
 
 ## Loaders
@@ -207,7 +207,7 @@ export default async function load(ctx) {
 - **`ctx.cli.stream(label, args?)`**: for `combine/log@1` panels only; requests a `stream`-mode CLI entry once per `load`. Export `onLines(ctx, lines)`, `async` or not (100 ms cap, up to 100 `{ at, text }` lines per batch) to map incoming lines to `combine/log@1` records, or omit `onLines` to keep raw `{ at, text }` records.
 - **`ctx.mcp.call(server, tool, args)`**: scheduled `load` only. Calls an approved MCP server and tool declared in `capabilities.mcp`. `args` must be an explicit JSON object (even `{}`). Returns `{ content, structuredContent }`. Throws `SourceError` (`not_approved`, `bad_args`, `auth_required`, `source_failed`, `source_timeout`, `rate_limited`).
 - **`ctx.state` and `ctx.selection.last`**: present on panels that follow selection keys. `ctx.state` maps each followed key to its held value; `ctx.selection.last` names the most recently selected followed key (or `null` after a restore).
-- **`ctx.page`**: present on paged panels (`{ cursor }`, where `cursor` is `null` on page 1 and the previous `next_cursor` on later pages). Paged panels must return an `ok(...)` envelope with `page: { next_cursor, truncated }`, and every record must have a unique paging key.
+- **`ctx.page`**: present on paged panels (`{ cursor }`, where `cursor` is `null` on page 1 and the previous `next_cursor` on later pages). Paged panels must return an `ok(...)` envelope with `page: { next_cursor, truncated }`, and every record must have a unique paging key. A background refresh loads the first page again and then the pages the user had loaded (at most 16); any other refresh drops them. A snapshot cursor names how much of the list to return, so it must stay valid in later refreshes with the same parameters and selection. A loader that can't use a cursor must fail the run, not return a shorter list. A loader that emits an event on every page must catch `rate_limited`: one refresh can run its pages faster than a panel may emit (1 a second, burst of 5), and an uncaught refusal fails the run.
 - **`ctx.event` and `ctx.events`**: `ctx.event` holds the triggering event plus `coalesced`, or `null` on a run with no triggering event, including an `on_event` panel's initial load. On `on_event` panels, `ctx.events.on(topic, handler)` calls `handler` with the current event when it matches `topic`, and `ctx.events.recent(topics, limit?)` reads the retained history of declared trigger topics. Shared scheduled `load` runs can also call `await ctx.events.emit(topic, payload)` for a plugin topic declared with `"loader"` in `emitters`.
 
 ### Output caps and error handling
@@ -284,11 +284,17 @@ The starter format is strict v1 JSON (up to 64 KiB and 32 nesting levels). Both 
 - A CLI entry requires `label`, logical `program` (`gh` or `acli`) and ordered string `args`. It may also declare typed `slots`, empty `env`, `mode: "run"`, `output` (`text` or `json`), `timeout_ms`, `ttl_ms`, and `not_found`. A `not_found` check must refer to a distinct slot-free run entry in the same sidecar, with no `not_found` of its own.
 - An MCP entry has a `server` with exactly the six fields shown and a nonempty list of exact `tools`. Only `transport: "http"` with an HTTPS URL is supported here. `bearer_env` names a variable in the daemon's environment; never put a key, authorization header or other credential in the sidecar.
 
-`combine plugin install` hashes and stores the sidecar as an ordinary file; it doesn't interpret it or grant access. `combine plugin setup` reads source declarations only for the three shipped starters, not for an arbitrary plugin. For third-party plugins, document how operators add definitions to the host's `settings.json` (using absolute executable paths for CLI entries), configure any service credentials, and [approve sources and panels manually](#3-approve-sources-and-panels). The manual host configuration can use supported sources outside the starter format.
+`combine plugin install` hashes and stores the sidecar as an ordinary file; it doesn't interpret it or grant access. `combine plugin setup` reads source declarations only for the three shipped starters, not for an arbitrary plugin, and the same is true of the app's Plugins screen. For third-party plugins, document how operators add definitions to the host's `settings.json` (using absolute executable paths for CLI entries), configure any service credentials, and [approve sources and panels manually](#3-approve-sources-and-panels). The manual host configuration can use supported sources outside the starter format.
 
 ## Installing, the lockfile and approvals
 
 ### 1. Install the plugin
+
+The app's **Plugins** screen, `combine plugin uninstall` and `combine plugin install --show-files` come with the release after 0.1.0. On 0.1.0, use `combine plugin install` on the host.
+
+In the app, click **Plugins…**, choose the host, enter the folder's full path under **Install from a folder**, click **Review**, then **Install**. This installs for the whole host and approves no source. If the plugin needs sources, click **Review sources** afterwards.
+
+Or use the command line on the host, which you need for a new install for one project:
 
 ```sh
 # Host-wide install:
@@ -298,7 +304,9 @@ combine plugin install ./my-plugin
 combine plugin install ./my-plugin --project ~/projects/your-repo
 ```
 
-`combine plugin install` checks the manifest, files and kind schemas. A first install prints every file's SHA-256, panel types, kinds, event declarations, declared capabilities and the overall **plugin hash**; a reinstall with changes prints what changed in files and declarations from the installed copy. Either way it asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again. Approved bytes are copied into `~/.config/combine/plugins/<plugin hash>/` and recorded in `~/.config/combine/trust.json`.
+`combine plugin install` checks the manifest, files and kind schemas, then prints a summary: the panels, the sources and whether each is approved, the number of files and the overall **plugin hash**. Add `--show-files` to also see, on a first install, every file's SHA-256, panel types, kinds, event declarations and declared capabilities, or on a reinstall with changes, what changed in files and declarations from the installed copy. It asks `Approve? [y/N]` on `/dev/tty`. Reinstalling the release and bytes already installed in that scope doesn't ask and leaves approvals as they are; if the stored copy no longer verifies, it is written again. Approved bytes are copied into `~/.config/combine/plugins/<plugin hash>/` and recorded in `~/.config/combine/trust.json`.
+
+To remove a plugin, click **Uninstall** on the Plugins screen, or run `combine plugin uninstall <name> [--project <dir>]`. Both show what stays first: sources, approvals and placed panels are kept.
 
 ### 2. Pin the plugin in `.workspace/plugins.lock.json` (optional)
 
@@ -322,7 +330,7 @@ If an installed plugin does not match the pin, its own panels stop with `lockfil
 
 Remember that approvals are separate:
 
-1. **CLI entries / MCP servers & tools:** add definitions to `~/.config/combine/settings.json` and approve them in your terminal (`combine approvals approve <label>`, or `combine approvals mcp approve <label>` + `combine approvals mcp approve-tool <label> <tool>`).
+1. **CLI entries / MCP servers & tools:** add definitions to `~/.config/combine/settings.json` and approve them with **Review sources** in the app, or in your terminal (`combine approvals approve <label>`, or `combine approvals mcp approve <label>` + `combine approvals mcp approve-tool <label> <tool>`).
 2. **Panel execution manifest and space-setting values:** after placing a panel, if it shows `untrusted`, approve it with **Review and approve** in the panel header or `combine trust list` / `combine trust approve <manifest hash>`. A manifest approval covers the space-setting values it reads. Saving a setting in the picker approves that value; the picker auto-approves a new manifest only if the values it reads are already approved.
 
 What requires re-approval:

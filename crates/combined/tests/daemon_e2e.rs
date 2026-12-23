@@ -8,23 +8,24 @@ mod daemon_support;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AttachmentId, ClientMessage, CloseReason, Cursor, DaemonMessage, Detach, ErrorCode,
-    ErrorMessage, HostId, McpCaller, McpOpen, RequestId, Resume, SelectionJson, SelectionReason,
-    SetSelection, SpaceManagement, SpaceManagementOp, SpaceManagementOutcome,
-    SpaceManagementRefusalCode, SpaceManagementResult, TermId, WatchTerminals,
+    ErrorMessage, HostId, McpCaller, McpOpen, PluginManagement, PluginManagementResult, PluginOp,
+    PluginOutcome, RequestId, Resume, SelectionJson, SelectionReason, SetSelection,
+    SpaceManagement, SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode,
+    SpaceManagementResult, TermId, WatchTerminals, PROTOCOL_VERSION,
 };
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeBackend, FakeConfig, ANSWER_WAIT};
+use combined::testing::{write_executable, FakeBackend, FakeConfig, ANSWER_WAIT};
 use common::{request_options, spawn_spec};
 use daemon_support::{
-    combined_command, fake_server, run_to_exit, wait_until, work_dir, BridgeClient, DaemonPaths,
-    ShortTempDir,
+    combined_command, fake_server, run_to_exit, wait_until, work_dir, write_daemon_config,
+    BridgeClient, DaemonPaths, DaemonProcess, ShortTempDir, WireClient,
 };
 use futures::executor::block_on;
 
@@ -491,4 +492,74 @@ fn combined_connect_exits_0_when_the_half_close_reaches_a_socket_the_daemon_alre
     assert!(relayed.iter().all(|byte| *byte == b'x'));
     assert_eq!(errors, "");
     assert_eq!(status.code(), Some(0));
+}
+
+/// The daemon as shipped runs the `combine` beside its own file for a client's plugin request,
+/// on the `daemon.json` it was started with. A stand-in answers as that `combine`.
+#[test]
+fn plugin_management_runs_the_combine_beside_the_daemon() {
+    let scratch = ShortTempDir::new();
+    let bin = scratch.path().canonicalize().unwrap().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let daemon = bin.join("combined");
+    // `install` leaves no writing handle on the copy for another test's child to inherit.
+    let installed = Command::new("/usr/bin/install")
+        .args(["-m", "755", env!("CARGO_BIN_EXE_combined")])
+        .arg(&daemon)
+        .status()
+        .unwrap();
+    assert!(installed.success());
+    let reply = format!(
+        r#"{{"version":{PROTOCOL_VERSION},"outcome":{{"type":"listed","installed":[],"starters":[],"starters_missing":true,"settings_unusable":true}},"digest":null}}"#
+    );
+    write_executable(
+        &bin.join("combine"),
+        &format!(
+            "#!/bin/sh\nhere=${{0%/*}}\nprintf '%s\\n' \"$@\" > \"$here/args\"\n\
+             cat > \"$here/request\"\nprintf '%s\\n' '{reply}'\n"
+        ),
+    );
+
+    let paths = DaemonPaths::in_scratch(&scratch, "a");
+    let config = write_daemon_config(&scratch, &paths, "fake");
+    let mut command = Command::new(&daemon);
+    command.env_clear().env("HOME", scratch.path().join("home"));
+    let mut process =
+        DaemonProcess::spawn_command(&scratch, &paths, command, &["serve", "--config"], &config);
+    process.wait_ready();
+
+    let (mut client, welcome) = WireClient::open(&paths.socket);
+    client.send(&ClientMessage::PluginManagement(PluginManagement {
+        request: RequestId(1),
+        host_id: welcome.host_id,
+        op: PluginOp::List {},
+    }));
+    let answer = loop {
+        if let DaemonMessage::PluginManagementResult(PluginManagementResult { result, .. }) =
+            client.recv()
+        {
+            break result;
+        }
+    };
+    assert_eq!(
+        answer,
+        PluginOutcome::Listed {
+            installed: Vec::new(),
+            starters: Vec::new(),
+            starters_missing: true,
+            settings_unusable: true,
+        },
+        "{}",
+        process.log()
+    );
+    assert_eq!(
+        fs::read_to_string(bin.join("args")).unwrap(),
+        format!("plugin\nhelper\n--config\n{}\n", config.display())
+    );
+    let request: serde_json::Value =
+        serde_json::from_slice(&fs::read(bin.join("request")).unwrap()).unwrap();
+    assert_eq!(
+        request,
+        serde_json::json!({"version": PROTOCOL_VERSION, "action": {"type": "list"}})
+    );
 }

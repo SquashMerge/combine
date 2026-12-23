@@ -27,6 +27,7 @@ use crate::frame::{
 };
 use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, Seq};
 use crate::mcp::Mcp;
+use crate::plugin_management::{PluginManagement, PluginManagementResult};
 use crate::plugins::SpacePlugins;
 use crate::results::LATER_PAGES_MAX;
 use crate::space_management::{SpaceManagement, SpaceManagementResult};
@@ -238,6 +239,7 @@ impl sealed::Sealed for ClientMessage {
                     "list_templates" => Self::ListTemplates(parse::<ListTemplates>(text)?),
                     "spawn_terminal" => Self::SpawnTerminal(parse::<SpawnTerminal>(text)?),
                     "space_management" => Self::SpaceManagement(SpaceManagement::decode(text)?),
+                    "plugin_management" => Self::PluginManagement(PluginManagement::decode(text)?),
                     "get_panel" => Self::GetPanel(parse::<GetPanel>(text)?),
                     "get_panel_result" => Self::GetPanelResult(parse::<GetPanelResult>(text)?),
                     "get_kind" => Self::GetKind(parse::<GetKind>(text)?),
@@ -385,6 +387,9 @@ impl sealed::Sealed for DaemonMessage {
                     "event_emitted" => Self::EventEmitted(EventEmitted::decode(text)?),
                     "space_management_result" => {
                         Self::SpaceManagementResult(SpaceManagementResult::decode(text)?)
+                    }
+                    "plugin_management_result" => {
+                        Self::PluginManagementResult(PluginManagementResult::decode(text)?)
                     }
                     "space_plugins" => Self::SpacePlugins(parse::<SpacePlugins>(text)?),
                     "panel_closed" => Self::PanelClosed(parse::<PanelClosed>(text)?),

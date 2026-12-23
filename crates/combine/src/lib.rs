@@ -1,6 +1,6 @@
 //! The `combine` command line: the `combine mcp` shim that relays an agent's stdio JSON-RPC to
-//! the Combine daemon's MCP channel, `combine approvals`, `combine plugin install` and
-//! `combine trust`.
+//! the Combine daemon's MCP channel, `combine approvals`, `combine plugin install`, `setup` and
+//! `uninstall`, and `combine trust`.
 #![forbid(unsafe_code)]
 
 pub mod ancestry;

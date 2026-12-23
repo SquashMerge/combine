@@ -202,7 +202,8 @@
             },
             "refresh": null,
             "manifestHash": null,
-            "announcement": null
+            "announcement": null,
+            "sourceApproval": {"name": "gh", "scope": {"type": "project", "path": "/work"}}
           }
         },
         {

@@ -13,6 +13,7 @@ import type {
   ResultAnnouncement,
 } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
+import { drawnFirstPage, drive, effectsOf, issue, pageContent, pagedEntry, pagedSummary } from '../fixtures/paging';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 
@@ -551,5 +552,132 @@ describe('dataView', () => {
     expect(text(dataView(initialState(), { kind: 'skipped', reason: 'bad json' }, 'p', NOW).lines)).toEqual([
       "Panel p isn't loaded: bad json",
     ]);
+  });
+
+  it('offers a source review only on a failed plugin panel that names its plugin', () => {
+    const target = { name: 'jira', scope: { type: 'host' } } as const;
+    const line = "This plugin has a source you haven't approved on this host.";
+    const failed = (sourceApproval?: typeof target) => dataView(initialState(), pluginEntry(null, {
+      state: 'failed',
+      error: { code: 'not_approved', message: 'no', line: null, column: null, snippet: null },
+      ...(sourceApproval === undefined ? {} : { plugin: { sourceApproval } }),
+    }), 'p', NOW);
+    expect(failed(target).sourceApproval).toEqual(target);
+    expect(text(failed(target).lines)).toEqual(['no', line]);
+    expect(failed().sourceApproval).toBeNull();
+    expect(text(failed().lines)).toEqual(['no']);
+  });
+
+  it('offers a source review on a failed panel that still has a result', () => {
+    const target = { name: 'jira', scope: { type: 'host' } } as const;
+    const entry = pluginEntry('5', {
+      state: 'failed',
+      error: { code: 'not_approved', message: 'no', line: null, column: null, snippet: null },
+      announce: { mark: 'failed' },
+      plugin: { sourceApproval: target },
+    });
+    const v = view(drawn(['5']), entry);
+    expect([v.state, v.content]).toEqual(['last-run-failed', true]);
+    expect(v.sourceApproval).toEqual(target);
+    expect(text(v.lines)).toEqual(["Couldn't refresh: no", "This plugin has a source you haven't approved on this host."]);
+  });
+});
+
+describe('a paged list whose later pages did not load', () => {
+  const failedCatchUp = (): PanelEntry => ({
+    kind: 'listed',
+    summary: {
+      ...pagedSummary('10'),
+      state: 'failed',
+      error: { code: 'later_page_failed', message: 'page 2 timed out', line: null, column: null, snippet: null },
+    },
+  });
+  const drawnList = () => drawnFirstPage('10', pageContent('10', [issue(1)], 'c2')).state;
+  const sync = (state: DataState, entry: PanelEntry) =>
+    drive(state, { kind: 'sync', entry, session: 1, connected: true, focused: false });
+
+  it('shows a failed catch-up as a load-more problem', () => {
+    const entry = failedCatchUp();
+    const v = dataView(sync(drawnList(), entry).state, entry, 'issues', 1_500);
+    expect([v.state, v.word, v.greyed, v.content, v.retryable]).toEqual(['current', 'Current', false, true, false]);
+    expect(v.lines).toEqual([{ text: "Couldn't load more: page 2 timed out", alert: true }]);
+  });
+
+  it('offers no source review for a failed catch-up', () => {
+    const entry = failedCatchUp();
+    if (entry.kind !== 'listed' || entry.summary.plugin == null) throw new Error('not a plugin panel');
+    entry.summary.plugin.sourceApproval = { name: 'github', scope: { type: 'host' } };
+    const v = dataView(sync(drawnList(), entry).state, entry, 'issues', 1_500);
+    expect([v.state, v.sourceApproval]).toEqual(['current', null]);
+  });
+
+  it('shows one load-more problem at a time', () => {
+    const entry = failedCatchUp();
+    const asked = drive(sync(drawnList(), entry).state, { kind: 'loadMore' });
+    const failed = drive(asked.state, {
+      kind: 'pageRequested', token: effectsOf(asked.effects, 'requestPage')[0]!.token,
+      outcome: { outcome: 'failed', code: 'loader_failed', message: 'exit 1' },
+    });
+    const v = dataView(failed.state, entry, 'issues', 1_500);
+    expect(text(v.lines)).toEqual(["Couldn't load more: exit 1"]);
+  });
+
+  it.each([
+    { name: 'a failed catch-up', loadMoreFails: false, state: 'failed' as const },
+    { name: "a failed Load more's problem", loadMoreFails: true, state: 'validated' as const },
+  ])("shows a replacement's missing page in place of $name", ({ loadMoreFails, state }) => {
+    let before = drawnList();
+    if (loadMoreFails) {
+      const asked = drive(sync(before, pagedEntry('10')).state, { kind: 'loadMore' });
+      before = drive(asked.state, {
+        kind: 'pageRequested', token: effectsOf(asked.effects, 'requestPage')[0]!.token,
+        outcome: { outcome: 'failed', code: 'loader_failed', message: 'exit 1' },
+      }).state;
+    }
+    const entry: PanelEntry = {
+      kind: 'listed',
+      summary: {
+        ...pagedSummary('20', ['21']),
+        state,
+        error: state === 'validated' ? null
+          : { code: 'later_page_failed', message: 'page 2 timed out', line: null, column: null, snippet: null },
+      },
+    };
+    const synced = sync(before, entry);
+    const fetched = drive(synced.state, {
+      kind: 'fetched', token: effectsOf(synced.effects, 'fetchResult')[0]!.token,
+      content: pageContent('20', [issue(1)], 'd2'),
+    });
+    const prepared = drive(fetched.state, {
+      kind: 'prepared', token: fetched.state.plugin.rendering!.token, outcome: { kind: 'view', hasTable: false },
+    });
+    const failed = drive(prepared.state, {
+      kind: 'pageFetchFailed', token: effectsOf(prepared.effects, 'fetchPage')[0]!.token,
+      code: 'result_gone', message: 'gone',
+    });
+
+    const v = dataView(failed.state, entry, 'issues', 1_500);
+
+    expect(text(v.lines)).toEqual(["Couldn't load more: some loaded pages are no longer kept"]);
+  });
+
+  it("says why a replacement wasn't drawn, without greying the list it keeps", () => {
+    const entry = pagedEntry('20', ['21']);
+    const synced = sync(drawnList(), entry);
+    const fetched = drive(synced.state, {
+      kind: 'fetched', token: effectsOf(synced.effects, 'fetchResult')[0]!.token,
+      content: pageContent('20', [issue(1)], 'd2'),
+    });
+    const prepared = drive(fetched.state, {
+      kind: 'prepared', token: fetched.state.plugin.rendering!.token, outcome: { kind: 'view', hasTable: false },
+    });
+    expect(dataView(prepared.state, entry, 'issues', 1_500).pending).toBe(true);
+    const failed = drive(prepared.state, {
+      kind: 'pageFetchFailed', token: effectsOf(prepared.effects, 'fetchPage')[0]!.token,
+      code: 'result_gone', message: 'gone',
+    });
+    const v = dataView(failed.state, entry, 'issues', 1_500);
+    expect([v.state, v.greyed, v.content, v.pending]).toEqual(['current', false, true, false]);
+    expect(text(v.lines)).toEqual(["Couldn't load more: some loaded pages are no longer kept"]);
   });
 });
