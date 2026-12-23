@@ -360,34 +360,48 @@ it('13: raises the steps to a stored line in step 3, and shows it', () => {
 /** One long line in three, so a file's height unwrapped says little of it wrapped. */
 const uneven = (index: number) => ({
   path: `src/file-${index}.ts`,
-  patch: [`index a1a1a1a..b1b1b1b 100644`, '@@ -1,60 +1,60 @@',
-    ...Array.from({ length: 60 }, (_, i) => (i % 3 === 0 ? ` long ${i + 1} ${'x'.repeat(120)}` : ` short ${i + 1}`)),
+  patch: [`index a1a1a1a..b1b1b1b 100644`, '@@ -1,18 +1,18 @@',
+    ...Array.from({ length: 18 }, (_, i) => (i % 3 === 0 ? ` long ${i + 1} ${'x'.repeat(120)}` : ` short ${i + 1}`)),
     ''].join('\n'),
 });
 
 it('7: moves what is in sight by exactly each step up through files not yet measured, wrapped', () => {
-  const sized = sizes();
-  render(show(Array.from({ length: 20 }, (_, i) => uneven(i))));
+  // Short files in a short list: jsdom's boxes take time by the square of the rows mounted.
+  const height = 300;
+  const sized = sizes(NARROW, height);
+  render(show(Array.from({ length: 14 }, (_, i) => uneven(i))));
   settle(sized);
   wrap();
   settle(sized);
-  // Twelve files of sixty lines, none of those above measured wrapped.
-  scroll(12 * 1_110);
+  // Unwrapped a file is 352px and wrapped 784px: ten files down, none of those above measured wrapped.
+  scroll(10 * 352);
   settle(sized);
-  const inSight = () => [...viewport().querySelectorAll<HTMLElement>('.combine-view__diff-row')]
-    .map((element) => ({
-      file: Number(element.closest('li')!.dataset.viewIndex), n: Number(element.dataset.newLine),
-      top: offsetOf(element),
-    }))
-    .filter(({ top }) => top >= 28 && top < HEIGHT - 80)
-    .sort((a, b) => a.top - b.top);
+  /** The highest line wholly in sight under a header: rows are in order, so it is searched for. */
+  const firstInSight = () => {
+    for (const item of viewport().querySelectorAll<HTMLElement>(':scope > ul > li')) {
+      const box = item.getBoundingClientRect();
+      if (box.bottom <= 28 || box.top >= height) continue;
+      const lines = item.querySelectorAll<HTMLElement>('.combine-view__diff-row');
+      let low = 0;
+      let high = lines.length;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (offsetOf(lines[middle]!) >= 28) high = middle;
+        else low = middle + 1;
+      }
+      const line = lines[low];
+      const top = line === undefined ? height : offsetOf(line);
+      if (top < height - 80) return { file: Number(item.dataset.viewIndex), n: Number(line!.dataset.newLine), top };
+    }
+    throw new Error('No line in sight.');
+  };
   const files = new Set<number>();
-  for (let step = 0; step < 80; step += 1) {
-    const [seen] = inSight();
-    files.add(seen!.file);
-    scroll(viewport().scrollTop - 40);
+  for (let step = 0; step < 32; step += 1) {
+    const seen = firstInSight();
+    files.add(seen.file);
+    scroll(viewport().scrollTop - 80);
     settle(sized);
-    expect(offsetOf(lineAt(seen!.file, seen!.n)) - seen!.top, `step ${step}, ${seen!.file}:${seen!.n}`).toBe(40);
+    expect(offsetOf(lineAt(seen.file, seen.n)) - seen.top, `step ${step}, ${seen.file}:${seen.n}`).toBe(80);
   }
-  expect(files.size).toBeGreaterThan(2);
+  expect(files.size).toBeGreaterThan(3);
 });
