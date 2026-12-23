@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
+import { fillsPanel } from '../renderers/view/diffList';
 import type { ViewPaging } from '../renderers/view/LoadMore';
 import { View, type ViewReadiness } from '../renderers/view/View';
 import type { ViewInteraction, ViewVisibilityActions } from '../renderers/view/viewInteraction';
@@ -21,7 +22,7 @@ export interface KindViewActions {
 }
 
 export function KindResultView({
-  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites, privateView,
+  draw, preparing, visible, greyed, openUrlPort, onPrepared, actions, records, paging, sites,
 }: {
   draw: KindDraw;
   preparing: boolean;
@@ -35,7 +36,6 @@ export function KindResultView({
   paging?: ViewPaging;
   /** What the panel keeps for the View's tables and lists across its draws. */
   sites?: ViewSites;
-  privateView?: boolean;
 }) {
   const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -50,16 +50,6 @@ export function KindResultView({
     if (preparing || !visible || element === null) return;
     return attachRenderedLinks(element, openUrlPort);
   }, [openUrlPort, preparing, visible]);
-
-  useLayoutEffect(() => {
-    if (privateView && visible) {
-      for (const patch of content.current?.querySelectorAll<HTMLElement>('.combine-view__diff-body') ?? []) {
-        patch.tabIndex = 0;
-        patch.setAttribute('role', 'region');
-        patch.setAttribute('aria-label', 'Patch');
-      }
-    }
-  }, [privateView, visible, records, draw]);
 
   const committed = useRef({ draw, preparing, visible, openUrlPort, actions, records });
   useLayoutEffect(() => {
@@ -124,6 +114,7 @@ export function KindResultView({
       data-view-phase={preparing ? 'preparing' : 'drawn'}
       data-kind-hash={draw.kind.hash}
       data-greyed={greyed ? 'true' : undefined}
+      data-fill={!preparing && fillsPanel(draw.kind.definition.view) ? 'true' : undefined}
       hidden={!visible}
       inert={preparing}
     >

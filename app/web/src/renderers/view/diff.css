@@ -1,0 +1,331 @@
+/*
+ * A diff. The list is the only vertical scroller, and each file's header sticks to its top: nothing
+ * between the two may set overflow, transform or contain.
+ */
+.combine-view__diff {
+  --diff-x: 0px;
+  --diff-digits: 1;
+  min-inline-size: 0;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.combine-view__diff-header {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  box-sizing: border-box;
+  block-size: 28px;
+  margin: 0;
+  border-bottom: 1px solid var(--control-border);
+  background: var(--raised);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+}
+
+.combine-view__diff-header[data-tall] {
+  block-size: 46px;
+}
+
+.combine-view__diff-header > button {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 8px;
+  inline-size: 100%;
+  block-size: 100%;
+  min-height: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: start;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.combine-view__diff-header > button > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.combine-view__diff-header > button:hover > svg {
+  color: var(--text);
+}
+
+.combine-view__diff-names {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+
+.combine-view__diff-name {
+  display: flex;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.combine-view__diff-path {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+}
+
+.combine-view__diff-from {
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+}
+
+.combine-view__diff-type,
+.combine-view__diff-deletions,
+.combine-view__diff-arrow {
+  color: var(--text-muted);
+}
+
+.combine-view__diff-additions {
+  color: var(--success);
+}
+
+.combine-view__diff-body {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+
+/* Outside a list a diff scrolls itself. */
+.combine-view__diff-body[data-own] {
+  max-block-size: min(24rem, 50vh);
+  overflow: hidden auto;
+}
+
+.combine-view__diff-body > p {
+  margin: 0;
+  padding-inline: 8px;
+  font-family: var(--font-ui);
+}
+
+.combine-view__diff-lines {
+  min-inline-size: 0;
+  font-family: var(--font-mono);
+}
+
+.combine-view__diff-row,
+.combine-view__diff-note {
+  display: grid;
+  grid-template-columns:
+    calc(var(--diff-digits) * 1ch + 8px) calc(var(--diff-digits) * 1ch + 8px) 2ch minmax(0, 1fr) auto;
+  block-size: 18px;
+  white-space: nowrap;
+}
+
+.combine-view__diff-num {
+  padding-inline: 4px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+
+.combine-view__diff-num::before {
+  content: attr(data-n);
+}
+
+.combine-view__diff-sign {
+  font-weight: 700;
+}
+
+.combine-view__diff-sign::before {
+  content: attr(data-s);
+}
+
+.combine-view__diff-code {
+  min-inline-size: 0;
+  padding-inline: 4px;
+  overflow: hidden;
+  overflow: clip;
+}
+
+.combine-view__diff-text {
+  display: inline-block;
+  direction: ltr;
+  unicode-bidi: isolate;
+  tab-size: 4;
+  white-space: pre;
+  vertical-align: top;
+  transform: translateX(var(--diff-x));
+}
+
+.combine-view__diff-chip {
+  margin-inline: 4px;
+  padding-inline: 4px;
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--text);
+  font-family: var(--font-ui);
+  user-select: none;
+}
+
+.combine-view__diff-row[data-kind="added"] { background: var(--diff-added); }
+.combine-view__diff-row[data-kind="removed"] { background: var(--diff-removed); }
+.combine-view__diff-row[data-kind="changed"] { background: var(--diff-changed); }
+
+.combine-view__diff-row[data-kind="added"] > .combine-view__diff-num:first-child {
+  box-shadow: inset 3px 0 0 var(--success);
+}
+
+.combine-view__diff-row[data-kind="removed"] > .combine-view__diff-num:first-child {
+  box-shadow: inset 3px 0 0 var(--text-muted);
+}
+
+.combine-view__diff-row[data-kind="changed"] > .combine-view__diff-num:first-child {
+  box-shadow: inset 3px 0 0 var(--lavender);
+}
+
+.combine-view__diff-row:is([data-kind="added"], [data-kind="removed"], [data-kind="changed"]) > .combine-view__diff-num {
+  color: var(--diff-muted);
+}
+
+.combine-view__diff-note > span {
+  grid-column: 4 / -1;
+  overflow: hidden;
+  padding-inline: 4px;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  text-overflow: ellipsis;
+  user-select: none;
+}
+
+.combine-view__diff-fold {
+  position: relative;
+  display: flex;
+  align-items: center;
+  block-size: 24px;
+  padding-inline: 8px;
+  overflow: hidden;
+  font-family: var(--font-ui);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.combine-view__diff-fold::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  inset-block-start: 50%;
+  border-top: 1px dashed var(--control-border);
+}
+
+.combine-view__diff-fold-label {
+  position: relative;
+  overflow: hidden;
+  padding-inline: 6px;
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+}
+
+.combine-view__diff-fold-label:empty {
+  display: none;
+}
+
+.combine-view__diff-cut {
+  box-sizing: border-box;
+  block-size: 18px;
+  overflow: hidden;
+  padding-inline: 8px;
+  border-top: 1px solid var(--amber);
+  color: var(--amber);
+  font-family: var(--font-ui);
+  line-height: 17px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.combine-view__diff-more {
+  block-size: 28px;
+  margin: 4px 8px;
+}
+
+.combine-view__diff-scroll {
+  position: sticky;
+  inset-block-end: 0;
+  block-size: 10px;
+  overflow: auto hidden;
+  background: var(--surface);
+}
+
+.combine-view__diff-scroll > div {
+  block-size: 1px;
+}
+
+/* Styled, so it stays visible where scrollbars are otherwise overlays. */
+.combine-view__diff-scroll::-webkit-scrollbar {
+  height: 8px;
+}
+
+.combine-view__diff-scroll::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background: var(--control-border);
+}
+
+.combine-view__diff-toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px;
+}
+
+.combine-view__diff-tally {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.combine-view__diff-count {
+  color: var(--text-muted);
+}
+
+.combine-view__diff-status:not(:empty) {
+  margin-left: 8px;
+}
+
+.combine-view__diff-tool {
+  flex: none;
+  justify-content: center;
+  inline-size: 34px;
+  block-size: 28px;
+  padding: 0;
+}
+
+/* A list of files takes the height its panel has left. */
+.combine-view__list-scroll[data-fill] {
+  flex: 1 1 auto;
+  max-block-size: none;
+  min-block-size: 7rem;
+}
+
+/* The active file is marked on its header: the list's fill would cover the tints. */
+.combine-view__list > .combine-view__list-item[data-file]:is([aria-current="true"], [tabindex="0"]) {
+  background: transparent;
+}
+
+.combine-view__list-item[data-file]:is([aria-current="true"], [tabindex="0"]) .combine-view__diff-header {
+  box-shadow: inset 2px 0 0 var(--lavender);
+}
+
+.combine-view__diff-node:focus-visible,
+.combine-view__diff-body:focus-visible {
+  outline: 2px solid var(--lavender);
+  outline-offset: -2px;
+}

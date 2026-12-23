@@ -5,6 +5,7 @@ import {
   placeViewTooltip, VIEW_TOOLTIP_DELAY_MS, VIEW_TOOLTIP_ID,
 } from '../../../src/renderers/view/tooltip';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
+import { geometry as diffGeometry } from '../../support/viewGeometry';
 
 const HEIGHT = 112;
 const ROW = 28;
@@ -257,17 +258,21 @@ describe('AC1', () => {
   });
 
   it.each([
-    ['summary', '.combine-view__diff-summary'],
-    ['paging button', '.combine-view__diff-button:last-child'],
+    ['header button', '.combine-view__diff-header > button'],
+    ['more button', '.combine-view__diff-more'],
   ])('T1: a focused diff %s gets literal tooltip text and Escape restores its description', (_name, selector) => {
+    diffGeometry();
     const literal = '<b title="tip">https://example.test</b>';
     const filler = '😀'.repeat(999 - literal.length);
-    const patch = ['@@ -1,4 +1,4 @@', ' a', ' b', ' c', ' d', ...Array<string>(200).fill('literal')].join('\n');
-    const { container } = render(<>
+    const patch = ['@@ -0,0 +1,600 @@', ...Array<string>(600).fill('+literal')].join('\n');
+    render(<>
       <p id="note">Existing description</p>
-      {show({ node: 'diff', patch: '/patch', tooltip: '/tip' }, [{ patch, tip: literal + filler + 'cut' }])}
+      {show({ node: 'diff', patch: '/patch', path: '/path', tooltip: '/tip' },
+        [{ patch, path: 'src/large.ts', tip: literal + filler + 'cut' }])}
     </>);
     const host = q('.combine-view__diff-node');
+    // A large file starts folded.
+    fireEvent.click(q('.combine-view__diff-header > button'));
     const control = q(selector);
     control.setAttribute('aria-describedby', 'note');
     keyboardFocus(control);
@@ -280,8 +285,8 @@ describe('AC1', () => {
     expect(tip.textContent).toBe(`${literal}${filler}…`);
     expect([...tip.textContent!]).toHaveLength(1_000);
     expect(tip.childElementCount).toBe(0);
-    expect(container.querySelector('[tabindex]')).toBeNull();
-    expect(host.querySelectorAll('summary, button')).toHaveLength(3);
+    expect([...host.querySelectorAll('[tabindex="0"]')]).toEqual([screen.getByRole('region', { name: 'Patch' })]);
+    expect(host.querySelectorAll('button')).toHaveLength(2);
 
     expect(fireEvent.keyDown(control, { key: 'Escape' })).toBe(true);
     expect(screen.queryByRole('tooltip')).toBeNull();

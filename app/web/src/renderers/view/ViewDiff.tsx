@@ -1,136 +1,400 @@
-import { useLayoutEffect, useRef } from 'react';
-import { projectDiffPage } from './diffPatch';
-import type { DiffPage, DiffRow } from './diffPatch';
+/**
+ * One file of a diff: a header, and the lines near the viewport. Numbers and signs are drawn by
+ * CSS from attributes, so the text of a diff is only its code.
+ */
+import { memo, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, ReactElement } from 'react';
+import type { BoundDiff } from './binder';
+import {
+  DiffIcon, DiffRowContext, fileLabel, isRename, LINE_HEIGHT, nearWindow, NO_FOLDS, offsetWithin, openSteps,
+  sizeOf, useDiffCopy, useSelectionEnds, WIDE_WIDTH,
+} from './diffList';
+import type { DiffFolds } from './diffList';
+import { CHUNK_ROWS, displayRows, parseDiff, STEP_ROWS } from './diffModel';
+import type { DiffFile, DisplayRow, LineRow } from './diffModel';
+import './diff.css';
 
-const rowClasses: Record<DiffRow['kind'], string> = {
-  hunk: 'combine-view__diff-hunk',
-  context: 'combine-view__diff-context',
-  addition: 'combine-view__diff-addition',
-  deletion: 'combine-view__diff-deletion',
-  literal: 'combine-view__diff-literal',
-};
+const FOLD_HEIGHT = 24;
+/** The advance of the 12px mono face, for what is sized before it is laid out. */
+const CHARACTER = 7.2;
+const LABEL_LENGTH = 300;
+const CHEVRON_FOLDED = 'M5 3.5L8.5 7 5 10.5';
+const CHEVRON_OPEN = 'M3.5 5L7 8.5 10.5 5';
+const BINARY_NOTE = 'Binary file, contents not shown.';
+const WIDE_CHARACTER =
+  /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]/u;
 
-function textElement<K extends 'span' | 'p' | 'code' | 'summary' | 'button'>(
-  tag: K, className: string, text: string,
-): HTMLElementTagNameMap[K] {
-  const element = document.createElement(tag);
-  element.className = className;
-  element.textContent = text;
-  return element;
+/** The columns a line takes: a tab up to four, a wide character two. */
+function columnsOf(text: string): number {
+  let columns = 0;
+  for (const character of text) {
+    if (character === '\t') columns += 4 - (columns % 4);
+    else columns += WIDE_CHARACTER.test(character) ? 2 : 1;
+  }
+  return columns;
 }
 
-function isolateControl(control: HTMLElement, signal: AbortSignal): void {
-  for (const type of ['click', 'dblclick', 'contextmenu']) {
-    control.addEventListener(type, (event) => event.stopPropagation(), { signal });
+/** Drops whole middle directories until the path fits, and never cuts the file's name. */
+function shortPath(path: string, columns: number): string {
+  if (columnsOf(path) <= columns) return path;
+  const parts = path.split('/');
+  if (parts.length < 3) return path;
+  const [first, ...rest] = parts;
+  for (let from = 1; from < rest.length; from += 1) {
+    const short = `${first}/…/${rest.slice(from).join('/')}`;
+    if (columnsOf(short) <= columns) return short;
   }
-  control.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape') event.stopPropagation();
-  }, { signal });
+  return `…/${parts[parts.length - 1]}`;
 }
 
-function drawRow(row: DiffRow): HTMLDivElement {
-  const line = document.createElement('div');
-  line.classList.add('combine-view__diff-row', rowClasses[row.kind]);
-  line.append(
-    textElement('span', 'combine-view__diff-gutter', row.oldLine === null ? '' : String(row.oldLine)),
-    textElement('span', 'combine-view__diff-gutter', row.newLine === null ? '' : String(row.newLine)),
-    textElement('code', 'combine-view__diff-code', row.text),
-  );
-  return line;
+const rowHeight = (row: DisplayRow): number => (row.type === 'fold' ? FOLD_HEIGHT : LINE_HEIGHT);
+
+const rowText = (row: DisplayRow): string =>
+  row.type === 'line' ? (row.new ?? row.old)?.text ?? '' : row.type === 'plain' ? row.text : '';
+
+function lineLabel(row: LineRow): string {
+  const line = row.new ?? row.old;
+  const side = row.old && row.new ? '' : row.old ? 'old ' : 'new ';
+  const what = row.kind === 'added' ? 'Added, line'
+    : row.kind === 'removed' ? 'Removed, line'
+    : row.kind === 'changed' ? `Changed, ${side}line`
+    : 'Line';
+  const chip = row.chip === null ? '' : `, ${row.chip}`;
+  const room = LABEL_LENGTH - chip.length;
+  return `${`${what} ${line?.n}: ${line?.text}`.slice(0, room)}${chip}`;
 }
 
-function drawPage(body: HTMLDivElement, page: DiffPage, signal: AbortSignal): void {
-  const content = document.createDocumentFragment();
-  for (const block of page.blocks) {
-    if (block.kind !== 'unchanged') {
-      content.append(drawRow(block));
-    } else {
-      const details = document.createElement('details');
-      details.className = 'combine-view__diff-unchanged';
-      const count = block.rows.length;
-      const summary = textElement('summary', 'combine-view__diff-summary',
-        count === 1 ? '1 unchanged line' : `${count} unchanged lines`);
-      isolateControl(summary, signal);
-      details.append(summary);
-      for (const row of block.rows) details.append(drawRow(row));
-      content.append(details);
-    }
-  }
-  body.replaceChildren(content);
+function sign(row: LineRow): string | undefined {
+  if (row.kind === 'added') return '+';
+  if (row.kind === 'removed') return '−';
+  if (row.kind === 'changed') return row.old ? '~−' : '~+';
+  return undefined;
 }
 
-function drawDiff(host: HTMLDivElement, patch: string, truncated?: true): () => void {
-  if (truncated === true) {
-    host.append(textElement('p', 'combine-view__diff-truncated', 'Patch truncated'));
-  }
-  if (patch === '') {
-    host.append(textElement('p', 'combine-view__empty', 'No patch text.'));
-    return () => host.replaceChildren();
-  }
-
-  const headings = document.createElement('div');
-  headings.className = 'combine-view__diff-headings';
-  headings.append(
-    textElement('span', 'combine-view__diff-gutter', 'Old'),
-    textElement('span', 'combine-view__diff-gutter', 'New'),
-    textElement('span', 'combine-view__diff-heading', 'Patch'),
-  );
-  const body = document.createElement('div');
-  body.className = 'combine-view__diff-body';
-  host.append(headings, body);
-
-  let pageIndex = 0;
-  let pageEvents = new AbortController();
-  const first = projectDiffPage(patch, pageIndex);
-  const { pageCount } = first;
-  drawPage(body, first, pageEvents.signal);
-
-  const pagingEvents = new AbortController();
-  if (pageCount > 1) {
-    const pager = document.createElement('div');
-    pager.className = 'combine-view__diff-pager';
-    const previous = textElement('button', 'combine-view__diff-button', 'Previous');
-    const next = textElement('button', 'combine-view__diff-button', 'Next');
-    const status = textElement('span', 'combine-view__diff-status', '');
-    status.setAttribute('role', 'status');
-
-    function updatePager(): void {
-      previous.setAttribute('aria-disabled', String(pageIndex === 0));
-      next.setAttribute('aria-disabled', String(pageIndex === pageCount - 1));
-      status.textContent = `Page ${pageIndex + 1} of ${pageCount}`;
-    }
-
-    function move(delta: number): void {
-      const target = pageIndex + delta;
-      if (target < 0 || target >= pageCount) return;
-      pageIndex = target;
-      pageEvents.abort();
-      pageEvents = new AbortController();
-      drawPage(body, projectDiffPage(patch, pageIndex), pageEvents.signal);
-      updatePager();
-    }
-
-    for (const [button, delta] of [[previous, -1], [next, 1]] as const) {
-      button.type = 'button';
-      isolateControl(button, pagingEvents.signal);
-      button.addEventListener('click', () => move(delta), { signal: pagingEvents.signal });
-    }
-    updatePager();
-    pager.append(previous, status, next);
-    host.append(pager);
-  }
-
-  return () => {
-    pageEvents.abort();
-    pagingEvents.abort();
-    host.replaceChildren();
+function foldText(skipped: number | null, heading: string): { label: string; name: string } {
+  const lines = skipped === null ? null : `${skipped.toLocaleString('en-US')} unchanged ${skipped === 1 ? 'line' : 'lines'}`;
+  return {
+    label: [lines, heading].filter(Boolean).join(' · '),
+    name: [`${lines ?? 'Unchanged lines'} not shown`, heading && `in ${heading}`].filter(Boolean).join(', ')
+      .slice(0, LABEL_LENGTH),
   };
 }
 
-export function ViewDiff({ patch, truncated }: { patch: string; truncated?: true }) {
-  const host = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (host.current !== null) return drawDiff(host.current, patch, truncated);
-  }, [patch, truncated]);
-  return <div className="combine-view__diff" ref={host} />;
+function Row({ row }: { row: DisplayRow }): ReactElement {
+  switch (row.type) {
+    case 'line':
+    case 'plain': {
+      const line = row.type === 'line' ? row : null;
+      return (
+        <div
+          className="combine-view__diff-row"
+          role={line ? 'group' : undefined}
+          aria-label={line ? lineLabel(line) : undefined}
+          data-kind={line ? line.kind : 'plain'}
+          data-old-line={line?.old?.n ?? undefined}
+          data-new-line={line?.new?.n ?? undefined}
+          data-section={row.section === 0 ? undefined : row.section}
+        >
+          <span className="combine-view__diff-num" data-n={line?.old?.n ?? undefined} aria-hidden="true" />
+          <span className="combine-view__diff-num" data-n={line?.new?.n ?? undefined} aria-hidden="true" />
+          <span className="combine-view__diff-sign" data-s={line ? sign(line) : undefined} aria-hidden="true" />
+          <span className="combine-view__diff-code">
+            <span className="combine-view__diff-text">{rowText(row)}</span>
+          </span>
+          {line?.chip != null && <span className="combine-view__diff-chip" aria-hidden="true">{line.chip}</span>}
+        </div>
+      );
+    }
+    case 'fold': {
+      const { label, name } = foldText(row.skipped, row.heading);
+      return (
+        <div className="combine-view__diff-fold" role="group" aria-label={name}>
+          <span className="combine-view__diff-fold-label">{label}</span>
+        </div>
+      );
+    }
+    case 'note':
+      return <div className="combine-view__diff-note"><span>{row.text}</span></div>;
+    case 'cut':
+      return <div className="combine-view__diff-cut"><span>{row.text}</span></div>;
+  }
 }
+
+/** A button of a diff: its pointer and keys reach neither the row nor the View, except Escape. */
+function useControl(press: () => void) {
+  const latest = useRef(press);
+  useLayoutEffect(() => { latest.current = press; });
+  return useCallback((button: HTMLButtonElement | null) => {
+    if (button === null) return;
+    const events = new AbortController();
+    const { signal } = events;
+    for (const type of ['click', 'dblclick', 'contextmenu']) {
+      button.addEventListener(type, (event) => event.stopPropagation(), { signal });
+    }
+    button.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') event.stopPropagation();
+    }, { signal });
+    button.addEventListener('click', () => latest.current(), { signal });
+    return () => events.abort();
+  }, []);
+}
+
+interface Chunk {
+  rows: DisplayRow[];
+  top: number;
+  height: number;
+}
+
+function chunksOf(rows: DisplayRow[]): Chunk[] {
+  const chunks: Chunk[] = [];
+  let top = 0;
+  for (let from = 0; from < rows.length; from += CHUNK_ROWS) {
+    const part = rows.slice(from, from + CHUNK_ROWS);
+    const height = part.reduce((sum, row) => sum + rowHeight(row), 0);
+    chunks.push({ rows: part, top, height });
+    top += height;
+  }
+  return chunks;
+}
+
+const ChunkRows = memo(function ChunkRows({ rows, index }: { rows: DisplayRow[]; index: number }) {
+  return (
+    <div className="combine-view__diff-chunk" data-chunk={index}>
+      {/* By position: a custom record's patch can repeat an address. */}
+      {rows.map((row, at) => <Row key={at} row={row} />)}
+    </div>
+  );
+});
+
+function rowsOf(file: DiffFile, binary: boolean): DisplayRow[] {
+  const rows = displayRows(file, 'one');
+  if (binary && !file.sections.some((section) => section.binary)) {
+    rows.unshift({ type: 'note', section: 0, side: null, text: BINARY_NOTE });
+  }
+  return rows;
+}
+
+export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: BoundDiff; path: string }) {
+  const listed = useContext(DiffRowContext);
+  const root = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const lines = useRef<HTMLDivElement | null>(null);
+  const strip = useRef<HTMLDivElement>(null);
+  const [own, setOwn] = useState<DiffFolds>(NO_FOLDS);
+  const key = node.path || at;
+  const steps = openSteps(listed?.folds ?? own, key, node);
+  const folded = steps === 0;
+
+  /** Where the body starts in its row, the region a diff outside a list scrolls, and its own width. */
+  const [box, setBox] = useState({ bodyTop: 0, width: 0, top: 0, height: 0 });
+  const alone = listed === undefined;
+  const width = listed?.width ?? box.width;
+  const measure = useCallback(() => {
+    const element = root.current;
+    if (element === null) return;
+    const region = body.current;
+    const row = element.closest('li.combine-view__list-item');
+    setBox((old) => {
+      const next = {
+        bodyTop: row !== null && region !== null ? offsetWithin(region, row) : old.bodyTop,
+        width: element.offsetWidth || element.clientWidth,
+        top: alone ? region?.scrollTop ?? 0 : 0,
+        height: alone ? region?.clientHeight ?? 0 : 0,
+      };
+      return next.bodyTop === old.bodyTop && next.width === old.width && next.top === old.top
+        && next.height === old.height ? old : next;
+    });
+  }, [alone]);
+  useLayoutEffect(measure);
+  useLayoutEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const resize = new ResizeObserver(measure);
+    if (root.current !== null) resize.observe(root.current);
+    if (alone && body.current !== null) resize.observe(body.current);
+    return () => resize.disconnect();
+  }, [measure, folded, alone]);
+
+  const bodyTop = listed === undefined ? 0 : box.bodyTop;
+  const near = listed === undefined ? nearWindow(box.top, box.height, 0, Infinity) : listed.near;
+  const estimate = LINE_HEIGHT * Math.max(1, Math.min(sizeOf(node).lines, steps * STEP_ROWS));
+  // Nothing is parsed until the file first comes near the viewport.
+  const entered = useRef(false);
+  if (!folded && near !== null && near.to > near.from && near.to > bodyTop) entered.current ||= near.from < bodyTop + estimate;
+  const parse = entered.current && !folded && node.patch !== '';
+  const file = useMemo(
+    () => (parse ? parseDiff(node.patch, node.truncated === true) : null),
+    [parse, node.patch, node.truncated],
+  );
+  const rows = useMemo(() => (file === null ? null : rowsOf(file, node.binary === true)), [file, node.binary]);
+  const count = rows === null ? 0 : Math.min(rows.length, steps * STEP_ROWS);
+  const shown = useMemo(() => rows?.slice(0, count) ?? null, [rows, count]);
+  const chunks = useMemo(() => (shown === null ? [] : chunksOf(shown)), [shown]);
+  const held = useSelectionEnds(lines, 'data-chunk', !folded);
+  useDiffCopy();
+
+  const content: ReactElement[] = [];
+  let gap = 0;
+  chunks.forEach((chunk, index) => {
+    const mounted = held.includes(index) || (near !== null && near.to > near.from
+      && chunk.top < near.to - bodyTop && chunk.top + chunk.height > near.from - bodyTop);
+    if (!mounted) {
+      gap += chunk.height;
+      return;
+    }
+    if (gap > 0) content.push(<div key={`gap-${index}`} style={{ height: gap }} />);
+    gap = 0;
+    content.push(<ChunkRows key={index} index={index} rows={chunk.rows} />);
+  });
+  if (gap > 0) content.push(<div key="gap-end" style={{ height: gap }} />);
+  const left = rows === null ? 0 : rows.length - count;
+
+  // The longest line by its columns, raised by what has been measured of the mounted ones.
+  const columns = useMemo(() => shown?.reduce((most, row) => Math.max(most, columnsOf(rowText(row))), 0) ?? 0, [shown]);
+  const [measured, setMeasured] = useState(0);
+  const digits = file?.digits ?? 1;
+  const visible = width - 2 * (digits * CHARACTER + 8) - 2 * CHARACTER - 8;
+  const range = width > 0 && shown !== null
+    ? Math.max(0, Math.ceil(Math.max(columns * CHARACTER, measured) + 8 - visible)) : 0;
+
+  const scrolled = useCallback(() => {
+    const offset = strip.current?.scrollLeft ?? 0;
+    root.current?.style.setProperty('--diff-x', `${-offset}px`);
+    listed?.sideways.set(key, offset);
+  }, [listed?.sideways, key]);
+  useLayoutEffect(() => {
+    let longest = 0;
+    for (const text of lines.current?.querySelectorAll<HTMLElement>('.combine-view__diff-text') ?? []) {
+      longest = Math.max(longest, text.scrollWidth);
+    }
+    if (longest > measured) setMeasured(longest);
+  });
+  useLayoutEffect(() => {
+    if (strip.current === null) {
+      root.current?.style.removeProperty('--diff-x');
+      return;
+    }
+    strip.current.scrollLeft = listed?.sideways.get(key) ?? strip.current.scrollLeft;
+    scrolled();
+  }, [range > 0, key]);
+
+  const listen = useCallback((element: HTMLDivElement | null) => {
+    lines.current = element;
+    if (element === null) return;
+    const events = new AbortController();
+    const { signal } = events;
+    // A click that ends a selection of code is not a click on the row.
+    element.addEventListener('click', (event) => {
+      const selection = document.getSelection();
+      if (selection !== null && !selection.isCollapsed && selection.rangeCount > 0
+        && selection.getRangeAt(0).intersectsNode(element)) event.stopPropagation();
+    }, { signal });
+    element.addEventListener('wheel', (event) => {
+      if (strip.current === null || Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return;
+      strip.current.scrollLeft += event.deltaX;
+      event.preventDefault();
+    }, { signal, passive: false });
+    return () => {
+      lines.current = null;
+      events.abort();
+    };
+  }, []);
+
+  const toggle = useControl(() => {
+    const next = folded ? 1 : 0;
+    if (listed !== undefined && root.current !== null) {
+      // WebKit doesn't focus a button on a click, so the row is focused here.
+      root.current.closest<HTMLElement>('li.combine-view__list-item')?.focus({ preventScroll: true });
+      listed.setSteps(key, next, root.current);
+    } else setOwn({ files: new Map([[key, next]]) });
+  });
+  const showMore = useControl(() => {
+    if (listed !== undefined && root.current !== null) listed.setSteps(key, steps + 1, root.current);
+    else setOwn({ files: new Map([[key, steps + 1]]) });
+  });
+  const tabIndex = listed === undefined || listed.active ? undefined : -1;
+
+  const rename = isRename(node);
+  const wide = width >= WIDE_WIDTH;
+  const counted = [
+    node.status,
+    node.additions === undefined ? undefined : `+${node.additions}`,
+    node.deletions === undefined ? undefined : `−${node.deletions}`,
+    node.truncated ? 'partly loaded' : undefined,
+  ];
+  const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), 38);
+  const room = width > 0 ? Math.floor((width - taken) / CHARACTER / (rename && wide ? 2 : 1)) : Infinity;
+  const [status, additions, deletions, partly] = counted;
+  const section = file?.sections[0];
+
+  return (
+    <div
+      className="combine-view__diff"
+      ref={root}
+      data-layout="one"
+      data-path={node.path || undefined}
+      data-old-id={section?.oldId ?? undefined}
+      data-new-id={section?.newId ?? undefined}
+    >
+      {node.path && (
+        <h3 className="combine-view__diff-header" data-tall={rename && !wide ? 'true' : undefined}>
+          <button ref={toggle} type="button" aria-expanded={!folded} aria-label={fileLabel(node, false)}
+            tabIndex={listed === undefined ? undefined : -1}>
+            <DiffIcon d={folded ? CHEVRON_FOLDED : CHEVRON_OPEN} />
+            <span className="combine-view__diff-names">
+              <span className="combine-view__diff-name">
+                {rename && wide && (
+                  <>
+                    <span className="combine-view__diff-path" title={node.old_path}>
+                      {shortPath(node.old_path!, room)}
+                    </span>
+                    <span className="combine-view__diff-arrow">→</span>
+                  </>
+                )}
+                <span className="combine-view__diff-path" title={node.path}>{shortPath(node.path, room)}</span>
+              </span>
+              {rename && !wide && <span className="combine-view__diff-from">{`from ${node.old_path}`}</span>}
+            </span>
+            {status && <span className="combine-view__diff-type">{status}</span>}
+            {additions && <span className="combine-view__diff-additions">{additions}</span>}
+            {deletions && <span className="combine-view__diff-deletions">{deletions}</span>}
+            {partly && <span className="combine-view__diff-type">{partly}</span>}
+          </button>
+        </h3>
+      )}
+      {!folded && (
+        <div
+          ref={body}
+          className="combine-view__diff-body"
+          role="region"
+          aria-label="Patch"
+          tabIndex={listed === undefined || listed.active ? 0 : -1}
+          data-own={listed === undefined ? 'true' : undefined}
+          onScroll={listed === undefined ? measure : undefined}
+        >
+          {node.patch === '' ? (
+            <>
+              {node.binary ? <div className="combine-view__diff-note"><span>{BINARY_NOTE}</span></div>
+                : <p className="combine-view__empty">No patch text.</p>}
+              {node.truncated && displayRows(parseDiff('', true), 'one').map((row, i) => <Row key={i} row={row} />)}
+            </>
+          ) : (
+            <div className="combine-view__diff-lines" ref={listen} style={{ '--diff-digits': digits } as CSSProperties}>
+              {shown === null ? <div style={{ height: estimate }} /> : content}
+            </div>
+          )}
+          {left > 0 && (
+            <button ref={showMore} type="button" tabIndex={tabIndex}
+              className="combine-view__load-more combine-view__diff-more">
+              {`Show ${Math.min(STEP_ROWS, left).toLocaleString('en-US')} more ${left === 1 ? 'line' : 'lines'} (${left.toLocaleString('en-US')} left)`}
+            </button>
+          )}
+        </div>
+      )}
+      {!folded && range > 0 && (
+        <div className="combine-view__diff-scroll" ref={strip} tabIndex={-1} aria-hidden="true" onScroll={scrolled}>
+          <div style={{ width: `calc(100% + ${range}px)` }} />
+        </div>
+      )}
+    </div>
+  );
+});
