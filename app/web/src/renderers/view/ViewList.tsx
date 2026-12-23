@@ -1,6 +1,6 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
-import { emptySite, resolvePlace, scrollCause, selectionReveal } from '../../model/panelView';
+import { emptySite, resolvePlace, scrollCause, selectionReveal, withKeptTop } from '../../model/panelView';
 import type { RowPlace } from '../../model/panelView';
 import { resolvePointer } from './binder';
 import type { BoundItem, BoundNode } from './binder';
@@ -326,10 +326,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const held = hold.current;
     const index = held === null ? undefined : positions.get(held.at);
     if (held === null || index === undefined) return null;
-    return {
-      key: rowKeys[index] ?? null, index, offset: held.offset, left: 0, order: rowKeys,
-      ...(offsets[index]! - held.offset < 1 ? { top: true as const } : {}),
-    };
+    return { key: rowKeys[index] ?? null, index, offset: held.offset, left: 0, order: rowKeys };
   }
 
   function record(place: RowPlace | null): void {
@@ -590,7 +587,10 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
         // A row returned to keeps its own offset, which this height may not have let it reach.
         record(arrived.by === 'index' || arrived.by === 'top' || position.spot === null ? onScreen()
           : { ...position.spot, key: rowKeys[arrived.index] ?? null, index: arrived.index, order: rowKeys });
-      } else if (!returning && position.dirty) record(heldPlace() ?? onScreen());
+      } else if (!returning && position.dirty) {
+        // A new selection shown is where the user now reads.
+        record(chosen && revealHeld ? onScreen() : withKeptTop(heldPlace() ?? onScreen(), memory.read()));
+      }
     }
     if (items.length > 0) adopt(activeIndex);
     const focused = lastFocus.current;

@@ -347,7 +347,6 @@ class SpaceSelections implements SelectionLifecycle {
       // can make this restore's cleanup obsolete; an accepted gesture writes its own value later.
       if (stillApplicable && intent.reason === 'restore') {
         state.values.delete(intent.key);
-        state.resent.delete(intent.key);
         state.owners.delete(intent.key);
         this.ports().save(state.space, intent.key, null);
       }

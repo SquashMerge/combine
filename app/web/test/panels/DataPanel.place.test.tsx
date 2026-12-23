@@ -1075,3 +1075,47 @@ describe('a table read at the very top shows the newest rows when it comes back'
     await waitFor(() => expect(offsetOf(1)).toBe(0));
   });
 });
+
+describe('a table at the very top through a refresh in place', () => {
+  it('more_rows_after_the_refresh_leave_it_at_the_very_top', async () => {
+    const panel = mount(view());
+    await panel.pull(range(1, 40));
+    await grid();
+    readFrom(12);
+    scroll(0);
+    panel.show({ resultId: '20' });
+    await panel.pull([101, ...range(1, 40)], 'more');
+    await waitFor(() => expect(offsetOf(1)).toBe(0));
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await act(async () => panel.port.pageRequests[0]!.resolve({ outcome: 'published', resultId: '21' as DecimalU64 }));
+    panel.show({ later: ['21'] });
+    await panel.pull(range(41, 60));
+    expect(offsetOf(1)).toBe(0);
+    panel.unmount();
+
+    const back = mount(view());
+    await back.pull([102, 101, ...range(1, 40)]);
+    await grid();
+    expect(scroller().scrollTop).toBe(0);
+  });
+
+  it('a_new_selection_revealed_after_the_refresh_is_where_the_panel_is_left', async () => {
+    const panel = mount(view());
+    await panel.pull(range(1, 40));
+    await grid();
+    readFrom(12);
+    scroll(0);
+    panel.show({ resultId: '20' });
+    await panel.pull([101, ...range(1, 40)]);
+    await waitFor(() => expect(offsetOf(1)).toBe(0));
+    panel.show({ held: 30 });
+    expect(inView(30)).toBe(true);
+    const top = scroller().scrollTop;
+    panel.unmount();
+
+    const back = mount(view());
+    await back.pull([101, ...range(1, 40)]);
+    await grid();
+    expect(scroller().scrollTop).toBe(top);
+  });
+});

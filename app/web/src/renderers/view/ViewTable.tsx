@@ -408,11 +408,11 @@ export function ViewTable({ node, path = '', records, factory, pageEnd }: {
         invalidations = undefined;
         displayed = next;
         table.live.update(next.draw, retired, quiet);
-        if ((reveal || wanted) && table.live.syncSelection(true, quiet)) wanted = false;
+        if ((reveal || wanted) && table.live.syncSelection(true, quiet, chosen)) wanted = false;
       } else {
         if (repaint) table.live.setView(undefined, quiet);
         if (hooked && (reveal || wanted || (!repaint && snapshot !== previous))
-          && table.live.syncSelection(reveal || wanted, quiet)) wanted = false;
+          && table.live.syncSelection(reveal || wanted, quiet, chosen)) wanted = false;
       }
       retireDropped(false);
       refreshViewTooltip(host);

@@ -188,6 +188,16 @@ export function resolvePlace(
 }
 
 /**
+ * A position read with no act of the user's is at the very top, or not, as the one the user made
+ * was: rows a refresh adds above the row being read don't take the user off the top.
+ */
+export function withKeptTop(next: RowPlace | null, kept: SiteView | undefined): RowPlace | null {
+  if (next === null || !kept?.moved || kept.place === null) return next;
+  const { top: _top, ...place } = next;
+  return kept.place.top ? { ...place, top: true } : place;
+}
+
+/**
  * What a change of the held selection does to a table or list that keeps a position. One returning
  * to it reveals only a `chosen` value, a new one the app didn't send again, and keeps wanting it
  * until its row is drawn. `quiet` reveals nothing: so is one that is back, for the value sent again

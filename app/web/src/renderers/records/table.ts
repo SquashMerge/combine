@@ -1,4 +1,4 @@
-import { resolvePlace, scrollCause } from '../../model/panelView';
+import { resolvePlace, scrollCause, withKeptTop } from '../../model/panelView';
 import type { RowPlace, SiteAccess } from '../../model/panelView';
 import type { Cell, Column, TableRow } from '../../model/records';
 import type { TableDraw, TableHandle, TableSession, TableSort, TableToolbarSlot } from '../../model/tableSession';
@@ -150,9 +150,10 @@ export interface LiveTable extends TableHandle {
   setView(view?: TableViewState, quiet?: boolean): void;
   /**
    * Update the hooked collection's held selection and retained cell interactions. `quiet` marks the
-   * row without scrolling to it. Returns true when it scrolled to it, or it was already in view.
+   * row without scrolling to it. `chosen` is a new selection, not one sent again: where it is shown
+   * is then where the user reads. Returns true when it scrolled to it, or it was already in view.
    */
-  syncSelection(reveal?: boolean, quiet?: boolean): boolean;
+  syncSelection(reveal?: boolean, quiet?: boolean, chosen?: boolean): boolean;
   focusCollectionRow(matches: (rowId: string) => boolean): boolean;
   focusCollectionControl(): boolean;
 }
@@ -1148,8 +1149,8 @@ export function drawTable(
     if (returning) memory.back();
     // A row returned to keeps its own offset, which this height may not have let it reach. A newer
     // draw records what it shows.
-    record(!returning || found.by === 'index' || found.by === 'top' ? onScreen()
-      : { ...target, key: shownKeys[found.index] ?? null, index: found.index, order: shownKeys });
+    record(withKeptTop(!returning || found.by === 'index' || found.by === 'top' ? onScreen()
+      : { ...target, key: shownKeys[found.index] ?? null, index: found.index, order: shownKeys }, memory.read()));
   }
 
   /** Lays the position out: returns to it, applies it to a new drawing, or records what is shown. */
@@ -1165,7 +1166,7 @@ export function drawTable(
     const first = !placed;
     placed = true;
     if (spot !== null && (returning || first)) restore(spot, returning);
-    else if (dirty) record(onScreen());
+    else if (dirty) record(withKeptTop(onScreen(), memory.read()));
   }
 
   function settle(): void {
@@ -1428,7 +1429,6 @@ export function drawTable(
       // Drawn with another kind: what is on screen stays, so there is nothing to return to.
       memory = next.memory;
       memory.back();
-      ownLayout = '';
       dirty = true;
     }
     draw = next;
@@ -1484,7 +1484,7 @@ export function drawTable(
       layout();
       refresh('update');
     },
-    syncSelection(reveal = true, quiet = false) {
+    syncSelection(reveal = true, quiet = false, chosen = false) {
       if (inactive() || collection === undefined) return false;
       readScroll();
       const changed = syncHeld();
@@ -1493,6 +1493,7 @@ export function drawTable(
       paint(true);
       // A new selection shown to a table still returning is where the user now reads.
       if (revealed && memory?.returning() === true) act();
+      else if (revealed && chosen) record(onScreen());
       else position();
       return revealed;
     },

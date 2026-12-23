@@ -57,7 +57,7 @@ const range = (from: number, to: number) => Array.from({ length: to - from + 1 }
 function summary(id: string, drawing: Drawing, resultId: string, hash = HASH): PanelSummary {
   const base: PanelSummary = {
     id, title: id, renderer: 'records', revision: '1' as DecimalU64, state: 'validated', error: null,
-    createdBy: null, lifetime: 'persistent', plugin: null,
+    createdBy: null, lifetime: id === 'scratch' ? 'scratch' : 'persistent', plugin: null,
   };
   if (drawing === 'native') return base;
   return {
@@ -171,6 +171,12 @@ async function mount({ drawing, port, root = tile('t1', ['rec']), others = [], r
     daemon, layouts, hosts, clients,
     unmount: rendered.unmount,
     listed: () => listed,
+    /** A newer result in place, with these rows. */
+    async refresh(next: number[]) {
+      resultId = String(Number(resultId) + 1);
+      daemon.rows = next;
+      await app.list();
+    },
     async layout(next: LayoutNode = layout) {
       layout = next;
       revision += 1;
@@ -350,7 +356,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  for (const id of ['rec', 'other', 'spare']) forgetPanelView(HOST_A, PATH, id);
+  for (const id of ['rec', 'other', 'spare', 'scratch']) forgetPanelView(HOST_A, PATH, id);
 });
 
 describe('a panel comes back as it was left', () => {
@@ -605,6 +611,72 @@ describe('what a panel stores', () => {
     await save();
     // The table key isn't limited by it.
     expect(stored(next).viewState?.rec).toEqual({ table: expect.anything() });
+    next.unmount();
+  });
+});
+
+describe('a panel at the very top through a refresh in place', () => {
+  const rowsFrom = (...added: number[]) => [...added, ...range(1, 40)];
+
+  /** At the very top when a refresh adds rows above: the old first row stays put. */
+  async function refreshedAtTop(drawing: Drawing) {
+    const app = await mount({ drawing });
+    await scroll(3 * ROW);
+    await scroll(0);
+    await save();
+    await app.refresh(rowsFrom(101, 102));
+    await app.refresh(rowsFrom(103, 101, 102));
+    expect(offsetOf(1)).toBe(0);
+    await save();
+    return app;
+  }
+
+  it.each(['view', 'paged'] as const)('a_%s_shows_the_newest_rows_after_a_new_session', async (drawing) => {
+    const app = await refreshedAtTop(drawing);
+    app.daemon.rows = rowsFrom(104, 103, 101, 102);
+    await app.restartDaemon();
+    expect(reading()).toMatchObject({ text: title(104), offset: 0, top: 0 });
+    app.unmount();
+  });
+
+  it.each(['view', 'paged'] as const)('a_%s_shows_the_newest_rows_after_a_restart', async (drawing) => {
+    const app = await refreshedAtTop(drawing);
+    const next = await restartApp(app, { drawing, rows: rowsFrom(104, 103, 101, 102) });
+    expect(reading()).toMatchObject({ text: title(104), offset: 0, top: 0 });
+    next.unmount();
+  });
+
+  it.each(['view', 'paged'] as const)('a_%s_scrolled_after_the_refresh_keeps_that_row', async (drawing) => {
+    const app = await refreshedAtTop(drawing);
+    await scroll(10 * ROW + 10);
+    const next = await restartApp(app, { drawing, rows: rowsFrom(104, 103, 101, 102) });
+    expect(offsetOf(8)).toBe(-10);
+    next.unmount();
+  });
+
+  it.each(['view', 'paged'] as const)('a_%s_refresh_is_written_once', async (drawing) => {
+    const app = await mount({ drawing });
+    await scroll(3 * ROW);
+    await scroll(0);
+    await save();
+    const before = spaceWrites(app).length;
+    await app.refresh(rowsFrom(101, 102));
+    await save();
+    await save();
+    expect(spaceWrites(app).length - before).toBe(1);
+    app.unmount();
+  });
+});
+
+describe('a panel read in the records modal', () => {
+  it('comes_back_after_an_app_restart', async () => {
+    const options: Options = { drawing: 'native', root: tile('t1', ['rec']), others: ['scratch'] };
+    const app = await mount(options);
+    expect(screen.getByRole('dialog').contains(panel('scratch'))).toBe(true);
+    await scroll(20 * ROW + 10, 'scratch');
+    const next = await restartApp(app, options);
+    expect(screen.getByRole('dialog').contains(panel('scratch'))).toBe(true);
+    expect(offsetOf(21, 'scratch')).toBe(-10);
     next.unmount();
   });
 });

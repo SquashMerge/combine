@@ -800,3 +800,26 @@ describe('a list read at the very top shows the newest rows when it comes back',
     expect(offsetOf(201)).toBe(0);
   });
 });
+
+describe('a list at the very top through a refresh in place', () => {
+  it('a_new_selection_revealed_after_the_refresh_is_where_the_panel_is_left', async () => {
+    const panel = mount();
+    await panel.pull(range(1, 40));
+    await drawnList();
+    readFrom(12);
+    scroll(0);
+    const before = list();
+    panel.show({ resultId: '20' });
+    await panel.pull([101, ...range(1, 40)]);
+    await waitFor(() => expect(list()).not.toBe(before));
+    panel.show({ held: 30 });
+    expect(inView(30)).toBe(true);
+    const top = list().scrollTop;
+    panel.unmount();
+
+    const back = mount();
+    await back.pull([101, ...range(1, 40)]);
+    await drawnList();
+    expect(list().scrollTop).toBe(top);
+  });
+});
