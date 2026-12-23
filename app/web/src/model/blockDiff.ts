@@ -15,27 +15,31 @@ function sharedEnds(a: string, b: string): number {
 
 const wordsOf = (text: string): string[] => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 
-/** Words in common, over all the words of both: right for a few words changed here and there. */
-function sharedWords(a: string, b: string): number {
-  const [ours, theirs] = [wordsOf(a), wordsOf(b)];
-  const left = new Map<string, number>();
-  for (const word of ours) left.set(word, (left.get(word) ?? 0) + 1);
-  let shared = 0;
-  for (const word of theirs) {
-    const count = left.get(word) ?? 0;
-    if (count === 0) continue;
-    left.set(word, count - 1);
-    shared += 1;
-  }
-  return (2 * shared) / Math.max(ours.length + theirs.length, 1);
+function countWords(words: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const word of words) counts.set(word, (counts.get(word) ?? 0) + 1);
+  return counts;
 }
 
-/** 1 for equal texts, 0 for unrelated ones. */
-const similarity = (a: string, b: string): number => Math.max(sharedEnds(a, b), sharedWords(a, b));
+/**
+ * How alike `text` and another are: 1 for equal texts, 0 for unrelated ones. It takes the shared
+ * ends, or the words in common over all the words of both, which are right for a few words changed
+ * here and there. The words of `text` are counted once, for however many others.
+ */
+function likeness(text: string): (other: string) => number {
+  const words = wordsOf(text);
+  const counts = countWords(words);
+  return (other) => {
+    const theirs = wordsOf(other);
+    let shared = 0;
+    for (const [word, count] of countWords(theirs)) shared += Math.min(count, counts.get(word) ?? 0);
+    return Math.max(sharedEnds(text, other), (2 * shared) / Math.max(words.length + theirs.length, 1));
+  };
+}
 
 /** Two texts are one edited when more than this much of them is the same. */
 const EDITED = 0.5;
-/** Shorter texts can be alike by chance, so with nothing around them left they are not taken for one. */
+/** Shorter texts can be alike by chance, so with nothing around them left only an equal one will do. */
 const TELLING = 20;
 
 /** Where each key of `keys` within `[from, to)` is, or -1 for one that is there more than once. */
@@ -113,7 +117,7 @@ export interface Successor {
  * `matches`. A block that is gone is looked for among the new ones between its nearest surviving
  * neighbours: the one whose text is most like its own `text`, else the one in its place when as many
  * came as went. Failing that, the next survivor, then the previous one. With no survivor at all only
- * a text of some length that is much the same will do, else null: it is another document.
+ * the same text, or one of some length that is much the same, will do, else null: it is another document.
  */
 export function successor(
   matches: readonly number[],
@@ -136,11 +140,12 @@ export function successor(
   }
   const survivors = previous.now >= 0 || next.now < matches.length;
   const inPlace = previous.now + (at - previous.was);
+  const alike = likeness(text);
   let best = { index: -1, score: 0 };
   for (let now = previous.now + 1; now < next.now; now += 1) {
     const other = textAfter(now);
-    if (!survivors && Math.min(text.length, other.length) < TELLING) continue;
-    const score = similarity(text, other);
+    if (!survivors && text !== other && Math.min(text.length, other.length) < TELLING) continue;
+    const score = alike(other);
     if (score > best.score || (score === best.score && now === inPlace)) best = { index: now, score };
   }
   if (best.score > EDITED) return { index: best.index, kind: 'edited' };

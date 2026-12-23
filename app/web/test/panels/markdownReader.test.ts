@@ -177,6 +177,15 @@ describe('a newer revision', () => {
     expect(scroller.scrollTop).toBe(0);
   });
 
+  it('stays with its task when every one of a short list is ticked at once', async () => {
+    const list = (box: string) => lines(1, 20).map((line) => `- [${box}] ${line}`).join('\n');
+    const reader = mount();
+    await draw(reader, list(' '));
+    scroll(9 * LINE + 7);
+    await draw(reader, list('x'));
+    expect(topOf(blockSaying('line 10')) - scroller.scrollTop).toBe(-7);
+  });
+
   it('stays with a task that was ticked, and with the next when it went and another came', async () => {
     const list = (...changed: string[]) => [...lines(1, 9).map((l) => `- [ ] ${l}`), ...changed, ...lines(11, 25).map((l) => `- [ ] ${l}`)].join('\n');
     const reader = mount();
@@ -269,6 +278,23 @@ describe('a trackpad bounce', () => {
       expect(at('line 16')).toBe(0);
     });
 
+  it.each([['during it', 65], ['after it', 0]])(
+    'past the end stays with the block at the top edge at rest, when a block comes below that one %s', async (_name, by) => {
+      const reader = mount();
+      await draw(reader, lines(1, 20));
+      bounced(10_000, 65);
+      if (by === 0) {
+        bounce = 0;
+        scroller.dispatchEvent(new Event('scroll'));
+      }
+      await draw(reader, [...lines(1, 17), 'new ×3', ...lines(18, 20)]);
+      bounce = 0;
+      expect(at('line 16')).toBe(0);
+      scroller.dispatchEvent(new Event('scroll'));
+      reader.commit();
+      expect(at('line 16')).toBe(0);
+    });
+
   it('past the start is the very top', async () => {
     const reader = mount();
     await draw(reader, lines(1, 20));
@@ -276,6 +302,11 @@ describe('a trackpad bounce', () => {
     bounced(0, -30);
     bounce = 0;
     await draw(reader, ['new', ...lines(1, 20)]);
+    expect(scroller.scrollTop).toBe(0);
+    bounced(0, -30);
+    await draw(reader, ['newer', 'new', ...lines(1, 20)]);
+    bounce = 0;
+    scroller.dispatchEvent(new Event('scroll'));
     expect(scroller.scrollTop).toBe(0);
   });
 });

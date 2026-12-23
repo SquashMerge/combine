@@ -252,12 +252,13 @@ export class MarkdownReader {
   /** The last block that starts at or above the view's top edge, or the next if that one has ended. */
   private read(): void {
     const { clientHeight, scrollHeight, scrollTop } = this.scroller;
-    // A trackpad's bounce goes past the ends and comes back, so past an end is read as at it.
+    // A trackpad's bounce goes past the ends and comes back, so past an end is read as at it:
+    // both the block looked for at the edge and its offset are the ones it will have at rest.
     this.top = Math.max(0, Math.min(scrollTop, scrollHeight - clientHeight));
     const past = scrollTop - this.top;
     this.place = null;
     if (this.top <= 0 || this.blocks.length === 0) return;
-    const edge = this.scroller.getBoundingClientRect().top;
+    const edge = this.scroller.getBoundingClientRect().top - past;
     let low = 0;
     let high = this.blocks.length;
     while (low < high) {

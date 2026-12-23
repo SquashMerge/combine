@@ -140,28 +140,48 @@ async function wheel(): Promise<void> {
     Math.abs(panel().scrollTop - 900) <= 1 && commits > 50 ? 'ok' : `${panel().scrollTop - 100} px, ${commits} commits`;
 }
 
-/** A trackpad scroll into the end, which bounces, then paragraphs added there. */
-async function bounce(every: number): Promise<void> {
-  const name = `a bounce at the end, ${every === 0 ? 'no re-render' : `re-rendered every ${every} ms`}`;
+/**
+ * A trackpad scroll into the end, which bounces, then a new revision: paragraphs added at the end,
+ * or one put in just below the block at the top edge, once the bounce is over or while the view springs back.
+ */
+async function bounce(every: number, insert: 'at the end' | 'below the edge', during = false): Promise<void> {
+  const name = `a bounce at the end, ${every === 0 ? 'no re-render' : `re-rendered every ${every} ms`}, `
+    + `then text ${insert}${during ? ' while it lasts' : ''}`;
   if (native === undefined) {
     checks[name] = 'not run: no native wheel here';
     return;
   }
-  await show(doc());
+  const short = Array.from({ length: 60 }, (_, i) => `- Short S${i}.`);
+  await show(short.join('\n'));
   await scroll(1e6);
   const end = panel().scrollTop;
+  const edge = topmost(/S\d+\./);
+  const top = at(edge);
+  const n = Number(edge.slice(1, -1));
+  const next = insert === 'at the end' ? [...short, `- ${words.repeat(20)}`]
+    : [...short.slice(0, n + 1), `- ${words.repeat(5)}`, ...short.slice(n + 1)];
   await scroll(end - 200);
   const timer = every === 0 ? undefined : setInterval(() => commit(), every);
   let furthest = 0;
-  const follow = () => { furthest = Math.max(furthest, panel().scrollTop); };
+  let past = () => {};
+  const reached = new Promise<void>((done) => { past = done; });
+  const follow = () => {
+    const now = panel().scrollTop;
+    // Turned back, so the fingers are off: what follows is the bounce alone.
+    if (now < furthest - 1 && now > end + 10) past();
+    furthest = Math.max(furthest, now);
+  };
   panel().addEventListener('scroll', follow);
   native.postMessage('flick');
-  await wait(2_000);
+  await Promise.race([during ? reached : wait(2_000), wait(2_000)]);
+  const drawnAt = panel().scrollTop - end;
+  await show(next.join('\n'));
+  if (during) await wait(1_500);
   clearInterval(timer);
   panel().removeEventListener('scroll', follow);
-  await show(`${doc()}\n\n${words.repeat(9)}\n\n${words.repeat(9)}`);
-  const off = panel().scrollTop - end;
-  checks[name] = Math.abs(off) <= 1 && furthest > end + 5 ? 'ok' : `moved ${off}, bounced ${furthest - end}`;
+  const off = at(edge) - top;
+  checks[name] = Math.abs(off) <= 1 && furthest > end + 5 && (!during || drawnAt > 5) ? 'ok'
+    : `moved ${off}, bounced ${furthest - end}, drawn at ${drawnAt}`;
 }
 
 async function run(): Promise<void> {
@@ -227,7 +247,10 @@ async function run(): Promise<void> {
 
   await focusBelow();
   await wheel();
-  for (const every of [0, 50, 200]) await bounce(every);
+  for (const every of [0, 50, 200]) await bounce(every, 'at the end');
+  for (const every of [0, 50]) await bounce(every, 'below the edge');
+  await bounce(0, 'at the end', true);
+  await bounce(0, 'below the edge', true);
 
   const items = (from: number) => Array.from({ length: 80 }, (_, i) => `- [${(i + from) % 2 ? 'x' : ' '}] item I${i}.${i === 40 ? '\n  - nested' : ''}`).join('\n');
   await show(items(0));

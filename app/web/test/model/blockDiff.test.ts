@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { matchBlocks, successor } from '../../src/model/blockDiff';
 
 const letters = (text: string) => [...text];
@@ -68,5 +68,20 @@ describe('successor', () => {
     ['nothing, when all of it is gone', ['a'], [], 0, null],
   ])('is %s', (_name, before, after, at, expected) => {
     expect(find(before, after, at)).toEqual(expected);
+  });
+
+  it('is the same text, however short, when only the markup of every block changed', () => {
+    const texts = ['one', 'two', 'two', 'six'];
+    const none = [-1, -1, -1, -1];
+    expect(successor(none, 4, 2, 'two', (i) => texts[i] as string)).toEqual({ index: 2, kind: 'edited' });
+    expect(successor(none, 4, 2, '', () => '')).toBeNull();
+  });
+
+  it('reads a long block once, not once for each new one', () => {
+    const split = vi.spyOn(String.prototype, 'match');
+    const long = 'word '.repeat(1_000);
+    successor([-1, -1, -1, 1], 2, 0, long, (i) => `new ${i}`);
+    expect(split.mock.contexts.filter((text) => String(text).length === long.length)).toHaveLength(1);
+    split.mockRestore();
   });
 });
