@@ -157,6 +157,17 @@ impl Shim {
     /// [`Shim::spawn`] with more scripts between `hc` and the shim, outermost first, each a path
     /// below the scratch dir and the arguments `ps` shows after it.
     pub fn spawn_under(server: &PanelServer, env: ShimEnv, under: &[(&str, &[&str])]) -> Shim {
+        Shim::spawn_with(server, env, under, &[])
+    }
+
+    /// [`Shim::spawn_under`] with `vars` added to the cleared environment, as an agent's harness
+    /// sets them for its MCP server.
+    pub fn spawn_with(
+        server: &PanelServer,
+        env: ShimEnv,
+        under: &[(&str, &[&str])],
+        vars: &[(&str, &str)],
+    ) -> Shim {
         std::fs::create_dir_all(&env.home).unwrap();
         std::fs::create_dir_all(&env.cwd).unwrap();
         check_in_scratch(&env.home, &server.dir);
@@ -179,6 +190,7 @@ impl Shim {
             .env_clear()
             .env("HOME", &env.home)
             .env("PWD", &env.cwd)
+            .envs(vars.iter().copied())
             .current_dir(&env.cwd);
         if let Some(id) = &env.terminal_id {
             command.env("HC_TERMINAL_ID", id);

@@ -224,6 +224,32 @@ describe('App stop events for a session with no terminal', () => {
     ).toBeTruthy();
   });
 
+  it('two untitled sessions of one agent have a palette entry each, which stops its own', async () => {
+    const { hostsPort, actions } = await mountApp();
+    act(() => hostsPort.push(withSessions([session('s12'), session('s13')], '2')));
+    await act(async () => {});
+    expect(screen.getAllByText('OpenCode session')).toHaveLength(2);
+    const entries = () =>
+      screen
+        .queryAllByRole('option')
+        .filter((option) => option.querySelector('.label')?.textContent === 'Stop events: OpenCode session');
+    const stopped = () => actions.calls.map((call) => ('terminal' in call ? call.terminal : null));
+
+    openPalette();
+    expect(entries()).toHaveLength(2);
+    fireEvent.click(entries()[1] as Element);
+    await act(async () => {});
+    expect(stopped()).toEqual([{ session: 's13' }]);
+
+    act(() => hostsPort.push(withSessions([session('s12')], '3')));
+    await act(async () => {});
+    openPalette();
+    expect(entries()).toHaveLength(1);
+    fireEvent.click(entries()[0] as Element);
+    await act(async () => {});
+    expect(stopped()).toEqual([{ session: 's13' }, { session: 's12' }]);
+  });
+
   it('sends nothing for a session that left the list under the press', async () => {
     const { hostsPort, actions } = await mountWithSession();
     openPalette();
