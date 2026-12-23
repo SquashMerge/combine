@@ -126,7 +126,7 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
   fireEvent.keyDown(diffTab, { key: ' ' });
   await modal.draw(diff, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: true }],
     { page: { next_cursor: 'page-2', truncated: false } });
-  expect(await screen.findByText('Patch truncated')).toBeTruthy();
+  expect(await screen.findByText('partly loaded')).toBeTruthy();
   expect(screen.queryByText('Mac checks')).toBeNull();
   expect(screen.getByRole('heading', { name: longTitle })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
@@ -148,7 +148,7 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
   await act(async () => modal.port.resultSends.at(-1)!.resolve(result(paged,
     [{ path: 'src/import.ts', patch: '', truncated: false }], { page: { next_cursor: null, truncated: true } }, later)));
   expect(await screen.findByText('src/import.ts')).toBeTruthy();
-  expect(screen.getByText('Patch truncated')).toBeTruthy();
+  expect(screen.getByText('partly loaded')).toBeTruthy();
   fireEvent.click(detailTab);
   await waitFor(() => expect(modal.port.resultSends.at(-1)?.panel).toBe(detail.panel));
   expect(screen.queryByRole('region', { name: 'Patch' })).toBeNull();
@@ -160,6 +160,28 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
     [{ path: 'src/import.ts', patch: '', truncated: false }], { page: { next_cursor: null, truncated: true } }, later)));
   expect(await screen.findByText('src/import.ts')).toBeTruthy();
   expect(modal.port.pageRequests).toHaveLength(1);
+});
+
+it('32a: folds a file in the modal, and names and reaches its Patch region', async () => {
+  const diff = view(2, 'diff', 'combine/diff@1');
+  const modal = renderModal([diff]);
+  await modal.draw(diff, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: false }]);
+  const header = await screen.findByRole('button', { name: 'src/config.ts' });
+  const body = screen.getByTestId('detail-body');
+  const panel = body.querySelector<HTMLElement>('.data-panel')!;
+  // The list is the modal's one scroller, filling the panel.
+  expect([panel.dataset.fill, body.querySelector<HTMLElement>('[data-testid="view-list"]')!.dataset.fill])
+    .toEqual(['true', 'true']);
+  const region = within(body).getByRole('region', { name: 'Patch' });
+  expect(region.tabIndex).toBe(0);
+  act(() => region.focus());
+  expect(document.activeElement).toBe(region);
+  fireEvent.click(header);
+  expect(header.getAttribute('aria-expanded')).toBe('false');
+  expect(within(body).queryByRole('region', { name: 'Patch' })).toBeNull();
+  expect(document.activeElement).toBe(header.closest('li'));
+  fireEvent.click(header);
+  expect(within(body).getByRole('region', { name: 'Patch' }).tabIndex).toBe(0);
 });
 
 it('shows ordinary loading, empty and failed-without-result states without approving', async () => {

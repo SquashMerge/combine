@@ -1,0 +1,509 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import { View } from '../../../src/renderers/view/View';
+import { parseDiff } from '../../../src/renderers/view/diffModel';
+import type { ViewInteraction } from '../../../src/renderers/view/viewInteraction';
+import { geometry } from '../../support/viewGeometry';
+
+vi.mock('../../../src/renderers/view/diffModel', async (original) => {
+  const model = await original<typeof import('../../../src/renderers/view/diffModel')>();
+  return { ...model, parseDiff: vi.fn(model.parseDiff) };
+});
+
+const FILE = {
+  node: 'diff', patch: '/patch', truncated: '/truncated', path: '/path', status: '/status',
+  additions: '/additions', deletions: '/deletions',
+};
+const LIST = { node: 'list', item: FILE };
+const HEIGHT = 600;
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.mocked(parseDiff).mockClear();
+});
+
+/** A patch of one added file: its hunk header and `lines` lines, `lines + 1` physical lines. */
+const added = (lines: number, name = 'line') =>
+  [`@@ -0,0 +1,${lines} @@`, ...Array.from({ length: lines }, (_, i) => `+${name} ${i + 1}`), ''].join('\n');
+
+const file = (index: number, lines = 10, more: Record<string, unknown> = {}) => ({
+  path: `src/file-${index}.ts`, status: 'Added', additions: lines, deletions: 0, patch: added(lines), ...more,
+});
+
+/** The height the stylesheet gives what a row holds, as a browser would measure it. */
+function laidOut(row: HTMLElement): number {
+  const title = row.querySelector('.combine-view__title') === null ? 0 : 20;
+  const header = row.querySelector('h3') === null ? 0 : 28;
+  let height = 0;
+  for (const part of row.querySelector<HTMLElement>('.combine-view__diff-lines')?.children ?? []) {
+    const spacer = parseFloat((part as HTMLElement).style.height);
+    height += Number.isFinite(spacer) ? spacer
+      : [...part.children].reduce((sum, line) => sum + (line.className.endsWith('-fold') ? 24 : 18), 0);
+  }
+  return title + header + height + (row.querySelector('.combine-view__diff-more') === null ? 0 : 36);
+}
+
+function sizes(height = HEIGHT, clamp = false) {
+  return geometry({ height, clamp, size: (_index, row) => laidOut(row) });
+}
+
+function show(records: readonly unknown[], view: unknown = LIST, interaction?: ViewInteraction) {
+  return <View view={view} records={records} nowMs={0} zone={0} interaction={interaction} />;
+}
+
+const viewport = () => screen.getAllByTestId('view-list')[0] as HTMLDivElement;
+const track = () => viewport().querySelector<HTMLUListElement>(':scope > ul')!;
+const items = () => [...track().children] as HTMLLIElement[];
+const row = (index: number) => items().find((item) => Number(item.dataset.viewIndex) === index)!;
+const top = (item: HTMLElement) => parseFloat(item.style.top);
+const header = (index: number) => row(index).querySelector<HTMLButtonElement>('h3 > button')!;
+const lineRows = (root: ParentNode = document.body) => root.querySelectorAll<HTMLElement>('.combine-view__diff-row');
+const lineAt = (index: number, line: number) =>
+  row(index).querySelector<HTMLElement>(`.combine-view__diff-row[data-new-line="${line}"]`);
+const more = (index: number) => row(index).querySelector<HTMLButtonElement>('.combine-view__diff-more');
+
+function scroll(to: number) {
+  viewport().scrollTop = to;
+  fireEvent.scroll(viewport());
+}
+
+function key(element: HTMLElement, name: string): boolean {
+  const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: name });
+  let kept = true;
+  act(() => { kept = element.dispatchEvent(event); });
+  return kept;
+}
+
+it('3: draws headers and spacers for 40 files until the list has a height, then the chunks', () => {
+  const layout = sizes(0);
+  const records = Array.from({ length: 40 }, (_, i) => file(i));
+  render(show(records));
+  expect(items()).toHaveLength(40);
+  expect(screen.getAllByRole('button', { name: /^src\/file-/ })).toHaveLength(40);
+  expect(lineRows()).toHaveLength(0);
+  expect(document.querySelectorAll('.combine-view__diff-chunk')).toHaveLength(0);
+  expect(row(0).querySelector<HTMLElement>('.combine-view__diff-lines > div')!.style.height).toBe(`${11 * 18}px`);
+  expect(parseDiff).not.toHaveBeenCalled();
+
+  layout.dimensions.height = HEIGHT;
+  layout.notify();
+  expect(lineRows(row(0))).toHaveLength(10);
+  expect(top(row(1))).toBe(28 + 10 * 18);
+  // Only files within a viewport of the screen are parsed.
+  expect(vi.mocked(parseDiff).mock.calls.length).toBeGreaterThan(0);
+  expect(vi.mocked(parseDiff).mock.calls.length).toBeLessThan(20);
+});
+
+it('9a: folds and unfolds a small file by its header, adopting and focusing its row', () => {
+  sizes();
+  render(show([file(0), file(1)]));
+  const label = 'src/file-1.ts, added, 10 added, 0 removed';
+  expect(row(1).getAttribute('aria-label')).toBe(label);
+  expect(row(0).tabIndex).toBe(0);
+  fireEvent.click(header(1));
+  expect(header(1).getAttribute('aria-expanded')).toBe('false');
+  expect(row(1).querySelector('.combine-view__diff-body')).toBeNull();
+  expect(row(1).getAttribute('aria-label')).toBe(`${label}, folded`);
+  expect(document.activeElement).toBe(row(1));
+  expect([row(0).tabIndex, row(1).tabIndex]).toEqual([-1, 0]);
+  fireEvent.click(header(1));
+  expect(lineRows(row(1))).toHaveLength(10);
+});
+
+it('9a: folds with Left, unfolds with Right and toggles with Enter and Space', () => {
+  sizes();
+  render(show([file(0), file(1)]));
+  const expanded = () => header(0).getAttribute('aria-expanded');
+  act(() => row(0).focus());
+  for (const [press, after] of [
+    ['ArrowLeft', 'false'], ['ArrowLeft', 'false'], ['ArrowRight', 'true'], ['ArrowRight', 'true'],
+    ['Enter', 'false'], ['Enter', 'true'], [' ', 'false'], [' ', 'true'],
+  ] as const) {
+    expect(key(row(0), press), press).toBe(false);
+    expect(expanded(), press).toBe(after);
+  }
+  key(row(0), 'ArrowDown');
+  expect(document.activeElement).toBe(row(1));
+  // The region and the more button are tab stops for the active file only; the header never is.
+  expect(header(1).tabIndex).toBe(-1);
+  expect([...document.querySelectorAll('[role="region"]')].map((region) => (region as HTMLElement).tabIndex))
+    .toEqual([-1, 0]);
+});
+
+it('9a: leaves a key or a click the View gave an action to that action', () => {
+  sizes();
+  const send = vi.fn();
+  const interaction: ViewInteraction = { enabled: () => true, send };
+  const copy = [{ type: 'copy', value: '/path' }];
+  render(show([file(0)], { node: 'list', item: FILE, on: { click: copy, key: { ArrowLeft: copy } } }, interaction));
+  act(() => row(0).focus());
+  key(row(0), 'ArrowLeft');
+  key(row(0), 'Enter');
+  key(row(0), ' ');
+  expect(header(0).getAttribute('aria-expanded')).toBe('true');
+  expect(send.mock.calls.map(([request]) => request.trigger)).toEqual([
+    { kind: 'key', key: 'ArrowLeft' }, { kind: 'key', key: 'Enter' },
+  ]);
+});
+
+/** A real press: the button takes the focus before its click, as WebKit and Chrome give it. */
+function press(button: HTMLButtonElement) {
+  act(() => button.focus());
+  expect(document.activeElement).toBe(button);
+  fireEvent.click(button, { detail: 1 });
+}
+
+it('9a: hands a pressed header\'s focus to its file row, whose keys then work', () => {
+  sizes();
+  render(show([file(0), file(1)]));
+  press(header(1));
+  expect(header(1).getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(row(1));
+  key(row(1), 'ArrowRight');
+  expect(header(1).getAttribute('aria-expanded')).toBe('true');
+  key(row(1), 'ArrowLeft');
+  expect(header(1).getAttribute('aria-expanded')).toBe('false');
+  key(row(1), 'ArrowUp');
+  expect(document.activeElement).toBe(row(0));
+});
+
+it('9a: hands a pressed more button\'s focus to its file row, and leaves it there for its keys', () => {
+  sizes();
+  render(show([file(0, 1_600)]));
+  press(header(0));
+  press(more(0)!);
+  expect(document.activeElement).toBe(row(0));
+  // Pressed by Enter or Space, a click counts no presses: the button keeps the focus.
+  act(() => more(0)!.focus());
+  fireEvent.click(more(0)!);
+  expect(document.activeElement).toBe(more(0));
+  // The last step takes the button away.
+  fireEvent.click(more(0)!);
+  expect(more(0)).toBeNull();
+  expect(document.activeElement).toBe(row(0));
+});
+
+it('9a: gives the focus back to the row from the sideways strip, and from lines pressed on greyed content', () => {
+  sizes();
+  render(show([file(0, 1, { patch: added(1, 'x'.repeat(300)) })], LIST, { enabled: () => false, send: vi.fn() }));
+  for (const selector of ['.combine-view__diff-scroll', '.combine-view__diff-body']) {
+    const target = row(0).querySelector<HTMLElement>(selector)!;
+    act(() => target.focus());
+    fireEvent.click(selector.endsWith('body') ? lineRows()[0]! : target, { detail: 1 });
+    expect(document.activeElement, selector).toBe(row(0));
+  }
+});
+
+it('9a: folds by its keys on greyed content, which runs no action', () => {
+  sizes();
+  const send = vi.fn();
+  render(show([file(0)], { node: 'list', item: FILE, on: { key: { x: [{ type: 'copy', value: '/path' }] } } },
+    { enabled: () => false, send }));
+  act(() => row(0).focus());
+  key(row(0), 'ArrowLeft');
+  expect(header(0).getAttribute('aria-expanded')).toBe('false');
+  key(row(0), 'Enter');
+  expect(header(0).getAttribute('aria-expanded')).toBe('true');
+  key(row(0), 'x');
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('9a: makes the header a tab stop of the active row where the row is not a lone file', () => {
+  sizes();
+  const view = { node: 'list', item: { node: 'stack', children: [{ node: 'text', value: '/path' }, FILE] } };
+  render(show([file(0, 600), file(1, 600)], view));
+  expect([header(0).tabIndex, header(1).tabIndex]).toEqual([0, -1]);
+  expect(header(0).getAttribute('aria-expanded')).toBe('false');
+  act(() => header(0).focus());
+  // A button's Enter and Space reach it as a click, and leave the focus on it.
+  fireEvent.click(header(0));
+  expect(header(0).getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement).toBe(header(0));
+});
+
+it('11: measures the sideways range anew when a file\'s lines change', () => {
+  sizes();
+  vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockImplementation(function (this: Element) {
+    return this.classList.contains('combine-view__diff-text') ? this.textContent!.length * 20 : 0;
+  });
+  const { rerender } = render(show([file(0, 1, { patch: added(1, 'x'.repeat(150)) })]));
+  const range = () => parseFloat(
+    /\+ (\d+)px/.exec(row(0).querySelector<HTMLElement>('.combine-view__diff-scroll > div')?.style.width ?? '')?.[1] ?? '0',
+  );
+  expect(range()).toBeGreaterThan(2_000);
+  rerender(show([file(0, 1, { patch: added(1, 'x'.repeat(60)) })]));
+  expect(range()).toBeGreaterThan(0);
+  expect(range()).toBeLessThan(1_000);
+});
+
+it('10: leaves a large file folded and never parses it', () => {
+  sizes();
+  render(show([file(0), file(1, 501), file(2, 499)]));
+  expect(header(1).getAttribute('aria-expanded')).toBe('false');
+  expect(row(1).querySelector('.combine-view__diff-body')).toBeNull();
+  expect(header(2).getAttribute('aria-expanded')).toBe('true');
+  expect(vi.mocked(parseDiff).mock.calls.some(([patch]) => patch.startsWith('@@ -0,0 +1,501 @@'))).toBe(false);
+});
+
+it('11: opens a large file 500 lines at a time, mounting only the lines near the viewport', () => {
+  sizes();
+  render(show([file(0, 1_600)]));
+  fireEvent.click(header(0));
+  expect(more(0)!.textContent).toBe('Show 500 more lines (1,100 left)');
+  expect(lineRows().length).toBeLessThanOrEqual(200);
+  fireEvent.click(more(0)!);
+  expect(more(0)!.textContent).toBe('Show 500 more lines (600 left)');
+  fireEvent.click(more(0)!);
+  fireEvent.click(more(0)!);
+  expect(more(0)).toBeNull();
+  for (const at of [0, 5_000, 14_000, 27_000]) {
+    scroll(at);
+    // A viewport either side, in whole chunks of 100 rows.
+    expect(lineRows().length, `${at}`).toBeLessThanOrEqual(400);
+    expect(lineAt(0, Math.floor(at / 18) + 1), `${at}`).not.toBeNull();
+    const spacers = [...row(0).querySelector('.combine-view__diff-lines')!.children] as HTMLElement[];
+    const height = spacers.reduce((sum, part) => sum + (part.style.height ? parseFloat(part.style.height)
+      : part.children.length * 18), 0);
+    expect(height).toBe(1_600 * 18);
+  }
+});
+
+/** A header and 100 lines. A file never parsed is estimated a line taller, for its hunk header. */
+const fileHeight = 28 + 100 * 18;
+
+it('12: puts the header of a file folded from under it at the top, with unmounted files', () => {
+  sizes();
+  const records = Array.from({ length: 30 }, (_, i) => file(i, 100));
+  render(show(records));
+  expect(items().length).toBeLessThan(30);
+  scroll(3 * fileHeight + 900);
+  const height = parseFloat(track().style.height);
+  const start = top(row(3));
+  expect(viewport().scrollTop).toBeGreaterThan(start);
+  fireEvent.click(header(3));
+  expect(viewport().scrollTop).toBe(top(row(3)));
+  // The body is gone at once; a neighbour parsed by the move may also lose its estimated line.
+  expect(parseFloat(track().style.height)).toBeLessThanOrEqual(height - 100 * 18);
+  expect(parseFloat(track().style.height)).toBeGreaterThanOrEqual(height - 103 * 18);
+});
+
+it('12: folds and unfolds all files mid-file, with the scroll range right at once', () => {
+  sizes();
+  const records = Array.from({ length: 30 }, (_, i) => file(i, 100));
+  render(show(records));
+  scroll(3 * fileHeight + 900);
+  fireEvent.click(screen.getByRole('button', { name: 'Fold all files' }));
+  expect(track().style.height).toBe(`${30 * 28}px`);
+  // Nothing is left to scroll to past the last header, so the file's own is the nearest the top.
+  expect(viewport().scrollTop).toBe(Math.min(3 * 28, 30 * 28 - HEIGHT));
+  expect(lineRows()).toHaveLength(0);
+  fireEvent.click(screen.getByRole('button', { name: 'Unfold all files' }));
+  expect(parseFloat(track().style.height)).toBeGreaterThanOrEqual(30 * fileHeight);
+  expect(parseFloat(track().style.height)).toBeLessThanOrEqual(30 * (fileHeight + 18));
+  expect(screen.getByRole('button', { name: 'Fold all files' })).toBeTruthy();
+  expect(screen.getByText('30 files')).toBeTruthy();
+});
+
+/** 100 files, far more than fill the panel folded, with the reader taken to the 41st's header. */
+function atFortieth() {
+  sizes(HEIGHT, true);
+  render(show(Array.from({ length: 100 }, (_, i) => file(i, 100))));
+  // Twice: the first move mounts and measures the rows that place the file.
+  for (let pass = 0; pass < 2; pass += 1) scroll(40 * fileHeight);
+  scroll(top(row(40)));
+}
+
+const foldAll = () => fireEvent.click(screen.getByRole('button', { name: 'Fold all files' }));
+
+it('12: folds one file from under its header, then all, and keeps that file at the top', () => {
+  atFortieth();
+  scroll(top(row(40)) + 900);
+  fireEvent.click(header(40));
+  expect(viewport().scrollTop).toBe(top(row(40)));
+  foldAll();
+  expect(viewport().scrollTop).toBe(40 * 28);
+  expect(top(row(40))).toBe(40 * 28);
+});
+
+it('12: folds all with a file\'s header exactly at the top, and keeps that file there', () => {
+  atFortieth();
+  expect(viewport().scrollTop).toBe(top(row(40)));
+  foldAll();
+  expect(viewport().scrollTop).toBe(40 * 28);
+  expect(top(row(40))).toBe(40 * 28);
+});
+
+it('16: says at once that a cut file is partly loaded, and draws the cut row after the last step', () => {
+  sizes();
+  render(show([file(0, 700, { truncated: true })]));
+  expect(header(0).textContent).toContain('partly loaded');
+  fireEvent.click(header(0));
+  scroll(500 * 18);
+  expect(lineAt(0, 500)).not.toBeNull();
+  expect(document.querySelector('.combine-view__diff-cut')).toBeNull();
+  // 700 lines and the cut row: one more step.
+  expect(more(0)!.textContent).toBe('Show 201 more lines (201 left)');
+  fireEvent.click(more(0)!);
+  scroll(700 * 18);
+  expect(document.querySelector('.combine-view__diff-cut')!.textContent)
+    .toBe("Patch cut here. The rest of this file wasn't loaded.");
+});
+
+it('29: keeps the active file\'s row mounted when off screen, without its body', () => {
+  sizes();
+  render(show(Array.from({ length: 30 }, (_, i) => file(i, 100))));
+  act(() => row(0).focus());
+  expect(lineRows(row(0)).length).toBeGreaterThan(0);
+  scroll(20 * fileHeight);
+  expect(row(0)).toBeTruthy();
+  expect(row(0).tabIndex).toBe(0);
+  expect(row(0).querySelector('.combine-view__diff-chunk')).toBeNull();
+  expect(lineRows(row(20)).length).toBeGreaterThan(0);
+});
+
+function select(from: Node, to: Node, start = 0, end = to.textContent!.length) {
+  act(() => {
+    document.getSelection()!.setBaseAndExtent(from, start, to, end);
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+}
+
+const code = (element: HTMLElement) => element.querySelector('.combine-view__diff-text')!.firstChild!;
+
+function copied(target: Node): string | undefined {
+  let text: string | undefined;
+  const event = new Event('copy', { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'clipboardData', { value: { setData: (_type: string, data: string) => { text = data; } } });
+  act(() => { target.dispatchEvent(event); });
+  expect(event.defaultPrevented).toBe(text !== undefined);
+  return text;
+}
+
+it('30: copies the code of a selection, never its numbers, signs or notes', () => {
+  sizes();
+  const patch = ['@@ -4,3 +4,3 @@', ' one', '-two', '+2', '\\ No newline at end of file', ' three', ''].join('\n');
+  render(show([file(0, 1, { patch })]));
+  const rows = lineRows();
+  select(code(rows[0]!), code(rows[3]!), 1, 3);
+  expect(copied(code(rows[0]!))).toBe('ne\ntwo\n2\nthr');
+  act(() => document.getSelection()!.removeAllRanges());
+  expect(copied(code(rows[0]!))).toBeUndefined();
+});
+
+it('30: copies as the browser does when neither end of the selection is inside a diff', () => {
+  sizes();
+  const outside = [document.createElement('p'), document.createElement('p')] as const;
+  outside[0].textContent = 'above the panel';
+  outside[1].textContent = 'below the panel';
+  document.body.prepend(outside[0]);
+  render(show([file(0, 2)]));
+  document.body.append(outside[1]);
+  select(outside[0].firstChild!, outside[1].firstChild!);
+  expect(copied(outside[0])).toBeUndefined();
+  act(() => document.getSelection()!.selectAllChildren(document.body));
+  expect(copied(document.body)).toBeUndefined();
+  // One end inside is enough.
+  select(code(lineRows()[1]!), outside[1].firstChild!);
+  expect(copied(code(lineRows()[1]!))).toBe('line 2');
+  for (const element of outside) element.remove();
+});
+
+it('30: keeps the rows and chunks at a selection\'s ends mounted, and lets the buttons work', () => {
+  sizes();
+  const send = vi.fn();
+  const interaction: ViewInteraction = { enabled: () => true, send };
+  const copy = [{ type: 'copy', value: '/path' }];
+  render(show([file(0, 1_600), ...Array.from({ length: 20 }, (_, i) => file(i + 1, 100))],
+    { node: 'list', item: FILE, on: { click: copy } }, interaction));
+  fireEvent.click(header(0));
+  const first = lineAt(0, 1)!;
+  select(code(first), code(lineAt(0, 3)!));
+  // A click that ends a selection is not a click on the row.
+  fireEvent.click(first);
+  expect(send).not.toHaveBeenCalled();
+  scroll(28 + 499 * 18);
+  expect(first.isConnected).toBe(true);
+  expect(lineAt(0, 101)).toBeNull();
+  expect(lineAt(0, 499)).not.toBeNull();
+  fireEvent.click(more(0)!);
+  expect(more(0)!.textContent).toBe('Show 500 more lines (600 left)');
+  fireEvent.click(header(0));
+  expect(header(0).getAttribute('aria-expanded')).toBe('false');
+  fireEvent.click(header(0));
+
+  scroll(28 + 500 * 18 + 36);
+  const held = lineAt(1, 1)!;
+  select(code(held), code(held));
+  scroll(top(row(1)) + 15 * fileHeight);
+  expect(row(1)).toBeTruthy();
+  expect(held.isConnected).toBe(true);
+  act(() => {
+    document.getSelection()!.removeAllRanges();
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  expect(held.isConnected).toBe(false);
+  send.mockClear();
+  fireEvent.click(lineRows()[0]!);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it('30: keeps a control\'s click and keys from the row, but not Escape', () => {
+  sizes();
+  const send = vi.fn();
+  const select = [{ type: 'select', value: '/path' }];
+  render(show([file(0, 600)], { node: 'list', item: FILE, on: { click: select, double_click: select, context_menu: select } },
+    { enabled: () => true, send }));
+  const bubbled = vi.fn();
+  for (const type of ['click', 'dblclick', 'contextmenu', 'keydown']) viewport().addEventListener(type, bubbled);
+  fireEvent.click(header(0));
+  for (const control of [header(0), more(0)!]) {
+    fireEvent.doubleClick(control);
+    fireEvent.contextMenu(control);
+    fireEvent.keyDown(control, { key: 'Enter' });
+    fireEvent.keyDown(control, { key: ' ' });
+    expect(bubbled).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(control, { key: 'Escape' })).toBe(true);
+    expect(bubbled).toHaveBeenCalledTimes(1);
+    bubbled.mockClear();
+  }
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('34: fills the panel under a toolbar for a root list of files in sections', () => {
+  sizes();
+  const view = { node: 'list', item: { node: 'section', title: '/path', collapsible: false, children: [FILE] } };
+  const { container } = render(show([file(0), file(1)], view));
+  expect(viewport().dataset.fill).toBe('true');
+  expect(viewport().previousElementSibling!.className).toBe('combine-view__diff-toolbar');
+  expect(viewport().firstElementChild).toBe(track());
+  expect(screen.getByText('2 files')).toBeTruthy();
+  expect(container.querySelectorAll('h2.combine-view__title')).toHaveLength(2);
+  expect(row(0).getAttribute('aria-label')).toContain('src/file-0.ts');
+  expect(container.querySelector('[data-own]')).toBeNull();
+});
+
+it('34: puts the panel\'s status on the toolbar, with words for files still to load', () => {
+  sizes();
+  const detach = vi.fn();
+  const attach = vi.fn((_slot: HTMLElement) => detach);
+  const sites = { site: () => undefined, keyAt: () => null, status: { attach } };
+  const { unmount } = render(<View view={LIST} records={[file(0)]} nowMs={0} zone={0} sites={sites} />);
+  const slot = attach.mock.calls[0]![0];
+  expect(slot.closest('.combine-view__diff-toolbar')!.textContent).toBe('1 file');
+  expect(slot.dataset.loadedCopy).toBe('More files can be loaded.');
+  unmount();
+  expect(detach).toHaveBeenCalled();
+});
+
+it('34: gives the same list below the root its cap, no toolbar and no scroller inside a row', () => {
+  sizes();
+  const inner = { node: 'list', item: { node: 'section', title: '/path', collapsible: false, children: [FILE] } };
+  const { container } = render(show([file(0), file(1)], { node: 'stack', children: [inner] }));
+  expect(viewport().hasAttribute('data-fill')).toBe(false);
+  expect(container.querySelector('.combine-view__diff-toolbar')).toBeNull();
+  expect(lineRows(row(0))).toHaveLength(10);
+  expect(container.querySelector('[data-own]')).toBeNull();
+  fireEvent.click(header(0));
+  expect(header(0).getAttribute('aria-expanded')).toBe('false');
+});

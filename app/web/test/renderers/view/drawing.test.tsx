@@ -10,6 +10,7 @@ import { useMarkdown } from '../../../src/renderers/view/markdown';
 import { validateBoundInputs } from '../../../src/renderers/view/validate';
 import { View } from '../../../src/renderers/view/View';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
+import { geometry } from '../../support/viewGeometry';
 
 vi.mock(import('../../../src/renderers/lazy'), { spy: true });
 vi.mock(import('../../../src/renderers/view/markdown'), { spy: true });
@@ -52,6 +53,35 @@ function tableViewport() {
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(600);
 }
 
+/** The code a fixture's patch holds: no hunk header or line prefix. Without a hunk, a line is whole. */
+function codeOf(patch: string): string[] {
+  const lines = patch.replaceAll('\r\n', '\n').split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  const hunks = lines.some((line) => line.startsWith('@@'));
+  return lines.filter((line) => !line.startsWith('@@'))
+    .map((line) => (hunks ? line.slice(1) : line));
+}
+
+/** The diff an item draws alone, bare or as a section's only child. */
+function fileOf(item: BoundNode) {
+  const only = item.node === 'section' && item.children.length === 1 ? item.children[0]! : item;
+  return only.node === 'diff' ? only : null;
+}
+
+function filesList(node: BoundNode): boolean {
+  return node.node === 'list' && node.items.length > 0 && node.items.every(({ item }) => fileOf(item) !== null);
+}
+
+/** The height a list gives a row nothing has measured: a diff's header and patch lines, else 28. */
+function estimate(item: BoundNode): number {
+  const node = fileOf(item);
+  if (node === null) return 28;
+  const lines = node.patch.split('\n').length - (node.patch.endsWith('\n') ? 1 : 0);
+  // At this width a rename keeps its old path on a second header line.
+  const header = !node.path ? 0 : node.old_path && node.old_path !== node.path ? 46 : 28;
+  return header + 18 * Math.max(1, lines);
+}
+
 function verify(node: BoundNode, root: Element, covered: Set<string>): void {
   covered.add(node.node);
   function children(parent: Element, expected: BoundNode[]) {
@@ -76,16 +106,22 @@ function verify(node: BoundNode, root: Element, covered: Set<string>): void {
       expect(root.textContent).toBe(node.text);
       break;
     case 'list': {
+      // A root list of files sits under its toolbar.
+      if (filesList(node)) {
+        expect(root.previousElementSibling?.className).toBe('combine-view__diff-toolbar');
+      }
       expect(root.className).toBe('combine-view__list-scroll');
       const track = root.firstElementChild!;
       expect(track.localName).toBe('ul');
       expect(track.getAttribute('role')).toBe('list');
       expect(track.children).toHaveLength(node.items.length);
+      let top = 0;
       node.items.forEach(({ item }, i) => {
         const li = track.children[i] as HTMLElement;
         expect(li.localName).toBe('li');
         expect(li.tabIndex).toBe(i === 0 ? 0 : -1);
-        expect(li.style.top).toBe(`${i * 28}px`);
+        expect(li.style.top).toBe(`${top}px`);
+        top += estimate(item);
         children(li, [item]);
       });
       break;
@@ -114,17 +150,16 @@ function verify(node: BoundNode, root: Element, covered: Set<string>): void {
     }
     case 'diff': {
       expect(root.className).toBe('combine-view__diff-node');
-      const patch = root.firstElementChild!;
-      expect(patch.className).toBe('combine-view__diff');
-      expect(patch.querySelector('.combine-view__diff-truncated')?.textContent)
-        .toBe(node.truncated ? 'Patch truncated' : undefined);
+      const file = root.firstElementChild!;
+      expect(file.className).toBe('combine-view__diff');
+      expect(file.querySelector('.combine-view__diff-path')?.textContent).toBe(node.path || undefined);
+      expect(file.querySelector('.combine-view__diff-cut') !== null).toBe(node.truncated === true);
       if (node.patch === '') {
-        expect(patch.querySelector('.combine-view__empty')?.textContent).toBe('No patch text.');
+        expect(file.querySelector(node.binary ? '.combine-view__diff-note' : '.combine-view__empty')?.textContent)
+          .toBe(node.binary ? 'Binary file, contents not shown.' : 'No patch text.');
       } else {
-        const lines = [...patch.querySelectorAll('code')].map((code) => code.textContent);
-        const expected = node.patch.replaceAll('\r\n', '\n').split('\n');
-        if (expected.at(-1) === '') expected.pop();
-        expect(lines).toEqual(expected);
+        expect([...file.querySelectorAll('.combine-view__diff-code')].map((code) => code.textContent))
+          .toEqual(codeOf(node.patch));
       }
       break;
     }
@@ -179,6 +214,9 @@ function expectStep2(errors: readonly ViewError[]) {
 }
 
 it('draws exactly the fourteen core nodes from the shared binder fixtures', async () => {
+  // A diff draws its lines once the region or list holding it has a height.
+  // Its rows measure nothing, so each stays at its estimate.
+  geometry({ observe: false, height: 140, width: 600, size: () => 0 });
   tableViewport();
   const covered = new Set<string>();
   for (const { name, view, records, inputs, expected } of fixtures) {
@@ -195,8 +233,8 @@ it('draws exactly the fourteen core nodes from the shared binder fixtures', asyn
       await waitFor(() => {
         expect(container.querySelector('[role="status"]:not(.records-count)'), name).toBeNull();
       });
-      expect(container.children).toHaveLength(1);
-      verify(tree, container.firstElementChild!, covered);
+      expect(container.children).toHaveLength(filesList(tree) ? 2 : 1);
+      verify(tree, container.lastElementChild!, covered);
     }
     unmount();
   }
@@ -661,7 +699,7 @@ it.each(['Markdown', 'table'])('D6a: prepares only authored siblings and remains
   expect(ready.mock.lastCall).toEqual([{ status: 'ready', empty: false, hasTable: true }]);
   expect(container.childElementCount).toBe(0);
   rerender(draw(false));
-  expect(screen.getByText('+Do not prepare **as Markdown**').localName).toBe('code');
+  expect(screen.getByText('Do not prepare **as Markdown**').localName).toBe('span');
   expect(screen.getByText('Prepared Markdown').localName).toBe('p');
   expect(within(screen.getByRole('grid')).getByText('src/main.ts')).toBeTruthy();
   expect(new Set(vi.mocked(useMarkdown).mock.calls.map(([batch]) => batch)).size).toBe(1);

@@ -66,7 +66,7 @@ function glyph(shape: GlyphShape): SVGSVGElement {
 function build(slot: HTMLElement): Painted {
   const loadedText = document.createTextNode('');
   const loaded = span('data-panel-loaded');
-  loaded.title = LOADED_ROWS_COPY;
+  loaded.title = slot.dataset.loadedCopy ?? LOADED_ROWS_COPY;
   loaded.append(separator(), loadedText);
   const summary = span('data-panel-toolbar-status');
   const word = span('data-panel-word');
