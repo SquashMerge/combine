@@ -142,7 +142,7 @@ async function both(drawing: Drawing) {
   const onClose = vi.fn();
   let table: unknown = null;
   let view: unknown = null;
-  const shown = { tile: true, modal: false, inert: false, hidden: false, resultId: '10' };
+  const shown = { tile: true, modal: false, hidden: false, resultId: '10' };
   const panel = (): PanelSummary => drawing === 'native' ? summary
     : { ...pagedSummary(shown.resultId), id: 'rec', title: 'Findings' };
   const stored = () => ({
@@ -153,7 +153,7 @@ async function both(drawing: Drawing) {
   });
   const tree = () => (
     <>
-      <div data-where="tile" inert={shown.inert} data-hidden={shown.hidden ? '' : undefined}>
+      <div data-where="tile" data-hidden={shown.hidden ? '' : undefined}>
         {shown.tile && (
           <DataPanel hostId={HOST} space="/work" panelId="rec" focused={false}
             entry={{ kind: 'listed', summary: panel() }} session={1} connected port={port} {...stored()} />
@@ -178,6 +178,11 @@ async function both(drawing: Drawing) {
     async show(next: Partial<typeof shown>) {
       Object.assign(shown, next);
       act(rerender);
+      await flush();
+    },
+    /** The shell around the tile turns inert, or live again, with no render of the tile. */
+    async inert(on: boolean) {
+      act(() => void document.querySelector('[data-where="tile"]')!.toggleAttribute('inert', on));
       await flush();
     },
   };
@@ -259,11 +264,14 @@ describe('the records modal and a tile of one panel', () => {
   it.each(CASES)('an_idle_tile_does_not_overwrite_the_modals_place ($drawing, $tile, after $how)', async ({ drawing, tile, how }) => {
     const app = await both(drawing);
     if (tile === 'moved') await readFrom('tile', 10);
-    await app.show({ modal: true, inert: how !== 'a resize' });
+    if (how !== 'a resize') await app.inert(true);
+    // The tile renders while inert, so it draws again once it is live.
+    await app.show({ modal: true });
     await readFrom('modal', 25);
     await tick(500);
-    await app.show({ modal: false, inert: false });
+    await app.show({ modal: false });
     if (how === 'a resize') await resize(140);
+    else await app.inert(false);
     await tick(500);
     await app.show({ tile: false });
     await app.show({ tile: true });

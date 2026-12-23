@@ -356,8 +356,8 @@ afterEach(() => {
 describe('a panel comes back as it was left', () => {
   it.each(Object.keys(WAYS))('view_table_comes_back_after_%s', (way) => comesBack('view', way));
   it.each(Object.keys(WAYS))('native_table_comes_back_after_%s', (way) => comesBack('native', way));
-  it.each(Object.keys(WAYS).flatMap((way) => [['paged', way], ['unpaged', way]] as const))(
-    'list_comes_back_after_%s_%s', (drawing, way) => comesBack(drawing, way),
+  it.each(Object.keys(WAYS).flatMap((way) => [[way, 'paged'], [way, 'unpaged']] as const))(
+    'list_comes_back_after_%s (%s)', (way, drawing) => comesBack(drawing, way),
   );
 
   it('a_tab_move_inside_the_save_delay_keeps_the_newest_state', async () => {
@@ -460,6 +460,8 @@ describe('what a panel stores', () => {
   it.each([
     { touched: 'nothing', expected: { text: title(40), offset: -10 } },
     { touched: 'a scroll', expected: { text: title(35), offset: -10 } },
+    // A filter is the user's own layout and place: nothing stored replaces them.
+    { touched: 'a filter', expected: { text: title(1), offset: 0 } },
   ])('late_client_state_applies_until_touched ($touched)', async ({ touched, expected }) => {
     const clients = new DeferredClientStatePort();
     const app = await mount({ drawing: 'view', port: clients });
@@ -467,16 +469,37 @@ describe('what a panel stores', () => {
     await flush();
     await app.show();
     if (touched === 'a scroll') await scroll(5 * ROW + 10);
+    if (touched === 'a filter') {
+      fireEvent.input(search(), { target: { value: 'Item' } });
+      await flush();
+    }
     const view = atRow(21);
     (view.sites[''] as { sort?: unknown }).sort = { id: 'view-column-0', descending: true };
     await act(async () => clients.resolve(HOST_A, { ...clientState({ rec: { view } }), lastSpace: null }));
     await flush();
-    // The stored sort applies either way: a scroll cancels only the position.
-    expect(header(/^Title\b/).getAttribute('aria-sort')).toBe('descending');
+    // The stored sort applies until the user changes the layout: a scroll cancels only the position.
+    expect(header(/^Title\b/).getAttribute('aria-sort')).toBe(touched === 'a filter' ? 'none' : 'descending');
     if (touched === 'nothing') {
       expect(offsetOf(21)).toBe(-10);
       expect(reading()).toMatchObject({ text: title(21) });
     } else expect(reading()).toMatchObject(expected);
+    app.unmount();
+  });
+
+  it('late_client_state_applies_until_touched (a native table)', async () => {
+    const clients = new DeferredClientStatePort();
+    const app = await mount({ drawing: 'native', port: clients });
+    fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+    await flush();
+    await app.show();
+    const view = {
+      version: 1, kind: null,
+      sites: { records: { query: 'Item 0', place: { key: 'k21', index: 20, offset: -10 } } },
+    };
+    await act(async () => clients.resolve(HOST_A, { ...clientState({ rec: { view } }), lastSpace: null }));
+    await flush();
+    expect(search().value).toBe('Item 0');
+    expect(offsetOf(21)).toBe(-10);
     app.unmount();
   });
 
