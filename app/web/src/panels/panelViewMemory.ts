@@ -4,7 +4,7 @@ import type { Pending, RowPlace, SiteAccess, SiteView } from '../model/panelView
 import type { Column, JsonObject } from '../model/records';
 import { serializeTableView } from '../model/tableView';
 
-/** What this run wrote for one site, in two parts. */
+/** What this run wrote for one site, or has saved for it, in two parts. */
 interface Written {
   /** `table` is the entry to store for `view`, null for a site that has none. */
   layout?: Pick<SiteView, 'view' | 'sort' | 'query'> & { table: JsonObject | null };
@@ -48,7 +48,8 @@ export class PanelSites {
 
   private readonly mount = Symbol();
   private stored: ReturnType<typeof parsePanelView> = null;
-  private seeded: string | undefined;
+  /** The client state has been seen, so there is a stored entry, or none. */
+  private known = false;
   private readonly drawn = new Map<string, { kind: string | null; path: string }>();
   private returningSites = new Set<string>();
   private wasReturning = new Set<string>();
@@ -92,7 +93,6 @@ export class PanelSites {
     if (stored === undefined) return false;
     // A change made while the client state was unknown can be stored now.
     if (this.panel()?.unsent === true) this.onChange();
-    if (JSON.stringify(stored) === this.seeded) return false;
     const before = this.drawnText();
     const earlier = this.stored;
     this.take(stored);
@@ -123,22 +123,36 @@ export class PanelSites {
    */
   serialize(): JsonObject | null | undefined {
     const panel = this.panel();
-    if (this.seeded === undefined || panel === undefined || !panel.unsent) return undefined;
+    if (!this.known || panel === undefined || !panel.unsent) return undefined;
     panel.unsent = false;
-    const kept = this.stored?.kind === panel.kind ? this.stored.sites : undefined;
-    const sites = new Map(kept);
+    this.keepStored(panel);
+    const sites = new Map<string, { site: SiteView; table: JsonObject | null }>();
     for (const [path, { layout }] of panel.sites) {
       const site = this.read(panel.kind, path);
-      if (site === undefined) continue;
-      const table = layout === undefined ? (kept?.get(path)?.table ?? null) : layout.table;
-      sites.set(path, { site, table });
+      if (site !== undefined) sites.set(path, { site, table: layout?.table ?? null });
     }
     return serializePanelView(panel.kind, sites);
   }
 
   private take(stored: unknown): void {
-    this.seeded = JSON.stringify(stored);
+    this.known = true;
     this.stored = parsePanelView(stored);
+  }
+
+  /**
+   * Moves the stored parts this run has not written into its memory. A size limit may cut them
+   * from the entry about to be stored, and what the sites read must not change with it.
+   */
+  private keepStored(panel: Panel): void {
+    if (this.stored?.kind !== panel.kind) return;
+    for (const [path, { site, table }] of this.stored.sites) {
+      const written: Written = { ...panel.sites.get(path) };
+      written.layout ??= { view: site.view, sort: site.sort, query: site.query, table };
+      if (site.moved && written.position?.moved !== true) {
+        written.position = { place: site.place, moved: true, mount: this.mount };
+      }
+      panel.sites.set(path, written);
+    }
   }
 
   private panel(): Panel | undefined {

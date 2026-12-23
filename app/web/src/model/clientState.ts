@@ -278,7 +278,10 @@ function storedSpace(state: ClientSpaceState): JsonObject {
   };
 }
 
-/** The size of the host's client state file, printed as the native store prints it. */
+/**
+ * The size of the host's client state file, printed as the native store prints it. A float in a
+ * selection can print a few bytes shorter here; the margin below the store's limit covers that.
+ */
 export function storedBytes(state: ClientState): number {
   const spaces = emptyDict<JsonObject>();
   for (const [path, space] of Object.entries(state.spaces)) spaces[path] = storedSpace(space);

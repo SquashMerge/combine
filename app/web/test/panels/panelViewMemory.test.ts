@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { type RowPlace, type SiteView, emptySite } from '../../src/model/panelView';
+import type { Column } from '../../src/model/records';
+import { emptyTableView } from '../../src/model/tableView';
 import { PanelSites, forgetPanelView, keepPanelViews } from '../../src/panels/panelViewMemory';
 
 const HOST = 'host-a' as HostId;
@@ -13,6 +15,14 @@ const entry = (kind: string, sites: Record<string, unknown>) => ({ version: 1, k
 
 const mount = (stored?: unknown, onChange: () => void = () => undefined): PanelSites =>
   new PanelSites(HOST, '/work', 'p', onChange, stored);
+
+const columns: Column[] = [
+  { id: 'view-column-0', label: 'Title', kind: 'text' },
+  { id: 'view-column-1', label: 'State', kind: 'text' },
+];
+const hidden = { ...emptyTableView(), hidden: ['view-column-1'] };
+const filtered = (length: number) =>
+  ({ ...hidden, filters: { 'view-column-0': { values: ['v'.repeat(length)], contains: '' } } });
 
 beforeEach(() => keepPanelViews(HOST, '/work', new Set()));
 
@@ -142,5 +152,143 @@ describe('panel view memory', () => {
 
     sites.site('k', '').write(view({ query: 'outer', moved: true }), []);
     expect(sites.serialize()).toEqual(entry('k', { '': { query: 'outer' } }));
+  });
+
+  it('keeps what it shows when the saved entry is refused', () => {
+    const sort = { id: 's', descending: true };
+    const stored = entry('k', {
+      records: { sort, query: 'bug', place: storedPlace(1) },
+      '/children/0': { query: 'other', place: storedPlace(6) },
+    });
+    const sites = mount(stored);
+    const site = sites.site('k', 'records');
+    const waiting = sites.site('k', '/children/0');
+    site.write({ ...site.read()!, place: place(5) }, null);
+    expect(sites.serialize()).not.toBeUndefined();
+
+    expect(sites.seed(null)).toBe(false);
+    expect(site.read()).toMatchObject({ sort, query: 'bug', place: place(5) });
+    expect(waiting.read()).toMatchObject({ query: 'other', place: place(6), moved: true });
+    expect(waiting.returning()).toBe(true);
+    expect(mount(null).site('k', '/children/0').read()).toMatchObject({ query: 'other', place: place(6) });
+  });
+
+  it('keeps one site as it was when another pushes the entry over its cap', () => {
+    const stored = entry('k', {
+      '/children/0': { table: { version: 1, filters: { 'view-column-0': { values: ['v'.repeat(10_000)] } } } },
+    });
+    const tile = mount(stored);
+    const modal = mount(stored);
+    const first = tile.site('k', '/children/0');
+    const before = first.read();
+    modal.site('k', '/children/1').write(view({ view: filtered(10_000), moved: true }), columns);
+
+    const reduced = modal.serialize();
+    expect(JSON.stringify(reduced)).not.toContain('filters');
+    expect(tile.seed(reduced)).toBe(false);
+    expect(first.read()).toEqual(before);
+    expect(mount(reduced).site('k', '/children/0').read()).toEqual(before);
+    expect(tile.site('k', '/children/1').read()).toMatchObject({ view: filtered(10_000) });
+  });
+
+  it('returns again after a reset, to places from memory and from the stored entry', () => {
+    const sites = mount(entry('k', { '/stored': { place: storedPlace(1) } }));
+    const stored = sites.site('k', '/stored');
+    const written = sites.site('k', '/written');
+    const bare = sites.site('k', '/bare');
+    written.write(moved(2), null);
+    bare.write(view({ query: 'q', moved: true }), null);
+    expect(written.returning()).toBe(false);
+    stored.back();
+
+    sites.reset();
+    for (const site of [stored, written]) {
+      expect(site.returning()).toBe(true);
+      expect(site.returned()).toBe(false);
+    }
+    expect(bare.returning()).toBe(false);
+
+    written.back();
+    written.write(view({ moved: true }), null);
+    stored.write(view({ moved: true }), null);
+    sites.reset();
+    for (const site of [stored, written]) {
+      expect(site.returning()).toBe(false);
+      expect(site.returned()).toBe(false);
+    }
+  });
+
+  it('has nowhere to return to without a place the user moved', () => {
+    const sites = mount(null);
+    const site = sites.site('k', 'records');
+    site.leave();
+    expect(site.returning()).toBe(false);
+    expect(site.returned()).toBe(false);
+
+    site.write(view({ place: place(3) }), null);
+    site.leave();
+    expect(site.returning()).toBe(false);
+    sites.reset();
+    expect(site.returning()).toBe(false);
+  });
+
+  it('gives its sites the pending pages of the panel', () => {
+    const sites = mount(null);
+    const site = sites.site('k', 'records');
+    expect(site.pending()).toBeNull();
+    sites.pending = 'arriving';
+    expect(site.pending()).toBe('arriving');
+    sites.pending = 'more';
+    expect(site.pending()).toBe('more');
+  });
+
+  it('stores the columns of a view table, through a later change of its place', () => {
+    const sites = mount(null);
+    const site = sites.site('k', '');
+    site.write(view({ view: hidden, moved: true }), columns);
+    const table = { version: 1, hidden: ['view-column-1'] };
+    expect(sites.serialize()).toEqual(entry('k', { '': { table } }));
+    site.write({ ...site.read()!, place: place(4) }, columns);
+    expect(sites.serialize()).toEqual(entry('k', { '': { table, place: storedPlace(4) } }));
+
+    keepPanelViews(HOST, '/work', new Set());
+    const restarted = mount(entry('k', { '': { table } }));
+    const again = restarted.site('k', '');
+    again.write({ ...again.read()!, place: place(4), moved: true }, columns);
+    expect(restarted.serialize()).toEqual(entry('k', { '': { table, place: storedPlace(4) } }));
+  });
+
+  it('sends nothing for a change of a native table\'s view, which is stored apart', () => {
+    const onChange = vi.fn();
+    const sites = mount(null, onChange);
+    sites.site('k', 'records').write(view({ view: hidden }), null);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(sites.serialize()).toBeUndefined();
+  });
+
+  it('keeps a new row order without anything to store', () => {
+    const onChange = vi.fn();
+    const sites = mount(null, onChange);
+    const site = sites.site('k', 'records');
+    site.write(moved(2), null);
+    sites.serialize();
+    onChange.mockClear();
+
+    const order = ['row-0', 'row-1', 'row-2'];
+    site.write(view({ place: { ...place(2), order }, moved: true }), null);
+    expect(site.read()!.place!.order).toEqual(order);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(sites.serialize()).toBeUndefined();
+  });
+
+  it('stays back when a newer stored entry holds the same place', () => {
+    const sites = mount();
+    const site = sites.site('k', 'records');
+    sites.seed(entry('k', { records: { place: storedPlace(7) } }));
+    site.back();
+    expect(sites.seed(entry('k', { records: { query: 'q', place: storedPlace(7) } }))).toBe(true);
+    expect(site.returning()).toBe(false);
+    sites.seed(entry('k', { records: { place: storedPlace(8) } }));
+    expect(site.returning()).toBe(true);
   });
 });
