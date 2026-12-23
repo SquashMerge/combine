@@ -1,4 +1,4 @@
-# Combine — Spec (rev 155)
+# Combine — Spec (rev 156)
 
 Updated 2026-12-23
 
@@ -6,10 +6,16 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
+**Changes from rev 155 (#423: `.workspace/` stays out of `git status`):**
+
+- **The exclude line.** When the daemon creates a space's `.workspace/` in a git working tree, it adds `.workspace/` to the repository's local `info/exclude` (Persistence, Git).
+- **Committed files.** `settings.json` and `plugins.lock.json` are now added with `git add -f`.
+- **Wire.** No change.
+
 **Changes from rev 154 (#385: a lighter tile header):**
 
 - **Icon buttons.** Split right, Split down and Close tile are icon buttons with those words as tooltip and accessible name. With the `+` they wrap as one group (Panel tabs).
-- **No selection from a bar drag.** While the primary button is held from a press on the empty part of a tile's bar, no text is selected, whether or not that press can drag the tile; the window losing the focus or another press ends that.
+- **No selection from a bar drag.** While the primary button is held from a press on the empty part of a tile's bar, no text is selected, whether or not that press can drag the tile; the window losing the focus or a press of another pointer ends that.
 - **A tab's ×.** It shows only while its tab is pointed at, the tab has the keyboard focus or the × has the focus, and always where there is no hover. A terminal tab's × is titled "Remove tab", with "(the terminal keeps running)" while its terminal is running.
 
 **Changes from rev 153 (#249: panels keep how they were left):**
@@ -1978,6 +1984,12 @@ ClientState   { version: 1, last_space: { space_id, selected_at_ms } | null, spa
 ## Persistence
 
 No database: every panel is a directory of plain files on the space's host, so agents can create and edit panels with their ordinary file tools and changes are diffable. `.workspace/` is local to the host that has the project and isn't meant to be committed, since `layout.json` names that host's terminals. Combine writes no `.gitignore` for it. `.workspace/settings.json` and `.workspace/plugins.lock.json` hold nothing host-specific and are meant to be committed; Combine still writes no `.gitignore`.
+
+**Git.** When the daemon creates a space's `.workspace/` (never when the folder is already there, as in a clone that arrives with a committed `.workspace/settings.json`) and the space's folder is in a git working tree, it makes sure the repository's local exclude file, which is never committed or shared, has the line `.workspace/`. One pattern covers a space in a subfolder too. Committing `settings.json` or `plugins.lock.json` therefore takes `git add -f`; once committed, a file's changes show in `git status` and are staged with `git add -f <path>` or `git add -u`.
+
+- **Finding the repository.** The daemon walks up from the space's folder to the first `.git` folder or file, and never runs `git`. A file (a linked worktree or a submodule) is followed through `gitdir:`, then through `commondir` when there is one, since git reads `info/exclude` from the common directory. A git directory with no `HEAD`, a `.git` it can't read this way, and a symlink at `.git`, `info` or `exclude` are left alone.
+- **Writing the line.** A file that already has `.workspace/` or `.workspace` (or, for a space at the repository's root, either with a leading `/`) isn't written. Otherwise `info/` and `exclude` are created when missing, and the line is appended after the file's own bytes, in its line endings and with its mode, by an atomic replacement. The file is read again before the replacement; one that another program changed is edited afresh, and left alone after three tries. A file the daemon's user can't write, or one over 1 MiB, isn't changed.
+- **Best effort.** A failure never stops `.workspace/` from being written. One daemon log line says the line was added, or why it wasn't.
 
 ```
 <project>/.workspace/                 per project, on the host that has it

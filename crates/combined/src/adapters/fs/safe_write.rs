@@ -60,6 +60,11 @@ pub fn stage(path: &Path, bytes: &[u8], mode: u32) -> io::Result<Staged> {
 }
 
 impl Staged {
+    /// Gives the new file `permissions` exactly: the mode it was created with is cut by the umask.
+    pub fn set_permissions(&self, permissions: fs::Permissions) -> io::Result<()> {
+        fs::set_permissions(&self.temp, permissions)
+    }
+
     /// Renames the temp file over the target, then syncs the directory on a best-effort basis.
     pub fn commit(mut self) -> io::Result<()> {
         fs::rename(&self.temp, &self.target)?;
