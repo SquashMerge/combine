@@ -219,7 +219,7 @@ impl ClaudeCode {
         if let Some(hook) = &self.after_write {
             hook();
         }
-        // The session has the whole line. macOS fails this once the session has hung up.
+        // The session has the whole line, whatever closing this side answers.
         let _ = stream.shutdown().await;
         Ok(())
     }
