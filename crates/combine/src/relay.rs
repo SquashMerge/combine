@@ -18,6 +18,8 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::ancestry;
+
 /// The longest line the shim sends: one frame's worth of JSON.
 const MAX_LINE: usize = 1_048_576;
 /// The longest request `id` the shim echoes in a reply it writes itself.
@@ -29,7 +31,8 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const STDIN_BUFFER: usize = 64 * 1024;
 const OPEN_REQUEST: RequestId = RequestId(1);
 
-/// The caller's environment, read once: empty values count as unset.
+/// The caller's environment, read once: empty values count as unset. Under a shared service the
+/// terminal it names is another agent's, so it is left out.
 pub fn caller_from_env() -> McpCaller {
     let var = |name: &str| {
         std::env::var_os(name)
@@ -37,9 +40,11 @@ pub fn caller_from_env() -> McpCaller {
             .and_then(|value| value.into_string().ok())
     };
     let pwd = std::env::var_os("PWD").filter(|value| !value.is_empty());
+    let shared = ancestry::drops_claim();
+    let claim = |name: &str| var(name).filter(|_| !shared);
     McpCaller {
-        terminal_id: var("HC_TERMINAL_ID"),
-        terminal_socket: var("HC_TERMINAL_SOCKET"),
+        terminal_id: claim("HC_TERMINAL_ID"),
+        terminal_socket: claim("HC_TERMINAL_SOCKET"),
         cwd: std::env::current_dir()
             .ok()
             .and_then(|current| caller_cwd(pwd.as_deref(), &current)),

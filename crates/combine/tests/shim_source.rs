@@ -1,5 +1,5 @@
-//! The shim's source: it only connects (it starts no process and listens on nothing), and the
-//! limits it repeats are the daemon's.
+//! The shim's source: it only connects (it listens on nothing, and the one process it starts is
+//! `ps`, to read who runs it), and the limits it repeats are the daemon's.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -49,10 +49,14 @@ fn the_shim_spawns_nothing_and_listens_on_nothing() {
     let mut files = Vec::new();
     sources(&src, &mut files);
     assert!(!files.is_empty(), "no files under {}", src.display());
+    let ancestry = src.join("ancestry.rs");
     let mut all = BTreeSet::new();
     for file in &files {
         let found = tokens(&std::fs::read_to_string(file).unwrap());
         for banned in BANNED {
+            if *banned == "Command" && *file == ancestry {
+                continue;
+            }
             assert!(
                 !found.contains(*banned),
                 "{} uses `{banned}`: the shim only connects",
@@ -62,6 +66,19 @@ fn the_shim_spawns_nothing_and_listens_on_nothing() {
         all.extend(found);
     }
     assert!(all.contains("UnixStream"), "the shim never uses UnixStream");
+}
+
+/// `ancestry.rs` may use `Command`, only to run `ps`.
+#[test]
+fn the_only_program_the_shim_runs_is_ps() {
+    let ancestry = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ancestry.rs");
+    let text = std::fs::read_to_string(&ancestry).unwrap();
+    let named = text.matches("Command::new(").count();
+    assert_eq!(named, 1, "ancestry.rs names {named} programs");
+    assert!(
+        text.contains(r#"Command::new("/bin/ps")"#),
+        "ancestry.rs runs something other than /bin/ps"
+    );
 }
 
 /// The value of `const <name>: usize = <n>;` in `text`.

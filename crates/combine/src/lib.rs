@@ -3,6 +3,7 @@
 //! `combine trust`.
 #![forbid(unsafe_code)]
 
+pub mod ancestry;
 pub mod approvals;
 pub mod cli;
 pub mod daemon_tools;
