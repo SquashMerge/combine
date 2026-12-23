@@ -179,7 +179,7 @@ fn subscribe_events_then_an_event_is_delivered_as_one_framed_prompt() {
     assert_eq!(
         line,
         format!(
-            "event delivery space={:?} terminal={:?} events=1 dropped=0 result=ok",
+            "event delivery space={:?} terminal={:?} events=1 dropped=0 route=typed result=ok",
             space.0, term.0
         )
     );

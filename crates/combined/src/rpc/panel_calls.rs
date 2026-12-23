@@ -17,7 +17,7 @@ use crate::core::{
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
 use crate::mcp_server::CancelKey;
-use crate::model::{EventCursor, KindRef, SpaceId};
+use crate::model::{AgentSession, EventCursor, KindRef, SpaceId};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
 /// and sends the answer after the call's file work has run.
@@ -140,6 +140,8 @@ pub enum PanelCall {
         space: SpaceId,
         conn: ConnectionId,
         terminal: TermId,
+        /// The session the caller's harness named.
+        session: Option<AgentSession>,
         patterns: Vec<String>,
         reply: oneshot::Sender<Result<Result<Subscribed, SubscribeRefusal>, PanelApiError>>,
     },
@@ -501,12 +503,14 @@ impl PanelHandle {
         space: &SpaceId,
         conn: ConnectionId,
         terminal: TermId,
+        session: Option<AgentSession>,
         patterns: Vec<String>,
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         self.call(|reply| PanelCall::Subscribe {
             space: space.clone(),
             conn,
             terminal,
+            session,
             patterns,
             reply,
         })

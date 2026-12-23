@@ -31,7 +31,7 @@ use combine_protocol::{
     SpaceManagementOp, SpaceManagementOutcome, SpaceManagementRefusalCode, SpaceManagementResult,
     SpacePlugins, SubscriptionDelivery, TermId, WireMessage,
 };
-use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
+use futures::future::{AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
 use futures::StreamExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -56,7 +56,7 @@ use crate::core::{
     render, resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn,
     ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, Audience,
     AutomaticClear, BuiltIn, BuiltInNote, CheckedPluginEvent, ClearReason, ClientRender,
-    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver,
+    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryResult, Departure, Driver,
     EmitRefusal, EventAttribution, EventBus, EventDelivery, EventStreams, LastGood, LayoutEffect,
     LayoutOp, Layouts, ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError,
     NonNullSelectionValue, PageRefusal, PageRunState, PanelAnnouncement, PanelApiError,
@@ -80,13 +80,14 @@ use crate::model::{
     TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
-    space_management_refused, BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError,
-    DiagramVerdict, FileChange, FileMark, HostDirectories, HostTrust, HostTrustSnapshot,
-    LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
-    LoaderPreflight, LoaderRequest, LoaderRun, LoaderView, LoaderViewKey, LoaderViewReceipt,
-    LoaderViewVerdict, PromptOutcome, ReadHostDirectory, RunFence, ScheduledLoaderRequest,
-    ScheduledViewOutcome, SpaceManagementAnswer, SpaceManagementProof, SpaceManagementWork,
-    StoreError, TerminalBackend, Trace, TrustState, TrustWriteError, WallClock,
+    space_management_refused, AgentInbox, BackendResult, CallerIdentity, DiagramCheck,
+    DiagramCheckError, DiagramVerdict, FileChange, FileMark, HostDirectories, HostTrust,
+    HostTrustSnapshot, LoaderEmission, LoaderEmitError, LoaderEngine, LoaderEngineError,
+    LoaderEvents, LoaderOutput, LoaderPreflight, LoaderRequest, LoaderRun, LoaderView,
+    LoaderViewKey, LoaderViewReceipt, LoaderViewVerdict, ReadHostDirectory, RunFence,
+    ScheduledLoaderRequest, ScheduledViewOutcome, SpaceManagementAnswer, SpaceManagementProof,
+    SpaceManagementWork, StoreError, TerminalBackend, Trace, TrustState, TrustWriteError,
+    WallClock,
 };
 #[cfg(feature = "test-support")]
 use crate::ports::{LoaderEmitProbe, LoaderMailbox};
@@ -99,6 +100,7 @@ use prompt::PromptCall;
 use streams::{StreamHost, StreamWake};
 
 mod image_paste;
+mod inbox;
 mod mcp_events;
 mod picker;
 mod prompt;
@@ -1196,7 +1198,8 @@ enum Wake {
     Spawned(SpawnTicket, BackendResult<TermId>),
     TerminalAction(ActionTicket, BackendResult<()>),
     /// A prompt send ended: with its outcome, or `Aborted` when delivery cancelled it.
-    Delivered(SendTicket, Result<BackendResult<PromptOutcome>, Aborted>),
+    Delivered(SendTicket, Result<DeliveryResult, Aborted>),
+    SubscribeChecked(inbox::CheckedSubscribe),
     /// An image paste's write ended.
     ImagePut(ImagePutDone),
     /// A scheduled loader run ended, or the engine had no place for it.
@@ -1488,9 +1491,9 @@ type Watch = BoxStream<'static, TermEvent>;
 type Changes = BoxStream<'static, FileChange>;
 type Spawning = FuturesUnordered<BoxFuture<'static, (SpawnTicket, BackendResult<TermId>)>>;
 type TerminalCalls = FuturesUnordered<BoxFuture<'static, (ActionTicket, BackendResult<()>)>>;
-type Delivering = FuturesUnordered<
-    BoxFuture<'static, (SendTicket, Result<BackendResult<PromptOutcome>, Aborted>)>,
->;
+type Delivering =
+    FuturesUnordered<BoxFuture<'static, (SendTicket, Result<DeliveryResult, Aborted>)>>;
+type Subscribing = FuturesUnordered<BoxFuture<'static, inbox::CheckedSubscribe>>;
 type Checking = FuturesUnordered<BoxFuture<'static, CheckDone>>;
 
 struct Server {
@@ -1537,6 +1540,10 @@ struct Server {
     delivering: Delivering,
     /// How to cancel each send in `delivering`.
     send_aborts: BTreeMap<SendTicket, AbortHandle>,
+    /// The agents' own inboxes.
+    agent_inbox: Arc<dyn AgentInbox>,
+    /// The subscriptions whose inbox is being checked beside the loop.
+    subscribing: Subscribing,
     /// The `send_prompt` requests whose send is running, to answer when it ends.
     prompt_calls: BTreeMap<SendTicket, PromptCall>,
     /// The image pastes whose write is running, answered when each ends.
@@ -1725,6 +1732,7 @@ pub async fn serve_watched(
         scheduler: scheduler_settings,
         streams,
         plugin_host,
+        agent_inbox,
     } = parts;
     let Watched { watch, list } = watched;
     let file_store_for_lane = Arc::clone(&file_store);
@@ -1819,6 +1827,8 @@ pub async fn serve_watched(
         event_streams: EventStreams::new(event_limits.streams_per_channel),
         subscribed_pushed: BTreeMap::new(),
         delivering: FuturesUnordered::new(),
+        agent_inbox,
+        subscribing: FuturesUnordered::new(),
         send_aborts: BTreeMap::new(),
         prompt_calls: BTreeMap::new(),
         image_puts: FuturesUnordered::new(),
@@ -3100,6 +3110,7 @@ impl Server {
                 Some((ticket, result)) = self.spawning.next(), if !self.spawning.is_empty() => Wake::Spawned(ticket, result),
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
+                Some(done) = self.subscribing.next(), if !self.subscribing.is_empty() => Wake::SubscribeChecked(done),
                 Some(done) = self.image_puts.next(), if !self.image_puts.is_empty() => Wake::ImagePut(done),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
                 Some(intent) = async { self.loader_emits.as_mut()?.recv().await }, if loader_mailbox_ready => Wake::LoaderEmit(intent),
@@ -3188,16 +3199,8 @@ impl Server {
                 Wake::TerminalAction(ticket, result) => {
                     self.terminal_actions.apply_result(ticket, result)
                 }
-                Wake::Delivered(ticket, result) => {
-                    self.send_aborts.remove(&ticket);
-                    if let Some(call) = self.prompt_calls.remove(&ticket) {
-                        self.prompt_outcome(call, &result);
-                    }
-                    if let Ok(result) = result {
-                        let at = self.append_time();
-                        self.delivery.outcome(ticket, result, at);
-                    }
-                }
+                Wake::Delivered(ticket, result) => self.delivered(ticket, result),
+                Wake::SubscribeChecked(done) => self.subscribe_checked(done),
                 Wake::ImagePut(done) => self.image_put_done(done),
                 Wake::LoaderEmit(intent) => self.loader_emit(intent),
                 Wake::RunDone(done) => {
@@ -6369,18 +6372,7 @@ impl Server {
         self.delivery.pump(&self.bus, &self.terminals, at);
         for effect in self.delivery.take_effects() {
             match effect {
-                DeliveryEffect::Send {
-                    ticket,
-                    terminal,
-                    text,
-                } => {
-                    let backend = Arc::clone(self.driver.backend());
-                    let (send, abort) =
-                        abortable(async move { backend.send_prompt(&terminal, &text).await });
-                    self.send_aborts.insert(ticket, abort);
-                    self.delivering
-                        .push(Box::pin(async move { (ticket, send.await) }));
-                }
+                DeliveryEffect::Send { ticket, to, text } => self.start_delivery(ticket, to, text),
                 DeliveryEffect::Cancel { ticket } => {
                     if let Some(abort) = self.send_aborts.remove(&ticket) {
                         abort.abort();
@@ -6898,34 +6890,21 @@ impl Server {
                 space,
                 conn,
                 terminal,
+                session,
                 patterns,
                 reply,
             } => {
-                let result = if !self.channel_open(conn) {
-                    Err(PanelApiError::Stopped)
-                } else if self.event_streams.has_terminal(&terminal) {
-                    Ok(Err(SubscribeRefusal::EventStreamOpen))
-                } else {
-                    let at = self.append_time();
-                    let facts = DeliveryFacts {
-                        terminals: &self.terminals,
-                        capabilities: self.driver.backend().capabilities(),
-                    };
-                    let request = SubscribeRequest {
-                        space,
-                        conn,
-                        terminal,
-                        patterns,
-                    };
-                    Ok(self.delivery.subscribe(
-                        request,
-                        facts,
-                        &mut self.bus,
-                        at,
-                        self.driver.core_mut(),
-                    ))
+                let request = SubscribeRequest {
+                    space,
+                    conn,
+                    terminal,
+                    patterns,
+                    session,
                 };
-                PanelAnswer::Subscribed(reply, result)
+                match self.subscribe_call(request, reply) {
+                    Some(answer) => answer,
+                    None => return,
+                }
             }
             PanelCall::OpenEventStream {
                 space,

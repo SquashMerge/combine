@@ -9,17 +9,20 @@ mod mcp_support;
 mod panel_support;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, EndSubscription, ErrorCode, RequestId, SubscriptionDelivery,
-    TermId, Terminals, WatchLayout, WatchTerminals,
+    ClientMessage, DaemonMessage, EndSubscription, ErrorCode, McpCaller, RequestId,
+    SubscriptionDelivery, TermId, Terminals, WatchLayout, WatchTerminals,
 };
 use combined::core::{describe_refusal, DeliveryLimits};
 use combined::model::{AgentState, AgentStatus};
+use combined::ports::{InboxOutcome, NoInbox};
 use combined::rpc::ServeOptions;
 use combined::testing::{
-    FakeConfig, FakePromptEnd, FakeSendAnswer, ShortTempDir, WireClient, ANSWER_WAIT,
+    FakeAgentInbox, FakeConfig, FakePromptEnd, FakeSendAnswer, ShortTempDir, WireClient,
+    ANSWER_WAIT,
 };
 use daemon_support::wait_until;
 use mcp_era::Era;
@@ -40,6 +43,10 @@ fn start() -> PanelServer {
 
 /// [`start`] with the server flushing at most every `flush_interval`.
 fn start_flushing(flush_interval: Duration) -> PanelServer {
+    start_with(flush_interval, None)
+}
+
+fn start_with(flush_interval: Duration, inbox: Option<Arc<FakeAgentInbox>>) -> PanelServer {
     let mut config = FakeConfig::default();
     config.capabilities.agent_state = true;
     config.capabilities.prompt_delivery = true;
@@ -55,6 +62,7 @@ fn start_flushing(flush_interval: Duration) -> PanelServer {
                 flush_interval,
                 ..wire_options()
             },
+            agent_inbox: inbox.map(|inbox| inbox as _),
             ..PanelServerConfig::default()
         },
         config,
@@ -620,4 +628,38 @@ fn watch_terminals_answer_carries_subscribed() {
         Some(SubscriptionDelivery::Prompt)
     );
     assert_eq!(delivery_of(&answer, &shell), None);
+}
+
+#[test]
+fn route_change_is_pushed() {
+    let inbox = Arc::new(FakeAgentInbox::new());
+    let server = start_with(
+        ServeOptions::default().flush_interval,
+        Some(Arc::clone(&inbox)),
+    );
+    let term = agent(&server, AgentState::Working);
+    server.control.set_agent(
+        &term,
+        Some(AgentStatus {
+            app: Some("claude-code".to_owned()),
+            ..AgentStatus::new(AgentState::Working)
+        }),
+    );
+    let client = watcher(&server);
+    let caller = McpCaller {
+        agent_socket: Some("/scratch/claude.sock".to_owned()),
+        ..terminal_caller(&server, &term)
+    };
+    let mut sub = McpWire::open(&server, caller, Era::Legacy);
+    subscribe(&mut sub);
+    push_with(&client, &term, Some(SubscriptionDelivery::Inbox));
+
+    inbox.answer_deliveries(InboxOutcome::NotDelivered(NoInbox::Unavailable("connect")));
+    let mut emit_wire = emitter(&server);
+    emit(&mut emit_wire, "agent/one");
+    push_with(&client, &term, Some(SubscriptionDelivery::Prompt));
+
+    inbox.answer_deliveries(InboxOutcome::Written);
+    emit(&mut emit_wire, "agent/two");
+    push_with(&client, &term, Some(SubscriptionDelivery::Inbox));
 }

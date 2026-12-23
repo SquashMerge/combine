@@ -18,8 +18,8 @@ use crate::core::{
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
-    CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine, PluginHost,
-    ProjectDirs, ScratchStore, WallClock,
+    AgentInbox, CallerIdentity, DiagramCheck, FileStore, HostDirectories, HostTrust, LoaderEngine,
+    PluginHost, ProjectDirs, ScratchStore, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -169,6 +169,8 @@ pub struct ServerParts {
     pub streams: Option<StreamParts>,
     /// Runs the `combine` beside the daemon for the app's plugin requests.
     pub plugin_host: Arc<dyn PluginHost>,
+    /// Hands events to agents' own inboxes.
+    pub agent_inbox: Arc<dyn AgentInbox>,
 }
 
 /// Counters the server keeps for whoever started it.

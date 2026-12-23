@@ -3,7 +3,7 @@
 use combined::core::{agent_program, describe_refusal, events_refusal, AGENT_PROGRAMS};
 
 #[test]
-fn describe_reaches_every_program_but_codex_and_no_inbox_is_on() {
+fn describe_reaches_every_program_but_codex_and_claude_code_alone_has_an_inbox() {
     let described: Vec<&str> = AGENT_PROGRAMS
         .iter()
         .filter(|program| program.describe)
@@ -16,7 +16,12 @@ fn describe_reaches_every_program_but_codex_and_no_inbox_is_on() {
         .map(|program| program.app)
         .collect();
     assert_eq!(typed, ["claude-code"]);
-    assert!(AGENT_PROGRAMS.iter().all(|program| !program.inbox));
+    let inboxes: Vec<&str> = AGENT_PROGRAMS
+        .iter()
+        .filter(|program| program.inbox)
+        .map(|program| program.app)
+        .collect();
+    assert_eq!(inboxes, ["claude-code"]);
 }
 
 #[test]

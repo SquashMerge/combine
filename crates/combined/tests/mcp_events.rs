@@ -14,15 +14,15 @@ mod mcp_support;
 #[cfg(feature = "test-support")]
 mod panel_support;
 
-use combine_protocol::{HostId, TermId};
+use combine_protocol::{HostId, SubscriptionDelivery, TermId};
 use combined::core::{
     events_refusal, format_rfc3339_ms, topic_list, AppendTime, BuiltIn, BuiltInNote, CallerMatch,
     EmitRefusal, EventBus, EventLimits, EventPoll, EventType, IdSource, ListenedTopic, Listeners,
-    PanelApiError, PatternRefusal, ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
-    TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES,
+    PanelApiError, PatternRefusal, ResolvedCaller, SubscribeNote, SubscribeRefusal, Subscribed,
+    TopicList, TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
-use combined::model::{EventCursor, Millis, SpaceId};
+use combined::model::{AgentSession, EventCursor, Millis, SpaceId};
 use mcp_era::{assert_era, params_in, Era};
 use serde_json::{json, Value};
 
@@ -1104,6 +1104,8 @@ fn subscribed() -> Subscribed {
         terminal: TermId("fake:t1".to_owned()),
         topics: vec!["agent/*".to_owned()],
         cursor: EventCursor { epoch: 9, seq: 4 },
+        delivery: SubscriptionDelivery::Prompt,
+        note: SubscribeNote::Typed,
     }
 }
 
@@ -1209,6 +1211,7 @@ impl PanelApi for EventsApi {
     fn subscribe(
         &self,
         terminal: &TermId,
+        _session: Option<&AgentSession>,
         patterns: &[String],
     ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
         self.subscribes
@@ -2168,6 +2171,8 @@ fn subscribe_events_answers_space_terminal_topics_and_cursor(era: Era) {
             "terminal": "fake:t1",
             "topics": ["agent/*", "panel.state"],
             "cursor": {"epoch": 42, "seq": 7},
+            "delivery": "prompt",
+            "note": "Events are typed into this terminal as prompts.",
         })
     );
     assert_eq!(
