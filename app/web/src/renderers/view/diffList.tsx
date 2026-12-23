@@ -277,7 +277,6 @@ export function useSelectionEnds(
 const sideOf = (node: Node | null): string | undefined =>
   (node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>('[data-side]')?.dataset.side;
 
-/** A press on one side of a two-column diff makes the other unselectable until the next press. */
 /**
  * Shift-click on a line of another diff: that diff's box takes the focus on a press, which drops
  * the selection, so the press is stopped and the selection extended to where it landed.
@@ -298,6 +297,7 @@ function extendAcross(event: MouseEvent): void {
   selection.extend(node, caret?.offset ?? range!.startOffset);
 }
 
+/** A press on one side of a two-column diff makes the other unselectable until the next press. */
 function pressSide(event: Event): void {
   if (event instanceof MouseEvent && event.shiftKey) extendAcross(event);
   const side = sideOf(event.target instanceof Node ? event.target : null);
