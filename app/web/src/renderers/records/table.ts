@@ -150,10 +150,10 @@ export interface LiveTable extends TableHandle {
   setView(view?: TableViewState, quiet?: boolean): void;
   /**
    * Update the hooked collection's held selection and retained cell interactions. `quiet` marks the
-   * row without scrolling to it. `chosen` is a new selection, not one sent again: where it is shown
-   * is then where the user reads. Returns true when it scrolled to it, or it was already in view.
+   * row without scrolling to it. `fresh` is a new selection not yet shown, not one sent again:
+   * where it is shown is then where the user reads. Returns true when it scrolled to it, or it was already in view.
    */
-  syncSelection(reveal?: boolean, quiet?: boolean, chosen?: boolean): boolean;
+  syncSelection(reveal?: boolean, quiet?: boolean, fresh?: boolean): boolean;
   focusCollectionRow(matches: (rowId: string) => boolean): boolean;
   focusCollectionControl(): boolean;
 }
@@ -1484,7 +1484,7 @@ export function drawTable(
       layout();
       refresh('update');
     },
-    syncSelection(reveal = true, quiet = false, chosen = false) {
+    syncSelection(reveal = true, quiet = false, fresh = false) {
       if (inactive() || collection === undefined) return false;
       readScroll();
       const changed = syncHeld();
@@ -1493,7 +1493,7 @@ export function drawTable(
       paint(true);
       // A new selection shown to a table still returning is where the user now reads.
       if (revealed && memory?.returning() === true) act();
-      else if (revealed && chosen) record(onScreen());
+      else if (revealed && fresh) record(onScreen());
       else position();
       return revealed;
     },

@@ -197,6 +197,14 @@ export function withKeptTop(next: RowPlace | null, kept: SiteView | undefined): 
   return kept.place.top ? { ...place, top: true } : place;
 }
 
+/** What a drawing still owes a selection whose row it has not shown. It goes with the drawing. */
+export interface PendingReveal {
+  /** A returning table or list reveals it once its row is drawn. */
+  wanted: boolean;
+  /** It is a new selection, so where it is revealed is where the user then reads. */
+  fresh: boolean;
+}
+
 /**
  * What a change of the held selection does to a table or list that keeps a position. One returning
  * to it reveals only a `chosen` value, a new one the app didn't send again, and keeps wanting it
@@ -204,13 +212,17 @@ export function withKeptTop(next: RowPlace | null, kept: SiteView | undefined): 
  * or, with the value it had, when it is shown again.
  */
 export function selectionReveal(
-  wanted: boolean,
+  pending: PendingReveal,
   { returning, returned, appeared, chosen, resent, shownAgain }: {
     returning: boolean; returned: boolean; appeared: boolean; chosen: boolean; resent: boolean; shownAgain: boolean;
   },
-): { wanted: boolean; quiet: boolean } {
-  const next = appeared || !returning ? returning && chosen : wanted;
-  return { wanted: next, quiet: !next && (returning || (returned && (appeared ? resent : shownAgain))) };
+): PendingReveal & { quiet: boolean } {
+  const wanted = appeared || !returning ? returning && chosen : pending.wanted;
+  return {
+    wanted,
+    fresh: appeared ? chosen : pending.fresh,
+    quiet: !wanted && (returning || (returned && (appeared ? resent : shownAgain))),
+  };
 }
 
 /**

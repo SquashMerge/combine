@@ -109,11 +109,14 @@ const title = (n: number) => `Item ${String(n).padStart(3, '0')}`;
 /** Answers every pull at once. */
 class Daemon extends MemoryPanelPort {
   rows = Array.from({ length: 40 }, (_, i) => i + 1);
+  /** The static panel's revision. */
+  revision = summary.revision;
 
   constructor(private readonly drawing: Drawing) {
     super();
     this.autoAnswer(() => ({
       ...content,
+      revision: this.revision,
       result: parseResult({
         type: 'combine/row@1', records: this.rows.map((n) => ({ key: `k${n}`, cells: { name: title(n) } })),
       }),
@@ -143,7 +146,7 @@ async function both(drawing: Drawing) {
   let table: unknown = null;
   let view: unknown = null;
   const shown = { tile: true, modal: false, hidden: false, resultId: '10' };
-  const panel = (): PanelSummary => drawing === 'native' ? summary
+  const panel = (): PanelSummary => drawing === 'native' ? { ...summary, revision: port.revision }
     : { ...pagedSummary(shown.resultId), id: 'rec', title: 'Findings' };
   const stored = () => ({
     storedTable: table,
@@ -289,5 +292,25 @@ describe('the records modal and a tile of one panel', () => {
     await app.show({ modal: false, hidden: false });
     await resize(112);
     expect(topRow('tile')).toBe(25);
+  });
+
+  it('a_refresh_of_the_tile_does_not_make_the_modals_place_the_top', async () => {
+    const app = await both('native');
+    await readFrom('tile', 5);
+    scroller('tile').scrollTop = 0;
+    fireEvent.scroll(scroller('tile'));
+    await flush();
+    await app.show({ modal: true });
+    await readFrom('modal', 20);
+    await app.show({ modal: false });
+    app.port.rows = [101, ...app.port.rows];
+    app.port.revision = '4' as DecimalU64;
+    await app.show({});
+    expect(document.querySelector('[data-where="tile"]')!.textContent).toContain(title(101));
+    expect(scroller('tile').scrollTop).toBe(0);
+    await tick(1000);
+    const place = app.storedView()?.sites['records']?.place;
+    expect(place).toBeTruthy();
+    expect(place).not.toHaveProperty('top');
   });
 });

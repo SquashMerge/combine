@@ -263,8 +263,8 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       placed: false,
       /** The rows or the scroll changed since the position was last recorded. */
       dirty: false,
-      /** A new selection made while the list was returning, to reveal once a page brings its row. */
-      wanted: false,
+      /** A new selection, to reveal once a page brings its row. */
+      reveal: { wanted: false, fresh: false },
     };
   });
   /** The row placed at a kept offset, held there until the user or a new input moves the list. */
@@ -517,11 +517,11 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     const resent = selection?.resent === true;
     const chosen = appeared && !resent && before.selection !== undefined && selection?.held !== undefined;
     // A list has no wait for layout of its own: without a height it is returning again.
-    const { wanted, quiet } = selectionReveal(position.wanted, {
+    const { quiet, ...pending } = selectionReveal(position.reveal, {
       returning, returned, appeared, chosen, resent, shownAgain: false,
     });
-    position.wanted = wanted;
-    const seek = position.wanted && selected !== -1 && geometry.height > 0;
+    position.reveal = pending;
+    const seek = pending.wanted && selected !== -1 && geometry.height > 0;
     const laidOut = memory !== undefined && geometry.height > 0 && host.clientHeight > 0;
     position.dirty ||= before === null || (before.rowKeys !== rowKeys && (before.items.length !== items.length
       || items.some(({ at }, index) => before.items[index]?.at !== at || before.rowKeys[index] !== rowKeys[index])));
@@ -577,8 +577,10 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       position.placed = false;
     } else if (laidOut) {
       position.placed = true;
+      const freshlyShown = pending.fresh && revealHeld;
+      if (revealHeld) pending.fresh = false;
       if (seek) {
-        position.wanted = false;
+        pending.wanted = false;
         // A new selection shown to a list still returning is where the user now reads.
         if (returning) act();
       }
@@ -589,7 +591,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
           : { ...position.spot, key: rowKeys[arrived.index] ?? null, index: arrived.index, order: rowKeys });
       } else if (!returning && position.dirty) {
         // A new selection shown is where the user now reads.
-        record(chosen && revealHeld ? onScreen() : withKeptTop(heldPlace() ?? onScreen(), memory.read()));
+        record(freshlyShown ? onScreen() : withKeptTop(heldPlace() ?? onScreen(), memory.read()));
       }
     }
     if (items.length > 0) adopt(activeIndex);
