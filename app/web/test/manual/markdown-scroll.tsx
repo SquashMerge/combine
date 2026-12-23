@@ -7,6 +7,7 @@ import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { PanelEntry } from '../../src/model/panels';
 import { CHANGED_MS } from '../../src/panels/markdownReader';
 import { ViewPanel } from '../../src/panels/ViewPanel';
+import { listenForShortcut } from '../../src/shell/useGlobalShortcut';
 
 const tile = document.getElementById('tile') as HTMLElement;
 const checks: Record<string, unknown> = {};
@@ -38,7 +39,8 @@ function commit(failed = false): void {
   };
   root ??= createRoot(tile);
   flushSync(() => root?.render(
-    <ViewPanel hostId={'h' as HostId} space="/s" panelId="p" focused entry={entry} session={1} connected port={port} />,
+    <ViewPanel hostId={'h' as HostId} space="/s" panelId="p" focused entry={entry} session={1} connected port={port}
+      listenForShortcut={listenForShortcut} />,
   ));
 }
 

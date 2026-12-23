@@ -2145,6 +2145,7 @@ One left column, the rail, lists spaces grouped by host, with each space's termi
 | Shortcut | Action |
 | --- | --- |
 | Cmd+K | Command palette: spaces, terminals, blocked terminals, panels, actions, fuzzy matched (spaces, terminals, blocked terminals, End terminal…, Remove terminal and Stop events for the selected space's terminals and session rows, the watched space's panels and closed panels, Close panel, Pin panel, Show the active terminal here, Move panel to…, Move tile to…, Add panel…, Add terminal and failed hosts; see Command palette) |
+| Cmd+F | Find in the focused tile's Markdown panel (see View panel host, Find); Ctrl+F off macOS |
 | Cmd+P | Switch space |
 | Cmd+T | Switch terminal in the focused panel |
 | Cmd+1 to Cmd+9 | Go to space 1 to 9 on the rail |
@@ -2583,6 +2584,13 @@ A panel is a loader (optional JS, run in the daemon) that produces data, plus a 
 - **Fetching:** `get_panel` only for a `validated` or `validated_parser_only` revision newer than the one taken. At most 4 requests in flight per host. The focused tile's request goes first, then the others in request order. One waiting request per panel, with a newer request replacing it. A reply to a replaced request, or one no newer than the revision taken, is dropped. A failed fetch shows `Couldn't load panel <id>: <message>` and is retried only for a newer revision or after a reconnect.
 - **Drawing and reporting:** `renderSource`, with `attachRenderedLinks` on the content container. The revision shown is reported once per connection while connected: `rendered`, or `render_failed` with code `render_error`, the renderer's message and position, and no snippet. A render that finishes while disconnected, or a report that wasn't accepted, is reported once after the reconnect (D19). A revision never shown is never reported.
 - **Order:** never an older revision over a newer one.
+- **Find.** Cmd+F (Ctrl+F off macOS) opens a find bar in the focused tile's panel when it shows a Markdown document, even one below a failure line. `src/panels/FindBar.tsx` holds the shortcut, the bar and its marks, and is mounted only there, so there is one bar in the window and a terminal keeps the key. The shortcut comes from the shell as a prop, since `panels` can't import `shell`. It does nothing while a dialog is open or the keyboard is in another tile. Pressed again, it selects the text in the bar.
+  - **Matching** (`src/panels/findInText.ts`) ignores case and looks at the text as drawn, across markup and wrapped lines but never across two blocks, table cells, or lines of code. White space of any kind matches a space.
+  - **The bar** says `<n> of <m>` or `No matches`. Enter and Shift+Enter, or its buttons, go to the next and previous match, and on past either end. Above 1,000 matches it says `1,000+ matches` and holds the 1,000 around the current one, so stepping still reaches them all. It sticks to the top right of the view and takes no height, so opening it moves nothing; it can cover the document's first line.
+  - **The current match** is the first from the top edge of the view, or from the current one while the text is being typed. It is scrolled to only when it is out of view or under the bar.
+  - **Marks** use the CSS Custom Highlight API, so the document's markup is never changed and a newer revision compares as before. A browser without it counts and scrolls, and marks nothing.
+  - **A newer revision** is searched again. The current match stays while its block does, else the next one is current. Nothing scrolls on its own.
+  - **Closing.** Escape and × close it and give the keyboard focus back to where it was, without scrolling, unless the user has put it elsewhere. When another tile takes the focus, or the keyboard goes to one, the bar closes, its marks go, and the focus stays there.
 - **The focused tile:** a tile shows a terminal only for a terminal tab (see `layout.json`). A tab naming a terminal template's folder shows as missing: a template is only an Add terminal menu item.
 
 **Loaders** (in the daemon, on the agent's host)

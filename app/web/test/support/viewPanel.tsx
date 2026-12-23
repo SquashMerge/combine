@@ -4,6 +4,7 @@ import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { PanelContent, PanelEntry, PanelState } from '../../src/model/panels';
 import type { RenderOutcome } from '../../src/model/render';
 import { INERT_OPEN_URL, ViewPanel, type ViewPanelProps } from '../../src/panels/ViewPanel';
+import { listenForShortcut } from '../../src/shell/useGlobalShortcut';
 import { MemoryPanelPort } from './memoryPanelPort';
 
 export const HOST = 'host-1' as HostId;
@@ -69,6 +70,7 @@ export function mountPanel(overrides: Partial<ViewPanelProps> = {}) {
     session: 1,
     connected: true,
     openUrlPort: INERT_OPEN_URL,
+    listenForShortcut,
     render: instantRender,
     ...overrides,
     port,

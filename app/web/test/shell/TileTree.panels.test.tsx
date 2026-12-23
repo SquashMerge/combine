@@ -693,3 +693,34 @@ describe('TileTree panel tabs', () => {
     expect(body().querySelector('section.data-panel')).toBeNull();
   });
 });
+
+it('opens one find bar, in the focused tile, and none while a tile without a document has the focus', async () => {
+  const port = new MemoryPanelPort();
+  port.autoAnswer((panel) => ({
+    space: SPACE.path, id: panel, revision: '1' as DecimalU64, renderer: 'markdown', source: `# ${panel}`, state: 'validated', error: null,
+  }));
+  const inputs = tileInputs(port);
+  const both = layout(['one']);
+  if (both.root.type !== 'split' || both.root.b.type !== 'tile') throw new Error('not two tiles');
+  both.root.b.panels = ['two', '.active-terminal'];
+  const element = (focusedTile: string, activeTabs = {}) => (
+    <TileTree
+      {...inputs} focusedTile={focusedTile} activeTabs={activeTabs} layout={both}
+      panels={view([summary('one', null, 'validated'), summary('two', null, 'validated')])}
+    />
+  );
+  const rendered = render(element('t1'));
+  // Set in the commit that follows the drawing, as the bar's shortcut is.
+  await vi.waitFor(() => expect(document.querySelectorAll('[data-shown-revision="1"]')).toHaveLength(2));
+  const press = () => fireEvent.keyDown(document.body, { key: 'f', metaKey: true });
+  const bars = () => [...document.querySelectorAll('.view-panel-find')].map((bar) => bar.closest('.tile')?.getAttribute('data-tile-id'));
+  press();
+  expect(bars()).toEqual(['t1']);
+  rendered.rerender(element('t2'));
+  expect(bars()).toEqual([]);
+  press();
+  expect(bars()).toEqual(['t2']);
+  rendered.rerender(element('t2', { t2: '.active-terminal' }));
+  expect(press()).toBe(true);
+  expect(bars()).toEqual([]);
+});

@@ -1,0 +1,179 @@
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import '../../src/shell/tokens.css';
+import '../../src/shell/shell.css';
+import type { PanelPort } from '../../src/ipc/port';
+import type { DecimalU64, HostId } from '../../src/model/ids';
+import type { RenderOutcome } from '../../src/model/render';
+import { ViewPanel } from '../../src/panels/ViewPanel';
+import { renderSource } from '../../src/renderers/lazy';
+import { listenForShortcut } from '../../src/shell/useGlobalShortcut';
+
+const tile = document.getElementById('tile') as HTMLElement;
+const checks: Record<string, unknown> = {};
+const errors: string[] = [];
+window.addEventListener('error', (event) => errors.push(event.message));
+
+const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+const frame = () => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+
+/** Draws a source of any size: the renderer takes 200 KB at a time, so it gets a big one in pieces. */
+async function drawAll(source: string): Promise<RenderOutcome> {
+  const pieces: string[] = [''];
+  let size = 0;
+  for (const part of source.split(/\n(?=\S)/)) {
+    if (size + part.length > 100_000) {
+      pieces.push('');
+      size = 0;
+    }
+    pieces[pieces.length - 1] += `${part}\n`;
+    size += part.length;
+  }
+  const fragment = document.createDocumentFragment();
+  let wrapper: Element | null = null;
+  for (const piece of pieces) {
+    const drawn = await renderSource('markdown', piece);
+    if (!drawn.ok) return drawn;
+    const next = drawn.fragment.firstElementChild as Element;
+    if (wrapper === null) fragment.append((wrapper = next));
+    else wrapper.append(...next.childNodes);
+  }
+  return { ok: true, fragment };
+}
+
+let source = '';
+let revision = 0;
+const root = createRoot(tile);
+const port = {
+  fetchPanel: async () => ({
+    space: '/s', id: 'p', revision: String(revision) as DecimalU64, renderer: 'markdown', source, state: 'validated', error: null,
+  }),
+  reportRender: async () => true,
+} as unknown as PanelPort;
+const panel = () => tile.querySelector('.view-panel') as HTMLElement;
+
+async function show(next: string): Promise<void> {
+  source = next;
+  revision += 1;
+  flushSync(() => root.render(
+    <ViewPanel hostId={'h' as HostId} space="/s" panelId="p" focused session={1} connected port={port}
+      listenForShortcut={listenForShortcut} render={(_, text) => drawAll(text)}
+      entry={{
+        kind: 'listed',
+        summary: {
+          id: 'p', title: null, renderer: 'markdown', revision: String(revision) as DecimalU64,
+          state: 'validated', error: null, createdBy: null, lifetime: 'persistent',
+        },
+      }} />,
+  ));
+  while (panel().dataset.shownRevision !== String(revision)) await wait(5);
+  await frame();
+}
+
+const input = () => tile.querySelector('.view-panel-find-bar input') as HTMLInputElement;
+const said = () => tile.querySelector('.view-panel-find-count')?.textContent;
+const key = (name: string, init: KeyboardEventInit = {}) =>
+  (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true, ...init }));
+const open = () => key('f', navigator.platform.startsWith('Mac') ? { metaKey: true } : { ctrlKey: true });
+const mark = () => [...(CSS.highlights.get('combine-find-current') ?? [])][0] as Range | undefined;
+const box = (of: Element | Range) => of.getBoundingClientRect();
+const check = (name: string, good: boolean, otherwise: unknown) => { checks[name] = good ? 'ok' : otherwise; };
+
+/** Types as a keyboard does, so the browser scrolls to the caret, and returns the longest letter's time to the next frame. */
+async function type(text: string): Promise<{ handler: number; frame: number }> {
+  const longest = { handler: 0, frame: 0 };
+  input().select();
+  for (const letter of text) {
+    const started = performance.now();
+    document.execCommand('insertText', false, letter);
+    longest.handler = Math.max(longest.handler, Math.round(performance.now() - started));
+    await frame();
+    longest.frame = Math.max(longest.frame, Math.round(performance.now() - started));
+  }
+  return longest;
+}
+
+const inView = () => {
+  const match = mark();
+  if (match === undefined) return false;
+  const [at, view, bar] = [box(match), box(panel()), box(tile.querySelector('.view-panel-find-bar') as Element)];
+  return at.top >= view.top && at.bottom <= view.bottom && at.left >= view.left && at.right <= view.right
+    && !(at.top < bar.bottom && at.right > bar.left);
+};
+
+const words = 'Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt. ';
+
+async function run(): Promise<void> {
+  const paragraphs = Array.from({ length: 40 }, (_, i) => `Paragraph P${i}. ${words.repeat(1 + (i % 3))}`);
+  await show([...paragraphs.slice(0, 20), `\`\`\`\n${'x'.repeat(300)} sideways ${'x'.repeat(100)}\n\`\`\``, ...paragraphs.slice(20)].join('\n\n'));
+  const html = panel().querySelector('.combine-markdown')?.innerHTML;
+  panel().scrollTop = 700;
+  await frame();
+  const first = panel().querySelector('.combine-markdown > p') as Element;
+  const before = box(first).top;
+  open();
+  await frame();
+  check('opening moves nothing', box(first).top === before && panel().scrollTop === 700, box(first).top - before);
+  const bar = () => box(tile.querySelector('.view-panel-find-bar') as Element);
+  check('the bar is at the top right of the view', Math.abs(bar().top - box(panel()).top) <= 1
+    && bar().right <= box(panel()).left + 8 + panel().clientWidth && bar().right > box(panel()).right - 40, bar());
+  check('the focus is in it', document.activeElement === input(), document.activeElement?.nodeName);
+  await type('P3');
+  check('a match below is brought into view', inView() && mark()?.toString() === 'P3', [mark()?.toString(), said()]);
+  const at = panel().scrollTop;
+  await type('P30');
+  check('one in view scrolls nothing', panel().scrollTop === at && said() === '1 of 1', [panel().scrollTop - at, said()]);
+  await type('sideways');
+  check('a long code line scrolls sideways', inView(), said());
+  panel().scrollTop = 1e6;
+  await frame();
+  check('the bar stays at the bottom of the document', Math.abs(bar().top - box(panel()).top) <= 1, bar().top - box(panel()).top);
+  check('the document is unchanged', panel().querySelector('.combine-markdown')?.innerHTML === html, 'changed');
+  key('Escape');
+  await frame();
+  check('Escape closes it', !input() && CSS.highlights.size === 0, CSS.highlights.size);
+
+  const url = new URLSearchParams(location.search).get('doc');
+  const long = url !== null ? await (await fetch(url)).text()
+    : Array.from({ length: 5_000 }, (_, i) => `${i % 50 === 0 ? `# Part ${i}\n\n` : ''}- item ${i} with \`code\`. ${words.repeat(2)}`).join('\n');
+  await show(long);
+  checks['characters drawn'] = panel().querySelector('.combine-markdown')?.textContent?.length;
+  panel().scrollTop = panel().scrollHeight / 2;
+  await frame();
+  open();
+  await frame();
+  checks['ms for the slowest letter, first text'] = await type('the terminal');
+  checks['found'] = said();
+  checks['ms for the slowest letter, again'] = await type('dolor');
+  checks['ms for the slowest letter, one letter'] = await type('e');
+  const started = performance.now();
+  for (let i = 0; i < 20; i += 1) key('Enter');
+  checks['ms for 20 steps'] = Math.round(performance.now() - started);
+  check('the match is in view', inView(), said());
+  const place = panel().scrollTop;
+  const top = document.elementFromPoint(box(panel()).left + 60, box(panel()).top + 60) as Element;
+  const was = box(top).top;
+  let again = performance.now();
+  await show(long.replace('\n', '\n\nA new line.\n\n'));
+  checks['ms for a new revision, bar open'] = Math.round(performance.now() - again);
+  check('the reader stays', !top.isConnected || Math.abs(box(top).top - was) <= 1, [box(top).top - was, panel().scrollTop - place]);
+  key('Escape');
+  await frame();
+  again = performance.now();
+  await show(long);
+  checks['ms for a new revision, bar shut'] = Math.round(performance.now() - again);
+
+  await show(['# Finding', words, `- [x] a task about dolor\n- \`dolor\` in code`, '```js\nconst dolor = "sit"; // dolor\n```', words].join('\n\n'));
+  open();
+  await frame();
+  await type('dolor');
+  key('Enter');
+  await frame();
+}
+
+run().then(
+  () => { checks['errors'] = errors; },
+  (cause: unknown) => { checks['stopped'] = String(cause); },
+).finally(() => {
+  (document.getElementById('result') as HTMLElement).textContent = JSON.stringify(checks, null, 1);
+});
