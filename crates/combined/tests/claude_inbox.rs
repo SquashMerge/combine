@@ -4,7 +4,7 @@
 //! agent's folder or dials a real agent's socket.
 
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::Command;
@@ -62,7 +62,8 @@ impl StandIn {
     }
 
     fn inboxes(&self) -> AgentInboxes {
-        AgentInboxes::new(self.dir.path().join("claude")).on_platform("macos")
+        let state = self.dir.path().join("state");
+        AgentInboxes::new(self.dir.path().join("claude"), state).on_platform("macos")
     }
 
     fn target_with(&self, argv: &[&str]) -> InboxTarget {
@@ -317,6 +318,37 @@ async fn wrong_peer_gets_nothing() {
         InboxOutcome::NotDelivered(NoInbox::Unproven("peer"))
     );
     assert_eq!(stand_in.received(), b"");
+}
+
+#[tokio::test]
+async fn another_users_listener_gets_nothing() {
+    let stand_in = StandIn::new();
+    let (own, _other) = tokio::net::UnixStream::pair().unwrap();
+    let inboxes = stand_in
+        .inboxes()
+        .expect_peer_uid(own.peer_cred().unwrap().uid() + 1);
+    assert_eq!(
+        inboxes.deliver(&stand_in.target(), "hello").await,
+        InboxOutcome::NotDelivered(NoInbox::Unproven("peer"))
+    );
+    assert_eq!(stand_in.received(), b"");
+}
+
+#[tokio::test]
+async fn a_hang_up_after_the_line_is_still_written() {
+    let stand_in = StandIn::new();
+    let listener = stand_in.listener.try_clone().unwrap();
+    // The session takes the line and hangs up before the sender shuts its side.
+    let inboxes = stand_in.inboxes().after_write(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert!(line.ends_with('\n'), "{line:?}");
+    });
+    assert_eq!(
+        inboxes.deliver(&stand_in.target(), "hello").await,
+        InboxOutcome::Written
+    );
 }
 
 #[tokio::test]

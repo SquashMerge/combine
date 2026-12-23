@@ -51,8 +51,13 @@ pub(super) struct ClaudeCode {
     /// Stands in for the daemon's own user.
     #[cfg(feature = "test-support")]
     pub(super) uid: Option<u32>,
+    /// Stands in for the user the socket's listener must run as.
+    #[cfg(feature = "test-support")]
+    pub(super) peer_uid: Option<u32>,
     #[cfg(feature = "test-support")]
     pub(super) before_write: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(feature = "test-support")]
+    pub(super) after_write: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// A session that passed every check short of connecting.
@@ -69,7 +74,11 @@ impl ClaudeCode {
             #[cfg(feature = "test-support")]
             uid: None,
             #[cfg(feature = "test-support")]
+            peer_uid: None,
+            #[cfg(feature = "test-support")]
             before_write: None,
+            #[cfg(feature = "test-support")]
+            after_write: None,
         }
     }
 
@@ -79,6 +88,15 @@ impl ClaudeCode {
             return self.uid;
         }
         own_uid()
+    }
+
+    /// The user the process listening on a session's socket must run as: the daemon's `own`.
+    fn peer_user(&self, own: u32) -> u32 {
+        #[cfg(feature = "test-support")]
+        if let Some(uid) = self.peer_uid {
+            return uid;
+        }
+        own
     }
 
     pub(super) async fn check(
@@ -126,7 +144,7 @@ impl ClaudeCode {
             .join("sessions")
             .join(format!("{}.json", foreground.pid));
         let file = tokio::task::spawn_blocking(move || {
-            let bytes = read_own_file(&path, uid, SESSION_FILE_MAX_BYTES)?;
+            let bytes = read_own_file(&path, uid, SESSION_FILE_MAX_BYTES, 0)?;
             serde_json::from_slice::<SessionFile>(&bytes).ok()
         })
         .await
@@ -170,7 +188,7 @@ impl ClaudeCode {
             .await
             .map_err(|_| NoInbox::Unavailable("connect"))?;
         let listens = stream.peer_cred().is_ok_and(|peer| {
-            peer.uid() == proven.uid
+            peer.uid() == self.peer_user(proven.uid)
                 && peer.pid().and_then(|pid| u32::try_from(pid).ok()) == Some(proven.pid)
         });
         if !listens {
@@ -197,7 +215,13 @@ impl ClaudeCode {
                 Ok(written) => *accepted += written,
             }
         }
-        stream.shutdown().await.map_err(|_| failed)
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = &self.after_write {
+            hook();
+        }
+        // The session has the whole line. macOS fails this once the session has hung up.
+        let _ = stream.shutdown().await;
+        Ok(())
     }
 }
 
