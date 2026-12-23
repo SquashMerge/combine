@@ -15,8 +15,8 @@
 # `lane_check_own_child` on a fresh `ps` look). The keeper then waits for the test's installer
 # helper and its installer to be gone (install.lock, below), stops the core only after a fresh
 # status reply carries the pinned, non-default id, and removes the root. It does the same when
-# this script is killed. Every `hc` call runs under a deadline, so cleanup ends within about a
-# minute and a half even when the core stops answering. A root whose cleanup can't be verified is
+# this script is killed. Every `hc` call runs under a deadline, so cleanup ends within about
+# two minutes and a half even when the core stops answering. A root whose cleanup can't be verified is
 # kept and named. Nothing here touches the default core: every `hc` call uses lane_hc's
 # environment, against the private session only.
 set -eu
@@ -146,16 +146,15 @@ teardown() {
   rc=$?
   trap '' INT TERM
   trap - EXIT
-  keep=
   if ! stop_test; then
+    # The keeper waits for it before it touches the core.
     echo "m4-plugin-kind: could not stop the test binary $test_pid" >&2
-    keep="the test binary may still run"
   fi
   show_output
   if [ -n "$LANE_ROOT" ]; then
     if [ -z "$lane_keeper_pid" ]; then
       if lane_check_root "$LANE_ROOT" && lane_check_kind "$LANE_ROOT" dir; then rm -rf -- "$LANE_ROOT"; fi
-    elif lane_keeper_stop "$keep"; then
+    elif lane_keeper_stop; then
       echo "m4-plugin-kind: removed $LANE_ROOT"
     else
       echo "m4-plugin-kind: $LANE_ROOT (session $LANE_SESSION) was not cleaned up" >&2

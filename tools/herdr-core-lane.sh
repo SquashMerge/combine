@@ -118,8 +118,9 @@ lane_hc_socket() {
 # lane_keeper_start REPO PYTHON DEFAULT_IDS: starts the keeper on LANE_ROOT, LANE_SESSION and
 # LANE_SOCKET as this script's own child, and waits for the pin. Sets lane_keeper_pid and
 # lane_pin; lane_pin stays empty when the keeper gave up. Holds the write end of LANE_ROOT/alive
-# on descriptor 9, which the test binary inherits, until lane_keeper_stop. The caller's INT and
-# TERM traps must be `exit 130` and `exit 143`, as restored here.
+# on descriptor 9, which the test binary inherits, until lane_keeper_stop. The keeper's output
+# goes to LANE_ROOT/keeper.log, so it never holds a caller's pipe open. The caller's INT and TERM
+# traps must be `exit 130` and `exit 143`, as restored here.
 lane_keeper_start() {
   lane_pin=
   mkfifo -m 600 "$LANE_ROOT/alive" || return 1
@@ -129,13 +130,17 @@ lane_keeper_start() {
   trap 'lane_interrupted=130' INT
   trap 'lane_interrupted=143' TERM
   "$2" -I -B "$1/tools/herdr-core-keeper/keeper.py" "$1/tools/herdr-core-lane.sh" "$$" \
-    "$LANE_ROOT" "$LANE_SESSION" "$LANE_SOCKET" "$LANE_HC" "$3" 9>&- </dev/null &
+    "$LANE_ROOT" "$LANE_SESSION" "$LANE_SOCKET" "$LANE_HC" "$3" \
+    9>&- </dev/null >>"$LANE_ROOT/keeper.log" 2>&1 &
   lane_keeper_pid=$!
   trap 'exit 130' INT
   trap 'exit 143' TERM
   [ -z "$lane_interrupted" ] || exit "$lane_interrupted"
-  # The keeper's own deadlines bound this.
-  while [ ! -f "$LANE_ROOT/pin" ] && lane_keeper_running; do sleep 0.1; done
+  # The keeper's own deadlines end this sooner, unless the root is gone.
+  lane_deadline=$(($(date +%s) + 60))
+  while [ ! -f "$LANE_ROOT/pin" ] && [ "$(date +%s)" -lt "$lane_deadline" ] && lane_keeper_running; do
+    sleep 0.1
+  done
   if [ -f "$LANE_ROOT/pin" ]; then lane_pin=$(cat "$LANE_ROOT/pin"); fi
 }
 
@@ -145,12 +150,29 @@ lane_keeper_running() {
   esac
 }
 
-# lane_keeper_stop [REASON]: asks the keeper to stop the core and remove the root, or with a
-# REASON to keep the root, and waits for it. Succeeds only when the root is gone; the keeper has
-# said why otherwise. Safe to call again after an interrupt.
+# lane_keeper_stop [SECONDS]: closes descriptor 9, which asks the keeper to stop the core and remove
+# the root once the test binary has exited too, and waits up to SECONDS (120, longer than the
+# keeper's own deadlines add up to). Nothing has to be written, so a full disk or a lost root can't
+# hold the request back. Succeeds only when the keeper did both. Otherwise it says why, and the
+# root stays; a keeper that still runs cleans up once this script is gone. Safe to call again
+# after an interrupt.
 lane_keeper_stop() {
   exec 9>&-
-  { printf '%s' "${1:-}" >"$LANE_ROOT/stop.new" && mv "$LANE_ROOT/stop.new" "$LANE_ROOT/stop"; } 2>/dev/null || true
-  wait "$lane_keeper_pid" 2>/dev/null || true
-  [ ! -e "$LANE_ROOT" ]
+  lane_deadline=$(($(date +%s) + ${1:-120}))
+  while lane_keeper_running; do
+    if [ "$(date +%s)" -ge "$lane_deadline" ]; then
+      echo "herdr-core lane: the keeper $lane_keeper_pid of $LANE_ROOT has not finished; it goes on alone" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+  lane_keeper_status=0
+  wait "$lane_keeper_pid" 2>/dev/null || lane_keeper_status=$?
+  # 127: an interrupted earlier call already took the status.
+  case $lane_keeper_status in
+    0 | 127) if [ ! -e "$LANE_ROOT" ]; then return 0; fi ;;
+  esac
+  cat "$LANE_ROOT/keeper.log" >&2 2>/dev/null ||
+    echo "herdr-core lane: the keeper of $LANE_ROOT failed and left no log" >&2
+  return 1
 }

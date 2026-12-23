@@ -98,6 +98,9 @@ def alive(pid):
 @unittest.skipUnless(sys.platform == "darwin", "the herdr-core lane runs on macOS only")
 class LaneTest(unittest.TestCase):
     def setUp(self):
+        # A shell's background job starts with INT ignored, and a script can't trap a signal it
+        # was started ignoring. A handler is reset to the default in the lane.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         self.dir = Path(tempfile.mkdtemp(prefix="keeper-test."))
         self.addCleanup(shutil.rmtree, self.dir, True)
         for name, text in (("hc", HC), ("cargo", CARGO), ("test-binary", BINARY)):
@@ -139,6 +142,10 @@ class LaneTest(unittest.TestCase):
     def output(self):
         return (self.dir / "out").read_text()
 
+    def keeper_log(self):
+        (root,) = self.roots()
+        return (root / "keeper.log").read_text()
+
     def until(self, what, seconds=20):
         deadline = time.monotonic() + seconds
         while not what():
@@ -178,8 +185,7 @@ class LaneTest(unittest.TestCase):
     def assert_kept(self):
         """The core was left alone, and its root kept with the reason in it."""
         (root,) = self.roots()
-        self.until(lambda: "kept %s" % root in self.output())
-        self.assertIn("kept %s" % root, (root / "keeper.log").read_text())
+        self.until(lambda: "did not clean up %s" % root in self.keeper_log())
         self.assertEqual(self.calls("stop"), [])
         self.assertTrue(all(alive(pid) for pid in self.calls("core")))
 
@@ -244,10 +250,50 @@ class InterruptTest(LaneTest):
         self.until(self.binary_pid)
         os.kill(self.lane.pid, signal.SIGKILL)  # The script alone: its test binary lives on.
         self.lane.wait()
-        self.until(lambda: "the lane is gone" in self.output())
+        self.until(lambda: "the lane is gone" in self.keeper_log())
         time.sleep(1)
         self.assertEqual(self.calls("stop"), [])
         os.kill(self.binary_pid(), signal.SIGTERM)
+        self.assert_clean()
+
+    def finish_with_a_broken_root(self, break_root):
+        self.start(self.script, *self.args)
+        self.until(self.binary_pid)
+        (root,) = self.roots()
+        break_root(root)
+        os.kill(self.binary_pid(), signal.SIGTERM)  # The run ends by itself, with the lane alive.
+        self.assertNotEqual(self.lane.wait(timeout=15), 0, self.output())
+        self.assertIn(str(root), self.output())
+        return root
+
+    def test_an_unwritable_root_does_not_hold_the_lane(self):
+        def lock(root):
+            root.chmod(0o500)
+            self.addCleanup(lambda: root.exists() and root.chmod(0o700))
+
+        root = self.finish_with_a_broken_root(lock)
+        self.assertTrue(root.is_dir())
+        root.chmod(0o700)
+        self.assertIn("it could not be removed", self.output())
+        self.assertFalse(any(alive(pid) for pid in self.calls("core")))
+
+    def test_a_deleted_root_does_not_hold_the_lane(self):
+        self.finish_with_a_broken_root(shutil.rmtree)
+        self.assertEqual(self.calls("stop"), [])
+
+    def test_the_keeper_holds_no_output_of_a_killed_lane(self):
+        (self.dir / "start-delay").write_text("3")
+        self.start(self.script, *self.args)
+        self.until(lambda: self.calls("core"))
+        holders = subprocess.run(
+            ["lsof", "-t", str(self.dir / "out")], capture_output=True, text=True
+        ).stdout.split()
+        keepers = [p for p in holders if "/keeper.py" in subprocess.run(
+            ["ps", "-o", "command=", "-p", p], capture_output=True, text=True).stdout]
+        self.assertIn(str(self.lane.pid), holders)
+        self.assertEqual(keepers, [])
+        os.killpg(self.lane.pid, signal.SIGKILL)
+        self.lane.wait()
         self.assert_clean()
 
 
@@ -255,6 +301,36 @@ class LauncherInterruptTest(InterruptTest):
     """The same, for the plugin-kind test's launcher."""
 
     script, args = LAUNCHER, ()
+
+
+class StopLimitTest(LaneTest):
+    def test_the_wait_for_the_keeper_has_a_limit(self):
+        script = self.dir / "lane.sh"
+        # A process that keeps descriptor 9 open stands for a test binary nobody could stop.
+        script.write_text(r"""
+set -eu
+. "$1/tools/herdr-core-lane.sh"
+trap 'exit 130' INT
+trap 'exit 143' TERM
+LANE_HC=$COMBINE_HC_BIN
+LANE_ROOT=$(mktemp -d /tmp/chc.XXXXXX)
+LANE_SESSION=c$(lane_root_suffix "$LANE_ROOT")
+LANE_SOCKET=$(lane_expected_socket "$LANE_ROOT" "$LANE_SESSION")
+mkdir -m 700 "$LANE_ROOT/run"
+lane_keeper_start "$1" "$2" ""
+[ -n "$lane_pin" ]
+/bin/sleep 60 &
+echo $! >"$3/binary.pid"
+if lane_keeper_stop 2; then exit 0; else exit 7; fi
+""")
+        self.start(script, str(REPO), sys.executable, str(self.dir))
+        self.assertEqual(self.lane.wait(timeout=15), 7, self.output())
+        self.assertIn("has not finished", self.output())
+        (root,) = self.roots()
+        self.assertTrue(root.is_dir())
+        self.assertEqual(self.calls("stop"), [])
+        os.kill(self.binary_pid(), signal.SIGTERM)
+        self.assert_clean()
 
 
 if __name__ == "__main__":

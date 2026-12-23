@@ -292,9 +292,8 @@ m4_segment() {
   COMBINE_HC_BIN="$LANE_HC" /bin/sh "$m4_launcher" &
   child_pid=$!
   child_exe=/bin/sh
-  # Its cleanup is bounded at about 85 s: 15 s for its test binary, then its keeper's 10 s for
-  # the installer helper and 60 s for the core, every `hc` call under a deadline.
-  child_grace=1200
+  # Its cleanup is bounded: 15 s for its test binary, then at most 120 s for its keeper.
+  child_grace=1500
   wait "$child_pid"
   tests=$?
   child_pid=

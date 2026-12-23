@@ -7,14 +7,14 @@ core exists. It moves into a session of its own, so a signal to the lane's proce
 SIGKILL the heavy-run lease sends on an interrupt included, doesn't reach it. Then it
 
 - starts the core and reads its id from its own status reply: the pin, written to ROOT/pin;
-- waits until the lane asks for the stop (ROOT/stop) or is gone (this process has another
-  parent). A lane that is gone may leave a test binary behind, which could start the core again,
-  so it first waits for every holder of the write end of ROOT/alive to exit;
+- waits for end-of-file on ROOT/alive. The lane script and its test binary hold the write end, so
+  it comes when the lane asks for the stop by closing its own, or when the lane is gone, but only
+  once the test binary, which could start the core again, has exited too;
 - stops the core, only when it pinned one and a fresh status reply carries that pin, and removes
   ROOT once the core's socket is gone.
 
 It exits 0 only when the core is stopped and the root removed. Anything it can't verify is left
-alone: it keeps the root, says why on stderr and in ROOT/keeper.log, and exits 1. Every `hc` call
+alone: it keeps the root, says why on stderr (which is ROOT/keeper.log), and exits 1. Every `hc` call
 runs in the lane's one environment (lane_hc's, read from LIB) against the lane's session, under a
 deadline. The checks are LIB's own. It signals nothing but its own `hc` child, when that outlives
 its deadline.
@@ -67,16 +67,10 @@ class Keeper:
         return os.path.join(self.root, name)
 
     def say(self, text):
-        line = ("herdr-core-keeper: %s\n" % text).encode()
         try:
-            with open(self.path("keeper.log"), "ab") as log:
-                log.write(line)
+            os.write(2, ("herdr-core-keeper: %s\n" % text).encode())
         except OSError:
-            pass
-        try:
-            os.write(2, line)
-        except OSError:
-            pass  # The lane's terminal or pipe is gone.
+            pass  # A full disk.
 
     def sh(self, script, *args):
         """Runs `script` with the lane library's functions."""
@@ -156,13 +150,14 @@ class Keeper:
     def lane_gone(self):
         return os.getppid() != self.lane
 
-    def stop_asked(self):
-        """The lane's reason to keep the root ("" for none), or None when it hasn't asked."""
+    def ended(self, alive):
+        """True when no process holds the write end of ROOT/alive any more."""
         try:
-            with open(self.path("stop"), encoding="utf-8") as file:
-                return file.read().strip()
-        except OSError:
-            return None
+            return os.read(alive, 1) == b""
+        except OSError as error:
+            if error.errno != errno.EAGAIN:
+                raise
+            return False
 
     def start_and_pin(self):
         self.started = True
@@ -179,28 +174,12 @@ class Keeper:
         os.rename(self.path("pin.new"), self.path("pin"))
 
     def wait_for_end(self, alive):
-        while True:
-            reason = self.stop_asked()
-            if reason is not None:
-                if reason:
-                    self.keep.append(reason)
-                return
-            if self.lane_gone():
-                self.say("the lane is gone; cleaning up %s" % self.root)
-                self.wait_for_orphans(alive)
-                return
-            time.sleep(POLL)
-
-    def wait_for_orphans(self, alive):
-        deadline = time.monotonic() + ORPHANS
-        while True:
-            try:
-                if os.read(alive, 1) == b"":
-                    return  # No writer is left.
-            except OSError as error:
-                if error.errno != errno.EAGAIN:
-                    raise
-            if time.monotonic() >= deadline:
+        deadline = None
+        while not self.ended(alive):
+            if deadline is None and self.lane_gone():
+                self.say("the lane is gone; waiting for its test binary")
+                deadline = time.monotonic() + ORPHANS
+            if deadline is not None and time.monotonic() >= deadline:
                 self.keep.append("a process of the lane's may still run")
                 return
             time.sleep(POLL)
@@ -226,6 +205,8 @@ class Keeper:
     def stop_core(self):
         if self.pin is None:
             raise Unverified("its core may still run: it was never pinned")
+        if not os.path.isdir(self.root):
+            raise Unverified("its core may still run: the root is gone, and its socket with it")
         # A core that was restarting when the run ended is still coming back.
         core = self.core_id(SOCKET_BACK)
         if core is None:
@@ -266,7 +247,7 @@ class Keeper:
             if not os.path.lexists(self.root):
                 return 0
             self.keep.append("it could not be removed")
-        self.say("kept %s (session %s): %s" % (self.root, self.session, "; ".join(self.keep)))
+        self.say("did not clean up %s (session %s): %s" % (self.root, self.session, "; ".join(self.keep)))
         return 1
 
 
@@ -280,7 +261,7 @@ def main(args):
     os.chdir("/")
     keeper.prepare()
     alive = os.open(keeper.path("alive"), os.O_RDONLY | os.O_NONBLOCK)
-    if not keeper.lane_gone() and keeper.stop_asked() is None:
+    if not keeper.lane_gone() and not keeper.ended(alive):
         try:
             keeper.start_and_pin()
             keeper.wait_for_end(alive)
