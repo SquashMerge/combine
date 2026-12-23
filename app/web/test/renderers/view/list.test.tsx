@@ -901,3 +901,19 @@ it('a_late_place_on_an_unloaded_page_is_waited_for_at_the_top', () => {
 
   expect(viewport().scrollTop).toBe(0);
 });
+
+it('a_list_inside_a_list_item_keeps_nothing', () => {
+  geometry();
+  const kept = panelSites();
+  const nested = { node: 'list', item: { node: 'list', items: '/inner', item: text('/name') } };
+  const rows = [{ inner: named(...range(0, 30)) }];
+  render(<View view={nested} records={rows} nowMs={0} zone={0} sites={kept.view()} />);
+  const [outer, inner] = screen.getAllByTestId('view-list');
+  for (const scroller of [inner!, outer!]) {
+    scroller.scrollTop = 2 * ROW;
+    fireEvent.scroll(scroller);
+  }
+
+  expect(kept.panel.site(null, '').read()?.moved).toBe(true);
+  expect(kept.panel.site(null, '/items/0/item').read()).toBeUndefined();
+});

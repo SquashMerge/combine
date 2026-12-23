@@ -292,6 +292,8 @@ function DataPanelInstance({
     sites.current = new PanelSites(hostId, space, panelId, () => undefined);
   }
   const viewSites = useRef(new Map<string, ViewSites>());
+  /** The host session of the last draw on screen. */
+  const drawnSession = useRef<number | undefined>(undefined);
   const rowKeys = useRef<readonly (string | null)[]>([]);
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
@@ -347,6 +349,12 @@ function DataPanelInstance({
     const isDrawn = (state: DataState) => state.plugin.drawn !== null || state.view.drawn !== null;
     if ((before.connected && !after.connected) || before.session !== after.session
       || kindOf(before) !== kindOf(after) || isDrawn(before) !== isDrawn(after)) sites.current?.reset();
+    // Only once a newer session's draw replaces the old one, which may still write until then.
+    const session = after.plugin.drawn?.session;
+    if (session !== undefined) {
+      if (drawnSession.current !== undefined && drawnSession.current !== session) sites.current?.dropUnmoved();
+      drawnSession.current = session;
+    }
     retireDrawRequests();
     for (const [token, resolve] of coherentKinds.current) {
       const fetching = decision.state.plugin.fetching;

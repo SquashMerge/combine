@@ -10,6 +10,7 @@ import {
 } from '../fixtures/paging';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { geometry, HEIGHT, ROW } from '../support/viewGeometry';
+import { restoreViewRow } from '../../src/renderers/view/viewEvents';
 
 const HOST = 'host-1' as HostId;
 const record = { type: 'object', properties: { id: { type: 'integer' }, title: { type: 'string' } } };
@@ -448,11 +449,39 @@ describe('a list comes back as it was left', () => {
     expect(list().scrollTop).toBe(end(20));
   });
 
+  it('a_list_already_at_its_row_is_not_back_until_the_last_page', async () => {
+    await left(10, [range(1, 20), range(21, 40)]);
+    const back = mount({ later: ['11'], held: 35 });
+    await back.pull(range(1, 20), 'c2');
+    await drawnList();
+    expect(offsetOf(11)).toBe(-10);
+
+    // The page that brings the held row, and ends the wait, reveals nothing.
+    await back.pull(range(21, 40));
+    expect(offsetOf(11)).toBe(-10);
+    expect(inView(35)).toBe(false);
+  });
+
+  it('focus_given_back_to_a_row_counts', async () => {
+    const panel = mount({ held: 15 });
+    await panel.pull(range(1, 20));
+    await drawnList();
+    expect(kept()?.moved ?? false).toBe(false);
+
+    act(() => { expect(restoreViewRow(list(), 15, () => true, () => undefined)).toBe(true); });
+    expect(kept()).toMatchObject({ moved: true, place: { key: '15' } });
+  });
+
   // The user's row is stored while pages are still arriving, before the browser springs back.
   it('a_bounce_past_an_end_is_not_a_place', async () => {
     await waiting();
     scroll(-20);
     expect(kept()?.place).toMatchObject({ index: 0, offset: 0 });
+
+    scroll(end(20));
+    const atEnd = kept()?.place;
+    scroll(end(20) + 20);
+    expect(kept()?.place).toEqual(atEnd);
   });
 });
 
@@ -465,6 +494,72 @@ const ACTS: [act: string, run: (panel: Panel) => void][] = [
   ['click', () => fireEvent.click(rows()[2]!)],
   ['selection', (panel) => panel.show({ held: 5 })],
 ];
+
+describe('a list nobody moved, after a new session', () => {
+  const rowsAbove = () => range(101, 105).concat(range(1, 40));
+
+  it.each(['with the old rows still drawn', 'after nothing was drawn'])('starts_at_the_top (%s)', async (when) => {
+    const panel = mount();
+    await panel.pull(range(1, 40));
+    await drawnList();
+    const before = list();
+
+    panel.show({ connected: false });
+    panel.show({ connected: true, session: 2, resultId: '20', cleared: when === 'after nothing was drawn' });
+    panel.show({ cleared: false });
+    await panel.pull(rowsAbove());
+    await waitFor(() => expect(screen.getByTestId('view-list')).not.toBe(before));
+
+    expect(list().scrollTop).toBe(0);
+  });
+
+  it('starts_at_the_top_though_the_old_draw_wrote_since', async () => {
+    // The held row, revealed at the end, is not selected again in the new session.
+    const panel = mount({ held: 40 });
+    await panel.pull(range(1, 40));
+    await drawnList();
+    expect(list().scrollTop).toBe(end(40));
+    const before = list();
+
+    panel.show({ connected: false, held: undefined });
+    panel.show({ connected: true, session: 2, resultId: '20' });
+    // The old list is still on screen: a taller window moves it, and it records that.
+    resize(HEIGHT + ROW);
+    await panel.pull(rowsAbove());
+    await waitFor(() => expect(list()).not.toBe(before));
+
+    expect(list().scrollTop).toBe(0);
+  });
+
+  it('reveals_the_held_row_from_the_top', async () => {
+    const panel = mount({ held: 15 });
+    await panel.pull(range(1, 40));
+    await drawnList();
+    const before = list();
+
+    panel.show({ connected: false });
+    panel.show({ connected: true, session: 2, resultId: '20', resent: true });
+    await panel.pull(rowsAbove());
+    await waitFor(() => expect(list()).not.toBe(before));
+
+    // Just far enough down to show it, as a new list does.
+    expect(offsetOf(15)).toBe(HEIGHT - ROW);
+  });
+
+  it('keeps_its_first_row_after_a_reconnect_to_the_same_session', async () => {
+    const panel = mount();
+    await panel.pull(range(1, 40));
+    await drawnList();
+    const before = list();
+
+    panel.show({ connected: false });
+    panel.show({ connected: true, resultId: '20' });
+    await panel.pull(rowsAbove());
+    await waitFor(() => expect(list()).not.toBe(before));
+
+    expect(offsetOf(1)).toBe(0);
+  });
+});
 
 describe('the user and the selection', () => {
   it.each(ACTS)('the_user_wins_after_%s', async (_, run) => {

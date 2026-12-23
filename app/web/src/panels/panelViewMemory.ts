@@ -46,7 +46,7 @@ export class PanelSites {
   /** Set by the panel as it renders. */
   pending: Pending = null;
 
-  private readonly mount = Symbol();
+  private mount = Symbol();
   private stored: ReturnType<typeof parsePanelView> = null;
   /** The client state has been seen, so there is a stored entry, or none. */
   private known = false;
@@ -107,6 +107,11 @@ export class PanelSites {
       if (!samePlace(old ?? null, site.place)) this.hold(siteKey(kind, path));
     }
     return this.drawnText() !== before;
+  }
+
+  /** A position nobody moved is no longer given back: what is drawn next starts as a new one does. */
+  dropUnmoved(): void {
+    this.mount = Symbol();
   }
 
   /** Every site with a place to come back to is returning to it again. */

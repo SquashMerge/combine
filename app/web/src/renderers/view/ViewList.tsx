@@ -1,6 +1,6 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
-import { emptySite, resolvePlace, scrollCause } from '../../model/panelView';
+import { emptySite, resolvePlace, scrollCause, selectionReveal } from '../../model/panelView';
 import type { RowPlace } from '../../model/panelView';
 import { resolvePointer } from './binder';
 import type { BoundItem, BoundNode } from './binder';
@@ -511,15 +511,14 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
       ));
     const heldChanged = !sameSelectionValue(before?.selection?.held, selection?.held);
     if (changedData || heldChanged) hold.current = null;
-    // A list returning to a position reveals only a new selection. One that came back to it isn't
-    // moved by the selection the app sends again.
     const appeared = before !== null && heldChanged;
     const resent = selection?.resent === true;
-    if (appeared || !returning) {
-      position.wanted = returning && appeared && !resent && before.selection !== undefined
-        && selection?.held !== undefined;
-    }
-    const quiet = !position.wanted && (returning || (returned && appeared && resent));
+    const chosen = appeared && !resent && before.selection !== undefined && selection?.held !== undefined;
+    // A list has no wait for layout of its own: without a height it is returning again.
+    const { wanted, quiet } = selectionReveal(position.wanted, {
+      returning, returned, appeared, chosen, resent, shownAgain: false,
+    });
+    position.wanted = wanted;
     const seek = position.wanted && selected !== -1 && geometry.height > 0;
     const laidOut = memory !== undefined && geometry.height > 0 && host.clientHeight > 0;
     position.dirty ||= before === null || (before.rowKeys !== rowKeys && (before.items.length !== items.length

@@ -180,6 +180,22 @@ export function resolvePlace(
 }
 
 /**
+ * What a change of the held selection does to a table or list that keeps a position. One returning
+ * to it reveals only a `chosen` value, a new one the app didn't send again, and keeps wanting it
+ * until its row is drawn. `quiet` reveals nothing: so is one that is back, for the value sent again
+ * or, with the value it had, when it is shown again.
+ */
+export function selectionReveal(
+  wanted: boolean,
+  { returning, returned, appeared, chosen, resent, shownAgain }: {
+    returning: boolean; returned: boolean; appeared: boolean; chosen: boolean; resent: boolean; shownAgain: boolean;
+  },
+): { wanted: boolean; quiet: boolean } {
+  const next = appeared || !returning ? returning && chosen : wanted;
+  return { wanted: next, quiet: !next && (returning || (returned && (appeared ? resent : shownAgain))) };
+}
+
+/**
  * Who moved a scroller from where its drawing last put it (`seen`): nobody (within a pixel), the
  * browser clamping it to a shorter content, or the user.
  */
