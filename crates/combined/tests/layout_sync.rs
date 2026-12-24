@@ -2726,3 +2726,52 @@ fn a_change_beside_a_forgotten_placement_survives() {
     assert_eq!(sim.current("main"), with_active(&closed, "a", "p3"));
     assert_eq!(sim.layouts.status(&main).unwrap().dropped, None);
 }
+
+/// A placement whose tile the outside edit removed isn't one of the dropped changes, though the
+/// others in its tab are.
+#[test]
+fn a_forgotten_placement_is_not_counted_among_the_dropped_changes() {
+    let main = space("main");
+    let closed = layout(tile("a", &["p1", "p2", "p3"], Some("p1")));
+    let mut sim = Sim::open(&two_tiles());
+    sim.layouts.place_in(&main, p("new"), t("b"), Millis(0));
+    sim.mutate(alternate(0), Millis(0)).unwrap();
+    sim.mutate(alternate(1), Millis(0)).unwrap();
+
+    sim.outside_write(bytes_of(&closed), Millis(10));
+    assert_eq!(sim.current("main"), closed);
+    let dropped = sim.layouts.status(&main).unwrap().dropped;
+    assert_eq!(dropped.map(|batch| batch.op_count), Some(2));
+
+    // One whose tile is still there is dropped with them, and counted.
+    let edited = with_active(&two_tiles(), "a", "p1");
+    let mut sim = Sim::open(&two_tiles());
+    sim.layouts.place_in(&main, p("new"), t("b"), Millis(0));
+    sim.mutate(alternate(0), Millis(0)).unwrap();
+    sim.mutate(alternate(1), Millis(0)).unwrap();
+    sim.outside_write(bytes_of(&edited), Millis(10));
+    let dropped = sim.layouts.status(&main).unwrap().dropped;
+    assert_eq!(dropped.map(|batch| batch.op_count), Some(3));
+}
+
+/// What a surviving change touched is still known once a placement before it is forgotten, so a
+/// second outside edit of the same field wins over it as the first would.
+#[test]
+fn a_change_kept_beside_a_forgotten_placement_gives_way_to_a_second_outside_edit() {
+    let main = space("main");
+    let mut sim = Sim::open(&two_tiles());
+    sim.layouts.place_in(&main, p("new"), t("b"), Millis(0));
+    sim.mutate(vec![set_active("a", "p3")], Millis(0)).unwrap();
+    let closed = layout(tile("a", &["p1", "p2", "p3"], Some("p2")));
+    sim.outside_write(bytes_of(&closed), Millis(10));
+    assert_eq!(sim.current("main"), with_active(&closed, "a", "p3"));
+
+    let edited = with_active(&closed, "a", "p1");
+    sim.outside_write(bytes_of(&edited), Millis(20));
+    assert_eq!(sim.current("main"), edited);
+    let dropped = sim.layouts.status(&main).unwrap().dropped;
+    assert_eq!(dropped.map(|batch| batch.op_count), Some(1));
+    sim.layouts.flush_all(Millis(100_000));
+    sim.settle(Millis(100_000));
+    assert_eq!(sim.written(), 0, "the outside edit was overwritten");
+}

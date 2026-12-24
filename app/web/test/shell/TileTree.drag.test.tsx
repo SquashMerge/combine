@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DecimalU64 } from '../../src/model/ids';
+import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
 import { TileTree } from '../../src/shell/TileTree';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
@@ -61,13 +61,14 @@ interface Options {
   offline?: 'disconnected';
   busy?: string[];
   draggable?: boolean;
+  space?: string;
 }
 
 function mount(options: Options = {}) {
   const spies = { onMove: vi.fn(), onSelectTab: vi.fn(), onFocus: vi.fn(), onClose: vi.fn() };
   const port = new MemoryTerminalPort();
   const panelPort = new MemoryPanelPort();
-  const tree = ({ layout = layoutOf(), offline, busy, draggable = true }: Options) => (
+  const tree = ({ layout = layoutOf(), offline, busy, draggable = true, space }: Options) => (
     <TileTree
       layout={layout}
       tab={firstTab(layout)}
@@ -84,6 +85,7 @@ function mount(options: Options = {}) {
       terminalPort={port}
       panelPort={panelPort}
       offline={offline ?? null}
+      {...(space === undefined ? {} : { space: { hostId: 'host-a' as HostId, path: space } })}
       {...(busy === undefined ? {} : { busyPanels: new Set(busy) })}
       {...(draggable ? { onMove: spies.onMove } : {})}
     />
@@ -512,6 +514,20 @@ describe('cancelling', () => {
     expect(shield()).toBeNull();
     expect(preview()).toBeNull();
     lift(tab, center(1));
+  });
+
+  it('a change of space cancels a drag, though the new space\'s layout looks the same', () => {
+    const { rerender, onMove } = mount({ space: '/work' });
+    const tab = tabOf('b');
+    drag(tab, onTab(0, 1), center(1));
+    rerender({ space: '/work' });
+    expect(shield()).not.toBeNull();
+    rerender({ space: '/other' });
+    expect(shield()).toBeNull();
+    move(tab, center(1));
+    expect(shield()).toBeNull();
+    lift(tab, center(1));
+    expect(onMove).not.toHaveBeenCalled();
   });
 
   it('release outside', () => {
