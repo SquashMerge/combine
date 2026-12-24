@@ -91,7 +91,8 @@ export const STEP_ROWS = 500;
 export const CHUNK_ROWS = 100;
 /**
  * The characters highlighted in one task: a longer side of a hunk is coloured in pieces. The limit
- * bounds the time of a match that runs on across lines, as a TOML dotted key does.
+ * bounds the time of a match that runs on across lines, as a long word before many blank lines does in
+ * TypeScript and C.
  */
 export const COLOUR_PIECE_CHARACTERS = 4_096;
 /** A longer line stays plain: some grammars take time by the square of an unbroken run. */

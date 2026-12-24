@@ -285,7 +285,7 @@ describe('AC1', () => {
     expect(tip.textContent).toBe(`${literal}${filler}…`);
     expect([...tip.textContent!]).toHaveLength(1_000);
     expect(tip.childElementCount).toBe(0);
-    expect([...host.querySelectorAll('[tabindex="0"]')]).toEqual([screen.getByRole('region', { name: 'Patch' })]);
+    expect([...host.querySelectorAll('[tabindex="0"]')]).toEqual([screen.getByRole('region', { name: 'Patch: src/large.ts' })]);
     expect(host.querySelectorAll('button')).toHaveLength(2);
 
     expect(fireEvent.keyDown(control, { key: 'Escape' })).toBe(true);

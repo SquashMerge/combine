@@ -360,6 +360,23 @@ it('12: folds and unfolds all files mid-file, with the scroll range right at onc
   expect(screen.getByText('30 files')).toBeTruthy();
 });
 
+it('12: has no button for all files where none can be folded', () => {
+  sizes();
+  const pathless = { patch: added(3) };
+  const list = render(show([pathless, pathless]));
+  expect(screen.queryByRole('button', { name: /fold all files/i })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Wrap long lines' })).toBeTruthy();
+  list.rerender(show([pathless, file(1, 3)]));
+  expect(screen.getByRole('button', { name: 'Fold all files' })).toBeTruthy();
+});
+
+it("names each open file's lines by the file", () => {
+  sizes();
+  render(show([file(0, 3), file(1, 3)]));
+  expect(screen.getAllByRole('region').map((region) => region.getAttribute('aria-label')))
+    .toEqual(['Patch: src/file-0.ts', 'Patch: src/file-1.ts']);
+});
+
 /** 100 files, far more than fill the panel folded, with the reader taken to the 41st's header. */
 function atFortieth() {
   sizes(HEIGHT, true);

@@ -1047,10 +1047,18 @@ async function timing() {
     ['typescript', 'const a = f("b", 1); // c\n'], ['typescript', 'x\n'], ['rust', 'let a: u8 = f("b", 1); // c\n'],
     ['json', '{"a": [1, true, "b"]},\n'], ['bash', 'a="$b" && echo ${c} # d\n'], ['python', 'def a(b="c"): return 1\n'],
     ['yaml', 'a: [1, "b"] # c\n'], ['javascript', 'const a = `b ${c}`;\n'], ['toml', 'a = "b" # c\n'],
+    ['c', 'int a = f("b", 1); // c\n'], ['css', '.a #b { color: #fff; }\n'], ['go', 'a := f("b", 1) // c\n'],
+    ['markdown', '- **a** `b` [c](d)\n'], ['sql', "select a from b where c = 'd';\n"], ['swift', 'let a = f("b", 1) // c\n'],
+    ['dockerfile', 'RUN a "b" # c\n'], ['markdown', `${'['.repeat(COLOUR_LINE_CHARACTERS)}\n`],
+    ['dockerfile', `#${' '.repeat(COLOUR_LINE_CHARACTERS - 1)}\n`],
     // Unbroken runs, as long as a coloured line may be.
     ['toml', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`], ['typescript', `${'a'.repeat(COLOUR_LINE_CHARACTERS)}\n`],
-    // A dotted key that runs on from line to line.
-    ['toml', `${'a.'.repeat(COLOUR_LINE_CHARACTERS / 2)}\n`],
+    // A word that is matched again from each letter to the end of the blank lines after it.
+    ...['typescript', 'c'].map((language): [string, string] => (
+      [language, 'a'.repeat(COLOUR_LINE_CHARACTERS).padEnd(COLOUR_PIECE_CHARACTERS, '\n')])),
+    // Spaces in a comment, searched again from each one to the end of the line: the slowest found.
+    ...['typescript', 'javascript', 'json', 'rust', 'c', 'css', 'go', 'sql', 'swift'].map((language): [string, string] => (
+      [language, `/*${' '.repeat(COLOUR_LINE_CHARACTERS - 2)}\n`])),
   ];
   const tasks = dense.map(([language, line], at) => {
     const source = `${full(line)}${at % 10}`;

@@ -166,7 +166,7 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
   expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
   const body = screen.getByTestId('detail-body');
   expect(within(body).getByRole('alert').textContent).toContain(longError);
-  expect(within(body).getByRole('region', { name: 'Patch' }).tabIndex).toBe(0);
+  expect(within(body).getByRole('region', { name: 'Patch: src/config.ts' }).tabIndex).toBe(0);
 
   diff.plugin.announcement = { ...diff.plugin.announcement!, mark: 'current' };
   const currentDiff = { ...diff, state: 'validated', error: null } satisfies DetailView;
@@ -185,7 +185,7 @@ it('draws only the active shipped PR View, including a clipped wide Diff and lat
   expect(screen.getByText('partly loaded')).toBeTruthy();
   fireEvent.click(detailTab);
   await waitFor(() => expect(modal.port.resultSends.at(-1)?.panel).toBe(detail.panel));
-  expect(screen.queryByRole('region', { name: 'Patch' })).toBeNull();
+  expect(screen.queryByRole('region', { name: /^Patch/ })).toBeNull();
   fireEvent.click(diffTab);
   await modal.draw(paged, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: true }],
     { page: { next_cursor: 'page-2', truncated: false } });
@@ -206,16 +206,16 @@ it('32a: folds a file in the modal, and names and reaches its Patch region', asy
   // The list is the modal's one scroller, filling the panel.
   expect([panel.dataset.fill, body.querySelector<HTMLElement>('[data-testid="view-list"]')!.dataset.fill])
     .toEqual(['true', 'true']);
-  const region = within(body).getByRole('region', { name: 'Patch' });
+  const region = within(body).getByRole('region', { name: 'Patch: src/config.ts' });
   expect(region.tabIndex).toBe(0);
   act(() => region.focus());
   expect(document.activeElement).toBe(region);
   fireEvent.click(header);
   expect(header.getAttribute('aria-expanded')).toBe('false');
-  expect(within(body).queryByRole('region', { name: 'Patch' })).toBeNull();
+  expect(within(body).queryByRole('region', { name: /^Patch/ })).toBeNull();
   expect(document.activeElement).toBe(header.closest('li'));
   fireEvent.click(header);
-  expect(within(body).getByRole('region', { name: 'Patch' }).tabIndex).toBe(0);
+  expect(within(body).getByRole('region', { name: 'Patch: src/config.ts' }).tabIndex).toBe(0);
 });
 
 it('32c: Escape from a line returns to its file, and the next Escape closes the modal', async () => {
@@ -223,7 +223,7 @@ it('32c: Escape from a line returns to its file, and the next Escape closes the 
   const modal = renderModal([diff]);
   geometry({ height: 160, width: 440, line: () => 18 });
   await modal.draw(diff, 'diff', [{ path: 'src/config.ts', patch: widePatch, truncated: false }]);
-  const region = await screen.findByRole('region', { name: 'Patch' });
+  const region = await screen.findByRole('region', { name: 'Patch: src/config.ts' });
   act(() => region.focus());
   fireEvent.keyDown(region, { key: 'ArrowDown' });
   const line = document.activeElement!;

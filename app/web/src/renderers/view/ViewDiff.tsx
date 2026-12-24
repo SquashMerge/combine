@@ -8,7 +8,7 @@ import { loadDiffColour } from '../lazy';
 import type { Colourer, Colours, Run } from '../markdown/diffColour';
 import type { BoundDiff } from './binder';
 import {
-  CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS,
+  CHEVRON_FOLDED, CHEVRON_OPEN, columnsAt, countsOf, DiffIcon, DiffRowContext, fileLabel, isRename, isViewed, LINE_HEIGHT, lineIndex, nearWindow, NO_FOLDS, patchLabel,
   offsetWithin, openSteps, parsedFile, sizeOf, useDiffCopy, useLineKeys, useSelectionEnds, ViewedIcon,
 } from './diffList';
 import type { DiffFolds } from './diffList';
@@ -600,10 +600,11 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
   const headerTabIndex = listed?.fileRow ? -1 : tabIndex;
 
   const rename = isRename(node);
+  const changed = countsOf(node);
   const counted = [
     node.status,
-    node.additions === undefined ? undefined : `+${node.additions}`,
-    node.deletions === undefined ? undefined : `−${node.deletions}`,
+    changed.additions === undefined ? undefined : `+${changed.additions}`,
+    changed.deletions === undefined ? undefined : `−${changed.deletions}`,
     node.truncated ? 'partly loaded' : undefined,
   ];
   const taken = counted.reduce((sum, text) => sum + (text ? text.length * CHARACTER + 8 : 0), markable ? 80 : 38);
@@ -660,7 +661,7 @@ export const ViewDiff = memo(function ViewDiff({ node, path: at }: { node: Bound
           ref={body}
           className="combine-view__diff-body"
           role="region"
-          aria-label="Patch"
+          aria-label={patchLabel(node)}
           tabIndex={listed === undefined || listed.active ? 0 : -1}
           data-own={listed === undefined ? 'true' : undefined}
           onScroll={listed === undefined ? measure : undefined}

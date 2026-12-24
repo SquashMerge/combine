@@ -458,6 +458,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     keepDiffs(folds, wrap, next);
   }
 
+  const foldable = diffs.some((found) => found.some(({ node }) => node.path));
   const anyOpen = diffs.some((found) => found.some(({ node }) => node.path && openSteps(folds, node.path, node) > 0));
 
   function foldAll(): void {
@@ -1232,7 +1233,7 @@ export function ViewList({ path = '', items, records, tooltip, drawItem, pageEnd
     <>
       {fill && (
         <DiffToolbar path={path} count={items.length} open={anyOpen} wrap={wrap} tree={treeOffered ? treeShown : undefined}
-          onTree={toggleTree} onWrap={toggleWrap} onFoldAll={foldAll} />
+          onTree={toggleTree} onWrap={toggleWrap} onFoldAll={foldable ? foldAll : undefined} />
       )}
       <div className="combine-view__diff-frame" data-fill={fill || undefined} ref={frame}>
         {treeShown && (

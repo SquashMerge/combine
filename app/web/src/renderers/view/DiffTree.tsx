@@ -2,7 +2,7 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import type { BoundDiff } from './binder';
-import { CHEVRON_FOLDED, CHEVRON_OPEN, DiffIcon, fileLabel, isRename, isViewed, ViewedIcon } from './diffList';
+import { CHEVRON_FOLDED, CHEVRON_OPEN, countsOf, DiffIcon, fileLabel, isRename, isViewed, ViewedIcon } from './diffList';
 import { treeRows } from './diffTreeRows';
 import type { TreeRow } from './diffTreeRows';
 
@@ -32,6 +32,7 @@ const Row = memo(function Row({ row, at, node, current, viewed, active }: {
   /** The tree's tab stop. */
   active: boolean;
 }) {
+  const { additions, deletions } = node === undefined ? {} : countsOf(node);
   const folder = row.type === 'folder' ? row : null;
   const title = folder !== null ? folder.path : node === undefined ? undefined : [
     node.path, [node.status, isRename(node) ? `from ${node.old_path}` : undefined].filter(Boolean).join(' '),
@@ -46,7 +47,7 @@ const Row = memo(function Row({ row, at, node, current, viewed, active }: {
       aria-setsize={row.size}
       aria-expanded={folder === null ? undefined : !folder.collapsed}
       aria-current={current ? 'true' : undefined}
-      aria-label={node === undefined ? row.name : fileLabel({ ...node, path: row.name }, false, viewed)}
+      aria-label={node === undefined ? row.name : fileLabel(node, false, viewed, row.name)}
       title={title}
       tabIndex={active ? 0 : -1}
       style={{ top: at * ROW_HEIGHT, paddingInlineStart: 4 + (row.level - 1) * INDENT }}
@@ -56,10 +57,10 @@ const Row = memo(function Row({ row, at, node, current, viewed, active }: {
       </span>
       <span className="combine-view__diff-tree-label">
         <span className="combine-view__diff-tree-name">{row.name}</span>
-        {(node?.additions !== undefined || node?.deletions !== undefined) && (
+        {(additions !== undefined || deletions !== undefined) && (
           <span className="combine-view__diff-tree-counts">
-            {node.additions !== undefined && <span className="combine-view__diff-additions">{`+${node.additions}`}</span>}
-            {node.deletions !== undefined && <span className="combine-view__diff-deletions">{`−${node.deletions}`}</span>}
+            {additions !== undefined && <span className="combine-view__diff-additions">{`+${additions}`}</span>}
+            {deletions !== undefined && <span className="combine-view__diff-deletions">{`−${deletions}`}</span>}
           </span>
         )}
       </span>

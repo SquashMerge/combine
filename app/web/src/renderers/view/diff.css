@@ -212,6 +212,7 @@
 .combine-view__diff-text .hljs-type,
 .combine-view__diff-text .hljs-literal,
 .combine-view__diff-text .hljs-selector-tag,
+.combine-view__diff-text .hljs-strong,
 .combine-view__diff-text .hljs-section {
   font-weight: 600;
 }
@@ -222,8 +223,16 @@
 .combine-view__diff-text .hljs-symbol,
 .combine-view__diff-text .hljs-attr,
 .combine-view__diff-text .hljs-attribute,
+.combine-view__diff-text .hljs-selector-class,
+.combine-view__diff-text .hljs-selector-id,
+.combine-view__diff-text .hljs-code,
+.combine-view__diff-text .hljs-link,
 .combine-view__diff-text .hljs-title {
   color: var(--lavender);
+}
+
+.combine-view__diff-text .hljs-emphasis {
+  font-style: italic;
 }
 
 /* The characters that changed, in --text whatever their class, so the selector has to outweigh a

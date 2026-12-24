@@ -1,7 +1,8 @@
 import { act, fireEvent, render } from '@testing-library/react';
 import { createElement } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { colourFile, colourLines, languageOf } from '../../src/renderers/markdown/diffColour';
+import hljs from 'highlight.js/lib/core';
+import { colourFile, colourLines, LANGUAGES, languageOf } from '../../src/renderers/markdown/diffColour';
 import type { Colours } from '../../src/renderers/markdown/diffColour';
 import { COLOUR_LINE_CHARACTERS, COLOUR_PIECE_CHARACTERS, parseDiff } from '../../src/renderers/view/diffModel';
 import type { DiffFile } from '../../src/renderers/view/diffModel';
@@ -53,7 +54,15 @@ it('37: names the language of a path, and none for one it does not know', () => 
   expect(['x.sh', 'x.zsh', 'x.json', 'x.rs', 'x.tsx', 'x.cjs', 'x.pyi', 'x.yml', 'x.patch', 'x.toml', 'a/Cargo.lock', 'x.TS']
     .map(languageOf)).toEqual(['bash', 'bash', 'json', 'rust', 'typescript', 'javascript', 'python', 'yaml', 'diff',
     'toml', 'toml', 'typescript']);
-  expect(['x.txt', 'Makefile', 'x.lock', 'x.constructor', 'ts', ''].map(languageOf)).toEqual(['', '', '', '', '', '']);
+  expect(['x.c', 'x.h', 'x.css', 'Dockerfile', 'a/Dockerfile.dev', 'x.dockerfile', 'x.go', 'README.md', 'x.sql', 'x.swift']
+    .map(languageOf)).toEqual(['c', 'c', 'css', 'dockerfile', 'dockerfile', 'dockerfile', 'go', 'markdown', 'sql', 'swift']);
+  expect(['x.cpp', 'x.java', 'x.html', 'x.xml', 'x.txt', 'Makefile', 'x.lock', 'x.constructor', 'ts', ''].map(languageOf)).toEqual(Array(10).fill(''));
+});
+
+it('37: colours every language the highlighter has, but those too slow for a diff', () => {
+  // A language added to the highlighter goes in LANGUAGES once the manual page has timed it, or here.
+  const plain = ['cpp', 'java', 'xml'];
+  expect([...new Set(Object.values(LANGUAGES)), ...plain].sort()).toEqual(hljs.listLanguages().sort());
 });
 
 it('37: gives the runs of each line, a construct over two lines on both', () => {

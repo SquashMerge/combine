@@ -143,6 +143,17 @@ it('18: draws the old and new path on one line when wide, and the old one under 
   expect(lines(narrow.container)).toEqual(['_ 1 + x']);
 });
 
+it("18: says both paths in a renamed file's name, and one where they are the same", () => {
+  const renamed = draw(RENAMED);
+  expect(screen.getByRole('button', {
+    name: 'src/cart/totals/total.ts, renamed from src/basket/total.ts, 1 added, 0 removed',
+  })).toBeTruthy();
+  renamed.unmount();
+  vi.restoreAllMocks();
+  draw({ ...RENAMED, old_path: RENAMED.path, status: undefined });
+  expect(screen.getByRole('button', { name: 'src/cart/totals/total.ts, 1 added, 0 removed' })).toBeTruthy();
+});
+
 it('18: drops whole middle directories from a path too long for the header, never its name', () => {
   const path = `src/${'deeply-nested-directory/'.repeat(6)}total.ts`;
   const { container } = draw({ path, patch: '' }, { width: 320 });
@@ -210,6 +221,17 @@ it('22b: keeps the missing final newline note on its side in two columns, with f
 it('22a: notes a missing final newline under its line in one column', () => {
   const { container } = draw({ path: 'x', patch: patch('@@ -1 +1 @@', '-a', '\\ No newline at end of file', '+b', '') });
   expect(lines(container)).toEqual(['1 _ ~− a', 'note: No newline at end of file', '_ 1 ~+ b']);
+});
+
+it.each([
+  ['a binary file', { status: 'Modified', binary: true, patch: 'Binary files a/x and b/x differ' }, 'modified'],
+  ['a renamed file', { status: 'Renamed', old_path: 'y', patch: 'rename from y\nrename to x' }, 'renamed from y'],
+  ['a changed mode', { status: 'Modified', patch: 'old mode 100644\nnew mode 100755' }, 'modified'],
+  ['an empty file', { status: 'Added', patch: '' }, 'added'],
+])('shows no counts for %s', (_name, record, said) => {
+  const { container } = draw({ path: 'x', additions: 0, deletions: 0, ...record });
+  expect(container.querySelector('.combine-view__diff-additions, .combine-view__diff-deletions')).toBeNull();
+  expect(screen.getByRole('button', { name: `x, ${said}` })).toBeTruthy();
 });
 
 it('33: gives a diff outside a list without a path no header or toolbar, and a capped region of its own', () => {

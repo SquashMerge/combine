@@ -13,7 +13,7 @@ export const HEADER_HEIGHT = 28;
 export const RENAME_HEADER_HEIGHT = 46;
 /** A file at least this wide has room for both paths of a rename on one header line. */
 export const WIDE_WIDTH = 896;
-const LABEL_LENGTH = 300;
+const LABEL_LENGTH = 600;
 
 export interface DiffFolds {
   /** Set by fold-all: how a file with no entry of its own starts. */
@@ -206,12 +206,23 @@ export function estimateHeight(node: BoundDiff, steps: number, width: number): n
   return header + LINE_HEIGHT * Math.max(1, Math.min(sizeOf(node).lines, steps * STEP_ROWS));
 }
 
-export function fileLabel(node: BoundDiff, folded: boolean, viewed = false): string {
+/** The counts to show: none where no line changed, as in a binary, moved or empty file. */
+export function countsOf(node: BoundDiff): { additions?: number | undefined; deletions?: number | undefined } {
+  return node.binary || !((node.additions ?? 0) + (node.deletions ?? 0)) ? {} : node;
+}
+
+/** The name of a file's lines, so one file's region is told from another's. */
+export function patchLabel(node: BoundDiff): string {
+  return node.path ? `Patch: ${node.path}`.slice(0, LABEL_LENGTH) : 'Patch';
+}
+
+export function fileLabel(node: BoundDiff, folded: boolean, viewed = false, name = node.path): string {
+  const { additions, deletions } = countsOf(node);
   const parts = [
-    node.path,
-    node.status?.toLowerCase(),
-    node.additions === undefined ? undefined : `${node.additions} added`,
-    node.deletions === undefined ? undefined : `${node.deletions} removed`,
+    name,
+    [node.status?.toLowerCase(), isRename(node) ? `from ${node.old_path}` : undefined].filter(Boolean).join(' '),
+    additions === undefined ? undefined : `${additions} added`,
+    deletions === undefined ? undefined : `${deletions} removed`,
     node.truncated ? 'partly loaded' : undefined,
     viewed ? 'viewed' : undefined,
     folded ? 'folded' : undefined,
@@ -557,7 +568,8 @@ export function DiffToolbar({ path, count, open, wrap, tree, onTree, onWrap, onF
   tree: boolean | undefined;
   onTree(): void;
   onWrap(): void;
-  onFoldAll(): void;
+  /** Undefined where no file can be folded. */
+  onFoldAll: (() => void) | undefined;
 }) {
   const context = useContext(ViewSitesContext);
   const status = context?.root === path ? context.sites.status : undefined;
@@ -586,9 +598,11 @@ export function DiffToolbar({ path, count, open, wrap, tree, onTree, onWrap, onF
         title={wrap ? 'Scroll long lines sideways' : 'Wrap long lines'} onClick={onWrap}>
         <DiffIcon d={WRAP} />
       </button>
-      <button type="button" className="combine-view__diff-tool" aria-label={label} title={label} onClick={onFoldAll}>
-        <DiffIcon d={open ? FOLD_ALL : UNFOLD_ALL} />
-      </button>
+      {onFoldAll !== undefined && (
+        <button type="button" className="combine-view__diff-tool" aria-label={label} title={label} onClick={onFoldAll}>
+          <DiffIcon d={open ? FOLD_ALL : UNFOLD_ALL} />
+        </button>
+      )}
     </div>
   );
 }

@@ -5,7 +5,7 @@ import { forgetPanelView } from '../../../src/panels/panelViewMemory';
 import { writeUnstoredMarks } from '../../../src/renderers/view/diffList';
 import type { HostId } from '../../../src/model/ids';
 import {
-  file, type FileRecord, files, foldButton, header, HEIGHT, isOpen, type Layout, layOut, lineAt, offsetOf, patch, placeOf,
+  DIFF, file, type FileRecord, files, foldButton, header, HEIGHT, isOpen, type Layout, layOut, lineAt, offsetOf, patch, placeOf,
   read, remembered, row, scroll, settle, show, toTop, viewport,
 } from '../../support/diffPanel';
 
@@ -399,6 +399,22 @@ it('41: keeps a focused row drawn while another window is in front', () => {
     settle(layout);
   }
   expect(document.activeElement!.getAttribute('aria-label')).toBe('src');
+});
+
+it('42: shows no counts for a file with no changed line', () => {
+  draw([{ ...file(0), additions: 0, deletions: 0 }, { ...file(1), additions: 2, deletions: 0 }]);
+  const counts = (name: string) => node(name).querySelector('.combine-view__diff-tree-counts')?.textContent;
+  expect([counts('file-0.ts'), counts('file-1.ts')]).toEqual([undefined, '+2−0']);
+  expect(node('file-0.ts').getAttribute('aria-label')).toBe('file-0.ts');
+});
+
+it("42: says where a renamed file came from, and nothing for a file that didn't move", () => {
+  layout = layOut({ box: 1_200 });
+  render(show([{ ...file(0), old_path: 'lib/old.ts' }, { ...file(1), old_path: 'src/file-1.ts' }],
+    { node: 'list', item: { ...DIFF, old_path: '/old_path' } }));
+  settle(layout);
+  const label = (name: string) => node(name).getAttribute('aria-label');
+  expect([label('file-0.ts'), label('file-1.ts')]).toEqual(['file-0.ts, from lib/old.ts', 'file-1.ts']);
 });
 
 it('42: has no button for one file, and adds the files of later pages', () => {
