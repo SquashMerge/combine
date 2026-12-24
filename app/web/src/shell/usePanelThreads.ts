@@ -27,12 +27,18 @@ import {
 import { type PanelList, type PanelsEvent, isLoadingList } from '../model/panels';
 import { type SpaceKey, sameSpace } from '../model/space';
 import { type ActionSession, actionSessionOf } from '../model/terminalActions';
+import { isMacPlatform, shortcutLabel } from './platform';
 
 /** How long after a watch is answered a thread the host didn't push again is kept. */
 export const THREAD_SWEEP_MS = 1_000;
 
 /** The threads as the shell holds them, with the whole store. */
 export type ShellThreads = PanelThreads<ThreadStore>;
+
+/** What a request box says sends it. */
+export function sendHint(): string {
+  return `${isMacPlatform() ? shortcutLabel('↩') : 'Ctrl+Enter'} sends`;
+}
 
 const keyOf = (space: SpaceKey, panel: string): string => JSON.stringify([space.hostId, space.path, panel]);
 const spacePrefix = (space: SpaceKey): string => `${JSON.stringify([space.hostId, space.path]).slice(0, -1)},`;

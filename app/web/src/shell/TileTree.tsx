@@ -31,8 +31,7 @@ import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import type { PageAttempts } from '../panels/laterPages';
 import { ViewPanel } from '../panels/ViewPanel';
 import { AskButton, RemovedText, RequestThread } from '../panels/RequestThread';
-import { sendHint } from './platform';
-import type { ShellThreads } from './usePanelThreads';
+import { type ShellThreads, sendHint } from './usePanelThreads';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
 

@@ -4,8 +4,7 @@ import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { HoldReason, PanelRequest, PanelThread, ThreadMessage, ThreadPhase, ThreadTerminal, ThreadSpace } from '../../src/model/panelThreads';
 import type { SpaceKey } from '../../src/model/space';
 import { AskButton, RequestThread } from '../../src/panels/RequestThread';
-import { sendHint } from '../../src/shell/platform';
-import { THREAD_SWEEP_MS, ThreadStore, type ShellThreads } from '../../src/shell/usePanelThreads';
+import { THREAD_SWEEP_MS, ThreadStore, type ShellThreads, sendHint } from '../../src/shell/usePanelThreads';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 const SPACE: SpaceKey = { hostId: 'host-1' as HostId, path: '/work' };

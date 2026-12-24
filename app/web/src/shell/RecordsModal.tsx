@@ -7,8 +7,7 @@ import type { JsonObject } from '../model/records';
 import { DataPanel } from '../panels/DataPanel';
 import { RemovedText, RequestThread, useThreadEntry } from '../panels/RequestThread';
 import { useGlobalShortcut } from './useGlobalShortcut';
-import { sendHint } from './platform';
-import type { ShellThreads } from './usePanelThreads';
+import { type ShellThreads, sendHint } from './usePanelThreads';
 
 /** What Tab can stop on: the drawn panel's controls (a table's filter, a log's scroller) and the buttons. */
 const TABBABLE = 'a[href], button, input, select, textarea, [tabindex]';
